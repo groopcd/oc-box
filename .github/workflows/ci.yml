@@ -96,8 +96,7 @@ jobs:
           python3 -B tests/smoke_sharing_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_attachments_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_drop_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
-          python3 -B tests/smoke_web_sessions_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
-          python3 -B tests/smoke_web_attachments_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
+          python3 -B tests/smoke_web_studio_live_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_ui_state_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_session_backups_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_backup_auth_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/@opencode/cli-linux-x64/bin/opencode"
@@ -217,11 +216,6 @@ jobs:
         run: >-
           python3 -B tests/smoke_attachments_v2.py
           --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-      - name: Authenticated browser attachment transport on verified OpenCode 2.4.1
-        if: matrix.opencode == '2.4.1'
-        run: >-
-          python3 -B tests/smoke_web_attachments_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
 
   opencode-v2-native-2-3-lifecycle:
     runs-on: ubuntu-latest
@@ -271,11 +265,11 @@ jobs:
           python-version: '3.13'
       - name: Install current stable OpenCode 2.x in temporary storage
         run: npm install --prefix "$RUNNER_TEMP/opencode-v2-web" --no-audit --no-fund '@opencode/cli@2'
-      - name: Native authenticated web tab catalog
+      - name: Native Studio live attach and session smoke
         run: |
           opencode="$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
           "$opencode" --version
-          python3 -B tests/smoke_web_sessions_v2.py --opencode "$opencode"
+          python3 -B tests/smoke_web_studio_live_v2.py --opencode "$opencode"
       - name: Native public TUI reports
         run: >-
           python3 -B tests/smoke_ui_state_v2.py

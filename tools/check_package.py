@@ -128,6 +128,7 @@ _WEB_RUNTIME_FILES = (
     "web_guest_duplex_worker.py",
     "web_guest_worker_drain.py",
     "web_studio_guest.py",
+    "web_studio_attach.py",
     "web_studio_attach_exchange.py",
     "web_studio_guest_binding.py",
     "web_studio_guest_cookie_duplex.py",
@@ -292,8 +293,6 @@ def check_archives(directory):
             "opencode_compat.py",
             "opencode_v2_io.py",
             "workspace_service.py",
-            "web_attachments.py",
-            "web_attachments.js",
             *_WEB_RUNTIME_FILES,
             "oc-box-mark.png",
             "workspace_control.py",
@@ -455,11 +454,8 @@ def check_archives(directory):
             "src/oc_box/studio_stopped_restore.py",
             "src/oc_box/studio_stopped_writer.py",
             "tests/test_session_terminal.py",
-            "tests/test_web_attachments.py",
-            "tests/web_attachments_browser.mjs",
-            "tests/web_attachments_shell_dom.mjs",
-            "tests/smoke_web_attachments_v2.py",
-            "tests/smoke_web_attachments_browser.py",
+            "tests/test_web_studio_attach.py",
+            "tests/smoke_web_studio_live_v2.py",
             "tests/test_sharing.py",
             "tests/test_attachments.py",
             "tests/test_attachment_io.py",
@@ -491,12 +487,7 @@ def check_archives(directory):
             "tests/test_session_sync.py",
             "tests/test_native_tabs.py",
             "tests/test_native_tab_routing.py",
-            "tests/test_web_sessions.py",
-            "tests/web_sessions_dom.mjs",
-            "tests/smoke_web_sessions_v2.py",
-            "tests/test_web_layout_runtime.mjs",
             "tests/web_studio_dom_fixture.mjs",
-            "tests/smoke_web_layout_browser.py",
             "tests/studio_mutter_record_area_peer.c",
             "tests/studio_area_snapshot_peer.c",
             "tests/studio_pipewire_area_peer.c",
@@ -720,11 +711,19 @@ def check(directory, *, with_vault=False, with_tui=False):
         assert "COMMAND --help" in overview
         assert "--image-preview" not in overview and "--delete-sessions" not in overview
         web_help = run(cli, "web", "--help")
-        assert "Open Studio" in web_help and "native one-use link" in web_help
-        assert (
-            "--workspace-layout" in web_help and "--no-workspace-layout" not in web_help
+        assert "Open oc-box Studio" in web_help and "counted client lease" in web_help
+        assert "--read-only" in web_help and "--send-only" in web_help
+        assert all(
+            word not in web_help
+            for word in (
+                "--studio",
+                "--attachments",
+                "--workspace-layout",
+                "--auth",
+                "--bind",
+                "web tls",
+            )
         )
-        assert all(word not in web_help for word in ("--auth", "--bind", "web tls"))
         assert "web-tls-local" not in run(cli, "doctor", "--help")
         tls = subprocess.run(
             [cli, "web", "tls", "setup", "localhost"],

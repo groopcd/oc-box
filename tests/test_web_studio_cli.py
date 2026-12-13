@@ -1,18 +1,18 @@
-"""Focused launcher checks without Podman, native services or browser activity."""
+"""Focused `oc-box web` default Studio CLI checks without Podman or browser activity."""
 
 import contextlib
 import io
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
-    activity_log,
     oc_box as box,
     studio_init_offer,
-    vault,
+    web_studio_attach,
     web_studio_guest_owner,
     web_studio_installed as studio,
     workspace_control,
@@ -20,13 +20,152 @@ from oc_box import (
 )
 
 
-class StudioCliTests(unittest.TestCase):
+class DefaultWebStudioCliTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(
-            patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root / "state")})
+            patch.dict(
+                os.environ,
+                {"OC_BOX_STATE_HOME": str(root / "state"), "OC_BOX_CONTAINER": ""},
+            )
+        )
+        self.project = root / "project"
+        self.project.mkdir()
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.data.update(ready=True, opencode_version="2.5.1")
+        box.atomic_json(self.path, self.data)
+
+    def test_retired_flags_rejected_and_default_web_flags_accepted(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for retired in (
+                ["--studio"],
+                ["--studio", "--session", "ses_fixture"],
+                ["--attachments"],
+                ["--workspace-layout"],
+                ["--read-only", "--send-only"],
+            ):
+                with self.subTest(args=retired), self.assertRaises(SystemExit) as err:
+                    service.parse_web_args(retired)
+                self.assertEqual(err.exception.code, 2)
+
+        parsed = service.parse_web_args([])
+        self.assertIsNone(parsed.session)
+        self.assertFalse(parsed.read_only)
+        self.assertFalse(parsed.send_only)
+        self.assertFalse(parsed.no_open)
+        self.assertEqual(parsed.port, 0)
+        self.assertFalse(parsed.no_vault)
+
+        ro = service.parse_web_args(
+            [
+                "--read-only",
+                "--project",
+                str(self.project),
+                "--no-open",
+                "--port",
+                "9090",
+            ]
+        )
+        self.assertTrue(ro.read_only)
+        self.assertFalse(ro.send_only)
+        self.assertTrue(ro.no_open)
+        self.assertEqual(ro.port, 9090)
+        self.assertEqual(ro.project, self.project)
+
+        so = service.parse_web_args(["--send-only", "--session", "ses_fixture"])
+        self.assertTrue(so.send_only)
+        self.assertFalse(so.read_only)
+        self.assertEqual(so.session, "ses_fixture")
+
+    def test_running_workspace_attaches_directly_without_lock_or_vault(self):
+        fake_attached = service.AttachedControl(
+            {
+                "url": "http://127.0.0.1:41234",
+                "password": "a" * 32,
+                "workspace": self.data["id"],
+                "version": "2.5.1",
+                "session": "ses_running_root",
+            },
+            Mock(),
+            os.getpid(),
+        )
+        with (
+            patch.object(Path, "cwd", return_value=self.project),
+            patch.object(box, "check_backend"),
+            patch.object(service, "preflight_port"),
+            patch.object(service, "controller_running", return_value=True),
+            patch.object(
+                service,
+                "_attach_control",
+                return_value=contextlib.nullcontext(fake_attached),
+            ) as attach_ctl,
+            patch.object(
+                web_studio_attach, "run_live_studio", return_value=(0, None)
+            ) as run_live,
+            patch.object(box, "workspace_lock", side_effect=AssertionError("lock")),
+            patch.object(
+                box, "detect_opencode_release", side_effect=AssertionError("probe")
+            ),
+            patch.object(
+                box, "launch_credentials", side_effect=AssertionError("vault")
+            ),
+        ):
+            rc = box.main(["web", "--no-open"])
+        self.assertEqual(rc, 0)
+        attach_ctl.assert_called_once()
+        run_live.assert_called_once()
+        _, kwargs = run_live.call_args
+        self.assertFalse(kwargs["owning"])
+        self.assertIs(kwargs["control_socket"], fake_attached.stream)
+        self.assertTrue(kwargs["no_open"])
+        self.assertEqual(kwargs["requested_session"], "ses_running_root")
+        self.assertFalse(kwargs["read_only"])
+        self.assertFalse(kwargs["send_only"])
+
+    def test_attach_rejects_owner_only_flags(self):
+        for flag in ("--no-vault", "--live-history-sync", "--no-live-history-sync"):
+            with (
+                self.subTest(flag=flag),
+                patch.object(Path, "cwd", return_value=self.project),
+                patch.object(box, "check_backend"),
+                patch.object(service, "preflight_port"),
+                patch.object(service, "controller_running", return_value=True),
+                patch.object(box, "workspace_lock", side_effect=AssertionError("lock")),
+                self.assertRaisesRegex(box.BoxError, "attached web client"),
+            ):
+                box.main(["web", flag])
+
+    def test_web_refuses_inside_container_and_validates_port_and_session(self):
+        with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
+            with self.assertRaises(box.BoxError):
+                box.main(["web"])
+        with self.assertRaises(box.BoxError):
+            box.main(["web", "--port", "70000"])
+        with self.assertRaises(box.BoxError):
+            box.main(["web", "--session", "bad/session"])
+
+    def test_validate_web_release_requires_stable_v2(self):
+        args = SimpleNamespace()
+        with self.assertRaises(box.BoxError):
+            box._validate_web_release(args, "1.19.5")
+        box._validate_web_release(args, "2.4.1")
+        box._validate_web_release(args, "2.5.1")
+
+
+class RetainedStoppedStudioReviewTests(unittest.TestCase):
+    """Preserve direct `_web_studio` scope and stop-control fences."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(
+            patch.dict(
+                os.environ,
+                {"OC_BOX_STATE_HOME": str(root / "state"), "OC_BOX_CONTAINER": ""},
+            )
         )
         self.project = root / "project"
         self.project.mkdir()
@@ -45,101 +184,25 @@ class StudioCliTests(unittest.TestCase):
             )
         )
         self.run = stack.enter_context(
-            patch.object(studio, "run_workspace", wraps=studio.run_workspace)
-        )
-        for module, name in (
-            (service, "preflight_port"),
-            (service, "controller_running"),
-            (service, "attach"),
-            (service, "web_session"),
-            (box, "_main_command"),
-            (box, "check_backend"),
-            (box, "workspace_lock"),
-            (box, "create_workspace"),
-            (box, "detect_opencode_release"),
-            (box, "run"),
-            (activity_log, "record_event"),
-            (vault, "hidden"),
-            (workspace_control, "capture_reviewed"),
-            (studio.local, "pin_local_witness_engine"),
-            (studio.browser, "launch_resident"),
-        ):
-            effect = stack.enter_context(
-                patch.object(module, name, side_effect=AssertionError(name))
+            patch.object(
+                studio,
+                "run_workspace",
+                return_value=studio.Result(studio.Step.INIT_UNVERIFIED),
             )
-            self.addCleanup(effect.assert_not_called)
-
-    def cli(self, *args, studio_session=True):
-        stderr, stdout = io.StringIO(), io.StringIO()
-        argv = ["oc-box", "web", "--studio"]
-        if studio_session:
-            argv += ["--session", "ses_fixture"]
-        with (
-            patch.object(box.sys, "argv", [*argv, *args]),
-            contextlib.redirect_stderr(stderr),
-            contextlib.redirect_stdout(stdout),
-        ):
-            result = box.entrypoint()
-        self.assertEqual(stdout.getvalue(), "")
-        return result, stderr.getvalue()
-
-    def assert_refused(self, step, *args):
-        self.assertEqual(self.cli(*args), (1, f"oc-box: {step.value}\n"))
-
-    def snapshot(self):
-        state = self.path.parent.parent.parent
-        return {
-            entry.relative_to(state): None if entry.is_dir() else entry.read_bytes()
-            for entry in state.rglob("*")
-        }
-
-    def test_exact_selectors_pass_original_stop_review_to_the_real_fence(self):
-        for selector, existing_stop in (
-            (("--project", str(self.project)), False),
-            (("--workspace", self.data["id"]), True),
-        ):
-            with self.subTest(selector=selector[0]):
-                baseline = (
-                    workspace_control.request_stop(self.path) if existing_stop else None
-                )
-                before = self.snapshot()
-                self.assert_refused(studio.Step.SEND_REVIEW_UNVERIFIED, *selector)
-                self.run.assert_called_once_with(
-                    box,
-                    self.path,
-                    self.data,
-                    "ses_fixture",
-                    reviewed_stop=baseline,
-                    read_only=False,
-                    send_only=False,
-                )
-                self.assertEqual(self.snapshot(), before)
-                self.run.reset_mock()
-
-    def test_absence_from_current_project_does_not_initialize_stop_control(self):
-        before = self.snapshot()
-        with patch.object(Path, "cwd", return_value=self.project):
-            self.assert_refused(studio.Step.SEND_REVIEW_UNVERIFIED)
-        self.run.assert_called_once_with(
-            box,
-            self.path,
-            self.data,
-            "ses_fixture",
-            reviewed_stop=None,
-            read_only=False,
-            send_only=False,
         )
-        self.assertEqual(self.snapshot(), before)
 
-    def test_explicit_modes_reuse_the_original_scope_and_stop_review(self):
+    def test_direct_web_studio_review_passes_exact_stop_token_and_modes(self):
         baseline = workspace_control.request_stop(self.path)
-        before = self.snapshot()
-        self.run.return_value = studio.Result(studio.Step.INIT_UNVERIFIED)
         for option in ("--read-only", "--send-only"):
             with self.subTest(option=option):
-                self.assert_refused(
-                    studio.Step.INIT_UNVERIFIED, option, "--workspace", self.data["id"]
+                web = service.parse_web_args(
+                    [option, "--workspace", self.data["id"], "--session", "ses_fixture"]
                 )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = box._web_studio(web)
+                self.assertEqual(rc, 1)
+                self.assertIn(studio.Step.INIT_UNVERIFIED.value, stderr.getvalue())
                 self.run.assert_called_once_with(
                     box,
                     self.path,
@@ -149,93 +212,24 @@ class StudioCliTests(unittest.TestCase):
                     read_only=option == "--read-only",
                     send_only=option == "--send-only",
                 )
-                self.assertEqual(self.snapshot(), before)
                 self.run.reset_mock()
 
-    def test_scope_and_stop_refusals_do_not_reach_installed_owner(self):
+    def test_direct_web_studio_refuses_unregistered_or_non_host_foreground(self):
         unregistered = self.project / "unregistered"
         unregistered.mkdir()
-        self.assert_refused(
-            studio.Step.SCOPE_UNVERIFIED, "--project", str(unregistered)
+        web = service.parse_web_args(
+            ["--project", str(unregistered), "--session", "ses_fixture"]
         )
-        marker = self.project / box.MARKER
-        marker.write_text("b" * 32 + "\n")
-        self.assert_refused(
-            studio.Step.SCOPE_UNVERIFIED, "--workspace", self.data["id"]
+        with self.assertRaises(box.BoxError):
+            box._web_studio(web)
+        self.host.return_value = False
+        web2 = service.parse_web_args(
+            ["--workspace", self.data["id"], "--session", "ses_fixture"]
         )
-        marker.write_text(self.data["id"] + "\n")
-        self.assert_refused(studio.Step.SCOPE_UNVERIFIED, "--workspace", "")
-        workspace_control.request_stop(self.path)
-        workspace_control.mark_uncertain(self.path)
-        self.assert_refused(
-            studio.Step.SCOPE_UNVERIFIED, "--project", str(self.project)
-        )
-        # A partial control directory must not be interpreted as absent.
-        self.path.with_name("control").joinpath("history-stop.json").unlink()
-        self.assert_refused(
-            studio.Step.SCOPE_UNVERIFIED, "--workspace", self.data["id"]
-        )
+        with self.assertRaises(box.BoxError):
+            box._web_studio(web2)
         self.run.assert_not_called()
 
-    def test_registration_changed_during_stop_review_is_not_adopted(self):
-        observe = workspace_control.observe
 
-        def changed(path):
-            token = observe(path)
-            box.atomic_json(path, {**self.data, "ready": False})
-            return token
-
-        with patch.object(workspace_control, "observe", side_effect=changed):
-            self.assert_refused(
-                studio.Step.SCOPE_UNVERIFIED, "--workspace", self.data["id"]
-            )
-        self.run.assert_not_called()
-
-    def test_host_foreground_is_required_before_selection_and_again_after_review(self):
-        with patch.object(box, "find_workspace") as select:
-            self.host.return_value = False
-            self.assert_refused(studio.Step.FOREGROUND_REQUIRED)
-            self.terminal.assert_not_called()
-            self.host.return_value = True
-            self.terminal.return_value = contextlib.nullcontext(None)
-            self.terminal.side_effect = None
-            self.assert_refused(studio.Step.FOREGROUND_REQUIRED)
-            select.assert_not_called()
-        self.terminal.return_value = contextlib.nullcontext(self.foreground)
-        self.foreground.check.side_effect = OSError("private diagnostic")
-        self.assert_refused(
-            studio.Step.FOREGROUND_REQUIRED, "--project", str(self.project)
-        )
-        self.run.assert_not_called()
-
-    def test_mode_is_exact_and_rejects_ordinary_options_before_review(self):
-        for flags in (
-            (),
-            ("--port=0",),
-            ("--no-open",),
-            ("--no-vault",),
-            ("--attachments",),
-            ("--workspace-layout",),
-            ("--no-journald",),
-            ("--verbose",),
-            ("--s", "ses_other"),
-            ("--read-only", "--send-only"),
-        ):
-            with self.subTest(flags=flags), self.assertRaises(SystemExit) as error:
-                self.cli(*flags, studio_session=bool(flags))
-            self.assertEqual(error.exception.code, 2)
-        with contextlib.redirect_stderr(io.StringIO()):
-            for flag in ("--studi", "--studio=true", "--read-only", "--send-only"):
-                with self.subTest(flag=flag), self.assertRaises(SystemExit) as error:
-                    service.parse_web_args([flag, "--session=ses_fixture"])
-                self.assertEqual(error.exception.code, 2)
-        ordinary = service.parse_web_args(["--s", "ses_fixture", "--workspace-layout"])
-        self.assertFalse(ordinary.studio)
-        self.assertTrue(ordinary.workspace_layout)
-        self.assertEqual(ordinary.session, "ses_fixture")
-        self.assertEqual(
-            self.cli("--session", "ses_" + "a" * 125, studio_session=False),
-            (1, "oc-box: --session must be a valid native root session ID.\n"),
-        )
-        self.terminal.assert_not_called()
-        self.run.assert_not_called()
+if __name__ == "__main__":
+    unittest.main()

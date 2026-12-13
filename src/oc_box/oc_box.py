@@ -7015,13 +7015,21 @@ def launch_client(path, data, args, version, exported, owner=None):
     allow_creation, created_session = True, False
     explicit_web = getattr(args, "web_session", None) if args.command == "web" else None
     if owner and explicit_web is not None:
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        web_sessions.explicit_session(
-            sys.modules[__name__], data, owner.connection, explicit_web
+        detail = workspace_service.api(
+            sys.modules[__name__],
+            data,
+            owner.connection,
+            "GET",
+            "/api/session/" + explicit_web,
         )
+        if (
+            not isinstance(detail, dict)
+            or detail.get("id") != explicit_web
+            or detail.get("parentID")
+        ):
+            raise BoxError(
+                f"Session {explicit_web} is not an active root session in this workspace."
+            )
         selected_session, allow_creation = explicit_web, False
     if (
         owner
@@ -7127,12 +7135,19 @@ def launch_client(path, data, args, version, exported, owner=None):
     try:
         if args.command == "web":
             assert owner is not None
-            code = workspace_service.web_session(
-                sys.modules[__name__],
-                data,
-                {**owner.connection, "session": selected_session, "version": version},
-                args,
-            )
+            with workspace_service.studio_launch_context(
+                path=path, owning=True, owner=owner
+            ):
+                code = workspace_service.web_session(
+                    sys.modules[__name__],
+                    data,
+                    {
+                        **owner.connection,
+                        "session": selected_session,
+                        "version": version,
+                    },
+                    args,
+                )
         else:
             if not lifecycle_output.concise():
                 startup_output.line(
@@ -8472,8 +8487,6 @@ def main(argv=None):
         return secrets_command(arguments[1:])
     if arguments and arguments[0] == "web":
         web = workspace_service.parse_web_args(arguments[1:])
-        if web.studio:
-            return _web_studio(web)
         if os.environ.get("OC_BOX_CONTAINER") == "1":
             raise BoxError(
                 "Run 'oc-box web' from a host terminal; host workspace services are not exposed inside containers."
@@ -8490,10 +8503,11 @@ def main(argv=None):
         args = parser().parse_args(["start", *selectors])
         args.command, args.port, args.no_open = "web", web.port, web.no_open
         args.web_session = web.session
+        args.web_read_only = web.read_only
+        args.web_send_only = web.send_only
         args.no_vault = web.no_vault
         args.live_history_sync = web.live_history_sync
         args.live_history_sync_sidebar = web.live_history_sync_sidebar
-        args.attachments = web.attachments
         args.log_dir = web.log_dir
         args.journald = web.journald
         args.lifecycle_diagnostics = web.lifecycle_diagnostics
@@ -8525,13 +8539,14 @@ def _validate_web_release(args, version):
         raise BoxError(
             "'oc-box web' requires OpenCode 2.x; use the native TUI with 1.x."
         )
-    if getattr(args, "attachments", False):
-        if __package__:
-            from . import web_attachments
-        else:
-            import web_attachments
-        if not web_attachments.supports_release(version):
-            raise BoxError(web_attachments.UNVERIFIED_RELEASE)
+    if __package__:
+        from . import web_studio_compat
+    else:
+        import web_studio_compat
+    if not web_studio_compat.is_supported_studio_version(version):
+        raise BoxError(
+            "'oc-box web' requires a canonical stable OpenCode 2.x release for Studio."
+        )
 
 
 def _stop_guard_binding(path, data):
@@ -9914,9 +9929,14 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 sys.modules[__name__], path, data
             ) as connection:
                 _validate_web_release(args, connection["version"])
-                return workspace_service.web_session(
-                    sys.modules[__name__], data, connection, args
-                )
+                with workspace_service.studio_launch_context(
+                    path=path,
+                    owning=False,
+                    control_socket=workspace_service.current_attach_stream(),
+                ):
+                    return workspace_service.web_session(
+                        sys.modules[__name__], data, connection, args
+                    )
     if recheck_route is not None:
         recheck_route()
     with workspace_lock(path), contextlib.ExitStack() as launch_context:
@@ -9944,9 +9964,30 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 image_preview_snapshot,
                 before_purge=before_purge,
             )
-        return _locked_workspace_command(
+        result = _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
+    pending_backup = getattr(args, "_pending_owned_backup", None)
+    if pending_backup is not None and result == 0:
+        if __package__:
+            from . import backups
+        else:
+            import backups
+        backup_args = argparse.Namespace(
+            project=None,
+            workspace=pending_backup.workspace_id,
+            output=pending_backup.output,
+            portable=pending_backup.portable,
+            recipient=[],
+            host=False,
+            opencode_auth_export=None,
+            min_passphrase_length=None,
+        )
+        try:
+            backups.make_backup(sys.modules[__name__], backup_args)
+        except backups.BackupError as exc:
+            raise BoxError(str(exc)) from exc
+    return result
 
 
 def _locked_workspace_command(
@@ -10424,13 +10465,6 @@ def entrypoint():
     try:
         if command == "web":
             launch_options = workspace_service.parse_web_args(arguments[1:])
-            if launch_options.studio:
-                # This distinct request must never append ordinary launcher
-                # activity or consult its logging policy before admission.
-                try:
-                    return _web_studio(launch_options)
-                except KeyboardInterrupt:
-                    return 130
             launch_options.command = command
         elif command in _LOGGING_COMMANDS:
             # A selector-first command may be read-only. Use the actual parser

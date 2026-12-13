@@ -1,5 +1,6 @@
 """Unserved original owner binding for the paired browser acceptors."""
 
+import sys
 from threading import Event, Lock, current_thread
 from time import monotonic
 
@@ -18,6 +19,14 @@ else:
 
 
 _OBSERVE_SECONDS = 15.0
+
+
+def _is_attached(owner):
+    mod = sys.modules.get("oc_box.web_studio_attach") or sys.modules.get(
+        "web_studio_attach"
+    )
+    cls = getattr(mod, "AttachedStudioOwner", None)
+    return cls is not None and type(owner) is cls
 
 
 def _foreground(owner):
@@ -111,6 +120,9 @@ def bind_owner(
             and holder._resident_ready is owner.identity
             and owner._control_withheld()
         ):
+            raise guest.GuestOwnerError()
+    elif _is_attached(owner):
+        if _resident is not None or owner.owner._guest_proof is not owner:
             raise guest.GuestOwnerError()
     elif (
         _resident is not None

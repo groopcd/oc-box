@@ -171,7 +171,6 @@ class OwnerPTY:
                 [
                     launcher,
                     "web",
-                    "--studio",
                     "--read-only",
                     "--session",
                     root,

@@ -2745,10 +2745,38 @@ def _legacy_attachment(box, data, stream):
     return connection
 
 
+_ATTACH_STREAM = contextvars.ContextVar("oc_box_attach_stream", default=None)
+_STUDIO_LAUNCH_CONTEXT = contextvars.ContextVar("oc_box_studio_launch", default=None)
+
+
+def current_attach_stream():
+    return _ATTACH_STREAM.get()
+
+
+@contextlib.contextmanager
+def studio_launch_context(*, path, owning=False, owner=None, control_socket=None):
+    token = _STUDIO_LAUNCH_CONTEXT.set(
+        {
+            "path": path,
+            "owning": owning,
+            "owner": owner,
+            "control_socket": control_socket,
+        }
+    )
+    try:
+        yield
+    finally:
+        _STUDIO_LAUNCH_CONTEXT.reset(token)
+
+
 @contextlib.contextmanager
 def attach(box, path, data):
     with _attach_control(box, path, data) as attached:
-        yield attached.connection
+        token = _ATTACH_STREAM.set(attached.stream)
+        try:
+            yield attached.connection
+        finally:
+            _ATTACH_STREAM.reset(token)
 
 
 def relay_command(box, data, port, *, engine_env=None, container=None):
@@ -3140,20 +3168,6 @@ class Gateway:
                     headers.extend(data)
                 if b"\r\n\r\n" not in headers:
                     return
-                if self.attachments:
-                    if __package__:
-                        from . import web_attachments
-                    else:
-                        import web_attachments
-                    if web_attachments.matches(headers):
-                        web_attachments.serve(stream, headers, child, self.url)
-                        return
-                if __package__:
-                    from . import web_sessions
-                else:
-                    import web_sessions
-                if web_sessions.respond(self, stream, child, bytes(headers)):
-                    return
                 response = NativeResponseHeaders(
                     self.session_route
                     if bytes(headers).startswith(b"GET /auth/connect/")
@@ -3200,12 +3214,10 @@ class Gateway:
                 self.capacity.release()
 
     def session_route(self):
-        # Native browser tabs are client-local, not the native TUI's open tabs.
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        return web_sessions.INDEX
+        override = self.connection.get("web_session_override")
+        if override:
+            return self.native_session_route(override)
+        return "/"
 
     def native_session_route(self, ident):
         """A selected native row, never the default chooser/entry route."""
@@ -3251,21 +3263,6 @@ def open_web_session(box, data, connection, args):
     else:
         import ui_state
     options = {"selection_snapshot_reader": ui_state.read_snapshot}
-    if getattr(args, "attachments", False):
-        if __package__:
-            from . import web_attachments
-        else:
-            import web_attachments
-        version = connection.get("version")
-        if not web_attachments.supports_release(version):
-            raise box.BoxError(web_attachments.UNVERIFIED_RELEASE)
-        info = api(box, data, connection, "GET", "/api/info")
-        if not isinstance(info, dict) or info.get("version") != version:
-            raise box.BoxError(
-                "Browser attachment adapter native version verification failed."
-            )
-        options["attachments"] = True
-        options["shell_addon_scripts"] = (web_attachments.SCRIPT,)
     override = getattr(args, "web_session", None)
     if override is not None:
         if __package__:
@@ -3319,6 +3316,42 @@ def open_web_session(box, data, connection, args):
 
 
 def web_session(box, data, connection, args):
+    launch_ctx = _STUDIO_LAUNCH_CONTEXT.get()
+    if launch_ctx is not None:
+        live = live_connection()
+        if connection.get("web_mode") == _NAMED_ONLY or (
+            live is not None
+            and live.get("workspace") == data["id"]
+            and live.get("web_mode") == _NAMED_ONLY
+        ):
+            raise box.BoxError(
+                "The one-use link is unavailable on a named-only workspace owner."
+            )
+        if __package__:
+            from . import web_studio_attach
+        else:
+            import web_studio_attach
+        try:
+            code, pending_backup = web_studio_attach.run_live_studio(
+                box,
+                launch_ctx["path"],
+                data,
+                connection,
+                owning=launch_ctx["owning"],
+                owner=launch_ctx["owner"],
+                control_socket=launch_ctx["control_socket"],
+                requested_session=getattr(args, "web_session", None)
+                or connection.get("session"),
+                port=getattr(args, "port", 0),
+                no_open=getattr(args, "no_open", False),
+                read_only=getattr(args, "web_read_only", False),
+                send_only=getattr(args, "web_send_only", False),
+            )
+        except web_studio_attach.AttachedStudioError as exc:
+            raise box.BoxError(str(exc)) from exc
+        if launch_ctx["owning"]:
+            args._pending_owned_backup = pending_backup
+        return code
     with open_web_session(box, data, connection, args) as gateway:
         try:
             opener = build_opener(ProxyHandler({}))
@@ -3347,49 +3380,31 @@ def preflight_port(port):
         probe.bind(("127.0.0.1", port))
 
 
-def web_parser(*, studio=False):
-    unavailable = "Full Studio remains unavailable pending verified browser mutations."
+def web_parser():
     result = argparse.ArgumentParser(
         prog="oc-box web",
-        allow_abbrev=not studio,
         description=(
-            "Open a Studio milestone on a prepared existing workspace in a foreground host terminal. "
-            + unavailable
-            if studio
-            else "Open Studio around the native web UI on the private V2 workspace service; attach to a running session or own a new foreground lease."
+            "Open oc-box Studio for this workspace: attach directly to a running "
+            "OpenCode 2.x workspace session or start a foreground V2 owner."
         ),
         epilog=(
-            None
-            if studio
-            else (
-                "Run on the host with OpenCode 2.x. Keep the command open while using "
-                "the loopback browser relay. Sign in with the native one-use link. "
-                "Separate experimental form: oc-box web --studio "
-                "(--read-only | --send-only) [--project PATH | --workspace ID] --session ID. "
-                + unavailable
-            )
+            "Run on the host with OpenCode 2.x. Keep the command open while using "
+            "Studio. When a workspace is already running (for example from 'oc-box'), "
+            "'oc-box web' attaches directly via a counted client lease without unlocking "
+            "the vault or stopping the running owner."
         ),
     )
-    if studio:
-        result.add_argument(
-            "--studio",
-            required=True,
-            action="store_true",
-            help="request the experimental retained Studio owner",
-        )
-        mode = result.add_mutually_exclusive_group()
-        mode.add_argument(
-            "--read-only",
-            action="store_true",
-            help="print one pairing link for Studio views without Send or browser mutations",
-        )
-        mode.add_argument(
-            "--send-only",
-            action="store_true",
-            help="enable reviewed native Send for both views; other browser mutations stay unavailable",
-        )
-    else:
-        result.set_defaults(studio=False)
+    mode = result.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--read-only",
+        action="store_true",
+        help="open Studio in read-only mode without Send or browser mutations",
+    )
+    mode.add_argument(
+        "--send-only",
+        action="store_true",
+        help="open Studio with text Send only; composer changes and manager writes stay unavailable",
+    )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
         "--project",
@@ -3400,15 +3415,8 @@ def web_parser(*, studio=False):
     result.add_argument(
         "--session",
         metavar="ID",
-        required=studio,
-        help=(
-            "explicit existing root session ID in the registered workspace"
-            if studio
-            else "explicit existing private-service conversation ID; overrides the launcher selection"
-        ),
+        help="explicit existing root session ID in the workspace; overrides automatic selection",
     )
-    if studio:
-        return result
 
     if __package__:
         from .log_config import add_launch_arguments
@@ -3420,24 +3428,12 @@ def web_parser(*, studio=False):
         type=int,
         metavar="N",
         default=0,
-        help="host loopback browser relay port, 1..65535; 0 (default) selects a free port",
+        help="host loopback Studio manager port, 1..65535; 0 (default) selects a free port",
     )
     result.add_argument(
         "--no-open",
         action="store_true",
-        help="print the pairing link without opening a browser; keep the relay running",
-    )
-    result.add_argument(
-        "--attachments",
-        action="store_true",
-        help="opt in to browser File attachments on tested native releases only; no automatic Send",
-    )
-    # Keep scripts using the previous explicit opt-in working. There is only
-    # one public browser shell now; this compatibility flag selects nothing.
-    result.add_argument(
-        "--workspace-layout",
-        action="store_true",
-        help="compatibility flag; ordinary web always uses the existing Studio layout",
+        help="print the one-use Studio link without opening a browser; keep Studio running",
     )
     result.add_argument(
         "--no-vault",
@@ -3481,13 +3477,4 @@ def web_parser(*, studio=False):
 
 
 def parse_web_args(arguments):
-    # Keep old abbreviations such as --s for --session, but do not let an
-    # abbreviation, --workspace-layout, or an option value select this owner.
-    studio = False
-    for argument in arguments:
-        if argument == "--":
-            break
-        if argument == "--studio":
-            studio = True
-            break
-    return web_parser(studio=studio).parse_args(arguments)
+    return web_parser().parse_args(arguments)

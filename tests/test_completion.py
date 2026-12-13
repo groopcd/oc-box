@@ -115,17 +115,6 @@ fi
                 expected = {
                     word for action in parser._actions for word in action.option_strings
                 }
-                if name == "web":
-                    studio_options = {
-                        word
-                        for action in workspace_service.web_parser(studio=True)._actions
-                        for word in action.option_strings
-                    }
-                    expected.add("--studio")
-                    self.assertEqual(
-                        set(self.complete("web", "--studio", "-")),
-                        studio_options - {"--studio"},
-                    )
                 self.assertEqual(set(self.complete(name, "-")), expected)
         self.assertEqual(
             set(self.complete("--distro", "")), set(box.DISTROS) | set(box.ALIASES)

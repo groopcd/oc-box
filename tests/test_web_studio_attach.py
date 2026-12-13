@@ -1,0 +1,227 @@
+"""Unit tests for direct live Studio attachment, full mode, and honest stopped-only boundaries."""
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from oc_box import (
+    oc_box as box,
+    web_manager_access as access,
+    web_manager_native_pair as pairing,
+    web_manager_operations as operations,
+    web_manager_owner as owners,
+    web_manager_page as page,
+    web_manager_reservations as ports,
+    web_manager_workspace_proposals as workspace_proposals,
+    web_named_protocol,
+    web_studio_attach as attach,
+    web_studio_guest_owner as guest,
+    workspace_service as service,
+)
+from oc_box.web_manager_operations import Operation, State
+from oc_box.web_manager_stock_session import selected_session
+
+
+def _fake_terminal(answers=()):
+    queue = list(answers)
+    written = []
+
+    class FakeTTY:
+        interactive = True
+
+        def check(self):
+            return None
+
+        def discard_typeahead(self):
+            return None
+
+        def write(self, text, *, deadline=None):
+            written.append(text)
+
+        def line(self, *, deadline, cancelled=lambda: False):
+            if queue:
+                return queue.pop(0)
+            return None
+
+    return FakeTTY(), written
+
+
+class AttachedStudioOwnerTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(
+            patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root / "state")})
+        )
+        self.project = root / "project"
+        self.project.mkdir()
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.data.update(ready=True, opencode_version="2.5.1")
+        box.atomic_json(self.path, self.data)
+        self.connection = {
+            "url": "http://127.0.0.1:41234",
+            "password": "P" * 32,
+            "workspace": self.data["id"],
+            "version": "2.5.1",
+            "session": "ses_active_root",
+        }
+        self.cid = "c" * 64
+        self.started_at = "2026-12-13T00:00:00Z"
+
+    def _make_owner(self, *, owning=False, control_socket=None, api_side_effect=None):
+        default_api = lambda _b, _d, _c, method, path, payload=None: (
+            {"pid": 4242, "version": "2.5.1"}
+            if path == "/api/info"
+            else {"id": "ses_active_root"}
+        )
+        with (
+            patch.object(
+                web_named_protocol,
+                "_running_instance",
+                return_value=(self.cid, self.started_at),
+            ),
+            patch.object(service, "api", side_effect=api_side_effect or default_api),
+        ):
+            return attach.AttachedStudioOwner(
+                box,
+                self.path,
+                self.data,
+                self.connection,
+                owning=owning,
+                control_socket=control_socket,
+            )
+
+    def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+
+        owner = self._make_owner(owning=False, control_socket=left)
+        self.assertTrue(owners._is_attached(owner))
+        self.assertEqual(owner.identity.workspace_id, self.data["id"])
+        self.assertEqual(owner.identity.container_id, self.cid)
+        self.assertEqual(owner.identity.native_pid, 4242)
+        self.assertEqual(owner.identity.version, "2.5.1")
+        self.assertIs(owner.current(deadline=monotonic() + 5), owner.identity)
+        self.assertTrue(owner.claim_gateway(owner.identity))
+        self.assertFalse(owner.claim_gateway(owner.identity))
+
+        # Closing the peer side of the owner control socket drops liveness immediately.
+        right.close()
+        self.assertFalse(owner._in_original_scope())
+        self.assertIsNone(owner.current(deadline=monotonic() + 5))
+
+    def test_resolve_session_prefers_explicit_then_owner_then_latest_active_root(self):
+        owner = self._make_owner()
+
+        def api_explicit(_b, _d, _c, method, path, payload=None):
+            if path == "/api/session/ses_explicit":
+                return {"id": "ses_explicit"}
+            if path == "/api/session/ses_child":
+                return {"id": "ses_child", "parentID": "ses_explicit"}
+            if path.startswith("/api/session?"):
+                return {
+                    "data": [
+                        {"id": "ses_archived", "time": {"archived": 1}},
+                        {"id": "ses_fresh_root", "time": {}},
+                    ]
+                }
+            raise box.BoxError("not found")
+
+        with patch.object(service, "api", side_effect=api_explicit):
+            self.assertEqual(owner.resolve_session("ses_explicit"), "ses_explicit")
+            with self.assertRaises(attach.AttachedStudioError):
+                owner.resolve_session("ses_child")
+            # Active connection session missing -> falls back to latest non-archived root.
+            self.assertEqual(owner.resolve_session(None), "ses_fresh_root")
+
+    def test_stopped_only_mutations_refused_honestly_while_attached(self):
+        attached_owner = self._make_owner(owning=False)
+        grant = SimpleNamespace(expires_at=monotonic() + 60)
+        actions = attach.AttachedWorkspaceActions(attached_owner, grant)
+        tty, output = _fake_terminal()
+
+        for op in (Operation.WORKSPACE_BACKUP, Operation.WORKSPACE_PURGE):
+            with self.subTest(operation=op):
+                receipt = actions.request(grant, op)
+                self.assertIsNotNone(receipt)
+                status = actions.review_local(tty, receipt, until=monotonic() + 30)
+                self.assertIs(status.state, State.REFUSED)
+        joined = "".join(output)
+        self.assertIn("stopped workspace", joined)
+        self.assertIn("oc-box purge", joined)
+
+    def test_owned_workspace_backup_approves_deferred_post_stop_handoff(self):
+        owned = self._make_owner(owning=True)
+        grant = SimpleNamespace(expires_at=monotonic() + 60)
+        recorded = []
+        actions = attach.AttachedWorkspaceActions(
+            owned, grant, on_owned_backup=recorded.append
+        )
+        tty, _ = _fake_terminal(
+            [
+                b"/tmp/test-backup.ocbox\n",
+                b"PORTABLE\n",
+                b"APPROVE ARCHIVE HANDOFF\n",
+            ]
+        )
+        receipt = actions.request(grant, Operation.WORKSPACE_BACKUP)
+        handoff = actions.review_local(tty, receipt, until=monotonic() + 30)
+        self.assertIsInstance(handoff, attach.PendingOwnedBackup)
+        self.assertEqual(handoff.output, "/tmp/test-backup.ocbox")
+        self.assertTrue(handoff.portable)
+        self.assertEqual(handoff.workspace_id, self.data["id"])
+        self.assertEqual(recorded, [handoff])
+
+    def test_dual_reservations_supports_explicit_manager_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        allocation = ports.DualReservations(manager_port=port)
+        try:
+            pair = allocation.take()
+            self.assertIsNotNone(pair)
+            self.assertEqual(pair.manager.address[1], port)
+            self.assertNotEqual(pair.native.address[1], port)
+        finally:
+            allocation.close()
+
+    def test_page_load_emits_auto_panels_reattach_and_live_operations_markers(self):
+        allocation = ports.DualReservations()
+        try:
+            pair = allocation.take()
+            selected = selected_session(pair.native.origin, "ses_live_root", "/project")
+            loaded = page.load(
+                pair,
+                settings=True,
+                selected=selected,
+                chat=True,
+                terminal=True,
+                auto_panels=True,
+                single_lifetime_terminal=False,
+                live_operations=True,
+            )
+            self.assertTrue(loaded.live_terminal)
+            self.assertIn(b'data-auto-panels="true"', loaded.html)
+            self.assertIn(b'data-reattach="true"', loaded.html)
+            self.assertIn(b'data-live-operations="true"', loaded.html)
+            self.assertIsNotNone(loaded.terminal_assets)
+            self.assertIsNotNone(loaded.settings_panel)
+            self.assertIsNotNone(loaded.chat_composer)
+        finally:
+            allocation.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

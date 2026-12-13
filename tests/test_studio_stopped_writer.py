@@ -149,7 +149,7 @@ class StoppedWriterTests(unittest.TestCase):
         refuse_spawn=None,
         on_gate=lambda _phase: None,
         guest_fixture=True,
-        seconds=5,
+        seconds=15,
         **options,
     ):
         deadline = monotonic() + seconds

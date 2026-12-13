@@ -581,7 +581,7 @@ def entrypoint():
     assert Path(sys.executable) == batch / "installation/bin/python"
     assert os.path.samefile(sys.executable, "/proc/self/exe")
     assert sys.argv == [
-        str(batch / "installation/bin/oc-box"), "web", "--studio", "--workspace",
+        str(batch / "installation/bin/oc-box"), "web", "--workspace",
         "a" * 32, "--session", "sesSynthetic",
     ]
     assert sys.modules["__main__"].__file__ == sys.argv[0]

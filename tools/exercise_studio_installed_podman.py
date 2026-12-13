@@ -1104,7 +1104,7 @@ def fixture_modules(handoff):
 def studio_arguments(workspace, root):
     require(re.fullmatch(r"[a-f0-9]{32}", workspace))
     require(re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root))
-    return ["web", "--studio", "--workspace", workspace, "--session", root]
+    return ["web", "--workspace", workspace, "--session", root]
 
 
 class InstalledForeground:
@@ -3002,8 +3002,8 @@ def _installed_child(
     require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
     arguments = sys.argv[2:]
     require(
-        len(arguments) == 6
-        and arguments == studio_arguments(arguments[3], arguments[5])
+        len(arguments) == 5
+        and arguments == studio_arguments(arguments[2], arguments[4])
     )
     words = parent_command[5:]
     ordered_words = None
@@ -3044,8 +3044,8 @@ def _installed_child(
                 parent=parent,
                 commit=args.expect_commit,
                 admission=receipt_sha,
-                workspace=arguments[3],
-                root=arguments[5],
+                workspace=arguments[2],
+                root=arguments[4],
                 case_plan=case_plan,
             ) as (controls, result):
                 case_module = load(_FOREGROUND_CASE)
@@ -3053,8 +3053,8 @@ def _installed_child(
                     handoff,
                     controls,
                     case_plan,
-                    workspace=arguments[3],
-                    root=arguments[5],
+                    workspace=arguments[2],
+                    root=arguments[4],
                     result=result,
                 )
                 _console(
@@ -3075,8 +3075,8 @@ def _installed_child(
                     archive_browser,
                     grant_fd=earlier_grant_fd,
                     container_id=earlier_container,
-                    workspace=arguments[3],
-                    root=arguments[5],
+                    workspace=arguments[2],
+                    root=arguments[4],
                 )
             else:
                 obs = archive.observe_console(
@@ -3084,8 +3084,8 @@ def _installed_child(
                     archive_wire,
                     archive_browser,
                     operation=archive_operation,
-                    workspace=arguments[3],
-                    root=arguments[5],
+                    workspace=arguments[2],
+                    root=arguments[4],
                 )
             _console(
                 args.oc_box,

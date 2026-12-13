@@ -23,7 +23,11 @@ _DOMAIN = b"oc-box/studio-manager/session-archive-"
 _TREE_DOMAIN = b"oc-box/studio-manager/session-tree-"
 _TREE_SLICE = 0.1
 _TREE_FRESH = 0.4
-_ACTIONS = {ord("a"): Operation.SESSION_ARCHIVE, ord("u"): Operation.SESSION_UNARCHIVE}
+_ACTIONS = {
+    ord("a"): Operation.SESSION_ARCHIVE,
+    ord("u"): Operation.SESSION_UNARCHIVE,
+    ord("d"): Operation.SESSION_DELETE_TREE,
+}
 _RESULTS = {Outcome.COMPLETED: b"s", Outcome.REFUSED: b"n", Outcome.UNCERTAIN: b"u"}
 _MESSAGES = {
     b"s": "Verified the requested session archive state.",
@@ -77,7 +81,13 @@ class SessionProposals:
         self._document, self._grant = document, grant
         self._key = _mac(read_key, b"key")
         self._tree_key = _tree_mac(read_key, b"key")
-        self._source = document._owner._producer._reviewed_gateway
+        attached = owners._is_attached(document._owner)
+        self._source = (
+            document._owner._reviewed_gateway
+            if attached
+            else document._owner._producer._reviewed_gateway
+        )
+        self._delete_enabled = attached
         self._catalog = self._review = self._tree = None
         self._lock = Lock()
 
@@ -186,7 +196,10 @@ class SessionProposals:
             ):
                 return
             target, operation = catalog.rows[word[1]], _ACTIONS[word[0]]
-            if (operation is Operation.SESSION_ARCHIVE) is target.archived:
+            if operation is Operation.SESSION_DELETE_TREE:
+                if not self._delete_enabled:
+                    return
+            elif (operation is Operation.SESSION_ARCHIVE) is target.archived:
                 return
             catalog.spent = True
             review = _Review(
@@ -399,6 +412,10 @@ class SessionProposals:
                 else None
             )
 
+        if review.operation is Operation.SESSION_DELETE_TREE:
+            self._delete_local(terminal, review, held)
+            return
+
         result = b"u"
         try:
             target = native.review_target(
@@ -427,6 +444,55 @@ class SessionProposals:
                     review.result = result
         if held():
             terminal.write("\n" + _MESSAGES[result] + "\n", deadline=monotonic() + 3)
+
+    def _delete_local(self, terminal, review, held):
+        result = b"n"
+        owner = self._document._owner
+        session_id = review.target.session_id
+        try:
+            if not getattr(terminal, "interactive", True) or not owners._is_attached(
+                owner
+            ):
+                return
+            catalog = owner.session_catalog()
+            preview = catalog.prepare_delete(session_id)
+            members = [item["id"] for item in preview["sessions"]]
+            warning = (preview.get("warning") or "").strip()
+            terminal.discard_typeahead()
+            terminal.write(
+                f"\nStudio Sessions review: DELETE session tree {session_id}\n"
+                f"Workspace: {owner.data['id']}\n"
+                f"Sessions to delete ({len(members)}): {', '.join(members)}\n"
+                + (warning + "\n" if warning else "")
+                + f"Type DELETE {session_id} and press Enter to permanently delete this tree: ",
+                deadline=review.deadline,
+            )
+            answer = terminal.line(
+                deadline=review.deadline,
+                cancelled=lambda: not held() or monotonic() >= review.deadline,
+            )
+            expected = f"DELETE {session_id}".encode("ascii")
+            if answer not in (expected + b"\n", expected + b"\r\n") or not held():
+                return
+            catalog.delete(preview)
+            result = b"s"
+        except Exception:
+            result = b"n"
+        finally:
+            with self._lock:
+                if self._review is review:
+                    review.result = result
+        if held():
+            terminal.write(
+                "\n"
+                + (
+                    f"Deleted session tree {session_id}."
+                    if result == b"s"
+                    else "No session delete was admitted."
+                )
+                + "\n",
+                deadline=monotonic() + 3,
+            )
 
     def _inspect_local(self, terminal, review, held):
         def current_choice():

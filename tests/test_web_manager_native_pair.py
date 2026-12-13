@@ -224,7 +224,7 @@ class ReviewedNativeTurnStatusTests(unittest.TestCase):
                         turn.ident = "msg_replaced"
                     return confirmed and case != "count-not-retired"
 
-                def transcript(get, *_):
+                def transcript(get, *_, **__):
                     get("/fixture/transcript")
                     return {"messages": []}
 

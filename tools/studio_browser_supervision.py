@@ -174,20 +174,19 @@ def _primary_owner(
         if matching:
             ((pid, command),) = matching
             runner.require(
-                len(command) == 13
+                len(command) == 12
                 and command[5] == bootstrap
                 and re.fullmatch(r"[1-9][0-9]{0,9}", command[6])
                 and 3 <= int(command[6]) < 2**31
-                and command[7:12]
+                and command[7:11]
                 == (
                     "web",
-                    "--studio",
                     "--workspace",
                     workspace.workspace_id,
                     "--session",
                 )
-                and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", command[12])
-                and hashlib.sha256(command[12].encode("ascii")).hexdigest()
+                and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", command[11])
+                and hashlib.sha256(command[11].encode("ascii")).hexdigest()
                 == workspace.root_sha256
             )
             fd = os.pidfd_open(pid)

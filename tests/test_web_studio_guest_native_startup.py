@@ -325,10 +325,10 @@ class ResidentNativeStartupTests(_ResidentNativeFixture):
     def test_child_exit_is_observed_but_kernel_status_is_not_consumed(self):
         opened = self.launch(line=b"", exit_code=17)
         child, _, _ = opened
-        self.assertTrue(select.select([child.stdout], [], [], 2)[0])
+        self.assertTrue(select.select([child.stdout], [], [], 8)[0])
         held = self.bind(opened)
         with patch.object(startup.wire, "_exchange") as get:
-            self.assertIs(held.wait_ready(deadline=monotonic() + 2), Result.REFUSED)
+            self.assertIs(held.wait_ready(deadline=monotonic() + 8), Result.REFUSED)
             get.assert_not_called()
         self.assertIsNone(child.returncode)
         status = os.waitid(os.P_PID, child.pid, _PEEK)

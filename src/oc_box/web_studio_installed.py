@@ -222,7 +222,6 @@ class _InstalledObservation:
         self._argv = (
             str(launcher),
             "web",
-            "--studio",
             "--workspace",
             path.parent.name,
             "--session",

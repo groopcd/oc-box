@@ -818,8 +818,9 @@ export function mountApprovedManagerTerminal(mount, { sign, current }) {
   const document = mount.ownerDocument;
   const alive = () => mount.isConnected && document.getElementById("studio-terminal") === mount && current();
   const transport = createManagerTerminalTransport(document.defaultView, { sign, current: alive });
+  const singleLifetime = mount.dataset.reattach !== "true";
   const panel = createManagerTerminalPanel(mount, {
-    ...transport, singleLifetime: true, mountInput: mountTerminalInput,
+    ...transport, singleLifetime, mountInput: mountTerminalInput,
   });
   return Object.freeze({
     show(visible) {

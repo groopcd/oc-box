@@ -147,7 +147,9 @@ class DualReservations:
     No caller should close, duplicate, or activate either socket out of band.
     """
 
-    def __init__(self, *, _retain=None):
+    def __init__(self, *, _retain=None, manager_port=0):
+        if type(manager_port) is not int or not 0 <= manager_port <= 65535:
+            raise ReservationError(cleanup_confirmed=True)
         self._lock = Lock()
         self._foreground = current_thread()
         self._phase = _Phase.RESERVED
@@ -166,7 +168,8 @@ class DualReservations:
                 opened[role] = stream, None
                 identity = service._gateway_socket_identity(stream)
                 opened[role] = stream, identity
-                stream.bind((_LOOPBACK, 0))
+                bind_port = manager_port if role is Role.MANAGER else 0
+                stream.bind((_LOOPBACK, bind_port))
                 observed, address = service._gateway_listener_snapshot(
                     stream, accepting=False
                 )

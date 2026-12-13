@@ -1481,26 +1481,21 @@ class WorkspaceServiceTests(unittest.TestCase):
             patch.object(box, "prepare_runtime") as prepare,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            for flags in ([], ["--workspace-layout"]):
-                with self.subTest(flags=flags):
-                    self.assertEqual(
-                        box.main(
-                            [
-                                "web",
-                                "--workspace",
-                                self.data["id"],
-                                "--no-open",
-                                "--attachments",
-                                "--session",
-                                "ses_explicit",
-                                *flags,
-                            ]
-                        ),
-                        0,
-                    )
+            self.assertEqual(
+                box.main(
+                    [
+                        "web",
+                        "--workspace",
+                        self.data["id"],
+                        "--no-open",
+                        "--session",
+                        "ses_explicit",
+                    ]
+                ),
+                0,
+            )
             self.assertEqual(box.main(["start", "--workspace", self.data["id"]]), 0)
         self.assertEqual(web.call_args.args[2]["session"], "ses_shared")
-        self.assertTrue(web.call_args.args[3].attachments)
         self.assertEqual(web.call_args.args[3].web_session, "ses_explicit")
         self.assertIn("ses_shared", tui.call_args.args[0])
         prepare.assert_not_called()
@@ -2302,13 +2297,15 @@ class WorkspaceServiceTests(unittest.TestCase):
                 child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
                 child.poll.return_value = 0
 
-                def respond(instance, *_):
+                def capture_relay(*a, **kw):
                     worker_commands.append(
                         service.client_command(
-                            box, data, instance.connection, ["/bin/true"]
+                            box, data, gateway.connection, ["/bin/true"]
                         )
                     )
-                    return True
+                    return original_relay(*a, **kw)
+
+                original_relay = service.relay_command
 
                 def run_worker():
                     worker_scope.append(service._DEVICE_LEASE.get())
@@ -2317,11 +2314,13 @@ class WorkspaceServiceTests(unittest.TestCase):
 
                 self.assertTrue(gateway.capacity.acquire(blocking=False))
                 with (
+                    patch.object(service, "relay_command", side_effect=capture_relay),
                     patch.object(
                         service.subprocess, "Popen", return_value=child
                     ) as relay_process,
-                    patch.object(web_sessions, "respond", side_effect=respond),
+                    patch.object(service.select, "select", return_value=([], [], [])),
                 ):
+                    gateway.closed.set()
                     worker = threading.Thread(target=run_worker)
                     worker.start()
                     worker.join(timeout=3)
@@ -2661,29 +2660,20 @@ class GatewayHTTPTests(unittest.TestCase):
             location = paired.getheader("Location")
             cookie = paired.getheader("Set-Cookie").split(";", 1)[0]
             close = [paired.will_close]
-            self.assertEqual(location, web_sessions.INDEX)
+            self.assertEqual(location, "/")
             self.assertEqual(cookie, "native=fixture")
             paired.read()
-            for path in (location, "/native-page", location, "/native-page", location):
+            for path in ("/native-page", "/native-page", "/native-page"):
                 client.request("GET", path, headers={**headers, "Cookie": cookie})
                 response = client.getresponse()
                 body = response.read()
-                # Old Gateway tunnels the redirect follow-up to native, giving 404.
                 self.assertEqual(response.status, 200)
                 close.append(response.will_close)
                 self.assertEqual(response.getheader("Connection"), "close")
                 self.assertIsNone(response.getheader("Keep-Alive"))
-                if path == location:
-                    self.assertIn(b'href="/"', body)
-                else:
-                    self.assertEqual(body, b"native page")
+                self.assertEqual(body, b"native page")
             self.assertTrue(all(close))
-            self.assertEqual(len(accepted), 6)
-            self.assertFalse(any(path == location for path, _cookie in observed))
-            self.assertEqual(
-                [cookie for path, cookie in observed if path == "/api/info"],
-                ["native=fixture"] * 3,
-            )
+            self.assertEqual(len(accepted), 4)
             client.close()
 
     def test_head_204_download_and_expect_continue_upload_are_not_truncated(self):

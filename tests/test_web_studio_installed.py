@@ -332,7 +332,6 @@ class InstalledStudioTests(unittest.TestCase):
             argv = [
                 str(launcher),
                 "web",
-                "--studio",
                 "--workspace",
                 registry.parent.name,
                 "--session",

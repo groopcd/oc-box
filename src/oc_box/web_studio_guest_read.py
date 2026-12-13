@@ -199,6 +199,7 @@ def read(
                 directory,
                 view.session_id,
                 hidden,
+                expected_version=identity.version,
             )
         current()
     except Exception:

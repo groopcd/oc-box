@@ -346,6 +346,8 @@ class _Possession:
         chat,
         read_only_chat,
         send_only_chat,
+        *,
+        grant_seconds=None,
     ):
         self._owner, self._allocation = owner, allocation
         self._chat_enabled = chat
@@ -359,8 +361,13 @@ class _Possession:
         self.coordinator = coordinator
         self._listening = coordinator._listening
         now = monotonic()
-        self._expires = min(now + _TTL, reserved.expires_at)
-        self._proved_expires = now + _PROVED_TTL
+        invite_ttl = 300 if grant_seconds is not None else _TTL
+        self._expires = min(now + invite_ttl, reserved.expires_at)
+        self._proved_expires = (
+            now + invite_ttl + document_reads._REVIEW_SECONDS + grant_seconds
+            if grant_seconds is not None
+            else now + _PROVED_TTL
+        )
         self._lock = Lock()
         self._snapshot = ingress.PhaseSnapshot(self._listening, ingress.Phase.INVITED)
         self._invite, self._code = _nonce(), reserved.code
@@ -1725,7 +1732,7 @@ class _Possession:
                 and self._pairing_current()
             )
 
-    def approve_manager_reads(self, capabilities, *, confirm_local):
+    def approve_manager_reads(self, capabilities, *, confirm_local, grant_seconds=None):
         """Consume the exact launch receipts, then independently review locally.
 
         The original foreground can take the review path or the diagnostic
@@ -1785,7 +1792,11 @@ class _Possession:
             else:
                 self._clear()
         grant = self._reads.approve(
-            _ReadLaunch(mount, document), key, capabilities, confirm_local=confirm_local
+            _ReadLaunch(mount, document),
+            key,
+            capabilities,
+            confirm_local=confirm_local,
+            grant_seconds=grant_seconds,
         )
         if self._chat_requires_read_grant and grant is not None:
             with self._lock:
@@ -1886,6 +1897,10 @@ def bind_possession(
     _workspace_only=False,
     _archive_result=None,
     _manager_terminal=False,
+    _auto_panels=False,
+    _single_lifetime_terminal=True,
+    _grant_seconds=None,
+    _live_operations=False,
 ):
     """Build the unstarted host state without a serving entrypoint.
 
@@ -1899,6 +1914,7 @@ def bind_possession(
     the native no-op verifier; it does not grant chooser writes.
     ``_workspace_only`` retains those restrictions with separate manager proposals.
     """
+    attached = owners._is_attached(owner)
     if (
         not all(callable(callback) for callback in (reserve, redeem))
         or (_retain_coordinator is not None and not callable(_retain_coordinator))
@@ -1948,7 +1964,14 @@ def bind_possession(
         or type(_send_only_chat) is not bool
         or type(_workspace_only) is not bool
         or type(_manager_terminal) is not bool
-        or (_manager_terminal and not _workspace_only)
+        or type(_auto_panels) is not bool
+        or type(_single_lifetime_terminal) is not bool
+        or type(_live_operations) is not bool
+        or (_auto_panels and not attached)
+        or (not _single_lifetime_terminal and not attached)
+        or (_live_operations and not attached)
+        or (_grant_seconds is not None and not attached)
+        or (_manager_terminal and not (_workspace_only or attached))
         or (_read_only_chat and _send_only_chat)
         or (_workspace_only and not _send_only_chat)
         or (
@@ -1958,14 +1981,14 @@ def bind_possession(
                 or not _manager_workspace_reads
                 or _stock_send is not _send_only_chat
                 or _stock_composer
-                or _manager_settings is not _workspace_only
+                or (not attached and _manager_settings is not _workspace_only)
             )
         )
         or (
             _chat is not None
             and not (
                 callable(_chat)
-                and _resident is not None
+                and (_resident is not None or attached)
                 and _manager_page
                 and _stock_mount
                 and _stock_session is not None
@@ -2056,6 +2079,13 @@ def bind_possession(
                 workspace_only=_workspace_only,
                 archive_result=_archive_result,
                 **({"terminal": True} if _manager_terminal else {}),
+                **({"auto_panels": True} if _auto_panels else {}),
+                **(
+                    {"single_lifetime_terminal": False}
+                    if not _single_lifetime_terminal
+                    else {}
+                ),
+                **({"live_operations": True} if _live_operations else {}),
             )
             if _manager_page
             else None
@@ -2123,6 +2153,7 @@ def bind_possession(
             _chat is not None,
             _read_only_chat,
             _send_only_chat,
+            grant_seconds=_grant_seconds,
         )
         return state
     except BaseException as error:

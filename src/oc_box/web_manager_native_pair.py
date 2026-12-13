@@ -594,8 +594,12 @@ class OriginalPairTransport:
 
     def __init__(self, owner, allocation, pair):
         resident = type(owner) is HeldResidentOwner
+        attached = owners._is_attached(owner)
         if (
-            type(owner) not in (guest.GuestOwnerProof, HeldResidentOwner)
+            (
+                not attached
+                and type(owner) not in (guest.GuestOwnerProof, HeldResidentOwner)
+            )
             or not owners._foreground(owner)
             or (
                 not owner._control_withheld()
@@ -610,6 +614,7 @@ class OriginalPairTransport:
             native._refuse()
         self._owner, self._allocation, self._pair = owner, allocation, pair
         self._resident_lease = self._resident_ready = None
+        self._attached_scope = _Scope(owner, owner.identity) if attached else None
         self._binding = self._minted = self._redeemed = False
         self._mint_count = self._state = self._listening = None
         self._send_observer = None
@@ -694,6 +699,10 @@ class OriginalPairTransport:
             if identity is not self._resident_ready or identity is not lease.identity:
                 native._refuse()
             return lease
+        if self._attached_scope is not None:
+            if identity is not self._attached_scope.identity:
+                native._refuse()
+            return self._attached_scope
         if type(self._owner) is not guest.GuestOwnerProof:
             native._refuse()
         return _Scope(self._owner, identity)
@@ -728,6 +737,9 @@ class OriginalPairTransport:
         workspace_only=False,
         archive_result=None,
         manager_terminal=False,
+        auto_panels=False,
+        single_lifetime_terminal=True,
+        grant_seconds=None,
     ):
         """Bind one unstarted possession instance with the fixed producers.
 
@@ -753,9 +765,10 @@ class OriginalPairTransport:
         ``manager_settings`` enables only the proposal framing and enrollment
         subkey. The foreground must still arm the broker after read approval.
         """
+        attached = owners._is_attached(self._owner)
         review = (
             _resident_send_review(self._owner, stock_session)
-            if send_only_chat is True
+            if send_only_chat is True and not attached
             else None
         )
         if (
@@ -777,12 +790,17 @@ class OriginalPairTransport:
             or type(send_only_chat) is not bool
             or type(workspace_only) is not bool
             or type(manager_terminal) is not bool
-            or (manager_terminal and not workspace_only)
+            or type(auto_panels) is not bool
+            or type(single_lifetime_terminal) is not bool
+            or (auto_panels and not attached)
+            or (not single_lifetime_terminal and not attached)
+            or (grant_seconds is not None and not attached)
+            or (manager_terminal and not (workspace_only or attached))
             or (workspace_only and not send_only_chat)
             or (
                 send_only_chat
                 and (
-                    review is None
+                    (review is None and not attached)
                     or not compat.is_supported_studio_version(
                         self._owner.identity.version
                     )
@@ -791,7 +809,7 @@ class OriginalPairTransport:
                     or not stock_send
                     or not manager_workspace_reads
                     or stock_composer
-                    or manager_settings is not workspace_only
+                    or (not attached and manager_settings is not workspace_only)
                     or (archive_result is not None and not workspace_only)
                 )
             )
@@ -808,7 +826,7 @@ class OriginalPairTransport:
             or (
                 chat
                 and not (
-                    type(self._owner) is HeldResidentOwner
+                    (type(self._owner) is HeldResidentOwner or attached)
                     and manager_page
                     and stock_mount
                     and stock_session is not None
@@ -910,6 +928,14 @@ class OriginalPairTransport:
             **({"_send_only_chat": True} if send_only_chat else {}),
             **({"_workspace_only": True} if workspace_only else {}),
             **({"_manager_terminal": True} if manager_terminal else {}),
+            **({"_auto_panels": True} if auto_panels else {}),
+            **(
+                {"_single_lifetime_terminal": False}
+                if not single_lifetime_terminal
+                else {}
+            ),
+            **({"_grant_seconds": grant_seconds} if grant_seconds is not None else {}),
+            **({"_live_operations": True} if attached and manager_settings else {}),
             **(
                 {"_resident": self._resident_lease}
                 if self._resident_lease is not None
@@ -1294,7 +1320,7 @@ class OriginalPairTransport:
         if type(attempt) is possession._BeforeMountAttempt and attempt.chat:
             profile = state._selected_session
             if (
-                self._resident_lease is None
+                (self._resident_lease is None and self._attached_scope is None)
                 or profile is None
                 or profile is not self._selected
                 or self._selected_project is None
@@ -1463,7 +1489,10 @@ class OriginalPairTransport:
             type(scope) is _Scope
             and self._resident_lease is None
             and scope.owner is self._owner
-            and type(scope.owner) is guest.GuestOwnerProof
+            and (
+                type(scope.owner) is guest.GuestOwnerProof
+                or owners._is_attached(scope.owner)
+            )
         ):
             return
         if (
@@ -1896,7 +1925,10 @@ class OriginalPairTransport:
         scope = self._relay_scope(self._listening._scope)
         proof = attempt.admission.proof
         if (
-            type(scope) is not bindings._ResidentLease
+            (
+                type(scope) is not bindings._ResidentLease
+                and not (type(scope) is _Scope and owners._is_attached(scope.owner))
+            )
             or registration is None
             or registration[0] is not coordinator._manager
             or getattr(exchange, "identity", None) is not attempt.exchange
@@ -1991,6 +2023,9 @@ class OriginalPairTransport:
                     profile.directory,
                     profile.session,
                     (proof.cookie.partition("=")[2], password, auth[6:]),
+                    expected_version=getattr(
+                        ident, "version", conversation.NATIVE_VERSION
+                    ),
                 )
                 if result is not None and self._native_send_review is not None:
                     evidence = self._observe_native_turn(

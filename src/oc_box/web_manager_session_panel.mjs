@@ -40,7 +40,8 @@ export function prepareSessionTreeInspection(window, readKey, currentDocument) {
 
 export function prepareSessionBackup(window, readKey, currentDocument, actionsMount) {
   const archiveOrigin = actionsMount?.dataset?.archiveResult;
-  if (!archiveOrigin) return null;
+  const liveOperations = actionsMount?.dataset?.liveOperations === "true";
+  if (!archiveOrigin && !liveOperations) return null;
   let active = null;
   let closed = false;
   function discard(view) {
@@ -62,7 +63,7 @@ export function prepareSessionBackup(window, readKey, currentDocument, actionsMo
       try {
         const panels = view.panels = await mountWorkspaceProposals(
           mount, window, readKey(), currentSelection, originalDocument,
-          Object.freeze({catalog, index, archiveOrigin}),
+          Object.freeze({catalog, index, archiveOrigin, liveOperations}),
         );
         if (!currentSelection()) throw unavailable();
         // The result belongs to this document, outside the replaceable read view.
@@ -136,7 +137,7 @@ async function prepareReview(window, readKey, currentDocument, tree) {
         word[0] = 105; // Only the read-only Inspect opcode.
         word[1] = choice.index;
       } else if (proposal) {
-        word[0] = choice.archived ? 117 : 97;
+        word[0] = choice.deleteTree ? 100 : choice.archived ? 117 : 97;
         word[1] = choice.index;
       } else window.crypto.getRandomValues(word);
       const proof = new Uint8Array(await subtle.sign("HMAC", key, input(stage, catalog, word)));
@@ -206,19 +207,23 @@ export function checkedSessions(raw) {
   const paged = raw && Object.hasOwn(raw, "page");
   const offered = raw && Object.hasOwn(raw, "archiveReview");
   const inspect = raw && Object.hasOwn(raw, "treeReview");
+  const deletable = raw && Object.hasOwn(raw, "deleteReview");
   const backup = raw && Object.hasOwn(raw, "sessionBackupReview");
   const [entries, position, ...rest] = fields(raw, "sessions",
     ...(paged ? ["page", "total", "view"] : ["hasEarlier"]),
     ...(offered ? ["archiveReview"] : []), ...(inspect ? ["treeReview"] : []),
+    ...(deletable ? ["deleteReview"] : []),
     ...(backup ? ["sessionBackupReview"] : []));
   const [total, view] = paged ? rest : [];
   const hasEarlier = !paged && position;
   const review = offered ? rest[paged ? 2 : 0] : undefined;
   const treeReview = inspect ? own(raw, "treeReview") : undefined;
+  const deleteReview = deletable ? own(raw, "deleteReview") : undefined;
   const sessionBackupReview = backup ? own(raw, "sessionBackupReview") : undefined;
   const word = value => typeof value === "string" && word32.exec(value)?.[0] === value;
   if (offered && (!word(review) || (paged && review !== view))) throw unavailable();
   if (inspect && (!paged || !word(treeReview) || treeReview !== view)) throw unavailable();
+  if (deletable && (!paged || !word(deleteReview) || deleteReview !== view)) throw unavailable();
   if (backup && (!paged || !word(sessionBackupReview) || sessionBackupReview !== view)) throw unavailable();
   if (!Array.isArray(entries) || Object.getPrototypeOf(entries) !== Array.prototype ||
       entries.length > limit || Reflect.ownKeys(entries).length !== entries.length + 1) throw new TypeError();
@@ -226,7 +231,7 @@ export function checkedSessions(raw) {
     if (!word(view) || !Number.isSafeInteger(total) || total < 0 || total > totalLimit ||
         !Number.isSafeInteger(position) || position < 0 || position * limit >= Math.max(1, total) ||
         entries.length !== Math.min(limit, total - position * limit) ||
-        ((offered || inspect || backup) && entries.length === 0)) throw new TypeError();
+        ((offered || inspect || deletable || backup) && entries.length === 0)) throw new TypeError();
   } else if (typeof hasEarlier !== "boolean" || (entries.length === limit && !hasEarlier)) {
     throw new TypeError();
   }
@@ -246,7 +251,8 @@ export function checkedSessions(raw) {
   });
   const page = paged ? { position, total, view } : null;
   return { rows, page, hasEarlier, ...(offered ? { archiveReview: review } : {}),
-    ...(inspect ? { treeReview } : {}), ...(backup ? { sessionBackupReview } : {}) };
+    ...(inspect ? { treeReview } : {}), ...(deletable ? { deleteReview } : {}),
+    ...(backup ? { sessionBackupReview } : {}) };
 }
 
 // One paired reader owns these display IDs. Its local lifetime starts before
@@ -299,12 +305,13 @@ export function createSessionFavorites(window, currentDocument) {
 export function renderSessions(document, raw, {
   actions, inspectTree, openBackup, visible, treeVisible, onTreeCancel, onBackupCancel, navigate, favorites, favoritesVisible,
 } = {}) {
-  const { rows, page, hasEarlier, archiveReview, treeReview, sessionBackupReview } = checkedSessions(raw);
+  const { rows, page, hasEarlier, archiveReview, treeReview, deleteReview, sessionBackupReview } = checkedSessions(raw);
   const panel = document.createElement("section");
   const offersArchive = Boolean(archiveReview && actions && visible);
+  const offersDelete = Boolean(deleteReview && actions && visible);
   const offersTree = Boolean(treeReview && inspectTree && treeVisible && onTreeCancel);
   const offersBackup = Boolean(sessionBackupReview && openBackup && visible && onBackupCancel);
-  const offersReview = offersArchive || offersTree || offersBackup;
+  const offersReview = offersArchive || offersDelete || offersTree || offersBackup;
   const offersFavorites = Boolean(page && favoritesVisible && favorites?.available());
   const actionNotice = document.createElement("p");
   actionNotice.setAttribute("role", "status");
@@ -450,6 +457,7 @@ export function renderSessions(document, raw, {
           action(archived ? "Review unarchive" : "Review archive",
             event => { void act(event, { index, archived }, row); });
         }
+        if (offersDelete) action("Review delete", event => { void act(event, { index, deleteTree: true }, row); });
         if (offersTree) action("Inspect tree", event => { void inspect(event, index, row); });
         if (offersBackup) action("Select for backup", event => { void selectBackup(event, index, row, values[1]); });
         row.append(cell);

@@ -684,7 +684,6 @@ def _head(
         )
     if (
         terminal_enabled
-        and workspace_only
         and site.role is ports.Role.MANAGER
         and start == b"POST " + terminal_wire.CHALLENGE_PATH + b" HTTP/1.1"
     ):
@@ -1050,7 +1049,7 @@ def _exchange(
         terminal_broker is not None
         and site.role is ports.Role.MANAGER
         and manager_page is not None
-        and manager_page.workspace_only
+        and (manager_page.workspace_only or manager_page.live_terminal)
         and manager_page.terminal_assets is not None
     )
     if terminal_enabled and head.partition(b"\r\n")[0] == terminal_wire._START:

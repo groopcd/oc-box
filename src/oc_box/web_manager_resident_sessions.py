@@ -13,6 +13,7 @@ from weakref import WeakKeyDictionary
 
 if __package__:
     from . import tui_sessions, web_guest_duplex_exec as duplex, web_history
+    from . import web_manager_owner as owners
     from . import (
         web_studio_guest_binding as bindings,
         web_studio_guest_gateway as gateways,
@@ -25,6 +26,7 @@ else:
     import tui_sessions
     import web_guest_duplex_exec as duplex
     import web_history
+    import web_manager_owner as owners
     import web_studio_compat
     import web_studio_guest_binding as bindings
     import web_studio_guest_gateway as gateways
@@ -139,11 +141,37 @@ def _paired_type():
     return OriginalPairTransport
 
 
+def _is_paired_binding(binding):
+    return type(binding) is bindings._ResidentLease or (
+        binding is not None and owners._is_attached(getattr(binding, "owner", None))
+    )
+
+
 def _source_binding(source):
     if type(source) is gateways._ManagedGateway:
         return source.binding
     if type(source) is _paired_type():
-        lease, coord = source._resident_lease, source._coordinator
+        coord = source._coordinator
+        if owners._is_attached(source._owner):
+            scope = source._attached_scope
+            if (
+                scope is not None
+                and scope.owner is source._owner
+                and scope.identity is source._owner.identity
+                and web_studio_compat.is_supported_studio_version(
+                    scope.identity.version
+                )
+                and coord is not None
+                and coord._listening is source._listening
+                and coord._listening._scope is scope.identity
+                and coord._listening.prelisten is source._pair
+                and coord._started
+                and coord._owns()
+                and coord._live()
+            ):
+                return scope
+            return None
+        lease = source._resident_lease
         if (
             type(lease) is bindings._ResidentLease
             and lease.gateway is source
@@ -302,6 +330,10 @@ class _SessionPeer:
     def _exchange(self, wire, *, limit=4096, patch=False, before_send=None, raw=False):
         tunnel = self._tunnel
         self._require()
+        if getattr(tunnel, "ready", True) is False:
+            tunnel.open()
+            while not tunnel.ready:
+                self._step()
         if self._events_started or (
             self._observer_reads is not None
             and (patch or wire not in self._observer_reads)
@@ -442,7 +474,7 @@ class _SessionPeer:
 
 @contextmanager
 def _borrow(gateway, binding, session_id, *, deadline, live, use=None):
-    if type(binding) is bindings._ResidentLease:
+    if _is_paired_binding(binding):
         with _borrow_paired(
             gateway, binding, session_id, deadline=deadline, live=live, use=use
         ) as borrowed:
@@ -543,7 +575,12 @@ def _borrow_paired(
             and _source_binding(source) is lease
             and live()
             and (
-                _foreground(source) and owner._control_withheld()
+                _foreground(source)
+                and (
+                    owner._in_original_scope()
+                    if owners._is_attached(owner)
+                    else owner._control_withheld()
+                )
                 if use is None
                 else coord._worker_current(source._pair.manager, use)
             )
@@ -569,7 +606,15 @@ def _borrow_paired(
         tunnel = counted.process.start(
             lease, deadline=deadline, current=current, running=running
         )
-        directory = web_history._directory(owner.custody._scope.workdir)
+        if owners._is_attached(owner):
+            duplex._observe_native(tunnel, lease, running, deadline)
+            if not current(deadline):
+                raise _TargetError()
+        directory = web_history._directory(
+            owner.workdir
+            if owners._is_attached(owner)
+            else owner.custody._scope.workdir
+        )
         yield (
             _SessionPeer(
                 tunnel,
@@ -609,10 +654,14 @@ def paired_catalog(
     The non-page legacy composition deliberately requests its original recent
     shape; this is never a fallback for an incomplete browser catalog.
     """
-    source = owner._producer._reviewed_gateway
+    source = (
+        owner._reviewed_gateway
+        if owners._is_attached(owner)
+        else owner._producer._reviewed_gateway
+    )
     lease = _source_binding(source)
     if (
-        type(lease) is not bindings._ResidentLease
+        not _is_paired_binding(lease)
         or lease.owner is not owner
         or lease.identity is not identity
         or source._coordinator is not coordinator
@@ -754,17 +803,14 @@ def review_target(
         if (
             binding is None
             or (
-                type(binding) is bindings._ResidentLease
+                _is_paired_binding(binding)
                 and (
                     type(choice) is not _CatalogChoice
                     or choice.identity is not binding.identity
                     or choice.session_id != session_id
                 )
             )
-            or (
-                type(binding) is not bindings._ResidentLease
-                and not _held(gateway, binding)
-            )
+            or (not _is_paired_binding(binding) and not _held(gateway, binding))
         ):
             return None
         directory, snapshot = _probe(

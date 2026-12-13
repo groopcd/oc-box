@@ -93,6 +93,7 @@ class _Page:
     send_only_chat: bool = False
     workspace_only: bool = False
     terminal_assets: MappingProxyType | None = None
+    live_terminal: bool = False
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -119,6 +120,9 @@ def load(
     workspace_only=False,
     archive_result=None,
     terminal=False,
+    auto_panels=False,
+    single_lifetime_terminal=True,
+    live_operations=False,
 ):
     """Read only fixed trusted installation assets, before accepting requests.
 
@@ -138,11 +142,14 @@ def load(
         or type(send_only_chat) is not bool
         or type(workspace_only) is not bool
         or type(terminal) is not bool
-        or (terminal and not workspace_only)
+        or type(auto_panels) is not bool
+        or type(single_lifetime_terminal) is not bool
+        or type(live_operations) is not bool
+        or (terminal and not (workspace_only or auto_panels))
         or (read_only_chat and send_only_chat)
         or ((read_only_chat or send_only_chat) and not chat)
         or (read_only_chat and settings)
-        or (workspace_only != (send_only_chat and settings))
+        or (not auto_panels and workspace_only != (send_only_chat and settings))
         or (chat and selected is None)
         or left is None
         or right is None
@@ -228,11 +235,13 @@ def load(
         if chat
         else b""
     )
+    live_ops_attr = b' data-live-operations="true"' if live_operations else b""
     workspace_actions = (
         b""
         if read_only_chat or (send_only_chat and not workspace_only)
         else b'<div id="studio-workspace-actions" hidden'
         + result_attribute
+        + live_ops_attr
         + b"></div>"
     )
     mode_label = b""
@@ -254,11 +263,29 @@ def load(
             b"Agent/model changes, Settings, Terminal, and session or workspace "
             b"actions are unavailable here.</p>"
         )
+    approval_tag = (
+        b'<button id="studio-approval-check" type="button" data-auto-panels="true" hidden>'
+        b"Show approved panels</button>"
+        if auto_panels
+        else b'<button id="studio-approval-check" type="button" hidden>'
+        b"Show approved panels</button>"
+    )
+    terminal_tag = (
+        b'<div id="studio-terminal" hidden'
+        + (b' data-reattach="true"' if not single_lifetime_terminal else b"")
+        + b"></div>"
+        if terminal
+        else b""
+    )
     return _Page(
         reply(
             _HTML.replace(b":native:", native)
             .replace(b":mode:", mode_label)
             .replace(b":chat:", chat_html)
+            .replace(
+                b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>',
+                approval_tag,
+            )
             .replace(b":workspace-actions:", workspace_actions)
             .replace(
                 b":settings:",
@@ -266,7 +293,7 @@ def load(
             )
             .replace(
                 b":terminal:",
-                b'<div id="studio-terminal" hidden></div>' if terminal else b"",
+                terminal_tag,
             ),
             b"text/html; charset=utf-8",
             policy=manager_policy,
@@ -294,4 +321,5 @@ def load(
         )
         if terminal
         else None,
+        terminal and auto_panels,
     )

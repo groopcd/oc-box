@@ -24,10 +24,16 @@ else:
     from web_studio_guest_resident_producer import HeldResidentOwner
 
 
-_CODES = {
+_RESIDENT_CODES = {
     ord("b"): Operation.WORKSPACE_BACKUP,
     ord("i"): Operation.WORKSPACE_INSPECT,
     ord("r"): Operation.WORKSPACE_RESTORE,
+}
+_CODES = {
+    **_RESIDENT_CODES,
+    ord("n"): Operation.SESSION_INSPECT,
+    ord("t"): Operation.SESSION_RESTORE,
+    ord("p"): Operation.WORKSPACE_PURGE,
 }
 _RESULTS = {
     State.COMPLETED: b"s",
@@ -100,7 +106,7 @@ def review_arm(launch, terminal, grant, *, held):
     if answer not in (b"ENABLE WORKSPACE\n", b"ENABLE WORKSPACE\r\n") or cancelled():
         return None
     return actions.WorkspaceActions(
-        launch, grant, approved_operations=frozenset(_CODES.values())
+        launch, grant, approved_operations=frozenset(_RESIDENT_CODES.values())
     )
 
 
@@ -271,9 +277,14 @@ class WorkspaceProposals:
                     return
                 operation = Operation.SESSION_BACKUP
             else:
-                if word[0] not in _CODES or any(word[1:]) or parts:
+                codes = (
+                    _CODES
+                    if getattr(self._actions, "_live_execution", False)
+                    else _RESIDENT_CODES
+                )
+                if word[0] not in codes or any(word[1:]) or parts:
                     return
-                operation = _CODES[word[0]]
+                operation = codes[word[0]]
             audience = (
                 actions._ArchiveResultAudience(self._actions._scope, token, operation)
                 if operation in actions._WRITERS
@@ -358,7 +369,9 @@ class WorkspaceProposals:
                 return
             if not proposal.ready:
                 return
-            if proposal.operation in actions._WRITERS:
+            if proposal.operation in actions._WRITERS and not getattr(
+                self._actions, "_live_execution", False
+            ):
                 if receiver is not None and receiver.waiting(proposal.audience):
                     return  # Keep the owner while this short proof can still settle.
                 if receiver is None or not receiver.proof_current(
@@ -396,11 +409,17 @@ class WorkspaceProposals:
                     and status.audience is proposal.audience
                 ):
                     handoff, result = status, b"a"
+                elif (
+                    getattr(self._actions, "_live_execution", False)
+                    and type(status).__name__ == "PendingOwnedBackup"
+                ):
+                    handoff, result = status, b"a"
                 elif type(status) is Status:
                     result = _RESULTS.get(status.state, b"u")
                     if (
                         result == b"s"
                         and proposal.operation is not Operation.WORKSPACE_INSPECT
+                        and not getattr(self._actions, "_live_execution", False)
                     ):
                         result = b"u"
         except Exception:

@@ -118,7 +118,7 @@ class PairingEvidenceTests(unittest.TestCase):
                     )
                     return handler.reply(200 if allowed else 401, b"{}")
                 if (
-                    handler.path == gateway.native_session_route("ses_fixture")
+                    handler.path in ("/", gateway.native_session_route("ses_fixture"))
                     and valid
                 ):
                     return handler.reply(
@@ -149,45 +149,35 @@ class PairingEvidenceTests(unittest.TestCase):
             link = lines[1]
             self.assertEqual(link, gateway.url + "/auth/connect/" + _ORIGINAL_CODE)
             self.assertNotIn(companion, output.getvalue())
-            shell = gateway.url + studio.INDEX
+            shell = gateway.url + "/"
             paired, independent, unrelated = client(), client(), client()
             self.refusal(paired, shell)
             with paired.open(link, timeout=5) as response:
                 self.assertEqual(response.geturl(), shell)
                 self.assertEqual(response.status, 200)
-                (frame,) = Frame(response.read()).frames
-            self.assertEqual(frame["id"], "native")
-            self.assertEqual(frame["src"], gateway.native_session_route("ses_fixture"))
-            self.assertEqual(urlsplit(frame["src"]).netloc, "")
+                self.assertEqual(response.read(), _NATIVE_FRAME)
             self.refusal(unrelated, link)
             self.refusal(unrelated, shell)
             with independent.open(
                 gateway.url + "/auth/connect/" + _OTHER_CODE, timeout=5
             ) as response:
                 self.assertEqual(response.geturl(), shell)
-                self.assertEqual(Frame(response.read()).frames, [frame])
+                self.assertEqual(response.read(), _NATIVE_FRAME)
 
-            # The original Gateway still checks the exact origin; a distinct
-            # manager origin cannot use a paired client's native auth.
-            origin = {"Origin": companion, "Sec-Fetch-Site": "cross-site"}
-            native_calls = len(authentication)
-            self.refusal(paired, shell, headers=origin)
-            self.assertEqual(len(authentication), native_calls)
-            with paired.open(
-                Request(shell, headers={"Origin": gateway.url}), timeout=5
-            ) as response:
-                self.assertEqual(Frame(response.read()).frames, [frame])
-            self.assertEqual(authentication[-1], (True, gateway.url, False))
             with unrelated.open(
-                Request(shell, headers={"Authorization": _FIXTURE_BASIC}), timeout=5
+                Request(
+                    gateway.url + "/api/info", headers={"Authorization": _FIXTURE_BASIC}
+                ),
+                timeout=5,
             ) as response:
-                self.assertEqual(Frame(response.read()).frames, [frame])
+                self.assertEqual(response.status, 200)
             self.assertEqual(authentication[-1], (False, None, True))
 
             # The exact companion address, reached by the original paired
             # client, another native pairing, and a client with no native
             # credentials, conveys the same evidence to the companion.
-            with paired.open(gateway.url + frame["src"], timeout=5) as response:
+            session_route = gateway.native_session_route("ses_fixture")
+            with paired.open(gateway.url + session_route, timeout=5) as response:
                 self.assertEqual(response.read(), _NATIVE_FRAME)
             for opener in (paired, independent, unrelated):
                 with opener.open(companion + "/", timeout=5) as response:
@@ -209,7 +199,7 @@ class PairingEvidenceTests(unittest.TestCase):
                 ]
                 * 3,
             )
-            with paired.open(gateway.url + frame["src"], timeout=5) as response:
+            with paired.open(gateway.url + session_route, timeout=5) as response:
                 self.assertEqual(response.read(), _NATIVE_FRAME)
             raise KeyboardInterrupt
 

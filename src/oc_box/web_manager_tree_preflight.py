@@ -293,18 +293,24 @@ def inspect_tree(source, choice, *, confirm_local, current_choice, deadline):
         )
         binding = resident._source_binding(source)
         _require(
-            type(binding) is resident.bindings._ResidentLease
+            resident._is_paired_binding(binding)
             and binding.identity is choice.identity
             and source.mint_retired
         )
         chat = source._selected
-        directory = web_history._directory(binding.owner.custody._scope.workdir)
-        _require(
-            type(chat) is SelectedSession
-            and directory == chat.directory
-            and chat.session != choice.session_id
-            and source._selected_project == choice.project[0]
+        attached = resident.owners._is_attached(binding.owner)
+        directory = web_history._directory(
+            binding.owner.workdir if attached else binding.owner.custody._scope.workdir
         )
+        if attached and chat is None:
+            pass
+        else:
+            _require(
+                type(chat) is SelectedSession
+                and directory == chat.directory
+                and chat.session != choice.session_id
+                and source._selected_project == choice.project[0]
+            )
         deadline = min(deadline, monotonic() + resident._REVIEW_SECONDS)
         lost = False
 

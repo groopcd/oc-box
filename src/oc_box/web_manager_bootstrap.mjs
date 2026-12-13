@@ -43,7 +43,7 @@ function once(target, name, accept, signal) {
   });
 }
 
-function offerApprovedPanels(view, currentPage, settingsView, onApproved) {
+function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false) {
   function retire() {
     onApproved = null;
     view.destroy();
@@ -54,13 +54,14 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved) {
     approval.hidden = tabs.hidden = status.hidden = true;
   }
   window.addEventListener("pagehide", retire, { once: true });
-  approval.addEventListener("click", async event => {
-    if (!event.isTrusted || approval.hidden || approval.disabled || !currentPage()) return;
+  async function discover() {
+    if (approval.disabled || !currentPage()) return;
     approval.disabled = true;
     try {
       const panels = await view.checkApproval();
       if (!currentPage()) return;
       if (!panels) {
+        approval.hidden = false;
         launch.textContent = "No approved panels are available yet. Check the launcher terminal before trying again.";
         return;
       }
@@ -87,7 +88,7 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved) {
       tabs.hidden = status.hidden = false;
       approval.hidden = true;
       launch.textContent = "Approved workspace reads are available.";
-      // This separate, signed check is attempted only from this gesture.
+      // This separate, signed check is attempted only from this gesture or auto-activation.
       // Failure cannot reveal Settings or disturb the approved read panels.
       if (settingsView && await settingsView.checkAvailability() && currentPage()) {
         const button = document.createElement("button");
@@ -103,8 +104,16 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved) {
       }
     } catch { retire(); }
     finally { approval.disabled = false; }
+  }
+  approval.addEventListener("click", event => {
+    if (!event.isTrusted || approval.hidden || approval.disabled || !currentPage()) return;
+    void discover();
   });
-  approval.hidden = false;
+  if (autoActivate) {
+    void discover();
+  } else {
+    approval.hidden = false;
+  }
 }
 
 const turnNotices = Object.freeze({
@@ -520,10 +529,11 @@ async function enroll() {
     // The Settings asset is never admitted after the invitation is spent.
     const settings = settingsMount ? await import("./web_manager_settings_panel.mjs") : null;
     if (settings) current();
+    const autoPanels = approval.dataset.autoPanels === "true";
     const terminal = terminalMount ? await import("./web_manager_terminal_panel.mjs") : null;
     if (terminal) {
       current();
-      if (!sendOnly || readOnly || !settingsMount || !chatChoice) throw new TypeError();
+      if ((!sendOnly && !autoPanels) || readOnly || !settingsMount || !chatChoice) throw new TypeError();
     }
     const seed = crypto.getRandomValues(new Uint8Array(32));
     let key, body;
@@ -607,10 +617,12 @@ async function enroll() {
       frame.remove();
       if (!approvalRequired) offerChat(chatModules, chatKey, session, nativeOrigin, currentPage);
     }
-    launch.textContent = "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
+    launch.textContent = autoPanels
+      ? "Studio workspace verified. Loading panels…"
+      : "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
     offerApprovedPanels(view, currentPage, settingsView, approvalRequired
       ? () => offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly)
-      : null);
+      : null, autoPanels);
   } finally {
     if (!proofSent) {
       view?.destroy();

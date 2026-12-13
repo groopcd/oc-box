@@ -1,0 +1,1312 @@
+"""Direct live Studio attachment and owning session launcher for `oc-box web`.
+
+Binds Studio's dual-origin manager + native browser transport directly onto a
+live V2 workspace reached either via `workspace_service._attach_control`
+(`owning=False`, holding a counted client lease like `oc-box tui`) or via an
+active `workspace_service.Owner` (`owning=True`, started by `oc-box web` for a
+stopped or new workspace).
+
+Preserves Studio's dual-origin loopback isolation, one-use fragment invite,
+non-extractable HMAC-SHA256 subkeys, commit-and-reveal iframe pairing, and
+host-side authority for destructive/secret operations, while keeping
+stopped-only mutations (`WORKSPACE_BACKUP` while attached, `WORKSPACE_PURGE`)
+honestly refused.
+"""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import subprocess
+import sys
+import termios
+from threading import Event, Lock, current_thread, main_thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+from urllib.parse import quote, urlparse
+
+if __package__:
+    from . import (
+        backups,
+        opencode_compat,
+        session_backups,
+        session_terminal,
+        studio_init_offer,
+        tui_operations,
+        tui_sessions,
+        tui_storage,
+        web_guest_worker_drain as workers,
+        web_manager_access as access,
+        web_manager_archive_receiver as archive_receiver,
+        web_manager_document_reads as document_reads,
+        web_manager_foreground as foreground,
+        web_manager_foreground_settings as settings_driver,
+        web_manager_native_pair as pairing,
+        web_manager_operations as operations,
+        web_manager_owner as owners,
+        web_manager_possession as possession,
+        web_manager_reservations as ports,
+        web_manager_resident_sessions as resident_sessions,
+        web_manager_settings as manager_settings,
+        web_manager_terminal as manager_terminal,
+        web_manager_terminal_browser as terminal_wire,
+        web_manager_terminal_frames as terminal_frames,
+        web_manager_terminal_stream as terminal_stream,
+        web_manager_workspace_actions as workspace_actions,
+        web_manager_workspace_proposals as workspace_proposals,
+        web_named_protocol,
+        web_studio_compat as compat,
+        web_studio_guest_owner as guest,
+        workspace_control,
+        workspace_preferences,
+        workspace_service,
+    )
+    from .web_manager_access import Capability
+    from .web_manager_operations import Operation, State, Status
+    from .web_manager_stock_session import valid_session
+else:
+    import backups
+    import opencode_compat
+    import session_backups
+    import session_terminal
+    import studio_init_offer
+    import tui_operations
+    import tui_sessions
+    import tui_storage
+    import web_guest_worker_drain as workers
+    import web_manager_access as access
+    import web_manager_archive_receiver as archive_receiver
+    import web_manager_document_reads as document_reads
+    import web_manager_foreground as foreground
+    import web_manager_foreground_settings as settings_driver
+    import web_manager_native_pair as pairing
+    import web_manager_operations as operations
+    import web_manager_owner as owners
+    import web_manager_possession as possession
+    import web_manager_reservations as ports
+    import web_manager_resident_sessions as resident_sessions
+    import web_manager_settings as manager_settings
+    import web_manager_terminal as manager_terminal
+    import web_manager_terminal_browser as terminal_wire
+    import web_manager_terminal_frames as terminal_frames
+    import web_manager_terminal_stream as terminal_stream
+    import web_manager_workspace_actions as workspace_actions
+    import web_manager_workspace_proposals as workspace_proposals
+    import web_named_protocol
+    import web_studio_compat as compat
+    import web_studio_guest_owner as guest
+    import workspace_control
+    import workspace_preferences
+    import workspace_service
+    from web_manager_access import Capability
+    from web_manager_operations import Operation, State, Status
+    from web_manager_stock_session import valid_session
+
+
+LIVE_GRANT_SECONDS = 12 * 3600
+_CHALLENGE_SECONDS = 30
+_SLICE = 0.05
+_POLL_GONE = (
+    select.POLLERR | select.POLLHUP | select.POLLNVAL | getattr(select, "POLLRDHUP", 0)
+)
+_TERMINAL_CHALLENGE_DOMAIN = b"oc-box/studio-manager/terminal-challenge/v1\0"
+_TERMINAL_DOMAIN = b"oc-box/studio-manager/terminal-selection/v1\0"
+_DESKTOP_ENV_KEYS = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+)
+_LIVE_CAPABILITIES = frozenset(
+    {
+        Capability.STATUS,
+        Capability.SESSIONS,
+        Capability.LOGS,
+        Capability.STORAGE,
+        Capability.STORAGE_MEASURE,
+    }
+)
+
+
+class AttachedStudioError(ValueError):
+    """Fixed-category live Studio error without leaking credentials."""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingOwnedBackup:
+    """Approved stopped-only workspace backup deferred until owner shutdown."""
+
+    output: str
+    portable: bool
+    workspace_id: str
+    project: str
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _AttachedReady:
+    identity: guest.GuestOwnerIdentity
+    password: str
+
+
+class _AttachedOwnerHandle:
+    """Thin handle matching the owner attributes expected by Studio modules."""
+
+    def __init__(self, box, path, data, connection, guest_proof, *, owner=None):
+        self.box = box
+        self.path = path
+        self.data = data
+        self.connection = connection
+        self._guest_proof = guest_proof
+        self._live_owner = owner
+        self._attached_studio = True
+
+
+def _probe_live_info(box, data, connection):
+    """Authenticate GET /api/info on the live workspace service."""
+    info = workspace_service.api(box, data, connection, "GET", "/api/info")
+    if not isinstance(info, dict):
+        raise AttachedStudioError("Live OpenCode service returned invalid info.")
+    pid = info.get("pid")
+    version = info.get("version")
+    if (
+        type(pid) is not int
+        or not 0 < pid <= 2**31 - 1
+        or not isinstance(version, str)
+        or version != connection.get("version")
+    ):
+        raise AttachedStudioError("Live OpenCode service identity did not match.")
+    return pid, version
+
+
+class AttachedStudioOwner:
+    """Host-held binding to a live V2 workspace owner or attached client lease.
+
+    When ``owning=False``, this holds a counted client lease on an existing
+    running owner's Unix socket (never acquiring ``workspace_lock``, never
+    unlocking the vault, and never stopping the container). When ``owning=True``,
+    it runs inside an active ``workspace_service.Owner`` launched by ``oc-box web``.
+    """
+
+    def __init__(
+        self,
+        box,
+        path,
+        data,
+        connection,
+        *,
+        owning=False,
+        engine_env=None,
+        owner=None,
+        control_socket=None,
+    ):
+        if type(owning) is not bool:
+            raise AttachedStudioError("Invalid Studio ownership mode.")
+        if not isinstance(path, Path) or not isinstance(data, dict):
+            raise AttachedStudioError("Invalid workspace registration.")
+        workspace_id = data.get("id")
+        container = data.get("container")
+        if (
+            not web_named_protocol._match(web_named_protocol._HEX32, workspace_id)
+            or not web_named_protocol._match(web_named_protocol._NAME, container)
+            or data.get("version") != 2
+        ):
+            raise AttachedStudioError(
+                "Studio requires a registered OpenCode 2.x workspace."
+            )
+        try:
+            workspace_service.validate_endpoint(connection)
+        except Exception as exc:
+            raise AttachedStudioError(
+                "Live workspace service endpoint is invalid."
+            ) from exc
+        version = connection.get("version")
+        if (
+            not isinstance(version, str)
+            or opencode_compat.major(version) != 2
+            or not compat.is_supported_studio_version(version)
+        ):
+            raise AttachedStudioError(
+                "'oc-box web' requires a supported OpenCode 2.x workspace release."
+            )
+        if connection.get("workspace") != workspace_id:
+            raise AttachedStudioError("Live service does not match this workspace.")
+        env = (
+            dict(engine_env)
+            if engine_env is not None
+            else dict(box.maintenance_host_env())
+        )
+        container_target = connection.get("_runtime_container") or container
+        try:
+            container_id, started_at = web_named_protocol._running_instance(
+                box, data, container_target, env=env
+            )
+        except Exception as exc:
+            raise AttachedStudioError(
+                "Workspace container is not running or failed validation."
+            ) from exc
+        native_pid, live_version = _probe_live_info(box, data, connection)
+        generation = secrets.token_hex(16)
+        identity = guest.GuestOwnerIdentity(
+            workspace_id,
+            generation,
+            container_id,
+            started_at,
+            connection["url"],
+            native_pid,
+            live_version,
+        )
+        self.data = dict(data)
+        self.owning = owning
+        self.stop_token = workspace_control.observe(path)
+        self._connection = dict(connection)
+        self._engine_env = env
+        self._foreground = current_thread()
+        self._identity = identity
+        self._ready = _AttachedReady(identity, connection["password"])
+        self._control_socket = control_socket
+        self._live_owner = owner
+        self._retired = False
+        self._gateway_claimed = False
+        self._reviewed_gateway = None
+        self._lock = Lock()
+        self.owner = _AttachedOwnerHandle(
+            box, path, self.data, self._connection, self, owner=owner
+        )
+
+    @property
+    def identity(self):
+        return self._identity
+
+    @property
+    def ready(self):
+        return self._ready
+
+    @property
+    def workdir(self):
+        return self.owner.box.container_project(self.data)
+
+    def pinned_data(self):
+        return {**self.data, "container": self._identity.container_id}
+
+    def close(self):
+        self._retired = True
+
+    def _socket_alive(self):
+        stream = self._control_socket
+        if stream is None:
+            return True
+        try:
+            fd = stream.fileno()
+            if fd < 0:
+                return False
+            poller = select.poll()
+            poller.register(fd, _POLL_GONE)
+            return not poller.poll(0)
+        except (OSError, ValueError):
+            return False
+
+    def _owner_alive(self):
+        live = self._live_owner
+        if live is None:
+            return True
+        child = getattr(live, "child", None)
+        if child is not None and child.poll() is not None:
+            return False
+        if getattr(live, "closing", False):
+            return False
+        return True
+
+    def _in_original_scope(self):
+        if self._retired:
+            return False
+        if not self._socket_alive() or not self._owner_alive():
+            self._retired = True
+            return False
+        return True
+
+    def current(self, *, deadline=None):
+        if deadline is not None and monotonic() >= deadline:
+            return None
+        if not self._in_original_scope():
+            return None
+        return self._identity
+
+    def claim_gateway(self, identity):
+        with self._lock:
+            if (
+                self._gateway_claimed
+                or identity is not self._identity
+                or not self._in_original_scope()
+            ):
+                return False
+            self._gateway_claimed = True
+            return True
+
+    def api_request(self, method, target, value=None):
+        if not self._in_original_scope():
+            raise AttachedStudioError("Live workspace service is no longer available.")
+        return workspace_service.api(
+            self.owner.box,
+            self.pinned_data(),
+            self._connection,
+            method,
+            target,
+            value,
+        )
+
+    def session_catalog(self):
+        return tui_sessions.SessionCatalog(
+            self.api_request,
+            "workspace",
+            self.data["id"],
+            ownership=self._in_original_scope,
+        )
+
+    def resolve_session(self, requested=None):
+        """Resolve explicit --session, active owner session, or latest root."""
+        if requested is not None:
+            if not valid_session(requested):
+                raise AttachedStudioError(f"Invalid session ID: {requested}")
+            try:
+                detail = self.api_request("GET", "/api/session/" + requested)
+            except Exception as exc:
+                raise AttachedStudioError(
+                    f"Session {requested} was not found in this workspace."
+                ) from exc
+            if (
+                not isinstance(detail, dict)
+                or detail.get("id") != requested
+                or detail.get("parentID")
+            ):
+                raise AttachedStudioError(
+                    f"Session {requested} is not an active root session in this workspace."
+                )
+            return requested
+
+        candidate = self._connection.get("session")
+        if isinstance(candidate, str) and valid_session(candidate):
+            try:
+                detail = self.api_request("GET", "/api/session/" + candidate)
+                if (
+                    isinstance(detail, dict)
+                    and detail.get("id") == candidate
+                    and not detail.get("parentID")
+                ):
+                    return candidate
+            except Exception:
+                pass
+
+        try:
+            query = "/api/session?roots=true&limit=20&directory=" + quote(
+                self.workdir, safe=""
+            )
+            payload = self.api_request("GET", query)
+            rows = (
+                payload.get("data", [])
+                if isinstance(payload, dict)
+                else payload
+                if isinstance(payload, list)
+                else []
+            )
+            roots = [
+                row
+                for row in rows
+                if isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and valid_session(row["id"])
+                and not row.get("parentID")
+            ]
+            if roots:
+                active = [
+                    row
+                    for row in roots
+                    if not isinstance(row.get("time"), dict)
+                    or not row["time"].get("archived")
+                ]
+                chosen = active[0] if active else roots[0]
+                return chosen["id"]
+        except Exception:
+            pass
+        return None
+
+
+def open_browser_link(url, box):
+    """Open Studio URL in the user's browser with a sanitized desktop-only env."""
+    env = dict(box.maintenance_host_env())
+    for key in _DESKTOP_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import sys, webbrowser; webbrowser.open(sys.stdin.read())",
+            ],
+            input=url,
+            text=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class _SilentTerminal:
+    """Fallback when `oc-box web` runs without a host controlling TTY."""
+
+    interactive = False
+
+    def check(self):
+        return None
+
+    def discard_typeahead(self):
+        return None
+
+    def write(self, text, *, deadline=None):
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except OSError:
+            pass
+
+    def line(self, *, deadline, cancelled=lambda: False):
+        while monotonic() < deadline and not cancelled():
+            sleep(_SLICE)
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveTerminalPending:
+    nonce: bytes
+    expires_at: float
+
+
+class AttachedTerminalBroker:
+    """Reconnectable (`single_lifetime=False`) persistent session PTY broker."""
+
+    def __init__(self, owner, transport, reads, grant, session_id):
+        self._owner = owner
+        self._transport = transport
+        self._reads = reads
+        self._grant = grant
+        self._session_id = session_id
+        self._lock = Lock()
+        self._pending = None
+        self._active = None
+        self._closed = Event()
+
+    def _current(self, use, deadline):
+        coordinator = self._transport._coordinator
+        return (
+            not self._closed.is_set()
+            and monotonic() < deadline
+            and coordinator is not None
+            and coordinator._worker_current(self._transport._pair.manager, use)
+            and self._reads._grant_is_current(self._grant)
+            and self._owner.current(deadline=deadline) is self._owner.identity
+        )
+
+    def challenge(self, use, *, deadline, proof):
+        if (
+            type(use) is not workers.AcceptedWorker
+            or type(proof) is not bytes
+            or len(proof) != 32
+            or type(deadline) not in (int, float)
+            or not math.isfinite(deadline)
+            or not self._current(use, deadline)
+        ):
+            raise manager_terminal.ManagerTerminalError("Terminal challenge refused.")
+        with self._reads._lock:
+            key = self._reads._key
+            valid = (
+                self._reads._live()
+                and self._reads._grant is self._grant
+                and key is not None
+                and hmac.compare_digest(
+                    proof,
+                    hmac.digest(key, _TERMINAL_CHALLENGE_DOMAIN, "sha256"),
+                )
+            )
+        if not valid:
+            raise manager_terminal.ManagerTerminalError("Terminal challenge invalid.")
+        with self._lock:
+            if self._closed.is_set() or monotonic() >= deadline:
+                raise manager_terminal.ManagerTerminalError(
+                    "Terminal challenge closed."
+                )
+            nonce = secrets.token_bytes(32)
+            self._pending = _LiveTerminalPending(
+                nonce, min(self._grant.expires_at, monotonic() + _CHALLENGE_SECONDS)
+            )
+            return nonce
+
+    def serve(self, use, upgrade, *, deadline):
+        if (
+            type(use) is not workers.AcceptedWorker
+            or type(upgrade) is not terminal_wire.Upgrade
+            or upgrade.origin != self._transport._pair.manager.origin
+            or not self._current(use, deadline)
+        ):
+            return
+        with self._lock:
+            pending = self._pending
+            if (
+                pending is None
+                or monotonic() >= pending.expires_at
+                or not hmac.compare_digest(upgrade.challenge, pending.nonce)
+            ):
+                return
+            self._pending = None
+        with self._reads._lock:
+            key = self._reads._key
+            launch = self._reads._launch
+            approved = (
+                self._reads._live()
+                and self._reads._grant is self._grant
+                and self._reads._approval_reported
+                and launch is not None
+                and key is not None
+            )
+        if not approved or not hmac.compare_digest(
+            upgrade.proof,
+            hmac.digest(
+                key,
+                _TERMINAL_DOMAIN + pending.nonce + self._session_id.encode("ascii"),
+                "sha256",
+            ),
+        ):
+            return
+        if not self._current(use, deadline):
+            return
+
+        owner = self._owner
+        box = owner.owner.box
+        pinned = owner.pinned_data()
+        connection = owner._connection
+        session_id = self._session_id
+
+        def attach_pty(workspace, session, *, existing_only=False):
+            if workspace != owner.data["id"] or session != session_id:
+                raise manager_terminal.ManagerTerminalError(
+                    "Mismatched terminal target."
+                )
+            if not owner._in_original_scope():
+                raise manager_terminal.ManagerTerminalError(
+                    "Workspace service stopped."
+                )
+            target_args = [
+                box.CONTAINER_PYTHON,
+                "-B",
+                "-c",
+                session_terminal.script_source(),
+                connection["url"],
+                session_id,
+            ]
+            if existing_only:
+                target_args.append(session_terminal.EXISTING_ONLY_ARGUMENT)
+            command = workspace_service.client_command(
+                box,
+                pinned,
+                connection,
+                target_args,
+                force_tty=True,
+                engine_env=owner._engine_env,
+                container=pinned["container"],
+            )
+            return SimpleNamespace(
+                command=list(command),
+                env=dict(command.environment),
+                release=lambda: None,
+                existing_only=existing_only,
+            )
+
+        class _LiveGrant:
+            def __init__(self, expires_at):
+                self.expires_at = expires_at
+
+        scope = access.ManagerScope(
+            owner.data["id"],
+            owner.identity.container_id,
+            owner.identity.generation,
+            self._transport._pair.manager.origin,
+            self._transport._pair.native.origin,
+        )
+        mgr_access = access.ManagerAccess(
+            scope,
+            frozenset({Capability.TERMINAL_CONTROL}),
+            self._grant.expires_at,
+        )
+        approval = terminal_frames.TerminalApproval(
+            owner.data["id"],
+            session_id,
+            owner.identity.generation,
+            self._grant.expires_at,
+            existing_only=False,
+        )
+        browser_grant = _LiveGrant(self._grant.expires_at)
+        admission = terminal_stream.TerminalStreamAdmission(
+            workers=self._transport._coordinator._workers,
+            use=use,
+            document=launch.document,
+            access=mgr_access,
+            approval=approval,
+            browser=browser_grant,
+            origin=self._transport._pair.manager.origin,
+            upgrade=upgrade,
+            single_lifetime=False,
+        )
+
+        def check_current():
+            return (
+                not self._closed.is_set()
+                and self._reads._grant_is_current(self._grant)
+                and owner._in_original_scope()
+            )
+
+        stream = terminal_stream.ManagerTerminalStream(
+            admission,
+            attach=attach_pty,
+            current=check_current,
+        )
+        with self._lock:
+            previous = self._active
+            self._active = stream
+        if previous is not None:
+            previous.revoke()
+        try:
+            stream.run()
+        finally:
+            with self._lock:
+                if self._active is stream:
+                    self._active = None
+
+    def close(self):
+        self._closed.set()
+        with self._lock:
+            active, self._active = self._active, None
+            self._pending = None
+        if active is not None:
+            active.revoke()
+
+
+def _prompt_host_line(terminal, prompt, *, deadline, held):
+    if not getattr(terminal, "interactive", True):
+        return None
+    terminal.discard_typeahead()
+    terminal.write(prompt, deadline=min(deadline, monotonic() + 5))
+    raw = terminal.line(
+        deadline=deadline, cancelled=lambda: not held() or monotonic() >= deadline
+    )
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return None
+
+
+class AttachedWorkspaceActions:
+    """Live Backup/Restore & Archive actions with honest stopped-only boundaries."""
+
+    _live_execution = True
+
+    def __init__(self, owner, grant, *, on_owned_backup=None):
+        self._owner = owner
+        self._grant = grant
+        self._on_owned_backup = on_owned_backup
+        self._scope = operations.Scope(
+            owner.data["id"], secrets.token_hex(16), owner.identity.generation
+        )
+        self._approved = frozenset(
+            {
+                Operation.WORKSPACE_BACKUP,
+                Operation.WORKSPACE_INSPECT,
+                Operation.WORKSPACE_RESTORE,
+                Operation.WORKSPACE_PURGE,
+                Operation.SESSION_BACKUP,
+                Operation.SESSION_INSPECT,
+                Operation.SESSION_RESTORE,
+            }
+        )
+
+    def request(self, grant, operation):
+        if (
+            grant is not self._grant
+            or operation not in self._approved
+            or not self._owner._in_original_scope()
+        ):
+            return None
+        return SimpleNamespace(operation=operation, scope=self._scope)
+
+    def _status(self, state):
+        return Status(state, None)
+
+    def review_local(
+        self,
+        terminal,
+        receipt,
+        *,
+        until,
+        archive_audience=None,
+        session_choice=None,
+    ):
+        op = receipt.operation
+        held = self._owner._in_original_scope
+        box = self._owner.owner.box
+        wid = self._owner.data["id"]
+        project = self._owner.data["project"]
+
+        if op is Operation.WORKSPACE_PURGE:
+            terminal.write(
+                "\nWorkspace removal requires a stopped workspace. "
+                "Stop the workspace first and run 'oc-box purge'.\n",
+                deadline=min(until, monotonic() + 3),
+            )
+            return self._status(State.REFUSED)
+
+        if op is Operation.WORKSPACE_BACKUP:
+            if not self._owner.owning:
+                terminal.write(
+                    "\nWorkspace backup requires a stopped workspace. "
+                    "Studio is currently attached to a running workspace owner; "
+                    "stop the owner first, then run 'oc-box backup' or launch 'oc-box web' as owner.\n",
+                    deadline=min(until, monotonic() + 3),
+                )
+                return self._status(State.REFUSED)
+            if not getattr(terminal, "interactive", True):
+                return self._status(State.REFUSED)
+            path = _prompt_host_line(
+                terminal,
+                f"\nWorkspace backup for {wid} ({project!a})\n"
+                "Approving will disconnect Studio, sync host history, stop the container, "
+                "and back up the verified stopped workspace.\n"
+                "Absolute archive path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            mode = _prompt_host_line(
+                terminal,
+                "Type FULL or PORTABLE for the new backup: ",
+                deadline=until,
+                held=held,
+            )
+            if mode not in ("FULL", "PORTABLE"):
+                return self._status(State.REFUSED)
+            confirm = _prompt_host_line(
+                terminal,
+                "Type APPROVE ARCHIVE HANDOFF and press Enter: ",
+                deadline=until,
+                held=held,
+            )
+            if confirm != "APPROVE ARCHIVE HANDOFF":
+                return self._status(State.REFUSED)
+            handoff = PendingOwnedBackup(
+                output=path,
+                portable=(mode == "PORTABLE"),
+                workspace_id=wid,
+                project=project,
+            )
+            if self._on_owned_backup is not None:
+                self._on_owned_backup(handoff)
+            return handoff
+
+        if not getattr(terminal, "interactive", True):
+            terminal.write(
+                "\nHost controlling terminal required to enter archive paths or passphrases.\n",
+                deadline=min(until, monotonic() + 3),
+            )
+            return self._status(State.REFUSED)
+
+        if op is Operation.WORKSPACE_INSPECT:
+            path = _prompt_host_line(
+                terminal,
+                "\nInspect encrypted workspace archive\n"
+                "Absolute archive path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            args = SimpleNamespace(
+                archive=path,
+                identity=[],
+                table=True,
+            )
+            try:
+                backups.inspect_backup(box, args)
+                return self._status(State.COMPLETED)
+            except Exception:
+                terminal.write(
+                    "\nWorkspace archive inspection failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+
+        if op is Operation.WORKSPACE_RESTORE:
+            path = _prompt_host_line(
+                terminal,
+                "\nRestore workspace archive to a new project directory\n"
+                "Absolute archive path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            destination = _prompt_host_line(
+                terminal,
+                "Absolute NEW project path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not destination or not destination.startswith("/"):
+                return self._status(State.REFUSED)
+            confirm = _prompt_host_line(
+                terminal,
+                "Type RESTORE and press Enter to approve restoring into this new path: ",
+                deadline=until,
+                held=held,
+            )
+            if confirm != "RESTORE":
+                return self._status(State.REFUSED)
+            args = SimpleNamespace(
+                archive=path,
+                project=destination,
+                identity=[],
+                host=False,
+                include_opencode=False,
+                host_only=False,
+                force_replace_host=False,
+            )
+            try:
+                backups.restore_backup(box, args, reviewed_restore=True)
+                terminal.write(
+                    f"\nRestored workspace into {destination!a}.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.COMPLETED)
+            except Exception:
+                terminal.write(
+                    "\nWorkspace restore failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+
+        if op is Operation.SESSION_BACKUP:
+            session_id = getattr(session_choice, "session_id", None)
+            if not isinstance(session_id, str) or not valid_session(session_id):
+                return self._status(State.REFUSED)
+            path = _prompt_host_line(
+                terminal,
+                f"\nSession backup for {session_id} in workspace {wid}\n"
+                "Absolute, new .ocsession output on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            confirm = _prompt_host_line(
+                terminal,
+                "Type APPROVE SESSION BACKUP and press Enter: ",
+                deadline=until,
+                held=held,
+            )
+            if confirm != "APPROVE SESSION BACKUP":
+                return self._status(State.REFUSED)
+            try:
+                catalog = self._owner.session_catalog()
+                session_backups.backup(catalog, session_id, Path(path))
+                terminal.write(
+                    f"\nEncrypted session backup written to {path!a}.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.COMPLETED)
+            except Exception:
+                terminal.write(
+                    "\nSession backup failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+
+        if op is Operation.SESSION_INSPECT:
+            path = _prompt_host_line(
+                terminal,
+                "\nInspect encrypted .ocsession backup\n"
+                "Absolute .ocsession path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            try:
+                info = session_backups.inspect(Path(path))
+                terminal.write(
+                    "\n" + json.dumps(info, indent=2, sort_keys=True) + "\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.COMPLETED)
+            except Exception:
+                terminal.write(
+                    "\nSession archive inspection failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+
+        if op is Operation.SESSION_RESTORE:
+            path = _prompt_host_line(
+                terminal,
+                f"\nRestore .ocsession into running workspace {wid} (fresh session IDs, cleared privileges)\n"
+                "Absolute .ocsession path on this host (Enter to decline): ",
+                deadline=until,
+                held=held,
+            )
+            if not path or not path.startswith("/"):
+                return self._status(State.REFUSED)
+            try:
+                catalog = self._owner.session_catalog()
+                plan = session_backups.prepare_restore(
+                    catalog, Path(path), self._owner.workdir
+                )
+            except Exception:
+                terminal.write(
+                    "\nSession restore preflight failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+            try:
+                terminal.write(
+                    "\n" + json.dumps(plan.review, indent=2, sort_keys=True) + "\n",
+                    deadline=monotonic() + 3,
+                )
+                confirm = _prompt_host_line(
+                    terminal,
+                    "Type RESTORE and press Enter to import these sessions with fresh IDs: ",
+                    deadline=until,
+                    held=held,
+                )
+                if confirm != "RESTORE":
+                    return self._status(State.REFUSED)
+                session_backups.restore(catalog, plan)
+                terminal.write(
+                    "\nSession backup imported into the running workspace with fresh IDs.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.COMPLETED)
+            except Exception:
+                terminal.write(
+                    "\nSession restore failed or was cancelled.\n",
+                    deadline=monotonic() + 3,
+                )
+                return self._status(State.REFUSED)
+            finally:
+                plan.close()
+
+        return self._status(State.REFUSED)
+
+
+def _auto_arm_settings(state, grant):
+    """Arm Settings proposals immediately for default live Studio."""
+    if not state._reads._observe_grant(
+        grant, deadline=min(grant.expires_at, monotonic() + 5)
+    ):
+        return None
+    return state.arm_manager_settings(grant)
+
+
+def _wait_interactive(
+    terminal,
+    *,
+    owner,
+    coordinator,
+    expires_at,
+    settings_broker,
+    session_actions,
+    session_backup,
+    workspace_actions_prop,
+    pending_backup_event,
+):
+    """Service live Studio proposal reviews until Enter, Ctrl-C, or owner loss."""
+
+    def held():
+        return (
+            owners._foreground(owner)
+            and coordinator._live()
+            and not pending_backup_event.is_set()
+        )
+
+    def service_all():
+        if workspace_actions_prop is not None:
+            result = workspace_actions_prop.service(terminal, held=held)
+            if isinstance(result, PendingOwnedBackup):
+                pending_backup_event.set()
+                return result
+        if session_actions is not None:
+            session_actions.service(terminal, held=held)
+        if session_backup is not None:
+            session_backup.service(terminal, held=held)
+        return None
+
+    if not getattr(terminal, "interactive", True):
+        while held() and monotonic() < expires_at:
+            sleep(_SLICE)
+        return None
+
+    if settings_broker is not None:
+        settings_driver.wait(
+            terminal,
+            settings_broker,
+            settings_broker._grant,
+            identity=owner.identity,
+            held=held,
+            service_session=service_all,
+        )
+        return None
+
+    # No settings broker (e.g. --read-only / --send-only): wait for Enter/Ctrl-C.
+    while held() and monotonic() < expires_at:
+        service_all()
+        if not held():
+            break
+        ended = terminal.line(
+            deadline=min(expires_at, monotonic() + _SLICE),
+            cancelled=lambda: not held(),
+        )
+        if ended is not None:
+            break
+    return None
+
+
+def run_live_studio(
+    box,
+    path,
+    data,
+    connection,
+    *,
+    owning=False,
+    owner=None,
+    control_socket=None,
+    engine_env=None,
+    requested_session=None,
+    port=0,
+    no_open=False,
+    read_only=False,
+    send_only=False,
+):
+    """Serve Studio directly against a live attached or owned V2 workspace.
+
+    Returns ``(exit_code, pending_owned_backup)``.
+    """
+    if current_thread() is not main_thread():
+        raise AttachedStudioError("Studio must run on the main thread.")
+    if read_only and send_only:
+        raise AttachedStudioError("--read-only and --send-only cannot be combined.")
+    if not isinstance(port, int) or not 0 <= port <= 65535:
+        raise AttachedStudioError("Invalid Studio loopback port.")
+
+    attached = AttachedStudioOwner(
+        box,
+        path,
+        data,
+        connection,
+        owning=owning,
+        engine_env=engine_env,
+        owner=owner,
+        control_socket=control_socket,
+    )
+    selected_root = attached.resolve_session(requested_session)
+    full_mode = not read_only and not send_only
+    has_session = selected_root is not None
+
+    allocation = None
+    transport = None
+    state = None
+    terminal_broker = None
+    pending_backup = None
+    pending_backup_event = Event()
+
+    def record_owned_backup(handoff):
+        nonlocal pending_backup
+        pending_backup = handoff
+        pending_backup_event.set()
+
+    with ExitStack() as stack:
+        tty_ctx = studio_init_offer.terminal()
+        tty_fd = stack.enter_context(tty_ctx)
+        terminal = (
+            foreground._Terminal(tty_fd) if tty_fd is not None else _SilentTerminal()
+        )
+        if tty_fd is not None:
+            terminal.interactive = True
+
+        try:
+            allocation = ports.DualReservations(manager_port=port)
+            pair = allocation.take()
+            if pair is None:
+                raise AttachedStudioError("Could not reserve Studio loopback origins.")
+            transport = pairing.OriginalPairTransport(attached, allocation, pair)
+            attached._reviewed_gateway = transport
+
+            state = transport.bind(
+                before_mount=True,
+                stock_mount=True,
+                stock_events=True,
+                stock_session=selected_root,
+                stock_send=(has_session and not read_only),
+                stock_composer=(has_session and full_mode),
+                manager_page=True,
+                manager_workspace_reads=True,
+                manager_settings=full_mode,
+                chat=has_session,
+                read_only_chat=(has_session and read_only),
+                send_only_chat=(has_session and send_only),
+                manager_terminal=(has_session and full_mode),
+                auto_panels=full_mode,
+                single_lifetime_terminal=False,
+                grant_seconds=LIVE_GRANT_SECONDS,
+            )
+            coordinator = state.coordinator
+            if not coordinator.start():
+                raise AttachedStudioError("Could not start Studio loopback listeners.")
+
+            invite = state.take_invitation()
+            if invite is None:
+                raise AttachedStudioError("Could not create Studio invitation link.")
+            import base64
+
+            fragment = base64.urlsafe_b64encode(invite).rstrip(b"=").decode("ascii")
+            url = f"{pair.manager.origin}/studio#{fragment}"
+            del invite, fragment
+
+            mode_desc = (
+                "read-only"
+                if read_only
+                else "send-only"
+                if send_only
+                else "attached"
+                if not owning
+                else "owning"
+            )
+            session_desc = selected_root or "native Home"
+            terminal.write(
+                f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
+                f"{url}\n"
+                "Press Ctrl-C to disconnect.\n",
+                deadline=monotonic() + 5,
+            )
+            if not no_open:
+                open_browser_link(url, box)
+
+            def live_pre_enroll():
+                return owners._foreground(attached) and coordinator._live()
+
+            while live_pre_enroll() and monotonic() < state._expires:
+                if tty_fd is not None:
+                    terminal.check()
+                if state._review_ready() or (has_session and state._chat_ready()):
+                    break
+                sleep(_SLICE)
+            else:
+                return 0, None
+
+            # Auto-approve read capabilities immediately in default live mode;
+            # keep explicit review for --read-only / --send-only when interactive.
+            def confirm_reads(review, *, deadline, cancelled):
+                if full_mode or not getattr(terminal, "interactive", False):
+                    return review
+                terminal.discard_typeahead()
+                terminal.write(
+                    f"\nStudio read review for workspace {attached.data['id']}\n"
+                    f"Project: {review.project!a}\n"
+                    "Type APPROVE and press Enter to allow these reads: ",
+                    deadline=deadline,
+                )
+                answer = terminal.line(
+                    deadline=deadline,
+                    cancelled=lambda: not live_pre_enroll() or cancelled(),
+                )
+                return (
+                    review
+                    if answer in (b"APPROVE\n", b"APPROVE\r\n")
+                    and live_pre_enroll()
+                    and not cancelled()
+                    else None
+                )
+
+            grant = state.approve_manager_reads(
+                _LIVE_CAPABILITIES,
+                confirm_local=confirm_reads,
+                grant_seconds=LIVE_GRANT_SECONDS,
+            )
+            if grant is None:
+                return 0, None
+
+            settings_broker = None
+            session_actions = None
+            session_backup_prop = None
+            workspace_actions_prop = None
+
+            if full_mode:
+                session_actions = state._reads.arm_session_actions(grant)
+                live_actions = AttachedWorkspaceActions(
+                    attached, grant, on_owned_backup=record_owned_backup
+                )
+                workspace_actions_prop = state._reads.arm_attached_workspace_actions(
+                    grant, live_actions
+                )
+                if session_actions is not None:
+                    session_backup_prop = state._reads.arm_attached_session_backup(
+                        grant, live_actions
+                    )
+                settings_broker = _auto_arm_settings(state, grant)
+                if has_session:
+                    terminal_broker = AttachedTerminalBroker(
+                        attached, transport, state._reads, grant, selected_root
+                    )
+                    state._terminal_broker = terminal_broker
+
+            _wait_interactive(
+                terminal,
+                owner=attached,
+                coordinator=coordinator,
+                expires_at=grant.expires_at,
+                settings_broker=settings_broker,
+                session_actions=session_actions,
+                session_backup=session_backup_prop,
+                workspace_actions_prop=workspace_actions_prop,
+                pending_backup_event=pending_backup_event,
+            )
+            return 0, pending_backup
+        except KeyboardInterrupt:
+            return 0, None
+        finally:
+            if terminal_broker is not None:
+                try:
+                    terminal_broker.close()
+                except Exception:
+                    pass
+            if state is not None:
+                try:
+                    state.close()
+                except Exception:
+                    pass
+            if allocation is not None:
+                try:
+                    allocation.close()
+                except Exception:
+                    pass
+            attached.close()

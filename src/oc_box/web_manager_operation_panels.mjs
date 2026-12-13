@@ -364,6 +364,10 @@ export function createManagerOperationPanels(mount, { operations, request, statu
 const workspaceOperations = Object.freeze({
   "workspace-backup": 98, "workspace-inspect": 105, "workspace-restore": 114,
 });
+const liveWorkspaceOperations = Object.freeze({
+  ...workspaceOperations,
+  "session-inspect": 110, "session-restore": 116,
+});
 const workspaceResult = Object.freeze({
   p: "waiting-local-review", r: "reviewing", h: "reviewed-not-dispatched",
   a: "host-handoff", n: "refused", s: "completed", u: "uncertain",
@@ -467,11 +471,14 @@ export async function mountWorkspaceProposals(mount, window, readKey, currentDoc
     ...encoder.encode(`oc-box/studio-manager/workspace-operation-${stage}/v1\0`),
     ...parts.flatMap(part => [...part]),
   ]);
-  if (session !== null && (!receive || !Number.isInteger(session.index) || session.index < 0 || session.index >= 16)) {
+  const liveOps = session === null
+    ? mount?.dataset?.liveOperations === "true"
+    : session.liveOperations === true;
+  if (session !== null && ((!receive && !liveOps) || !Number.isInteger(session.index) || session.index < 0 || session.index >= 16)) {
     throw new TypeError();
   }
   const catalog = session === null ? null : decode(session.catalog);
-  const opcodes = session === null ? workspaceOperations : {"session-backup": 115};
+  const opcodes = session !== null ? {"session-backup": 115} : liveOps ? liveWorkspaceOperations : workspaceOperations;
   const proposalWord = operation => {
     const word = new Uint8Array(32);
     word[0] = opcodes[operation];
@@ -555,7 +562,7 @@ export async function mountWorkspaceProposals(mount, window, readKey, currentDoc
 
   if (!currentDocument()) throw new TypeError();
   const panels = createManagerOperationPanels(mount, {
-    operations: Object.keys(opcodes).filter(operation => receive || !archiveWriter(operation)),
+    operations: Object.keys(opcodes).filter(operation => receive || liveOps || !archiveWriter(operation)),
     cancel: null,
     async request(operation, { signal }) {
       if (!Object.hasOwn(opcodes, operation)) throw new TypeError();

@@ -162,10 +162,15 @@ class _DocumentReads:
             and monotonic() < deadline
         )
 
-    def approve(self, launch, key, capabilities, *, confirm_local):
+    def approve(self, launch, key, capabilities, *, confirm_local, grant_seconds=None):
         """Only after the original producer privately consumes both receipts."""
         if not owners._foreground(self._owner):
             return None
+        ttl = (
+            grant_seconds
+            if grant_seconds is not None and owners._is_attached(self._owner)
+            else _GRANT_SECONDS
+        )
         deadline = monotonic() + _REVIEW_SECONDS
         pair = self._listening.prelisten
         scope = ReadScope(
@@ -205,9 +210,7 @@ class _DocumentReads:
                 if self._review is not review or cancelled():
                     return None
                 self._key = key
-                self._grant = ReadGrant(
-                    scope, capabilities, monotonic() + _GRANT_SECONDS
-                )
+                self._grant = ReadGrant(scope, capabilities, monotonic() + ttl)
                 self._review = None
                 approved = True
                 return self._grant
@@ -269,7 +272,10 @@ class _DocumentReads:
     def arm_session_actions(self, grant):
         """A reviewed foreground may accept proposals, never preapprove an effect."""
         if (
-            type(self._owner) is not HeldResidentOwner
+            (
+                type(self._owner) is not HeldResidentOwner
+                and not owners._is_attached(self._owner)
+            )
             or not self._browser_page
             or not owners._foreground(self._owner)
         ):
@@ -379,6 +385,49 @@ class _DocumentReads:
             )
             return self._workspace_proposals
 
+    def arm_attached_workspace_actions(self, grant, reviewed):
+        """Arm live attached/owned workspace actions (with honest stopped-only gates)."""
+        if not owners._is_attached(self._owner) or not owners._foreground(self._owner):
+            return None
+        if __package__:
+            from .web_manager_workspace_proposals import WorkspaceProposals
+        else:
+            from web_manager_workspace_proposals import WorkspaceProposals
+        with self._lock:
+            if (
+                not self._live()
+                or grant is not self._grant
+                or Capability.STORAGE not in grant.capabilities
+                or self._workspace_proposals is not None
+            ):
+                return None
+            self._workspace_proposals = WorkspaceProposals(
+                self, grant, self._key, reviewed, receiver=None
+            )
+            return self._workspace_proposals
+
+    def arm_attached_session_backup(self, grant, reviewed):
+        """Arm live session-backup proposals against the attached workspace."""
+        if not owners._is_attached(self._owner) or not owners._foreground(self._owner):
+            return None
+        if __package__:
+            from .web_manager_workspace_proposals import WorkspaceProposals
+        else:
+            from web_manager_workspace_proposals import WorkspaceProposals
+        with self._lock:
+            sessions = self._session_proposals
+            if (
+                not self._live()
+                or grant is not self._grant
+                or sessions is None
+                or self._session_backup_proposals is not None
+            ):
+                return None
+            self._session_backup_proposals = WorkspaceProposals(
+                self, grant, self._key, reviewed, receiver=None, sessions=sessions
+            )
+            return self._session_backup_proposals
+
     def dispatch_workspace_action(self, request):
         proposals = (
             self._session_backup_proposals
@@ -395,7 +444,7 @@ class _DocumentReads:
             return
         approval = request.operation in ingress._APPROVAL_OPERATIONS
         resident_catalog = (
-            type(self._owner) is HeldResidentOwner
+            (type(self._owner) is HeldResidentOwner or owners._is_attached(self._owner))
             and query is not None
             and query.kind is reads.ReadKind.SESSIONS
             and self._builtin
@@ -598,6 +647,8 @@ class _DocumentReads:
                         if proposals is not None and choices:
                             result["archiveReview"] = result["view"]
                             result["treeReview"] = result["view"]
+                            if getattr(proposals, "_delete_enabled", False):
+                                result["deleteReview"] = result["view"]
                             if self._session_backup_proposals is not None:
                                 result["sessionBackupReview"] = result["view"]
                     else:

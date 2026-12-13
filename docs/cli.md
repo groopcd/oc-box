@@ -26,8 +26,7 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
-oc-box web --studio (--read-only | --send-only) [--project PATH | --workspace ID] --session ID
+oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
 oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -70,7 +69,7 @@ scoped flags. `CREDENTIAL-OPTIONS` are `--credential-mode`, `--env-secret`,
 
 `LIFECYCLE-LOG-OPTIONS` are `[--journald | --no-journald] [--log-dir PATH]
 [--lifecycle-diagnostics] [--verbose[=LEVEL]]`. They apply only to the current
-invocation and are not accepted with `web --studio` or `sync --repair-interrupted`.
+invocation and are not accepted with `sync --repair-interrupted`.
 See the [activity journal settings](#dashboard-state-and-activity-journal).
 
 ## Description
@@ -1024,251 +1023,83 @@ its client lease before using normal Quit in the owner. The normal owner exit
 handles archival. The guide shows a command for one ordinary `oc-box sync` if
 exit-time sync does not finish. Run it only after the owner has exited.
 
-### web — browser interface
+### web — Studio browser interface
 
-Ordinary `oc-box web` opens the Studio layout around the native OpenCode 2.x
-browser UI for a workspace. If its TUI or web owner is running, attach to that
-private service without waiting for it to exit or unlocking/refreshing
-credentials. Otherwise perform a normal V2 startup (including global or
-selected vault unlock) and own a foreground web lease. New projects can be
-created using the host's default distro. Requires host OpenCode 2.x; 1.x has no
-web command through this launcher.
+`oc-box web` opens **oc-box Studio** for a workspace. If the workspace's
+OpenCode 2.x owner is already running (for example from `oc-box` in another
+terminal), `oc-box web` attaches directly to that running workspace session
+using a counted client lease without acquiring the lifecycle lock, unlocking
+the vault, refreshing credentials, or stopping the owner. Otherwise it performs
+a normal V2 startup (creating a new workspace if unregistered, unlocking the
+vault unless `--no-vault` is given, and starting a foreground V2 owner) and
+serves Studio against it. Requires host OpenCode 2.x; 1.x has no web command
+through this launcher.
 
 ```sh
 oc-box --project ~/devel/demo
-# While it runs, use another host terminal:
+# While it runs, attach Studio from another host terminal:
 oc-box web --project ~/devel/demo
 oc-box web --project ~/devel/demo --session SESSION_ID
 oc-box terminal --project ~/devel/demo
 ```
 
-The browser uses upstream's short-lived one-use pairing link and opens an
-authenticated common web shell at `/auth/oc-box-sessions`. This first-party
-`/auth/` path bypasses native's service-worker navigation fallback without
-changing or disabling that worker. Mirrored TUI tabs are eligible on any
-canonical stable native `2.x.y` release, including `2.3.2`; prereleases and
-noncanonical versions are not eligible. The release number permits a check,
-not a guarantee: the native reporting APIs and private saved-tab layout can
-change within 2.x, and not every release has been tested.
+Studio binds two isolated host-loopback `.localhost` origins
+(`http://manager.<id>.localhost:<port>` and
+`http://native.<id>.localhost:<port>`) with a one-use URL-fragment invitation,
+non-extractable HMAC-SHA256 subkeys, commit-and-reveal cross-origin iframe
+pairing, and strict Content-Security-Policy and Origin checks. No container port
+is published, no LAN listener is opened, and native credentials never leave the
+host process to browser JavaScript or storage.
 
-Studio replaces the compact session index. Studio, Dashboard and Chat focus
-change the layout, not the selected native conversation. Studio shows the
-workspace name, a neutral guest label, a sessions rail and a closable workspace
-inspector; wide Studio panes resize by dragging or with the divider arrow keys.
-The rail and the separate no-chat workspace manager distinguish verified open
-TUI tabs from on-demand, metadata-only history for the registered workspace
-project. **Archived** filters that history; it does not read host archives.
-The browser manager offers seven no-chat views. Status and Sessions show
-workspace metadata; Settings changes preferences for the current page only.
-Sessions favorites in ordinary Studio filter verified rows for this page;
-they are not persisted and do not restore an unavailable catalog.
-In ordinary Studio, explicitly apply **Follow TUI membership** with a
-1–60 second interval to refresh membership only while Status is visible.
-It is off by default, never reads history or host resource data, and stops
-on page exit or a failed check until a manual refresh succeeds. Terminals,
-Logs, Storage and Backup/restore provide host-side guidance,
-not browser access to those operations. Use Left/Right, Home/End, or 1–7 on
-the manager tabs. Opening a view never fetches history or starts monitoring
-unless the page's explicit follow setting is active for Status.
-The browser manager is not the offline demo's Full TUI or the local
-`oc-box tui` manager.
+In default interactive mode, Studio automatically activates all workspace views
+and panels after cryptographic enrollment completes:
 
-The experimental `oc-box web --studio --read-only --session ID` request uses
-the retained owner for an eligible, already-prepared stopped workspace. It
-requires a foreground controlling terminal on the host and an explicit
-existing native root session. It prints one one-use link to open manually in
-your existing browser tab. Studio reads require independent host approval.
-Chat and Original OpenCode show the same native session without Send, terminal
-control, native choice changes, or host mutations from the browser. Studio
-keeps checked history in the original workspace's private OpenCode database.
-It does not import history from the host mirror or publish to it. Native startup
-and verified shutdown can still update private workspace state.
+- **Chat** and **Original OpenCode** views for the active session (with full
+  agent/model composer switching in default mode; `--session ID` overrides
+  automatic selection of the running owner's active or most recent root
+  session).
+- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
+  unarchive, tree inspection, session-tree delete with host-TTY confirmation,
+  and `.ocsession` backup), **Logs** (private activity and preparation rings),
+  and **Storage** (with explicit measurement).
+- **Terminals** (persistent native session shell PTY with resize, pop-out,
+  docking, detach, and reconnect).
+- **Settings** (host-reviewed saves of the five future-client workspace
+  preference booleans in `ui-preferences.json`).
+- **Backup/Restore** (live read-only `.ocbox`/`.ocsession` inspection, live
+  `.ocsession` backup/restore, and new-directory workspace restore).
 
-The experimental `oc-box web --studio --send-only --session ID` milestone
-uses the same retained owner and one-use pairing. Review the stock native
-provider and model on the host. Chat and Original OpenCode can Send to the
-same reviewed session using ordinary native provider handling; their drafts
-stay separate. An inbox acknowledgement is distinct from a verified completed
-turn. Studio does not automatically retry an uncertain Send. Terminal control,
-native choice changes and host mutations remain unavailable in this mode.
-Full Studio is unavailable. `web --studio` without a milestone flag refuses
-before starting the container. A refusal does not fall back to ordinary web.
+Stopped-only mutations remain strictly enforced: **Workspace backup**
+(`full`/`portable`) and **Workspace purge** never stop or mutate an externally
+owned running workspace. When attached to a running owner, workspace backup and
+purge refuse and direct you to stop the owner first. When `oc-box web` owns the
+launch, an approved workspace backup disconnects Studio, waits for attached
+clients, syncs host history, stops the container, and runs `oc-box backup` on
+the positively verified stopped workspace. Destructive confirmations, archive
+host paths, and encryption passphrases stay on the host controlling terminal
+and never cross browser DOM or HTTP/WebSocket payloads.
 
-The one-use link is the only browser sign-in method and the HTTP relay binds
-to `127.0.0.1` only. Vault unlock supplies workspace credentials, not browser
-authentication. Named sign-in, LAN binding, and HTTPS/CA setup are deferred.
-
-In ordinary web, the index lists all verified open native TUI tabs in this
-private service, including idle sessions, in native order in one outer tabstrip.
-Click a tab to show that conversation in the single unmodified native app iframe
-and update the selected highlight/URL. Refresh TUI tabs updates membership
-without reloading the iframe or discarding a loaded draft. A selected conversation
-closed in the TUI stays visible as a browser selection outside the TUI-open count.
-Native browser tabs and controls inside the iframe remain client-local and
-are **not** automatically seeded or synchronized with TUI tabs. Already-open
-archived sessions, moved/worktree locations and saved child IDs are not silently
-filtered: each listed ID must belong to a fresh native TUI report, or the
-verified saved-membership fallback, and pass an identity-matching GET from this
-same private service. Unopened history and
-missing/deleted IDs are not listed. Native normally groups child navigation
-under its root tab; the index does not invent a family tab.
-Global TUI tab scope does not combine private workspace services or host history.
-For restored workspaces, the saved scope uses the retained internal launch path;
-sessions within that scope may legitimately have other directories.
-Without a usable fresh report, the shell may use the known private `tabs.json`
-layout for saved membership only, never current focus. It checks the pinned
-state and verifies each displayed ID through the same private service. An empty
-saved scope stays empty. Missing or incompatible state keeps the existing
-unavailable/retry behavior; the shell does not search for other state paths,
-invent tabs or list historical sessions.
-The chooser always offers **Open native OpenCode Home**, including when there
-are no TUI tabs, saved membership is missing, or an authenticated index query
-fails. This explicit link opens the unmodified native Home at `/`, where you can
-create or open a browser session without first running a TUI. It does not choose
-historical sessions, add fake TUI rows, or create a session by itself. Browser-only
-tabs remain native-client local and do not populate this TUI membership list.
-`--session ID` explicitly selects an existing ID in this same private DB, even
-when it is not a TUI-open member, and does not add a fake open tab or create a
-session. It wins initial selection. Without it, a URL-selected ID is verified;
-otherwise a fresh report from the container-native TUI supplies the exact current
-conversation and ordered open roots. A routed child stays the exact iframe
-conversation while its separately verified root is highlighted in the tabstrip.
-Native read-only child views remain read-only: return to an editable root
-conversation to compose or add attachments; oc-box does not add a child composer.
-
-Normal owning preparation on an eligible native release installs a small
-public-SDK helper inside the container. Reporting requires a compatible
-protocol handshake and a fresh snapshot verified against the same private
-service. A fresh report from the owning TUI is preferred, even when
-blurred; opening a browser naturally blurs its terminal. If it is gone, exactly
-one fresh alternate TUI may supply the selection. Multiple alternates, expired,
-missing or invalid reports require explicit selection: no first-tab, timestamp,
-foreground-activity or old owner-declaration guess is used. Reports are bounded
-cooperative UI metadata, not client attestation or host-file authorization.
-Selection is verified at snapshot time, not continuously followed.
-
-An already running owner does not acquire the helper on attach. Compatible
-saved membership can work immediately without it; choose a displayed tab, use
-`--session ID`, or open native Home. A subsequent normal owning startup can
-enable reporting. Attach never installs the helper, refreshes
-configuration/credentials or unlocks the vault. Project/managed plugin policy
-may disable reporting without preventing explicit browsing. See
-[the reporting lifetime and limits](ui-state.md).
-
-Standard same-origin iframe URL observation tracks native SPA
-navigation only after identity verification; Home/drafts/foreign server views
-assert no selected TUI session. Whole-page reloads and explicit conversation
-changes can navigate native content; draft persistence across those actions is
-the native client's responsibility. See [the common-shell contract](web-shell.md).
-This version policy applies only to reporting and saved membership for mirrored
-web tabs. Tab-based automatic owner startup/default-session selection keeps its
-`2.2.6`/`2.2.7`/`2.3.0` allowlist and eligible-root policy. History sync and
-recovery, browser attachments, host sharing and native authentication retain
-their separate compatibility and validation rules.
-
-A host relay binds only `127.0.0.1`, forwards
-HTTP/streaming/WebSocket bytes through Podman exec to container loopback, and
-does not publish a container port, allow LAN access, or join the host OpenCode
-service. Links grant access to the workspace service; do not share or log them.
-`--no-open` prints the link without launching a browser. `--port` defaults to 0
-(choose a free loopback port). Keep the web command open; Ctrl-C closes that
-relay. Browser commands use a sanitized host environment without provider/vault
-values; the server retains the owning launch's credential snapshot.
-
-Native HTTP replies force `Connection: close` after each final non-upgrade
-response, so compliant browsers use a fresh connection when returning to oc-box
-routes after pairing or a native page. Response bodies, including streaming
-events and downloads, remain streamed unchanged; WebSocket `101` upgrades stay
-bidirectional tunnels. The relay is not a general per-request HTTP dispatcher:
-pipelining and clients that ignore the close policy are unsupported. Subsequent
-requests on such a socket remain native tunnel traffic, not host-route dispatch;
-reserved oc-box routes then reach native handling rather than gaining host access.
+Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
+limit Studio to read-only browsing or text-Send-only access without composer
+setters, terminals, or manager writes. `--no-open` prints the one-use Studio
+link without launching a host browser, and `--port N` selects the manager
+loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
+terminal) to disconnect Studio cleanly.
 
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI
 clients before final history sync and container stop. Closing one attached
 client does not stop the others. `oc-box stop` from another host terminal stops
-the whole workspace and disconnects all clients. Backup/reset/purge continue to
-require the lifecycle lock. Run normal `oc-box start --project PATH` to join a
-running web-owned session with the full TUI. Additional clients accept selectors
-(and start's `--resume`) only; change model/session/configuration when no owner
-is active. The owning foreground command is needed for web access; closing the
-browser tab alone does not close its relay or terminate the owner.
+the whole workspace and disconnects all clients. Run normal
+`oc-box start --project PATH` to join a running web-owned session with the full
+TUI. Additional clients accept selectors (and start's `--resume`) only; change
+model/session/configuration when no owner is active. The owning foreground
+command is needed for web access; closing the browser tab alone does not close
+Studio or terminate the owner.
 
-For browser-provided screenshot/image/PDF attachments, opt in explicitly:
-
-```sh
-oc-box web --project ~/devel/demo --attachments
-```
-
-Pairing opens the same common shell described above: **one outer tabstrip and
-one unmodified native app iframe**. The optional addon adds visible attachment
-controls to that shell; it does not create another wrapper, tabstrip or iframe,
-seed native browser stores, or change the common selection/focus rules. Use the
-outer tabs or `--session ID` to select an existing private conversation. It also
-follows native SPA navigation only after the common shell verifies that same
-private ID. During an unverified route, Home, draft or foreign-server view,
-attachment forwarding refuses instead of guessing another target.
-Native Home and the shell's direct native fallback links remain available;
-those separate direct views do not load this addon.
-The addon uses only the existing loopback relay and native pairing/authentication.
-The adapter is available only on native releases with verified browser draft
-and no-automatic-Send behavior: 2.2.6, 2.2.7, 2.3.0, 2.3.2, and 2.4.1.
-An unverified composer, failed browser authentication, or unavailable native
-service is reported explicitly. Omit the option for the common shell with no
-attachment addon, or use the native TUI's host import on a supported terminal.
-Its fixed authenticated script is `/auth/oc-box-attachments.js`; the earlier
-independent `/auth/oc-box-attachments?session=...` wrapper is retired.
-
-Wait for the native composer to load, then drag the screenshot from Spectacle
-into it (or use the shell addon's drop area/file chooser). Actual browser `File`
-objects are copied and forwarded as a file-only standard DOM drop. This avoids
-native's competing `text/plain` `file:` flavor turning an actual file drop into
-a path mention. There is no model tool request, per-image host approval, private
-widget lookup or native source/binary patch. **No prompt/inference Send happens
-automatically**: check native thumbnails, edit the native prompt and press native
-Send yourself. Native may stage attachment bytes into its container temporary
-directory before Send, especially when using its file/path fallback. "Draft"
-does not mean the bytes remain exclusively in the host browser.
-The adapter cannot acknowledge native draft admission through a public API, so
-its forwarding notice is not proof of a thumbnail or successful model input.
-Do not drop while changing sessions. Every common-shell selection event and
-iframe load invalidates an in-progress file read, including explicit
-away-and-back changes to the same ID and metadata-refresh events. The addon
-also checks the actual same-origin iframe URL, exact selected route, document
-and original drop target immediately before forwarding. Pending SPA verification,
-changed documents and detached original targets refuse without automatic retry.
-This is not an atomic navigation/inactivity guarantee: a native SPA excursion
-away and back entirely between public observations may be unobserved. No native
-history methods or private widgets are patched to manufacture stronger evidence.
-Addon resources use native's existing `/auth/` service-worker navigation exclusion;
-native assets and its service worker remain unchanged.
-
-The adapter accepts signature-recognizable **PNG, JPEG, GIF, WebP and PDF** only:
-20 MiB per file, eight files and 40 MiB per drop. Signature checks are not a full
-document decoder, malware scan or guarantee of provider support. The selected
-native model must advertise image/PDF input for inline model delivery; native
-otherwise uses its normal container temporary-file/path route. No DOCX support,
-document conversion or arbitrary-file ingestion is promised by this adapter.
-The direct native link retains upstream's other attachment behaviors.
-
-Spectacle/browser/Wayland/X11/portal combinations can expose a temporary file as
-an actual browser file, URL-only text, or another MIME payload. **Only actual
-browser files work here**; the addon does not resolve host paths, dereference
-`file:`/web URLs or offer a host file server. Its own drop area rejects URL/text-
-only input. Non-file drops inside the native iframe retain native defaults
-(including workspace path mentions), not host-file access. Native paste of a
-clipboard image remains available when the browser exposes a file item; copying
-an image's path is not copying image bytes. No clipboard polling is added.
-
-Native browser draft storage, including **IndexedDB**, still stores attachment
-data. Sending can retain it in container history and disclose it to the selected
-provider; ordinary history synchronization still applies. Removal/detach is not
-guaranteed erasure or recall. Pairing/session cookies remain governed by native
-authentication; the adapter does not put the controller password into a URL,
-HTML, JavaScript, files or browser storage. Standard browser file authorization
-or desktop portal UI may still be required by the browser/desktop itself.
-Synthetic DOM/API checks are not an interactive Spectacle/browser or live
-rootless-Podman acceptance claim.
+The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
+`--attachments`, and `--workspace-layout` flags have been removed. Browser-side
+Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
+Firefox support remains deferred for a follow-up release.
 
 After the last client exits, V2 final sync waits up to 30 seconds for the same
 private server's foreground sessions and unconsumed background jobs to settle.
@@ -3185,9 +3016,9 @@ and refresh remain available. Explicit native host Connect may still start
 the normal host service; this flag is not an offline/service-free mode. Opening
 the dashboard itself does not start a workspace or unlock credentials.
 
-With `web --studio`, select the retained read-only Studio browser mode described
-under `web`. The existing workspace must already be prepared and stopped.
-Ordinary `web` does not accept this option.
+With `web`, open Studio in read-only mode without Send, composer setters,
+terminals, or browser-initiated manager mutations. Mutually exclusive with
+`--send-only`.
 
 ### --demo
 
@@ -3198,28 +3029,22 @@ interactive terminal. It is not live host acceptance.
 
 ### --port N
 
-Ordinary web only. Select the host-loopback relay port: 0 (default) chooses a
+Web only. Select the host-loopback Studio manager port: 0 (default) chooses a
 free port; explicit ports are 1..65535. Binding failure is reported without
-replacing an existing listener. The container service's own random loopback port
-stays private.
+replacing an existing listener. The sibling native origin and container service
+loopback ports stay ephemeral and private.
 
 ### --no-open
 
-Ordinary web only. Print the native one-use browser pairing link instead of
-invoking the host browser. The foreground relay still runs until Ctrl-C or
-workspace stop.
+Web only. Print the one-use Studio browser link instead of invoking the host
+browser. Studio still runs until Ctrl-C or workspace stop.
 
 ### --session ID
 
-With ordinary `web`, explicitly display an existing native session from this
-same private workspace service. It overrides URL-selected and reported TUI
-initial selection, never creates a session or adds a fake open tab, and is not
-itself proof of TUI focus. A selected child retains its exact conversation
-route; its verified root is highlighted separately. See `web` for membership
-and unavailable-report rules.
-
-With `web --studio`, this is required and must be an existing native root
-session of the selected workspace.
+With `web`, explicitly open an existing native root session from this same
+private workspace service. When omitted, Studio automatically selects the
+running owner's active session or most recent root session (falling back to
+native Home if empty).
 
 With `attach`, required in both direct and broker modes. Select the exact native
 target session, for example `--session ses_example`, at the running workspace's
@@ -4087,36 +3912,11 @@ owner, not to an active client. To replace an existing selection:
 oc-box credentials --project ~/devel/demo --credential-mode vault --clear-credentials
 ```
 
-### --attachments
-
-Ordinary web only: explicitly select the visible, compatibility-verified
-browser File-drop adapter described under `web`. Keeps the native app and its
-draft/Send controls unchanged. No automatic prompt admission or host-path/URL
-reading.
-
-### --workspace-layout
-
-Ordinary web only: accepted for compatibility with earlier 1.8/1.9 commands.
-The existing Studio layout opens with or without this flag. It is not an alias
-for `--studio`. The old compact session index is not served.
-
-### --studio
-
-Experimental retained-owner request. Spell it in full and supply `--session ID`
-for an existing root session. Specify `--read-only` for approved browser reads
-or `--send-only` to also allow reviewed Send. Full Studio is unavailable. An
-optional `--project` or `--workspace` must select the original registration
-(otherwise use the current project).
-This is not an attach mode. It rejects `--workspace-layout`,
-`--port`, `--no-open`, `--no-vault`, `--attachments`, `--capture-preparation`
-and lifecycle logging options. A refusal does not open a browser, create a
-workspace, or start the ordinary web relay.
-
 ### --send-only
 
-Studio web only. Select the reviewed Send milestone without other browser
-mutations. Requires an eligible, already-prepared stopped workspace and a
-controlling host terminal. Mutually exclusive with `--read-only`.
+Web only. Open Studio with text Send enabled while keeping composer setters,
+terminals, and manager write panels disabled. Mutually exclusive with
+`--read-only`.
 
 ### --runtime-guard
 
@@ -5659,12 +5459,12 @@ From a source checkout, `source completions/oc-box` works directly in Bash.
 Completion suggests commands, context-appropriate options, vault actions,
 distros/aliases, doctor features, auto-update and credential-mode choices.
 Credential modes include `env`, `selected`, and `vault`; `--no-vault` is offered
-for default/start/reset and ordinary web only. Completion does not inspect the
+for default/start/reset and `web` only. Completion does not inspect the
 OpenCode major version or whether a service is already active; the command
 itself rejects V1 or attached-client use of `--no-vault`.
-After `web --studio`, completion offers the two experimental modes, workspace
-selectors, `--session` and help. Preparation capture and lifecycle logging
-options remain available for ordinary `web`.
+For `web`, completion offers workspace selectors, `--session`, `--read-only`,
+`--send-only`, `--port`, `--no-open`, `--no-vault`, live history sync flags,
+preparation capture, and lifecycle logging options.
 `--host-drop` and `--no-host-drop` startup flags are offered only for
 default/start/reset TUI clients, not web, terminal or the separate dashboard.
 The clipboard enable/disable and symlink startup flags use the same command
