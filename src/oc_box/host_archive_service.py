@@ -291,42 +291,26 @@ def _resolve_executable(executable, env, *, operation="archive"):
         raise DirectArchiveError("binding", operation=operation) from None
 
 
-def _prepare_import_body(
-    archive_id, payload_bytes, cwd_str, *, max_bytes=None, operation="write"
-):
-    if not _valid_archive_id(archive_id):
-        raise DirectArchiveError("binding", operation=operation)
-    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
-        raise DirectArchiveError("binding", operation=operation)
-    limit = direct_archive_limit(max_bytes)
-    if isinstance(payload_bytes, memoryview):
-        if payload_bytes.nbytes < 1:
-            raise DirectArchiveError("binding", operation=operation)
-        if payload_bytes.nbytes > limit:
-            raise DirectArchiveError("oversize", mutated=False, operation=operation)
-        raw = payload_bytes.tobytes()
-    else:
-        raw = payload_bytes
-        if len(raw) < 1:
-            raise DirectArchiveError("binding", operation=operation)
-        if len(raw) > limit:
-            raise DirectArchiveError("oversize", mutated=False, operation=operation)
-    try:
-        archive = named_native_json(raw)
-    except (ValueError, RecursionError):
-        raise DirectArchiveError("binding", operation=operation) from None
-    del raw
+_FORBIDDEN_INFO_KEYS = frozenset(
+    {"parentID", "permission", "permissions", "fork", "revert"}
+)
+
+
+def _extract_archive_parts(archive_id, archive, *, operation="write"):
     if (
         type(archive) is not dict
         or type(info := archive.get("info")) is not dict
+        or type(info.get("id")) is not str
         or info.get("id") != archive_id
-        or bool(
-            info.keys() & {"parentID", "permission", "permissions", "fork", "revert"}
-        )
+        or any(type(key) is not str for key in info)
+        or bool(info.keys() & _FORBIDDEN_INFO_KEYS)
         or type(messages := archive.get("messages")) is not list
     ):
         raise DirectArchiveError("binding", operation=operation)
-    del archive
+    return info, messages
+
+
+def _encode_import_body(info, messages, cwd_str, limit, *, operation="write"):
     dumps = json.dumps
     body = bytearray()
 
@@ -361,9 +345,54 @@ def _prepare_import_body(
         raise
     except (ValueError, TypeError, RecursionError):
         raise DirectArchiveError("binding", operation=operation) from None
+    return body
+
+
+def _prepare_import_body_from_dict(
+    archive_id, archive, cwd_str, *, max_bytes=None, operation="write"
+):
+    if not _valid_archive_id(archive_id) or type(cwd_str) is not str:
+        raise DirectArchiveError("binding", operation=operation)
+    limit = direct_archive_limit(max_bytes)
+    info, messages = _extract_archive_parts(archive_id, archive, operation=operation)
+    del archive
+    try:
+        return _encode_import_body(info, messages, cwd_str, limit, operation=operation)
     finally:
         del info, messages
-    return body
+
+
+def _prepare_import_body(
+    archive_id, payload_bytes, cwd_str, *, max_bytes=None, operation="write"
+):
+    if not _valid_archive_id(archive_id) or type(cwd_str) is not str:
+        raise DirectArchiveError("binding", operation=operation)
+    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
+        raise DirectArchiveError("binding", operation=operation)
+    limit = direct_archive_limit(max_bytes)
+    if isinstance(payload_bytes, memoryview):
+        if payload_bytes.nbytes < 1:
+            raise DirectArchiveError("binding", operation=operation)
+        if payload_bytes.nbytes > limit:
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
+        raw = payload_bytes.tobytes()
+    else:
+        raw = payload_bytes
+        if len(raw) < 1:
+            raise DirectArchiveError("binding", operation=operation)
+        if len(raw) > limit:
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
+    try:
+        archive = named_native_json(raw)
+    except (ValueError, RecursionError):
+        raise DirectArchiveError("binding", operation=operation) from None
+    del raw
+    info, messages = _extract_archive_parts(archive_id, archive, operation=operation)
+    del archive
+    try:
+        return _encode_import_body(info, messages, cwd_str, limit, operation=operation)
+    finally:
+        del info, messages
 
 
 def _readable(*fds, timeout=0):
@@ -1123,8 +1152,9 @@ def archive_session_direct(
     env,
     cwd,
     archive_id,
-    payload_bytes,
+    payload_bytes=None,
     *,
+    archive_dict=None,
     replace=False,
     expected_version=None,
     fence_version=None,
@@ -1134,9 +1164,10 @@ def archive_session_direct(
 ):
     """Archive one session via two sequential, positively retired stdio servers.
 
-    ``S_write`` performs optional child-cascade check + delete (when
-    ``replace=True``) and ``POST /api/experimental/session/import``, then
-    positively retires before ``S_read`` starts to perform independent
+    Pass either encoded ``payload_bytes`` or an already-parsed ``archive_dict``
+    (never both or neither). ``S_write`` performs optional child-cascade check +
+    delete (when ``replace=True``) and ``POST /api/experimental/session/import``,
+    then positively retires before ``S_read`` starts to perform independent
     ``GET /api/experimental/session/<archive_id>/export`` readback.
     """
     if type(replace) is not bool:
@@ -1155,9 +1186,17 @@ def archive_session_direct(
         )
     )
     limit = direct_archive_limit(max_bytes)
-    body = _prepare_import_body(
-        archive_id, payload_bytes, cwd_str, max_bytes=limit, operation="write"
-    )
+    if (payload_bytes is None) == (archive_dict is None):
+        raise DirectArchiveError("binding", operation="write")
+    if archive_dict is not None:
+        body = _prepare_import_body_from_dict(
+            archive_id, archive_dict, cwd_str, max_bytes=limit, operation="write"
+        )
+    else:
+        body = _prepare_import_body(
+            archive_id, payload_bytes, cwd_str, max_bytes=limit, operation="write"
+        )
+    del payload_bytes, archive_dict
     body_len = len(body)
     try:
         _run_write(

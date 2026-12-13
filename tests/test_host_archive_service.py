@@ -946,6 +946,377 @@ class DirectArchiveServiceTests(unittest.TestCase):
             ):
                 self.assertEqual(has.direct_archive_limit(), expected_mib * 1024 * 1024)
 
+    def test_prepare_import_body_from_dict_matches_bytes_path_and_exact_oversize(self):
+        aid = "ses_archive_dict_parity"
+        cases = (
+            (
+                "empty_messages",
+                _sample_payload(aid, self.cwd, title="Empty", messages=[]),
+            ),
+            (
+                "unicode_multi_message",
+                _sample_payload(
+                    aid,
+                    self.cwd,
+                    title='línea \\ "quoted"\n🧪 日本語',
+                    messages=[
+                        {
+                            "id": "msg_1",
+                            "type": "user",
+                            "text": "café ☕ — line 1\nline 2",
+                            "parts": [{"kind": "text", "value": "αβγ"}],
+                        },
+                        {
+                            "id": "msg_2",
+                            "type": "assistant",
+                            "text": "reply 🚀",
+                            "meta": {"ok": True, "count": 0, "empty": None},
+                        },
+                    ],
+                ),
+            ),
+        )
+        for label, sample in cases:
+            with self.subTest(case=label):
+                snapshot = json.loads(json.dumps(sample))
+                raw = json.dumps(
+                    sample, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+                expected = json.dumps(
+                    {
+                        "location": {"directory": str(self.cwd)},
+                        "info": sample["info"],
+                        "messages": sample["messages"],
+                    },
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                from_bytes = bytes(
+                    has._prepare_import_body(
+                        aid,
+                        raw,
+                        str(self.cwd),
+                        max_bytes=len(expected),
+                        operation="write",
+                    )
+                )
+                from_dict = bytes(
+                    has._prepare_import_body_from_dict(
+                        aid,
+                        sample,
+                        str(self.cwd),
+                        max_bytes=len(expected),
+                        operation="write",
+                    )
+                )
+                self.assertEqual(from_dict, expected)
+                self.assertEqual(from_dict, from_bytes)
+                # Caller dict is never mutated.
+                self.assertEqual(sample, snapshot)
+
+                # Exact oversize boundary and mid-body cutoffs.
+                prefix_len = expected.index(b'"messages":[') + len(b'"messages":[')
+                cutoffs = [1, prefix_len - 1, len(expected) - 1]
+                if len(sample["messages"]) >= 2:
+                    first_msg = json.dumps(
+                        sample["messages"][0],
+                        allow_nan=False,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    # Exactly enough room for first message, fails on b"," separator.
+                    cutoffs.append(prefix_len + len(first_msg))
+                for cap in cutoffs:
+                    with self.assertRaises(has.DirectArchiveError) as ctx:
+                        has._prepare_import_body_from_dict(
+                            aid,
+                            sample,
+                            str(self.cwd),
+                            max_bytes=cap,
+                            operation="write",
+                        )
+                    self.assertEqual(ctx.exception.category, "oversize")
+                    self.assertFalse(ctx.exception.mutated)
+                    self.assertEqual(ctx.exception.operation, "write")
+
+    def test_prepare_import_body_from_dict_rejects_invalid_structures_and_values(self):
+        aid = "ses_dict_invalid_001"
+
+        class DictSub(dict):
+            pass
+
+        class ListSub(list):
+            pass
+
+        class StrSub(str):
+            pass
+
+        circular = {}
+        circular["self"] = circular
+
+        bad_cases = [
+            ("non_dict_none", aid, None, str(self.cwd)),
+            ("non_dict_list", aid, [], str(self.cwd)),
+            ("non_dict_str", aid, "{}", str(self.cwd)),
+            (
+                "dict_subclass",
+                aid,
+                DictSub(_sample_payload(aid, self.cwd)),
+                str(self.cwd),
+            ),
+            ("missing_info", aid, {"messages": []}, str(self.cwd)),
+            ("non_dict_info", aid, {"info": [], "messages": []}, str(self.cwd)),
+            (
+                "info_dict_subclass",
+                aid,
+                {"info": DictSub({"id": aid}), "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "mismatched_id",
+                aid,
+                _sample_payload("ses_other_001", self.cwd),
+                str(self.cwd),
+            ),
+            (
+                "non_str_id",
+                aid,
+                {"info": {"id": 123}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "str_subclass_id",
+                aid,
+                {"info": {"id": StrSub(aid)}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "non_str_info_key",
+                aid,
+                {"info": {"id": aid, 1: "x"}, "messages": []},
+                str(self.cwd),
+            ),
+            ("missing_messages", aid, {"info": {"id": aid}}, str(self.cwd)),
+            (
+                "non_list_messages",
+                aid,
+                {"info": {"id": aid}, "messages": {}},
+                str(self.cwd),
+            ),
+            (
+                "list_subclass_messages",
+                aid,
+                {"info": {"id": aid}, "messages": ListSub()},
+                str(self.cwd),
+            ),
+            (
+                "bad_archive_id",
+                "not-a-session",
+                _sample_payload(aid, self.cwd),
+                str(self.cwd),
+            ),
+            ("non_str_cwd", aid, _sample_payload(aid, self.cwd), 123),
+            ("surrogate_cwd", aid, _sample_payload(aid, self.cwd), "/tmp/\ud800"),
+            (
+                "nan_in_info",
+                aid,
+                {"info": {"id": aid, "cost": float("nan")}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "inf_in_info",
+                aid,
+                {"info": {"id": aid, "cost": float("inf")}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "ninf_in_messages",
+                aid,
+                {"info": {"id": aid}, "messages": [{"score": float("-inf")}]},
+                str(self.cwd),
+            ),
+            (
+                "nan_in_messages",
+                aid,
+                {
+                    "info": {"id": aid},
+                    "messages": [{"text": SECRET_TEXT, "score": float("nan")}],
+                },
+                str(self.cwd),
+            ),
+            (
+                "surrogate_in_info",
+                aid,
+                {"info": {"id": aid, "title": "bad \ud800"}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "surrogate_in_messages",
+                aid,
+                {"info": {"id": aid}, "messages": [{"text": SECRET_TEXT + "\udfff"}]},
+                str(self.cwd),
+            ),
+            (
+                "non_json_bytes",
+                aid,
+                {"info": {"id": aid}, "messages": [{"blob": b"raw"}]},
+                str(self.cwd),
+            ),
+            (
+                "non_json_set",
+                aid,
+                {"info": {"id": aid}, "messages": [{"tags": {"a"}}]},
+                str(self.cwd),
+            ),
+            (
+                "circular_ref",
+                aid,
+                {"info": {"id": aid}, "messages": [circular]},
+                str(self.cwd),
+            ),
+        ]
+        for forbidden in ("parentID", "permission", "permissions", "fork", "revert"):
+            bad_info = _sample_payload(aid, self.cwd)
+            bad_info["info"][forbidden] = "x"
+            bad_cases.append((f"forbidden_{forbidden}", aid, bad_info, str(self.cwd)))
+
+        for label, case_aid, archive, cwd_str in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(has.DirectArchiveError) as ctx:
+                    has._prepare_import_body_from_dict(
+                        case_aid, archive, cwd_str, operation="write"
+                    )
+                self.assertEqual(ctx.exception.category, "binding")
+                self.assertFalse(ctx.exception.mutated)
+                self.assertEqual(ctx.exception.operation, "write")
+                self.assertNotIn(SECRET_TEXT, str(ctx.exception))
+
+    def test_archive_session_direct_dict_mode_end_to_end_and_input_exclusivity(self):
+        aid = "ses_direct_dict_001"
+        sample = _sample_payload(
+            aid,
+            self.cwd,
+            title="Dict First 🧪",
+            messages=[
+                {
+                    "id": "msg_d1",
+                    "type": "user",
+                    "text": SECRET_TEXT + " — café",
+                    "time": {"created": 1700000000100},
+                },
+                {
+                    "id": "msg_d2",
+                    "type": "assistant",
+                    "text": "response ok",
+                    "time": {"created": 1700000000200},
+                },
+            ],
+        )
+        raw = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+
+        # Neither provided and both provided (including falsy empty values) -> binding, no spawn.
+        for label, args, kwargs in (
+            ("neither_default", (), {}),
+            ("neither_explicit", (None,), {"archive_dict": None}),
+            ("both_valid", (raw,), {"archive_dict": sample}),
+            ("both_empty_bytes", (b"",), {"archive_dict": sample}),
+            ("both_empty_dict", (raw,), {"archive_dict": {}}),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(has.DirectArchiveError) as ctx:
+                    has.archive_session_direct(
+                        self.server_bin, self.env, self.cwd, aid, *args, **kwargs
+                    )
+                self.assertEqual(ctx.exception.category, "binding")
+                self.assertFalse(ctx.exception.mutated)
+                self.assertEqual(self._trace(), [])
+
+        # Invalid dict and oversize dict fail pre-spawn without leaking secrets.
+        bad_nan = _sample_payload(aid, self.cwd)
+        bad_nan["messages"][0]["score"] = float("inf")
+        with self.assertRaises(has.DirectArchiveError) as ctx:
+            has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                payload_bytes=None,
+                archive_dict=bad_nan,
+            )
+        self.assertEqual(ctx.exception.category, "binding")
+        self.assertFalse(ctx.exception.mutated)
+        self.assertNotIn(SECRET_TEXT, str(ctx.exception))
+        self.assertEqual(self._trace(), [])
+
+        expected_body = bytes(
+            has._prepare_import_body_from_dict(aid, sample, str(self.cwd))
+        )
+        with self.assertRaises(has.DirectArchiveError) as ctx:
+            has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                payload_bytes=None,
+                archive_dict=sample,
+                max_bytes=len(expected_body) - 1,
+            )
+        self.assertEqual(ctx.exception.category, "oversize")
+        self.assertFalse(ctx.exception.mutated)
+        self.assertEqual(self._trace(), [])
+
+        # Full end-to-end S_write + S_read with payload_bytes=None, archive_dict=...
+        # Confirm _prepare_import_body (bytes-roundtrip path) is never called.
+        with patch.object(
+            has,
+            "_prepare_import_body",
+            side_effect=AssertionError("unexpected bytes path"),
+        ):
+            readback = has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                payload_bytes=None,
+                archive_dict=sample,
+                replace=False,
+                expected_version="2.5.0",
+            )
+        self.assertEqual(readback["info"]["id"], aid)
+        self.assertEqual(readback["info"]["title"], "Dict First 🧪")
+        self.assertEqual(readback["messages"], sample["messages"])
+
+        events = self._trace()
+        starts = [e for e in events if e["event"] == "start"]
+        exits = [e for e in events if e["event"] == "exit"]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(exits), 2)
+        self.assertNotEqual(starts[0]["pid"], starts[1]["pid"])
+        self.assertNotEqual(starts[0]["password_hash"], starts[1]["password_hash"])
+        self.assertFalse(starts[0]["concurrent"])
+        self.assertFalse(starts[1]["concurrent"])
+        self.assertEqual(exits[0]["phase"], "write")
+        self.assertEqual(exits[1]["phase"], "read")
+        self.assertLessEqual(exits[0]["ts"], starts[1]["ts"])
+
+        # Replace via archive_dict also succeeds end-to-end.
+        sample_v2 = _sample_payload(aid, self.cwd, title="Dict Second")
+        rb2 = has.archive_session_direct(
+            self.server_bin,
+            self.env,
+            self.cwd,
+            aid,
+            payload_bytes=None,
+            archive_dict=sample_v2,
+            replace=True,
+            expected_version="2.5.0",
+        )
+        self.assertEqual(rb2["info"]["title"], "Dict Second")
+        self.assertEqual(rb2["messages"], sample_v2["messages"])
+
 
 if __name__ == "__main__":
     unittest.main()
