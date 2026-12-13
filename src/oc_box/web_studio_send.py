@@ -516,9 +516,14 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
         or head[:boundary].count(b"\r\n") > _MAX_FIELDS
         or status != 200
         or headers.keys() & _FORBIDDEN_HEADERS
-        or headers.get("connection") != ["close" if closing else "keep-alive"]
+        or (
+            headers.get("connection") != ["close"]
+            if closing
+            else headers.get("connection") not in (None, ["keep-alive"])
+        )
         or headers.get("content-encoding", []) not in ([], ["identity"])
-        or headers.get("content-type") != ["application/json"]
+        or [v.lower() for v in headers.get("content-type", [])]
+        not in (["application/json"], ["application/json; charset=utf-8"])
         or len(lengths) != 1
         or re.fullmatch(r"[1-9][0-9]{0," + str(len(str(limit)) - 1) + r"}", lengths[0])
         is None

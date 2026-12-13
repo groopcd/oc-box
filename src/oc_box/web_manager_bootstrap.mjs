@@ -75,12 +75,18 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
       const activate = onApproved;
       onApproved = null;
       activate?.();
+      const selectTab = active => {
+        for (const tab of tabs.querySelectorAll("button")) {
+          tab.setAttribute("aria-selected", String(tab === active));
+        }
+      };
       const controls = panels.map(kind => {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = captions[kind];
         button.addEventListener("click", selected => {
           if (!selected.isTrusted || !currentPage()) return;
+          selectTab(button);
           if (settingsView) {
             settingsView.hide();
             settingsMount.hidden = true;
@@ -92,6 +98,7 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
       });
       view.show(panels[0]);
       tabs.replaceChildren(...controls);
+      if (controls[0]) selectTab(controls[0]);
       tabs.hidden = status.hidden = false;
       approval.hidden = true;
       launch.textContent = "Approved workspace reads are available.";
@@ -101,8 +108,10 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = "Settings";
+        button.setAttribute("aria-selected", "false");
         button.addEventListener("click", selected => {
           if (!selected.isTrusted || !currentPage() || !settingsView.show()) return;
+          selectTab(button);
           view.hide();
           status.hidden = true;
           settingsMount.hidden = false;

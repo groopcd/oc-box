@@ -2004,9 +2004,7 @@ class OriginalPairTransport:
                         or "archived" in detail.get("time", {})
                     ):
                         native._refuse()
-                if self._native_send_review is not None and path.startswith(
-                    profile.detail.decode("ascii") + "/message?"
-                ):
+                if path.startswith(profile.detail.decode("ascii") + "/message?"):
                     page = value if limit is None else conversation._json(value)
                     normalized = studio_send._turn_message_page(page)
                     if normalized is not page:

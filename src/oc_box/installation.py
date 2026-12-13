@@ -80,6 +80,7 @@ RUNTIME_FILES = (
     "web_manager_logs_copy.mjs",
     "web_manager_session_panel.mjs",
     "web_manager_bootstrap.mjs",
+    "web_manager_studio.css",
     "web_manager_frame_bootstrap.mjs",
     "web_manager_operation_panels.mjs",
     "web_manager_terminal.py",
@@ -615,11 +616,7 @@ def _legacy_release_in_use(release_path, *, uid):
             continue
         except OSError:
             return True
-        if (
-            needle_slash in cmdline
-            or needle_nul in cmdline
-            or cmdline.endswith(needle)
-        ):
+        if needle_slash in cmdline or needle_nul in cmdline or cmdline.endswith(needle):
             return True
     return False
 
@@ -646,9 +643,7 @@ def _rmtree_dir_fd(dir_fd, *, root_dev, uid, skip=frozenset(), depth=0):
                     or child_info.st_uid != uid
                 ):
                     raise OSError("Directory changed during release prune.")
-                _rmtree_dir_fd(
-                    child_fd, root_dev=root_dev, uid=uid, depth=depth + 1
-                )
+                _rmtree_dir_fd(child_fd, root_dev=root_dev, uid=uid, depth=depth + 1)
             finally:
                 os.close(child_fd)
             os.rmdir(name, dir_fd=dir_fd)
@@ -692,9 +687,7 @@ def prune_old_releases(
             except OSError:
                 continue
             try:
-                stamp = _is_verified_release_dir(
-                    cand_fd, root_dev=root_dev, uid=uid
-                )
+                stamp = _is_verified_release_dir(cand_fd, root_dev=root_dev, uid=uid)
             finally:
                 os.close(cand_fd)
             if stamp is not None:
@@ -749,9 +742,7 @@ def prune_old_releases(
                     os.close(lock_fd)
                     lock_fd = None
                 else:
-                    if _legacy_release_in_use(
-                        Path(releases_dir) / name, uid=uid
-                    ):
+                    if _legacy_release_in_use(Path(releases_dir) / name, uid=uid):
                         continue
                     _rmtree_dir_fd(cand_fd, root_dev=root_dev, uid=uid)
                 os.close(cand_fd)
@@ -1070,6 +1061,7 @@ def rollback_release(home, *, active_release, check=False):
             return chosen, chosen_build
     finally:
         os.close(target_fd)
+
 
 def install(
     source,

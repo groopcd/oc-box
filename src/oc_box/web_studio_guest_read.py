@@ -60,7 +60,12 @@ def _catalog(peer, identity, directory, hidden):
 def _selected(peer, identity, directory, session_id):
     path = "/api/session/" + session_id
     before = studio._snapshot(
-        peer.query, identity.endpoint, directory, path, session_id
+        peer.query,
+        identity.endpoint,
+        directory,
+        path,
+        session_id,
+        expected_version=identity.version,
     )
     if before[0] != identity.native_pid:
         raise studio.ConversationError()
@@ -71,6 +76,7 @@ def _selected(peer, identity, directory, session_id):
         directory,
         path,
         session_id,
+        expected_version=identity.version,
     )
     if after != before:
         raise studio.ConversationError()

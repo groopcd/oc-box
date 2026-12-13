@@ -1,0 +1,697 @@
+:root {
+  color-scheme: dark;
+  --workspace-bg: #0a111b;
+  --workspace-panel: #0e1824;
+  --workspace-surface: #122131;
+  --workspace-card: #111e2b;
+  --workspace-line: #243447;
+  --workspace-line-strong: #315367;
+  --workspace-text: #e5edf5;
+  --workspace-muted: #a1b3c7;
+  --workspace-accent: #78e0e6;
+  --workspace-accent-hover: #b3f4f0;
+  --workspace-select: #17323f;
+  --workspace-ok: #91e3b3;
+  --workspace-warn: #f5d08a;
+  --workspace-mono: ui-monospace, "Liberation Mono", "JetBrains Mono", monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--workspace-bg);
+  color: var(--workspace-text);
+  font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  min-height: 100dvh;
+  max-width: 1760px;
+  margin: 0 auto;
+  padding: 16px 20px 24px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 14px;
+}
+
+main > h1 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: 700 18px/1.25 var(--workspace-mono);
+  letter-spacing: -0.03em;
+  color: var(--workspace-text);
+}
+
+main > h1::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--workspace-accent);
+  box-shadow: 0 0 0 4px rgba(120, 224, 230, 0.14);
+  flex: none;
+}
+
+main > p:not([id]) {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: #0f1b28;
+  color: var(--workspace-muted);
+  font-size: 13px;
+}
+
+#studio-launch {
+  margin: 0;
+  padding: 6px 12px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 999px;
+  background: var(--workspace-panel);
+  color: var(--workspace-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+  justify-self: start;
+}
+
+h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--workspace-text);
+}
+
+h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--workspace-text);
+}
+
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--workspace-accent);
+  outline-offset: 2px;
+}
+
+/* Unified button styling (works with clean <button> tags without extra classes) */
+button {
+  font: inherit;
+  color: var(--workspace-text);
+  background: var(--workspace-panel);
+  border: 1px solid var(--workspace-line);
+  border-radius: 7px;
+  padding: 6px 11px;
+  line-height: 1.35;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button:hover:not(:disabled) {
+  background: var(--workspace-surface);
+  border-color: var(--workspace-line-strong);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+button[aria-pressed="true"] {
+  background: var(--workspace-select);
+  border-color: var(--workspace-accent);
+  color: var(--workspace-accent);
+}
+
+#studio-approval-check {
+  justify-self: start;
+  padding: 9px 16px;
+  font-weight: 650;
+  color: #09212a;
+  background: var(--workspace-accent);
+  border-color: var(--workspace-accent);
+}
+
+#studio-approval-check:hover:not(:disabled) {
+  background: var(--workspace-accent-hover);
+  border-color: var(--workspace-accent-hover);
+  color: #09212a;
+}
+
+/* View switcher bar (Chat / Original OpenCode) */
+#studio-chat-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 10px;
+  background: var(--workspace-panel);
+}
+
+#studio-open-chat,
+#studio-open-stock {
+  padding: 6px 13px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+#studio-view-status,
+#studio-original-turn-status {
+  margin-left: auto;
+  color: var(--workspace-muted);
+  font-size: 12.5px;
+}
+
+/* Primary Chat workspace card */
+#studio-chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 540px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 12px;
+  background: var(--workspace-panel);
+  overflow: hidden;
+}
+
+#studio-refresh-chat {
+  align-self: flex-start;
+  margin: 12px 14px 0;
+  font-size: 12.5px;
+  padding: 5px 10px;
+}
+
+#studio-chat-status {
+  margin: 6px 14px 0;
+  color: var(--workspace-muted);
+  font-size: 12.5px;
+}
+
+#studio-chat-status:empty {
+  display: none;
+}
+
+#studio-chat #workspace-studio-transcript {
+  flex: 1 1 auto;
+  min-height: 300px;
+  max-height: 62dvh;
+  overflow-y: auto;
+  background: transparent;
+}
+
+#studio-chat #workspace-studio-transcript .chat-body {
+  min-height: 220px;
+  padding: 16px 18px 12px;
+}
+
+#studio-chat #workspace-studio-composer {
+  flex: none;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 10px 18px 14px;
+  border-top: 1px solid var(--workspace-line);
+  background: #0c1520;
+}
+
+#studio-draft-note {
+  margin: 10px 18px 4px;
+  color: var(--workspace-muted);
+  font-size: 12px;
+}
+
+label[for="studio-chat-draft"] {
+  display: block;
+  margin: 0 18px 6px;
+  font-size: 12.5px;
+  color: var(--workspace-muted);
+}
+
+#studio-chat-draft {
+  display: block;
+  width: calc(100% - 36px);
+  margin: 0 18px 16px;
+  min-height: 76px;
+  padding: 10px 12px;
+  border: 1px solid var(--workspace-line-strong);
+  border-radius: 8px;
+  background: var(--workspace-bg);
+  color: var(--workspace-text);
+  font: inherit;
+  resize: vertical;
+}
+
+/* Primary Original OpenCode iframe container */
+#studio-frame {
+  min-width: 0;
+  border: 1px solid var(--workspace-line);
+  border-radius: 12px;
+  background: var(--workspace-panel);
+  overflow: hidden;
+}
+
+#studio-frame:empty {
+  display: none;
+}
+
+#studio-frame iframe {
+  display: block;
+  width: 100%;
+  height: max(560px, 70dvh);
+  border: 0;
+  background: var(--workspace-bg);
+  color-scheme: light dark;
+}
+
+/* Approved manager panel tabstrip */
+#studio-approved-panels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 10px;
+  background: var(--workspace-panel);
+}
+
+#studio-approved-panels button {
+  padding: 6px 9px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-color: transparent;
+  background: transparent;
+  color: var(--workspace-muted);
+  border-radius: 7px;
+  white-space: nowrap;
+}
+
+#studio-approved-panels button:hover:not(:disabled) {
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border-color: var(--workspace-line);
+}
+
+#studio-approved-panels button[aria-selected="true"] {
+  color: var(--workspace-accent);
+  background: var(--workspace-select);
+  border-color: var(--workspace-line-strong);
+  box-shadow: inset 0 -2px 0 var(--workspace-accent);
+}
+
+/* Manager panels (Status, Sessions, Logs, Storage, Backup/Restore, Terminals, Settings) */
+#studio-status,
+#studio-settings,
+#studio-terminal,
+#studio-workspace-actions,
+#studio-session-backup-result {
+  min-width: 0;
+}
+
+#studio-status > section,
+#studio-settings > section {
+  display: grid;
+  gap: 12px;
+}
+
+.workspace-manager-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.workspace-manager-card {
+  display: grid;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 11px;
+  background: var(--workspace-card);
+  min-width: 0;
+}
+
+.workspace-manager-card > p,
+#studio-settings > section > p,
+#studio-terminal small {
+  color: var(--workspace-muted);
+  font-size: 13px;
+}
+
+.workspace-manager-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.workspace-manager-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+
+/* Form controls inside manager panels */
+.workspace-manager-field,
+#studio-status label,
+#studio-settings label {
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--workspace-muted);
+}
+
+select,
+input[type="search"],
+input[type="number"],
+input[type="text"] {
+  font: inherit;
+  color: var(--workspace-text);
+  background: var(--workspace-bg);
+  border: 1px solid var(--workspace-line);
+  border-radius: 6px;
+  padding: 6px 9px;
+  min-height: 32px;
+}
+
+select:hover,
+input[type="search"]:hover,
+input[type="number"]:hover,
+input[type="text"]:hover {
+  border-color: var(--workspace-line-strong);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--workspace-accent);
+  width: 15px;
+  height: 15px;
+}
+
+#studio-settings fieldset {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 11px;
+  background: var(--workspace-card);
+  display: grid;
+  gap: 12px;
+}
+
+#studio-settings legend {
+  padding: 0 6px;
+  font: 600 12px/1.3 var(--workspace-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--workspace-muted);
+}
+
+#studio-settings > section > button {
+  justify-self: start;
+}
+
+/* Tables (Status, Sessions, Logs, Storage) */
+.workspace-manager-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: var(--workspace-bg);
+}
+
+.workspace-manager-session-table {
+  max-height: 48dvh;
+  overflow-y: auto;
+}
+
+.workspace-manager-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  min-width: 360px;
+}
+
+.workspace-manager-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--workspace-card);
+  color: var(--workspace-muted);
+  font: 600 11.5px/1.3 var(--workspace-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  text-align: left;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--workspace-line);
+  white-space: nowrap;
+}
+
+.workspace-manager-table tbody th,
+.workspace-manager-table tbody td {
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(36, 52, 71, 0.7);
+  vertical-align: middle;
+  text-align: left;
+  overflow-wrap: break-word;
+}
+
+.workspace-manager-table tbody tr:last-child th,
+.workspace-manager-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.workspace-manager-table tbody tr:hover {
+  background: rgba(18, 33, 49, 0.55);
+}
+
+.workspace-manager-table td button {
+  padding: 4px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.workspace-manager-table td:first-child,
+.workspace-manager-table th:first-child {
+  min-width: 140px;
+}
+
+.workspace-manager-table td:nth-child(2) {
+  font-family: var(--workspace-mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.workspace-manager-table td:nth-child(3),
+.workspace-manager-table td:nth-child(4) {
+  white-space: nowrap;
+}
+
+/* Sessions toolbar & filter controls inside unnamed result div */
+#studio-status section > .workspace-manager-card > div > section {
+  display: grid;
+  gap: 10px;
+}
+
+/* Terminal panel */
+.workspace-manager-terminal-input textarea {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--workspace-line-strong);
+  border-radius: 7px;
+  background: var(--workspace-bg);
+  color: var(--workspace-text);
+  font: 13px/1.4 var(--workspace-mono);
+}
+
+.workspace-manager-terminal-dock {
+  border: 1px solid var(--workspace-line-strong);
+  border-radius: 8px;
+  background: #060b12;
+  padding: 8px;
+}
+
+.workspace-manager-terminal-viewport {
+  font-family: var(--workspace-mono);
+  color: var(--workspace-text);
+  background: #060b12;
+}
+
+.workspace-manager-terminal-window-status {
+  color: var(--workspace-muted);
+  font-size: 12.5px;
+}
+
+#studio-terminal details {
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--workspace-panel);
+}
+
+#studio-terminal summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--workspace-muted);
+  font-weight: 600;
+}
+
+#studio-terminal details[open] summary {
+  margin-bottom: 10px;
+  color: var(--workspace-text);
+}
+
+/* Wide desktop 2-column Studio shell */
+@media (min-width: 1120px) {
+  main {
+    grid-template-columns: minmax(0, 1.3fr) minmax(490px, 1fr);
+    grid-template-rows: auto auto auto auto auto minmax(0, 1fr);
+    column-gap: 18px;
+    row-gap: 12px;
+    padding: 16px 24px 20px;
+  }
+
+  main > h1 {
+    grid-column: 1;
+    grid-row: 1;
+    align-self: center;
+  }
+
+  #studio-launch {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+  }
+
+  #studio-chat-choice {
+    grid-column: 1;
+    grid-row: 2;
+    align-self: center;
+  }
+
+  #studio-approved-panels {
+    grid-column: 2;
+    grid-row: 2;
+    align-self: center;
+  }
+
+  #studio-chat,
+  #studio-frame {
+    grid-column: 1;
+    grid-row: 3 / span 4;
+    height: calc(100dvh - 154px);
+    min-height: 520px;
+  }
+
+  #studio-chat #workspace-studio-transcript {
+    flex: 1 1 0;
+    min-height: 160px;
+    max-height: none;
+  }
+
+  #studio-frame iframe {
+    height: 100%;
+    min-height: 520px;
+  }
+
+  #studio-approval-check,
+  #studio-status,
+  #studio-settings,
+  #studio-terminal {
+    grid-column: 2;
+    grid-row: 3;
+    align-self: start;
+  }
+
+  #studio-workspace-actions {
+    grid-column: 2;
+    grid-row: 4;
+    align-self: start;
+  }
+
+  main:has(#studio-status[hidden]) #studio-workspace-actions {
+    grid-row: 3;
+  }
+
+  #studio-session-backup-result {
+    grid-column: 2;
+    grid-row: 5;
+    align-self: start;
+  }
+
+  /* When mode banner <p> is present (read-only / send-only / reviewed), shift rows down cleanly */
+  main:has(> p:not([id])) > p:not([id]) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  main:has(> p:not([id])) #studio-chat-choice {
+    grid-row: 3;
+  }
+
+  main:has(> p:not([id])) #studio-approved-panels {
+    grid-row: 3;
+  }
+
+  main:has(> p:not([id])) #studio-chat,
+  main:has(> p:not([id])) #studio-frame {
+    grid-row: 4 / span 4;
+  }
+
+  main:has(> p:not([id])) #studio-approval-check,
+  main:has(> p:not([id])) #studio-status,
+  main:has(> p:not([id])) #studio-settings,
+  main:has(> p:not([id])) #studio-terminal {
+    grid-row: 4;
+  }
+
+  main:has(> p:not([id])) #studio-workspace-actions {
+    grid-row: 5;
+  }
+
+  main:has(> p:not([id])) #studio-session-backup-result {
+    grid-row: 6;
+  }
+}
+
+@media (max-width: 680px) {
+  main {
+    padding: 12px 12px 20px;
+    gap: 10px;
+  }
+
+  #studio-view-status,
+  #studio-original-turn-status {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  #studio-chat #workspace-studio-transcript .chat-body,
+  #studio-chat #workspace-studio-composer {
+    padding-inline: 12px;
+  }
+}

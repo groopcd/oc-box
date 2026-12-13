@@ -515,6 +515,94 @@ class ConversationTests(unittest.TestCase):
                     )
                     connection.close.assert_called_once()
 
+    def test_opencode_25x_live_session_media_running_data_empty_tool_and_mutable_counters(
+        self,
+    ):
+        fixture = Fixture()
+        fixture.info["version"] = "2.5.1"
+        user_msg = {
+            "id": "msg_u251",
+            "type": "user",
+            "time": {"created": 10},
+            "text": "Check the screenshot",
+            "files": [
+                {
+                    "uri": "file:///tmp/shot.png",
+                    "mime": "image/png",
+                    "source": "drop",
+                    "bytes": 1024,
+                    "width": 800,
+                    "height": 600,
+                }
+            ],
+        }
+        assistant_msg = {
+            "id": "msg_a251",
+            "type": "assistant",
+            "time": {"created": 20, "completed": 25},
+            "rawFinish": "stop",
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "call_run",
+                    "name": "shell",
+                    "state": {
+                        "status": "running",
+                        "input": {"command": "ls"},
+                        "metadata": {},
+                        "data": {"lines": 3},
+                    },
+                },
+                {
+                    "type": "tool",
+                    "id": "call_done",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "true"},
+                        "metadata": {},
+                        "content": [],
+                    },
+                },
+                {"type": "text", "text": "Verified cleanly."},
+            ],
+        }
+        idle_msg = {
+            "id": "msg_idle251",
+            "type": "idle",
+            "time": {"created": 30},
+            "outcome": "succeeded",
+        }
+        fixture.pages = {None: page([idle_msg, assistant_msg, user_msg])}
+        mutated_session = {
+            **fixture.session,
+            "time": {"created": 1, "updated": 999, "viewed": 1000},
+            "tokens": {"input": 42, "output": 10},
+            "cost": 0.01,
+        }
+        fixture.after[ROUTE] = {"data": mutated_session}
+
+        result = studio._conversation(
+            fixture.request, ORIGIN, DIRECTORY, ID, (), expected_version="2.5.1"
+        )
+        self.assertEqual(
+            result["messages"],
+            [
+                {
+                    "id": "msg_u251",
+                    "role": "user",
+                    "text": "Check the screenshot",
+                    "truncated": False,
+                },
+                {
+                    "id": "msg_a251",
+                    "role": "assistant",
+                    "text": "Verified cleanly.",
+                    "truncated": False,
+                },
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

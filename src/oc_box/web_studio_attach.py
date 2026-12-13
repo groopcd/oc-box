@@ -446,8 +446,8 @@ class AttachedStudioOwner:
                     if not isinstance(row.get("time"), dict)
                     or not row["time"].get("archived")
                 ]
-                chosen = active[0] if active else roots[0]
-                return chosen["id"]
+                if active:
+                    return active[0]["id"]
         except Exception:
             pass
         return None

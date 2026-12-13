@@ -23,6 +23,9 @@ ORIGINAL_PATH = b"/oc-box/studio/original-frame"
 ORIGINAL_SCRIPT_PATH = b"/oc-box/studio/original-bootstrap.mjs"
 CHAT_TRANSCRIPT_PATH = b"/oc-box/studio/web_studio_transcript.mjs"
 CHAT_COMPOSER_PATH = b"/oc-box/studio/web_studio_composer.mjs"
+STUDIO_STYLE_PATH = b"/oc-box/studio/web_manager_studio.css"
+CHAT_TRANSCRIPT_STYLE_PATH = b"/oc-box/studio/web_studio_transcript.css"
+CHAT_COMPOSER_STYLE_PATH = b"/oc-box/studio/web_studio_composer.css"
 TERMINAL_ASSETS = (
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_window.mjs",
@@ -46,6 +49,9 @@ _HTML = (
     b"<!doctype html>\n"
     b'<html lang="en"><meta charset="utf-8"><title>Studio manager</title>\n'
     b'<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    b'<link rel="stylesheet" href="/oc-box/studio/web_manager_studio.css">\n'
+    b'<link rel="stylesheet" href="/oc-box/studio/web_studio_transcript.css">\n'
+    b'<link rel="stylesheet" href="/oc-box/studio/web_studio_composer.css">\n'
     b"<main><h1>Studio manager</h1>:mode:\n"
     b'<p id="studio-launch" role="status">Starting the Studio launch.</p>\n'
     b':chat:<div id="studio-frame" data-native-origin=":native:"></div>\n'
@@ -94,6 +100,9 @@ class _Page:
     workspace_only: bool = False
     terminal_assets: MappingProxyType | None = None
     live_terminal: bool = False
+    studio_style: bytes | None = None
+    chat_transcript_style: bytes | None = None
+    chat_composer_style: bytes | None = None
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -178,8 +187,8 @@ def load(
     if terminal:
         connections.append(b"ws://" + manager.removeprefix(b"http://"))
     manager_csp = _CSP.replace(
-        b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";"
-    )
+        b"script-src 'self';", b"script-src 'self'; style-src 'self';"
+    ).replace(b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";")
     mount = b"/"
     if selected is not None:
         if type(selected) is not SelectedSession or not valid_session(selected.session):
@@ -196,12 +205,15 @@ def load(
     )
     frame_policy = _CSP + b"form-action 'self'; frame-ancestors " + manager + _REFERRER
 
-    def script(name, *, limit=_LIMIT):
+    def script(name, *, limit=_LIMIT, mime=b"text/javascript; charset=utf-8"):
         with Path(__file__).with_name(name).open("rb") as stream:
             data = stream.read(limit + 1)
         if not 0 < len(data) <= limit:
             raise ValueError("The fixed Studio manager assets are unavailable.")
-        return reply(data, b"text/javascript; charset=utf-8")
+        return reply(data, mime)
+
+    def style(name, *, limit=_LIMIT):
+        return script(name, limit=limit, mime=b"text/css; charset=utf-8")
 
     draft = (
         b'<p id="studio-draft-note">This draft stays in Chat. '
@@ -322,4 +334,7 @@ def load(
         if terminal
         else None,
         terminal and auto_panels,
+        style("web_manager_studio.css"),
+        style("web_studio_transcript.css"),
+        style("web_studio_composer.css"),
     )

@@ -32,14 +32,14 @@ def _is_studio_version(version):
 
 PAGE_SIZE = 24
 MAX_PAGES = 3
-MAX_NATIVE_BYTES = 2 * 1024 * 1024
-MAX_REPLY_BYTES = 512 * 1024
+MAX_NATIVE_BYTES = 24 * 1024 * 1024
+MAX_REPLY_BYTES = 8 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 MAX_TITLE_BYTES = 256
 MAX_TEXT_BYTES = 4096
-MAX_PARTS = 64
-WORKER_TIMEOUT = 4
-HOST_TIMEOUT = 6
+MAX_PARTS = 512
+WORKER_TIMEOUT = 12
+HOST_TIMEOUT = 14
 
 _MANAGED_ARG = "--managed-read"
 _START_READ = b"R"
@@ -86,13 +86,24 @@ _ASSISTANT_FIELDS = {
     "tool": {"type", "id", "name", "executed", "native", "state", "time"},
 }
 _USER_ATTACHMENTS = {
-    "files": {"data", "mime", "source", "name", "description", "mention"},
+    "files": {
+        "data",
+        "mime",
+        "source",
+        "name",
+        "description",
+        "mention",
+        "uri",
+        "bytes",
+        "width",
+        "height",
+    },
     "agents": {"name", "mention"},
     "skills": {"id", "name", "text", "mention"},
 }
 _TOOL_STATE_FIELDS = {
     "streaming": {"status", "input"},
-    "running": {"status", "input", "metadata"},
+    "running": {"status", "input", "metadata", "data"},
     "completed": {"status", "input", "metadata", "content"},
     "error": {"status", "input", "error", "metadata", "content"},
 }
@@ -294,7 +305,7 @@ def _check_tool(part):
             _refuse()
         return
     items = state["content"]
-    if not isinstance(items, list) or not 0 < len(items) <= MAX_PARTS:
+    if not isinstance(items, list) or len(items) > MAX_PARTS:
         _refuse()
     for item in items:
         if not isinstance(item, dict):
@@ -366,6 +377,24 @@ def _project_message(raw, seen, hidden):
     return {"id": ident, "role": kind, "text": text, "truncated": clipped}
 
 
+def _snapshot_scope(snapshot):
+    pid, project_dir, canonical, project_id, session = snapshot
+    return (
+        pid,
+        project_dir,
+        canonical,
+        project_id,
+        session.get("id"),
+        session.get("location"),
+        session.get("projectID"),
+        session.get("subpath"),
+        session.get("parentID"),
+        session.get("title"),
+        "revert" in session,
+        "fork" in session,
+    )
+
+
 def _conversation(
     request, origin, directory, ident, hidden, expected_version=NATIVE_VERSION
 ):
@@ -390,7 +419,10 @@ def _conversation(
         fetch, origin, directory, route, ident, expected_version=expected_version
     )
     _require_unmoved(fetch, messages)
-    title, _ = _plain(before[-1].get("title", ident), MAX_TITLE_BYTES, hidden)
+    raw_title = before[-1].get("title")
+    title, _ = _plain(
+        ident if raw_title is None else raw_title, MAX_TITLE_BYTES, hidden
+    )
     rows, seen, cursors = [], set(), set()
     cursor = None
     for _ in range(MAX_PAGES):
@@ -411,12 +443,10 @@ def _conversation(
             _refuse()
         cursors.add(cursor)
     _require_unmoved(fetch, messages)
-    if (
-        _snapshot(
-            fetch, origin, directory, route, ident, expected_version=expected_version
-        )
-        != before
-    ):
+    after = _snapshot(
+        fetch, origin, directory, route, ident, expected_version=expected_version
+    )
+    if _snapshot_scope(after) != _snapshot_scope(before):
         _refuse()
     return {
         "sessionID": ident,
@@ -450,7 +480,10 @@ def _request(port, authorization, path, budget):
                 or response.headers.get_all("Content-Encoding", [])
                 not in ([], ["identity"])
                 or len(sizes) != 1
-                or re.fullmatch(r"[1-9][0-9]{0,6}", sizes[0]) is None
+                or re.fullmatch(
+                    r"[1-9][0-9]{0," + str(len(str(budget)) - 1) + r"}", sizes[0]
+                )
+                is None
                 or not 0 < (size := int(sizes[0])) <= budget
             ):
                 _refuse()

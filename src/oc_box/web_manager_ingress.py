@@ -126,6 +126,9 @@ class Operation(Enum):
     TERMINAL_CHALLENGE = "terminal-challenge"
     CHAT_TRANSCRIPT = "chat-transcript-asset"
     CHAT_COMPOSER = "chat-composer-asset"
+    MANAGER_STUDIO_STYLE = "manager-studio-style"
+    CHAT_TRANSCRIPT_STYLE = "chat-transcript-style"
+    CHAT_COMPOSER_STYLE = "chat-composer-style"
     CHAT = "native-chat"
     ORIGINAL_DOCUMENT = "original-document"
     ORIGINAL_BOOTSTRAP = "original-bootstrap"
@@ -208,6 +211,9 @@ _PAGE_ASSETS = {
     Operation.MANAGER_SETTINGS_PANEL: page.SETTINGS_PANEL_PATH,
     Operation.CHAT_TRANSCRIPT: page.CHAT_TRANSCRIPT_PATH,
     Operation.CHAT_COMPOSER: page.CHAT_COMPOSER_PATH,
+    Operation.MANAGER_STUDIO_STYLE: page.STUDIO_STYLE_PATH,
+    Operation.CHAT_TRANSCRIPT_STYLE: page.CHAT_TRANSCRIPT_STYLE_PATH,
+    Operation.CHAT_COMPOSER_STYLE: page.CHAT_COMPOSER_STYLE_PATH,
 }
 _READ_TARGETS = {
     ReadQuery(ReadKind.STATUS): b"status",
@@ -1114,6 +1120,7 @@ def _exchange(
         ),
     )
     if operation in (
+        Operation.CHAT,
         Operation.STOCK_ASSET,
         Operation.STOCK_READ,
         Operation.STOCK_SESSION,
@@ -1568,6 +1575,12 @@ def _exchange(
             raw = manager_page.chat_transcript
         elif operation is Operation.CHAT_COMPOSER:
             raw = manager_page.chat_composer
+        elif operation is Operation.MANAGER_STUDIO_STYLE:
+            raw = manager_page.studio_style
+        elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
+            raw = manager_page.chat_transcript_style
+        elif operation is Operation.CHAT_COMPOSER_STYLE:
+            raw = manager_page.chat_composer_style
         elif operation is Operation.MANAGER_TERMINAL_ASSET:
             raw = manager_page.terminal_assets.get(stock_path)
         else:
