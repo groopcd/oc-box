@@ -30,14 +30,16 @@ EXPORTS = contextvars.ContextVar("oc_box_history_exports", default=None)
 # No profile waives live readiness or establishes whole-container acceptance.
 SNAPSHOT_24 = "2.4"
 SNAPSHOT_25 = "2.5"
-SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25))
-SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25))
+SNAPSHOT_2X = "2.x"
+SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25, "2.x"))
+SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25, "2.x"))
 _SHELL_SUBAGENT = frozenset(("shell", "subagent"))
 SNAPSHOT_JOB_KINDS = {
     "2.2": frozenset(("shell",)),
     "2.3": _SHELL_SUBAGENT,
     SNAPSHOT_24: _SHELL_SUBAGENT,
     SNAPSHOT_25: _SHELL_SUBAGENT,
+    SNAPSHOT_2X: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
 MAX_DONE_AUTOMATIONS = 10000
@@ -140,7 +142,7 @@ def snapshot_profile(version):
     Only canonical stable versions qualify; prereleases, build suffixes and
     unknown minor/major series must not inherit an audited contract.
     """
-    if not isinstance(version, str):
+    if type(version) is not str:
         return None
     if re.fullmatch(r"2\.3\.(?:0|[1-9][0-9]*)", version):
         return "2.3"
@@ -150,6 +152,9 @@ def snapshot_profile(version):
         return SNAPSHOT_24
     if re.fullmatch(r"2\.5\.(?:0|[1-9][0-9]*)", version):
         return SNAPSHOT_25
+    match = re.fullmatch(r"2\.(0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", version)
+    if match is not None and int(match[1]) >= 6:
+        return SNAPSHOT_2X
     return None
 
 
@@ -1963,9 +1968,9 @@ def _check_database(
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
                 _check_24_state(connection)
-            if capability_2x or profile == SNAPSHOT_25:
+            if capability_2x or profile in (SNAPSHOT_25, SNAPSHOT_2X):
                 names = _check_2x_capability_tables(connection)
-                if profile == SNAPSHOT_25 and "blob_v2" not in names:
+                if profile in (SNAPSHOT_25, SNAPSHOT_2X) and "blob_v2" not in names:
                     if startup_projects is not None:
                         raise Refusal("blob-schema")
                     _check_pre_25_blob_admission(
@@ -1974,7 +1979,7 @@ def _check_database(
                         deadline,
                         blobs_root=blobs_root,
                     )
-                if profile == SNAPSHOT_25 and (
+                if profile in (SNAPSHOT_25, SNAPSHOT_2X) and (
                     "session_inbox" in names or startup_projects is not None
                 ):
                     _check_25_inbox(connection, allow_pre_25=startup_projects is None)

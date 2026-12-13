@@ -5,6 +5,9 @@ on:
     branches: [master, devel, 'feature/**', 'fix/**']
   pull_request:
   workflow_call:
+  schedule:
+    # Weekly canary against upstream @opencode/cli@latest.
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
