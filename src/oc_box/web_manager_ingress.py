@@ -127,6 +127,7 @@ class Operation(Enum):
     CHAT_TRANSCRIPT = "chat-transcript-asset"
     CHAT_COMPOSER = "chat-composer-asset"
     MANAGER_STUDIO_STYLE = "manager-studio-style"
+    MANAGER_LIVE_PANELS = "manager-live-panels"
     CHAT_TRANSCRIPT_STYLE = "chat-transcript-style"
     CHAT_COMPOSER_STYLE = "chat-composer-style"
     CHAT = "native-chat"
@@ -212,6 +213,7 @@ _PAGE_ASSETS = {
     Operation.CHAT_TRANSCRIPT: page.CHAT_TRANSCRIPT_PATH,
     Operation.CHAT_COMPOSER: page.CHAT_COMPOSER_PATH,
     Operation.MANAGER_STUDIO_STYLE: page.STUDIO_STYLE_PATH,
+    Operation.MANAGER_LIVE_PANELS: page.LIVE_PANELS_PATH,
     Operation.CHAT_TRANSCRIPT_STYLE: page.CHAT_TRANSCRIPT_STYLE_PATH,
     Operation.CHAT_COMPOSER_STYLE: page.CHAT_COMPOSER_STYLE_PATH,
 }
@@ -1581,6 +1583,8 @@ def _exchange(
             raw = manager_page.chat_composer
         elif operation is Operation.MANAGER_STUDIO_STYLE:
             raw = manager_page.studio_style
+        elif operation is Operation.MANAGER_LIVE_PANELS:
+            raw = manager_page.live_panels
         elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
             raw = manager_page.chat_transcript_style
         elif operation is Operation.CHAT_COMPOSER_STYLE:

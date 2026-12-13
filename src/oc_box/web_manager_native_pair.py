@@ -1999,6 +1999,34 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
+        if is_attached and attempt.live_action is not None:
+            action_kind, action_text = attempt.live_action
+            try:
+                checked()
+                if action_kind == 6:
+                    result = self._owner.live_status_snapshot()
+                elif action_kind == 7:
+                    import json as _json
+
+                    result = self._owner.apply_live_limits(_json.loads(action_text))
+                elif action_kind == 8:
+                    result = self._owner.live_settings_read()
+                elif action_kind == 9:
+                    import json as _json
+
+                    result = self._owner.live_settings_write(_json.loads(action_text))
+                else:
+                    result = None
+                checked()
+            except Exception:
+                result = (
+                    {"ok": False, "message": "Live workspace action failed."}
+                    if action_kind in (7, 9)
+                    else None
+                )
+            finally:
+                workers.complete(use, activity, confirmed=True)
+            return result
         target_session = (
             attempt.select_session
             if (is_attached and attempt.select_session is not None)

@@ -1,0 +1,810 @@
+// Live Studio interactive Status dashboard (auto-updating TUI-grade graphical cards +
+// live CPU/memory/PIDs limit editing) and full TUI-parity live Settings panel.
+
+const svgNS = "http://www.w3.org/2000/svg";
+const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+const GIB = 1024 ** 3;
+
+function fmtBytes(v) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "n/a";
+  if (v < 1024) return `${Math.round(v)} B`;
+  let s = v, u = 0;
+  while (s >= 1024 && u < byteUnits.length - 1) { s /= 1024; u += 1; }
+  return `${s.toFixed(s >= 100 ? 1 : 2)} ${byteUnits[u]}`;
+}
+
+function fmtUptime(v) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "n/a";
+  if (v < 60) return `${Math.floor(v)}s`;
+  const d = Math.floor(v / 86400), h = Math.floor((v % 86400) / 3600);
+  const m = Math.floor((v % 3600) / 60), s = Math.floor(v % 60);
+  return d ? `${d}d ${h}h ${m}m` : h ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+}
+
+const fmtPct = v => (typeof v === "number" && Number.isFinite(v)) ? `${(Math.round(v * 10) / 10).toFixed(1)}%` : "n/a";
+const clampPct = v => (typeof v === "number" && Number.isFinite(v)) ? Math.max(0, Math.min(100, v)) : 0;
+const toneFor = pct => pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
+
+function makeSparkline(document, values, colorClass) {
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", `studio-spark studio-spark-${colorClass}`);
+  svg.setAttribute("viewBox", "0 0 180 34");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const pts = values.slice(-60);
+  if (pts.length >= 2) {
+    const step = 180 / Math.max(1, pts.length - 1);
+    const coords = pts.map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (32 - (clampPct(v) / 100) * 28).toFixed(1);
+      return `${x},${y}`;
+    });
+    const area = document.createElementNS(svgNS, "polygon");
+    area.setAttribute("class", "studio-spark-fill");
+    area.setAttribute("points", `0,34 ${coords.join(" ")} 180,34`);
+    const line = document.createElementNS(svgNS, "polyline");
+    line.setAttribute("class", "studio-spark-line");
+    line.setAttribute("points", coords.join(" "));
+    svg.append(area, line);
+  }
+  return svg;
+}
+
+function makeGauge(document, pct, tone) {
+  const wrap = document.createElement("div");
+  wrap.className = "studio-gauge";
+  const fill = document.createElement("div");
+  fill.className = `studio-gauge-fill studio-tone-${tone}`;
+  fill.style.width = `${clampPct(pct).toFixed(1)}%`;
+  wrap.append(fill);
+  return wrap;
+}
+
+export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive, listenerOptions }) {
+  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy" };
+
+  // 1. Live Auto-Updating TUI-Grade Status Dashboard (#studio-live-status)
+  const liveStatusMount = document.createElement("section");
+  liveStatusMount.id = "studio-live-status";
+  liveStatusMount.setAttribute("aria-label", "Live workspace status");
+  liveStatusMount.hidden = true;
+
+  const statusBar = document.createElement("div");
+  statusBar.className = "studio-live-bar";
+  const livePill = document.createElement("span");
+  livePill.className = "studio-live-pill";
+  livePill.textContent = "● Live · updating";
+  const statusStamp = document.createElement("span");
+  statusStamp.className = "studio-live-stamp";
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.textContent = "Pause";
+  const resetCardsBtn = document.createElement("button");
+  resetCardsBtn.type = "button";
+  resetCardsBtn.textContent = "Reset cards";
+  const limitFeedback = document.createElement("p");
+  limitFeedback.className = "studio-limit-feedback";
+  limitFeedback.setAttribute("role", "status");
+  statusBar.append(livePill, statusStamp, pauseBtn, resetCardsBtn);
+
+  const deck = document.createElement("div");
+  deck.className = "studio-status-deck";
+  liveStatusMount.append(statusBar, limitFeedback, deck);
+
+  const hist = { hostCpu: [], hostRam: [], wsCpu: [], wsRam: [] };
+  const limitDraft = { cpuCores: null, memBytes: null, pids: null, applying: false };
+  let latestStatus = null;
+  let statusVisible = false;
+  let statusTimer = null;
+  let maximizedId = null;
+  const minimizedSet = new Set();
+  let draggedId = null;
+
+  const cardSpecs = [
+    ["ws-cpu", "Workspace CPU"],
+    ["ws-mem", "Workspace Memory"],
+    ["ws-limits", "Limits & I/O"],
+    ["ws-runtime", "Container & Runtime"],
+    ["host-cpu", "Host CPU"],
+    ["host-ram", "Host RAM"],
+    ["host-fs", "Host Home FS"],
+  ];
+  const cardEls = new Map();
+
+  function syncCardStates() {
+    deck.dataset.maximized = maximizedId ? "true" : "false";
+    for (const [id, rec] of cardEls) {
+      const isMax = maximizedId === id;
+      const isMin = minimizedSet.has(id) && !isMax;
+      rec.el.hidden = maximizedId !== null && !isMax;
+      rec.el.classList.toggle("is-maximized", isMax);
+      rec.el.classList.toggle("is-minimized", isMin);
+      rec.body.hidden = isMin;
+      rec.minBtn.textContent = isMin ? "+" : "–";
+      rec.minBtn.title = isMin ? "Expand card" : "Minimize card";
+      rec.maxBtn.textContent = isMax ? "⤡" : "⤢";
+      rec.maxBtn.title = isMax ? "Restore card" : "Maximize card";
+    }
+  }
+
+  for (const [id, label] of cardSpecs) {
+    const card = document.createElement("article");
+    card.className = "studio-dash-card";
+    card.dataset.cardId = id;
+    const head = document.createElement("header");
+    head.className = "studio-dash-head";
+    head.draggable = true;
+    const grip = document.createElement("span");
+    grip.className = "studio-dash-grip";
+    grip.textContent = "⋮⋮";
+    grip.setAttribute("aria-hidden", "true");
+    const titleEl = document.createElement("h3");
+    titleEl.textContent = label;
+    const ctrls = document.createElement("div");
+    ctrls.className = "studio-dash-ctrls";
+    const moveLeft = document.createElement("button");
+    moveLeft.type = "button";
+    moveLeft.textContent = "◀";
+    moveLeft.title = "Move card left";
+    moveLeft.setAttribute("aria-label", `Move ${label} left`);
+    const moveRight = document.createElement("button");
+    moveRight.type = "button";
+    moveRight.textContent = "▶";
+    moveRight.title = "Move card right";
+    moveRight.setAttribute("aria-label", `Move ${label} right`);
+    const minBtn = document.createElement("button");
+    minBtn.type = "button";
+    minBtn.textContent = "–";
+    minBtn.setAttribute("aria-label", `Minimize ${label}`);
+    const maxBtn = document.createElement("button");
+    maxBtn.type = "button";
+    maxBtn.textContent = "⤢";
+    maxBtn.setAttribute("aria-label", `Maximize ${label}`);
+    ctrls.append(moveLeft, moveRight, minBtn, maxBtn);
+    head.append(grip, titleEl, ctrls);
+    const body = document.createElement("div");
+    body.className = "studio-dash-body";
+    body.textContent = "Loading…";
+    card.append(head, body);
+
+    moveLeft.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (card.previousElementSibling) deck.insertBefore(card, card.previousElementSibling);
+    });
+    moveRight.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (card.nextElementSibling) deck.insertBefore(card.nextElementSibling, card);
+    });
+    minBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (maximizedId === id) maximizedId = null;
+      if (minimizedSet.has(id)) minimizedSet.delete(id);
+      else minimizedSet.add(id);
+      syncCardStates();
+    });
+    maxBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      maximizedId = maximizedId === id ? null : id;
+      minimizedSet.delete(id);
+      syncCardStates();
+    });
+    head.addEventListener("dragstart", ev => {
+      draggedId = id;
+      card.classList.add("is-dragging");
+      ev.dataTransfer?.setData("text/plain", id);
+    });
+    head.addEventListener("dragend", () => {
+      draggedId = null;
+      card.classList.remove("is-dragging");
+      for (const rec of cardEls.values()) rec.el.classList.remove("is-drop-target");
+    });
+    card.addEventListener("dragover", ev => {
+      if (!draggedId || draggedId === id) return;
+      ev.preventDefault();
+      card.classList.add("is-drop-target");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("is-drop-target"));
+    card.addEventListener("drop", ev => {
+      if (!draggedId || draggedId === id) return;
+      ev.preventDefault();
+      card.classList.remove("is-drop-target");
+      const src = cardEls.get(draggedId)?.el;
+      if (!src || src === card) return;
+      const all = [...deck.children];
+      if (all.indexOf(src) < all.indexOf(card)) deck.insertBefore(src, card.nextElementSibling);
+      else deck.insertBefore(src, card);
+    });
+    card.addEventListener("pointerup", () => {
+      if (card.style.width) card.classList.add("is-custom-size");
+    });
+
+    deck.append(card);
+    cardEls.set(id, { el: card, body, minBtn, maxBtn });
+  }
+
+  resetCardsBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    maximizedId = null;
+    minimizedSet.clear();
+    for (const [id] of cardSpecs) {
+      const rec = cardEls.get(id);
+      if (!rec) continue;
+      rec.el.style.width = "";
+      rec.el.style.height = "";
+      rec.el.classList.remove("is-custom-size");
+      deck.append(rec.el);
+    }
+    syncCardStates();
+  });
+
+  function updateLiveBar() {
+    livePill.textContent = livePrefs.autoRefresh ? `● Live · ${livePrefs.intervalSec}s` : "⏸ Paused";
+    livePill.classList.toggle("is-paused", !livePrefs.autoRefresh);
+    pauseBtn.textContent = livePrefs.autoRefresh ? "Pause" : "Resume";
+  }
+
+  pauseBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    livePrefs.autoRefresh = !livePrefs.autoRefresh;
+    updateLiveBar();
+    if (livePrefs.autoRefresh && statusVisible) scheduleStatusPoll(50);
+  });
+
+  async function applyLiveLimitChange(payload) {
+    if (limitDraft.applying) return;
+    limitDraft.applying = true;
+    limitFeedback.textContent = "Applying live container limits…";
+    try {
+      const res = await runLive(7, JSON.stringify(payload), { wait: true });
+      if (!alive()) return;
+      if (res?.ok) {
+        limitDraft.cpuCores = limitDraft.memBytes = limitDraft.pids = null;
+        limitFeedback.textContent = res.message || "Live resource limits updated.";
+        if (res.status) renderLiveStatus(res.status);
+      } else {
+        limitFeedback.textContent = res?.message || "Could not update live resource limits.";
+      }
+    } catch {
+      if (alive()) limitFeedback.textContent = "Could not update live resource limits.";
+    } finally {
+      limitDraft.applying = false;
+      if (latestStatus) renderLiveStatus(latestStatus);
+    }
+  }
+
+  function renderLiveStatus(snap) {
+    latestStatus = snap;
+    const h = snap.host || {};
+    const w = snap.workspace || {};
+    const m = w.metrics || {};
+    const eff = w.effective_limits || {};
+    const cfg = w.configured_limits || {};
+    if (typeof snap.sampled_at === "string") {
+      statusStamp.textContent = snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC");
+    }
+    if (typeof h.cpu_percent === "number") hist.hostCpu.push(h.cpu_percent);
+    if (typeof h.memory_percent === "number") hist.hostRam.push(h.memory_percent);
+    const wsCpuGauge = (typeof m.cpu_percent === "number" && typeof eff.cpu_cores === "number" && eff.cpu_cores > 0)
+      ? (m.cpu_percent / (eff.cpu_cores * 100)) * 100
+      : (typeof m.cpu_percent === "number" ? m.cpu_percent : null);
+    const wsRamPct = (typeof m.memory_bytes === "number" && typeof eff.memory_bytes === "number" && eff.memory_bytes > 0)
+      ? (m.memory_bytes / eff.memory_bytes) * 100
+      : (typeof m.memory_percent === "number" ? m.memory_percent : null);
+    if (wsCpuGauge !== null) hist.wsCpu.push(wsCpuGauge);
+    if (wsRamPct !== null) hist.wsRam.push(wsRamPct);
+    for (const arr of Object.values(hist)) if (arr.length > 60) arr.splice(0, arr.length - 60);
+
+    // Card 1: Workspace CPU + inline ±0.5 live stepper
+    {
+      const b = cardEls.get("ws-cpu").body;
+      const baseCores = typeof eff.cpu_cores === "number" && eff.cpu_cores > 0 ? eff.cpu_cores : null;
+      const staged = limitDraft.cpuCores ?? baseCores;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtPct(m.cpu_percent);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = baseCores ? `Quota: ${baseCores} cores` : "Quota: unlimited";
+      top.append(big, sub);
+      const ctrl = document.createElement("div");
+      ctrl.className = "studio-stepper";
+      const minus = document.createElement("button");
+      minus.type = "button"; minus.textContent = "− 0.5";
+      const val = document.createElement("span");
+      val.className = "studio-stepper-val";
+      val.textContent = staged !== null ? `${staged} cores` + (limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores ? " *" : "") : "n/a";
+      const plus = document.createElement("button");
+      plus.type = "button"; plus.textContent = "+ 0.5";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
+      const changed = baseCores !== null && limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores;
+      minus.disabled = baseCores === null || staged <= 0.5 || limitDraft.applying;
+      plus.disabled = baseCores === null || limitDraft.applying;
+      applyBtn.disabled = !changed || limitDraft.applying;
+      minus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseCores === null) return;
+        const next = Math.max(0.5, Math.round(((limitDraft.cpuCores ?? baseCores) - 0.5) * 10) / 10);
+        limitDraft.cpuCores = next === baseCores ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      plus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseCores === null) return;
+        const next = Math.round(((limitDraft.cpuCores ?? baseCores) + 0.5) * 10) / 10;
+        limitDraft.cpuCores = next === baseCores ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      applyBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !changed) return;
+        void applyLiveLimitChange({ cpu_cores: limitDraft.cpuCores });
+      });
+      ctrl.append(minus, val, plus, applyBtn);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "100% = 1 core · live podman update";
+      b.replaceChildren(top, makeGauge(document, wsCpuGauge ?? 0, toneFor(wsCpuGauge ?? 0)), makeSparkline(document, hist.wsCpu, "cpu"), ctrl, note);
+    }
+
+    // Card 2: Workspace Memory + inline ±1 GiB live stepper
+    {
+      const b = cardEls.get("ws-mem").body;
+      const baseMem = typeof eff.memory_bytes === "number" && eff.memory_bytes > 0 ? eff.memory_bytes : null;
+      const staged = limitDraft.memBytes ?? baseMem;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(m.memory_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = baseMem ? `/ ${fmtBytes(baseMem)} (${fmtPct(wsRamPct)})` : "/ unlimited";
+      top.append(big, sub);
+      const ctrl = document.createElement("div");
+      ctrl.className = "studio-stepper";
+      const minus = document.createElement("button");
+      minus.type = "button"; minus.textContent = "− 1 GiB";
+      const val = document.createElement("span");
+      val.className = "studio-stepper-val";
+      val.textContent = staged !== null ? `${fmtBytes(staged)}` + (limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem ? " *" : "") : "n/a";
+      const plus = document.createElement("button");
+      plus.type = "button"; plus.textContent = "+ 1 GiB";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
+      const changed = baseMem !== null && limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem;
+      minus.disabled = baseMem === null || staged <= GIB || limitDraft.applying;
+      plus.disabled = baseMem === null || limitDraft.applying;
+      applyBtn.disabled = !changed || limitDraft.applying;
+      minus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseMem === null) return;
+        const next = Math.max(GIB, (limitDraft.memBytes ?? baseMem) - GIB);
+        limitDraft.memBytes = next === baseMem ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      plus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseMem === null) return;
+        const next = (limitDraft.memBytes ?? baseMem) + GIB;
+        limitDraft.memBytes = next === baseMem ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      applyBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !changed) return;
+        void applyLiveLimitChange({ memory_bytes: limitDraft.memBytes });
+      });
+      ctrl.append(minus, val, plus, applyBtn);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "Preserves swap allowance · live update";
+      b.replaceChildren(top, makeGauge(document, wsRamPct ?? 0, toneFor(wsRamPct ?? 0)), makeSparkline(document, hist.wsRam, "mem"), ctrl, note);
+    }
+
+    // Card 3: Workspace Limits & I/O + PIDs live increase
+    {
+      const b = cardEls.get("ws-limits").body;
+      const pids = typeof m.pids === "number" ? m.pids : null;
+      const pidsLim = typeof eff.pids === "number" && eff.pids > 0 ? eff.pids : null;
+      const pidsPct = (pids !== null && pidsLim) ? (pids / pidsLim) * 100 : 0;
+      const stagedPids = limitDraft.pids ?? pidsLim;
+      const pRow = document.createElement("div");
+      pRow.className = "studio-metric-row";
+      const pBig = document.createElement("strong");
+      pBig.textContent = `Processes: ${pids ?? "n/a"}`;
+      const pSub = document.createElement("span");
+      pSub.className = "studio-metric-sub";
+      pSub.textContent = pidsLim ? `Limit ${pidsLim}` : "Unlimited";
+      pRow.append(pBig, pSub);
+
+      const pCtrl = document.createElement("div");
+      pCtrl.className = "studio-stepper";
+      const pPlus = document.createElement("button");
+      pPlus.type = "button"; pPlus.textContent = "+ 512 PIDs";
+      const pVal = document.createElement("span");
+      pVal.className = "studio-stepper-val";
+      pVal.textContent = stagedPids ? `${stagedPids}` + (limitDraft.pids && limitDraft.pids !== pidsLim ? " *" : "") : "n/a";
+      const pApply = document.createElement("button");
+      pApply.type = "button"; pApply.className = "studio-apply-btn"; pApply.textContent = "Apply";
+      const pChanged = pidsLim !== null && limitDraft.pids !== null && limitDraft.pids > pidsLim;
+      pPlus.disabled = pidsLim === null || limitDraft.applying;
+      pApply.disabled = !pChanged || limitDraft.applying;
+      pPlus.addEventListener("click", ev => {
+        if (!ev.isTrusted || pidsLim === null) return;
+        limitDraft.pids = (limitDraft.pids ?? pidsLim) + 512;
+        renderLiveStatus(latestStatus);
+      });
+      pApply.addEventListener("click", ev => {
+        if (!ev.isTrusted || !pChanged) return;
+        void applyLiveLimitChange({ pids: limitDraft.pids });
+      });
+      pCtrl.append(pPlus, pVal, pApply);
+
+      const kv = document.createElement("dl");
+      kv.className = "studio-kv";
+      for (const [k, v] of [
+        ["Block reads", fmtBytes(m.block_read_bytes)],
+        ["Block writes", fmtBytes(m.block_write_bytes)],
+        ["Saved CPU", cfg.cpu_cores ? `${cfg.cpu_cores} cores` : "Default"],
+        ["Saved RAM", cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "Default"],
+        ["Saved swap", cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "Default"],
+      ]) {
+        const dt = document.createElement("dt"); dt.textContent = k;
+        const dd = document.createElement("dd"); dd.textContent = v;
+        kv.append(dt, dd);
+      }
+      b.replaceChildren(pRow, makeGauge(document, pidsPct, toneFor(pidsPct)), pCtrl, kv);
+    }
+
+    // Card 4: Container & Runtime + Pressure badges
+    {
+      const b = cardEls.get("ws-runtime").body;
+      const badge = document.createElement("span");
+      badge.className = `studio-state-pill studio-state-${w.state === "running" ? "ok" : "warn"}`;
+      badge.textContent = `● ${(w.state || "unknown").toUpperCase()}`;
+      const kv = document.createElement("dl");
+      kv.className = "studio-kv";
+      for (const [k, v] of [
+        ["OS / Runtime", `${w.distro || "linux"} · OpenCode ${w.opencode_version || "?"}`],
+        ["Uptime", fmtUptime(w.uptime_seconds)],
+        ["Project dir", w.project_status || "unknown"],
+        ["Restarts / OOM", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`],
+      ]) {
+        const dt = document.createElement("dt"); dt.textContent = k;
+        const dd = document.createElement("dd"); dd.textContent = v;
+        kv.append(dt, dd);
+      }
+      const nodes = [badge, kv];
+      if (w.pressure?.resources) {
+        const pRow = document.createElement("div");
+        pRow.className = "studio-pressure-pills";
+        for (const [rk, rv] of Object.entries(w.pressure.resources)) {
+          const pill = document.createElement("span");
+          const lvl = rv?.level || "unknown";
+          pill.className = `studio-pressure-pill studio-lvl-${lvl}`;
+          pill.textContent = `${rk}: ${lvl}`;
+          pRow.append(pill);
+        }
+        nodes.push(pRow);
+      }
+      b.replaceChildren(...nodes);
+    }
+
+    // Card 5: Host CPU
+    {
+      const b = cardEls.get("host-cpu").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtPct(h.cpu_percent);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = "Whole host · 0–100%";
+      top.append(big, sub);
+      b.replaceChildren(top, makeGauge(document, h.cpu_percent ?? 0, toneFor(h.cpu_percent ?? 0)), makeSparkline(document, hist.hostCpu, "cpu"));
+    }
+
+    // Card 6: Host RAM
+    {
+      const b = cardEls.get("host-ram").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(h.memory_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = `/ ${fmtBytes(h.memory_total_bytes)} (${fmtPct(h.memory_percent)})`;
+      top.append(big, sub);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = h.swap_total_bytes ? `Host swap: ${fmtBytes(h.swap_bytes)} / ${fmtBytes(h.swap_total_bytes)}` : "Whole host RAM";
+      b.replaceChildren(top, makeGauge(document, h.memory_percent ?? 0, toneFor(h.memory_percent ?? 0)), makeSparkline(document, hist.hostRam, "mem"), note);
+    }
+
+    // Card 7: Host Home FS
+    {
+      const b = cardEls.get("host-fs").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(h.home_used_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = `/ ${fmtBytes(h.home_total_bytes)} (${fmtPct(h.home_percent)})`;
+      top.append(big, sub);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "OS-reported home capacity";
+      b.replaceChildren(top, makeGauge(document, h.home_percent ?? 0, toneFor(h.home_percent ?? 0)), note);
+    }
+  }
+
+  function stopStatusPoll() {
+    if (statusTimer !== null) {
+      clearTimeout(statusTimer);
+      statusTimer = null;
+    }
+  }
+
+  function scheduleStatusPoll(delayMs) {
+    stopStatusPoll();
+    if (!alive() || !statusVisible || !livePrefs.autoRefresh || document.hidden) return;
+    statusTimer = setTimeout(async () => {
+      statusTimer = null;
+      if (!alive() || !statusVisible || document.hidden) return;
+      try {
+        const snap = await runLive(6, "", { wait: false });
+        if (snap && alive()) renderLiveStatus(snap);
+      } catch { /* retry next tick */ }
+      if (alive() && statusVisible && livePrefs.autoRefresh && !document.hidden) {
+        scheduleStatusPoll(Math.max(1, livePrefs.intervalSec) * 1000);
+      }
+    }, delayMs);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopStatusPoll();
+    else if (statusVisible && livePrefs.autoRefresh) scheduleStatusPoll(150);
+  }, listenerOptions);
+
+  // 2. Live TUI-Parity Settings Panel (#studio-live-settings)
+  const liveSettingsMount = document.createElement("section");
+  liveSettingsMount.id = "studio-live-settings";
+  liveSettingsMount.setAttribute("aria-label", "Workspace settings");
+  liveSettingsMount.hidden = true;
+  let settingsLoaded = false;
+
+  function renderLiveSettings(data) {
+    const prefs = data.preferences || {};
+    const logData = data.logging || {};
+    const ceil = data.ceilings || {};
+    const cfg = data.configured_limits || {};
+    const grid = document.createElement("div");
+    grid.className = "studio-settings-grid";
+
+    const makeCard = titleText => {
+      const sec = document.createElement("section");
+      sec.className = "workspace-manager-card studio-settings-card";
+      const h3 = document.createElement("h3");
+      h3.textContent = titleText;
+      sec.append(h3);
+      return sec;
+    };
+    const makeCheck = (labelText, checked) => {
+      const lbl = document.createElement("label");
+      lbl.className = "studio-check-row";
+      const inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = Boolean(checked);
+      const sp = document.createElement("span");
+      sp.textContent = labelText;
+      lbl.append(inp, sp);
+      return [lbl, inp];
+    };
+
+    // Card 1: Dashboard & Monitoring
+    const dashCard = makeCard("Dashboard & monitoring (this browser)");
+    const [autoRefLbl, autoRefInp] = makeCheck("Auto-refresh Status cards", livePrefs.autoRefresh);
+    const intLbl = document.createElement("label");
+    intLbl.className = "workspace-manager-field";
+    const intSp = document.createElement("span"); intSp.textContent = "Status refresh interval (seconds, 1–60)";
+    const intInp = document.createElement("input");
+    intInp.type = "number"; intInp.min = "1"; intInp.max = "60"; intInp.value = String(livePrefs.intervalSec);
+    intLbl.append(intSp, intInp);
+    const themeLbl = document.createElement("label");
+    themeLbl.className = "workspace-manager-field";
+    const themeSp = document.createElement("span"); themeSp.textContent = "Theme";
+    const themeSel = document.createElement("select");
+    for (const [val, cap] of [["navy", "oc-box Navy"], ["slate", "Midnight Slate"], ["contrast", "High Contrast"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      themeSel.append(opt);
+    }
+    themeSel.value = livePrefs.theme;
+    themeLbl.append(themeSp, themeSel);
+    const dashNotice = document.createElement("p");
+    dashNotice.className = "studio-settings-note";
+    dashNotice.setAttribute("role", "status");
+    const applyDash = () => {
+      livePrefs.autoRefresh = autoRefInp.checked;
+      const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
+      livePrefs.intervalSec = sec;
+      intInp.value = String(sec);
+      livePrefs.theme = themeSel.value;
+      document.documentElement.dataset.studioTheme = livePrefs.theme;
+      updateLiveBar();
+      dashNotice.textContent = "Dashboard preferences updated.";
+    };
+    autoRefInp.addEventListener("change", applyDash);
+    intInp.addEventListener("change", applyDash);
+    themeSel.addEventListener("change", applyDash);
+    dashCard.append(autoRefLbl, intLbl, themeLbl, dashNotice);
+
+    // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
+    const prefCard = makeCard("Workspace preferences (future client launches)");
+    const prefInputs = {};
+    for (const [k, labelText] of [
+      ["host_drop", "Host drop (drag & drop files into workspace)"],
+      ["host_clipboard", "Host clipboard bridge"],
+      ["host_clipboard_symlinks", "Allow host clipboard symlinks"],
+      ["image_preview", "Terminal image preview"],
+      ["live_history_sync", "Live history sync"],
+      ["live_history_sync_sidebar", "Live history sync sidebar"],
+      ["features_sidebar", "Features sidebar"],
+      ["activity_timeline", "Activity timeline add-on"],
+      ["inline_timestamps", "Inline timestamps add-on"],
+    ]) {
+      const [lbl, inp] = makeCheck(labelText, prefs[k]);
+      prefInputs[k] = inp;
+      prefCard.append(lbl);
+    }
+    const foLbl = document.createElement("label");
+    foLbl.className = "workspace-manager-field";
+    const foSp = document.createElement("span");
+    foSp.textContent = `Host file open (install default: ${prefs.host_file_open_default ? "enabled" : "disabled"})`;
+    const foSel = document.createElement("select");
+    for (const [val, cap] of [["inherit", "Inherit install policy"], ["true", "Enabled"], ["false", "Disabled"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      foSel.append(opt);
+    }
+    foSel.value = prefs.host_file_open === null || prefs.host_file_open === undefined ? "inherit" : String(prefs.host_file_open);
+    foLbl.append(foSp, foSel);
+    const logoLbl = document.createElement("label");
+    logoLbl.className = "workspace-manager-field";
+    const logoSp = document.createElement("span"); logoSp.textContent = "TUI startup logo";
+    const logoSel = document.createElement("select");
+    for (const [val, cap] of [["graphics", "Graphics"], ["ascii", "ASCII"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      logoSel.append(opt);
+    }
+    logoSel.value = prefs.startup_logo || "graphics";
+    logoLbl.append(logoSp, logoSel);
+    const prefSave = document.createElement("button");
+    prefSave.type = "button"; prefSave.className = "studio-apply-btn"; prefSave.textContent = "Save workspace preferences";
+    const prefStatus = document.createElement("p"); prefStatus.className = "studio-settings-note"; prefStatus.setAttribute("role", "status");
+    prefSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      prefSave.disabled = true;
+      prefStatus.textContent = "Saving…";
+      const values = {};
+      for (const [k, inp] of Object.entries(prefInputs)) values[k] = inp.checked;
+      if (foSel.value !== "inherit") values.host_file_open = foSel.value === "true";
+      values.startup_logo = logoSel.value;
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "preferences", values }), { wait: true });
+        prefStatus.textContent = res?.message || "Save failed.";
+      } catch { prefStatus.textContent = "Save failed."; }
+      finally { prefSave.disabled = false; }
+    });
+    prefCard.append(foLbl, logoLbl, prefSave, prefStatus);
+
+    // Card 3: Host Logging (~/.config/oc-box/config.json)
+    const logCard = makeCard("Host activity logging");
+    const [useDefLbl, useDefInp] = makeCheck("Use default private log directory", !logData.directory);
+    const dirLbl = document.createElement("label");
+    dirLbl.className = "workspace-manager-field";
+    const dirSp = document.createElement("span"); dirSp.textContent = "Private log directory";
+    const dirInp = document.createElement("input");
+    dirInp.type = "text"; dirInp.value = logData.directory || "";
+    dirInp.placeholder = logData.effective_directory || "~/.local/state/oc-box/logs";
+    dirInp.disabled = useDefInp.checked;
+    useDefInp.addEventListener("change", () => { dirInp.disabled = useDefInp.checked; });
+    dirLbl.append(dirSp, dirInp);
+    const [jLbl, jInp] = makeCheck("Mirror activity events to systemd journald", logData.journald);
+    const logSave = document.createElement("button");
+    logSave.type = "button"; logSave.className = "studio-apply-btn"; logSave.textContent = "Save host logging";
+    logSave.disabled = !logData.available;
+    const logStatus = document.createElement("p"); logStatus.className = "studio-settings-note"; logStatus.setAttribute("role", "status");
+    logSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      logSave.disabled = true;
+      logStatus.textContent = "Saving…";
+      const values = { directory: useDefInp.checked ? null : dirInp.value.trim(), journald: jInp.checked };
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "logging", values }), { wait: true });
+        logStatus.textContent = res?.message || "Save failed.";
+      } catch { logStatus.textContent = "Save failed."; }
+      finally { logSave.disabled = false; }
+    });
+    logCard.append(useDefLbl, dirLbl, jLbl, logSave, logStatus);
+
+    // Card 4: Saved Resource Limits & Auto-Scaling Ceilings
+    const limCard = makeCard("Saved limits & auto-scaling ceilings");
+    const limInfo = document.createElement("p");
+    limInfo.className = "studio-settings-note";
+    limInfo.textContent = `Saved workspace.json limits — CPUs: ${cfg.cpu_cores ?? "default"}, Memory: ${cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "default"}, PIDs: ${cfg.pids ?? "default"}, Swap: ${cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "default"}. Stop the workspace to change saved defaults via 'oc-box reset', or adjust live limits on Status.`;
+    const makeNumField = (labelText, val, step = "1") => {
+      const l = document.createElement("label"); l.className = "workspace-manager-field";
+      const s = document.createElement("span"); s.textContent = labelText;
+      const i = document.createElement("input"); i.type = "number"; i.min = "0"; i.step = step;
+      i.placeholder = "Unset"; i.value = val != null ? String(val) : "";
+      l.append(s, i);
+      return [l, i];
+    };
+    const [cCpuLbl, cCpuInp] = makeNumField("Auto-scaling CPU ceiling (cores)", ceil.cpu != null ? ceil.cpu / 1000 : null, "0.5");
+    const [cMemLbl, cMemInp] = makeNumField("Auto-scaling memory ceiling (GiB)", ceil.memory != null ? Math.round((ceil.memory / GIB) * 10) / 10 : null, "1");
+    const [cSwapLbl, cSwapInp] = makeNumField("Auto-scaling swap ceiling (GiB)", ceil.swap != null ? Math.round((ceil.swap / GIB) * 10) / 10 : null, "1");
+    const [cPidsLbl, cPidsInp] = makeNumField("Auto-scaling PIDs ceiling", ceil.tasks ?? null, "128");
+    const ceilSave = document.createElement("button");
+    ceilSave.type = "button"; ceilSave.className = "studio-apply-btn"; ceilSave.textContent = "Save auto-scaling ceilings";
+    ceilSave.disabled = !ceil.available;
+    const ceilStatus = document.createElement("p"); ceilStatus.className = "studio-settings-note"; ceilStatus.setAttribute("role", "status");
+    ceilSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      ceilSave.disabled = true;
+      ceilStatus.textContent = "Saving…";
+      const parseOpt = (inp, mult = 1) => inp.value.trim() === "" ? null : Math.round(Number(inp.value) * mult);
+      const values = {
+        cpu: parseOpt(cCpuInp, 1000),
+        memory: parseOpt(cMemInp, GIB),
+        swap: parseOpt(cSwapInp, GIB),
+        tasks: parseOpt(cPidsInp, 1),
+      };
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "ceilings", values }), { wait: true });
+        ceilStatus.textContent = res?.message || "Save failed.";
+      } catch { ceilStatus.textContent = "Save failed."; }
+      finally { ceilSave.disabled = false; }
+    });
+    limCard.append(limInfo, cCpuLbl, cMemLbl, cSwapLbl, cPidsLbl, ceilSave, ceilStatus);
+
+    grid.append(dashCard, prefCard, logCard, limCard);
+    liveSettingsMount.replaceChildren(grid);
+  }
+
+  async function loadLiveSettings() {
+    liveSettingsMount.textContent = "Loading settings…";
+    try {
+      const data = await runLive(8, "", { wait: true });
+      if (data && alive()) {
+        settingsLoaded = true;
+        renderLiveSettings(data);
+      } else if (alive()) {
+        liveSettingsMount.textContent = "Workspace settings could not be loaded.";
+      }
+    } catch {
+      if (alive()) liveSettingsMount.textContent = "Workspace settings could not be loaded.";
+    }
+  }
+
+  mainEl.insertBefore(liveStatusMount, status);
+  mainEl.insertBefore(liveSettingsMount, status);
+
+  return kind => {
+    const isStatus = kind === "status";
+    const isSettings = kind === "settings";
+    statusVisible = isStatus;
+    liveStatusMount.hidden = !isStatus;
+    liveSettingsMount.hidden = !isSettings;
+    if (isStatus) {
+      updateLiveBar();
+      syncCardStates();
+      scheduleStatusPoll(latestStatus ? 500 : 120);
+    } else {
+      stopStatusPoll();
+    }
+    if (isSettings && !settingsLoaded) {
+      void loadLiveSettings();
+    }
+    return isStatus || isSettings;
+  };
+}

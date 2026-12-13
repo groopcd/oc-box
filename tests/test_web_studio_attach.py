@@ -503,6 +503,51 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
         )
         self.assertEqual([a["id"] for a in rail["archived"]], ["ses_arch"])
 
+    def test_live_status_and_settings_read_write_contracts(self):
+        with tempfile.TemporaryDirectory(prefix="studio-live-settings-") as td:
+            root = Path(td)
+            state = root / "state"
+            proj = root / "demo"
+            state.mkdir(mode=0o700)
+            proj.mkdir(mode=0o700)
+            with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(state)}):
+                ws_path, ws_data = box.create_workspace(proj, "tumbleweed")
+                ws_data["opencode_version"] = "2.5.1"
+                box.atomic_json(ws_path, ws_data)
+                fake = object.__new__(attach.AttachedStudioOwner)
+                fake._host_sampler = None
+                fake._connection = {"workspace": ws_data["id"]}
+                fake.data = ws_data
+                fake.owner = SimpleNamespace(box=box, path=ws_path)
+                snap = fake.live_status_snapshot()
+                self.assertIn("host", snap)
+                self.assertIn("workspace", snap)
+                self.assertEqual(snap["workspace"]["name"], "demo")
+
+                settings = fake.live_settings_read()
+                self.assertIn("preferences", settings)
+                self.assertEqual(settings["preferences"]["host_drop"], True)
+                self.assertEqual(settings["preferences"]["activity_timeline"], False)
+
+                saved = fake.live_settings_write(
+                    {
+                        "section": "preferences",
+                        "values": {
+                            "host_drop": False,
+                            "activity_timeline": True,
+                            "inline_timestamps": True,
+                            "startup_logo": "ascii",
+                        },
+                    }
+                )
+                self.assertTrue(saved["ok"], saved)
+                self.assertFalse(saved["settings"]["preferences"]["host_drop"])
+                self.assertTrue(saved["settings"]["preferences"]["activity_timeline"])
+                self.assertTrue(saved["settings"]["preferences"]["inline_timestamps"])
+                self.assertEqual(
+                    saved["settings"]["preferences"]["startup_logo"], "ascii"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

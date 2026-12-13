@@ -217,10 +217,12 @@ export function createManagerTerminalPanel(mount, {
     surface?.destroy();
   }
 
+  const reattachMode = !singleLifetime && mount.dataset?.reattach === "true";
+
   function finish(own, copy, { reattachable = false } = {}) {
     if (attempt !== own) return;
     attempt = null;
-    if (reattachable && !singleLifetime && mount.dataset?.reattach === "true") spent = false;
+    if ((reattachable || reattachMode) && !singleLifetime && mount.dataset?.reattach === "true") spent = false;
     notice = copy;
     updateNotice = "";
     closeDisplay(own);
@@ -232,6 +234,7 @@ export function createManagerTerminalPanel(mount, {
   function fence(own, copy, updateCopy = "") {
     if (!current(own) || own.fenced || own.phase === "detaching") return;
     own.fenced = true;
+    if (reattachMode) spent = false;
     notice = `${copy} ${cleanupUnknown}`;
     updateNotice = updateCopy;
     closeDisplay(own);
@@ -274,6 +277,10 @@ export function createManagerTerminalPanel(mount, {
         "native size was not verified.";
     } else if (view.operation === "input" && previous?.operation !== "input") updateNotice = "";
     sync();
+    if (reattachMode && view.docked && view.displayed && (!previous || !previous.displayed)) {
+      if (!previous?.displayed && view.revision === 0) own.panel.scheduleFit?.(60);
+      own.panel.focusInput?.();
+    }
   }
 
   function resizeReady(panel) {
@@ -517,7 +524,9 @@ export function createManagerTerminalPanel(mount, {
     const windowNotice = element(document, "p", "workspace-manager-terminal-window-status");
     windowNotice.setAttribute("role", "status");
     const dock = element(document, "div", "workspace-manager-terminal-dock");
-    Object.assign(dock.style, { position: "relative", width: "max-content", minWidth: "min(100%, 180px)", maxWidth: "100%" });
+    Object.assign(dock.style, reattachMode
+      ? { position: "relative", width: "100%", minWidth: "min(100%, 180px)", maxWidth: "100%" }
+      : { position: "relative", width: "max-content", minWidth: "min(100%, 180px)", maxWidth: "100%" });
     const screenMount = element(document, "div");
     const grip = element(document, "button", "workspace-manager-terminal-resize-grip", "◢");
     grip.type = "button";
@@ -539,8 +548,60 @@ export function createManagerTerminalPanel(mount, {
     const panel = {
       root, exact, columns, rows, notice: status, updateNotice: actionStatus, windowNotice,
       dock, grip, preview, hint, drag: null, screenMount, inputSurface,
+      observer: null, fitTimer: null, focusInput: null, scheduleFit: null,
     };
     wireGrip(panel);
+    if (reattachMode) {
+      const ruler = element(document, "span", "", "0000000000000000");
+      ruler.setAttribute("aria-hidden", "true");
+      Object.assign(ruler.style, {
+        visibility: "hidden", position: "absolute", top: "0", left: "0", whiteSpace: "pre",
+        fontFamily: "monospace", fontSize: "0.875rem", lineHeight: "1.25",
+        fontVariantLigatures: "none", pointerEvents: "none",
+      });
+      dock.append(ruler);
+      const focusInput = () => {
+        try { inputSurface.querySelector?.("textarea")?.focus({ preventScroll: true }); } catch { /* ignore */ }
+      };
+      panel.focusInput = focusInput;
+      dock.addEventListener("pointerdown", event => {
+        if (event.target === grip) return;
+        focusInput();
+      });
+      dock.addEventListener("click", event => {
+        if (event.target === grip) return;
+        focusInput();
+      });
+      inputSurface.addEventListener("focusin", () => dock.classList.add("is-terminal-focused"));
+      inputSurface.addEventListener("focusout", () => dock.classList.remove("is-terminal-focused"));
+      const win = document.defaultView;
+      const runFit = () => {
+        panel.fitTimer = null;
+        if (active !== panel || dock.hidden || mount.hidden) return;
+        const ready = resizeReady(panel);
+        if (ready === null) return;
+        const rRect = ruler.getBoundingClientRect();
+        const cw = rRect.width / 16;
+        const ch = rRect.height;
+        if (!Number.isFinite(cw) || cw < 1 || !Number.isFinite(ch) || ch < 1) return;
+        const availW = Math.max(cw * 20, dock.clientWidth - 20);
+        const availH = Math.max(ch * 4, dock.clientHeight - 20);
+        const nextCols = boundSize(Math.floor(availW / cw), maxColumns);
+        const nextRows = boundSize(Math.floor(availH / ch), maxRows);
+        if (nextCols !== ready.columns || nextRows !== ready.rows) {
+          ready.own.surface.fitDock?.(ready.lease, nextCols, nextRows);
+        }
+      };
+      panel.scheduleFit = (delay = 140) => {
+        if (!win) return;
+        if (panel.fitTimer !== null) win.clearTimeout(panel.fitTimer);
+        panel.fitTimer = win.setTimeout(runFit, delay);
+      };
+      if (typeof win?.ResizeObserver === "function") {
+        panel.observer = new win.ResizeObserver(() => panel.scheduleFit(140));
+        panel.observer.observe(dock);
+      }
+    }
     panel.attach = button(document, "Request terminal attachment", () => void attachFrom(panel));
     panel.detach = singleLifetime ? null : button(document, "Withdraw attachment request", () => void detachFrom(panel));
     panel.resize = button(document, "Resize local client", event => resizeFrom(panel, event));
@@ -560,10 +621,21 @@ export function createManagerTerminalPanel(mount, {
     return panel;
   }
 
+  function teardownPanel(panel) {
+    if (!panel) return;
+    panel.observer?.disconnect();
+    panel.observer = null;
+    if (panel.fitTimer !== null) {
+      document.defaultView?.clearTimeout(panel.fitTimer);
+      panel.fitTimer = null;
+    }
+  }
+
   function show(kind) {
     if (kind !== null && kind !== "terminals") throw new TypeError("Unknown terminal panel.");
     if (destroyed || (kind === null ? active === null : active !== null)) return;
     if (kind === null) {
+      teardownPanel(active);
       active = null;
       mount.replaceChildren();
       if (attempt !== null) finish(attempt, cleanupUnknown);
@@ -577,6 +649,7 @@ export function createManagerTerminalPanel(mount, {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    teardownPanel(active);
     active = null;
     mount.replaceChildren();
     if (attempt !== null) finish(attempt, cleanupUnknown);
@@ -644,7 +717,9 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
   }
 
   async function requestAttach({ signal, viewportByteLimit: limit, reportStatus, reportViewport }) {
-    if ((singleLifetime && spent) || (stream !== null && !stream.closed) ||
+    if (singleLifetime && spent) throw new TypeError();
+    if (!singleLifetime && stream !== null && !stream.closed) finish(stream);
+    if ((stream !== null && !stream.closed) ||
         !current() || signal.aborted || limit !== viewportByteLimit) throw new TypeError();
     spent = true;
     serial = 0;
@@ -762,11 +837,13 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
     header.setUint32(21, body.length);
     record.set(body, requestHeader);
     return new Promise((resolve, reject) => {
-      const cancel = stream.cancel;
+      const cancel = (!singleLifetime && kind !== 3)
+        ? () => { if (pending && pending.serial === serial) settle(false); }
+        : stream.cancel;
       pending = { kind, serial, columns, rows, signal, resolve, reject, cancel,
-        timer: window.setTimeout(cancel, commandMs) };
+        timer: window.setTimeout(stream.cancel, commandMs) };
       signal.addEventListener("abort", cancel, { once: true });
-      try { stream.socket.send(record); } catch { cancel(); }
+      try { stream.socket.send(record); } catch { stream.cancel(); }
     });
   }
 
@@ -801,9 +878,13 @@ export function createManagerTerminalTransport(window, { sign, current, singleLi
 }
 
 const keys = new Map([
-  ["Enter", "\r"], ["Backspace", "\x7f"], ["Escape", "\x1b"],
+  ["Enter", "\r"], ["Tab", "\t"], ["Backspace", "\x7f"], ["Escape", "\x1b"],
   ["ArrowUp", "\x1b[A"], ["ArrowDown", "\x1b[B"], ["ArrowRight", "\x1b[C"], ["ArrowLeft", "\x1b[D"],
-  ["Home", "\x1b[H"], ["End", "\x1b[F"], ["Delete", "\x1b[3~"],
+  ["Home", "\x1b[H"], ["End", "\x1b[F"], ["Delete", "\x1b[3~"], ["Insert", "\x1b[2~"],
+  ["PageUp", "\x1b[5~"], ["PageDown", "\x1b[6~"],
+  ["F1", "\x1bOP"], ["F2", "\x1bOQ"], ["F3", "\x1bOR"], ["F4", "\x1bOS"],
+  ["F5", "\x1b[15~"], ["F6", "\x1b[17~"], ["F7", "\x1b[18~"], ["F8", "\x1b[19~"],
+  ["F9", "\x1b[20~"], ["F10", "\x1b[21~"], ["F11", "\x1b[23~"], ["F12", "\x1b[24~"],
 ]);
 
 function mountTerminalInput(surface, { input, signal }) {
@@ -820,6 +901,7 @@ function mountTerminalInput(surface, { input, signal }) {
     if (event.ctrlKey && !event.shiftKey && /^[a-z]$/iu.test(event.key) &&
         event.key.toLowerCase() !== "v") text = String.fromCharCode(event.key.toUpperCase().charCodeAt(0) - 64);
     else if (event.ctrlKey && !event.shiftKey && (event.key === "]" || event.code === "BracketRight")) text = "\x1d";
+    else if (!event.ctrlKey && event.shiftKey && event.key === "Tab") text = "\x1b[Z";
     else if (!event.ctrlKey && !event.shiftKey) text = keys.get(event.key);
     if (text !== undefined) {
       event.preventDefault();
@@ -829,8 +911,8 @@ function mountTerminalInput(surface, { input, signal }) {
   control.addEventListener("beforeinput", event => {
     event.preventDefault();
     // Forward only committed text. No composition previews, paste, drop or autofill.
-    if (event.isTrusted && event.inputType === "insertText" && !event.isComposing &&
-        event.dataTransfer == null && typeof event.data === "string" &&
+    if (event.isTrusted && (event.inputType === "insertText" || event.inputType === "insertCompositionText") &&
+        !event.isComposing && event.dataTransfer == null && typeof event.data === "string" &&
         event.data.length > 0 && event.data.length <= inputLimit) input(event, encoder.encode(event.data));
   }, options);
   control.addEventListener("input", () => { control.value = ""; }, options);

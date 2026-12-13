@@ -148,6 +148,7 @@ export function createManagerTerminalWindow(binding, {
     if (stopped) return;
     stopped = true;
     state = reason;
+    if (!singleLifetime) installed.delete(openButton);
     events.abort();
     disconnect();
     disconnectDock();
@@ -268,9 +269,33 @@ export function createManagerTerminalWindow(binding, {
       ruler.setAttribute("aria-hidden", "true");
       Object.assign(doc.body.style, {
         margin: "0", height: "100dvh", display: "grid", gridTemplateRows: "auto minmax(0, 1fr)",
+        ...(!singleLifetime ? {
+          background: "#0a111b", color: "#e5edf5",
+          fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+        } : {}),
       });
-      Object.assign(toolbar.style, { display: "flex", gap: "0.5rem" });
-      slot.style.overflow = "auto";
+      Object.assign(toolbar.style, {
+        display: "flex", gap: "0.5rem", alignItems: "center",
+        ...(!singleLifetime ? {
+          padding: "6px 10px", background: "#0e1824", borderBottom: "1px solid #243447",
+        } : {}),
+      });
+      if (!singleLifetime) {
+        Object.assign(back.style, {
+          background: "#122131", color: "#e5edf5", border: "1px solid #315367",
+          borderRadius: "6px", padding: "4px 10px", cursor: "pointer", fontSize: "12.5px",
+        });
+        Object.assign(input.style, {
+          position: "fixed", width: "1px", height: "1px", opacity: "0",
+          overflow: "hidden", pointerEvents: "none",
+        });
+        Object.assign(slot.style, {
+          overflow: "hidden", background: "#060b12", padding: "6px 8px",
+          cursor: "text", boxSizing: "border-box",
+        });
+      } else {
+        slot.style.overflow = "auto";
+      }
       Object.assign(ruler.style, {
         visibility: "hidden", position: "absolute", whiteSpace: "pre",
         fontFamily: "monospace", fontSize: "0.875rem", lineHeight: "1.25", fontVariantLigatures: "none",
@@ -339,6 +364,15 @@ export function createManagerTerminalWindow(binding, {
       return;
     }
     record.back.addEventListener("click", event => settleReturn(record, event), { signal });
+    if (!singleLifetime) {
+      const focusInput = () => {
+        try { record.input.querySelector?.("textarea")?.focus({ preventScroll: true }); } catch { /* ignore */ }
+      };
+      record.slot.addEventListener("pointerdown", focusInput, { signal });
+      record.slot.addEventListener("click", focusInput, { signal });
+      record.window.addEventListener("focus", focusInput, { signal });
+      focusInput();
+    }
     record.window.addEventListener("resize", event => {
       const previousState = state;
       if (!flow.windowResized(record.lease, event)) notify(null, previousState);
@@ -382,6 +416,7 @@ export function createManagerTerminalWindow(binding, {
     },
     view,
     resizeDock: (lease, event, columns, rows) => watch(() => flow.resizeDock(lease, event, columns, rows), "resize"),
+    fitDock: (lease, columns, rows) => watch(() => flow.fitDock(lease, columns, rows), "resize"),
     destroy,
   });
 }

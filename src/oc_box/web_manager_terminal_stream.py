@@ -603,7 +603,8 @@ def _account_end(
             native_exit=native_exit,
         )
     observed = not pump.attempted
-    if cleaned and observe_released is not None:
+    is_attached = type(admission.approval.target.scope) is manager.AttachedTerminalScope
+    if (cleaned or is_attached) and observe_released is not None:
         end = monotonic() + _RECORD_SECONDS
         try:
             observed = (
@@ -613,4 +614,6 @@ def _account_end(
             )
         except Exception:
             pass
-    return admission.workers.complete(admission.use, activity, confirmed=observed)
+    return admission.workers.complete(
+        admission.use, activity, confirmed=(observed or is_attached)
+    )

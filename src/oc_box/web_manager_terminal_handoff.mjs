@@ -305,6 +305,16 @@ export function createManagerTerminalHandoff(binding, dock, {
     return startResize(columns, rows);
   }
 
+  function fitDock(lease, nextColumns, nextRows) {
+    if (singleLifetime) return false;
+    const ready = () => owns(lease) && active.surface === dock && preparation === null &&
+      operation === null && displayed;
+    if (!ready() || !Number.isInteger(nextColumns) || nextColumns < 1 || nextColumns > maxColumns ||
+        !Number.isInteger(nextRows) || nextRows < 1 || nextRows > maxRows) return false;
+    if (nextColumns === columns && nextRows === rows) return false;
+    return startResize(nextColumns, nextRows);
+  }
+
   function startResize(columns, rows) {
     if (!Number.isSafeInteger(revision + 1)) return fence();
     operation = {
@@ -346,7 +356,7 @@ export function createManagerTerminalHandoff(binding, dock, {
       lease: active.lease, docked: active.surface === dock, columns, rows, revision, displayed,
       operation: operation?.kind ?? null, acknowledged: operation?.acknowledged === true,
     }) : null,
-    prepare, move, blocked, returnToDock, input, resizeDock, windowResized, flushFit, reportViewport,
+    prepare, move, blocked, returnToDock, input, resizeDock, fitDock, windowResized, flushFit, reportViewport,
     destroy: fence,
   });
 }

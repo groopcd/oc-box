@@ -50,7 +50,7 @@ const layoutNotes = Object.freeze({
   manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Backup/Restore, Terminals, and Settings."],
 });
 
-function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false, onPanelsReady = null) {
+function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false, onPanelsReady = null, onPanelChange = null) {
   function retire() {
     onApproved = null;
     view.destroy();
@@ -99,8 +99,14 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
             settingsView.hide();
             settingsMount.hidden = true;
           }
-          status.hidden = kind === "terminals" || kind === "backups";
-          view.show(kind);
+          const handled = onPanelChange?.(kind) === true;
+          if (handled) {
+            view.hide();
+            status.hidden = true;
+          } else {
+            status.hidden = kind === "terminals" || kind === "backups";
+            view.show(kind);
+          }
         };
         button.addEventListener("click", selected => {
           if (!selected.isTrusted) return;
@@ -109,10 +115,15 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
         navActions.push({ label: captions[kind], button, activate: activatePanel });
         return button;
       });
-      view.show(panels[0]);
+      if (onPanelChange?.(panels[0]) === true) {
+        status.hidden = true;
+      } else {
+        view.show(panels[0]);
+        status.hidden = false;
+      }
       tabs.replaceChildren(...controls);
       if (controls[0]) selectTab(controls[0]);
-      tabs.hidden = status.hidden = false;
+      tabs.hidden = false;
       approval.hidden = true;
       launch.textContent = "Approved workspace reads are available.";
       // This separate, signed check is attempted only from this gesture or auto-activation.
@@ -123,11 +134,16 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
         button.textContent = "Settings";
         button.setAttribute("aria-selected", "false");
         const activateSettings = () => {
-          if (!currentPage() || !settingsView.show()) return;
+          if (!currentPage()) return;
           selectTab(button);
           view.hide();
           status.hidden = true;
-          settingsMount.hidden = false;
+          if (onPanelChange?.("settings") === true) {
+            settingsView.hide();
+            settingsMount.hidden = true;
+          } else if (settingsView.show()) {
+            settingsMount.hidden = false;
+          }
         };
         button.addEventListener("click", selected => {
           if (!selected.isTrusted) return;
@@ -158,7 +174,7 @@ const turnNotices = Object.freeze({
   verified: "Native turn verified.",
 });
 
-function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false) {
+function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null) {
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
   const notice = document.getElementById("studio-chat-status");
@@ -267,7 +283,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function action(kind, text = "", sample = null) {
     const fromOriginal = sample !== null && sample === originalCheck;
-    const current = () => sample === null ? (kind === 5 ? alive() : active())
+    const current = () => sample === null ? (kind >= 5 ? alive() : active())
       : fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
     if (!current() || pending || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
@@ -294,7 +310,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const sizeText = response.headers.get("content-length");
       const size = Number(sizeText);
       if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-          size > ((kind === 1 || kind === 4 || kind === 5) ? 512 * 1024 : 64)) throw new TypeError();
+          size > ((kind === 1 || kind >= 4) ? 512 * 1024 : 64)) throw new TypeError();
       const buffer = new Uint8Array(size);
       const reader = response.body.getReader();
       let n = 0, ended = false;
@@ -499,6 +515,18 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let syncRailActive = () => {};
   let refreshRail = null;
   let syncRailManagerNav = () => {};
+  let handleLivePanel = null;
+
+  async function runLive(kind, text = "", { wait = false } = {}) {
+    if (!alive()) return null;
+    if (wait) {
+      for (let i = 0; i < 50 && (pending || opening) && alive(); i += 1) {
+        await new Promise(r => setTimeout(r, 60));
+      }
+    }
+    if (!alive() || pending || opening) return null;
+    return action(kind, text);
+  }
 
   async function switchSession(nextID, nextTitle = "") {
     if (!alive() || pending || opening || typeof nextID !== "string" ||
@@ -934,6 +962,16 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       chatChoice.insertBefore(convTitle, chatChoice.firstChild);
       chatChoice.insertBefore(toggleRail, viewStatus);
       chatChoice.insertBefore(toggleInspector, viewStatus);
+      // Drop Original OpenCode switcher UI in live Studio; Chat is the native Studio experience.
+      chat.hidden = true;
+      stock.hidden = true;
+
+      if (livePanelsMod) {
+        handleLivePanel = livePanelsMod.mountLiveStudioPanels({
+          document, mainEl, status, alive, runLive, listenerOptions,
+        });
+      }
+
       applyLayout("studio");
     }
   }
@@ -949,6 +987,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     openSession: switchSession,
     refreshRail: () => { if (refreshRail) void refreshRail(); },
     syncManagerNav: navActions => syncRailManagerNav(navActions),
+    handleLivePanel: kind => handleLivePanel?.(kind) === true,
   });
 }
 
@@ -1012,6 +1051,8 @@ async function enroll() {
     const settings = settingsMount ? await import("./web_manager_settings_panel.mjs") : null;
     if (settings) current();
     const autoPanels = approval.dataset.autoPanels === "true";
+    const livePanelsMod = autoPanels ? await import("./web_manager_live_panels.mjs") : null;
+    if (livePanelsMod) current();
     const terminal = terminalMount ? await import("./web_manager_terminal_panel.mjs") : null;
     if (terminal) {
       current();
@@ -1097,7 +1138,7 @@ async function enroll() {
     proofSent = true;
     if (chatMode) {
       frame.remove();
-      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels);
+      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod);
     }
     const mainEl = document.querySelector("main");
     if (mainEl && typeof PointerEvent === "function") {
@@ -1155,7 +1196,8 @@ async function enroll() {
       : "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
     offerApprovedPanels(view, currentPage, settingsView, approvalRequired
       ? () => { chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly); }
-      : null, autoPanels, navActions => chatApi?.syncManagerNav?.(navActions));
+      : null, autoPanels, navActions => chatApi?.syncManagerNav?.(navActions),
+    kind => chatApi?.handleLivePanel?.(kind) === true);
   } finally {
     if (!proofSent) {
       view?.destroy();

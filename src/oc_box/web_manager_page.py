@@ -26,6 +26,7 @@ CHAT_COMPOSER_PATH = b"/oc-box/studio/web_studio_composer.mjs"
 STUDIO_STYLE_PATH = b"/oc-box/studio/web_manager_studio.css"
 CHAT_TRANSCRIPT_STYLE_PATH = b"/oc-box/studio/web_studio_transcript.css"
 CHAT_COMPOSER_STYLE_PATH = b"/oc-box/studio/web_studio_composer.css"
+LIVE_PANELS_PATH = b"/oc-box/studio/web_manager_live_panels.mjs"
 TERMINAL_ASSETS = (
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_window.mjs",
@@ -36,7 +37,7 @@ TERMINAL_PATHS = tuple(
     b"/oc-box/studio/" + name.encode("ascii") for name in TERMINAL_ASSETS
 )
 _LIMIT = 32 * 1024
-_READ_PANELS_LIMIT = 64 * 1024
+_READ_PANELS_LIMIT = 96 * 1024
 _ORIGIN = re.compile(
     rb"http://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )
@@ -103,6 +104,7 @@ class _Page:
     studio_style: bytes | None = None
     chat_transcript_style: bytes | None = None
     chat_composer_style: bytes | None = None
+    live_panels: bytes | None = None
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -317,7 +319,9 @@ def load(
         script("web_manager_frame_bootstrap.mjs"),
         _FRAME.replace(b":manager:", manager).replace(b":mount:", mount),
         frame_policy,
-        script("web_manager_settings_panel.mjs") if settings else None,
+        script("web_manager_settings_panel.mjs", limit=_READ_PANELS_LIMIT)
+        if settings
+        else None,
         script("web_studio_transcript.mjs") if chat else None,
         script("web_studio_composer.mjs") if chat and not read_only_chat else None,
         # The read panels import this module even without a writer mount.
@@ -327,14 +331,17 @@ def load(
         workspace_only,
         MappingProxyType(
             {
-                path: script(name, limit=48 * 1024)
+                path: script(name, limit=_READ_PANELS_LIMIT)
                 for path, name in zip(TERMINAL_PATHS, TERMINAL_ASSETS)
             }
         )
         if terminal
         else None,
         terminal and auto_panels,
-        style("web_manager_studio.css"),
+        style("web_manager_studio.css", limit=_READ_PANELS_LIMIT),
         style("web_studio_transcript.css"),
         style("web_studio_composer.css"),
+        script("web_manager_live_panels.mjs", limit=_READ_PANELS_LIMIT)
+        if auto_panels
+        else None,
     )

@@ -286,6 +286,7 @@ class AttachedStudioOwner:
         self._gateway_claimed = False
         self._reviewed_gateway = None
         self._lock = Lock()
+        self._host_sampler = None
         self.owner = _AttachedOwnerHandle(
             box, path, self.data, self._connection, self, owner=owner
         )
@@ -506,6 +507,491 @@ class AttachedStudioOwner:
             "history": history[:100],
             "archived": archived[:100],
         }
+
+    def live_status_snapshot(self):
+        """Live whole-host + workspace status metrics for auto-updating Studio cards."""
+        if __package__:
+            from . import status_report, tui_backend
+        else:
+            import status_report
+            import tui_backend
+
+        if self._host_sampler is None:
+            self._host_sampler = tui_backend.HostSampler()
+        host_raw = self._host_sampler.sample() or {}
+        home_fs = status_report.filesystem_usage(Path.home()) or {}
+        host_mem = host_raw.get("memory_bytes")
+        host_total = host_raw.get("memory_total_bytes")
+        host_mem_pct = (
+            round((host_mem / host_total) * 100.0, 2)
+            if isinstance(host_mem, (int, float))
+            and isinstance(host_total, (int, float))
+            and host_total > 0
+            else None
+        )
+        home_used = home_fs.get("used_bytes")
+        home_total = home_fs.get("total_bytes")
+        home_pct = (
+            round((home_used / home_total) * 100.0, 2)
+            if isinstance(home_used, (int, float))
+            and isinstance(home_total, (int, float))
+            and home_total > 0
+            else None
+        )
+        host = {
+            "cpu_percent": host_raw.get("cpu_percent"),
+            "memory_bytes": host_mem,
+            "memory_total_bytes": host_total,
+            "memory_percent": host_mem_pct,
+            "swap_bytes": host_raw.get("swap_bytes"),
+            "swap_total_bytes": host_raw.get("swap_total_bytes"),
+            "home_used_bytes": home_used,
+            "home_total_bytes": home_total,
+            "home_percent": home_pct,
+        }
+
+        wid = self.data["id"]
+        box = self.owner.box
+        sampled_at = None
+        item = None
+        try:
+            report = status_report.collect_reports(
+                box, selected=wid, scan_storage=False
+            )
+            sampled_at = report.get("sampled_at")
+            for row in report.get("workspaces", ()):
+                if isinstance(row, dict) and row.get("workspace_id") == wid:
+                    item = row
+                    break
+        except Exception:
+            item = None
+
+        configured = status_report.configured_limits(self.data)
+        leaf = self.workdir.rstrip("/").rsplit("/", 1)[-1]
+        ws_name = (
+            "".join(ch for ch in leaf[:80] if ch.isprintable()).strip() or "Workspace"
+        )
+        if item is None:
+            from datetime import datetime, timezone
+
+            sampled_at = sampled_at or datetime.now(timezone.utc).isoformat()
+            ws_payload = {
+                "name": ws_name,
+                "distro": str(self.data.get("distro") or ""),
+                "opencode_version": str(self.data.get("opencode_version") or ""),
+                "state": "running",
+                "project_status": "present",
+                "health": None,
+                "uptime_seconds": None,
+                "restarts": 0,
+                "oom_killed": False,
+                "restore_incomplete": bool(self.data.get("restore_incomplete")),
+                "metrics": {},
+                "effective_limits": {},
+                "configured_limits": configured,
+                "pressure": None,
+            }
+        else:
+            raw_pressure = item.get("pressure")
+            pressure = None
+            if isinstance(raw_pressure, dict):
+                res_map = {}
+                for rname in ("cpu", "memory", "swap", "tasks"):
+                    entry = (raw_pressure.get("resources") or {}).get(rname)
+                    if isinstance(entry, dict):
+                        res_map[rname] = {
+                            k: entry.get(k)
+                            for k in (
+                                "level",
+                                "used",
+                                "limit",
+                                "headroom",
+                                "denials",
+                                "mode",
+                                "ceiling",
+                            )
+                            if k in entry
+                        }
+                pressure = {
+                    "status": raw_pressure.get("status"),
+                    "resources": res_map,
+                }
+            ws_payload = {
+                "name": ws_name,
+                "distro": str(item.get("distro") or self.data.get("distro") or ""),
+                "opencode_version": str(
+                    item.get("opencode_version")
+                    or self.data.get("opencode_version")
+                    or ""
+                ),
+                "state": item.get("state") or "unknown",
+                "project_status": item.get("project_status") or "unknown",
+                "health": item.get("health"),
+                "uptime_seconds": item.get("uptime_seconds"),
+                "restarts": item.get("restarts"),
+                "oom_killed": bool(item.get("oom_killed")),
+                "restore_incomplete": bool(item.get("restore_incomplete")),
+                "metrics": item.get("metrics") or {},
+                "effective_limits": item.get("effective_limits") or {},
+                "configured_limits": item.get("configured_limits") or configured,
+                "pressure": pressure,
+            }
+        return {"sampled_at": sampled_at, "host": host, "workspace": ws_payload}
+
+    def apply_live_limits(self, payload):
+        """Apply live in-place CPU/memory/PIDs updates via the audited TUI actuators."""
+        if not isinstance(payload, dict):
+            return {"ok": False, "message": "Invalid resource limit request."}
+        if __package__:
+            from . import (
+                resource_limit_apply,
+                status_report,
+                tui_limit_apply,
+                tui_limits,
+            )
+        else:
+            import resource_limit_apply
+            import status_report
+            import tui_limit_apply
+            import tui_limits
+
+        wid = self.data["id"]
+        box = self.owner.box
+        try:
+            report = status_report.collect_reports(
+                box, selected=wid, scan_storage=False
+            )
+            item = next(
+                (
+                    row
+                    for row in report.get("workspaces", ())
+                    if isinstance(row, dict) and row.get("workspace_id") == wid
+                ),
+                None,
+            )
+        except Exception:
+            return {
+                "ok": False,
+                "message": "Could not inspect running workspace limits.",
+            }
+
+        target = tui_limits.LimitTarget.from_report(item)
+        if target is None:
+            return {
+                "ok": False,
+                "message": "Workspace must be running with a verified project directory to change live limits.",
+            }
+
+        req_cpu = payload.get("cpu_cores")
+        req_mem = payload.get("memory_bytes")
+        req_pids = payload.get("pids")
+        staged_cpu = None
+        staged_mem = None
+        if req_cpu is not None:
+            if type(req_cpu) not in (int, float) or not math.isfinite(req_cpu):
+                return {"ok": False, "message": "Invalid CPU quota."}
+            units = round(float(req_cpu) * tui_limits.CPU_UNIT)
+            if target.cpu is None:
+                return {
+                    "ok": False,
+                    "message": "Live CPU limit is currently unlimited or unavailable.",
+                }
+            if units != target.cpu:
+                if (units - target.cpu) % tui_limits.CPU_STEP != 0:
+                    return {
+                        "ok": False,
+                        "message": "Live CPU changes must use 0.5-core steps.",
+                    }
+                staged_cpu = units
+        if req_mem is not None:
+            if type(req_mem) is not int:
+                return {"ok": False, "message": "Invalid memory limit."}
+            if target.memory is None:
+                return {
+                    "ok": False,
+                    "message": "Live memory limit is currently unlimited or unavailable.",
+                }
+            if req_mem != target.memory:
+                if (req_mem - target.memory) % tui_limits.GIB != 0:
+                    return {
+                        "ok": False,
+                        "message": "Live memory changes must use 1 GiB steps.",
+                    }
+                staged_mem = req_mem
+
+        if staged_cpu is None and staged_mem is None and req_pids is None:
+            return {"ok": False, "message": "No limit changes requested."}
+
+        messages = []
+        if staged_cpu is not None or staged_mem is not None:
+            draft = tui_limits.LimitDraft(target, cpu=staged_cpu, memory=staged_mem)
+            if not draft.valid():
+                return {
+                    "ok": False,
+                    "message": "Requested CPU or memory limit is out of bounds.",
+                }
+            try:
+                tui_limit_apply.apply(box, draft, read_only=False, demo=False)
+                messages.append("Applied live CPU/memory limits.")
+            except tui_limit_apply.LimitApplyError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception:
+                return {
+                    "ok": False,
+                    "message": "Live CPU/memory limit update could not be verified.",
+                }
+
+        if req_pids is not None:
+            if type(req_pids) is not int or not 64 <= req_pids <= 2**20:
+                return {
+                    "ok": False,
+                    "message": "PIDs limit must be a whole number between 64 and 1,048,576.",
+                }
+            cur_pids = (item.get("effective_limits") or {}).get("pids")
+            if cur_pids is None or req_pids != cur_pids:
+                if cur_pids is not None and req_pids < cur_pids:
+                    return {
+                        "ok": False,
+                        "message": "Live PIDs updates only allow increases; stop workspace to lower saved PIDs.",
+                    }
+                try:
+                    reviewed = resource_limit_apply.ReviewedTarget(
+                        wid, target.container, target.started_at, "tasks", req_pids
+                    )
+                    resource_limit_apply.live(box, reviewed)
+                    messages.append(f"Applied live PIDs limit ({req_pids}).")
+                except Exception:
+                    return {
+                        "ok": False,
+                        "message": "Live PIDs limit update could not be verified.",
+                    }
+
+        return {
+            "ok": True,
+            "message": " ".join(messages) or "Live resource limits updated.",
+            "status": self.live_status_snapshot(),
+        }
+
+    def live_settings_read(self):
+        """Read all live-safe workspace preferences, host logging, and resource ceilings."""
+        if __package__:
+            from . import (
+                host_file_open_policy,
+                log_config,
+                resource_monitor,
+                status_report,
+            )
+        else:
+            import host_file_open_policy
+            import log_config
+            import resource_monitor
+            import status_report
+
+        wid = self.data["id"]
+        path = self.owner.path
+        try:
+            prefs = workspace_preferences.read(path, wid)
+        except Exception:
+            prefs = {"host_drop": True}
+        addons = prefs.get("addons") if isinstance(prefs.get("addons"), dict) else {}
+        try:
+            default_file_open = bool(host_file_open_policy.enabled())
+        except Exception:
+            default_file_open = False
+        file_open_val = prefs.get("host_file_open")
+        preferences = {
+            "host_drop": bool(prefs.get("host_drop", True)),
+            "host_clipboard": bool(prefs.get("host_clipboard", False)),
+            "host_clipboard_symlinks": bool(prefs.get("host_clipboard_symlinks", True)),
+            "host_file_open": None if file_open_val is None else bool(file_open_val),
+            "host_file_open_default": default_file_open,
+            "image_preview": bool(prefs.get("image_preview", False)),
+            "live_history_sync": bool(prefs.get("live_history_sync", True)),
+            "live_history_sync_sidebar": bool(
+                prefs.get("live_history_sync_sidebar", True)
+            ),
+            "features_sidebar": bool(prefs.get("features_sidebar", True)),
+            "startup_logo": str(prefs.get("startup_logo") or "graphics"),
+            "activity_timeline": bool(addons.get("activity-timeline", False)),
+            "inline_timestamps": bool(addons.get("inline-timestamps", False)),
+        }
+
+        try:
+            log_snap = log_config.load_host_settings()
+            logging_data = {
+                "available": True,
+                "directory": log_snap.directory,
+                "effective_directory": (
+                    str(log_snap.effective_directory)
+                    if log_snap.effective_directory is not None
+                    else ""
+                ),
+                "journald": bool(log_snap.journald),
+            }
+        except Exception:
+            logging_data = {
+                "available": False,
+                "directory": None,
+                "effective_directory": "",
+                "journald": False,
+            }
+
+        try:
+            policy = resource_monitor.read_policy(path)
+            ceilings = {
+                "available": True,
+                "cpu": policy.get("cpu"),
+                "memory": policy.get("memory"),
+                "swap": policy.get("swap"),
+                "tasks": policy.get("tasks"),
+            }
+        except Exception:
+            ceilings = {
+                "available": False,
+                "cpu": None,
+                "memory": None,
+                "swap": None,
+                "tasks": None,
+            }
+
+        configured = status_report.configured_limits(self.data)
+        return {
+            "preferences": preferences,
+            "logging": logging_data,
+            "ceilings": ceilings,
+            "configured_limits": configured,
+            "workspace": {
+                "distro": str(self.data.get("distro") or ""),
+                "opencode_version": str(self.data.get("opencode_version") or ""),
+                "running": True,
+            },
+        }
+
+    def live_settings_write(self, payload):
+        """Save live-safe workspace preferences, host logging, or resource ceilings."""
+        if not isinstance(payload, dict):
+            return {"ok": False, "message": "Invalid settings request."}
+        section = payload.get("section")
+        wid = self.data["id"]
+        path = self.owner.path
+
+        if section == "preferences":
+            data = payload.get("values")
+            if not isinstance(data, dict):
+                return {"ok": False, "message": "Invalid preference values."}
+            try:
+                kwargs = {}
+                for key in (
+                    "host_drop",
+                    "host_clipboard",
+                    "host_clipboard_symlinks",
+                    "host_file_open",
+                    "image_preview",
+                    "live_history_sync",
+                    "live_history_sync_sidebar",
+                    "features_sidebar",
+                ):
+                    if key in data and data[key] is not None:
+                        if type(data[key]) is not bool:
+                            return {"ok": False, "message": f"Invalid value for {key}."}
+                        kwargs[key] = data[key]
+                if "startup_logo" in data and data["startup_logo"] is not None:
+                    if data["startup_logo"] not in workspace_preferences.STARTUP_LOGOS:
+                        return {"ok": False, "message": "Invalid startup logo choice."}
+                    kwargs["startup_logo"] = data["startup_logo"]
+                if kwargs:
+                    workspace_preferences.set_preferences(path, wid, **kwargs)
+                for field_name, addon_name in (
+                    ("activity_timeline", "activity-timeline"),
+                    ("inline_timestamps", "inline-timestamps"),
+                ):
+                    if field_name in data and data[field_name] is not None:
+                        if type(data[field_name]) is not bool:
+                            return {
+                                "ok": False,
+                                "message": f"Invalid value for {addon_name}.",
+                            }
+                        workspace_preferences.set_preferences(
+                            path, wid, addon=(addon_name, data[field_name])
+                        )
+            except workspace_preferences.PreferenceError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception:
+                return {
+                    "ok": False,
+                    "message": "Workspace preferences could not be saved.",
+                }
+            return {
+                "ok": True,
+                "message": "Saved workspace preferences (applies to future client launches).",
+                "settings": self.live_settings_read(),
+            }
+
+        if section == "logging":
+            if __package__:
+                from . import log_config
+            else:
+                import log_config
+            data = payload.get("values")
+            if not isinstance(data, dict):
+                return {"ok": False, "message": "Invalid logging settings."}
+            directory = data.get("directory")
+            if directory == "":
+                directory = None
+            journald = data.get("journald")
+            if (directory is not None and type(directory) is not str) or type(
+                journald
+            ) is not bool:
+                return {"ok": False, "message": "Invalid host logging values."}
+            try:
+                current_snap = log_config.load_host_settings()
+                log_config.save_host_settings(
+                    current_snap, directory=directory, journald=journald
+                )
+            except log_config.LogConfigError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception:
+                return {
+                    "ok": False,
+                    "message": "Host logging settings could not be saved.",
+                }
+            return {
+                "ok": True,
+                "message": "Saved host logging settings.",
+                "settings": self.live_settings_read(),
+            }
+
+        if section == "ceilings":
+            if __package__:
+                from . import resource_monitor
+            else:
+                import resource_monitor
+            data = payload.get("values")
+            if not isinstance(data, dict):
+                return {"ok": False, "message": "Invalid ceiling settings."}
+            changes = {}
+            for key in ("cpu", "memory", "swap", "tasks"):
+                if key in data:
+                    val = data[key]
+                    if val is not None and (type(val) is not int or val < 0):
+                        return {"ok": False, "message": f"Invalid ceiling for {key}."}
+                    changes[key] = val
+            try:
+                resource_monitor.save_policy(path, changes)
+            except resource_monitor.PolicyError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception:
+                return {
+                    "ok": False,
+                    "message": "Auto-scaling ceilings could not be saved.",
+                }
+            return {
+                "ok": True,
+                "message": "Saved auto-scaling resource ceilings.",
+                "settings": self.live_settings_read(),
+            }
+
+        return {"ok": False, "message": "Unknown settings section."}
 
     def resolve_session(self, requested=None):
         """Resolve explicit --session, verified TUI tab, active owner session, or latest root."""
@@ -1373,8 +1859,8 @@ def run_live_studio(
                 stock_mount=True,
                 stock_events=True,
                 stock_session=selected_root,
-                stock_send=(has_session and not read_only),
-                stock_composer=(has_session and full_mode),
+                stock_send=(has_session and send_only),
+                stock_composer=False,
                 manager_page=True,
                 manager_workspace_reads=True,
                 manager_settings=full_mode,

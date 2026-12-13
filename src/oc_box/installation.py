@@ -80,6 +80,7 @@ RUNTIME_FILES = (
     "web_manager_logs_copy.mjs",
     "web_manager_session_panel.mjs",
     "web_manager_bootstrap.mjs",
+    "web_manager_live_panels.mjs",
     "web_manager_studio.css",
     "web_manager_frame_bootstrap.mjs",
     "web_manager_operation_panels.mjs",

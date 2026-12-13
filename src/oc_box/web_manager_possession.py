@@ -194,6 +194,7 @@ class _ChatAttempt:
     text: str | None
     select_session: str | None = None
     rail: bool = False
+    live_action: tuple[int, str | None] | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1052,15 +1053,23 @@ class _Possession:
         kind = prefix[4]
         live_switch = kind == 4 and owners._is_attached(self._owner)
         live_rail = kind == 5 and owners._is_attached(self._owner)
+        live_read_op = kind in (6, 8) and owners._is_attached(self._owner)
+        live_write_op = kind in (7, 9) and owners._is_attached(self._owner)
         if (
-            (kind in (1, 3, 5) and body)
-            or (kind in (2, 4) and not body)
-            or (kind not in (1, 2, 3) and not live_switch and not live_rail)
+            (kind in (1, 3, 5, 6, 8) and body)
+            or (kind in (2, 4, 7, 9) and not body)
+            or (
+                kind not in (1, 2, 3)
+                and not live_switch
+                and not live_rail
+                and not live_read_op
+                and not live_write_op
+            )
             or (self._read_only_chat and kind == 2)
         ):
             return
         try:
-            text = body.decode("utf-8") if kind in (2, 4) else None
+            text = body.decode("utf-8") if kind in (2, 4, 7, 9) else None
         except UnicodeError:
             return
         if live_switch and not valid_session(text):
@@ -1090,12 +1099,14 @@ class _Possession:
                     and (choices.choosing is not None or choices.uncertain)
                 )
             )
+            live_any = live_switch or live_rail or live_read_op or live_write_op
             attempt = self._chat_active = _ChatAttempt(
                 grant,
                 exchange.identity,
-                None if (blocked or live_switch or live_rail) else text,
+                None if (blocked or live_any) else text,
                 select_session=text if live_switch else None,
                 rail=live_rail,
+                live_action=(kind, text) if (live_read_op or live_write_op) else None,
             )
 
         def exact():
