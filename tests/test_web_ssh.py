@@ -461,7 +461,12 @@ class DualReservationsPortHintTests(unittest.TestCase):
                 reservations.DualReservations(manager_port=busy_mgr)
 
             # Fallback _retire failure MUST report cleanup_confirmed=False
-            with patch.object(reservations, "_retire", return_value=False):
+            def fake_retire_fail(entry):
+                if entry is not None:
+                    entry[0].close()
+                return False
+
+            with patch.object(reservations, "_retire", side_effect=fake_retire_fail):
                 with self.assertRaises(reservations.ReservationError) as ctx:
                     reservations.DualReservations(manager_port_hint=busy_mgr)
             self.assertFalse(ctx.exception.cleanup_confirmed)
