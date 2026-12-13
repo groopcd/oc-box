@@ -3026,14 +3026,21 @@ class LiveBackgroundSync:
             host_env, release, operation="write"
         )
 
-        def run_cli(*arguments, check=True):
+        mutated = False
+
+        def run_cli(*arguments, check=True, mutates=False):
+            nonlocal mutated
             if self._stop_event.is_set() or not self._stop_unchanged():
-                raise host_archive_service.DirectArchiveError("admission")
+                raise host_archive_service.DirectArchiveError(
+                    "admission", mutated=mutated
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise host_archive_service.DirectArchiveError(
-                    "deadline", operation="write"
+                    "deadline", operation="write", mutated=mutated
                 )
+            if mutates:
+                mutated = True
             cmd = opencode_compat.command(release, executable, arguments)
             return self._box.run(
                 cmd,
@@ -3046,33 +3053,43 @@ class LiveBackgroundSync:
                 timeout=remaining,
             )
 
-        if replace:
-            quoted_id = quote(archive_id, safe="")
-            child_res = run_cli(
-                "api",
-                "get",
-                "/api/session?parentID=" + quoted_id + "&limit=1",
-            )
-            response = json.loads(child_res.stdout)
-            if (
-                not isinstance(response, dict)
-                or not isinstance(response.get("data"), list)
-                or not isinstance(response.get("cursor"), dict)
-                or (not response["data"] and response["cursor"].get("next") is not None)
-            ):
-                raise host_archive_service.DirectArchiveError("request")
-            if response["data"]:
-                raise host_archive_service.DirectArchiveError("child-sessions")
-            run_cli("--pure", "session", "delete", archive_id, check=False)
-
-        mutated = False
         try:
-            mutated = True
-            run_cli("--pure", "import", str(target))
+            if replace:
+                quoted_id = quote(archive_id, safe="")
+                child_res = run_cli(
+                    "api",
+                    "get",
+                    "/api/session?parentID=" + quoted_id + "&limit=1",
+                )
+                response = json.loads(child_res.stdout)
+                if (
+                    not isinstance(response, dict)
+                    or not isinstance(response.get("data"), list)
+                    or not isinstance(response.get("cursor"), dict)
+                    or (
+                        not response["data"]
+                        and response["cursor"].get("next") is not None
+                    )
+                ):
+                    raise host_archive_service.DirectArchiveError("request")
+                if response["data"]:
+                    raise host_archive_service.DirectArchiveError("child-sessions")
+                run_cli(
+                    "--pure",
+                    "session",
+                    "delete",
+                    archive_id,
+                    check=False,
+                    mutates=True,
+                )
+
+            run_cli("--pure", "import", str(target), mutates=True)
             export_res = run_cli("--pure", "export", archive_id)
             imported = json.loads(export_res.stdout)
             self._box._verify_host_projection(self._path, archived, imported)
-        except BaseException:
+        except BaseException as exc:
+            if mutated and isinstance(exc, host_archive_service.DirectArchiveError):
+                exc.mutated = True
             if mutated and not replace:
                 latest_state.setdefault("host_sessions", {})[sid] = archive_id
                 with contextlib.suppress(OSError):
