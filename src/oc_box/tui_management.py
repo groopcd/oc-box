@@ -564,14 +564,16 @@ class ManagementActions:
             if prefix == "storage":
                 if scope == "host":
                     details = tui_storage.HOST_SCOPE_SUMMARY
-                elif rows and all(row.standalone for row in rows):
+                elif rows and all(
+                    getattr(row, "standalone", False) is True for row in rows
+                ):
                     details = (
                         f"{len(rows)} registered standalone workspace(s). Unknown sizes are not zero; Scan sizes is explicit. "
                         "Standalone conversations, config, and auth live ONLY in the container's private volume and are NOT mirrored to host OpenCode; "
                         "removing workspace storage retains host project files but deletes them unless backed up first. "
                         "All-workspaces is an inventory, not an unreviewed bulk-delete action."
                     )
-                elif any(row.standalone for row in rows):
+                elif any(getattr(row, "standalone", False) is True for row in rows):
                     details = (
                         f"{len(rows)} registered workspace(s). Unknown sizes are not zero; Scan sizes is explicit. "
                         "Removing workspace storage retains host project files and host history for standard workspaces; "
