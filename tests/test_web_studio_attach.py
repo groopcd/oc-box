@@ -222,6 +222,140 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         finally:
             allocation.close()
 
+    def test_prompt_host_line_reads_paths_longer_than_32_bytes(self):
+        long_path = "/home/example/backups/workspace-2026-12-13-archive-final.ocbox"
+        raw = (long_path + "\n").encode("utf-8")
+        chunks = [raw[i : i + 32] for i in range(0, len(raw), 32)]
+        self.assertGreater(len(chunks), 1)
+        tty, _ = _fake_terminal(chunks)
+        result = attach._prompt_host_line(
+            tty, "Path: ", deadline=monotonic() + 5, held=lambda: True
+        )
+        self.assertEqual(result, long_path)
+
+    def test_run_live_studio_real_controlling_pty_enter_and_eof(self):
+        import fcntl
+        import os
+        import pty
+        import select
+        import subprocess
+        import sys
+        import termios
+        from pathlib import Path
+
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        child_script = f"""
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from time import monotonic
+
+sys.path.insert(0, {repo_src!r})
+import oc_box.web_studio_attach as attach
+import oc_box.web_manager_owner as owners
+
+class FakeCoordinator:
+    def start(self):
+        return True
+    def _live(self):
+        return True
+
+class FakeState:
+    def __init__(self):
+        self.coordinator = FakeCoordinator()
+        self._expires = monotonic() + 30
+    def take_invitation(self):
+        return b"1234567890abcdef"
+    def _review_ready(self):
+        return False
+    def _chat_ready(self):
+        return False
+    def close(self):
+        pass
+
+class FakeTransport:
+    def __init__(self, owner, alloc, pair):
+        pass
+    def bind(self, **kwargs):
+        return FakeState()
+
+class FakeAttached:
+    def __init__(self, *args, **kwargs):
+        self.data = {{"id": "w1", "project": "/tmp/demo"}}
+        self.owning = False
+    def resolve_session(self, requested):
+        return "ses_pty_test"
+    def close(self):
+        pass
+
+with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
+     patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
+     patch.object(owners, "_foreground", return_value=True):
+    code, handoff = attach.run_live_studio(
+        SimpleNamespace(), Path("/tmp/w1"), {{"id": "w1"}}, {{"url": "http://127.0.0.1:1"}},
+        owning=False, no_open=True,
+    )
+    assert code == 0 and handoff is None, (code, handoff)
+"""
+        for label, send_bytes in (("enter", b"\n"), ("eof", b"\x04")):
+            with self.subTest(disconnect=label):
+                master, slave = pty.openpty()
+
+                def preexec():
+                    os.setsid()
+                    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+                env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", child_script],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    env=env,
+                    preexec_fn=preexec,
+                    close_fds=True,
+                )
+                os.close(slave)
+                output = bytearray()
+                sent = False
+                try:
+                    deadline = monotonic() + 15
+                    while monotonic() < deadline:
+                        r, _, _ = select.select([master], [], [], 0.1)
+                        if r:
+                            try:
+                                chunk = os.read(master, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                            if (
+                                not sent
+                                and b"Press Enter or Ctrl-C to disconnect." in output
+                            ):
+                                os.write(master, send_bytes)
+                                sent = True
+                        if proc.poll() is not None:
+                            break
+                    rc = proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    os.close(master)
+                text = output.decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, text)
+                self.assertTrue(sent, text)
+                self.assertIn(
+                    "oc-box Studio (attached, workspace w1, session ses_pty_test):",
+                    text,
+                )
+                self.assertIn("/studio#", text)
+                self.assertNotIn("Traceback", text)
+
 
 if __name__ == "__main__":
     unittest.main()

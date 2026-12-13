@@ -161,7 +161,8 @@ class DualReservations:
             _retain(self)
         addresses = {}
         try:
-            for role in _ROLES:
+            roles = (Role.MANAGER, Role.NATIVE) if manager_port else _ROLES
+            for role in roles:
                 stream = socket.socket(
                     socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
                 )

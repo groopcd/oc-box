@@ -1798,9 +1798,12 @@ class _Possession:
             confirm_local=confirm_local,
             grant_seconds=grant_seconds,
         )
-        if self._chat_requires_read_grant and grant is not None:
+        if grant is not None:
             with self._lock:
-                self._expires = min(self._expires, grant.expires_at)
+                if self._chat_requires_read_grant:
+                    self._expires = min(self._expires, grant.expires_at)
+                elif grant_seconds is not None and self._proved_expires > self._expires:
+                    self._expires = min(self._proved_expires, grant.expires_at)
         return grant
 
     def arm_manager_settings(self, grant, *, read_only=False, demo=False):

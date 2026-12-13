@@ -123,6 +123,8 @@ _DESKTOP_ENV_KEYS = (
     "XAUTHORITY",
     "XDG_SESSION_TYPE",
     "XDG_CURRENT_DESKTOP",
+    "DESKTOP_SESSION",
+    "XDG_DATA_DIRS",
     "DBUS_SESSION_BUS_ADDRESS",
 )
 _LIVE_CAPABILITIES = frozenset(
@@ -721,13 +723,31 @@ def _prompt_host_line(terminal, prompt, *, deadline, held):
         return None
     terminal.discard_typeahead()
     terminal.write(prompt, deadline=min(deadline, monotonic() + 5))
-    raw = terminal.line(
-        deadline=deadline, cancelled=lambda: not held() or monotonic() >= deadline
-    )
-    if raw is None:
+    chunks = []
+    total = 0
+    while monotonic() < deadline and held():
+        try:
+            raw = terminal.line(
+                deadline=deadline,
+                cancelled=lambda: not held() or monotonic() >= deadline,
+            )
+        except EOFError:
+            return None
+        if raw is None:
+            return None
+        chunks.append(raw)
+        total += len(raw)
+        # foreground._Terminal.line() reads up to 32 bytes per call from a
+        # canonical TTY; keep reading until the line terminator arrives.
+        if raw.endswith((b"\n", b"\r")) or len(raw) != 32 or total >= 4096:
+            break
+    if not chunks:
+        return None
+    data = b"".join(chunks)
+    if total >= 4096 and not data.endswith((b"\n", b"\r")):
         return None
     try:
-        return raw.decode("utf-8").rstrip("\r\n")
+        return data.decode("utf-8").rstrip("\r\n")
     except UnicodeDecodeError:
         return None
 
@@ -1159,12 +1179,14 @@ def run_live_studio(
         pending_backup_event.set()
 
     with ExitStack() as stack:
-        tty_ctx = studio_init_offer.terminal()
-        tty_fd = stack.enter_context(tty_ctx)
-        terminal = (
-            foreground._Terminal(tty_fd) if tty_fd is not None else _SilentTerminal()
-        )
-        if tty_fd is not None:
+        tty = stack.enter_context(studio_init_offer.terminal())
+        if isinstance(tty, int) and not isinstance(tty, bool):
+            terminal = foreground._Terminal(tty)
+        elif tty is not None:
+            terminal = tty
+        else:
+            terminal = _SilentTerminal()
+        if tty is not None:
             terminal.interactive = True
 
         try:
@@ -1216,95 +1238,114 @@ def run_live_studio(
                 else "owning"
             )
             session_desc = selected_root or "native Home"
-            terminal.write(
-                f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
-                f"{url}\n"
-                "Press Ctrl-C to disconnect.\n",
-                deadline=monotonic() + 5,
+            disconnect_hint = (
+                "Press Enter or Ctrl-C to disconnect.\n"
+                if tty is not None
+                else "Press Ctrl-C to disconnect.\n"
             )
-            if not no_open:
-                open_browser_link(url, box)
-
-            def live_pre_enroll():
-                return owners._foreground(attached) and coordinator._live()
-
-            while live_pre_enroll() and monotonic() < state._expires:
-                if tty_fd is not None:
-                    terminal.check()
-                if state._review_ready() or (has_session and state._chat_ready()):
-                    break
-                sleep(_SLICE)
-            else:
-                return 0, None
-
-            # Auto-approve read capabilities immediately in default live mode;
-            # keep explicit review for --read-only / --send-only when interactive.
-            def confirm_reads(review, *, deadline, cancelled):
-                if full_mode or not getattr(terminal, "interactive", False):
-                    return review
-                terminal.discard_typeahead()
+            try:
                 terminal.write(
-                    f"\nStudio read review for workspace {attached.data['id']}\n"
-                    f"Project: {review.project!a}\n"
-                    "Type APPROVE and press Enter to allow these reads: ",
-                    deadline=deadline,
+                    f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
+                    f"{url}\n"
+                    f"{disconnect_hint}",
+                    deadline=monotonic() + 5,
                 )
-                answer = terminal.line(
-                    deadline=deadline,
-                    cancelled=lambda: not live_pre_enroll() or cancelled(),
-                )
-                return (
-                    review
-                    if answer in (b"APPROVE\n", b"APPROVE\r\n")
-                    and live_pre_enroll()
-                    and not cancelled()
-                    else None
-                )
+                if not no_open:
+                    open_browser_link(url, box)
 
-            grant = state.approve_manager_reads(
-                _LIVE_CAPABILITIES,
-                confirm_local=confirm_reads,
-                grant_seconds=LIVE_GRANT_SECONDS,
-            )
-            if grant is None:
+                def live_pre_enroll():
+                    return owners._foreground(attached) and coordinator._live()
+
+                def enroll_ready():
+                    return state._review_ready() or (
+                        has_session and state._chat_ready()
+                    )
+
+                while live_pre_enroll() and monotonic() < state._expires:
+                    if enroll_ready():
+                        break
+                    if tty is not None:
+                        ended = terminal.line(
+                            deadline=min(state._expires, monotonic() + _SLICE),
+                            cancelled=lambda: not live_pre_enroll() or enroll_ready(),
+                        )
+                        if ended is not None:
+                            return 0, None
+                    else:
+                        sleep(_SLICE)
+                else:
+                    return 0, None
+
+                # Auto-approve read capabilities immediately in default live mode;
+                # keep explicit review for --read-only / --send-only when interactive.
+                def confirm_reads(review, *, deadline, cancelled):
+                    if full_mode or not getattr(terminal, "interactive", False):
+                        return review
+                    terminal.discard_typeahead()
+                    terminal.write(
+                        f"\nStudio read review for workspace {attached.data['id']}\n"
+                        f"Project: {review.project!a}\n"
+                        "Type APPROVE and press Enter to allow these reads: ",
+                        deadline=deadline,
+                    )
+                    answer = terminal.line(
+                        deadline=deadline,
+                        cancelled=lambda: not live_pre_enroll() or cancelled(),
+                    )
+                    return (
+                        review
+                        if answer in (b"APPROVE\n", b"APPROVE\r\n")
+                        and live_pre_enroll()
+                        and not cancelled()
+                        else None
+                    )
+
+                grant = state.approve_manager_reads(
+                    _LIVE_CAPABILITIES,
+                    confirm_local=confirm_reads,
+                    grant_seconds=LIVE_GRANT_SECONDS,
+                )
+                if grant is None:
+                    return 0, None
+
+                settings_broker = None
+                session_actions = None
+                session_backup_prop = None
+                workspace_actions_prop = None
+
+                if full_mode:
+                    session_actions = state._reads.arm_session_actions(grant)
+                    live_actions = AttachedWorkspaceActions(
+                        attached, grant, on_owned_backup=record_owned_backup
+                    )
+                    workspace_actions_prop = (
+                        state._reads.arm_attached_workspace_actions(grant, live_actions)
+                    )
+                    if session_actions is not None:
+                        session_backup_prop = state._reads.arm_attached_session_backup(
+                            grant, live_actions
+                        )
+                    if has_session:
+                        terminal_broker = AttachedTerminalBroker(
+                            attached, transport, state._reads, grant, selected_root
+                        )
+                        state._terminal_broker = terminal_broker
+                    settings_broker = _auto_arm_settings(state, grant)
+
+                _wait_interactive(
+                    terminal,
+                    owner=attached,
+                    coordinator=coordinator,
+                    expires_at=grant.expires_at,
+                    settings_broker=settings_broker,
+                    session_actions=session_actions,
+                    session_backup=session_backup_prop,
+                    workspace_actions_prop=workspace_actions_prop,
+                    pending_backup_event=pending_backup_event,
+                )
+                return 0, pending_backup
+            except (EOFError, OSError, TimeoutError, termios.error):
                 return 0, None
-
-            settings_broker = None
-            session_actions = None
-            session_backup_prop = None
-            workspace_actions_prop = None
-
-            if full_mode:
-                session_actions = state._reads.arm_session_actions(grant)
-                live_actions = AttachedWorkspaceActions(
-                    attached, grant, on_owned_backup=record_owned_backup
-                )
-                workspace_actions_prop = state._reads.arm_attached_workspace_actions(
-                    grant, live_actions
-                )
-                if session_actions is not None:
-                    session_backup_prop = state._reads.arm_attached_session_backup(
-                        grant, live_actions
-                    )
-                settings_broker = _auto_arm_settings(state, grant)
-                if has_session:
-                    terminal_broker = AttachedTerminalBroker(
-                        attached, transport, state._reads, grant, selected_root
-                    )
-                    state._terminal_broker = terminal_broker
-
-            _wait_interactive(
-                terminal,
-                owner=attached,
-                coordinator=coordinator,
-                expires_at=grant.expires_at,
-                settings_broker=settings_broker,
-                session_actions=session_actions,
-                session_backup=session_backup_prop,
-                workspace_actions_prop=workspace_actions_prop,
-                pending_backup_event=pending_backup_event,
-            )
-            return 0, pending_backup
         except KeyboardInterrupt:
             return 0, None
         finally:
