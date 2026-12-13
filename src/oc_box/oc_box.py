@@ -7234,7 +7234,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                 owner.connection
                 if source_ready
                 and type(owner) is workspace_service.Owner
-                and args.command in ("start", "reset")
+                and args.command in ("start", "reset", "web")
                 and type(code) is int
                 and code == 0
                 and owner.ready is True

@@ -2947,7 +2947,7 @@ class LiveHistorySyncPreferenceTests(unittest.TestCase):
                 # Authoritative Quit sync stays active even when LiveBackgroundSync is off!
                 wait_hist.assert_called_once()
                 self.assertEqual(len(seen_quit_conn), 1)
-                if command in ("start", "reset"):
+                if command in ("start", "reset", "web"):
                     self.assertIs(seen_quit_conn[0], owner.connection)
 
     def test_client_command_sets_live_history_sync_sidebar_env_only_for_interactive_tui(

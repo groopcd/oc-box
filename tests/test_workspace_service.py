@@ -1720,13 +1720,16 @@ class WorkspaceServiceTests(unittest.TestCase):
         self.assertEqual(owner._client_exit_code, 0)
         readiness.assert_called_once_with(box, self.data, owner.connection)
 
-    def test_checked_export_wire_is_scoped_to_normal_owning_tui_quit(self):
+    def test_checked_export_wire_is_scoped_to_normal_owning_client_quit(self):
         for command, code, matching_owner, sync_failure in (
             ("start", 0, True, False),
             ("start", 0, True, True),
             ("start", 7, True, False),
             ("start", 0, False, False),
+            ("reset", 0, True, False),
             ("web", 0, True, False),
+            ("web", 1, True, False),
+            ("sync", 0, True, False),
         ):
             with self.subTest(
                 command=command,
@@ -1740,7 +1743,11 @@ class WorkspaceServiceTests(unittest.TestCase):
                 owner.child.poll.return_value = None
                 args = box.parser().parse_args(["start", "--resume"])
                 args.command = command
-                expect_wire = command == "start" and code == 0 and matching_owner
+                expect_wire = (
+                    command in ("start", "reset", "web")
+                    and code == 0
+                    and matching_owner
+                )
 
                 def synchronize(path, data):
                     self.assertEqual(path, self.path)

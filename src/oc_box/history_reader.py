@@ -326,6 +326,7 @@ _LEGACY_DRIZZLE_COLUMN_TYPES = {
     "hash": frozenset(("TEXT",)),
     "created_at": frozenset(("NUMERIC", "INTEGER", "INT")),
     "name": frozenset(("TEXT",)),
+    "applied_at": frozenset(("TEXT",)),
 }
 _SQLITE_INTERNAL_TABLES = frozenset(
     (
@@ -768,6 +769,7 @@ def _check_2x_capability_tables(connection):
                 and "created_at" not in col_names
                 and not {"id", "hash"} <= col_names
             )
+            or ("applied_at" in col_names and not {"id", "hash", "name"} <= col_names)
             or any(
                 row[6] != 0
                 or not isinstance(row[2], str)
