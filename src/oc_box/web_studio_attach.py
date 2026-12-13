@@ -508,6 +508,28 @@ class AttachedStudioOwner:
             "archived": archived[:100],
         }
 
+    def _collect_workspace_report(self):
+        """Collect live Podman inspect + stats report for this pinned workspace."""
+        if __package__:
+            from . import status_report
+        else:
+            import status_report
+
+        box = self.owner.box
+        env = self._engine_env
+
+        def podman(*args, **kwargs):
+            return box.podman(*args, env=env, private=True, **kwargs)
+
+        return status_report.collect_reports(
+            [(self.owner.path, self.pinned_data())],
+            podman=podman,
+            session_state=lambda _path: {},
+            scan_storage=False,
+            include_storage=False,
+            include_filesystems=False,
+        )
+
     def live_status_snapshot(self):
         """Live whole-host + workspace status metrics for auto-updating Studio cards."""
         if __package__:
@@ -551,13 +573,10 @@ class AttachedStudioOwner:
         }
 
         wid = self.data["id"]
-        box = self.owner.box
         sampled_at = None
         item = None
         try:
-            report = status_report.collect_reports(
-                box, selected=wid, scan_storage=False
-            )
+            report = self._collect_workspace_report()
             sampled_at = report.get("sampled_at")
             for row in report.get("workspaces", ()):
                 if isinstance(row, dict) and row.get("workspace_id") == wid:
@@ -567,18 +586,35 @@ class AttachedStudioOwner:
             item = None
 
         configured = status_report.configured_limits(self.data)
+        try:
+            if __package__:
+                from .version_info import get_version_info
+            else:
+                from version_info import get_version_info
+            oc_box_ver = str(get_version_info(self.owner.box.APP).get("version") or "")
+        except Exception:
+            oc_box_ver = ""
         leaf = self.workdir.rstrip("/").rsplit("/", 1)[-1]
         ws_name = (
             "".join(ch for ch in leaf[:80] if ch.isprintable()).strip() or "Workspace"
         )
+        os_image = str(self.data.get("image") or "")
+        distro = str((item or {}).get("distro") or self.data.get("distro") or "")
+        os_label = distro
+        if os_image and ":" in os_image:
+            tag = os_image.rsplit(":", 1)[-1]
+            if tag and tag not in ("latest", distro):
+                os_label = f"{distro} {tag}" if distro else tag
         if item is None:
             from datetime import datetime, timezone
 
             sampled_at = sampled_at or datetime.now(timezone.utc).isoformat()
             ws_payload = {
                 "name": ws_name,
-                "distro": str(self.data.get("distro") or ""),
+                "distro": distro,
+                "os_label": os_label or "linux",
                 "opencode_version": str(self.data.get("opencode_version") or ""),
+                "oc_box_version": oc_box_ver,
                 "state": "running",
                 "project_status": "present",
                 "health": None,
@@ -618,12 +654,14 @@ class AttachedStudioOwner:
                 }
             ws_payload = {
                 "name": ws_name,
-                "distro": str(item.get("distro") or self.data.get("distro") or ""),
+                "distro": distro,
+                "os_label": os_label or "linux",
                 "opencode_version": str(
                     item.get("opencode_version")
                     or self.data.get("opencode_version")
                     or ""
                 ),
+                "oc_box_version": oc_box_ver,
                 "state": item.get("state") or "unknown",
                 "project_status": item.get("project_status") or "unknown",
                 "health": item.get("health"),
@@ -658,9 +696,7 @@ class AttachedStudioOwner:
         wid = self.data["id"]
         box = self.owner.box
         try:
-            report = status_report.collect_reports(
-                box, selected=wid, scan_storage=False
-            )
+            report = self._collect_workspace_report()
             item = next(
                 (
                     row

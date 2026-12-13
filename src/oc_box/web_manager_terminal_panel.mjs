@@ -574,6 +574,9 @@ export function createManagerTerminalPanel(mount, {
       });
       inputSurface.addEventListener("focusin", () => dock.classList.add("is-terminal-focused"));
       inputSurface.addEventListener("focusout", () => dock.classList.remove("is-terminal-focused"));
+      if (reattachMode) {
+        Object.assign(screenMount.style, { minWidth: "0", width: "100%", overflow: "hidden" });
+      }
       const win = document.defaultView;
       const runFit = () => {
         panel.fitTimer = null;
@@ -584,8 +587,9 @@ export function createManagerTerminalPanel(mount, {
         const cw = rRect.width / 16;
         const ch = rRect.height;
         if (!Number.isFinite(cw) || cw < 1 || !Number.isFinite(ch) || ch < 1) return;
-        const availW = Math.max(cw * 20, dock.clientWidth - 20);
-        const availH = Math.max(ch * 4, dock.clientHeight - 20);
+        const paneCap = mount.clientWidth > 60 ? mount.clientWidth - 36 : dock.clientWidth;
+        const availW = Math.max(cw * 20, Math.min(dock.clientWidth, paneCap) - 18);
+        const availH = Math.max(ch * 4, dock.clientHeight - 18);
         const nextCols = boundSize(Math.floor(availW / cw), maxColumns);
         const nextRows = boundSize(Math.floor(availH / ch), maxRows);
         if (nextCols !== ready.columns || nextRows !== ready.rows) {
@@ -598,8 +602,9 @@ export function createManagerTerminalPanel(mount, {
         panel.fitTimer = win.setTimeout(runFit, delay);
       };
       if (typeof win?.ResizeObserver === "function") {
-        panel.observer = new win.ResizeObserver(() => panel.scheduleFit(140));
+        panel.observer = new win.ResizeObserver(() => panel.scheduleFit(120));
         panel.observer.observe(dock);
+        panel.observer.observe(mount);
       }
     }
     panel.attach = button(document, "Request terminal attachment", () => void attachFrom(panel));

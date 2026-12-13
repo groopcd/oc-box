@@ -165,7 +165,46 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     const body = document.createElement("div");
     body.className = "studio-dash-body";
     body.textContent = "Loading…";
-    card.append(head, body);
+    const resizer = document.createElement("span");
+    resizer.className = "studio-card-resizer";
+    resizer.setAttribute("aria-hidden", "true");
+    resizer.title = "Drag to resize card horizontally and vertically (double-click to reset)";
+    card.append(head, body, resizer);
+
+    resizer.addEventListener("pointerdown", ev => {
+      if (!ev.isTrusted || ev.button !== 0 || card.classList.contains("is-maximized")) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const win = document.defaultView;
+      const r = card.getBoundingClientRect();
+      card.style.width = `${Math.round(r.width)}px`;
+      if (!card.classList.contains("is-minimized")) card.style.height = `${Math.round(r.height)}px`;
+      card.classList.add("is-custom-size");
+      const start = { x: ev.clientX, y: ev.clientY, w: r.width, h: r.height };
+      const onMove = me => {
+        const maxW = Math.max(220, deck.clientWidth || 1200);
+        const nextW = Math.min(maxW, Math.max(200, Math.round(start.w + (me.clientX - start.x))));
+        card.style.width = `${nextW}px`;
+        if (!card.classList.contains("is-minimized")) {
+          const nextH = Math.min(1200, Math.max(110, Math.round(start.h + (me.clientY - start.y))));
+          card.style.height = `${nextH}px`;
+        }
+      };
+      const onUp = () => {
+        win?.removeEventListener("pointermove", onMove);
+        win?.removeEventListener("pointerup", onUp);
+        win?.removeEventListener("pointercancel", onUp);
+      };
+      win?.addEventListener("pointermove", onMove);
+      win?.addEventListener("pointerup", onUp);
+      win?.addEventListener("pointercancel", onUp);
+    });
+    resizer.addEventListener("dblclick", ev => {
+      if (!ev.isTrusted) return;
+      card.style.width = "";
+      card.style.height = "";
+      card.classList.remove("is-custom-size");
+    });
 
     moveLeft.addEventListener("click", ev => {
       if (!ev.isTrusted) return;
@@ -213,9 +252,6 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       const all = [...deck.children];
       if (all.indexOf(src) < all.indexOf(card)) deck.insertBefore(src, card.nextElementSibling);
       else deck.insertBefore(src, card);
-    });
-    card.addEventListener("pointerup", () => {
-      if (card.style.width) card.classList.add("is-custom-size");
     });
 
     deck.append(card);
@@ -462,7 +498,9 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       const kv = document.createElement("dl");
       kv.className = "studio-kv";
       for (const [k, v] of [
-        ["OS / Runtime", `${w.distro || "linux"} · OpenCode ${w.opencode_version || "?"}`],
+        ["OS", w.os_label || w.distro || "linux"],
+        ["OpenCode", w.opencode_version || "n/a"],
+        ["oc-box", w.oc_box_version || "n/a"],
         ["Uptime", fmtUptime(w.uptime_seconds)],
         ["Project dir", w.project_status || "unknown"],
         ["Restarts / OOM", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`],

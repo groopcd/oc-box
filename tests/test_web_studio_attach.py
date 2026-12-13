@@ -516,13 +516,81 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 box.atomic_json(ws_path, ws_data)
                 fake = object.__new__(attach.AttachedStudioOwner)
                 fake._host_sampler = None
+                fake._engine_env = {}
+                fake._identity = SimpleNamespace(container_id="b" * 64)
                 fake._connection = {"workspace": ws_data["id"]}
                 fake.data = ws_data
                 fake.owner = SimpleNamespace(box=box, path=ws_path)
-                snap = fake.live_status_snapshot()
+
+                def fake_podman(*args, **kwargs):
+                    if args[:2] == ("container", "inspect"):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(
+                                [
+                                    {
+                                        "Id": "b" * 64,
+                                        "Config": {
+                                            "Labels": {
+                                                "io.oc-box.workspace": ws_data["id"]
+                                            }
+                                        },
+                                        "State": {
+                                            "Status": "running",
+                                            "Running": True,
+                                            "StartedAt": "2026-12-13T20:00:00Z",
+                                            "OOMKilled": False,
+                                            "ExitCode": 0,
+                                        },
+                                        "RestartCount": 0,
+                                        "HostConfig": {
+                                            "NanoCpus": 4_000_000_000,
+                                            "Memory": 8 * 1024**3,
+                                            "PidsLimit": 4096,
+                                        },
+                                        "Mounts": [],
+                                    }
+                                ]
+                            ),
+                            stderr="",
+                        )
+                    if args[:1] == ("stats",):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(
+                                {
+                                    "ContainerID": "b" * 64,
+                                    "CPU": 42.5,
+                                    "MemUsage": 2 * 1024**3,
+                                    "MemLimit": 8 * 1024**3,
+                                    "MemPerc": 25.0,
+                                    "PIDs": 77,
+                                    "BlockInput": 1234567,
+                                    "BlockOutput": 7654321,
+                                }
+                            )
+                            + "\n",
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+                with patch.object(box, "podman", side_effect=fake_podman):
+                    snap = fake.live_status_snapshot()
                 self.assertIn("host", snap)
                 self.assertIn("workspace", snap)
                 self.assertEqual(snap["workspace"]["name"], "demo")
+                self.assertEqual(snap["workspace"]["metrics"]["cpu_percent"], 42.5)
+                self.assertEqual(
+                    snap["workspace"]["metrics"]["memory_bytes"], 2 * 1024**3
+                )
+                self.assertEqual(snap["workspace"]["metrics"]["pids"], 77)
+                self.assertEqual(
+                    snap["workspace"]["effective_limits"]["cpu_cores"], 4.0
+                )
+                self.assertEqual(
+                    snap["workspace"]["effective_limits"]["memory_bytes"], 8 * 1024**3
+                )
+                self.assertEqual(snap["workspace"]["effective_limits"]["pids"], 4096)
 
                 settings = fake.live_settings_read()
                 self.assertIn("preferences", settings)

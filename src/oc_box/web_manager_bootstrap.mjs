@@ -45,7 +45,6 @@ function once(target, name, accept, signal) {
 
 const layoutNotes = Object.freeze({
   studio: ["Studio.", "Sessions, chat and workspace context. Drag the dividers, or focus one and use the arrow keys."],
-  dashboard: ["Dashboard.", "Live workspace metrics alongside sessions and chat."],
   focus: ["Chat focus.", "Full-width conversation without the workspace inspector."],
   manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Backup/Restore, Terminals, and Settings."],
 });
@@ -631,21 +630,17 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       }
 
       for (const [key, badge, label] of [
-        ["studio", "A", "Studio"],
-        ["dashboard", "B", "Dashboard"],
-        ["focus", "C", "Chat focus"],
+        ["studio", "", "Studio"],
+        ["focus", "", "Chat focus"],
         ["manager", "", "Workspace manager"],
       ]) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.dataset.layoutOption = key;
-        if (badge) {
-          const b = document.createElement("b");
-          b.setAttribute("aria-hidden", "true");
-          b.textContent = badge;
-          btn.append(b, document.createTextNode(" " + label));
-        } else {
+        if (key === "manager") {
           btn.append(icon("M3 4h18v16H3zm7 0v16m0-10h11"), document.createTextNode(" " + label));
+        } else {
+          btn.textContent = label;
         }
         btn.addEventListener("click", ev => { if (ev.isTrusted) applyLayout(key); });
         layoutButtons.set(key, btn);
@@ -730,6 +725,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           } else {
             const pct = Math.min(68, Math.max(22, ((r.right - ev.clientX) / r.width) * 100));
             mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
+            // Clear stale manual widths on terminal boxes so they track the resized Inspector pane seamlessly.
+            for (const el of document.querySelectorAll(
+              "#studio-terminal > .workspace-manager-card, #studio-terminal .workspace-manager-terminal-dock, #studio-terminal details"
+            )) {
+              if (el.style.width) el.style.width = "";
+            }
           }
         });
         const stopDrag = () => { dragging = false; };

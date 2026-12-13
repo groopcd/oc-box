@@ -662,6 +662,8 @@ input[type="checkbox"] {
   border-radius: 8px;
   padding: 8px 10px;
   background: var(--workspace-panel);
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
   overflow: auto;
   resize: both;
@@ -1111,8 +1113,9 @@ main[data-studio-rail="true"] #studio-chat-choice button {
 }
 
 .studio-dash-card {
+  position: relative;
   flex: 1 1 260px;
-  min-width: 230px;
+  min-width: 200px;
   max-width: 100%;
   display: flex;
   flex-direction: column;
@@ -1120,8 +1123,29 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   border-radius: 11px;
   background: var(--workspace-card);
   overflow: auto;
-  resize: both;
   transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.studio-card-resizer {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background: linear-gradient(135deg, transparent 50%, var(--workspace-line-strong) 50%, var(--workspace-line-strong) 65%, transparent 65%, transparent 78%, var(--workspace-line-strong) 78%);
+  border-bottom-right-radius: 10px;
+  opacity: 0.75;
+}
+
+.studio-card-resizer:hover {
+  opacity: 1;
+  background: linear-gradient(135deg, transparent 50%, var(--workspace-accent) 50%, var(--workspace-accent) 65%, transparent 65%, transparent 78%, var(--workspace-accent) 78%);
+}
+
+.studio-dash-card.is-maximized .studio-card-resizer {
+  display: none;
 }
 
 .studio-dash-card.is-custom-size {
@@ -1383,19 +1407,21 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   border-color: rgba(255, 122, 136, 0.6);
 }
 
-/* Live TUI-parity Settings grid */
+/* Live TUI-parity Settings grid — responsive multi-column masonry so short & tall cards pack tightly at any pane width */
 .studio-settings-grid {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 12px;
+  display: block;
+  columns: 300px auto;
+  column-gap: 12px;
   width: 100%;
 }
 
 .studio-settings-card {
-  flex: 1 1 320px;
-  min-width: 260px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+  margin-bottom: 12px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -1676,6 +1702,12 @@ main[data-studio-rail="true"] #studio-chat-choice button {
     grid-row: 6;
   }
 
+  main[data-studio-rail="true"]:has(#studio-status[hidden]) #studio-workspace-actions {
+    grid-row: 5;
+    align-self: start;
+    max-height: 100%;
+  }
+
   main[data-studio-rail="true"] #studio-session-backup-result {
     grid-column: 5;
     grid-row: 7;
@@ -1685,17 +1717,7 @@ main[data-studio-rail="true"] #studio-chat-choice button {
     display: none;
   }
 
-  /* B Dashboard: wider right metrics/manager pane */
-  main[data-studio-rail="true"][data-layout="dashboard"] {
-    grid-template-columns:
-      minmax(180px, var(--studio-rail, 240px))
-      10px
-      minmax(300px, 1fr)
-      10px
-      minmax(420px, var(--studio-right, 50%));
-  }
-
-  /* C Chat focus: hide Inspector & right divider */
+  /* Chat focus: hide Inspector & right divider */
   main[data-studio-rail="true"][data-inspector-hidden="true"] {
     grid-template-columns: minmax(180px, var(--studio-rail, 260px)) 10px minmax(360px, 1fr);
   }
