@@ -1101,11 +1101,214 @@ main[data-studio-rail="true"] #studio-chat-choice button {
 .studio-status-deck {
   display: flex;
   flex-wrap: wrap;
-  align-items: stretch;
+  align-items: flex-start;
   gap: 10px;
   width: 100%;
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.studio-card-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px dashed var(--workspace-line);
+  border-radius: 8px;
+  background: rgba(14, 24, 36, 0.7);
+}
+
+.studio-tray-chip {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  background: var(--workspace-panel);
+  border-color: var(--workspace-line-strong);
+  color: var(--workspace-accent);
+}
+
+.studio-tray-chip.is-closed {
+  color: var(--workspace-muted);
+  border-color: var(--workspace-line);
+}
+
+/* OpenCode Session Sidebar inside left rail (between Sessions list and Workspace Manager) */
+.studio-rail-hsplit {
+  flex: none;
+  height: 8px;
+  cursor: row-resize;
+  position: relative;
+  touch-action: none;
+  user-select: none;
+}
+
+.studio-rail-hsplit::before {
+  content: "";
+  position: absolute;
+  inset: 3px 12px;
+  border-radius: 2px;
+  background: var(--workspace-line);
+  transition: background-color 120ms ease;
+}
+
+.studio-rail-hsplit:hover::before {
+  background: var(--workspace-accent);
+}
+
+#studio-session-sidebar {
+  flex: 0 1 auto;
+  height: var(--studio-sidebar-h, 230px);
+  min-height: 90px;
+  max-height: 60%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 9px;
+  background: var(--workspace-bg);
+  overflow: hidden;
+}
+
+.studio-sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.studio-sidebar-head .studio-rail-section {
+  margin: 0 auto 0 0;
+}
+
+.studio-sidebar-state {
+  font: 600 10.5px/1.2 var(--workspace-mono);
+  color: var(--workspace-muted);
+}
+
+.studio-sidebar-state.is-running {
+  color: var(--workspace-ok);
+}
+
+.studio-sidebar-refresh {
+  padding: 1px 6px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.studio-sidebar-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--workspace-muted);
+}
+
+.studio-sb-group {
+  border: 1px solid rgba(36, 52, 71, 0.75);
+  border-radius: 7px;
+  background: var(--workspace-panel);
+  padding: 5px 7px;
+}
+
+.studio-sb-group summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 650;
+  font-size: 12px;
+  color: var(--workspace-text);
+  list-style: none;
+}
+
+.studio-sb-group summary::-webkit-details-marker {
+  display: none;
+}
+
+.studio-sb-group[open] summary {
+  margin-bottom: 5px;
+}
+
+.studio-sb-badge {
+  font: 600 10.5px/1.2 var(--workspace-mono);
+  color: var(--workspace-accent);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--workspace-select);
+}
+
+.studio-sb-kv {
+  font-size: 11.5px;
+}
+
+.studio-sb-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.studio-sb-list li {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--workspace-text);
+  word-break: break-word;
+}
+
+.studio-sb-todo.is-completed {
+  color: var(--workspace-ok);
+  opacity: 0.85;
+}
+
+.studio-sb-todo.is-in_progress {
+  color: var(--workspace-accent);
+  font-weight: 600;
+}
+
+.studio-sb-diff {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.studio-sb-file {
+  font-family: var(--workspace-mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-sb-stat {
+  font-family: var(--workspace-mono);
+  font-size: 10.5px;
+  flex: none;
+}
+
+.studio-sb-stat .is-add {
+  color: var(--workspace-ok);
+}
+
+.studio-sb-stat .is-del {
+  color: #ff8e99;
+}
+
+.studio-sb-list li.is-on {
+  color: var(--workspace-ok);
+}
+
+.studio-sb-list li.is-off {
+  color: var(--workspace-muted);
+  opacity: 0.7;
 }
 
 .studio-status-deck[data-maximized="true"] {

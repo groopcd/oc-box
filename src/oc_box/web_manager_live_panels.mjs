@@ -87,9 +87,13 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
   limitFeedback.setAttribute("role", "status");
   statusBar.append(livePill, statusStamp, pauseBtn, resetCardsBtn);
 
+  const cardTray = document.createElement("div");
+  cardTray.className = "studio-card-tray";
+  cardTray.hidden = true;
+
   const deck = document.createElement("div");
   deck.className = "studio-status-deck";
-  liveStatusMount.append(statusBar, limitFeedback, deck);
+  liveStatusMount.append(statusBar, limitFeedback, cardTray, deck);
 
   const hist = { hostCpu: [], hostRam: [], wsCpu: [], wsRam: [] };
   const limitDraft = { cpuCores: null, memBytes: null, pids: null, applying: false };
@@ -98,6 +102,7 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
   let statusTimer = null;
   let maximizedId = null;
   const minimizedSet = new Set();
+  const closedSet = new Set();
   let draggedId = null;
 
   const cardSpecs = [
@@ -109,22 +114,41 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     ["host-ram", "Host RAM"],
     ["host-fs", "Host Home FS"],
   ];
+  const cardLabels = new Map(cardSpecs);
   const cardEls = new Map();
 
   function syncCardStates() {
     deck.dataset.maximized = maximizedId ? "true" : "false";
+    const chips = [];
     for (const [id, rec] of cardEls) {
-      const isMax = maximizedId === id;
-      const isMin = minimizedSet.has(id) && !isMax;
-      rec.el.hidden = maximizedId !== null && !isMax;
+      const isClosed = closedSet.has(id);
+      const isMin = !isClosed && minimizedSet.has(id) && maximizedId !== id;
+      const isMax = !isClosed && maximizedId === id;
+      rec.el.hidden = isClosed || isMin || (maximizedId !== null && !isMax);
       rec.el.classList.toggle("is-maximized", isMax);
-      rec.el.classList.toggle("is-minimized", isMin);
-      rec.body.hidden = isMin;
-      rec.minBtn.textContent = isMin ? "+" : "–";
-      rec.minBtn.title = isMin ? "Expand card" : "Minimize card";
+      rec.el.classList.toggle("is-minimized", false);
+      rec.body.hidden = false;
+      rec.minBtn.textContent = "–";
+      rec.minBtn.title = "Minimize card";
       rec.maxBtn.textContent = isMax ? "⤡" : "⤢";
       rec.maxBtn.title = isMax ? "Restore card" : "Maximize card";
+      if (isMin || isClosed) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = isClosed ? "studio-tray-chip is-closed" : "studio-tray-chip";
+        chip.textContent = `+ ${cardLabels.get(id)}${isClosed ? " (closed)" : ""}`;
+        chip.title = isClosed ? `Reopen ${cardLabels.get(id)}` : `Restore minimized ${cardLabels.get(id)}`;
+        chip.addEventListener("click", ev => {
+          if (!ev.isTrusted) return;
+          minimizedSet.delete(id);
+          closedSet.delete(id);
+          syncCardStates();
+        });
+        chips.push(chip);
+      }
     }
+    cardTray.replaceChildren(...chips);
+    cardTray.hidden = chips.length === 0;
   }
 
   for (const [id, label] of cardSpecs) {
@@ -160,7 +184,12 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     maxBtn.type = "button";
     maxBtn.textContent = "⤢";
     maxBtn.setAttribute("aria-label", `Maximize ${label}`);
-    ctrls.append(moveLeft, moveRight, minBtn, maxBtn);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = `Close ${label}`;
+    closeBtn.setAttribute("aria-label", `Close ${label}`);
+    ctrls.append(moveLeft, moveRight, minBtn, maxBtn, closeBtn);
     head.append(grip, titleEl, ctrls);
     const body = document.createElement("div");
     body.className = "studio-dash-body";
@@ -227,6 +256,13 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       minimizedSet.delete(id);
       syncCardStates();
     });
+    closeBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (maximizedId === id) maximizedId = null;
+      minimizedSet.delete(id);
+      closedSet.add(id);
+      syncCardStates();
+    });
     head.addEventListener("dragstart", ev => {
       draggedId = id;
       card.classList.add("is-dragging");
@@ -262,6 +298,7 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     if (!ev.isTrusted) return;
     maximizedId = null;
     minimizedSet.clear();
+    closedSet.clear();
     for (const [id] of cardSpecs) {
       const rec = cardEls.get(id);
       if (!rec) continue;
@@ -845,4 +882,230 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
     return isStatus || isSettings;
   };
+}
+
+function fmtTokens(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive }) {
+  const hsplit = document.createElement("div");
+  hsplit.className = "studio-rail-hsplit";
+  hsplit.setAttribute("role", "separator");
+  hsplit.setAttribute("aria-orientation", "horizontal");
+  hsplit.setAttribute("aria-label", "Resize sessions and session context");
+  hsplit.title = "Drag to resize sessions list vs session sidebar (double-click to reset)";
+
+  const sidebar = document.createElement("section");
+  sidebar.id = "studio-session-sidebar";
+  sidebar.setAttribute("aria-label", "Active session sidebar");
+
+  const head = document.createElement("div");
+  head.className = "studio-sidebar-head";
+  const heading = document.createElement("p");
+  heading.className = "studio-rail-section";
+  heading.textContent = "SESSION SIDEBAR";
+  const runPill = document.createElement("span");
+  runPill.className = "studio-sidebar-state";
+  const refBtn = document.createElement("button");
+  refBtn.type = "button";
+  refBtn.className = "studio-sidebar-refresh";
+  refBtn.textContent = "↻";
+  refBtn.title = "Refresh session sidebar";
+  refBtn.setAttribute("aria-label", "Refresh session sidebar");
+  head.append(heading, runPill, refBtn);
+
+  const body = document.createElement("div");
+  body.className = "studio-sidebar-body";
+  body.textContent = "Loading session context…";
+  sidebar.append(head, body);
+
+  rail.insertBefore(hsplit, beforeNode);
+  rail.insertBefore(sidebar, beforeNode);
+
+  hsplit.addEventListener("pointerdown", ev => {
+    if (!ev.isTrusted || ev.button !== 0) return;
+    ev.preventDefault();
+    const win = document.defaultView;
+    const startY = ev.clientY;
+    const startH = sidebar.getBoundingClientRect().height;
+    const onMove = me => {
+      const maxH = Math.max(120, Math.round(rail.clientHeight * 0.65));
+      const nextH = Math.min(maxH, Math.max(90, Math.round(startH - (me.clientY - startY))));
+      rail.style.setProperty("--studio-sidebar-h", `${nextH}px`);
+    };
+    const onUp = () => {
+      win?.removeEventListener("pointermove", onMove);
+      win?.removeEventListener("pointerup", onUp);
+      win?.removeEventListener("pointercancel", onUp);
+    };
+    win?.addEventListener("pointermove", onMove);
+    win?.addEventListener("pointerup", onUp);
+    win?.addEventListener("pointercancel", onUp);
+  });
+  hsplit.addEventListener("dblclick", ev => {
+    if (ev.isTrusted) rail.style.removeProperty("--studio-sidebar-h");
+  });
+
+  function sectionDetails(titleText, badgeText, openByDefault = false) {
+    const det = document.createElement("details");
+    det.className = "studio-sb-group";
+    det.open = openByDefault;
+    const sum = document.createElement("summary");
+    sum.textContent = titleText;
+    if (badgeText) {
+      const b = document.createElement("span");
+      b.className = "studio-sb-badge";
+      b.textContent = badgeText;
+      sum.append(b);
+    }
+    det.append(sum);
+    return det;
+  }
+
+  function renderSidebar(data) {
+    runPill.textContent = data.running ? "● Running" : "Idle";
+    runPill.classList.toggle("is-running", Boolean(data.running));
+
+    const nodes = [];
+    // 1. Context (tokens, model, cost)
+    const tok = data.tokens || {};
+    const ctxDet = sectionDetails("Context", `${fmtTokens(tok.total || 0)} tok`, true);
+    const kv = document.createElement("dl");
+    kv.className = "studio-kv studio-sb-kv";
+    const rows = [
+      ...(data.model ? [["Model", data.model]] : []),
+      ["Input / Out", `${fmtTokens(tok.input || 0)} / ${fmtTokens(tok.output || 0)}`],
+      ...((tok.cache_read || tok.cache_write) ? [["Cache R/W", `${fmtTokens(tok.cache_read || 0)} / ${fmtTokens(tok.cache_write || 0)}`]] : []),
+      ...(tok.reasoning ? [["Reasoning", fmtTokens(tok.reasoning)]] : []),
+      ["Cost", `$${Number(data.cost || 0).toFixed(4)}`],
+    ];
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      kv.append(dt, dd);
+    }
+    ctxDet.append(kv);
+    nodes.push(ctxDet);
+
+    // 2. Todos
+    const todos = Array.isArray(data.todos) ? data.todos : [];
+    if (todos.length > 0) {
+      const done = todos.filter(t => t.status === "completed").length;
+      const todoDet = sectionDetails("Todo", `${done}/${todos.length}`, true);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const item of todos) {
+        const li = document.createElement("li");
+        li.className = `studio-sb-todo is-${item.status}`;
+        const mark = item.status === "completed" ? "✓" : item.status === "in_progress" ? "◐" : "○";
+        li.textContent = `${mark} ${item.content}`;
+        ul.append(li);
+      }
+      todoDet.append(ul);
+      nodes.push(todoDet);
+    }
+
+    // 3. Modified files (diff)
+    const diffs = Array.isArray(data.diff) ? data.diff : [];
+    if (diffs.length > 0) {
+      const diffDet = sectionDetails("Modified files", String(diffs.length), true);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const d of diffs) {
+        const li = document.createElement("li");
+        li.className = "studio-sb-diff";
+        const f = document.createElement("span");
+        f.className = "studio-sb-file";
+        f.textContent = d.file;
+        f.title = d.file;
+        const stat = document.createElement("span");
+        stat.className = "studio-sb-stat";
+        const add = document.createElement("span");
+        add.className = "is-add"; add.textContent = `+${d.additions}`;
+        const del = document.createElement("span");
+        del.className = "is-del"; del.textContent = `-${d.deletions}`;
+        stat.append(add, document.createTextNode(" "), del);
+        li.append(f, stat);
+        ul.append(li);
+      }
+      diffDet.append(ul);
+      nodes.push(diffDet);
+    }
+
+    // 4. Subagents / child sessions
+    const children = Array.isArray(data.children) ? data.children : [];
+    if (children.length > 0) {
+      const chDet = sectionDetails("Subagents", String(children.length), false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const c of children) {
+        const li = document.createElement("li");
+        li.textContent = `${c.running ? "● " : "○ "}${c.title}`;
+        li.title = c.id;
+        ul.append(li);
+      }
+      chDet.append(ul);
+      nodes.push(chDet);
+    }
+
+    // 5. MCP & Plugins
+    const mcps = Array.isArray(data.mcp) ? data.mcp : [];
+    const plugins = Array.isArray(data.plugins) ? data.plugins : [];
+    if (mcps.length > 0 || plugins.length > 0) {
+      const mpDet = sectionDetails("MCP & Plugins", String(mcps.length + plugins.length), false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const m of mcps) {
+        const li = document.createElement("li");
+        li.textContent = `MCP · ${m.name} (${m.status})`;
+        ul.append(li);
+      }
+      for (const p of plugins) {
+        const li = document.createElement("li");
+        li.textContent = `Plugin · ${p.id} (${p.status})`;
+        ul.append(li);
+      }
+      mpDet.append(ul);
+      nodes.push(mpDet);
+    }
+
+    // 6. oc-box Features
+    const feats = Array.isArray(data.features) ? data.features : [];
+    if (feats.length > 0) {
+      const onCount = feats.filter(f => f.enabled).length;
+      const fDet = sectionDetails("oc-box Features", `${onCount}/${feats.length}`, false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const f of feats) {
+        const li = document.createElement("li");
+        li.className = f.enabled ? "is-on" : "is-off";
+        li.textContent = `${f.enabled ? "●" : "○"} ${f.label}`;
+        ul.append(li);
+      }
+      fDet.append(ul);
+      nodes.push(fDet);
+    }
+
+    body.replaceChildren(...nodes);
+  }
+
+  async function refresh() {
+    if (!alive()) return;
+    refBtn.disabled = true;
+    try {
+      const data = await runLive(10, "", { wait: true });
+      if (data && alive()) renderSidebar(data);
+    } catch {
+      if (alive()) body.textContent = "Session sidebar unavailable.";
+    } finally {
+      refBtn.disabled = false;
+    }
+  }
+
+  refBtn.addEventListener("click", ev => { if (ev.isTrusted) void refresh(); });
+  return Object.freeze({ refresh });
 }

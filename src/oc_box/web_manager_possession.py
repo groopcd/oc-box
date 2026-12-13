@@ -1053,10 +1053,10 @@ class _Possession:
         kind = prefix[4]
         live_switch = kind == 4 and owners._is_attached(self._owner)
         live_rail = kind == 5 and owners._is_attached(self._owner)
-        live_read_op = kind in (6, 8) and owners._is_attached(self._owner)
+        live_read_op = kind in (6, 8, 10) and owners._is_attached(self._owner)
         live_write_op = kind in (7, 9) and owners._is_attached(self._owner)
         if (
-            (kind in (1, 3, 5, 6, 8) and body)
+            (kind in (1, 3, 5, 6, 8, 10) and body)
             or (kind in (2, 4, 7, 9) and not body)
             or (
                 kind not in (1, 2, 3)

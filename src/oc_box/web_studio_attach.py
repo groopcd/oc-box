@@ -508,6 +508,241 @@ class AttachedStudioOwner:
             "archived": archived[:100],
         }
 
+    def live_session_sidebar(self, active_session=None):
+        """Collect OpenCode right-sidebar context for the active Studio session."""
+        sid = (
+            active_session
+            if isinstance(active_session, str) and valid_session(active_session)
+            else None
+        )
+        q = "?location%5Bdirectory%5D=" + quote(self.workdir, safe="")
+        detail = {}
+        active_map = {}
+        diff_rows = []
+        child_rows = []
+        mcp_rows = []
+        plugin_rows = []
+        todos = []
+        model_label = ""
+
+        try:
+            act = self.api_request("GET", "/api/session/active")
+            if isinstance(act, dict) and isinstance(act.get("data"), dict):
+                active_map = act["data"]
+        except Exception:
+            pass
+
+        if sid is not None:
+            try:
+                raw_det = self._unwrap_session(
+                    self.api_request("GET", "/api/session/" + sid)
+                )
+                if isinstance(raw_det, dict):
+                    detail = raw_det
+            except Exception:
+                pass
+            try:
+                raw_diff = self.api_request("GET", f"/api/session/{sid}/diff")
+                items = (
+                    raw_diff.get("data", [])
+                    if isinstance(raw_diff, dict)
+                    else raw_diff
+                    if isinstance(raw_diff, list)
+                    else []
+                )
+                for entry in items[:40]:
+                    if not isinstance(entry, dict):
+                        continue
+                    fname = entry.get("file") or entry.get("path") or ""
+                    if isinstance(fname, str) and fname:
+                        diff_rows.append(
+                            {
+                                "file": fname[:200],
+                                "additions": int(entry.get("additions") or 0),
+                                "deletions": int(entry.get("deletions") or 0),
+                            }
+                        )
+            except Exception:
+                pass
+            try:
+                raw_ch = self.api_request(
+                    "GET", f"/api/session?parentID={sid}&limit=20"
+                )
+                items = (
+                    raw_ch.get("data", [])
+                    if isinstance(raw_ch, dict)
+                    else raw_ch
+                    if isinstance(raw_ch, list)
+                    else []
+                )
+                for ch in items[:20]:
+                    if (
+                        isinstance(ch, dict)
+                        and isinstance(ch.get("id"), str)
+                        and valid_session(ch["id"])
+                    ):
+                        ch_title = str(ch.get("title") or ch["id"])[:120]
+                        child_rows.append(
+                            {
+                                "id": ch["id"],
+                                "title": ch_title,
+                                "running": ch["id"] in active_map,
+                            }
+                        )
+            except Exception:
+                pass
+            try:
+                raw_msgs = self.api_request(
+                    "GET", f"/api/session/{sid}/message?limit=30&order=desc"
+                )
+                msgs = (
+                    raw_msgs.get("data", [])
+                    if isinstance(raw_msgs, dict)
+                    else raw_msgs
+                    if isinstance(raw_msgs, list)
+                    else []
+                )
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        continue
+                    if not model_label and msg.get("type") == "assistant":
+                        mdl = msg.get("model")
+                        if isinstance(mdl, dict):
+                            pid = str(mdl.get("providerID") or "")
+                            mid = str(mdl.get("modelID") or "")
+                            if mid:
+                                model_label = f"{pid}/{mid}" if pid else mid
+                    if not todos:
+                        parts = (
+                            msg.get("content")
+                            if isinstance(msg.get("content"), list)
+                            else []
+                        )
+                        for part in reversed(parts):
+                            if not isinstance(part, dict):
+                                continue
+                            tool_name = str(part.get("tool") or part.get("name") or "")
+                            if tool_name == "todowrite":
+                                inp = part.get("input") or (
+                                    part.get("state") or {}
+                                ).get("input")
+                                if isinstance(inp, dict) and isinstance(
+                                    inp.get("todos"), list
+                                ):
+                                    for t in inp["todos"][:25]:
+                                        if isinstance(t, dict) and isinstance(
+                                            t.get("content"), str
+                                        ):
+                                            todos.append(
+                                                {
+                                                    "content": t["content"][:180],
+                                                    "status": str(
+                                                        t.get("status") or "pending"
+                                                    )[:24],
+                                                }
+                                            )
+                                    break
+                    if model_label and todos:
+                        break
+            except Exception:
+                pass
+
+        try:
+            raw_mcp = self.api_request("GET", "/api/mcp" + q)
+            data = raw_mcp.get("data") if isinstance(raw_mcp, dict) else raw_mcp
+            if isinstance(data, dict):
+                for name, info in list(data.items())[:25]:
+                    st = info.get("status") if isinstance(info, dict) else str(info)
+                    mcp_rows.append(
+                        {"name": str(name)[:80], "status": str(st or "unknown")[:32]}
+                    )
+            elif isinstance(data, list):
+                for info in data[:25]:
+                    if isinstance(info, dict):
+                        name = str(info.get("name") or info.get("id") or "")
+                        st = str(
+                            info.get("status")
+                            or (info.get("state") or {}).get("status")
+                            or "unknown"
+                        )
+                        if name:
+                            mcp_rows.append({"name": name[:80], "status": st[:32]})
+        except Exception:
+            pass
+
+        try:
+            raw_pl = self.api_request("GET", "/api/plugin" + q)
+            items = (
+                raw_pl.get("data", [])
+                if isinstance(raw_pl, dict)
+                else raw_pl
+                if isinstance(raw_pl, list)
+                else []
+            )
+            for pl in items[:25]:
+                if isinstance(pl, dict) and pl.get("id"):
+                    st = (
+                        (pl.get("state") or {}).get("status")
+                        if isinstance(pl.get("state"), dict)
+                        else "active"
+                    )
+                    plugin_rows.append(
+                        {"id": str(pl["id"])[:80], "status": str(st or "active")[:32]}
+                    )
+        except Exception:
+            pass
+
+        features = []
+        try:
+            prefs = workspace_preferences.read(self.owner.path, self.data["id"])
+            addons = (
+                prefs.get("addons") if isinstance(prefs.get("addons"), dict) else {}
+            )
+            for label, enabled in (
+                ("Host drop", bool(prefs.get("host_drop", True))),
+                ("Clipboard", bool(prefs.get("host_clipboard", False))),
+                ("File open", bool(prefs.get("host_file_open", False))),
+                ("Image preview", bool(prefs.get("image_preview", False))),
+                ("Live sync", bool(prefs.get("live_history_sync", True))),
+                ("Activity timeline", bool(addons.get("activity-timeline", False))),
+                ("Inline timestamps", bool(addons.get("inline-timestamps", False))),
+            ):
+                features.append({"label": label, "enabled": enabled})
+        except Exception:
+            pass
+
+        tok = detail.get("tokens") if isinstance(detail.get("tokens"), dict) else {}
+        cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+        t_in = int(tok.get("input") or 0)
+        t_out = int(tok.get("output") or 0)
+        t_reas = int(tok.get("reasoning") or 0)
+        t_cr = int(cache.get("read") or 0)
+        t_cw = int(cache.get("write") or 0)
+        cost = detail.get("cost")
+        return {
+            "session_id": sid or "",
+            "title": str(detail.get("title") or sid or "")[:160],
+            "running": bool(sid and sid in active_map),
+            "model": model_label[:120],
+            "cost": float(cost)
+            if isinstance(cost, (int, float)) and math.isfinite(cost)
+            else 0.0,
+            "tokens": {
+                "input": t_in,
+                "output": t_out,
+                "reasoning": t_reas,
+                "cache_read": t_cr,
+                "cache_write": t_cw,
+                "total": t_in + t_out + t_reas + t_cr + t_cw,
+            },
+            "todos": todos,
+            "diff": diff_rows,
+            "children": child_rows,
+            "mcp": mcp_rows,
+            "plugins": plugin_rows,
+            "features": features,
+        }
+
     def _collect_workspace_report(self):
         """Collect live Podman inspect + stats report for this pinned workspace."""
         if __package__:

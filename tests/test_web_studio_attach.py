@@ -616,6 +616,82 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                     saved["settings"]["preferences"]["startup_logo"], "ascii"
                 )
 
+                def fake_sb_api(method, path, value=None):
+                    if path == "/api/session/active":
+                        return {"data": {"ses_sb1": {"type": "running"}}}
+                    if path == "/api/session/ses_sb1":
+                        return {
+                            "data": {
+                                "id": "ses_sb1",
+                                "title": "Sidebar test",
+                                "cost": 0.1234,
+                                "tokens": {
+                                    "input": 1200,
+                                    "output": 450,
+                                    "reasoning": 100,
+                                    "cache": {"read": 300, "write": 50},
+                                },
+                            }
+                        }
+                    if path == "/api/session/ses_sb1/diff":
+                        return {
+                            "data": [
+                                {"file": "src/app.py", "additions": 14, "deletions": 2}
+                            ]
+                        }
+                    if path.startswith("/api/session?parentID=ses_sb1"):
+                        return {"data": [{"id": "ses_child1", "title": "Explorer"}]}
+                    if path.startswith("/api/session/ses_sb1/message"):
+                        return {
+                            "data": [
+                                {
+                                    "type": "assistant",
+                                    "model": {
+                                        "providerID": "copilot",
+                                        "modelID": "gemini-4",
+                                    },
+                                    "content": [
+                                        {
+                                            "tool": "todowrite",
+                                            "input": {
+                                                "todos": [
+                                                    {
+                                                        "content": "Step one",
+                                                        "status": "completed",
+                                                    },
+                                                    {
+                                                        "content": "Step two",
+                                                        "status": "in_progress",
+                                                    },
+                                                ]
+                                            },
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    if path.startswith("/api/mcp"):
+                        return {"data": {"exa": {"status": "connected"}}}
+                    if path.startswith("/api/plugin"):
+                        return {
+                            "data": [
+                                {"id": "oc-box.ui-state", "state": {"status": "active"}}
+                            ]
+                        }
+                    return {}
+
+                fake.api_request = fake_sb_api
+                sb = fake.live_session_sidebar("ses_sb1")
+                self.assertTrue(sb["running"])
+                self.assertEqual(sb["model"], "copilot/gemini-4")
+                self.assertEqual(sb["tokens"]["total"], 2100)
+                self.assertEqual(len(sb["todos"]), 2)
+                self.assertEqual(sb["diff"][0]["file"], "src/app.py")
+                self.assertEqual(sb["children"][0]["id"], "ses_child1")
+                self.assertEqual(sb["mcp"][0]["name"], "exa")
+                self.assertEqual(sb["plugins"][0]["id"], "oc-box.ui-state")
+                self.assertTrue(len(sb["features"]) >= 5)
+
 
 if __name__ == "__main__":
     unittest.main()

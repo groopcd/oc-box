@@ -2015,6 +2015,9 @@ class OriginalPairTransport:
                     import json as _json
 
                     result = self._owner.live_settings_write(_json.loads(action_text))
+                elif action_kind == 10:
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    result = self._owner.live_session_sidebar(active_session=active_sid)
                 else:
                     result = None
                 checked()

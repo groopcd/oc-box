@@ -513,6 +513,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   });
   let syncRailActive = () => {};
   let refreshRail = null;
+  let refreshSidebar = null;
   let syncRailManagerNav = () => {};
   let handleLivePanel = null;
 
@@ -543,6 +544,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const value = await action(4, nextID);
       if (!alive()) return;
       if (transcript.commit(ticket, value)) notice.textContent = "";
+      if (refreshSidebar) void refreshSidebar();
     } catch {
       if (alive()) {
         root = prev;
@@ -929,7 +931,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           railRefresh.disabled = false;
         }
       };
-      railRefresh.addEventListener("click", ev => { if (ev.isTrusted) void refreshRail(); });
+      railRefresh.addEventListener("click", ev => {
+        if (!ev.isTrusted) return;
+        void refreshRail().finally(() => { if (refreshSidebar) void refreshSidebar(); });
+      });
 
       rail.append(railHead, search, tabBar, list, railNav, footer);
 
@@ -971,6 +976,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         handleLivePanel = livePanelsMod.mountLiveStudioPanels({
           document, mainEl, status, alive, runLive, listenerOptions,
         });
+        const sb = livePanelsMod.mountSessionSidebar({
+          document, rail, beforeNode: railNav, alive, runLive,
+        });
+        refreshSidebar = sb.refresh;
       }
 
       applyLayout("studio");
@@ -983,7 +992,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
-  void load(true).finally(() => { if (refreshRail) void refreshRail(); });
+  void load(true).finally(() => {
+    if (refreshRail) void refreshRail().finally(() => { if (refreshSidebar) void refreshSidebar(); });
+  });
   return Object.freeze({
     openSession: switchSession,
     refreshRail: () => { if (refreshRail) void refreshRail(); },
