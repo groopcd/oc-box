@@ -67,6 +67,8 @@ commands or broader security guarantees.
 
 - [Core concepts](concepts.md): storage, configuration, permissions and the
   host/container boundary.
+- [Architecture and subsystem invariants](architecture-invariants.md): detailed
+  per-module invariants and security boundaries for contributors.
 - [Native TUI selection reporting](ui-state.md): freshness, ownership and
   exact-session routing.
 - [Common web shell](web-shell.md): native iframe/tab integration and addon
