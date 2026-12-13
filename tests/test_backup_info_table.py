@@ -370,6 +370,8 @@ class BackupInfoTableTests(unittest.TestCase):
                         "project": "/work/example",
                         "container_project": "/work/container",
                         "distro": "tumbleweed",
+                        "standalone": False,
+                        "opencode_version": "2.3.0",
                         "session_count": 1,
                     }
                 )
