@@ -1259,6 +1259,22 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                         created_drizzle = True
                 if created_drizzle:
                     box.private_host_env(path, data)
+                    with contextlib.closing(
+                        sqlite3.connect(host_db, timeout=1)
+                    ) as drizzle_db:
+                        drizzle_db.execute("DROP TABLE __drizzle_migrations")
+                        drizzle_db.execute(
+                            "CREATE TABLE __drizzle_migrations ("
+                            "id INTEGER PRIMARY KEY, hash text NOT NULL, "
+                            "created_at numeric, name text, applied_at TEXT)"
+                        )
+                        drizzle_db.execute(
+                            "INSERT INTO __drizzle_migrations (hash, created_at, name, applied_at) "
+                            "VALUES ('', 1770000000000, '20260127222353_familiar_lady_ursula', "
+                            "'2026-03-09T00:00:00.000Z')"
+                        )
+                        drizzle_db.commit()
+                    box.private_host_env(path, data)
             finally:
                 if created_drizzle:
                     with contextlib.closing(

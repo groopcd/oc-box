@@ -2119,12 +2119,46 @@ class EnvironmentTests(unittest.TestCase):
             db_path.chmod(0o600)
             reader._check_database(db_path, version="2.5.1", capability_2x=False)
 
-            # Named Drizzle schema variant is also admitted.
+            # Named Drizzle schema variant (with and without effect-drizzle-sqlite applied_at) is also admitted.
+            for good_ddl in (
+                "CREATE TABLE __drizzle_migrations ("
+                "id INTEGER PRIMARY KEY, hash TEXT, created_at INTEGER, name TEXT)",
+                "CREATE TABLE __drizzle_migrations ("
+                "id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)",
+                "CREATE TABLE __drizzle_migrations ("
+                "id INTEGER PRIMARY KEY, hash text NOT NULL, name text, applied_at TEXT)",
+            ):
+                with self.subTest(ddl=good_ddl):
+                    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                        seed_db(con)
+                        con.execute(good_ddl)
+                        self.assertIn(
+                            "__drizzle_migrations",
+                            reader._check_2x_capability_tables(con),
+                        )
+
+            # Real OpenCode 1.2.24+ effect-drizzle-sqlite 5-column journal passes full _check_database.
+            db_v1_path = Path(tmp) / "host-v251-effect-drizzle.db"
+            with contextlib.closing(sqlite3.connect(db_v1_path)) as con:
+                seed_db(con)
+                con.execute(
+                    'CREATE TABLE "__drizzle_migrations" ('
+                    "id INTEGER PRIMARY KEY, hash text NOT NULL, "
+                    "created_at numeric, name text, applied_at TEXT)"
+                )
+                con.execute(
+                    "INSERT INTO __drizzle_migrations (hash, created_at, name, applied_at) "
+                    "VALUES ('', 1769552633000, '20260127222353_familiar_lady_ursula', '2026-03-09T00:00:00.000Z')"
+                )
+                con.commit()
+            db_v1_path.chmod(0o600)
+            reader._check_database(db_v1_path, version="2.5.1", capability_2x=False)
+
             with contextlib.closing(sqlite3.connect(":memory:")) as con:
                 seed_db(con)
                 con.execute(
                     "CREATE TABLE __drizzle_migrations ("
-                    "id INTEGER PRIMARY KEY, hash TEXT, created_at INTEGER, name TEXT)"
+                    "id INTEGER PRIMARY KEY, hash TEXT, created_at INTEGER, name TEXT, applied_at TEXT)"
                 )
                 self.assertIn(
                     "__drizzle_migrations", reader._check_2x_capability_tables(con)
@@ -2158,6 +2192,14 @@ class EnvironmentTests(unittest.TestCase):
             # and triggers fail closed.
             for bad_ddl in (
                 "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, extra TEXT)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, name TEXT, applied_at TEXT, extra TEXT)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, applied_at TEXT)",
+                "CREATE TABLE __drizzle_migrations (name TEXT, created_at NUMERIC, applied_at TEXT)",
+                "CREATE TABLE __drizzle_migrations (applied_at TEXT)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, name TEXT, applied_at INTEGER)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, name TEXT, applied_at BLOB)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, name TEXT, applied_at TEXT GENERATED ALWAYS AS (hash) STORED)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, name TEXT, applied_at TEXT GENERATED ALWAYS AS (hash) VIRTUAL)",
                 "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT)",
                 "CREATE TABLE __drizzle_migrations (created_at NUMERIC)",
                 "CREATE TABLE __drizzle_migrations (name TEXT)",

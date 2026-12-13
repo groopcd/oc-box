@@ -1691,7 +1691,7 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             )
             return True
 
-        def run_launch(*, clean_stop: bool):
+        def run_launch(*, clean_stop: bool, command: str = "start", exit_code: int = 0):
             captured.clear()
             owner = workspace_service.Owner.__new__(workspace_service.Owner)
             owner.connection = {
@@ -1711,11 +1711,12 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             owner.set_live_history_sync = MagicMock()
 
             args = MagicMock()
-            args.command = "start"
+            args.command = command
             args.new = False
             args.model = None
             args.resume = True
             args.host_drop = None
+            args.web_session = None
             args._activity_timeline = False
             args._inline_timestamps = False
 
@@ -1751,7 +1752,8 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
                     "client_command",
                     return_value=["/usr/bin/true"],
                 ),
-                patch.object(box, "run_native_tui", return_value=0),
+                patch.object(box, "run_native_tui", return_value=exit_code),
+                patch.object(workspace_service, "web_session", return_value=exit_code),
                 patch.object(workspace_service, "cancel_background_jobs_on_exit"),
                 patch.object(workspace_service, "wait_history"),
                 patch.object(box, "sync_sessions", side_effect=fake_sync_sessions),
@@ -1764,6 +1766,16 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         quit_conn, forced = run_launch(clean_stop=True)
         self.assertIsNotNone(quit_conn)
         self.assertEqual(forced, frozenset({"ses_selected", "ses_bg_touched"}))
+
+        # Owning `oc-box web` clean exit enables the same cryptographic Quit
+        # connection and touched-session forwarding.
+        web_quit_conn, web_forced = run_launch(clean_stop=True, command="web")
+        self.assertIsNotNone(web_quit_conn)
+        self.assertEqual(web_forced, frozenset({"ses_selected", "ses_bg_touched"}))
+
+        # Non-zero `oc-box web` exit still disables `_QUIT_EXPORT_CONNECTION`.
+        web_fail_conn, _ = run_launch(clean_stop=True, command="web", exit_code=1)
+        self.assertIsNone(web_fail_conn)
 
         # Legacy stop dict without write_clean falls back to clean_stop=False -> _QUIT_FORCE_ALL.
         quit_conn2, forced2 = run_launch(clean_stop=False)
