@@ -17,7 +17,7 @@ if __package__:
     from . import web_manager_stock_composer as composer
     from . import web_manager_stock_send as stock_send
     from . import web_studio_compat as compat
-    from .web_manager_stock_session import SelectedSession
+    from .web_manager_stock_session import SelectedSession, valid_session
 else:
     import web_manager_document_reads as document_reads
     import web_manager_ingress as ingress
@@ -28,7 +28,7 @@ else:
     import web_manager_stock_send as stock_send
     import web_native_pair as native
     import web_studio_compat as compat
-    from web_manager_stock_session import SelectedSession
+    from web_manager_stock_session import SelectedSession, valid_session
 
 
 _TTL = 30
@@ -192,6 +192,7 @@ class _ChatAttempt:
     admission: _ChatAdmission
     exchange: object
     text: str | None
+    select_session: str | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1048,16 +1049,19 @@ class _Possession:
         prefix, tag, body = data[:5], data[5:37], data[37:]
         ordinal = int.from_bytes(prefix[:4], "big")
         kind = prefix[4]
+        live_switch = kind == 4 and owners._is_attached(self._owner)
         if (
             (kind in (1, 3) and body)
-            or (kind == 2 and not body)
-            or kind not in (1, 2, 3)
+            or (kind in (2, 4) and not body)
+            or (kind not in (1, 2, 3) and not live_switch)
             or (self._read_only_chat and kind == 2)
         ):
             return
         try:
-            text = body.decode("utf-8") if kind == 2 else None
+            text = body.decode("utf-8") if kind in (2, 4) else None
         except UnicodeError:
+            return
+        if live_switch and not valid_session(text):
             return
         deadline = min(exchange.deadline, self._expires)
         with self._lock:
@@ -1085,7 +1089,10 @@ class _Possession:
                 )
             )
             attempt = self._chat_active = _ChatAttempt(
-                grant, exchange.identity, None if blocked else text
+                grant,
+                exchange.identity,
+                None if (blocked or live_switch) else text,
+                select_session=text if live_switch else None,
             )
 
         def exact():

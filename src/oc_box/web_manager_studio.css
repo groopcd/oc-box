@@ -331,12 +331,15 @@ label[for="studio-chat-draft"] {
 #studio-workspace-actions,
 #studio-session-backup-result {
   min-width: 0;
+  max-width: 100%;
 }
 
 #studio-status > section,
 #studio-settings > section {
   display: grid;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .workspace-manager-view-head {
@@ -344,16 +347,27 @@ label[for="studio-chat-draft"] {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
 }
 
 .workspace-manager-card {
   display: grid;
-  gap: 12px;
-  padding: 15px 16px;
+  gap: 10px;
+  padding: 13px 14px;
   border: 1px solid var(--workspace-line);
   border-radius: 11px;
   background: var(--workspace-card);
   min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+  resize: vertical;
+}
+
+.workspace-manager-card > *,
+#studio-status section > .workspace-manager-card > div,
+#studio-status section > .workspace-manager-card > div > section {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .workspace-manager-card > p,
@@ -367,13 +381,16 @@ label[for="studio-chat-draft"] {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 8px;
+  gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .workspace-manager-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+  min-width: 0;
 }
 
 /* Form controls inside manager panels */
@@ -384,6 +401,7 @@ label[for="studio-chat-draft"] {
   gap: 4px;
   font-size: 12.5px;
   color: var(--workspace-muted);
+  min-width: 0;
 }
 
 select,
@@ -395,8 +413,14 @@ input[type="text"] {
   background: var(--workspace-bg);
   border: 1px solid var(--workspace-line);
   border-radius: 6px;
-  padding: 6px 9px;
-  min-height: 32px;
+  padding: 5px 8px;
+  min-height: 31px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.workspace-manager-toolbar input[type="search"] {
+  width: 155px;
 }
 
 select:hover,
@@ -437,15 +461,19 @@ input[type="checkbox"] {
 /* Tables (Status, Sessions, Logs, Storage) */
 .workspace-manager-table-scroll {
   width: 100%;
-  overflow-x: auto;
+  max-width: 100%;
+  max-height: calc(100dvh - 340px);
+  min-height: 140px;
+  overflow: auto;
+  resize: vertical;
   border: 1px solid var(--workspace-line);
   border-radius: 8px;
   background: var(--workspace-bg);
 }
 
 .workspace-manager-session-table {
-  max-height: 48dvh;
-  overflow-y: auto;
+  max-height: calc(100dvh - 360px);
+  overflow: auto;
 }
 
 .workspace-manager-table {
@@ -489,8 +517,13 @@ input[type="checkbox"] {
 }
 
 .workspace-manager-table td button {
-  padding: 4px 9px;
+  padding: 4px 8px;
   font-size: 12px;
+  white-space: nowrap;
+  margin: 2px 4px 2px 0;
+}
+
+.workspace-manager-table td:last-child {
   white-space: nowrap;
 }
 
@@ -564,14 +597,22 @@ input[type="checkbox"] {
   color: var(--workspace-text);
 }
 
-/* Wide desktop 2-column Studio shell */
+/* Wide desktop 2-column Studio shell — strictly bounded to viewport */
 @media (min-width: 1120px) {
+  html,
+  body {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
   main {
-    grid-template-columns: minmax(0, 1.3fr) minmax(490px, 1fr);
-    grid-template-rows: auto auto auto auto auto minmax(0, 1fr);
-    column-gap: 18px;
-    row-gap: 12px;
-    padding: 16px 24px 20px;
+    height: 100dvh;
+    overflow: hidden;
+    grid-template-columns: minmax(340px, var(--studio-left, 52%)) minmax(360px, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+    column-gap: 16px;
+    row-gap: 10px;
+    padding: 12px 20px 14px;
   }
 
   main > h1 {
@@ -591,31 +632,35 @@ input[type="checkbox"] {
     grid-column: 1;
     grid-row: 2;
     align-self: center;
+    min-width: 0;
   }
 
   #studio-approved-panels {
     grid-column: 2;
     grid-row: 2;
     align-self: center;
+    min-width: 0;
   }
 
   #studio-chat,
   #studio-frame {
     grid-column: 1;
-    grid-row: 3 / span 4;
-    height: calc(100dvh - 154px);
-    min-height: 520px;
+    grid-row: 3 / span 3;
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    overflow: hidden;
   }
 
   #studio-chat #workspace-studio-transcript {
     flex: 1 1 0;
-    min-height: 160px;
+    min-height: 120px;
     max-height: none;
   }
 
   #studio-frame iframe {
     height: 100%;
-    min-height: 520px;
+    min-height: 0;
   }
 
   #studio-approval-check,
@@ -624,23 +669,31 @@ input[type="checkbox"] {
   #studio-terminal {
     grid-column: 2;
     grid-row: 3;
-    align-self: start;
+    align-self: stretch;
+    min-height: 0;
+    max-height: 100%;
+    overflow: auto;
   }
 
   #studio-workspace-actions {
     grid-column: 2;
     grid-row: 4;
     align-self: start;
+    max-height: 40dvh;
+    overflow: auto;
   }
 
   main:has(#studio-status[hidden]) #studio-workspace-actions {
     grid-row: 3;
+    max-height: 100%;
   }
 
   #studio-session-backup-result {
     grid-column: 2;
     grid-row: 5;
     align-self: start;
+    max-height: 36dvh;
+    overflow: auto;
   }
 
   /* When mode banner <p> is present (read-only / send-only / reviewed), shift rows down cleanly */

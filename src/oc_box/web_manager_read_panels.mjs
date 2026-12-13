@@ -304,7 +304,7 @@ function storageReadings(raw) {
  */
 export function createManagerReadPanels(mount, {
   request, ownsMount = () => true, permits = () => true, canFollow = () => true, sessions,
-  sessionActions, sessionTree, sessionBackup, sessionFavorites,
+  sessionActions, sessionTree, sessionBackup, sessionFavorites, openSession = null,
 } = {}) {
   if (mount?.localName !== "div" || mount.hasChildNodes() ||
       mounted.has(mount) || typeof request !== "function" || typeof ownsMount !== "function" ||
@@ -462,6 +462,7 @@ export function createManagerReadPanels(mount, {
             treeVisible: node => pageVisible() && shown(node),
             onTreeCancel: cancel => { panel.cancelTree = cancel; },
             onBackupCancel: cancel => { panel.cancelBackup = cancel; },
+            openSession,
             navigate: next => void load(panel, "sessions", null, next),
           }) :
           table(document, "Workspace storage snapshot", ["Reading", "Value"],
@@ -725,7 +726,7 @@ function checkedCapabilities(capabilities) {
 
 async function mountApprovedReads(mount, {
   enrollmentKey, slot, permits, first, unavailable, presentApproval = false, actionsMount = null,
-  terminalOptions = null,
+  terminalOptions = null, openSession = null,
 }) {
   const document = mount?.ownerDocument;
   const window = document?.defaultView;
@@ -897,9 +898,11 @@ async function mountApprovedReads(mount, {
         async sign(nonce) {
           if (!alive() || (nonce !== undefined &&
               (!(nonce instanceof Uint8Array) || nonce.length !== 32))) throw unavailable();
+          const currentSid = document.getElementById?.("studio-chat-choice")?.dataset?.session || session;
+          const sidBytes = currentSid === session ? root : new TextEncoder().encode(currentSid);
           const input = nonce === undefined
             ? transcript("oc-box/studio-manager/terminal-challenge/v1\0", new Uint8Array())
-            : transcript("oc-box/studio-manager/terminal-selection/v1\0", new Uint8Array([...nonce, ...root]));
+            : transcript("oc-box/studio-manager/terminal-selection/v1\0", new Uint8Array([...nonce, ...sidBytes]));
           const proof = await subtle.sign("HMAC", readKey, input);
           if (!alive()) throw unavailable();
           return new Uint8Array(proof);
@@ -934,6 +937,7 @@ async function mountApprovedReads(mount, {
       sessionTree: sessions ? await sessions.prepareSessionTreeInspection(window, readKey,
         () => readKey !== null && currentDocument()) : null,
       sessionBackup: sessionBackup?.open,
+      openSession: liveMode ? openSession : null,
       permits: allows,
       canFollow: () => readKey !== null,
       ownsMount() {
@@ -1012,9 +1016,9 @@ export async function mountApprovedManagerWorkspaceReads(mount, { enrollmentKey,
 }
 
 /** The original bootstrap retains this reader privately until host review. */
-export function prepareManagerWorkspaceApproval(mount, { enrollmentKey, slot, actionsMount, terminalOptions } = {}) {
+export function prepareManagerWorkspaceApproval(mount, { enrollmentKey, slot, actionsMount, terminalOptions, openSession } = {}) {
   return mountApprovedReads(mount, {
-    enrollmentKey, slot, first: null, presentApproval: true, actionsMount, terminalOptions,
+    enrollmentKey, slot, first: null, presentApproval: true, actionsMount, terminalOptions, openSession,
     unavailable: () => new TypeError("Approved workspace reads are not available."),
   });
 }

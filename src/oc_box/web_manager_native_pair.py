@@ -344,14 +344,15 @@ def _project_path(value, project_id, directory):
     )
 
 
-def _checked_startup_metadata(raw, scope, path):
+def _checked_startup_metadata(raw, scope, path, *, max_body=None):
     if path == b"/api/info":
         _identity(raw, scope)
         return
     owner = scope.owner
     directory = owner.owner.box.container_project(owner.pinned_data())
+    limit = max_body if max_body is not None else ingress.STOCK_STARTUP_READS[path]
     # The common stock envelope already checks status, length and MIME.
-    _, _, body = native._reply(raw, max_body=ingress.STOCK_STARTUP_READS[path])
+    _, _, body = native._reply(raw, max_body=limit)
     value = native.named_native_json(body)
     if path == b"/api/location":
         if (
@@ -366,6 +367,17 @@ def _checked_startup_metadata(raw, scope, path):
             or not _project_path(project["canonical"], ident, directory)
         ):
             native._refuse()
+        return
+    if owners._is_attached(owner) and path == b"/api/project":
+        if type(value) is not list or len(value) > 256:
+            native._refuse()
+        for row in value:
+            if (
+                type(row) is not dict
+                or type(ident := row.get("id")) is not str
+                or _PROJECT_ID.fullmatch(ident) is None
+            ):
+                native._refuse()
         return
     if path != b"/api/project" or type(value) is not list or len(value) > 16:
         native._refuse()
@@ -893,7 +905,9 @@ class OriginalPairTransport:
                 self._pair.native.origin,
                 stock_session,
                 self._owner.owner.box.container_project(self._owner.pinned_data()),
+                live=owners._is_attached(self._owner),
             )
+            self._active_chat_session = stock_session
         chat_handler = self._run_chat if chat else None
         if read_only_chat:
             chat_handler = self._read_chat
@@ -1309,7 +1323,7 @@ class OriginalPairTransport:
             raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
             _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
             if rule.kind == "project":
-                _checked_startup_metadata(raw, scope, path)
+                _checked_startup_metadata(raw, scope, path, max_body=rule.max_body)
             else:
                 session_view.check_read(raw, profile, path, attempt.project)
             if check_root:
@@ -1973,6 +1987,15 @@ class OriginalPairTransport:
                 native._refuse()
 
         ident, profile = scope.identity, proof.profile
+        is_attached = owners._is_attached(self._owner)
+        target_session = (
+            attempt.select_session
+            if (is_attached and attempt.select_session is not None)
+            else getattr(self, "_active_chat_session", profile.session)
+            if is_attached
+            else profile.session
+        )
+        target_detail = "/api/session/" + target_session
         try:
             tunnel = counted.process.start(
                 scope,
@@ -1994,20 +2017,17 @@ class OriginalPairTransport:
             def get(path, limit=None):
                 options = {} if limit is None else {"limit": limit, "raw": True}
                 value = peer.query(path, **options)
-                if path == profile.detail.decode("ascii"):
+                if path == target_detail:
                     detail = conversation._data(
                         value if limit is None else conversation._json(value)
                     )
                     if (
-                        (
-                            not owners._is_attached(self._owner)
-                            and detail.get("projectID") != proof.project
-                        )
-                        or "parentID" in detail
+                        (not is_attached and detail.get("projectID") != proof.project)
+                        or (not is_attached and "parentID" in detail)
                         or "archived" in detail.get("time", {})
                     ):
                         native._refuse()
-                if path.startswith(profile.detail.decode("ascii") + "/message?") and (
+                if path.startswith(target_detail + "/message?") and (
                     limit is None or len(value) <= 128
                 ):
                     page = value if limit is None else conversation._json(value)
@@ -2024,13 +2044,22 @@ class OriginalPairTransport:
                     get,
                     ident.endpoint,
                     profile.directory,
-                    profile.session,
+                    target_session,
                     (proof.cookie.partition("=")[2], password, auth[6:]),
                     expected_version=getattr(
                         ident, "version", conversation.NATIVE_VERSION
                     ),
-                    live_attached=owners._is_attached(self._owner),
+                    live_attached=is_attached,
                 )
+                if (
+                    result is not None
+                    and is_attached
+                    and attempt.select_session is not None
+                ):
+                    self._active_chat_session = target_session
+                    broker = getattr(self._state, "_terminal_broker", None)
+                    if broker is not None:
+                        broker._session_id = target_session
                 if result is not None and self._native_send_review is not None:
                     evidence = self._observe_native_turn(
                         scope,
@@ -2051,7 +2080,7 @@ class OriginalPairTransport:
                         ident.endpoint,
                         profile.directory,
                         ident.version,
-                        profile.session,
+                        target_session,
                         0,
                         attempt.admission,
                     )
@@ -2067,7 +2096,7 @@ class OriginalPairTransport:
                         peer=peer,
                     ) as reader:
                         baseline = self._native_turn_baseline(turn, reader)
-                    route = profile.detail.decode("ascii") + "/prompt"
+                    route = target_detail + "/prompt"
                 with workspace_control.admission(
                     self._owner.owner.path,
                     timeout=min(2.0, studio_send._remaining(deadline)),
@@ -2082,7 +2111,7 @@ class OriginalPairTransport:
                     ):
                         native._refuse()
                     reply = peer.query(route, body=body)
-                ack_id = studio_send._acknowledged(reply, profile.session, attempt.text)
+                ack_id = studio_send._acknowledged(reply, target_session, attempt.text)
                 result = "queued"
         except Exception:
             pass

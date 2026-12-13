@@ -53,9 +53,10 @@ class SelectedSession:
     mount: bytes
     detail: bytes
     reads: MappingProxyType
+    live: bool = False
 
 
-def selected_session(origin, session, directory):
+def selected_session(origin, session, directory, *, live=False):
     if (
         not valid_session(session)
         or type(directory) is not str
@@ -72,26 +73,45 @@ def selected_session(origin, session, directory):
     location = b"?location%5Bdirectory%5D=" + quote_plus(directory, safe="*").replace(
         "~", "%7E"
     ).encode("ascii")
-    reads = MappingProxyType(
-        {
-            b"/api/session/active": Read("active", 4096),
-            b"/api/project": Read("project", 8192),
-            b"/api/location" + location: Read("location", 4096, uses=2),
-            b"/api/vcs" + location: Read("vcs", 4096),
-            detail: Read("detail", 8192, uses=2),
-            b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
-                "children", 65536
-            ),
-            detail + b"/message?limit=40&order=desc": Read("messages", 131072),
-            detail + b"/inbox": Read("inbox", 32768),
-        }
-    )
+    if live:
+        reads = MappingProxyType(
+            {
+                b"/api/session/active": Read("active", 65536, uses=64),
+                b"/api/project": Read("project", 262144, uses=64),
+                b"/api/location" + location: Read("location", 16384, uses=64),
+                b"/api/vcs" + location: Read("vcs", 16384, uses=64),
+                detail: Read("detail", 65536, uses=64),
+                b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
+                    "children", 1048576, uses=64
+                ),
+                detail + b"/message?limit=40&order=desc": Read(
+                    "messages", 8388608, uses=64
+                ),
+                detail + b"/inbox": Read("inbox", 262144, uses=64),
+            }
+        )
+    else:
+        reads = MappingProxyType(
+            {
+                b"/api/session/active": Read("active", 4096),
+                b"/api/project": Read("project", 8192),
+                b"/api/location" + location: Read("location", 4096, uses=2),
+                b"/api/vcs" + location: Read("vcs", 4096),
+                detail: Read("detail", 8192, uses=2),
+                b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
+                    "children", 65536
+                ),
+                detail + b"/message?limit=40&order=desc": Read("messages", 131072),
+                detail + b"/inbox": Read("inbox", 32768),
+            }
+        )
     return SelectedSession(
         session,
         directory,
         native_session_route(origin, session).encode("ascii"),
         detail,
         reads,
+        live,
     )
 
 
@@ -162,8 +182,11 @@ def check_read(raw, plan, path, project):
         if (
             value.keys() != {"data"}
             or type(active := value["data"]) is not dict
-            or active.keys() - {plan.session}
-            or any(slot != {"type": "running"} for slot in active.values())
+            or (not plan.live and active.keys() - {plan.session})
+            or any(
+                not valid_session(sid) or slot != {"type": "running"}
+                for sid, slot in active.items()
+            )
         ):
             native._refuse()
     elif kind == "location":
@@ -209,7 +232,11 @@ def check_read(raw, plan, path, project):
     elif kind == "children":
         seen = set()
         for row in _page(value, limit=200):
-            _session_row(row, plan, project=project, child=True)
+            if plan.live:
+                if type(row) is not dict or not valid_session(row.get("id")):
+                    native._refuse()
+            else:
+                _session_row(row, plan, project=project, child=True)
             if row["id"] in seen:
                 native._refuse()
             seen.add(row["id"])
@@ -227,6 +254,19 @@ def check_read(raw, plan, path, project):
             rows, types = value["data"], {"user", "synthetic", "compaction", "move"}
         else:
             native._refuse()
+        if plan.live:
+            seen = set()
+            for row in rows:
+                if (
+                    type(row) is not dict
+                    or type(ident := row.get("id")) is not str
+                    or _MESSAGE.fullmatch(ident) is None
+                    or ident in seen
+                    or type(row.get("type")) is not str
+                ):
+                    native._refuse()
+                seen.add(ident)
+            return
         seen = set()
         for row in rows:
             if (

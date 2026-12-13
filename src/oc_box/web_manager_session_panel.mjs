@@ -303,7 +303,7 @@ export function createSessionFavorites(window, currentDocument) {
 }
 
 export function renderSessions(document, raw, {
-  actions, inspectTree, openBackup, visible, treeVisible, onTreeCancel, onBackupCancel, navigate, favorites, favoritesVisible,
+  actions, inspectTree, openBackup, openSession, visible, treeVisible, onTreeCancel, onBackupCancel, navigate, favorites, favoritesVisible,
 } = {}) {
   const { rows, page, hasEarlier, archiveReview, treeReview, deleteReview, sessionBackupReview } = checkedSessions(raw);
   const panel = document.createElement("section");
@@ -311,7 +311,8 @@ export function renderSessions(document, raw, {
   const offersDelete = Boolean(deleteReview && actions && visible);
   const offersTree = Boolean(treeReview && inspectTree && treeVisible && onTreeCancel);
   const offersBackup = Boolean(sessionBackupReview && openBackup && visible && onBackupCancel);
-  const offersReview = offersArchive || offersDelete || offersTree || offersBackup;
+  const offersOpen = typeof openSession === "function";
+  const offersReview = offersArchive || offersDelete || offersTree || offersBackup || offersOpen;
   const offersFavorites = Boolean(page && favoritesVisible && favorites?.available());
   const actionNotice = document.createElement("p");
   actionNotice.setAttribute("role", "status");
@@ -452,6 +453,11 @@ export function renderSessions(document, raw, {
           buttons.push(button);
           cell.append(button);
         };
+        if (offersOpen && values[3] !== "Archived") {
+          action("Open in Chat", event => {
+            if (event.isTrusted) openSession(values[1]);
+          });
+        }
         if (offersArchive) {
           const archived = values[3] === "Archived";
           action(archived ? "Review unarchive" : "Review archive",

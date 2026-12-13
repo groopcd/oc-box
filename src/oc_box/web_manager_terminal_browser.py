@@ -35,7 +35,8 @@ _HEADERS = frozenset(
     b"host origin connection upgrade sec-websocket-key sec-websocket-version "
     b"sec-websocket-protocol sec-websocket-extensions user-agent accept accept-language "
     b"accept-encoding pragma cache-control sec-fetch-site sec-fetch-mode sec-fetch-dest "
-    b"sec-fetch-storage-access".split()
+    b"sec-fetch-user sec-fetch-storage-access sec-gpc dnt priority "
+    b"sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform".split()
 )
 _HEAD_LIMIT = 8192
 _FRAGMENT_LIMIT = 16

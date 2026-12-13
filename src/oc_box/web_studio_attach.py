@@ -690,8 +690,6 @@ class AttachedTerminalBroker:
                 connection,
                 target_args,
                 force_tty=True,
-                engine_env=owner._engine_env,
-                container=pinned["container"],
             )
             issued = tui_backend.TerminalHandle(
                 list(command),

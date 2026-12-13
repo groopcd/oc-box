@@ -159,7 +159,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const active = () => alive() && !mount.hidden;
   // Hiding the view is not loss of document/selection. The composer must not
   // discard its draft when the same exact root is shown again.
-  const root = Object.freeze({ sessionID, generation: 0 });
+  let root = Object.freeze({ sessionID, generation: 0 });
   const selection = () => alive() ? root : null;
   const endpoint = `${location.origin}/oc-box/studio/chat`;
   const originalFrameURL = `${nativeOrigin}/oc-box/studio/original-frame`;
@@ -275,7 +275,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const sizeText = response.headers.get("content-length");
       const size = Number(sizeText);
       if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-          size > (kind === 1 ? 512 * 1024 : 64)) throw new TypeError();
+          size > ((kind === 1 || kind === 4) ? 512 * 1024 : 64)) throw new TypeError();
       const buffer = new Uint8Array(size);
       const reader = response.body.getReader();
       let n = 0, ended = false;
@@ -484,6 +484,32 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   controls();
   composer?.refresh();
   void load(true);
+  return Object.freeze({
+    async openSession(nextID) {
+      if (!alive() || pending || opening || typeof nextID !== "string" ||
+          /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
+      stopObservations();
+      if (mount.hidden) show(false);
+      const prev = root;
+      root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
+      chatChoice.dataset.session = nextID;
+      composer?.refresh();
+      const ticket = transcript.begin();
+      if (ticket === null) return;
+      try {
+        const value = await action(4, nextID);
+        if (!alive()) return;
+        if (transcript.commit(ticket, value)) notice.textContent = "";
+      } catch {
+        if (alive()) {
+          root = prev;
+          chatChoice.dataset.session = prev.sessionID;
+          transcript.commit(ticket, null);
+          notice.textContent = "Could not load the selected session transcript.";
+        }
+      }
+    },
+  });
 }
 
 async function enroll() {
@@ -525,7 +551,7 @@ async function enroll() {
       headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
     });
   };
-  let view, settingsView, proofSent = false;
+  let view, settingsView, chatApi = null, proofSent = false;
   try {
     const chatMode = chatChoice !== null;
     const readOnly = chatChoice?.dataset.readOnly === "true";
@@ -570,11 +596,11 @@ async function enroll() {
     }
     view = await prepareManagerWorkspaceApproval(status, {
       enrollmentKey: key, slot, actionsMount,
+      openSession: autoPanels ? id => { void chatApi?.openSession(id); } : null,
       terminalOptions: terminal ? {
         mount: terminalMount, session,
         attach: terminal.mountApprovedManagerTerminal,
-        current: () => currentPage() && document.getElementById("studio-chat-choice") === chatChoice &&
-          chatChoice.dataset.session === session,
+        current: () => currentPage() && document.getElementById("studio-chat-choice") === chatChoice,
       } : null,
     });
     current();
@@ -631,13 +657,42 @@ async function enroll() {
     proofSent = true;
     if (chatMode) {
       frame.remove();
-      if (!approvalRequired) offerChat(chatModules, chatKey, session, nativeOrigin, currentPage);
+      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage);
+    }
+    const mainEl = document.querySelector("main");
+    if (mainEl && typeof PointerEvent === "function") {
+      let dragging = false;
+      const inGutter = x => {
+        if (window.innerWidth < 1120) return false;
+        const left = document.getElementById("studio-chat-choice")?.getBoundingClientRect();
+        const right = tabs.getBoundingClientRect();
+        return left && right.width > 0 && x >= left.right - 4 && x <= right.left + 4;
+      };
+      mainEl.addEventListener("pointermove", ev => {
+        if (dragging) {
+          const r = mainEl.getBoundingClientRect();
+          const pct = Math.min(72, Math.max(28, ((ev.clientX - r.left) / r.width) * 100));
+          mainEl.style.setProperty("--studio-left", `${pct.toFixed(1)}%`);
+        } else {
+          mainEl.style.cursor = inGutter(ev.clientX) ? "col-resize" : "";
+        }
+      });
+      mainEl.addEventListener("pointerdown", ev => {
+        if (!ev.isTrusted || ev.button !== 0 || !inGutter(ev.clientX)) return;
+        dragging = true;
+        mainEl.setPointerCapture?.(ev.pointerId);
+        ev.preventDefault();
+      });
+      mainEl.addEventListener("pointerup", () => { dragging = false; mainEl.style.cursor = ""; });
+      mainEl.addEventListener("dblclick", ev => {
+        if (ev.isTrusted && inGutter(ev.clientX)) mainEl.style.removeProperty("--studio-left");
+      });
     }
     launch.textContent = autoPanels
       ? "Studio workspace verified. Loading panels…"
       : "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
     offerApprovedPanels(view, currentPage, settingsView, approvalRequired
-      ? () => offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly)
+      ? () => { chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly); }
       : null, autoPanels);
   } finally {
     if (!proofSent) {

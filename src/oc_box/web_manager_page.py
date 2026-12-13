@@ -310,7 +310,7 @@ def load(
             b"text/html; charset=utf-8",
             policy=manager_policy,
         ),
-        script("web_manager_bootstrap.mjs"),
+        script("web_manager_bootstrap.mjs", limit=_READ_PANELS_LIMIT),
         script("web_manager_read_panels.mjs", limit=_READ_PANELS_LIMIT),
         script("web_manager_logs_copy.mjs"),
         script("web_manager_session_panel.mjs"),
