@@ -983,7 +983,7 @@ class _WorkspaceInspection:
         checked = metadata(value)
         if (
             self.summary is not None
-            or checked.keys() - {"session_count"}
+            or checked.keys() - {"session_count", "opencode_version"}
             != {
                 "format",
                 "kind",
@@ -993,6 +993,7 @@ class _WorkspaceInspection:
                 "project",
                 "container_project",
                 "distro",
+                "standalone",
             }
             or checked.get("format") != "workspace"
             or checked.get("kind") not in {"full", "portable"}

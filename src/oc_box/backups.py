@@ -1333,6 +1333,19 @@ def dashboard_summary(manifest, *, show_session_hints=True):
     )
     if manifest["kind"] == "host":
         return {"format": "host", "kind": "host", **host_components}
+    config = manifest["configuration"]
+    opencode_version = config.get("opencode_version")
+    version_field = (
+        {"opencode_version": opencode_version}
+        if isinstance(opencode_version, str)
+        and re.fullmatch(
+            r"[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})",
+            opencode_version,
+            re.ASCII,
+        )
+        is not None
+        else {}
+    )
     return {
         "format": "workspace",
         **host_components,
@@ -1347,7 +1360,9 @@ def dashboard_summary(manifest, *, show_session_hints=True):
                 "container_project",
             )
         },
-        "distro": manifest["configuration"]["distro"],
+        "distro": config["distro"],
+        "standalone": bool(config.get("standalone") is True),
+        **version_field,
         **(
             {"session_count": len(manifest["sessions"].get("sessions", []))}
             if show_session_hints

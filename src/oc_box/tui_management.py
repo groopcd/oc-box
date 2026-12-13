@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import re
 import sys
 from pathlib import Path
 
@@ -53,6 +54,41 @@ ARCHIVE_LAYOUTS = {
     "workspace": "Workspace only. Host restore is unavailable.",
     "session": "Session tree only. Restore uses the connected Sessions source.",
 }
+
+
+_BACKUP_DETAILS_DEFAULT = (
+    "No global host database replacement. "
+    "Restores use fresh workspace/session IDs and never auto-start a workspace."
+)
+_STANDALONE_VERSION_RE = re.compile(
+    r"[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", re.ASCII
+)
+
+
+def _backup_details_text(scope, rows):
+    if scope == "host" or not rows:
+        return _BACKUP_DETAILS_DEFAULT
+    standalone_rows = [row for row in rows if getattr(row, "standalone", False) is True]
+    if not standalone_rows:
+        return _BACKUP_DETAILS_DEFAULT
+    if len(rows) == 1:
+        version = getattr(rows[0], "opencode_version", None)
+        mode = (
+            f"Mode: standalone (OpenCode {version})"
+            if isinstance(version, str)
+            and _STANDALONE_VERSION_RE.fullmatch(version) is not None
+            else "Mode: standalone"
+        )
+        return (
+            f"{mode}. Standalone archives keep OpenCode, config, auth, and history "
+            "container-local and require no host OpenCode on restore. "
+            + _BACKUP_DETAILS_DEFAULT
+        )
+    return (
+        "Standalone workspace archives keep OpenCode, config, auth, and history "
+        "container-local and require no host OpenCode on restore. "
+        + _BACKUP_DETAILS_DEFAULT
+    )
 
 
 class ActionReview(ModalScreen):
@@ -593,6 +629,10 @@ class ManagementActions:
                 self._render_scan_button(
                     "#storage-scan",
                     available=not self.demo and scope != "host" and bool(rows),
+                )
+            elif prefix == "backup":
+                self.query_one("#backup-details", Static).update(
+                    _backup_details_text(scope, rows)
                 )
 
     def _management_target(self, prefix):

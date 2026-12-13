@@ -607,6 +607,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._pending_connection = None
         self._pending_generation = None
         self._session_source = ""
+        self._session_scope_explicit = False
+        self._session_scope_auto_workspace = False
+        self._session_scope_last = DEFAULT_SETTINGS["session_scope"]
         self._poll_timer = None
         self._monitoring_settings = {
             key: DEFAULT_SETTINGS[key] for key in ("auto_refresh", "interval")
@@ -1036,6 +1039,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             panel = self.query_one(SettingsPanel)
             if not panel.dirty:
                 panel.load_values(self._settings_snapshot())
+        elif tab == "sessions":
+            self._sync_session_scope_default()
         elif tab == "logs":
             self._render_logs()
 
@@ -1407,7 +1412,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ]
         if values["details"]:
             self.query_one("#workspace-inspector", Collapsible).collapsed = False
-        self.query_one("#session-scope", Select).value = values["session_scope"]
+        scope_select = self.query_one("#session-scope", Select)
+        if values["session_scope"] != scope_select.value:
+            self._session_scope_explicit = True
+            self._session_scope_auto_workspace = False
+            self._session_scope_last = values["session_scope"]
+        scope_select.value = values["session_scope"]
         self.query_one("#session-search", Input).value = values["session_filter"]
         self.query_one("#log-follow", Switch).value = values["log_follow"]
         self.query_one("#log-source", Select).value = values["log_source"]
@@ -1816,8 +1826,42 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             None,
         )
 
+    def _sync_session_scope_default(self):
+        if not self.is_mounted or self._session_scope_explicit or self._session_busy:
+            return
+        select = self.query_one("#session-scope", Select)
+        if (
+            select.value in ("global", "project", "workspace")
+            and select.value != self._session_scope_last
+        ):
+            self._session_scope_explicit = True
+            self._session_scope_auto_workspace = False
+            self._session_scope_last = select.value
+            return
+        item = self._workspace()
+        standalone = bool(item and item.get("standalone") is True)
+        if standalone:
+            if self.catalog and self.catalog.origin == "host":
+                return
+            target = "workspace"
+            auto = True
+        elif self._session_scope_auto_workspace:
+            if self.catalog and self.catalog.origin == "workspace":
+                return
+            target = DEFAULT_SETTINGS["session_scope"]
+            auto = False
+        else:
+            return
+        self._session_scope_auto_workspace = auto
+        if select.value != target:
+            with select.prevent(Select.Changed):
+                select.value = target
+            self._session_scope_last = target
+            self._render_sessions()
+
     def _render_workspace(self):
         self._render_management()
+        self._sync_session_scope_default()
         item = self._workspace()
         self._render_scan_button("#scan-storage", available=item is not None)
         self._render_context()
@@ -1989,6 +2033,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         elif event.select.id in {"log-source", "log-level"}:
             self._render_logs()
         elif event.select.id == "session-scope":
+            if (
+                event.value in ("global", "project", "workspace")
+                and event.value != self._session_scope_last
+            ):
+                self._session_scope_explicit = True
+                self._session_scope_auto_workspace = False
+                self._session_scope_last = event.value
             self._session_source_changed()
             self._render_sessions()
 

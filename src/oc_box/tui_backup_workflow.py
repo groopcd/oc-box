@@ -300,6 +300,31 @@ class PrivateSecretScreen(_PrivateOperationModal):
             editor.clear_private()
 
 
+def _standalone_summary(metadata, *, restoring=False):
+    if not isinstance(metadata, dict) or metadata.get("standalone") is not True:
+        return None
+    version = metadata.get("opencode_version")
+    has_version = (
+        isinstance(version, str)
+        and tui_operation_io._OPENCODE_VERSION.fullmatch(version) is not None
+    )
+    mode = (
+        f"Mode: standalone (OpenCode {version})" if has_version else "Mode: standalone"
+    )
+    if restoring and metadata.get("kind") == "portable" and has_version:
+        note = (
+            "No host OpenCode installation is required on restore. "
+            f"First start will install pinned OpenCode {version} inside the container; "
+            "configuration, auth, and history stay container-local."
+        )
+    else:
+        note = (
+            "No host OpenCode installation is required on restore. "
+            "OpenCode, configuration, auth, and history stay container-local."
+        )
+    return f"{mode}\n{note}"
+
+
 class MetadataReview(_PrivateOperationModal):
     BINDINGS = [
         Binding("enter", "ignore_enter", show=False, priority=True),
@@ -310,6 +335,8 @@ class MetadataReview(_PrivateOperationModal):
     MetadataReview > Vertical { width: 86; max-width: 95%; height: 85%;
       padding: 1 2; border: round $warning; background: $surface; }
     MetadataReview VerticalScroll { height: 1fr; }
+    MetadataReview #metadata-standalone-summary { height: auto;
+      color: $accent; margin-bottom: 1; }
     MetadataReview Horizontal { height: 3; }
     """
 
@@ -325,6 +352,13 @@ class MetadataReview(_PrivateOperationModal):
                 "Review authenticated archive metadata before restoring.", markup=False
             )
             with VerticalScroll():
+                standalone = _standalone_summary(self.metadata, restoring=True)
+                if standalone is not None:
+                    yield Static(
+                        standalone,
+                        id="metadata-standalone-summary",
+                        markup=False,
+                    )
                 yield Static(
                     json.dumps(self.metadata, indent=2, ensure_ascii=True), markup=False
                 )
@@ -592,7 +626,12 @@ class BackupWorkflow(_PrivateOperationModal):
                     "automatic_rollback": False,
                 }
             )
-            self._details.append(json.dumps(value, indent=2, ensure_ascii=True))
+            rendered = json.dumps(value, indent=2, ensure_ascii=True)
+            if kind == "inspection":
+                standalone = _standalone_summary(value, restoring=False)
+                if standalone is not None:
+                    rendered = f"{standalone}\n\n{rendered}"
+            self._details.append(rendered)
             self.query_one("#backup-operation-summary", Static).update(
                 "\n\n".join(self._details)
             )
