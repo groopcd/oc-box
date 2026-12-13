@@ -174,10 +174,7 @@ class GuestNativeStartup:
         # Observe exit but leave the wait status for the resident supervisor.
         if os.waitid(os.P_PID, self._pid, _PEEK) is not None:
             raise StartupError()
-        try:
-            info = os.stat(f"/proc/{self._pid}/fd/2")
-        except FileNotFoundError:
-            raise StartupError() from None
+        info = os.stat(f"/proc/{self._pid}/fd/2")
         if (info.st_dev, info.st_ino) != self._error_pin:
             raise StartupError()
         retirement._remaining(deadline)
