@@ -227,6 +227,7 @@ def collect_workspace(
             if data.get("standalone") is True
             and data.get("verify_runtime") is True
             and isinstance(data.get("runtime_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", data["runtime_digest"]) is not None
             else None
         ),
         "project": data["project"],
@@ -591,7 +592,8 @@ def print_report(report):
                 digest = item.get("runtime_digest")
                 status_text = (
                     f"verified ({digest[:12]})"
-                    if isinstance(digest, str) and len(digest) >= 12
+                    if isinstance(digest, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
                     else "enabled (pending first launch)"
                 )
                 print(f"  Runtime artifact verification: {status_text}")

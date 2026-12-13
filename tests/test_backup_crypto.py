@@ -471,7 +471,10 @@ class AgeEnvelopeTests(unittest.TestCase):
                     step += 1
                 if process.poll() is not None:
                     while select.select([master], [], [], 0)[0]:
-                        seen.extend(os.read(master, 65536))
+                        chunk = os.read(master, 65536)
+                        if not chunk:
+                            break
+                        seen.extend(chunk)
                     break
             self.assertIsNotNone(process.poll(), bytes(seen))
             self.assertEqual(process.returncode, 0, bytes(seen))

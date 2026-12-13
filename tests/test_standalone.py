@@ -861,11 +861,12 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             data["verify_runtime"] = True
             box.atomic_json(path, data)
 
-            # First install fetches official digest, runs npm --ignore-scripts + materialize, pins runtime_digest!
+            # First install fetches official digest, runs isolated _INSTALL_SOURCE + materialize,
+            # checks --version, and ONLY THEN pins runtime_digest!
             run_calls = []
 
             def fake_run(argv, **_kw):
-                run_calls.append(list(argv))
+                run_calls.append(argv)
                 if isinstance(argv, list) and "--version" in argv:
                     return MagicMock(returncode=0, stdout="2.5.1\n", stderr="")
                 return MagicMock(returncode=0, stdout="", stderr="")
@@ -885,11 +886,46 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                 box.ensure_opencode_version(data, "2.5.1", path=path)
             official_mock.assert_called_once_with("2.5.1", musl=False)
             self.assertEqual(fp_mock.call_count, 3)
-            self.assertTrue(
-                any("--ignore-scripts" in cmd for cmd in run_calls), run_calls
+            install_cmds = [
+                cmd for cmd in run_calls if box.runtime_safeguard._INSTALL_SOURCE in cmd
+            ]
+            self.assertEqual(len(install_cmds), 1, run_calls)
+            self.assertEqual(
+                install_cmds[0][:5],
+                ["podman", "exec", "--workdir", "/", data["container"]],
             )
+            self.assertIn("--ignore-scripts", box.runtime_safeguard._INSTALL_SOURCE)
             self.assertEqual(data["runtime_digest"], digest_a)
             self.assertEqual(box.read_json(path)["runtime_digest"], digest_a)
+
+            # Failed --version check after install must NOT persist runtime_digest.
+            unpinned_data = {**data}
+            unpinned_data.pop("runtime_digest", None)
+            box.atomic_json(path, unpinned_data)
+            with (
+                patch.object(
+                    box, "verify_standalone_official_digest", return_value=digest_a
+                ),
+                patch.object(
+                    box,
+                    "_standalone_container_digest",
+                    side_effect=[None, digest_a, digest_a],
+                ),
+                patch.object(
+                    box,
+                    "run",
+                    side_effect=lambda argv, **_kw: MagicMock(
+                        returncode=0,
+                        stdout="2.4.0\n" if "--version" in argv else "",
+                        stderr="",
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(box.BoxError, "version mismatch"):
+                    box.ensure_opencode_version(unpinned_data, "2.5.1", path=path)
+            self.assertNotIn("runtime_digest", unpinned_data)
+            self.assertNotIn("runtime_digest", box.read_json(path))
+            box.atomic_json(path, data)
 
             # Subsequent warm launch verifies locally offline (no npm registry call)!
             with (
@@ -908,7 +944,36 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             ):
                 box.ensure_opencode_version(data, "2.5.1", path=path)
 
-            # Tampered container binary (observed != pinned runtime_digest) FAILS CLOSED!
+            # Tampered container binary (wrong ELF digest OR None from deleted/script/symlink hijack)
+            # MUST FAIL CLOSED without touching npm!
+            for tampered_observed in (digest_b, None):
+                with self.subTest(observed=tampered_observed):
+                    with (
+                        patch.object(
+                            box,
+                            "verify_standalone_official_digest",
+                            side_effect=AssertionError(
+                                "must fail closed before network"
+                            ),
+                        ),
+                        patch.object(
+                            box,
+                            "_standalone_container_digest",
+                            return_value=tampered_observed,
+                        ),
+                        patch.object(
+                            box,
+                            "run",
+                            side_effect=AssertionError(
+                                "must not run or reinstall tampered binary"
+                            ),
+                        ),
+                    ):
+                        with self.assertRaisesRegex(box.BoxError, "pinned SHA-256"):
+                            box.ensure_opencode_version(data, "2.5.1", path=path)
+
+            # Corrupted runtime_digest in workspace.json MUST fail closed (no network fallback).
+            corrupted_data = {**data, "runtime_digest": "not-a-valid-sha256"}
             with (
                 patch.object(
                     box,
@@ -916,18 +981,38 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                     side_effect=AssertionError("must fail closed before network"),
                 ),
                 patch.object(
-                    box, "_standalone_container_digest", return_value=digest_b
-                ),
-                patch.object(
                     box,
-                    "run",
-                    side_effect=AssertionError("must not run tampered binary"),
+                    "_standalone_container_digest",
+                    side_effect=AssertionError(
+                        "must fail closed before container exec"
+                    ),
                 ),
             ):
-                with self.assertRaisesRegex(box.BoxError, "pinned SHA-256"):
-                    box.ensure_opencode_version(data, "2.5.1", path=path)
+                with self.assertRaisesRegex(box.BoxError, "runtime_digest"):
+                    box.ensure_opencode_version(corrupted_data, "2.5.1", path=path)
 
-            # Alpine standalone passes musl=True to verify_standalone_official_digest!
+            # Alpine standalone passes musl=True AND FINGERPRINT_SOURCE.platform_package()
+            # handles os.confstr raising ValueError or OSError(EINVAL) on musl libc!
+            from oc_box import native_preflight
+
+            fp_ns = {}
+            exec(
+                native_preflight.FINGERPRINT_SOURCE.split(
+                    '\n\nif __name__ == "__main__":', 1
+                )[0],
+                fp_ns,
+            )
+            for exc in (
+                ValueError("unrecognized configuration name"),
+                OSError(22, "EINVAL"),
+            ):
+                with self.subTest(confstr_exc=type(exc).__name__):
+                    with patch.object(fp_ns["os"], "confstr", side_effect=exc):
+                        pkg = fp_ns["platform_package"]()
+                    self.assertTrue(pkg.endswith("-musl"), pkg)
+            with self.assertRaises(ValueError):
+                fp_ns["platform_package"](glibc_runtime=True, musl_runtime=True)
+
             alpine_data = {
                 **data,
                 "distro": "alpine",
@@ -945,6 +1030,18 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             ):
                 box.ensure_opencode_version(alpine_data, "2.5.1")
             musl_mock.assert_called_once_with("2.5.1", musl=True)
+
+            # Bare --recreate on a standalone workspace clears stale runtime_digest while keeping verify_runtime.
+            req_recreate = workspace_reset.request(
+                box,
+                box.parser().parse_args(["reset", "--recreate"]),
+                data,
+            )
+            desired_recreate = workspace_reset.settings_for_recreation(
+                data, req_recreate, box.DISTROS
+            )
+            self.assertTrue(desired_recreate["verify_runtime"])
+            self.assertNotIn("runtime_digest", desired_recreate)
 
             # Reset --opencode-version clears stale runtime_digest; reset --no-verify-runtime disables both.
             req_ver = workspace_reset.request(
@@ -968,12 +1065,31 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             self.assertTrue(saved_after_ver["verify_runtime"])
             self.assertNotIn("runtime_digest", saved_after_ver)
 
-            # Switching to 1.x while verify_runtime=True requires --no-verify-runtime.
+            # Switching to 1.x while verify_runtime=True requires --no-verify-runtime
+            # (enforced in both request() and direct apply_opencode_version() calls).
             with self.assertRaisesRegex(box.BoxError, "--no-verify-runtime"):
                 workspace_reset.request(
                     box,
                     box.parser().parse_args(["reset", "--opencode-version", "1.19.5"]),
                     saved_after_ver,
+                )
+            with (
+                patch.object(
+                    box,
+                    "inspect_owned",
+                    return_value={
+                        "State": {"Running": False, "Paused": False, "Status": "exited"}
+                    },
+                ),
+                self.assertRaisesRegex(box.BoxError, "--no-verify-runtime"),
+            ):
+                workspace_reset.apply_opencode_version(
+                    box,
+                    path,
+                    saved_after_ver,
+                    workspace_reset.Request(
+                        "opencode-version", {"opencode_version": "1.19.5"}, {}, {}, {}
+                    ),
                 )
 
             req_off = workspace_reset.request(
@@ -1051,6 +1167,27 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
                 f"Runtime artifact verification: verified ({digest_a[:12]})",
                 s_out.getvalue(),
             )
+            bad_rep = status_report.collect_workspace(
+                path,
+                {**data, "runtime_digest": "bad\x1b[31mdigest123456"},
+                podman=lambda *_a, **_kw: MagicMock(returncode=1, stdout="", stderr=""),
+                session_state=lambda _p: {"sessions": [], "last": None},
+                now=1700000001,
+                include_storage=False,
+            )
+            self.assertIsNone(bad_rep["runtime_digest"])
+            bad_out = io.StringIO()
+            with contextlib.redirect_stdout(bad_out):
+                status_report.print_report(
+                    {
+                        "sampled_at": "2026-12-13T00:00:00Z",
+                        "workspaces": [
+                            {**bad_rep, "runtime_digest": "bad\x1b[31mdigest"}
+                        ],
+                    }
+                )
+            self.assertIn("enabled (pending first launch)", bad_out.getvalue())
+            self.assertNotIn("\x1b", bad_out.getvalue())
 
 
 if __name__ == "__main__":

@@ -314,13 +314,7 @@ def settings_for_recreation(data, request, distros):
     if desired.get("standalone") is True:
         if desired.get("verify_runtime") is False:
             desired.pop("verify_runtime", None)
-            desired.pop("runtime_digest", None)
-        elif (
-            "opencode_version" in request.settings
-            or "distro" in request.settings
-            or "verify_runtime" in request.settings
-        ):
-            desired.pop("runtime_digest", None)
+        desired.pop("runtime_digest", None)
     desired.update(image=distros[desired["distro"]][0], ready=False)
     return desired
 
@@ -612,6 +606,13 @@ def apply_opencode_version(box, path, data, request):
     elif verify_runtime is False:
         updated.pop("verify_runtime", None)
         updated.pop("runtime_digest", None)
+    elif (
+        updated.get("verify_runtime") is True
+        and box.opencode_compat.major(updated.get("opencode_version", "1.0.0")) != 2
+    ):
+        raise box.BoxError(
+            "Pass --no-verify-runtime before switching a standalone workspace to OpenCode 1.x."
+        )
     box.atomic_json(path, updated, durable=True)
     parts = []
     if target is not None:
@@ -635,7 +636,7 @@ def preview(request, intent):
         "recreate": "Rebuild the container OS and launch, retaining the project, private home and sessions.",
         "client": "Start or attach a native client using the existing container.",
         "fixed": "Check the stopped container and apply only verified in-place resource changes.",
-        "opencode-version": "Check that the standalone container is stopped and save the new pinned OpenCode version without rebuilding the OS.",
+        "opencode-version": "Check that the standalone container is stopped and save the updated standalone runtime settings without rebuilding the OS.",
         "preferences": "Save host preferences for future clients.",
         "policy": "Save host-only ceilings for future automatic resource increases.",
         "unchanged": "Requested creation settings already match the registration; no rebuild.",

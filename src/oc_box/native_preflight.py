@@ -374,6 +374,8 @@ def fingerprint(prefix):
 
 
 def platform_package(*, glibc_runtime=False, musl_runtime=False):
+    if glibc_runtime and musl_runtime:
+        raise ValueError()
     machine = os.uname().machine
     platform = {"x86_64": "x64", "aarch64": "arm64"}.get(machine)
     if platform is None:
@@ -386,8 +388,15 @@ def platform_package(*, glibc_runtime=False, musl_runtime=False):
             raise ValueError()
         if not re.search(rb"(^|\s)avx2(\s|$)", flags, re.IGNORECASE):
             variant = "-baseline"
-    if musl_runtime or (not glibc_runtime and not os.confstr("CS_GNU_LIBC_VERSION")):
+    if musl_runtime:
         variant += "-musl"
+    elif not glibc_runtime:
+        try:
+            gnu_libc = os.confstr("CS_GNU_LIBC_VERSION")
+        except (AttributeError, OSError, ValueError):
+            gnu_libc = None
+        if not gnu_libc:
+            variant += "-musl"
     return "@opencode/cli-linux-" + platform + variant
 
 

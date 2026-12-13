@@ -3774,22 +3774,27 @@ def ensure_opencode_version(data, version, *, path=None):
     elif verified_standalone:
         if opencode_compat.major(version) != 2:
             raise BoxError("--verify-runtime requires native OpenCode 2.x.")
-        pinned_digest = data.get("runtime_digest")
-        has_pinned = (
-            isinstance(pinned_digest, str)
-            and re.fullmatch(r"[0-9a-f]{64}", pinned_digest) is not None
-            and data.get("opencode_version") == version
-        )
-        expected_digest = (
-            pinned_digest
-            if has_pinned
-            else verify_standalone_official_digest(
+        has_pinned = False
+        if "runtime_digest" in data:
+            pinned_digest = data.get("runtime_digest")
+            if not (
+                isinstance(pinned_digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", pinned_digest) is not None
+            ):
+                raise BoxError(
+                    "Saved standalone runtime_digest metadata is invalid; "
+                    "refusing to launch. Run 'oc-box reset --recreate' to rebuild cleanly."
+                )
+            if data.get("opencode_version") == version:
+                has_pinned = True
+                expected_digest = pinned_digest
+        if not has_pinned:
+            expected_digest = verify_standalone_official_digest(
                 version, musl=(data.get("distro") == "alpine")
             )
-        )
         observed = _standalone_container_digest(data)
         install = observed != expected_digest
-        if install and has_pinned and observed is not None:
+        if install and has_pinned:
             raise BoxError(
                 "The installed standalone OpenCode binary did not match its pinned SHA-256 digest; "
                 "refusing to launch. Run 'oc-box reset --recreate' to rebuild cleanly."
@@ -3808,22 +3813,24 @@ def ensure_opencode_version(data, version, *, path=None):
         if guarded:
             runtime_safeguard.install_container(sys.modules[__name__], data)
         elif verified_standalone:
+            install_command = ContainerCommand(
+                [
+                    "podman",
+                    "exec",
+                    "--workdir",
+                    "/",
+                    data["container"],
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    runtime_safeguard._INSTALL_SOURCE,
+                    runtime_safeguard.PREFIX,
+                    version,
+                ],
+                maintenance_host_env(),
+            )
             run(
-                exec_command(
-                    data,
-                    [
-                        "npm",
-                        "install",
-                        "--global",
-                        "--force",
-                        "--ignore-scripts",
-                        "--prefix",
-                        "/opt/oc-box/runtime",
-                        "--no-audit",
-                        "--no-fund",
-                        f"@opencode/cli@{version}",
-                    ],
-                ),
+                install_command,
+                stdin=subprocess.DEVNULL,
                 timeout=600,
                 preparation="native-cli-install",
                 detail_step="npm-cli-install",
@@ -3857,11 +3864,6 @@ def ensure_opencode_version(data, version, *, path=None):
                 preparation="native-cli-install",
                 detail_step="npm-cli-install",
             )
-    if verified_standalone and expected_digest is not None:
-        if data.get("runtime_digest") != expected_digest:
-            data["runtime_digest"] = expected_digest
-            if path is not None:
-                atomic_json(path, data, durable=True)
     if install or guarded or verified_standalone:
         installed = run(
             exec_command(data, [CONTAINER_OPENCODE, "--version"]),
@@ -3880,6 +3882,11 @@ def ensure_opencode_version(data, version, *, path=None):
             raise BoxError(
                 f"OpenCode version mismatch: host is {version}, container reports {installed!r}. Refusing to launch a different version."
             )
+    if verified_standalone and expected_digest is not None:
+        if data.get("runtime_digest") != expected_digest:
+            data["runtime_digest"] = expected_digest
+            if path is not None:
+                atomic_json(path, data, durable=True)
     if not lifecycle_output.concise():
         if is_standalone(data):
             startup_output.line(
