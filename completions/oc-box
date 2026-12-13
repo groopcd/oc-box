@@ -61,7 +61,7 @@ _oc_box()
                         =|all|debug|info|warn|error) skip=1 ;;
                     esac
                     continue ;;
-                --project|--workspace|--distro|--opencode-version|--auto-update|--import-session|--model|--credential-mode|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max|--device|--podman-arg|--output|--recipient|--identity|--opencode-auth-export|--min-passphrase-length|--feature|--port|--session|--text|--level|--limit|--log-dir|--origin|--cert|--key|--account-cert|--account-key|--workspace-cert|--workspace-key|--account-port|--workspace-port)
+                --project|--workspace|--distro|--opencode-version|--auto-update|--import-session|--model|--credential-mode|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max|--device|--podman-arg|--output|--recipient|--identity|--opencode-auth-export|--min-passphrase-length|--feature|--port|--session|--ssh-host|--remote-oc-box|--text|--level|--limit|--log-dir|--origin|--cert|--key|--account-cert|--account-key|--workspace-cert|--workspace-key|--account-port|--workspace-port)
                     skip=1; continue ;;
                 --broker) broker=1; continue ;;
                 --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--startup-logo)
@@ -128,7 +128,7 @@ _oc_box()
                     _oc_box_words 'ascii graphics'; return 0
                 fi ;;
             --credential-mode) _oc_box_words 'none env selected vault'; return 0 ;;
-            --workspace|--opencode-version|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--text|--limit)
+            --workspace|--opencode-version|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--ssh-host|--remote-oc-box|--text|--limit)
                 return 0 ;;
         esac
     fi
@@ -141,7 +141,7 @@ _oc_box()
         stop) options="$help $selectors $launch_logs" ;;
         repair) options="$help $selectors --private-home" ;;
         terminal) options="$help $selectors $launch_logs --maintenance" ;;
-        web) options="$help $selectors --session --read-only --send-only $launch_logs $preparation --port --no-open --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar" ;;
+        web) options="$help $selectors --session --read-only --send-only $launch_logs $preparation --port --no-open --ssh --ssh-host --remote-oc-box --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar" ;;
         tui) options="$help $selectors --read-only --demo" ;;
         share) options="$help $selectors --acknowledge-risk" ;;
         attach)

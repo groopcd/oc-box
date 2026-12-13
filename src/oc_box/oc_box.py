@@ -9113,13 +9113,37 @@ def main(argv=None):
             raise BoxError("--port must be 0 (automatic) or 1..65535.")
         if web.session is not None and not valid_session_id(web.session):
             raise BoxError("--session must be a valid native session ID.")
+        if web.remote_oc_box is not None and not web.ssh_host:
+            raise BoxError(
+                "--remote-oc-box applies only with 'oc-box web --ssh-host DEST'."
+            )
+        if web.ssh_host:
+            if __package__:
+                from . import web_ssh
+            else:
+                import web_ssh
+            try:
+                return web_ssh.run_ssh_web(sys.modules[__name__], web)
+            except web_ssh.WebSSHError as exc:
+                raise BoxError(str(exc)) from None
+        raw_port_hints = os.environ.pop("OC_BOX_SSH_PORT_HINTS", None)
+        port_hints = None
+        if web.ssh and raw_port_hints:
+            if __package__:
+                from . import web_ssh
+            else:
+                import web_ssh
+            port_hints = web_ssh.parse_port_hints(raw_port_hints)
         selectors = (
             ["--workspace", web.workspace]
             if web.workspace
             else ["--project", str(web.project or Path.cwd())]
         )
         args = parser().parse_args(["start", *selectors])
-        args.command, args.port, args.no_open = "web", web.port, web.no_open
+        args.command, args.port = "web", web.port
+        args.no_open = web.no_open or web.ssh
+        args.web_ssh = web.ssh
+        args._web_ssh_port_hints = port_hints
         args.web_session = web.session
         args.web_read_only = web.read_only
         args.web_send_only = web.send_only

@@ -147,9 +147,17 @@ class DualReservations:
     No caller should close, duplicate, or activate either socket out of band.
     """
 
-    def __init__(self, *, _retain=None, manager_port=0):
-        if type(manager_port) is not int or not 0 <= manager_port <= 65535:
-            raise ReservationError(cleanup_confirmed=True)
+    def __init__(
+        self,
+        *,
+        _retain=None,
+        manager_port=0,
+        manager_port_hint=0,
+        native_port_hint=0,
+    ):
+        for candidate in (manager_port, manager_port_hint, native_port_hint):
+            if type(candidate) is not int or not 0 <= candidate <= 65535:
+                raise ReservationError(cleanup_confirmed=True)
         self._lock = Lock()
         self._foreground = current_thread()
         self._phase = _Phase.RESERVED
@@ -161,16 +169,54 @@ class DualReservations:
             _retain(self)
         addresses = {}
         try:
-            roles = (Role.MANAGER, Role.NATIVE) if manager_port else _ROLES
+            roles = (
+                (Role.MANAGER, Role.NATIVE)
+                if (manager_port or manager_port_hint)
+                else _ROLES
+            )
             for role in roles:
+                strict_port = manager_port if role is Role.MANAGER else 0
+                hint_port = (
+                    0
+                    if strict_port
+                    else (
+                        manager_port_hint if role is Role.MANAGER else native_port_hint
+                    )
+                )
+                if (
+                    hint_port
+                    and role is Role.NATIVE
+                    and Role.MANAGER in addresses
+                    and hint_port == addresses[Role.MANAGER][1]
+                ):
+                    hint_port = 0
+                if hint_port and not 1024 <= hint_port <= 65535:
+                    hint_port = 0
                 stream = socket.socket(
                     socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
                 )
                 opened[role] = stream, None
                 identity = service._gateway_socket_identity(stream)
                 opened[role] = stream, identity
-                bind_port = manager_port if role is Role.MANAGER else 0
-                stream.bind((_LOOPBACK, bind_port))
+                if strict_port:
+                    stream.bind((_LOOPBACK, strict_port))
+                elif hint_port:
+                    try:
+                        stream.bind((_LOOPBACK, hint_port))
+                    except OSError:
+                        # Fall back cleanly to a kernel-chosen ephemeral port
+                        # on a fresh socket so the identity snapshot stays exact.
+                        if not _retire(opened.pop(role)):
+                            raise service._GatewayListenerError() from None
+                        stream = socket.socket(
+                            socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
+                        )
+                        opened[role] = stream, None
+                        identity = service._gateway_socket_identity(stream)
+                        opened[role] = stream, identity
+                        stream.bind((_LOOPBACK, 0))
+                else:
+                    stream.bind((_LOOPBACK, 0))
                 observed, address = service._gateway_listener_snapshot(
                     stream, accepting=False
                 )

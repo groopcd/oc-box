@@ -3346,6 +3346,8 @@ def web_session(box, data, connection, args):
                 no_open=getattr(args, "no_open", False),
                 read_only=getattr(args, "web_read_only", False),
                 send_only=getattr(args, "web_send_only", False),
+                ssh_mode=getattr(args, "web_ssh", False),
+                port_hints=getattr(args, "_web_ssh_port_hints", None),
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc
@@ -3434,6 +3436,22 @@ def web_parser():
         "--no-open",
         action="store_true",
         help="print the one-use Studio link without opening a browser; keep Studio running",
+    )
+    ssh_group = result.add_mutually_exclusive_group()
+    ssh_group.add_argument(
+        "--ssh",
+        action="store_true",
+        help="prepare Studio for SSH port forwarding from another machine (implies --no-open and prints the exact two-port ssh -L command)",
+    )
+    ssh_group.add_argument(
+        "--ssh-host",
+        metavar="DEST",
+        help="connect to a remote host over SSH, forward Studio's two loopback ports automatically, and open Studio locally (no local Podman or OpenCode required)",
+    )
+    result.add_argument(
+        "--remote-oc-box",
+        metavar="PATH",
+        help="with --ssh-host, override the remote oc-box executable path (default: search remote PATH and standard user install locations)",
     )
     result.add_argument(
         "--no-vault",

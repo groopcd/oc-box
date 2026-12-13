@@ -28,7 +28,7 @@ oc\-box doctor [\-\-json | \-\-table] [\-\-feature FEATURE]...
 oc\-box runtime\-check VERSION
 oc\-box completion bash
 oc\-box addon [NAME [on|off]] [\-\-project PATH | \-\-workspace ID]
-oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-read\-only | \-\-send\-only] [\-\-port N] [\-\-no\-open] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-read\-only | \-\-send\-only] [\-\-port N] [\-\-no\-open] [\-\-ssh | \-\-ssh\-host DEST [\-\-remote\-oc\-box PATH]] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box \-\-status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box logs [\-\-log\-dir PATH] [\-\-project PATH | \-\-workspace ID] [\-\-level LEVEL | \-\-verbose[=LEVEL]] [\-\-limit N] [\-\-tail [\-\-details]] [\-f | \-\-follow] [\-\-json | \-\-table]
@@ -416,7 +416,7 @@ In default interactive mode, Studio automatically activates all workspace views 
 .PP
 Stopped\-only mutations remain strictly enforced: **Workspace backup** (\fBfull\fR/\fBportable\fR) and **Workspace purge** never stop or mutate an externally owned running workspace. When attached to a running owner, workspace backup and purge refuse and direct you to stop the owner first. When \fBoc\-box web\fR owns the launch, an approved workspace backup disconnects Studio, waits for attached clients, syncs host history, stops the container, and runs \fBoc\-box backup\fR on the positively verified stopped workspace. Destructive confirmations, archive host paths, and encryption passphrases stay on the host controlling terminal and never cross browser DOM or HTTP/WebSocket payloads.
 .PP
-Optional restriction flags \fB\-\-read\-only\fR and \fB\-\-send\-only\fR (mutually exclusive) limit Studio to read\-only browsing or text\-Send\-only access without composer setters, terminals, or manager writes. \fB\-\-no\-open\fR prints the one\-use Studio link without launching a host browser, and \fB\-\-port N\fR selects the manager loopback port (\fB0\fR by default). Press \fBCtrl\-C\fR (or \fBEnter\fR on an interactive terminal) to disconnect Studio cleanly.
+Optional restriction flags \fB\-\-read\-only\fR and \fB\-\-send\-only\fR (mutually exclusive) limit Studio to read\-only browsing or text\-Send\-only access without composer setters, terminals, or manager writes. \fB\-\-no\-open\fR prints the one\-use Studio link without launching a host browser, and \fB\-\-port N\fR selects the manager loopback port (\fB0\fR by default). For remote access over SSH, run \fBoc\-box web \-\-ssh\-host DEST \-\-project /\:remote/\:path\fR from your local machine to automatically forward both Studio loopback ports 1:1 and open Studio locally (no local Podman or OpenCode needed), or run \fBoc\-box web \-\-ssh\fR on the remote host to print the exact two\-port \fBssh \-N \-L\fR command. Press \fBCtrl\-C\fR (or \fBEnter\fR on an interactive terminal) to disconnect Studio cleanly.
 .PP
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI clients before final history sync and container stop. Closing one attached client does not stop the others. \fBoc\-box stop\fR from another host terminal stops the whole workspace and disconnects all clients. Run normal \fBoc\-box start \-\-project PATH\fR to join a running web\-owned session with the full TUI. Additional clients accept selectors (and start's \fB\-\-resume\fR) only; change model/session/configuration when no owner is active. The owning foreground command is needed for web access; closing the browser tab alone does not close Studio or terminate the owner.
 .PP
@@ -1091,6 +1091,21 @@ Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a f
 .SS \-\-no\-open
 .PP
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
+.SS \-\-ssh
+.PP
+Web only (mutually exclusive with \fB\-\-ssh\-host\fR). Run on a remote host inside an SSH session to prepare Studio for SSH port forwarding: implies \fB\-\-no\-open\fR, keeps both Studio origins bound strictly to \fB127.0.0.1\fR, and prints both bound browser loopback ports (\fBmanager\fR and \fBnative\fR) with a ready\-to\-copy two\-port \fBssh \-N \-L\fR command while keeping the internal container service port private.
+.SS \-\-ssh\-host DEST
+.PP
+Web only (mutually exclusive with \fB\-\-ssh\fR). Run on your local machine to open a remote host's Studio in your local browser in one command without needing local Podman or local OpenCode. Requires an explicit \fB\-\-project REMOTE_PATH\fR or \fB\-\-workspace ID\fR so remote \fB$HOME\fR is not selected implicitly. Uses OpenSSH multiplexing with a private \fB0700\fR \fBControlPath\fR, \fBForwardAgent=no\fR, \fBForwardX11=no\fR, \fBClearAllForwardings=yes\fR, \fBGatewayPorts=no\fR, and \fBExitOnForwardFailure=yes\fR, locates remote \fBoc\-box\fR on remote \fBPATH\fR or standard user install directories (\fB~/\:.local/\:bin/\:oc\-box\fR, \fB~/\:.local/\:share/\:oc\-box/\:bin/\:oc\-box\fR, \fB/\:usr/\:local/\:bin/\:oc\-box\fR), forwards both remote Studio loopback ports 1:1 on \fB127.0.0.1\fR, and opens the Studio link locally once both tunnels are active (unless \fB\-\-no\-open\fR is passed). Remote vault, backup, and confirmation prompts remain on the interactive SSH terminal.
+.PP
+.nf
+.fam C
+oc\-box web \-\-ssh\-host user@devbox \-\-project /work/demo
+.fam T
+.fi
+.SS \-\-remote\-oc\-box PATH
+.PP
+Web only (requires \fB\-\-ssh\-host\fR). Override the remote \fBoc\-box\fR executable name or path (\fB/\:...\fR, \fB~/\:...\fR, or command name) instead of searching remote \fBPATH\fR and standard user install locations.
 .SS \-\-session ID
 .PP
 With \fBweb\fR, explicitly open an existing native root session from this same private workspace service. When omitted, Studio automatically selects the running owner's active session or most recent root session (falling back to native Home if empty).

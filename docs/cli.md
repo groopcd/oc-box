@@ -27,7 +27,7 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--ssh | --ssh-host DEST [--remote-oc-box PATH]] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
 oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -1146,8 +1146,12 @@ Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
 setters, terminals, or manager writes. `--no-open` prints the one-use Studio
 link without launching a host browser, and `--port N` selects the manager
-loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
-terminal) to disconnect Studio cleanly.
+loopback port (`0` by default). For remote access over SSH, run
+`oc-box web --ssh-host DEST --project /remote/path` from your local machine to
+automatically forward both Studio loopback ports 1:1 and open Studio locally (no
+local Podman or OpenCode needed), or run `oc-box web --ssh` on the remote host
+to print the exact two-port `ssh -N -L` command. Press `Ctrl-C` (or `Enter` on
+an interactive terminal) to disconnect Studio cleanly.
 
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI
 clients before final history sync and container stop. Closing one attached
@@ -3134,6 +3138,39 @@ loopback ports stay ephemeral and private.
 
 Web only. Print the one-use Studio browser link instead of invoking the host
 browser. Studio still runs until Ctrl-C or workspace stop.
+
+### --ssh
+
+Web only (mutually exclusive with `--ssh-host`). Run on a remote host inside an
+SSH session to prepare Studio for SSH port forwarding: implies `--no-open`,
+keeps both Studio origins bound strictly to `127.0.0.1`, and prints both bound
+browser loopback ports (`manager` and `native`) with a ready-to-copy two-port
+`ssh -N -L` command while keeping the internal container service port private.
+
+### --ssh-host DEST
+
+Web only (mutually exclusive with `--ssh`). Run on your local machine to open a
+remote host's Studio in your local browser in one command without needing local
+Podman or local OpenCode. Requires an explicit `--project REMOTE_PATH` or
+`--workspace ID` so remote `$HOME` is not selected implicitly. Uses OpenSSH
+multiplexing with a private `0700` `ControlPath`, `ForwardAgent=no`,
+`ForwardX11=no`, `ClearAllForwardings=yes`, `GatewayPorts=no`, and
+`ExitOnForwardFailure=yes`, locates remote `oc-box` on remote `PATH` or standard
+user install directories (`~/.local/bin/oc-box`,
+`~/.local/share/oc-box/bin/oc-box`, `/usr/local/bin/oc-box`), forwards both
+remote Studio loopback ports 1:1 on `127.0.0.1`, and opens the Studio link
+locally once both tunnels are active (unless `--no-open` is passed). Remote
+vault, backup, and confirmation prompts remain on the interactive SSH terminal.
+
+```sh
+oc-box web --ssh-host user@devbox --project /work/demo
+```
+
+### --remote-oc-box PATH
+
+Web only (requires `--ssh-host`). Override the remote `oc-box` executable name
+or path (`/...`, `~/...`, or command name) instead of searching remote `PATH`
+and standard user install locations.
 
 ### --session ID
 

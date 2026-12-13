@@ -2068,6 +2068,8 @@ def run_live_studio(
     no_open=False,
     read_only=False,
     send_only=False,
+    ssh_mode=False,
+    port_hints=None,
 ):
     """Serve Studio directly against a live attached or owned V2 workspace.
 
@@ -2079,6 +2081,17 @@ def run_live_studio(
         raise AttachedStudioError("--read-only and --send-only cannot be combined.")
     if not isinstance(port, int) or not 0 <= port <= 65535:
         raise AttachedStudioError("Invalid Studio loopback port.")
+    if ssh_mode:
+        no_open = True
+    manager_hint = 0
+    native_hint = 0
+    if (
+        isinstance(port_hints, tuple)
+        and len(port_hints) == 2
+        and all(type(value) is int and 1024 <= value <= 65535 for value in port_hints)
+        and port_hints[0] != port_hints[1]
+    ):
+        manager_hint, native_hint = port_hints
 
     attached = AttachedStudioOwner(
         box,
@@ -2118,7 +2131,12 @@ def run_live_studio(
             terminal.interactive = True
 
         try:
-            allocation = ports.DualReservations(manager_port=port)
+            reserve_kwargs = {"manager_port": port}
+            if not port and manager_hint:
+                reserve_kwargs["manager_port_hint"] = manager_hint
+            if native_hint:
+                reserve_kwargs["native_port_hint"] = native_hint
+            allocation = ports.DualReservations(**reserve_kwargs)
             pair = allocation.take()
             if pair is None:
                 raise AttachedStudioError("Could not reserve Studio loopback origins.")
@@ -2174,8 +2192,19 @@ def run_live_studio(
                 else "Press Ctrl-C to disconnect.\n"
             )
             try:
+                ssh_notice = ""
+                if ssh_mode:
+                    mgr_port = pair.manager.address[1]
+                    nat_port = pair.native.address[1]
+                    ssh_notice = (
+                        f"SSH ports: manager={mgr_port} native={nat_port}\n"
+                        "Forward from your local machine:\n"
+                        f"  ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
+                        f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"
+                    )
                 terminal.write(
                     f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
+                    f"{ssh_notice}"
                     f"{url}\n"
                     f"{disconnect_hint}",
                     deadline=monotonic() + 5,
