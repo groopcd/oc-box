@@ -44,6 +44,7 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 @chapter Synopsis
 
 @example
+oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
@@ -90,9 +91,9 @@ oc-box -h | --help
 oc-box COMMAND --help
 @end example
 
-The command defaults to @code{start}. For the shared launcher commands, such as @code{start}, @code{reset}, @code{stop}, @code{sync} and @code{terminal}, options may appear before or after the command. Put dedicated commands (@code{addon}, @code{attach}, @code{backup}, @code{backup-info}, @code{completion}, @code{doctor}, @code{logs}, @code{preferences}, @code{restore}, @code{secrets}, @code{share}, @code{tui} and @code{web}) first. Run the launcher on the host as your regular user, without sudo. It manages rootless Podman; container root is mapped to the unprivileged host user.
+The command defaults to @code{start}. For the shared launcher commands, such as @code{create}, @code{start}, @code{reset}, @code{stop}, @code{sync} and @code{terminal}, options may appear before or after the command. Put dedicated commands (@code{addon}, @code{attach}, @code{backup}, @code{backup-info}, @code{completion}, @code{doctor}, @code{logs}, @code{preferences}, @code{restore}, @code{secrets}, @code{share}, @code{tui} and @code{web}) first. Run the launcher on the host as your regular user, without sudo. It manages rootless Podman; container root is mapped to the unprivileged host user.
 
-@code{START-OPTIONS} cover session selection, model, container setup, native TUI features and credential delivery. @code{RESET-OPTIONS} use the corresponding reset options but do not import a host session. See [start](#start) and [reset](#reset) for their effects, or @code{oc-box start --help} and @code{oc-box reset --help} for the scoped flags. @code{CREDENTIAL-OPTIONS} are @code{--credential-mode}, @code{--env-secret}, @code{--vault-secret} and @code{--clear-credentials}; see [credentials](#credentials).
+@code{CREATE-OPTIONS} cover container setup, initial model, native TUI features, and vault/history choices for a brand-new workspace. @code{START-OPTIONS} cover session selection, model, container setup, native TUI features and credential delivery. @code{RESET-OPTIONS} use the corresponding reset options (plus @code{--opencode-version} for standalone workspaces) but do not import a host session. See [create](#create), [start](#start) and [reset](#reset) for their effects, or @code{oc-box create --help}, @code{oc-box start --help} and @code{oc-box reset --help} for the scoped flags. @code{CREDENTIAL-OPTIONS} are @code{--credential-mode}, @code{--env-secret}, @code{--vault-secret} and @code{--clear-credentials}; see [credentials](#credentials).
 
 @code{LIFECYCLE-LOG-OPTIONS} are @code{[--journald | --no-journald] [--log-dir PATH] [--lifecycle-diagnostics] [--verbose[=LEVEL]]}. They apply only to the current invocation and are not accepted with @code{sync --repair-interrupted}. See the [activity journal settings](#dashboard-state-and-activity-journal).
 
@@ -166,7 +167,9 @@ oc-box doctor --feature backup-info --json
 oc-box doctor --feature backup-info --table
 @end example
 
-Feature selectors: @code{launch}, @code{private-output}, @code{maintenance}, @code{history}, @code{backup}, @code{backup-info}, @code{restore}, @code{vault}, @code{github-upgrade}, @code{bootstrap}, @code{storage}, @code{overlay}, @code{manuals}, and @code{docs-build}. Without selectors all are reported, but exit status checks only core @code{launch} prerequisites. With selectors, exit 0 means every selected feature's prerequisites are present; exit 1 means at least one is missing or incompatible. JSON schema version 1 includes scope, detected distro, feature availability, dependency details, missing providers, package names, installation commands, and notes. Missing optional features never disable unrelated commands. @code{--table} shows feature readiness, missing prerequisites and package guidance in columns, without changing the checks or exit status. Feature commands check their prerequisites before secret prompts or destructive workspace changes and include OS-specific fixes.
+Feature selectors: @code{launch}, @code{launch-standalone}, @code{private-output}, @code{maintenance}, @code{history}, @code{backup}, @code{backup-info}, @code{restore}, @code{vault}, @code{github-upgrade}, @code{bootstrap}, @code{storage}, @code{overlay}, @code{manuals}, and @code{docs-build}. Without selectors all are reported, but exit status checks only core @code{launch} prerequisites. With selectors, exit 0 means every selected feature's prerequisites are present; exit 1 means at least one is missing or incompatible. JSON schema version 1 includes scope, detected distro, feature availability, dependency details, missing providers, package names, installation commands, and notes. Missing optional features never disable unrelated commands. @code{--table} shows feature readiness, missing prerequisites and package guidance in columns, without changing the checks or exit status. Feature commands check their prerequisites before secret prompts or destructive workspace changes and include OS-specific fixes.
+
+@code{launch-standalone} checks the rootless Podman workspace creation prerequisites (@code{linux}, @code{python}, @code{podman}, @code{newuidmap}, @code{newgidmap}, @code{pasta}, @code{catatonit}, @code{conmon}, and @code{oci-runtime}) without requiring a host OpenCode binary. Use @code{oc-box doctor --feature launch-standalone} on hosts where OpenCode runs only inside standalone workspaces created with @code{oc-box create --standalone}.
 
 This checks installed prerequisites, not full runtime certification. Podman still checks rootless mode, subordinate IDs, controller delegation, and mounts; interactive commands check terminal requirements. Command presence does not establish a compatible version or validate every backend/driver configuration. Normal OpenCode launch verifies its host/container versions separately.
 
@@ -181,6 +184,36 @@ oc-box runtime-check 2.4.0
 @end example
 
 The check uses disposable local rootless Podman containers and public package downloads. It requires a pinned official tool image in the local rootless store; if it is missing, the check prints the exact one-time pull command. It prepares the exact official primary @code{opencode} executable and matching SDK with oc-box's generated Build permissions plugin, then checks required plugin activation in an offline synthetic project. It does not validate installation of secondary CLI aliases. It does not open a real project, private home, host OpenCode store or vault, or run the user's plugins or providers. It does not enroll or change any workspace. A pass does not certify every workspace, credential backend, platform, or future OpenCode integration. The console prints one result line; @code{oc-box logs --tail} shows the staging, offline probe, and cleanup outcomes and timings. Raw native and installer output is not saved.
+
+@section create
+
+Create and register a new workspace for an unregistered project directory (defaulting to the current directory unless @code{--project PATH} is given), then launch OpenCode unless @code{--no-start} is passed. @code{create} refuses an already registered workspace and rejects @code{--workspace}, @code{--resume}, and @code{--import-session}.
+
+Without @code{--standalone}, @code{create} prepares a standard host-linked workspace matching the installed host OpenCode version. Pass @code{--standalone} to create a self-contained workspace that does **not** require OpenCode to be installed on the host:
+
+@itemize @bullet
+@item
+OpenCode is installed inside the container at the pinned canonical 1.x or 2.x release specified by @code{--opencode-version VERSION} (for example @code{2.5.1}). When @code{--opencode-version} is omitted, oc-box queries npm anonymously for the latest stable OpenCode 2.x release and pins that version in the workspace metadata.
+@item
+Conversations, OpenCode configuration, and provider authentication stay strictly inside the container's private home volume. Host OpenCode config and auth are not copied automatically, and conversation history is never mirrored to the host OpenCode database (so @code{sync} and @code{--import-session} do not apply, and the right-sidebar live sync indicator reports @code{Local only}).
+@item
+Credential forwarding defaults to mode @code{none}: no host environment tokens or vault entries are forwarded (only non-secret @code{COLORTERM}/@code{LANG} and container runtime settings pass through), and the host vault is not unlocked unless you explicitly change the policy later with @code{oc-box credentials}.
+@item
+Pass @code{--seed-config} with @code{--standalone} to make a one-time initial copy of host @code{~/.config/opencode} into the private container home during creation; later launches do not re-sync host configuration automatically.
+@item
+Pass @code{--no-start} to create and prepare the container and leave it stopped without opening the OpenCode TUI.
+@item
+To change a standalone workspace's pinned OpenCode release later, stop it and run @code{oc-box reset --project PATH --opencode-version VERSION}.
+@item
+Because standalone conversations, config, and auth are not mirrored to host OpenCode, @code{oc-box purge} permanently removes them along with the container's private volume (while retaining host project files unless @code{--all} is given). Create an encrypted archive with @code{oc-box backup} first if you need to keep them.
+@end itemize
+
+@example
+mkdir -p ~/devel/demo
+oc-box create --project ~/devel/demo --standalone
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
+oc-box create --project ~/devel/demo --standalone --no-start
+@end example
 
 @section start
 
@@ -619,7 +652,7 @@ exit
 
 Use @code{reset --plan} with the intended options to see which action is needed. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state. @code{reset --help} groups options by effect and does not resolve a workspace.
 
-| Action | Options and effect | |---|---| | **Save only** | @code{--auto-pids-max}, @code{--auto-cpus-max}, @code{--auto-memory-max}, and @code{--auto-swap-max} set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | @code{--new}, @code{--resume}, @code{--model}, @code{--no-vault}, live history sync switches, and host file-open and image-preview switches use the corresponding @code{start} semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | @code{--cpus}, @code{--memory}, @code{--swap}, and @code{--pids-limit} apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain @code{reset} (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require @code{--recreate}. Use that flag when you deliberately want to rebuild while changing other settings. |
+| Action | Options and effect | |---|---| | **Save only** | @code{--auto-pids-max}, @code{--auto-cpus-max}, @code{--auto-memory-max}, and @code{--auto-swap-max} set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | @code{--new}, @code{--resume}, @code{--model}, @code{--no-vault}, live history sync switches, and host file-open and image-preview switches use the corresponding @code{start} semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | @code{--cpus}, @code{--memory}, @code{--swap}, and @code{--pids-limit} apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Update standalone OpenCode version** | For a standalone workspace only, @code{--opencode-version VERSION} verifies that the container is **stopped** and updates the pinned canonical 1.x or 2.x release in workspace metadata without rebuilding the container OS. The next launch installs and activates that release inside the container. Change it separately from other reset options unless @code{--recreate} is also passed. Refused on ordinary host-linked workspaces. | | **Recreate and launch** | Plain @code{reset} (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require @code{--recreate}. Use that flag when you deliberately want to rebuild while changing other settings. |
 
 Save automatic ceilings separately from other reset changes. Apply fixed limits separately from client or preference switches unless deliberately rebuilding. A refused or uncertain in-place update never falls back to recreation.
 
@@ -627,6 +660,7 @@ Recreation removes the owned container and networks after the owning launcher ex
 
 @example
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
+oc-box reset --project ~/devel/demo --opencode-version 2.5.1
 oc-box reset --project ~/devel/demo --plan --distro ubuntu
 oc-box reset --project ~/devel/demo --recreate --distro ubuntu
 oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
@@ -667,7 +701,7 @@ For project repair, use @code{--project} or @code{--workspace}. With neither, us
 
 Remove this workspace's labeled containers, owned volumes, owned networks, resume metadata, private recovery exports, and matching project marker. Exit its active launcher first. Shared base-image caches and unrelated Podman resources are retained; cleanup does not use a global prune.
 
-Default purge retains project files and host archive conversations. It attempts a final history sync while the project and container exist. If that sync fails, the private volume is retained for recovery. If the project was already deleted, there is no final sync; the last host archives remain.
+Default purge retains project files and host archive conversations. It attempts a final history sync while the project and container exist. If that sync fails, the private volume is retained for recovery. If the project was already deleted, there is no final sync; the last host archives remain. For a **standalone** workspace, conversations, configuration, and authentication live only in the container's private home volume and are not mirrored to host OpenCode: purge skips host history sync and permanently deletes that container-local state while retaining host project files (unless @code{--all} is given). Back up a standalone workspace with @code{oc-box backup} before purging it if you want to preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its verified archive JSON files and minimal workspace/project provenance privately under @code{~/.local/state/oc-box/retired/ID/} (or the configured state root). These are not active workspaces and do not appear in list/status. They allow a host archive that still names the old controller directory to be imported later. They may contain private conversation content, just like host archives. The explicit @code{--delete-sessions} and @code{--all} variants do not create this recovery copy.
 
@@ -890,15 +924,18 @@ There is no passphrase recovery or permanent unlock/cache agent. Forgotten passp
 
 @section credentials
 
-View or change **names-only** forwarding policy for an existing workspace. Accepted modes are @code{env}, @code{selected}, and @code{vault}. Without an explicit saved policy, V1 defaults to legacy @code{env}; V2 defaults to global vault-first, including existing workspaces that have no policy. Existing explicit env/selected policies remain intentional overrides; an upgrade does not replace them. With no selection options, print mode and selected names without unlocking the vault, revealing values, starting a container, or refreshing config/auth.
+View or change **names-only** forwarding policy for an existing workspace. Accepted modes are @code{none}, @code{env}, @code{selected}, and @code{vault}. Without an explicit saved policy, standalone workspaces default to @code{none}, V1 defaults to legacy @code{env}, and host-linked V2 defaults to global vault-first, including existing workspaces that have no policy. Existing explicit policies remain intentional overrides; an upgrade does not replace them. With no selection options, print mode and selected names without unlocking the vault, revealing values, starting a container, or refreshing config/auth.
 
 @example
 oc-box credentials --project ~/devel/demo
+oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
 oc-box credentials --workspace WORKSPACE_ID --credential-mode selected \
   --env-secret GITHUB_TOKEN --vault-secret PERSONAL_GITHUB_TOKEN
 @end example
 
 Requires the registered project/marker and exclusive workspace lock. Exit its launcher before configuration; changes take effect on the next launch without reset or session import. Selectors default to the current directory; no new workspace is created here. Start a new environment normally once to register it, exit, then configure **overrides** if needed. Default global vault use already works on that first V2 launch without this command. Use only selectors and credential options; session, device, resource, deletion, or update options are refused.
+
+In @code{none} mode (the default for standalone workspaces), oc-box forwards no host environment credentials or vault entries and never unlocks the host vault; only non-secret terminal display preferences (@code{COLORTERM}, @code{LANG}) and fixed container runtime settings pass through. Like @code{vault} mode, @code{none} mode refuses nonempty per-name @code{--env-secret} or @code{--vault-secret} selections; pass @code{--clear-credentials} when switching from named selections.
 
 In @code{vault} mode on V2, all current global encrypted entries are selected dynamically each time a new owner starts. No automatic list of names is frozen or saved in the registry. Adding/removing entries affects the next new owner, not a running service or attached clients. When a host vault is present, global mode replaces ambient automatic @code{_TOKEN}/@code{_API_KEY} and custom @code{pass_env} forwarding; fixed runtime and noncredential routing preferences remain. Global delivery is limited to 1 MiB of combined UTF-8 environment names/values including separators. Larger valid vaults remain stored unchanged, but a global launch fails before setup/reset deletion; use selected mode with fewer entries. Nonempty per-name env/vault selections are refused in this mode. To switch an existing selection to global use, clear it explicitly:
 
@@ -969,7 +1006,7 @@ Treat this archive and its age identity/passphrase as sensitive. The vault remai
 
 @section backup-info
 
-Decrypt/verify a backup's manifest and ciphertext checksums without starting Podman or extracting workspace contents. Requires @code{age}, @code{age-keygen} and Linux anonymous-memory file support. Use a controlling terminal for passphrase backups or a native private @code{--identity} file for recipient backups. Default output (or explicit @code{--json}) is JSON metadata including kind, source path/ID, architecture, component sizes/checksums, saved session IDs, settings, and documented limitations. Raw additional Podman option values are omitted to avoid printing saved secrets. It never prints archived file contents or the host vault and does not execute container image code. Metadata itself may contain private paths/session names. Host-only inspection reports the archive type and version, not filenames from the host profile, setting values, or credential records. Use @code{--table} for a bounded field/value view of supported archive metadata. It omits raw Podman values and unknown manifest fields.
+Decrypt/verify a backup's manifest and ciphertext checksums without starting Podman or extracting workspace contents. Requires @code{age}, @code{age-keygen} and Linux anonymous-memory file support. Use a controlling terminal for passphrase backups or a native private @code{--identity} file for recipient backups. Default output (or explicit @code{--json}) is JSON metadata including kind, source path/ID, architecture, component sizes/checksums, saved session IDs, settings, and documented limitations. Raw additional Podman option values are omitted to avoid printing saved secrets. It never prints archived file contents or the host vault and does not execute container image code. Metadata itself may contain private paths/session names. Host-only inspection reports the archive type and version, not filenames from the host profile, setting values, or credential records. Use @code{--table} for a bounded field/value view of supported archive metadata. It omits raw Podman values and unknown manifest fields. For a standalone workspace archive, JSON includes @code{configuration.standalone: true} and the pinned @code{configuration.opencode_version}, and @code{--table} prints @code{Mode: standalone (OpenCode VERSION)} above the metadata table.
 
 @example
 oc-box backup-info /backup/demo.ocbox
@@ -1002,7 +1039,7 @@ It decrypts/verifies the manifest, checks architecture/settings, stages project 
 
 The new environment is **created but not started**. Its resume selection keeps the original conversation IDs and complete container DB. Original private home and in-container project paths remain the same; @code{container_project} in metadata can differ from the new host project. Existing session snapshots/tool paths need no database rewrite. Status reports both paths when different. Host archive sync from a restored workspace uses fresh namespaced archive IDs and the new host project. Old host archive associations are not reused/deleted.
 
-Normal startup still copies the current host config/auth and checks the exact host OpenCode version. The archive's device/extra Podman settings are recorded as requirements but **not automatically activated**. The restored image's environment and declared volumes are cleared, image healthchecks are disabled, and a fixed entrypoint is used; backup image hooks, startup commands, external mounts, and host device settings are not trusted as new host launch privileges. Full restores retain OS files, which are executable code when you later start/use that environment: restore only trusted backups. Portable restores recreate baseline tools on first normal launch and need custom system dependencies reinstalled. Host drivers and CPU architecture are not portable; this initial format requires a matching CPU architecture even for portable mode because cached home binaries may be native.
+Normal startup still copies the current host config/auth and checks the exact host OpenCode version for standard workspaces. Standalone workspace archives preserve @code{standalone: true} and their pinned @code{opencode_version} on restore without requiring host OpenCode: on a full standalone restore the container OS and private home are restored directly; on a portable standalone restore the first normal start installs the pinned OpenCode release inside the container without needing host OpenCode. The archive's device/extra Podman settings are recorded as requirements but **not automatically activated**. The restored image's environment and declared volumes are cleared, image healthchecks are disabled, and a fixed entrypoint is used; backup image hooks, startup commands, external mounts, and host device settings are not trusted as new host launch privileges. Full restores retain OS files, which are executable code when you later start/use that environment: restore only trusted backups. Portable restores recreate baseline tools on first normal launch and need custom system dependencies reinstalled. Host drivers and CPU architecture are not portable; this initial format requires a matching CPU architecture even for portable mode because cached home binaries may be native.
 
 Extraction refuses traversal, duplicate/excessive entries, special devices/ FIFOs/sockets, sparse extensions, oversized metadata, hardlinks outside earlier regular entries, and any write through a symlink ancestor. Project files become owned by the current host user; private-home ownership is mapped in the rootless namespace. Regular modes/timestamps/symlinks/hardlinks are kept, but setuid/setgid/ sticky bits, ACLs, xattrs, and source SELinux labels are not restored. New project mounts use Podman's normal :z relabeling. Symlink targets may name outside paths but are never followed during extraction; check them before later host use. Restored project and staging roots are kept private (0700), even if the original root had broader permissions; permissions of ordinary files/subdirectories remain.
 
@@ -1151,7 +1188,7 @@ For private @code{logs --tail}, include fixed-category records saved with @code{
 
 @section --journald
 
-For @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} and ordinary @code{web}, enable best-effort system journal mirroring for this invocation, overriding the saved @code{logs.journald} choice. The private journal remains primary. Do not combine with @code{--no-journald}.
+For @code{create}, @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} and ordinary @code{web}, enable best-effort system journal mirroring for this invocation, overriding the saved @code{logs.journald} choice. The private journal remains primary. Do not combine with @code{--no-journald}.
 
 For @code{logs}, read this user's mirrored activity events from the local system journal instead of the private file. Requires a usable local @code{journalctl} and access to those records. It does not enable mirroring, change journal settings or fall back to the private file.
 
@@ -1161,21 +1198,21 @@ For the same launcher commands as @code{--journald}, disable mirroring for this 
 
 @section --log-dir PATH
 
-Override the saved @code{logs.directory} for this invocation of @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal}, ordinary @code{web} or private @code{logs}. @code{PATH} is a directory, not a logfile. It must be absolute after @code{~} expansion and cannot be @code{/} or include a @code{..} path component. An append may create the directory privately; a read, including @code{logs --path}, never does. Old logs are not moved or deleted. Do not combine with @code{logs --journald}.
+Override the saved @code{logs.directory} for this invocation of @code{create}, @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal}, ordinary @code{web} or private @code{logs}. @code{PATH} is a directory, not a logfile. It must be absolute after @code{~} expansion and cannot be @code{/} or include a @code{..} path component. An append may create the directory privately; a read, including @code{logs --path}, never does. Old logs are not moved or deleted. Do not combine with @code{logs --journald}.
 
 @section --lifecycle-diagnostics
 
-Show expanded launcher stage messages and fixed-category diagnostics for this invocation of @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} or ordinary @code{web}. Quiet output is the default and there is no saved diagnostic setting. This option does not change native OpenCode output, journaling or lifecycle results. See [Launcher diagnostics](#launcher-diagnostics).
+Show expanded launcher stage messages and fixed-category diagnostics for this invocation of @code{create}, @code{start} (including when the command is omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} or ordinary @code{web}. Quiet output is the default and there is no saved diagnostic setting. This option does not change native OpenCode output, journaling or lifecycle results. See [Launcher diagnostics](#launcher-diagnostics).
 
 @section --capture-preparation
 
-For @code{start} (including when omitted), @code{reset}, @code{sync} and ordinary @code{web}, save extra structured diagnostics from the preparation tasks that run during this invocation. @code{sync --repair-interrupted} does not accept this option. Capture is off by default. It records allowlisted npm error codes from selected quiet npm installers and explicit results from instrumented native preparation checks. Unrecognized npm lines can contribute to aggregate omission counts. The detail journal stores structured fields rather than raw output or redacted copies of installer lines.
+For @code{create}, @code{start} (including when omitted), @code{reset}, @code{sync} and ordinary @code{web}, save extra structured diagnostics from the preparation tasks that run during this invocation. @code{sync --repair-interrupted} does not accept this option. Capture is off by default. It records allowlisted npm error codes from selected quiet npm installers and explicit results from instrumented native preparation checks. Unrecognized npm lines can contribute to aggregate omission counts. The detail journal stores structured fields rather than raw output or redacted copies of installer lines.
 
 Bare @code{--verbose} and @code{--verbose=ALL} keep the original live installer streams on the console. With @code{--capture-preparation}, the launcher skips npm stream classification in this mode and warns when that preparation runs; structured check records can still be saved. If capture is unavailable, the launcher warns and continues the original preparation. Read retained details with @code{oc-box logs --tail --details}.
 
 @section --verbose[=LEVEL]
 
-For @code{start} (including when omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} and ordinary @code{web}, emit validated activity diagnostics on stderr at the selected minimum severity: @code{debug}, @code{info}, @code{warn}, or @code{error}. Levels are case-insensitive. Activity diagnostics are buffered and may appear at command exit. Bare @code{--verbose} means @code{--verbose=ALL}; both include every severity. With @code{info}, @code{debug}, or @code{ALL}, the native TUI startup notices also explain the enabled host-import features. Bare @code{--verbose} and @code{--verbose=ALL} additionally restore the selected preparation tools' live stdout and stderr for that invocation. Named severity levels alone keep those streams quiet. Live installer output can contain sensitive details; avoid recording or sharing it. Raw tool output still never goes to the activity journal. The option does not suppress launcher warnings, refusals or prompts, alter the interactive native OpenCode output, or change what gets journaled.
+For @code{create}, @code{start} (including when omitted), @code{reset}, @code{stop}, @code{sync}, @code{terminal} and ordinary @code{web}, emit validated activity diagnostics on stderr at the selected minimum severity: @code{debug}, @code{info}, @code{warn}, or @code{error}. Levels are case-insensitive. Activity diagnostics are buffered and may appear at command exit. Bare @code{--verbose} means @code{--verbose=ALL}; both include every severity. With @code{info}, @code{debug}, or @code{ALL}, the native TUI startup notices also explain the enabled host-import features. Bare @code{--verbose} and @code{--verbose=ALL} additionally restore the selected preparation tools' live stdout and stderr for that invocation. Named severity levels alone keep those streams quiet. Live installer output can contain sensitive details; avoid recording or sharing it. Raw tool output still never goes to the activity journal. The option does not suppress launcher warnings, refusals or prompts, alter the interactive native OpenCode output, or change what gets journaled.
 
 For @code{logs}, this is a read filter rather than a launcher setting. Use it instead of @code{--level}; @code{ALL} includes all validated retained records within the read bounds. It works with @code{--follow}, @code{--json} and the same explicit source choices. It never changes the verbosity of an owning launcher; put @code{--verbose} on @code{start} or @code{reset} to display live installer output.
 
@@ -1201,6 +1238,27 @@ Choose a supported distro for a new environment. The default matches the host ID
 oc-box --project ~/devel/demo --distro tumbleweed
 oc-box reset --project ~/devel/demo --recreate --distro debian
 @end example
+
+@section --standalone
+
+With @code{create} only, create an isolated standalone workspace whose OpenCode binary, configuration, provider authentication, and session database stay strictly inside the container's private home volume. No host OpenCode installation is required, host history mirroring is disabled, and credential forwarding defaults to mode @code{none}. Incompatible with @code{--runtime-guard}, @code{--runtime-slots}, @code{--live-history-sync}, and @code{--no-live-history-sync}. See [create](#create).
+
+@section --opencode-version VERSION
+
+With @code{create --standalone}, pin an exact canonical OpenCode 1.x or 2.x release (such as @code{2.5.1} or @code{1.19.5}) instead of resolving the latest stable 2.x release from npm. With @code{reset} on a **stopped standalone workspace**, update the saved pinned OpenCode release without rebuilding the container OS; the next launch installs and activates that release inside the container. Refused on non-standalone workspaces.
+
+@example
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1
+oc-box reset --project ~/devel/demo --opencode-version 2.5.1
+@end example
+
+@section --seed-config
+
+With @code{create --standalone} only, make a one-time initial copy of host @code{~/.config/opencode} into the new standalone container's private home during creation. Later launches do not re-sync host configuration automatically.
+
+@section --no-start
+
+With @code{create} only, register and initialize the workspace and container, then leave the container stopped instead of launching OpenCode.
 
 @section --check
 
@@ -1405,11 +1463,12 @@ oc-box --project ~/devel/demo
 oc-box preferences --project ~/devel/demo --host-clipboard-symlinks on
 @end example
 
-@section --credential-mode env|selected|vault
+@section --credential-mode none|env|selected|vault
 
-With @code{credentials}, save an explicit forwarding mode for that workspace. @code{env} retains legacy suffix/pass_env forwarding, optionally supplemented with selected vault names. @code{selected} forwards only configured credential names, plus fixed runtime/nonsecret routing settings. @code{vault} uses all current global entries on each new V2 owner, not a frozen name list; nonempty per-name selections are refused. Without a saved policy, V1 defaults to env and V2 to global vault-first. Explicit env/selected policies remain overrides. V1 with saved vault mode uses legacy env forwarding without all-global unlock. Changes apply on the next owner, not to an active client. To replace an existing selection:
+With @code{credentials}, save an explicit forwarding mode for that workspace. @code{none} is the default for standalone workspaces and forwards no host environment credentials or vault entries (keeping only non-secret @code{COLORTERM}/@code{LANG} and container runtime settings) without unlocking the vault; nonempty per-name selections are refused. @code{env} retains legacy suffix/pass_env forwarding, optionally supplemented with selected vault names. @code{selected} forwards only configured credential names, plus fixed runtime/nonsecret routing settings. @code{vault} uses all current global entries on each new V2 owner, not a frozen name list; nonempty per-name selections are refused. Without a saved policy, standalone workspaces default to @code{none}, V1 defaults to @code{env}, and host-linked V2 defaults to global vault-first. Explicit policies remain overrides. V1 with saved vault mode uses legacy env forwarding without all-global unlock. Changes apply on the next owner, not to an active client. To replace an existing selection:
 
 @example
+oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
 oc-box credentials --project ~/devel/demo --credential-mode vault --clear-credentials
 @end example
 
@@ -1706,7 +1765,7 @@ Host requirements and workspace baseline packages are separate. These commands c
 
 Installing packages alone does not configure subordinate IDs, cgroups, or make rootful Podman rootless. Alpine requires its release's community repository for some providers; Ubuntu may require its official universe repository. Use a current supported OS with Python 3.10+ and pasta-capable Podman; an older Leap/ Python combination may need an OS upgrade rather than a package reinstall.
 
-| Feature | Host dependencies | | --- | --- | | Launch/reset/sync | Linux, running Python 3.10+, Podman, pasta (@code{passt}), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x | | Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers; history preservation/deletion additionally uses host OpenCode | | Full/portable backup | Linux, Python, rootless Podman/UID helpers, age/age-keygen (both from @code{age}), memfd support | | Backup inspection | Linux, Python, age/age-keygen, memfd; no Podman/OpenCode/vault extra | | Host-only restore | @code{age}, @code{age-keygen} and Linux anonymous-memory file support; no Podman | | Workspace restore | Backup prerequisites plus pasta, init/helper/runtime providers for container creation | | Optional vault | @code{cryptography} in the same Python environment as oc-box; no age requirement | | GitHub installation/upgrade | Git and Python; one-line download also needs curl, mktemp and trusted CA certificates | | Storage reports | GNU @code{du} from @code{coreutils}; BusyBox du is insufficient; other metrics still work if absent | | FUSE overlay driver | @code{fuse-overlayfs} only if selected/needed; kernel overlay does not require it | | Read manuals | man (@code{man}, @code{man-db}, or Alpine @code{mandoc}) and info (@code{info} or @code{texinfo}) | | Regenerate manuals | GNU makeinfo (@code{texinfo}); contributor-only, never required to install/use oc-box |
+| Feature | Host dependencies | | --- | --- | | Launch/reset/sync (@code{launch}) | Linux, running Python 3.10+, Podman, pasta (@code{passt}), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x | | Standalone launch/reset (@code{launch-standalone}) | Linux, running Python 3.10+, Podman, pasta (@code{passt}), newuidmap/newgidmap, catatonit, conmon, crun or runc (no host OpenCode required) | | Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers; history preservation/deletion additionally uses host OpenCode | | Full/portable backup | Linux, Python, rootless Podman/UID helpers, age/age-keygen (both from @code{age}), memfd support | | Backup inspection | Linux, Python, age/age-keygen, memfd; no Podman/OpenCode/vault extra | | Host-only restore | @code{age}, @code{age-keygen} and Linux anonymous-memory file support; no Podman | | Workspace restore | Backup prerequisites plus pasta, init/helper/runtime providers for container creation | | Optional vault | @code{cryptography} in the same Python environment as oc-box; no age requirement | | GitHub installation/upgrade | Git and Python; one-line download also needs curl, mktemp and trusted CA certificates | | Storage reports | GNU @code{du} from @code{coreutils}; BusyBox du is insufficient; other metrics still work if absent | | FUSE overlay driver | @code{fuse-overlayfs} only if selected/needed; kernel overlay does not require it | | Read manuals | man (@code{man}, @code{man-db}, or Alpine @code{mandoc}) and info (@code{info} or @code{texinfo}) | | Regenerate manuals | GNU makeinfo (@code{texinfo}); contributor-only, never required to install/use oc-box |
 
 Host OpenCode is not supplied by these mappings; see https://opencode.ai/docs/#install. On a supporting launcher release, use @code{oc-box upgrade --vault} for vault dependencies through the verified existing owner; upgrade older channel-aware launchers normally first. First installations can request the package @code{[vault]} extra or GitHub/source @code{--with-vault}. Do not install Python dependencies into system Python to fix an isolated tool's missing extra.
 
@@ -1825,7 +1884,7 @@ Requested memlock limits are still subject to the host user's hard limit and ker
 
 Status collects running state, CPU, RAM/limit, PIDs, uptime, configured limits, image, storage driver, restart/exit/OOM/health information when available, and the latest saved session and archive IDs. Device mappings and saved raw Podman options are included. No container commands run during collection.
 
-It also checks the project's regular marker and recorded filesystem identity, identifies multiple registered workspaces for the same project in an all-workspace report, and includes specific repair or history-preserving cleanup instructions. JSON fields @code{project_marker_workspace} and @code{related_workspace_ids} expose those associations. Suspicious/missing projects are not scanned for storage usage. @code{Host archive: not recorded} means this workspace has not recorded a successful sync of its selected session yet; the live volume/session remains intact. Exit normally or, after the launcher exits, run @code{sync} to create the host archive.
+It also checks the project's regular marker and recorded filesystem identity, identifies multiple registered workspaces for the same project in an all-workspace report, and includes specific repair or history-preserving cleanup instructions. JSON fields @code{project_marker_workspace} and @code{related_workspace_ids} expose those associations. Suspicious/missing projects are not scanned for storage usage. @code{Host archive: not recorded} means this workspace has not recorded a successful sync of its selected session yet; the live volume/session remains intact. Exit normally or, after the launcher exits, run @code{sync} to create the host archive. Standalone workspaces instead display @code{Mode: standalone (OpenCode VERSION)} and @code{History: local container volume only} (with @code{standalone} and @code{opencode_version} fields included in JSON and @code{--table} output).
 
 Storage is split into writable OS layer, private home volume, and project. The rootfs size including shared image layers is separate. Filesystem used/free space and block-I/O counters are shown. CPU is a short sample where 100% is one core; stopped containers have no live sample. Missing/unavailable values are not reported as zero. Rootless pasta network counters are omitted as unreliable.
 

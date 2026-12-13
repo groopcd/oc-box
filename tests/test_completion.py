@@ -518,7 +518,7 @@ fi
     def test_vault_mode_completes_with_separate_and_equals_values(self):
         self.assertEqual(
             self.complete("credentials", "--credential-mode", ""),
-            ["env", "selected", "vault"],
+            ["none", "env", "selected", "vault"],
         )
         for words in (
             ("credentials", "--credential-mode", "va"),

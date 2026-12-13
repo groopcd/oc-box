@@ -562,15 +562,28 @@ class ManagementActions:
                     )
                 setattr(self, cache_name, rendered)
             if prefix == "storage":
-                details = (
-                    tui_storage.HOST_SCOPE_SUMMARY
-                    if scope == "host"
-                    else (
+                if scope == "host":
+                    details = tui_storage.HOST_SCOPE_SUMMARY
+                elif rows and all(row.standalone for row in rows):
+                    details = (
+                        f"{len(rows)} registered standalone workspace(s). Unknown sizes are not zero; Scan sizes is explicit. "
+                        "Standalone conversations, config, and auth live ONLY in the container's private volume and are NOT mirrored to host OpenCode; "
+                        "removing workspace storage retains host project files but deletes them unless backed up first. "
+                        "All-workspaces is an inventory, not an unreviewed bulk-delete action."
+                    )
+                elif any(row.standalone for row in rows):
+                    details = (
+                        f"{len(rows)} registered workspace(s). Unknown sizes are not zero; Scan sizes is explicit. "
+                        "Removing workspace storage retains host project files and host history for standard workspaces; "
+                        "standalone workspaces store conversations, config, and auth ONLY in their private volume (not mirrored to host OpenCode) and lose them on removal unless backed up first. "
+                        "All-workspaces is an inventory, not an unreviewed bulk-delete action."
+                    )
+                else:
+                    details = (
                         f"{len(rows)} registered workspace(s). Unknown sizes are not zero; Scan sizes is explicit. "
                         "Removing workspace storage retains host project files and host history. "
                         "All-workspaces is an inventory, not an unreviewed bulk-delete action."
                     )
-                )
                 self.query_one("#storage-details", Static).update(details)
                 self.query_one("#storage-purge", Button).disabled = (
                     self.read_only or self.demo or scope == "host" or not rows

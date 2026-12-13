@@ -765,7 +765,7 @@ _FEATURES_SIDEBAR_ALLOWED = {
     "host_clipboard": frozenset(("active", "active_strict", "skipped", "off")),
     "host_file_open": frozenset(("armed", "active", "skipped", "unavailable", "off")),
     "image_preview": frozenset(("active", "next_owner", "off")),
-    "live_history_sync": frozenset(("active", "skipped", "off")),
+    "live_history_sync": frozenset(("active", "skipped", "off", "standalone")),
     "activity_timeline": frozenset(
         ("armed", "active", "unavailable", "owner_only", "off")
     ),

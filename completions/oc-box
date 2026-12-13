@@ -28,10 +28,12 @@ _oc_box()
 {
     local cur=${COMP_WORDS[COMP_CWORD]} prev='' prefix='' option=''
     local command='' action='' word skip=0 positional=0 ended=0 broker=0 i
-    local commands='start stop sync reset repair terminal web tui share attach preferences upgrade secrets credentials backup backup-info restore purge list distros status logs doctor runtime-check completion addon'
+    local commands='create start stop sync reset repair terminal web tui share attach preferences upgrade secrets credentials backup backup-info restore purge list distros status logs doctor runtime-check completion addon'
     local selectors='--project --workspace'
     local launch_logs='--journald --no-journald --log-dir --lifecycle-diagnostics --verbose'
     local preparation='--capture-preparation'
+    local standalone_create='--standalone --opencode-version --seed-config --no-start'
+    local create_launch='--distro --new --model --cpus --memory --pids-limit --device --podman-arg --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar --features-sidebar --no-features-sidebar --image-preview --no-image-preview --host-file-open --no-host-file-open --host-drop --no-host-drop --host-clipboard --no-host-clipboard --host-clipboard-symlinks --no-host-clipboard-symlinks'
     local launch='--distro --new --resume --import-session --model --cpus --memory --pids-limit --device --podman-arg --clear-devices --clear-podman-args --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar --features-sidebar --no-features-sidebar --image-preview --no-image-preview --host-file-open --no-host-file-open --host-drop --no-host-drop --host-clipboard --no-host-clipboard --host-clipboard-symlinks --no-host-clipboard-symlinks'
     local reset='--plan --recreate --swap --auto-pids-max --auto-cpus-max --auto-memory-max --auto-swap-max'
     local help='-h --help' options
@@ -59,7 +61,7 @@ _oc_box()
                         =|all|debug|info|warn|error) skip=1 ;;
                     esac
                     continue ;;
-                --project|--workspace|--distro|--auto-update|--import-session|--model|--credential-mode|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max|--device|--podman-arg|--output|--recipient|--identity|--opencode-auth-export|--min-passphrase-length|--feature|--port|--session|--text|--level|--limit|--log-dir|--origin|--cert|--key|--account-cert|--account-key|--workspace-cert|--workspace-key|--account-port|--workspace-port)
+                --project|--workspace|--distro|--opencode-version|--auto-update|--import-session|--model|--credential-mode|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max|--device|--podman-arg|--output|--recipient|--identity|--opencode-auth-export|--min-passphrase-length|--feature|--port|--session|--text|--level|--limit|--log-dir|--origin|--cert|--key|--account-cert|--account-key|--workspace-cert|--workspace-key|--account-port|--workspace-port)
                     skip=1; continue ;;
                 --broker) broker=1; continue ;;
                 --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--startup-logo)
@@ -101,7 +103,7 @@ _oc_box()
             --distro)
                 _oc_box_words 'tumbleweed leap ubuntu debian fedora arch alpine opensuse opensuse-tumbleweed opensuse-leap archlinux'; return 0 ;;
             --feature)
-                _oc_box_words 'launch private-output maintenance history backup backup-info restore vault github-upgrade bootstrap storage overlay manuals docs-build'; return 0 ;;
+                _oc_box_words 'launch launch-standalone private-output maintenance history backup backup-info restore vault github-upgrade bootstrap storage overlay manuals docs-build'; return 0 ;;
             --auto-update) _oc_box_words 'on off'; return 0 ;;
             --auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max)
                 [[ $command == reset ]] && _oc_box_words 'off'
@@ -113,7 +115,7 @@ _oc_box()
             --verbose)
                 if [[ $cur != -* ]]; then
                     case $command in
-                        ''|start|reset|stop|sync|terminal|web|logs)
+                        ''|create|start|reset|stop|sync|terminal|web|logs)
                             _oc_box_words 'all debug info warn error'; return 0 ;;
                     esac
                 fi ;;
@@ -125,15 +127,16 @@ _oc_box()
                 if [[ $command == preferences ]]; then
                     _oc_box_words 'ascii graphics'; return 0
                 fi ;;
-            --credential-mode) _oc_box_words 'env selected vault'; return 0 ;;
-            --workspace|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--text|--limit)
+            --credential-mode) _oc_box_words 'none env selected vault'; return 0 ;;
+            --workspace|--opencode-version|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--text|--limit)
                 return 0 ;;
         esac
     fi
 
     case $command in
+        create) options="$help --project $standalone_create $create_launch $launch_logs $preparation" ;;
         start) options="$help $selectors $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
-        reset) options="$help $selectors ${launch/--import-session /} $launch_logs $preparation $reset" ;;
+        reset) options="$help $selectors ${launch/--import-session /} --opencode-version $launch_logs $preparation $reset" ;;
         sync) options="$help $selectors $launch_logs $preparation --persisted --repair-interrupted --cpus --memory --pids-limit" ;;
         stop) options="$help $selectors $launch_logs" ;;
         repair) options="$help $selectors --private-home" ;;
@@ -169,7 +172,7 @@ _oc_box()
             (( positional == 0 )) && options+=' activity-timeline inline-timestamps'
             (( positional == 1 )) && options+=' on off' ;;
         list|distros|runtime-check) options=$help ;;
-        *) options="$commands $help $selectors $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --stable --devel --vault --tui --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
+        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --stable --devel --vault --tui --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
     esac
     if (( ! ended )); then
         _oc_box_words "$options"

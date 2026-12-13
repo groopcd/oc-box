@@ -646,6 +646,8 @@ def safe_config(data):
     result["podman_args"] = list(data.get("podman_args", []))
     if data.get("opencode_version"):
         result["opencode_version"] = data["opencode_version"]
+    if data.get("standalone") is True:
+        result["standalone"] = True
     if "swap" in data:
         result["swap"] = data["swap"]
     return result
@@ -1218,11 +1220,28 @@ def validate_manifest(box, value):
         or not all(isinstance(item, str) for item in config["podman_args"])
     ):
         raise BackupError("Invalid distro/private-home configuration in backup.")
+    if "standalone" in config and type(config["standalone"]) is not bool:
+        raise BackupError("Invalid standalone workspace configuration in backup.")
     if config.get("opencode_version") is not None:
         try:
-            box.opencode_compat.version(config["opencode_version"])
+            canonical = box.opencode_compat.version(config["opencode_version"])
         except (ValueError, TypeError, AttributeError) as exc:
             raise BackupError("Invalid archived OpenCode release identity.") from exc
+        if config.get("standalone") is True:
+            try:
+                exact = box.validate_standalone_version(config["opencode_version"])
+            except box.BoxError as exc:
+                raise BackupError(
+                    "Invalid archived OpenCode release identity for standalone workspace."
+                ) from exc
+            if config["opencode_version"] != exact:
+                raise BackupError(
+                    "Invalid archived OpenCode release identity for standalone workspace."
+                )
+    elif config.get("standalone") is True:
+        raise BackupError(
+            "Standalone backup manifest requires a valid canonical opencode_version."
+        )
     if (
         len(config["devices"]) > 128
         or len(config["podman_args"]) > 128
@@ -1424,6 +1443,7 @@ def _workspace_info_table(manifest, masked_options):
                 "created": int,
                 "ready": bool,
                 "opencode_version": str,
+                "standalone": bool,
             },
         ),
         "devices": _info_table_list(config["devices"]),
@@ -1487,9 +1507,12 @@ def inspect_backup(box, args, *, interaction=None):
             )
         if table:
             if __package__:
-                from .cli_table import fields
+                from .cli_table import cell, fields
             else:
-                from cli_table import fields
+                from cli_table import cell, fields
+            if not host_only and config.get("standalone") is True:
+                version = cell(_info_table_cell(config["opencode_version"]))
+                print(f"Mode: standalone (OpenCode {version})")
             print(fields(summary))
         else:
             print(json.dumps(summary, indent=2))
@@ -1918,6 +1941,8 @@ def _restore_workspace(
         }
         if config.get("opencode_version"):
             data["opencode_version"] = config["opencode_version"]
+        if config.get("standalone") is True:
+            data["standalone"] = True
         if "swap" in config:
             data["swap"] = config["swap"]
         stage_attempted = False
@@ -2147,7 +2172,18 @@ def _restore_workspace(
                 }
             )
         print(f"Restored stopped workspace {ident} at {destination}.")
+        if config.get("standalone") is True:
+            print(f"Mode: standalone (OpenCode {config['opencode_version']})")
         print(f"Resume with: oc-box --workspace {ident}")
+        if config.get("standalone") is True:
+            if manifest["kind"] == "portable":
+                print(
+                    f"First start will install pinned OpenCode {config['opencode_version']} inside the container without needing host OpenCode."
+                )
+            else:
+                print(
+                    "Standalone mode keeps OpenCode, configuration, auth, and history container-local without needing host OpenCode."
+                )
         if not host:
             print(
                 "The host vault was not restored/unlocked. Recreate required vault/env values before a selected-mode launch. Portable restores reinstall baseline/OS dependencies on their first normal start."

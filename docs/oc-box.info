@@ -49,6 +49,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
 2 Synopsis
 **********
 
+     oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
      oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
@@ -95,19 +96,23 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box COMMAND --help
 
 The command defaults to ‘start’.  For the shared launcher commands, such
-as ‘start’, ‘reset’, ‘stop’, ‘sync’ and ‘terminal’, options may appear
-before or after the command.  Put dedicated commands (‘addon’, ‘attach’,
-‘backup’, ‘backup-info’, ‘completion’, ‘doctor’, ‘logs’, ‘preferences’,
-‘restore’, ‘secrets’, ‘share’, ‘tui’ and ‘web’) first.  Run the launcher
-on the host as your regular user, without sudo.  It manages rootless
-Podman; container root is mapped to the unprivileged host user.
+as ‘create’, ‘start’, ‘reset’, ‘stop’, ‘sync’ and ‘terminal’, options
+may appear before or after the command.  Put dedicated commands
+(‘addon’, ‘attach’, ‘backup’, ‘backup-info’, ‘completion’, ‘doctor’,
+‘logs’, ‘preferences’, ‘restore’, ‘secrets’, ‘share’, ‘tui’ and ‘web’)
+first.  Run the launcher on the host as your regular user, without sudo.
+It manages rootless Podman; container root is mapped to the unprivileged
+host user.
 
+‘CREATE-OPTIONS’ cover container setup, initial model, native TUI
+features, and vault/history choices for a brand-new workspace.
 ‘START-OPTIONS’ cover session selection, model, container setup, native
 TUI features and credential delivery.  ‘RESET-OPTIONS’ use the
-corresponding reset options but do not import a host session.  See
-[start](#start) and [reset](#reset) for their effects, or ‘oc-box start
---help’ and ‘oc-box reset --help’ for the scoped flags.
-‘CREDENTIAL-OPTIONS’ are ‘--credential-mode’, ‘--env-secret’,
+corresponding reset options (plus ‘--opencode-version’ for standalone
+workspaces) but do not import a host session.  See [create](#create),
+[start](#start) and [reset](#reset) for their effects, or ‘oc-box create
+--help’, ‘oc-box start --help’ and ‘oc-box reset --help’ for the scoped
+flags.  ‘CREDENTIAL-OPTIONS’ are ‘--credential-mode’, ‘--env-secret’,
 ‘--vault-secret’ and ‘--clear-credentials’; see
 [credentials](#credentials).
 
@@ -322,20 +327,27 @@ os-release text.
      oc-box doctor --feature backup-info --json
      oc-box doctor --feature backup-info --table
 
-Feature selectors: ‘launch’, ‘private-output’, ‘maintenance’, ‘history’,
-‘backup’, ‘backup-info’, ‘restore’, ‘vault’, ‘github-upgrade’,
-‘bootstrap’, ‘storage’, ‘overlay’, ‘manuals’, and ‘docs-build’.  Without
-selectors all are reported, but exit status checks only core ‘launch’
-prerequisites.  With selectors, exit 0 means every selected feature's
-prerequisites are present; exit 1 means at least one is missing or
-incompatible.  JSON schema version 1 includes scope, detected distro,
-feature availability, dependency details, missing providers, package
-names, installation commands, and notes.  Missing optional features
-never disable unrelated commands.  ‘--table’ shows feature readiness,
-missing prerequisites and package guidance in columns, without changing
-the checks or exit status.  Feature commands check their prerequisites
-before secret prompts or destructive workspace changes and include
-OS-specific fixes.
+Feature selectors: ‘launch’, ‘launch-standalone’, ‘private-output’,
+‘maintenance’, ‘history’, ‘backup’, ‘backup-info’, ‘restore’, ‘vault’,
+‘github-upgrade’, ‘bootstrap’, ‘storage’, ‘overlay’, ‘manuals’, and
+‘docs-build’.  Without selectors all are reported, but exit status
+checks only core ‘launch’ prerequisites.  With selectors, exit 0 means
+every selected feature's prerequisites are present; exit 1 means at
+least one is missing or incompatible.  JSON schema version 1 includes
+scope, detected distro, feature availability, dependency details,
+missing providers, package names, installation commands, and notes.
+Missing optional features never disable unrelated commands.  ‘--table’
+shows feature readiness, missing prerequisites and package guidance in
+columns, without changing the checks or exit status.  Feature commands
+check their prerequisites before secret prompts or destructive workspace
+changes and include OS-specific fixes.
+
+‘launch-standalone’ checks the rootless Podman workspace creation
+prerequisites (‘linux’, ‘python’, ‘podman’, ‘newuidmap’, ‘newgidmap’,
+‘pasta’, ‘catatonit’, ‘conmon’, and ‘oci-runtime’) without requiring a
+host OpenCode binary.  Use ‘oc-box doctor --feature launch-standalone’
+on hosts where OpenCode runs only inside standalone workspaces created
+with ‘oc-box create --standalone’.
 
 This checks installed prerequisites, not full runtime certification.
 Podman still checks rootless mode, subordinate IDs, controller
@@ -374,7 +386,57 @@ The console prints one result line; ‘oc-box logs --tail’ shows the
 staging, offline probe, and cleanup outcomes and timings.  Raw native
 and installer output is not saved.
 
-4.5 start
+4.5 create
+==========
+
+Create and register a new workspace for an unregistered project
+directory (defaulting to the current directory unless ‘--project PATH’
+is given), then launch OpenCode unless ‘--no-start’ is passed.  ‘create’
+refuses an already registered workspace and rejects ‘--workspace’,
+‘--resume’, and ‘--import-session’.
+
+Without ‘--standalone’, ‘create’ prepares a standard host-linked
+workspace matching the installed host OpenCode version.  Pass
+‘--standalone’ to create a self-contained workspace that does **not**
+require OpenCode to be installed on the host:
+
+   • OpenCode is installed inside the container at the pinned canonical
+     1.x or 2.x release specified by ‘--opencode-version VERSION’ (for
+     example ‘2.5.1’).  When ‘--opencode-version’ is omitted, oc-box
+     queries npm anonymously for the latest stable OpenCode 2.x release
+     and pins that version in the workspace metadata.
+   • Conversations, OpenCode configuration, and provider authentication
+     stay strictly inside the container's private home volume.  Host
+     OpenCode config and auth are not copied automatically, and
+     conversation history is never mirrored to the host OpenCode
+     database (so ‘sync’ and ‘--import-session’ do not apply, and the
+     right-sidebar live sync indicator reports ‘Local only’).
+   • Credential forwarding defaults to mode ‘none’: no host environment
+     tokens or vault entries are forwarded (only non-secret
+     ‘COLORTERM’/‘LANG’ and container runtime settings pass through),
+     and the host vault is not unlocked unless you explicitly change the
+     policy later with ‘oc-box credentials’.
+   • Pass ‘--seed-config’ with ‘--standalone’ to make a one-time initial
+     copy of host ‘~/.config/opencode’ into the private container home
+     during creation; later launches do not re-sync host configuration
+     automatically.
+   • Pass ‘--no-start’ to create and prepare the container and leave it
+     stopped without opening the OpenCode TUI.
+   • To change a standalone workspace's pinned OpenCode release later,
+     stop it and run ‘oc-box reset --project PATH --opencode-version
+     VERSION’.
+   • Because standalone conversations, config, and auth are not mirrored
+     to host OpenCode, ‘oc-box purge’ permanently removes them along
+     with the container's private volume (while retaining host project
+     files unless ‘--all’ is given).  Create an encrypted archive with
+     ‘oc-box backup’ first if you need to keep them.
+
+     mkdir -p ~/devel/demo
+     oc-box create --project ~/devel/demo --standalone
+     oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
+     oc-box create --project ~/devel/demo --standalone --no-start
+
+4.6 start
 =========
 
 Create or resume an environment.  This is the default when no command is
@@ -653,7 +715,7 @@ future workspace TUI clients, or ‘--no-host-clipboard’ to disable it.
 Only that shortcut reads the clipboard; enabling the preference or
 starting a client does not read it.
 
-4.6 preferences
+4.7 preferences
 ===============
 
 Read or change host-only UI preferences for an **existing registered
@@ -732,7 +794,7 @@ archived authority: backup/restore into a fresh workspace does not
 reactivate these host preferences.  The new workspace uses the defaults
 above until explicitly changed.
 
-4.7 stop
+4.8 stop
 ========
 
 Stop a registered container without deleting the project, container OS,
@@ -756,7 +818,7 @@ stop behavior is unchanged.
 
      oc-box stop --project ~/devel/demo
 
-4.8 share
+4.9 share
 =========
 
 **Experimental, V2 only:** temporarily give a running workspace live
@@ -825,8 +887,8 @@ configuration.  It is not a promise of compatibility with every V2
 version or an accepted live host pass; see the focused validation
 requirements in ‘docs/testing.md’.
 
-4.9 attach
-==========
+4.10 attach
+===========
 
 **Experimental, host-only, OpenCode V2:** disclose one host image to an
 explicitly selected native session in an already running workspace.
@@ -926,7 +988,7 @@ These experimental workflows have separate validation requirements in
 ‘docs/testing.md’; earlier ‘share’ host acceptance does not accept this
 attachment feature.
 
-4.10 sync
+4.11 sync
 =========
 
 Ordinary ‘sync’ refreshes host conversation archives without opening the
@@ -1070,7 +1132,7 @@ terminals; use encrypted workspace backup for full private state.
      oc-box sync --workspace WORKSPACE_ID
      oc-box sync --persisted --project ~/devel/demo
 
-4.11 Guided repair of an interrupted subagent
+4.12 Guided repair of an interrupted subagent
 =============================================
 
 Run ‘oc-box sync --repair-interrupted’ from an interactive host terminal
@@ -1167,7 +1229,7 @@ normal owner exit handles archival.  The guide shows a command for one
 ordinary ‘oc-box sync’ if exit-time sync does not finish.  Run it only
 after the owner has exited.
 
-4.12 web — Studio browser interface
+4.13 web — Studio browser interface
 ===================================
 
 ‘oc-box web’ opens **oc-box Studio** for a workspace.  If the
@@ -1565,7 +1627,7 @@ strategy](testing.md#reviewed-focused-recovery-host-acceptance).
 attached web client rejects it and never changes the owner's credential
 snapshot.
 
-4.13 tui — experimental workspace manager
+4.14 tui — experimental workspace manager
 =========================================
 
 Open the optional Textual workspace dashboard, separate from the native
@@ -1980,7 +2042,7 @@ disable search.  See ‘docs/tui.md’ for design, installation and safety
 boundaries.  Demo/headless/native offline checks are not host
 acceptance.
 
-4.14 terminal
+4.15 terminal
 =============
 
 On V2, the default connects to the active session's native persistent
@@ -2065,7 +2127,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.15 reset
+4.16 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -2090,9 +2152,16 @@ rebuild, or vault unlock.  If the engine cannot prove the stopped
 settings, the command refuses.  After an interrupted update, the same
 options verify the exact stopped container and complete a pending
 registry write only if all limits match the intended result.  They do
-not dispatch the update again.  | | **Recreate and launch** | Plain
-‘reset’ (including selector-only reset) keeps its rebuild behavior.
-Changed distro, device, and additional Podman create options require
+not dispatch the update again.  | | **Update standalone OpenCode
+version** | For a standalone workspace only, ‘--opencode-version
+VERSION’ verifies that the container is **stopped** and updates the
+pinned canonical 1.x or 2.x release in workspace metadata without
+rebuilding the container OS. The next launch installs and activates that
+release inside the container.  Change it separately from other reset
+options unless ‘--recreate’ is also passed.  Refused on ordinary
+host-linked workspaces.  | | **Recreate and launch** | Plain ‘reset’
+(including selector-only reset) keeps its rebuild behavior.  Changed
+distro, device, and additional Podman create options require
 ‘--recreate’.  Use that flag when you deliberately want to rebuild while
 changing other settings.  |
 
@@ -2112,6 +2181,7 @@ changes delivery for that launch only.  Guarded workspaces retain their
 existing reset refusals.
 
      oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
+     oc-box reset --project ~/devel/demo --opencode-version 2.5.1
      oc-box reset --project ~/devel/demo --plan --distro ubuntu
      oc-box reset --project ~/devel/demo --recreate --distro ubuntu
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
@@ -2143,7 +2213,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.16 repair
+4.17 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -2199,7 +2269,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.17 purge
+4.18 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -2212,7 +2282,13 @@ Default purge retains project files and host archive conversations.  It
 attempts a final history sync while the project and container exist.  If
 that sync fails, the private volume is retained for recovery.  If the
 project was already deleted, there is no final sync; the last host
-archives remain.
+archives remain.  For a **standalone** workspace, conversations,
+configuration, and authentication live only in the container's private
+home volume and are not mirrored to host OpenCode: purge skips host
+history sync and permanently deletes that container-local state while
+retaining host project files (unless ‘--all’ is given).  Back up a
+standalone workspace with ‘oc-box backup’ before purging it if you want
+to preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its
 verified archive JSON files and minimal workspace/project provenance
@@ -2379,7 +2455,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.18 list
+4.19 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -2406,7 +2482,7 @@ machine-readable output.
 
      oc-box list
 
-4.19 distros
+4.20 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -2417,7 +2493,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.20 status
+4.21 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -2436,7 +2512,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.21 logs
+4.22 logs
 =========
 
 Read the [oc-box activity
@@ -2526,7 +2602,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.22 upgrade
+4.23 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -2664,7 +2740,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.23 uninstall
+4.24 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -2707,7 +2783,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.24 secrets
+4.25 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -2878,19 +2954,21 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.25 credentials
+4.26 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
-workspace.  Accepted modes are ‘env’, ‘selected’, and ‘vault’.  Without
-an explicit saved policy, V1 defaults to legacy ‘env’; V2 defaults to
+workspace.  Accepted modes are ‘none’, ‘env’, ‘selected’, and ‘vault’.
+Without an explicit saved policy, standalone workspaces default to
+‘none’, V1 defaults to legacy ‘env’, and host-linked V2 defaults to
 global vault-first, including existing workspaces that have no policy.
-Existing explicit env/selected policies remain intentional overrides; an
-upgrade does not replace them.  With no selection options, print mode
-and selected names without unlocking the vault, revealing values,
-starting a container, or refreshing config/auth.
+Existing explicit policies remain intentional overrides; an upgrade does
+not replace them.  With no selection options, print mode and selected
+names without unlocking the vault, revealing values, starting a
+container, or refreshing config/auth.
 
      oc-box credentials --project ~/devel/demo
+     oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
      oc-box credentials --workspace WORKSPACE_ID --credential-mode selected \
        --env-secret GITHUB_TOKEN --vault-secret PERSONAL_GITHUB_TOKEN
 
@@ -2903,6 +2981,14 @@ environment normally once to register it, exit, then configure
 first V2 launch without this command.  Use only selectors and credential
 options; session, device, resource, deletion, or update options are
 refused.
+
+In ‘none’ mode (the default for standalone workspaces), oc-box forwards
+no host environment credentials or vault entries and never unlocks the
+host vault; only non-secret terminal display preferences (‘COLORTERM’,
+‘LANG’) and fixed container runtime settings pass through.  Like ‘vault’
+mode, ‘none’ mode refuses nonempty per-name ‘--env-secret’ or
+‘--vault-secret’ selections; pass ‘--clear-credentials’ when switching
+from named selections.
 
 In ‘vault’ mode on V2, all current global encrypted entries are selected
 dynamically each time a new owner starts.  No automatic list of names is
@@ -2971,7 +3057,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.26 backup
+4.27 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -3053,7 +3139,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.27 Include host settings for migration
+4.28 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -3092,7 +3178,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.28 backup-info
+4.29 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -3109,7 +3195,10 @@ may contain private paths/session names.  Host-only inspection reports
 the archive type and version, not filenames from the host profile,
 setting values, or credential records.  Use ‘--table’ for a bounded
 field/value view of supported archive metadata.  It omits raw Podman
-values and unknown manifest fields.
+values and unknown manifest fields.  For a standalone workspace archive,
+JSON includes ‘configuration.standalone: true’ and the pinned
+‘configuration.opencode_version’, and ‘--table’ prints ‘Mode: standalone
+(OpenCode VERSION)’ above the metadata table.
 
      oc-box backup-info /backup/demo.ocbox
      oc-box backup-info /backup/demo.ocbox --table
@@ -3122,7 +3211,7 @@ authentication chunk.  Wrong keys, corruption, missing/extra components,
 unsupported versions, or unsafe outer envelope paths are rejected before
 restore activation.
 
-4.29 restore
+4.30 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -3174,8 +3263,14 @@ workspace uses fresh namespaced archive IDs and the new host project.
 Old host archive associations are not reused/deleted.
 
 Normal startup still copies the current host config/auth and checks the
-exact host OpenCode version.  The archive's device/extra Podman settings
-are recorded as requirements but **not automatically activated**.  The
+exact host OpenCode version for standard workspaces.  Standalone
+workspace archives preserve ‘standalone: true’ and their pinned
+‘opencode_version’ on restore without requiring host OpenCode: on a full
+standalone restore the container OS and private home are restored
+directly; on a portable standalone restore the first normal start
+installs the pinned OpenCode release inside the container without
+needing host OpenCode.  The archive's device/extra Podman settings are
+recorded as requirements but **not automatically activated**.  The
 restored image's environment and declared volumes are cleared, image
 healthchecks are disabled, and a fixed entrypoint is used; backup image
 hooks, startup commands, external mounts, and host device settings are
@@ -3223,7 +3318,7 @@ incomplete restores), and retry to a new destination.  Orphan staging
 directories may need manual host removal after inspection; the launcher
 never deletes a caller-supplied tree on marker alone.
 
-4.30 Restore host settings on a new machine
+4.31 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -3540,11 +3635,11 @@ or ‘--path’.
 5.25 -journald
 ==============
 
-For ‘start’ (including when the command is omitted), ‘reset’, ‘stop’,
-‘sync’, ‘terminal’ and ordinary ‘web’, enable best-effort system journal
-mirroring for this invocation, overriding the saved ‘logs.journald’
-choice.  The private journal remains primary.  Do not combine with
-‘--no-journald’.
+For ‘create’, ‘start’ (including when the command is omitted), ‘reset’,
+‘stop’, ‘sync’, ‘terminal’ and ordinary ‘web’, enable best-effort system
+journal mirroring for this invocation, overriding the saved
+‘logs.journald’ choice.  The private journal remains primary.  Do not
+combine with ‘--no-journald’.
 
 For ‘logs’, read this user's mirrored activity events from the local
 system journal instead of the private file.  Requires a usable local
@@ -3562,36 +3657,37 @@ apply to ‘logs’.
 5.27 -log-dir PATH
 ==================
 
-Override the saved ‘logs.directory’ for this invocation of ‘start’
-(including when the command is omitted), ‘reset’, ‘stop’, ‘sync’,
-‘terminal’, ordinary ‘web’ or private ‘logs’.  ‘PATH’ is a directory,
-not a logfile.  It must be absolute after ‘~’ expansion and cannot be
-‘/’ or include a ‘..’ path component.  An append may create the
-directory privately; a read, including ‘logs --path’, never does.  Old
-logs are not moved or deleted.  Do not combine with ‘logs --journald’.
+Override the saved ‘logs.directory’ for this invocation of ‘create’,
+‘start’ (including when the command is omitted), ‘reset’, ‘stop’,
+‘sync’, ‘terminal’, ordinary ‘web’ or private ‘logs’.  ‘PATH’ is a
+directory, not a logfile.  It must be absolute after ‘~’ expansion and
+cannot be ‘/’ or include a ‘..’ path component.  An append may create
+the directory privately; a read, including ‘logs --path’, never does.
+Old logs are not moved or deleted.  Do not combine with ‘logs
+--journald’.
 
 5.28 -lifecycle-diagnostics
 ===========================
 
 Show expanded launcher stage messages and fixed-category diagnostics for
-this invocation of ‘start’ (including when the command is omitted),
-‘reset’, ‘stop’, ‘sync’, ‘terminal’ or ordinary ‘web’.  Quiet output is
-the default and there is no saved diagnostic setting.  This option does
-not change native OpenCode output, journaling or lifecycle results.  See
-[Launcher diagnostics](#launcher-diagnostics).
+this invocation of ‘create’, ‘start’ (including when the command is
+omitted), ‘reset’, ‘stop’, ‘sync’, ‘terminal’ or ordinary ‘web’.  Quiet
+output is the default and there is no saved diagnostic setting.  This
+option does not change native OpenCode output, journaling or lifecycle
+results.  See [Launcher diagnostics](#launcher-diagnostics).
 
 5.29 -capture-preparation
 =========================
 
-For ‘start’ (including when omitted), ‘reset’, ‘sync’ and ordinary
-‘web’, save extra structured diagnostics from the preparation tasks that
-run during this invocation.  ‘sync --repair-interrupted’ does not accept
-this option.  Capture is off by default.  It records allowlisted npm
-error codes from selected quiet npm installers and explicit results from
-instrumented native preparation checks.  Unrecognized npm lines can
-contribute to aggregate omission counts.  The detail journal stores
-structured fields rather than raw output or redacted copies of installer
-lines.
+For ‘create’, ‘start’ (including when omitted), ‘reset’, ‘sync’ and
+ordinary ‘web’, save extra structured diagnostics from the preparation
+tasks that run during this invocation.  ‘sync --repair-interrupted’ does
+not accept this option.  Capture is off by default.  It records
+allowlisted npm error codes from selected quiet npm installers and
+explicit results from instrumented native preparation checks.
+Unrecognized npm lines can contribute to aggregate omission counts.  The
+detail journal stores structured fields rather than raw output or
+redacted copies of installer lines.
 
 Bare ‘--verbose’ and ‘--verbose=ALL’ keep the original live installer
 streams on the console.  With ‘--capture-preparation’, the launcher
@@ -3603,7 +3699,7 @@ preparation.  Read retained details with ‘oc-box logs --tail --details’.
 5.30 -verbose[=LEVEL]
 =====================
 
-For ‘start’ (including when omitted), ‘reset’, ‘stop’, ‘sync’,
+For ‘create’, ‘start’ (including when omitted), ‘reset’, ‘stop’, ‘sync’,
 ‘terminal’ and ordinary ‘web’, emit validated activity diagnostics on
 stderr at the selected minimum severity: ‘debug’, ‘info’, ‘warn’, or
 ‘error’.  Levels are case-insensitive.  Activity diagnostics are
@@ -3683,7 +3779,46 @@ host packages or snapshot date.  Changing an existing workspace requires
      oc-box --project ~/devel/demo --distro tumbleweed
      oc-box reset --project ~/devel/demo --recreate --distro debian
 
-5.35 -check
+5.35 -standalone
+================
+
+With ‘create’ only, create an isolated standalone workspace whose
+OpenCode binary, configuration, provider authentication, and session
+database stay strictly inside the container's private home volume.  No
+host OpenCode installation is required, host history mirroring is
+disabled, and credential forwarding defaults to mode ‘none’.
+Incompatible with ‘--runtime-guard’, ‘--runtime-slots’,
+‘--live-history-sync’, and ‘--no-live-history-sync’.  See
+[create](#create).
+
+5.36 -opencode-version VERSION
+==============================
+
+With ‘create --standalone’, pin an exact canonical OpenCode 1.x or 2.x
+release (such as ‘2.5.1’ or ‘1.19.5’) instead of resolving the latest
+stable 2.x release from npm.  With ‘reset’ on a **stopped standalone
+workspace**, update the saved pinned OpenCode release without rebuilding
+the container OS; the next launch installs and activates that release
+inside the container.  Refused on non-standalone workspaces.
+
+     oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1
+     oc-box reset --project ~/devel/demo --opencode-version 2.5.1
+
+5.37 -seed-config
+=================
+
+With ‘create --standalone’ only, make a one-time initial copy of host
+‘~/.config/opencode’ into the new standalone container's private home
+during creation.  Later launches do not re-sync host configuration
+automatically.
+
+5.38 -no-start
+==============
+
+With ‘create’ only, register and initialize the workspace and container,
+then leave the container stopped instead of launching OpenCode.
+
+5.39 -check
 ===========
 
 With ‘upgrade’, preview the saved or explicitly selected published
@@ -3695,7 +3830,7 @@ requested extras return nonzero.  Cannot be combined with
 ‘--auto-update’, ‘--force’, workspace selectors or other commands.
 Example: ‘oc-box upgrade --devel --tui --check’.
 
-5.36 -force
+5.40 -force
 ===========
 
 With ‘upgrade’, reinstall the selected published release even when
@@ -3705,7 +3840,7 @@ not permit an implicit downgrade or change workspace state.  Cannot be
 combined with ‘--check’ or ‘--auto-update’.  Example: ‘oc-box upgrade
 --force’.
 
-5.37 -rollback
+5.41 -rollback
 ==============
 
 With ‘upgrade’ (active GitHub installations only), switch the launcher,
@@ -3723,7 +3858,7 @@ should pin or reinstall an earlier version through ‘pipx’, ‘uv tool’, or
 ‘pip’ instead.  Example: ‘oc-box upgrade --rollback --check’ or ‘oc-box
 upgrade --rollback’.
 
-5.38 -stable
+5.42 -stable
 ============
 
 With ‘upgrade’, select and remember the stable channel after a
@@ -3732,7 +3867,7 @@ exclusive with ‘--devel’; cannot be combined with ‘--auto-update’ or
 workspace actions.  An explicit downgrade replaces launcher files, not
 workspace/session state.  Example: ‘oc-box upgrade --stable’.
 
-5.39 -devel
+5.43 -devel
 ===========
 
 With ‘upgrade’, select and remember published development prereleases
@@ -3742,7 +3877,7 @@ Mutually exclusive with ‘--stable’; cannot be combined with
 experimental; selection is not stable acceptance.  Example: ‘oc-box
 upgrade --devel’.
 
-5.40 -vault
+5.44 -vault
 ===========
 
 With ‘upgrade’ only, add optional vault/cryptography dependencies
@@ -3756,7 +3891,7 @@ release supporting this flag and a published target supporting the
 extra.  Cannot be combined with ‘--auto-update’ or workspace actions.
 Example: ‘oc-box upgrade --devel --vault’.
 
-5.41 -tui
+5.45 -tui
 =========
 
 With ‘upgrade’ only, add optional dashboard dependencies through the
@@ -3770,7 +3905,7 @@ or a workspace.  Requires a launcher release supporting this flag and a
 published supporting target.  Cannot be combined with ‘--auto-update’ or
 workspace actions.  Example: ‘oc-box upgrade --devel --vault --tui’.
 
-5.42 -auto-update on|off
+5.46 -auto-update on|off
 ========================
 
 With ‘upgrade’, persistently enable or disable automatic updates before
@@ -3782,7 +3917,7 @@ Cannot be combined with ‘--check’, ‘--stable’, ‘--devel’, ‘--vault
 ‘--tui’ or workspace actions.  Example: ‘oc-box upgrade --auto-update
 on’.
 
-5.43 -new
+5.47 -new
 =========
 
 Select a new root conversation.  ‘start’ keeps the existing environment;
@@ -3791,7 +3926,7 @@ client cannot use this option against an existing V2 owner.  Mutually
 exclusive with ‘--resume’ and ‘--import-session’.  Example: ‘oc-box
 --project ~/devel/demo --new’.
 
-5.44 -resume
+5.48 -resume
 ============
 
 Require a registered workspace and select its recorded eligible root
@@ -3800,7 +3935,7 @@ If no eligible root exists, OpenCode can start a new conversation.  Use
 with start/reset.  Mutually exclusive with ‘--new’ and
 ‘--import-session’.  Example: ‘oc-box --project ~/devel/demo --resume’.
 
-5.45 -import-session SESSION_ID
+5.49 -import-session SESSION_ID
 ===============================
 
 Copy a host conversation from the selected project into the private
@@ -3814,7 +3949,7 @@ project; the original registry and saved archive verify its project.
 
      oc-box --project ~/devel/demo --import-session ses_HOST_SESSION_ID
 
-5.46 -model PROVIDER/MODEL
+5.50 -model PROVIDER/MODEL
 ==========================
 
 Select a model for the native launch.  On V2 this can set the model on
@@ -3824,7 +3959,7 @@ on an existing V2 owner.
 
      oc-box --project ~/devel/demo --model github-copilot/gpt-6.1-sol
 
-5.47 -image-preview
+5.51 -image-preview
 ===================
 
 V2-only, for an **owning** start (the default command) or reset TUI
@@ -3875,7 +4010,7 @@ is saved in host workspace preferences; no CLI snapshot is kept there.
      oc-box --project ~/devel/demo --image-preview
      oc-box reset --project ~/devel/demo --image-preview
 
-5.48 -no-image-preview
+5.52 -no-image-preview
 ======================
 
 Skip the launcher image-preview override for this owning TUI
@@ -3883,7 +4018,7 @@ start/reset, even when the workspace preference requests it.  It does
 not force image previews off in native OpenCode's own ‘cli.json’ or
 change the workspace preference.
 
-5.49 -host-file-open
+5.53 -host-file-open
 ====================
 
 Request Ctrl-click host file opening for this native ‘start’ (including
@@ -3894,14 +4029,14 @@ native OpenCode 2.x under direct Konsole or Yakuake and is incompatible
 with custom Podman arguments.  If actual mount or desktop admission
 later fails, host opening stays off.
 
-5.50 -no-host-file-open
+5.54 -no-host-file-open
 =======================
 
 Disable Ctrl-click host file opening for this native ‘start’ or ‘reset’
 TUI client, even if the workspace preference or installation default is
 on.  Neither flag is saved or changes another client.
 
-5.51 -startup-logo ascii|graphics
+5.55 -startup-logo ascii|graphics
 =================================
 
 For ‘preferences’ only.  Save the inline badge for launcher progress and
@@ -3921,7 +4056,7 @@ checkout, ‘python3 tools/demo_startup_logo.py ascii’ and ‘python3
 tools/demo_startup_logo.py graphics’ preview the badge with synthetic
 output, without launching a workspace or saving preferences.
 
-5.52 Experimental Ctrl-click host file opening
+5.56 Experimental Ctrl-click host file opening
 ==============================================
 
 With no saved workspace choice, the current development-channel GitHub
@@ -4009,7 +4144,7 @@ cannot use the feature.  Leave terminal hyperlink handlers at their
 normal settings; this feature does not use them.  It is not available in
 web, V1, plain host OpenCode, or the maintenance/session terminals.
 
-5.53 -host-drop
+5.57 -host-drop
 ===============
 
 Experimental and **enabled by default per workspace** for supported
@@ -4119,7 +4254,7 @@ guarantee, nor a new live-host acceptance result.  See ‘SECURITY.md’ and
      oc-box --project ~/devel/demo --no-host-drop
      oc-box preferences --project ~/devel/demo --host-drop off
 
-5.54 -no-host-drop
+5.58 -no-host-drop
 ==================
 
 Save host importing disabled for future workspace TUI clients and open
@@ -4128,7 +4263,7 @@ neither flag live-toggles existing clients.  To change only the
 preference without opening a TUI, use ‘oc-box preferences --host-drop
 off’.
 
-5.55 -host-clipboard
+5.59 -host-clipboard
 ====================
 
 Experimental, **off by default, with a saved per-workspace host
@@ -4309,7 +4444,7 @@ See the short [host test guide](host-clipboard-testing.md).  Focused
 mocked tests are not acceptance of KDE/Wayland/X11 behavior or native
 image composition.
 
-5.56 -no-host-clipboard
+5.60 -no-host-clipboard
 =======================
 
 Save clipboard importing disabled for future workspace TUI clients and
@@ -4319,7 +4454,7 @@ changes the independent host-drop preference.  A saved strict symlink
 choice is retained.  To change only policy, use ‘oc-box preferences
 --host-clipboard off’.
 
-5.57 -host-clipboard-symlinks
+5.61 -host-clipboard-symlinks
 =============================
 
 Save ordinary symlink following for clipboard file imports for this and
@@ -4329,7 +4464,7 @@ preference: a saved enable is enough, or combine with
 ‘--host-clipboard’.  Accepted only on ‘start’ or ‘reset’, and mutually
 exclusive with ‘--no-host-clipboard-symlinks’.
 
-5.58 -no-host-clipboard-symlinks
+5.62 -no-host-clipboard-symlinks
 ================================
 
 Save strict no-symlink clipboard sources for this and future workspace
@@ -4348,30 +4483,36 @@ is off.
      oc-box --project ~/devel/demo
      oc-box preferences --project ~/devel/demo --host-clipboard-symlinks on
 
-5.59 -credential-mode env|selected|vault
-========================================
+5.63 -credential-mode none|env|selected|vault
+=============================================
 
 With ‘credentials’, save an explicit forwarding mode for that workspace.
-‘env’ retains legacy suffix/pass_env forwarding, optionally supplemented
-with selected vault names.  ‘selected’ forwards only configured
-credential names, plus fixed runtime/nonsecret routing settings.
-‘vault’ uses all current global entries on each new V2 owner, not a
-frozen name list; nonempty per-name selections are refused.  Without a
-saved policy, V1 defaults to env and V2 to global vault-first.  Explicit
-env/selected policies remain overrides.  V1 with saved vault mode uses
-legacy env forwarding without all-global unlock.  Changes apply on the
-next owner, not to an active client.  To replace an existing selection:
+‘none’ is the default for standalone workspaces and forwards no host
+environment credentials or vault entries (keeping only non-secret
+‘COLORTERM’/‘LANG’ and container runtime settings) without unlocking the
+vault; nonempty per-name selections are refused.  ‘env’ retains legacy
+suffix/pass_env forwarding, optionally supplemented with selected vault
+names.  ‘selected’ forwards only configured credential names, plus fixed
+runtime/nonsecret routing settings.  ‘vault’ uses all current global
+entries on each new V2 owner, not a frozen name list; nonempty per-name
+selections are refused.  Without a saved policy, standalone workspaces
+default to ‘none’, V1 defaults to ‘env’, and host-linked V2 defaults to
+global vault-first.  Explicit policies remain overrides.  V1 with saved
+vault mode uses legacy env forwarding without all-global unlock.
+Changes apply on the next owner, not to an active client.  To replace an
+existing selection:
 
+     oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
      oc-box credentials --project ~/devel/demo --credential-mode vault --clear-credentials
 
-5.60 -send-only
+5.64 -send-only
 ===============
 
 Web only.  Open Studio with text Send enabled while keeping composer
 setters, terminals, and manager write panels disabled.  Mutually
 exclusive with ‘--read-only’.
 
-5.61 -runtime-guard
+5.65 -runtime-guard
 ===================
 
 Enroll an existing stopped standard OpenCode 2.x workspace on an owning
@@ -4382,7 +4523,7 @@ admission; there is no switch to delete the version fence.  This option
 is not a request for rollback, and does not apply to attach-only clients
 or ‘reset’.
 
-5.62 -runtime-slots
+5.66 -runtime-slots
 ===================
 
 Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
@@ -4406,7 +4547,7 @@ existing standard workspaces without a slot volume.
 
      oc-box start --project ~/devel/demo --runtime-slots
 
-5.63 -convert-legacy-container
+5.67 -convert-legacy-container
 ==============================
 
 Owning ‘start’ only.  Explicitly approve the one-time stopped legacy
@@ -4415,7 +4556,7 @@ interrupted replacement.  Preserve the existing project, private home
 and installed OS. Normal guarded runtime checks still apply.  The flag
 is not an environment or workspace preference.
 
-5.64 -rebuild-legacy-container
+5.68 -rebuild-legacy-container
 ==============================
 
 Owning ‘start’ only.  After a confirmed OS snapshot failure, approve
@@ -4424,7 +4565,7 @@ conversation volume.  This discards changes to the old writable OS layer
 and reinstalls baseline tools.  It is mutually exclusive with
 ‘--convert-legacy-container’.
 
-5.65 -no-vault
+5.69 -no-vault
 ==============
 
 V2-only, for one **owning** start (including ‘--import-session’), reset,
@@ -4443,7 +4584,7 @@ processes.
      oc-box reset --project ~/devel/demo --no-vault
      oc-box web --project ~/devel/demo --no-vault --no-open
 
-5.66 -live-history-sync
+5.70 -live-history-sync
 =======================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -4467,7 +4608,7 @@ backup/restore.
      oc-box start --project ~/devel/demo --live-history-sync
      oc-box web --project ~/devel/demo --live-history-sync --no-open
 
-5.67 -no-live-history-sync
+5.71 -no-live-history-sync
 ==========================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -4487,7 +4628,7 @@ launching a workspace, use ‘oc-box preferences --live-history-sync off’.
      oc-box reset --project ~/devel/demo --no-live-history-sync
      oc-box web --project ~/devel/demo --no-live-history-sync --no-open
 
-5.68 -live-history-sync-sidebar
+5.72 -live-history-sync-sidebar
 ===============================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -4512,7 +4653,7 @@ or informational commands reject both startup flags.
      oc-box preferences --project ~/devel/demo --live-history-sync-sidebar on
      oc-box start --project ~/devel/demo --live-history-sync-sidebar
 
-5.69 -no-live-history-sync-sidebar
+5.73 -no-live-history-sync-sidebar
 ==================================
 
 V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
@@ -4529,7 +4670,7 @@ preferences --live-history-sync-sidebar off’.
      oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
      oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
-5.70 -features-sidebar
+5.74 -features-sidebar
 ======================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -4548,7 +4689,7 @@ startup flags.
      oc-box preferences --project ~/devel/demo --features-sidebar on
      oc-box start --project ~/devel/demo --features-sidebar
 
-5.71 -no-features-sidebar
+5.75 -no-features-sidebar
 =========================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -4562,7 +4703,7 @@ launching a workspace, use ‘oc-box preferences --features-sidebar off’.
      oc-box start --project ~/devel/demo --no-features-sidebar
      oc-box reset --project ~/devel/demo --no-features-sidebar
 
-5.72 -env-secret NAME
+5.76 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -4575,7 +4716,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.73 -vault-secret NAME
+5.77 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -4587,7 +4728,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.74 -clear-credentials
+5.78 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -4599,7 +4740,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.75 -output FILE
+5.79 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -4609,7 +4750,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.76 -portable
+5.80 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -4620,7 +4761,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.77 -recipient AGE_KEY
+5.81 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -4631,7 +4772,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.78 -host
+5.82 -host
 ==========
 
 For ‘backup’, include the [host migration
@@ -4642,14 +4783,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.79 -opencode-auth-export FILE
+5.83 -opencode-auth-export FILE
 ===============================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.80 -include-opencode
+5.84 -include-opencode
 ======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -4657,7 +4798,7 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.81 -identity FILE
+5.85 -identity FILE
 ===================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
@@ -4668,7 +4809,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.82 -persisted
+5.86 -persisted
 ===============
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -4678,7 +4819,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.83 -repair-interrupted
+5.87 -repair-interrupted
 ========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
@@ -4694,7 +4835,7 @@ PATH’ or ‘--workspace ID’ may accompany the option; it cannot be
 combined with ‘--persisted’ or other sync options.  See [Guided repair
 of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.84 -plan
+5.88 -plan
 ==========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -4702,7 +4843,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.85 -recreate
+5.89 -recreate
 ==============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -4711,7 +4852,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.86 -cpus NUMBER
+5.90 -cpus NUMBER
 =================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -4723,7 +4864,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.87 -memory SIZE
+5.91 -memory SIZE
 =================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -4737,7 +4878,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.88 -pids-limit NUMBER
+5.92 -pids-limit NUMBER
 =======================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -4747,7 +4888,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.89 -swap SIZE
+5.93 -swap SIZE
 ===============
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -4756,7 +4897,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.90 -auto-pids-max N|off
+5.94 -auto-pids-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -4765,21 +4906,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.91 -auto-cpus-max N|off
+5.95 -auto-cpus-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.92 -auto-memory-max SIZE|off
+5.96 -auto-memory-max SIZE|off
 ==============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.93 -auto-swap-max SIZE|off
+5.97 -auto-swap-max SIZE|off
 ============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -4787,7 +4928,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.94 -device MAPPING
+5.98 -device MAPPING
 ====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -4801,7 +4942,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.95 -podman-arg=-OPTION[=VALUE]
+5.99 -podman-arg=-OPTION[=VALUE]
 ================================
 
 Append one literal long-option token to the Podman create command before
@@ -4828,8 +4969,8 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.96 -clear-devices
-===================
+5.100 -clear-devices
+====================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
 command.  Use with ‘reset --recreate’ for an existing container.  It
@@ -4839,8 +4980,8 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.97 -clear-podman-args
-=======================
+5.101 -clear-podman-args
+========================
 
 Clear saved additional Podman options before appending replacements.
 Use with ‘reset --recreate’ for an existing container.  It leaves the
@@ -4849,8 +4990,8 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.98 -delete-sessions
-=====================
+5.102 -delete-sessions
+======================
 
 Purge-only.  Delete recorded host archive session copies as well as
 environment resources.  Project files remain unless ‘--all’ is used.  It
@@ -4858,22 +4999,22 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Example: ‘oc-box purge
 --workspace WORKSPACE_ID --delete-sessions’.
 
-5.99 -all
-=========
+5.103 -all
+==========
 
 Purge-only.  Remove environment resources, recorded host session
 archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
 Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.100 -y, -yes
+5.104 -y, -yes
 ==============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.101 -discard-guarded
+5.105 -discard-guarded
 ======================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -4884,7 +5025,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.102 -cleanup
+5.106 -cleanup
 ==============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -4969,9 +5110,12 @@ universe repository.  Use a current supported OS with Python 3.10+ and
 pasta-capable Podman; an older Leap/ Python combination may need an OS
 upgrade rather than a package reinstall.
 
-| Feature | Host dependencies | | -- | -- | | Launch/reset/sync | Linux,
+| Feature | Host dependencies | | -- | -- | | Launch/reset/sync
+(‘launch’) | Linux, running Python 3.10+, Podman, pasta (‘passt’),
+newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x
+or 2.x | | Standalone launch/reset (‘launch-standalone’) | Linux,
 running Python 3.10+, Podman, pasta (‘passt’), newuidmap/newgidmap,
-catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x | |
+catatonit, conmon, crun or runc (no host OpenCode required) | |
 Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers;
 history preservation/deletion additionally uses host OpenCode | |
 Full/portable backup | Linux, Python, rootless Podman/UID helpers,
@@ -5227,7 +5371,10 @@ associations.  Suspicious/missing projects are not scanned for storage
 usage.  ‘Host archive: not recorded’ means this workspace has not
 recorded a successful sync of its selected session yet; the live
 volume/session remains intact.  Exit normally or, after the launcher
-exits, run ‘sync’ to create the host archive.
+exits, run ‘sync’ to create the host archive.  Standalone workspaces
+instead display ‘Mode: standalone (OpenCode VERSION)’ and ‘History:
+local container volume only’ (with ‘standalone’ and ‘opencode_version’
+fields included in JSON and ‘--table’ output).
 
 Storage is split into writable OS layer, private home volume, and
 project.  The rootfs size including shared image layers is separate.
@@ -6262,22 +6409,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description6064
-Node: Commands12044
-Node: Options188010
-Node: Lifecycle and persistence268618
-Node: Distribution images271037
-Node: Sessions and recovery276114
-Node: Devices and host permissions282800
-Node: Resource reports285157
-Node: Configuration and environment287268
-Node: Files298649
-Node: Exit status309559
-Node: Examples310967
-Node: Troubleshooting313135
-Node: Installation and manuals325802
-Node: Authors and license336208
-Node: See also336815
+Node: Description6490
+Node: Commands12470
+Node: Options194005
+Node: Lifecycle and persistence276727
+Node: Distribution images279146
+Node: Sessions and recovery284433
+Node: Devices and host permissions291119
+Node: Resource reports293476
+Node: Configuration and environment295816
+Node: Files307197
+Node: Exit status318107
+Node: Examples319515
+Node: Troubleshooting321683
+Node: Installation and manuals334350
+Node: Authors and license344756
+Node: See also345363
 
 End Tag Table
 

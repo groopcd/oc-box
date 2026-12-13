@@ -205,11 +205,181 @@ def native_cli_preferences(config):
     return preferences
 
 
-def sync_config(home, payload, runtime_version=None):
+_STANDALONE_OWNED_FILES = frozenset(
+    ("oc-box-profile.json", "plugins/oc-box-build-permissions.js")
+)
+_STANDALONE_OWNED_DIRS = (
+    "plugins/oc-box-build-permissions",
+    "plugins/oc-box-ui-state",
+)
+_CONTAINER_NOTE_HEADER = "# oc-box environment for this launch"
+
+
+def _sync_standalone_config(
+    config, archive, members, runtime_version, v2, plugin_package
+):
+    if config.is_symlink():
+        raise ValueError("Unsafe standalone config directory")
+    config.mkdir(mode=0o700, exist_ok=True)
+    config.chmod(0o700)
+    resolved_config = config.resolve()
+
+    def _safe_target(rel_name):
+        target = config / rel_name
+        parent = target.parent
+        # Reject symlinked intermediate directories inside ~/.config/opencode.
+        cursor = config
+        for part in PurePosixPath(rel_name).parts[:-1]:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError("Unsafe standalone config path")
+        if target.is_symlink():
+            raise ValueError("Unsafe standalone config path")
+        if parent.exists() and not parent.resolve().is_relative_to(resolved_config):
+            raise ValueError("Unsafe standalone config path")
+        return target
+
+    member_map = {member.name: member for member in members}
+    archive_manifest = (
+        json.loads(archive.extractfile(member_map["package.json"]).read())
+        if "package.json" in member_map
+        else None
+    )
+    pkg_path = _safe_target("package.json")
+    if pkg_path.exists() and not stat.S_ISREG(pkg_path.lstat().st_mode):
+        raise ValueError("Unsafe standalone package.json")
+    container_manifest = read_json(pkg_path) if pkg_path.exists() else None
+    base_manifest = (
+        container_manifest if isinstance(container_manifest, dict) else archive_manifest
+    )
+    security_overrides = sdk_security_overrides(runtime_version)
+    effective = (
+        runtime_manifest(
+            base_manifest, plugin_package, runtime_version, security_overrides
+        )
+        if runtime_version is not None
+        else base_manifest
+    )
+    source_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "standalone": True,
+                "runtime_version": runtime_version,
+                **(
+                    {"sdk_security_overrides": security_overrides}
+                    if security_overrides
+                    else {}
+                ),
+                "manifest": effective,
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    state_file = config.parent / ".oc-box-dependencies.json"
+    state = read_json(state_file)
+    unchanged_source = (
+        isinstance(state, dict) and state.get("source_hash") == source_hash
+    )
+    modules = config / "node_modules"
+    preserve = (
+        unchanged_source
+        and modules.is_dir()
+        and not modules.is_symlink()
+        and (
+            not security_overrides
+            or (
+                state.get("sdk_installed") is True
+                and sdk_modules_match(config, runtime_version)
+            )
+        )
+    )
+
+    # Replace only oc-box-owned runtime plugin trees and profile; preserve user files.
+    for owned_dir in _STANDALONE_OWNED_DIRS:
+        target_dir = _safe_target(owned_dir)
+        if target_dir.exists():
+            if not stat.S_ISDIR(target_dir.lstat().st_mode):
+                raise ValueError("Unsafe standalone plugin path")
+            shutil.rmtree(target_dir)
+    for owned_file in _STANDALONE_OWNED_FILES:
+        if owned_file not in member_map:
+            stale = _safe_target(owned_file)
+            if stale.exists():
+                if not stat.S_ISREG(stale.lstat().st_mode):
+                    raise ValueError("Unsafe standalone config path")
+                stale.unlink()
+
+    for member in members:
+        name = member.name
+        if name in DEPENDENCY_FILES:
+            continue
+        if name == "AGENTS.md":
+            payload_text = archive.extractfile(member).read().decode("utf-8")
+            agents_path = _safe_target("AGENTS.md")
+            if not agents_path.exists():
+                agents_path.write_text(payload_text, encoding="utf-8")
+                agents_path.chmod(0o600)
+            else:
+                info = agents_path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Unsafe standalone AGENTS.md")
+                existing = agents_path.read_text(encoding="utf-8", errors="replace")
+                if _CONTAINER_NOTE_HEADER not in existing:
+                    idx = payload_text.find(_CONTAINER_NOTE_HEADER)
+                    note_body = (
+                        ("\n\n" + payload_text[idx:]) if idx >= 0 else payload_text
+                    )
+                    agents_path.write_text(existing + note_body, encoding="utf-8")
+            continue
+        is_owned = name in _STANDALONE_OWNED_FILES or any(
+            name.startswith(prefix + "/") for prefix in _STANDALONE_OWNED_DIRS
+        )
+        target = _safe_target(name)
+        if not is_owned and target.exists():
+            # Never overwrite user-owned standalone config/plugins/cli.json.
+            continue
+        if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
+            raise ValueError("Unsafe standalone config path")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            archive.extractfile(member) as source,
+            target.open("wb") as destination,
+        ):
+            shutil.copyfileobj(source, destination)
+        is_preferences = v2 and PurePosixPath(name) == PurePosixPath("cli.json")
+        target.chmod(0o600 if is_preferences else member.mode & 0o777)
+
+    if not preserve and effective is not None:
+        pkg_target = _safe_target("package.json")
+        pkg_target.write_text(json.dumps(effective, indent=2) + "\n", encoding="utf-8")
+        if (
+            not isinstance(container_manifest, dict)
+            or container_manifest.get("dependencies", {}).get(plugin_package)
+            != runtime_version
+            or effective.get("overrides") != container_manifest.get("overrides")
+        ):
+            for lock_name in LOCKFILES:
+                lock_target = config / lock_name
+                if lock_target.is_symlink():
+                    raise ValueError("Unsafe standalone lockfile")
+                lock_target.unlink(missing_ok=True)
+
+    write_cache_state(
+        state_file,
+        {
+            "source_hash": source_hash,
+            "runtime_version": runtime_version,
+            **({"sdk_installed": preserve} if security_overrides else {}),
+        },
+    )
+    return preserve
+
+
+def sync_config(home, payload, runtime_version=None, *, standalone=False):
     v2 = runtime_version is not None and runtime_version.startswith("2.")
     plugin_package = V2_PLUGIN_PACKAGE if v2 else PLUGIN_PACKAGE
     config = Path(home) / ".config/opencode"
-    if v2 and config.parent.is_symlink():
+    if (v2 or standalone) and config.parent.is_symlink():
         raise ValueError("Unsafe native CLI preferences directory")
     config.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
@@ -229,6 +399,10 @@ def sync_config(home, payload, runtime_version=None):
                 )
             ):
                 raise ValueError("Unsafe config archive entry")
+        if standalone:
+            return _sync_standalone_config(
+                config, archive, members, runtime_version, v2, plugin_package
+            )
         # Native V2 writes the user's terminal settings here. Seed from the host
         # only when absent; subsequent refreshes must not reset explicit choices.
         # Retain the whole file opaquely, including unknown/future native settings.
@@ -411,10 +585,13 @@ if __name__ == "__main__":
         sys.exit(0 if sdk_lock_safe(lockfile, sys.argv[2]) else 1)
     if len(sys.argv) == 3 and sys.argv[1] == "mark-sdk-installed":
         sys.exit(0 if mark_sdk_installed(os.environ["HOME"], sys.argv[2]) else 1)
+    standalone_flag = "--standalone" in sys.argv[1:]
+    positional = [arg for arg in sys.argv[1:] if arg != "--standalone"]
     reused = sync_config(
         os.environ["HOME"],
         sys.stdin.buffer.read(),
-        sys.argv[1] if len(sys.argv) > 1 else None,
+        positional[0] if positional else None,
+        standalone=standalone_flag,
     )
     print(
         "Reusing container plugin dependencies."

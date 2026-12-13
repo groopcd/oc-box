@@ -132,6 +132,10 @@ RUNTIME = ("linux", "python", "podman", "newuidmap", "newgidmap")
 CREATE = (*RUNTIME, "pasta", "catatonit", "conmon", "oci-runtime")
 FEATURES = {
     "launch": ("OpenCode launch/reset and history sync", (*CREATE, "opencode")),
+    "launch-standalone": (
+        "Standalone OpenCode launch and reset (no host OpenCode required)",
+        CREATE,
+    ),
     "private-output": (
         "Private output capture (V2 owning launches and vault-delivered values)",
         ("linux", "python", "memfd"),

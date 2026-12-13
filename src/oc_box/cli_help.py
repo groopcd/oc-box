@@ -15,6 +15,10 @@ _COMMAND_GROUPS = (
     (
         "Workspaces",
         (
+            (
+                "create",
+                "Create a new workspace (optionally standalone) and launch OpenCode",
+            ),
             ("start", "Start or resume OpenCode (default)"),
             ("stop", "Stop a workspace container without removing it"),
             ("sync", "Archive workspace conversations to the host"),
@@ -74,7 +78,13 @@ _COMMAND_GROUPS = (
 _RESOURCE_KEYS = ("cpus", "memory", "pids_limit")
 _OPTION_GROUPS = {
     "workspace": ("Workspace selection", ("project", "workspace")),
+    "create-project": ("Project selection", ("project",)),
+    "standalone": (
+        "Workspace creation and standalone isolation",
+        ("standalone", "opencode_version", "seed_config", "no_start"),
+    ),
     "session": ("Session and model", ("new", "resume", "import_session", "model")),
+    "create-session": ("Initial session and model", ("new", "model")),
     "container": (
         "Container setup and resources",
         (
@@ -86,12 +96,20 @@ _OPTION_GROUPS = {
             "clear_podman_args",
         ),
     ),
+    "create-container": (
+        "Container setup and resources",
+        ("distro", *_RESOURCE_KEYS, "device", "podman_arg"),
+    ),
     "sync-resources": ("Container resource limits", _RESOURCE_KEYS),
     "reset-options": (
         "Preview or explicitly rebuild",
         ("reset_plan", "reset_recreate"),
     ),
     "reset-limits": ("Fixed limits (stopped, no rebuild)", (*_RESOURCE_KEYS, "swap")),
+    "reset-standalone": (
+        "Standalone version (stopped, no rebuild)",
+        ("opencode_version",),
+    ),
     "reset-creation": (
         "Creation settings (changes require --recreate)",
         ("distro", "device", "podman_arg", "clear_devices", "clear_podman_args"),
@@ -186,12 +204,24 @@ _LAUNCH_GROUPS = (
     "preparation",
 )
 _COMMAND_SCOPES = {
+    "create": (
+        "create-project",
+        "standalone",
+        "create-session",
+        "create-container",
+        "native",
+        "vault",
+        "history",
+        "logging",
+        "preparation",
+    ),
     "start": (*_LAUNCH_GROUPS, "runtime-guard"),
     "reset": (
         "workspace",
         "reset-options",
         "reset-limits",
         "auto-limits",
+        "reset-standalone",
         "reset-creation",
         "reset-preferences",
         "reset-client",
@@ -213,6 +243,14 @@ _WORKSPACE_NOTE = "With no workspace selector, use the current directory."
 _LOGGING_NOTE = "Logging options apply to this invocation only."
 _LAUNCH_REQUIREMENTS = "Run on the Linux host as a regular user with rootless Podman and native OpenCode installed."
 _COMMAND_NOTES = {
+    "create": (
+        "Create a new workspace for an unregistered project directory; refuses an existing workspace.",
+        "With no --project selector, use the current directory.",
+        "Pass --standalone to keep OpenCode, configuration, auth, credentials (mode 'none'), and history strictly inside the container without requiring host OpenCode.",
+        "With --standalone, --opencode-version pins a canonical 1.x or 2.x release (default: latest stable 2.x from npm) and --seed-config makes a one-time initial copy of host ~/.config/opencode.",
+        "Pass --no-start to initialize the workspace and container without launching OpenCode.",
+        _LOGGING_NOTE,
+    ),
     "start": (
         "This is the default command.",
         _LAUNCH_REQUIREMENTS,
@@ -225,6 +263,7 @@ _COMMAND_NOTES = {
         "Without change options, reset still rebuilds and launches. Changed distro, device or Podman options require --recreate.",
         "Rebuilding keeps the project, private home and sessions. Exit the owning client first; packages installed in the old OS are lost.",
         "Fixed resource changes by themselves require a stopped container and a verified in-place update. They do not launch OpenCode.",
+        "For a standalone workspace, --opencode-version updates the pinned OpenCode release on a stopped container without rebuilding the OS.",
         "Save automatic ceilings separately. Standalone host drop and clipboard options save future-client preferences without launching.",
         "Session, model, vault, live history sync, host file-open and image-preview options use the existing container unless you ask to rebuild.",
         _LOGGING_NOTE,
@@ -258,7 +297,8 @@ _COMMAND_NOTES = {
     "credentials": (
         _WORKSPACE_NOTE,
         "Without policy options, show the selected or default forwarding policy and credential names only.",
-        "Global vault mode does not take a name list; use --clear-credentials when switching from named selections.",
+        "Modes are 'none' (no host env/vault forwarding; default for standalone), 'env', 'selected', and 'vault'.",
+        "Global vault and isolated none modes do not take name lists; use --clear-credentials when switching from named selections.",
     ),
     "upgrade": (
         "Run on the host as a regular user. Updates require a supported launcher installation.",
@@ -277,6 +317,7 @@ _COMMAND_NOTES = {
     ),
 }
 _COMMAND_EXAMPLES = {
+    "create": "oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1",
     "start": "oc-box start --project ~/devel/demo --new",
     "reset": "oc-box reset --plan --project ~/devel/demo --cpus 8",
     "stop": "oc-box stop --project ~/devel/demo",

@@ -57,6 +57,7 @@ class PendingUpdateError(ValueError):
 def legacy(args):
     return not (
         args.reset_recreate
+        or getattr(args, "opencode_version", None) is not None
         or any(getattr(args, name) for name in (*_NATIVE_SWITCHES, *_CREATION_OPTIONS))
         or any(
             getattr(args, name) is not None
@@ -183,20 +184,54 @@ def request(box, args, data):
             box.opencode_compat.model(args.model)
         except ValueError as exc:
             raise box.BoxError(str(exc)) from None
+    opencode_version = getattr(args, "opencode_version", None)
+    if opencode_version is not None:
+        if not box.is_standalone(data):
+            raise box.BoxError(
+                "--opencode-version applies only to standalone workspaces; ordinary workspaces always match the host OpenCode version."
+            )
+        opencode_version = box.validate_standalone_version(opencode_version)
     native = any(getattr(args, name) for name in _NATIVE_SWITCHES) or any(
         getattr(args, name) is not None for name in _NATIVE_VALUES
     )
     structural = any(getattr(args, name) for name in _CREATION_OPTIONS)
     settings = _podman_settings(box, args, data) if structural else {}
     explicit = args.reset_recreate
-    if policy and any((explicit, structural, limits, preferences, native)):
+    if policy and any(
+        (
+            explicit,
+            structural,
+            limits,
+            preferences,
+            native,
+            opencode_version is not None,
+        )
+    ):
         raise box.BoxError(
             "Save automatic resource ceilings separately from other reset changes."
+        )
+    if (
+        opencode_version is not None
+        and not explicit
+        and any((structural, limits, preferences, native))
+    ):
+        raise box.BoxError(
+            "Change a standalone workspace's --opencode-version separately from other reset options, or pass --recreate."
         )
     if settings and not explicit:
         mode = "recreate-required"
     elif explicit or legacy(args):
         mode = "recreate"
+        if opencode_version is not None and opencode_version != data.get(
+            "opencode_version"
+        ):
+            settings = {**settings, "opencode_version": opencode_version}
+    elif opencode_version is not None:
+        if opencode_version == data.get("opencode_version"):
+            mode = "unchanged"
+        else:
+            mode = "opencode-version"
+            settings = {"opencode_version": opencode_version}
     elif limits and (native or preferences):
         raise box.BoxError(
             "Apply fixed resource limits separately from client or preference options."
@@ -491,12 +526,43 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
     return 0
 
 
+def apply_opencode_version(box, path, data, request):
+    if not box.is_standalone(data):
+        raise box.BoxError("--opencode-version applies only to standalone workspaces.")
+    target = request.settings.get("opencode_version")
+    if not isinstance(target, str):
+        raise box.BoxError("Missing target OpenCode version.")
+    target = box.validate_standalone_version(target)
+    info = box.inspect_owned(data)
+    if info is not None:
+        state = info.get("State") if isinstance(info, dict) else None
+        status = state.get("Status") if isinstance(state, dict) else None
+        if (
+            not isinstance(state, dict)
+            or state.get("Running") is not False
+            or state.get("Paused") is True
+            or status not in ("created", "configured", "exited", "stopped")
+        ):
+            raise box.BoxError(
+                "The workspace container must be stopped before changing --opencode-version. "
+                f"Exit its launcher or run 'oc-box stop --workspace {data['id']}' first."
+            )
+    updated = {**data, "opencode_version": target}
+    box.atomic_json(path, updated, durable=True)
+    print(
+        f"Updated standalone workspace OpenCode version to {target}. "
+        "The next launch will install and activate it inside the container."
+    )
+    return 0
+
+
 def preview(request, intent):
     messages = {
         "recreate-required": "Change container creation settings; --recreate is required to rebuild and launch.",
         "recreate": "Rebuild the container OS and launch, retaining the project, private home and sessions.",
         "client": "Start or attach a native client using the existing container.",
         "fixed": "Check the stopped container and apply only verified in-place resource changes.",
+        "opencode-version": "Check that the standalone container is stopped and save the new pinned OpenCode version without rebuilding the OS.",
         "preferences": "Save host preferences for future clients.",
         "policy": "Save host-only ceilings for future automatic resource increases.",
         "unchanged": "Requested creation settings already match the registration; no rebuild.",

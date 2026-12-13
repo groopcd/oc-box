@@ -8,6 +8,7 @@ import contextlib
 from contextvars import ContextVar
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -23,6 +24,8 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 import uuid
 
 # Older auto-updaters can exec this flat script directly, without the
@@ -593,7 +596,7 @@ def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
                 # a version probe ahead of ordinary credential validation.
                 if version is None:
                     validate_host_drop()
-                    version = detect_opencode_release()
+                    version = resolve_workspace_version(data, args)
                     args._opencode_release = version
                 validate_host_drop(version)
                 enabled = True
@@ -717,11 +720,18 @@ def configure_live_history_sync(path, data, args, version, *, saved=None, persis
         raise BoxError("Invalid live history sync preference.")
     if sidebar is not None and type(sidebar) is not bool:
         raise BoxError("Invalid live history sync sidebar preference.")
+    if is_standalone(data):
+        if requested is not None or sidebar is not None:
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
+        args._live_history_sync_enabled = False
+        args._live_history_sync_sidebar_enabled = False
+        args._live_history_sync_resolved = True
+        return
     if requested is not None or sidebar is not None:
         if version is None:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
         if opencode_compat.major(version) != 2:
             if requested is not None:
@@ -819,9 +829,7 @@ def configure_features_sidebar(path, data, args, version, *, saved=None, persist
         raise BoxError("Invalid features sidebar preference.")
     if requested is not None:
         if version is None:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
         if opencode_compat.major(version) != 2:
             raise BoxError(
@@ -915,7 +923,9 @@ def _client_features_sidebar_payload(
     else:
         image_preview_state = "off"
 
-    if ui_owner:
+    if is_standalone(data):
+        live_sync_state = "standalone"
+    elif ui_owner:
         if live_sync_active:
             live_sync_state = "active"
         elif effective_live_history_sync(args):
@@ -1067,10 +1077,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
                 # Automatic unsupported clients must not add version/helper
                 # probes ahead of ordinary credential validation.
                 validate_host_drop()
-                version = (
-                    getattr(args, "_opencode_release", None)
-                    or detect_opencode_release()
-                )
+                version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             configure_host_clipboard(args, version)
         except BoxError as error:
@@ -2594,7 +2601,106 @@ def host_cli_env(path):
     return env
 
 
+_STANDALONE_NPM_LATEST_URL = "https://registry.npmjs.org/@opencode/cli/latest"
+_STANDALONE_NPM_MAX_BYTES = 1024 * 1024
+_STANDALONE_VERSION_RE = re.compile(
+    r"^[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$", re.ASCII
+)
+
+
+def is_standalone(data):
+    """True only when workspace metadata explicitly enables standalone isolation."""
+    return isinstance(data, dict) and data.get("standalone") is True
+
+
+def validate_standalone_version(value):
+    """Require an exact canonical 1.x or 2.x release string; reject tags/URLs."""
+    if not isinstance(value, str):
+        raise BoxError(
+            "--opencode-version must be a canonical OpenCode release such as 2.5.1 or 1.19.5."
+        )
+    text = value.strip().removeprefix("v")
+    if not _STANDALONE_VERSION_RE.fullmatch(text):
+        raise BoxError(
+            f"Unsupported --opencode-version {value!r}; use a canonical 1.x or 2.x release such as 2.5.1."
+        )
+    return opencode_compat.version(text)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "Redirects are not permitted.", headers, fp
+        )
+
+
+def resolve_standalone_opencode_version(*, timeout=15):
+    """Resolve the latest stable OpenCode 2.x release anonymously via stdlib HTTPS."""
+    request = urllib.request.Request(
+        _STANDALONE_NPM_LATEST_URL,
+        headers={"User-Agent": "oc-box", "Accept": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise BoxError(
+                    "Unexpected npm registry HTTP status; specify --opencode-version X.Y.Z."
+                )
+            raw = response.read(_STANDALONE_NPM_MAX_BYTES + 1)
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        raise BoxError(
+            "Could not resolve the latest stable OpenCode release from npm. "
+            "Check network connectivity or specify --opencode-version X.Y.Z."
+        ) from exc
+    if len(raw) > _STANDALONE_NPM_MAX_BYTES:
+        raise BoxError(
+            "npm registry metadata exceeded the safety limit; specify --opencode-version X.Y.Z."
+        )
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BoxError(
+            "Invalid npm registry metadata; specify --opencode-version X.Y.Z."
+        ) from exc
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if (
+        not isinstance(version, str)
+        or not _STANDALONE_VERSION_RE.fullmatch(version)
+        or not version.startswith("2.")
+    ):
+        raise BoxError(
+            "Could not verify a stable OpenCode 2.x version from npm; specify --opencode-version X.Y.Z."
+        )
+    return version
+
+
+def resolve_workspace_version(data, args=None, *, isolated=False):
+    """Return the pinned standalone version without probing host OpenCode, or probe host."""
+    if is_standalone(data):
+        cached = getattr(args, "_opencode_release", None) if args is not None else None
+        pinned = cached if cached is not None else data.get("opencode_version")
+        if not isinstance(pinned, str) or not pinned:
+            raise BoxError(
+                "Standalone workspace is missing its pinned opencode_version. "
+                "Set one explicitly with 'oc-box reset --opencode-version X.Y.Z'."
+            )
+        return validate_standalone_version(pinned)
+    cached = getattr(args, "_opencode_release", None) if args is not None else None
+    if cached is not None:
+        return cached
+    return detect_opencode_release(isolated=isolated)
+
+
 def host_command(data, *arguments):
+    if is_standalone(data):
+        raise BoxError("Standalone workspaces never execute host OpenCode commands.")
     release = data.get("opencode_version", "1.0.0")
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
@@ -2619,6 +2725,10 @@ def detect_opencode_release(*, isolated=False):
 
 
 def private_host_env(path, data):
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces never access host OpenCode data or databases."
+        )
     env = host_cli_env(path)
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
@@ -2713,6 +2823,8 @@ def container_build_plugin(release="1.0.0"):
 
 def container_env(data):
     home = data["home"]
+    mode = credentials.effective_policy(data)["mode"]
+    isolated_env = is_standalone(data) or mode == "none"
     env = {
         "HOME": home,
         "XDG_CONFIG_HOME": home + "/.config",
@@ -2726,41 +2838,53 @@ def container_env(data):
         "OPENCODE_CONFIG": home + "/.config/opencode/oc-box-profile.json",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "TERM": os.environ.get("TERM", "xterm-256color"),
-        "LEMONADE_BASE_URL": "http://host.containers.internal:13305/api/v1",
+        **(
+            {}
+            if isolated_env
+            else {"LEMONADE_BASE_URL": "http://host.containers.internal:13305/api/v1"}
+        ),
     }
     # Pass provider/MCP credentials and explicit settings, never host PATH,
     # loader settings, Unix agent/engine sockets, or sandbox proxy variables.
     forwarded = {}
-    global_vault = credentials.effective_policy(data)["mode"] == "vault"
-    for key, value in os.environ.items():
-        if global_vault and key not in ("COLORTERM", "LANG", "LEMONADE_BASE_URL"):
-            continue
-        if (
-            key.endswith(("_API_KEY", "_TOKEN"))
-            or key
-            in (
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "BRAVE_API_KEY",
-                "GITHUB_TOKEN",
-                "GH_TOKEN",
-                "COLORTERM",
-                "LANG",
-                "LEMONADE_BASE_URL",
-            )
-        ) and "\0" not in value:
-            forwarded[key] = value
-    settings = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "oc-box/config.json"
-    )
-    if not global_vault and settings.is_file():
-        extra = read_json(settings).get("pass_env", [])
-        for key in extra:
-            if not isinstance(key, str) or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key):
-                raise BoxError("Invalid pass_env entry in oc-box/config.json")
-            if key in os.environ:
-                forwarded[key] = os.environ[key]
+    global_vault = mode == "vault"
+    if mode == "none":
+        for key in ("COLORTERM", "LANG"):
+            value = os.environ.get(key)
+            if isinstance(value, str) and "\0" not in value:
+                forwarded[key] = value
+    else:
+        for key, value in os.environ.items():
+            if global_vault and key not in ("COLORTERM", "LANG", "LEMONADE_BASE_URL"):
+                continue
+            if (
+                key.endswith(("_API_KEY", "_TOKEN"))
+                or key
+                in (
+                    "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "BRAVE_API_KEY",
+                    "GITHUB_TOKEN",
+                    "GH_TOKEN",
+                    "COLORTERM",
+                    "LANG",
+                    "LEMONADE_BASE_URL",
+                )
+            ) and "\0" not in value:
+                forwarded[key] = value
+        settings = (
+            Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+            / "oc-box/config.json"
+        )
+        if not global_vault and settings.is_file():
+            extra = read_json(settings).get("pass_env", [])
+            for key in extra:
+                if not isinstance(key, str) or not re.fullmatch(
+                    r"[A-Z_][A-Z_0-9]*", key
+                ):
+                    raise BoxError("Invalid pass_env entry in oc-box/config.json")
+                if key in os.environ:
+                    forwarded[key] = os.environ[key]
     env.update(credentials.forwarded(data, forwarded))
     # Apply after project/agent files, without lifting Plan or subagent rules.
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
@@ -3247,8 +3371,12 @@ def config_archive(
     history_only=False,
     activity_timeline=False,
     inline_timestamps=False,
+    standalone=None,
+    seed_host_config=False,
 ):
     """Snapshot user config as bytes. Extracted only inside the container."""
+    is_isolated = is_standalone(data) if standalone is None else bool(standalone)
+    include_host = (not is_isolated) or bool(seed_host_config)
     source = (
         Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
         / "opencode"
@@ -3264,11 +3392,14 @@ def config_archive(
     if image_preview:
         if not v2:
             raise BoxError("--image-preview requires native OpenCode 2.x.")
-        preview_config = (
-            image_preview_cli_config()
-            if image_preview_snapshot is None
-            else image_preview_snapshot
-        )
+        if not include_host:
+            preview_config = b'{"$schema": "https://opencode.ai/v2/cli.json"}\n'
+        else:
+            preview_config = (
+                image_preview_cli_config()
+                if image_preview_snapshot is None
+                else image_preview_snapshot
+            )
     local_plugins = {}
     replacements = {}
     sandbox_version = None
@@ -3278,13 +3409,14 @@ def config_archive(
             from . import ui_state
         else:
             import ui_state
-        if (source / "plugins/oc-box-ui-state").exists() or (
-            source / "plugins/oc-box-ui-state"
-        ).is_symlink():
+        if include_host and (
+            (source / "plugins/oc-box-ui-state").exists()
+            or (source / "plugins/oc-box-ui-state").is_symlink()
+        ):
             raise BoxError(
                 "Generated UI-state helper conflicts with an existing host plugin."
             )
-    if v2 and source.is_dir():
+    if include_host and v2 and source.is_dir():
         candidates = set()
         configured = {}
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
@@ -3352,7 +3484,7 @@ def config_archive(
             info.mode = mode
             archive.addfile(info, io.BytesIO(content))
 
-        for file in sorted(_config_archive_paths(source)):
+        for file in sorted(_config_archive_paths(source)) if include_host else ():
             relative = file.relative_to(source)
             if (
                 (image_preview and relative.parts[0] == "cli.json")
@@ -3454,17 +3586,18 @@ def config_archive(
         )
         original = (
             (source / "AGENTS.md").read_text()
-            if (source / "AGENTS.md").is_file()
+            if include_host and (source / "AGENTS.md").is_file()
             else ""
         )
         add_bytes("AGENTS.md", (original + note).encode())
         # A final local-scope overlay enables native integrations only when
         # omitted, and selects the container shell, without changing user files.
         merged = {}
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
-            file = source / filename
-            if file.is_file():
-                merged.update(parse_jsonc(file.read_text()))
+        if include_host:
+            for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+                file = source / filename
+                if file.is_file():
+                    merged.update(parse_jsonc(file.read_text()))
         if v2 and (local_plugins or sandbox_version):
             provider_config = rewrite_config(
                 {key: merged[key] for key in ("provider", "providers") if key in merged}
@@ -3574,13 +3707,23 @@ def ensure_opencode_version(data, version):
                 raise BoxError(
                     "The live OpenCode version did not match the guarded runtime."
                 )
+            if is_standalone(data):
+                raise BoxError(
+                    f"OpenCode version mismatch: standalone workspace pins {version}, container reports {installed!r}. Refusing to launch a different version."
+                )
             raise BoxError(
                 f"OpenCode version mismatch: host is {version}, container reports {installed!r}. Refusing to launch a different version."
             )
     if not lifecycle_output.concise():
-        startup_output.line(
-            f"oc-box: OpenCode {version} matches the host version.", flush=True
-        )
+        if is_standalone(data):
+            startup_output.line(
+                f"oc-box: Standalone OpenCode {version} is ready inside the container.",
+                flush=True,
+            )
+        else:
+            startup_output.line(
+                f"oc-box: OpenCode {version} matches the host version.", flush=True
+            )
 
 
 def prepare_runtime(
@@ -3593,16 +3736,22 @@ def prepare_runtime(
     history_only=False,
     activity_timeline=False,
     inline_timestamps=False,
+    seed_host_config=False,
 ):
     # Owning launches carry the preflight bytes past credential prompts/reset;
     # never reopen that CLI input after resource removal.
     if image_preview and opencode_compat.major(version) != 2:
         raise BoxError("--image-preview requires native OpenCode 2.x.")
+    standalone = is_standalone(data)
     archive_options = {"history_only": True} if history_only else {}
     if activity_timeline and not history_only:
         archive_options["activity_timeline"] = True
     if inline_timestamps and not history_only:
         archive_options["inline_timestamps"] = True
+    if standalone:
+        archive_options["standalone"] = True
+        if seed_host_config:
+            archive_options["seed_host_config"] = True
     archive = (
         config_archive(
             data,
@@ -3613,7 +3762,7 @@ def prepare_runtime(
         if image_preview
         else None
     )
-    # Install the unmodified upstream version currently installed on the host.
+    # Install the exact upstream version (pinned standalone or host-matched).
     # Node/npm/uv are also used by the user's ordinary MCP/LSP setup.
     ensure_opencode_version(data, version)
     v2 = opencode_compat.major(version) == 2
@@ -3629,7 +3778,10 @@ def prepare_runtime(
     if archive is None:
         archive = config_archive(data, **archive_options)
     unpack = (PACKAGE / "sync_config.py").read_text()
-    copy_command = exec_command(data, ["python3", "-c", unpack, version])
+    copy_command = exec_command(
+        data,
+        ["python3", "-c", unpack, version, *(["--standalone"] if standalone else [])],
+    )
     # binary input requires the binary subprocess mode here.
     try:
         guarded = runtime_safeguard.current()
@@ -3764,69 +3916,72 @@ def prepare_runtime(
                         "Installed OpenCode plugin dependencies did not match "
                         "their verified npm lock."
                     )
-    auth = (
-        Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
-        / "opencode/auth.json"
-    )
-    auth_content = None
-    if not v2:
-        auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
-            auth.read_text() if auth.is_file() else None
+    if not standalone:
+        auth = (
+            Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+            / "opencode/auth.json"
         )
-    if auth_content:
-        json.loads(auth_content)
-        target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
-        run(
-            exec_command(data, ["python3", "-c", target]),
-            input=auth_content,
-            capture=True,
-            timeout=30,
-        )
-    mcp_auth = auth.with_name("mcp-auth.json")
-    if not v2 and mcp_auth.is_file():
-        target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
-        run(
-            exec_command(data, ["python3", "-c", target]),
-            input=json.dumps(rewrite_config(read_json(mcp_auth))),
-            capture=True,
-            timeout=30,
-        )
-    if v2:
-        # Credential values move through supported export/import commands and
-        # private in-memory capture/stdin, never argv or a host plaintext file.
-        exported = run(
-            host_command(data, "auth", "export"),
-            env=private_host_env(path, data),
-            cwd=path.parent / "controller",
-            capture=True,
-            private=True,
-            timeout=120,
-        )
-        entries = json.loads(exported.stdout)
-        if not isinstance(entries, list):
-            raise BoxError("Invalid OpenCode 2.x credential export.")
-        # Native saved/OAuth credentials remain independent of env forwarding.
-        # A vault-first launch must not reintroduce an ambient legacy env blob.
-        if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
-            "OPENCODE_AUTH_CONTENT"
-        ):
-            overrides = opencode_compat.legacy_credentials(
-                os.environ["OPENCODE_AUTH_CONTENT"]
+        auth_content = None
+        if not v2:
+            auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
+                auth.read_text() if auth.is_file() else None
             )
-            replaced = {entry["integrationID"] for entry in overrides}
-            entries = [
-                entry for entry in entries if entry.get("integrationID") not in replaced
-            ] + overrides
-        if entries:
+        if auth_content:
+            json.loads(auth_content)
+            target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
             run(
-                exec_command(
-                    data, ["python3", "-c", bridge, "auth", CONTAINER_OPENCODE]
-                ),
-                input=json.dumps(entries),
+                exec_command(data, ["python3", "-c", target]),
+                input=auth_content,
+                capture=True,
+                timeout=30,
+            )
+        mcp_auth = auth.with_name("mcp-auth.json")
+        if not v2 and mcp_auth.is_file():
+            target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
+            run(
+                exec_command(data, ["python3", "-c", target]),
+                input=json.dumps(rewrite_config(read_json(mcp_auth))),
+                capture=True,
+                timeout=30,
+            )
+        if v2:
+            # Credential values move through supported export/import commands and
+            # private in-memory capture/stdin, never argv or a host plaintext file.
+            exported = run(
+                host_command(data, "auth", "export"),
+                env=private_host_env(path, data),
+                cwd=path.parent / "controller",
                 capture=True,
                 private=True,
-                timeout=240,
+                timeout=120,
             )
+            entries = json.loads(exported.stdout)
+            if not isinstance(entries, list):
+                raise BoxError("Invalid OpenCode 2.x credential export.")
+            # Native saved/OAuth credentials remain independent of env forwarding.
+            # A vault-first launch must not reintroduce an ambient legacy env blob.
+            if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
+                "OPENCODE_AUTH_CONTENT"
+            ):
+                overrides = opencode_compat.legacy_credentials(
+                    os.environ["OPENCODE_AUTH_CONTENT"]
+                )
+                replaced = {entry["integrationID"] for entry in overrides}
+                entries = [
+                    entry
+                    for entry in entries
+                    if entry.get("integrationID") not in replaced
+                ] + overrides
+            if entries:
+                run(
+                    exec_command(
+                        data, ["python3", "-c", bridge, "auth", CONTAINER_OPENCODE]
+                    ),
+                    input=json.dumps(entries),
+                    capture=True,
+                    private=True,
+                    timeout=240,
+                )
     if not reused and not v2:
         # Native config/plugin initialization resolves the SDK and enabled local
         # plugins. Run before terminal takeover so cold downloads have visible
@@ -5308,6 +5463,10 @@ def _require_resolved_history_write(path, data):
 
 
 def sync_sessions(path, data, *, announce=True):
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces keep conversations inside the container volume and do not sync to host OpenCode."
+        )
     started = time.monotonic()
     source_mode = (
         "post-stop-reader"
@@ -6280,7 +6439,7 @@ def launch_credentials(data, args):
     ):
         if version is None:
             with loading_stage("Checking OpenCode version", stage="version"):
-                version = detect_opencode_release()
+                version = resolve_workspace_version(data, args)
             args._opencode_release = version
     try:
         if not active and (
@@ -6309,7 +6468,7 @@ def launch(path, data, args, *, image_preview_snapshot=None):
         else {}
     )
     if getattr(args, "host_drop", None) is True or effective_host_clipboard(args):
-        release = getattr(args, "_opencode_release", None) or detect_opencode_release()
+        release = resolve_workspace_version(data, args)
         if getattr(args, "host_drop", None) is True:
             validate_host_drop(release)
         configure_host_clipboard(args, release)
@@ -6327,6 +6486,10 @@ def launch(path, data, args, *, image_preview_snapshot=None):
 
 def _launch_persisted_sync(path, data, version):
     """Run exactly one verified snapshot; never fall back to ordinary startup."""
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode."
+        )
     check_private_output()
     box = sys.modules[__name__]
     source = history_recovery.stopped_source(
@@ -6578,10 +6741,16 @@ def _stop_quiet_sync_source(data):
 
 
 def launch_environment(path, data, args, *, image_preview_snapshot=None):
+    standalone = is_standalone(data)
     version = getattr(args, "_opencode_release", None)
     if version is None:
         with loading_stage("Checking OpenCode version", stage="version"):
-            version = detect_opencode_release()
+            version = resolve_workspace_version(data, args)
+    if standalone and args.command == "sync":
+        raise BoxError(
+            "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+            "Use 'oc-box backup' to export this workspace."
+        )
     if args.command == "sync" and getattr(args, "persisted", False):
         return _launch_persisted_sync(path, data, version)
     validate_host_file_open(args, version, data)
@@ -6595,13 +6764,14 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             )
         if opencode_compat.major(version) != 2:
             raise BoxError("--image-preview requires native OpenCode 2.x.")
-        if image_preview_snapshot is None:
+        if image_preview_snapshot is None and not standalone:
             image_preview_snapshot = validate_image_preview(version)
     if opencode_compat.major(version) == 2 or credentials.has_unlocked_values():
         check_private_output()
     guarded = runtime_safeguard.current()
     quiet_24_candidate = (
         args.command == "sync"
+        and not standalone
         and not guarded
         and opencode_v2_io.history_source_2x(version)
         and data.get("opencode_version") == version
@@ -6623,6 +6793,10 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
         atomic_json(path, data)
     exported = None
     if args.import_session:
+        if standalone:
+            raise BoxError(
+                "--import-session reads host OpenCode history and cannot be used on a standalone workspace."
+            )
         with loading_stage("Exporting host session", stage="session"):
             exported = export_host_session(path, data, args.import_session)
     code = 1
@@ -6746,7 +6920,24 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                     if effective_image_preview(args)
                     else {}
                 ),
+                **(
+                    {"seed_host_config": True}
+                    if getattr(args, "_create_seed_config", False)
+                    else {}
+                ),
             )
+        if getattr(args, "_create_no_start", False):
+            mode_note = (
+                f"Standalone workspace created ({data['id']}, OpenCode {version}).\n"
+                "Conversations, config, and auth stay inside the container volume (no host OpenCode sync).\n"
+                f"Start with: oc-box --project {shlex.quote(data['project'])}\n"
+                f"Backup with: oc-box backup --workspace {data['id']} --output workspace.ocbox"
+                if standalone
+                else f"Workspace created ({data['id']}, OpenCode {version}).\n"
+                f"Start with: oc-box --project {shlex.quote(data['project'])}"
+            )
+            print(mode_note)
+            return 0
         if args.command == "sync":
             history_started = True
             report.attempted = True
@@ -6792,34 +6983,37 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             if owner:
                 if guarded:
                     guarded.ready(sys.modules[__name__], data)
-                refusals = []
-                source = history_recovery.capture(
-                    sys.modules[__name__],
-                    data,
-                    initial_info,
-                    stop_token,
-                    refusal=refusals.append,
-                    runtime_digest=guarded.record.digest if guarded else None,
-                    runtime_layout=getattr(
-                        guarded.record,
-                        "layout",
-                        runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                if not standalone:
+                    refusals = []
+                    source = history_recovery.capture(
+                        sys.modules[__name__],
+                        data,
+                        initial_info,
+                        stop_token,
+                        refusal=refusals.append,
+                        runtime_digest=guarded.record.digest if guarded else None,
+                        runtime_layout=getattr(
+                            guarded.record,
+                            "layout",
+                            runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                        )
+                        if guarded
+                        else None,
                     )
-                    if guarded
-                    else None,
-                )
-                owner._history_source = source
-                owner._stop_token = stop_token
-                owner._history_source_refusal = (
-                    control_refusal
-                    if stop_token is None
-                    else refusals[0]
-                    if refusals
-                    else "source-unavailable"
-                )
-                if history_reader.snapshot_profile(version) is None:
-                    history_recovery.report_compatibility_refusal("unsupported-version")
-            history_started = True
+                    owner._history_source = source
+                    owner._stop_token = stop_token
+                    owner._history_source_refusal = (
+                        control_refusal
+                        if stop_token is None
+                        else refusals[0]
+                        if refusals
+                        else "source-unavailable"
+                    )
+                    if history_reader.snapshot_profile(version) is None:
+                        history_recovery.report_compatibility_refusal(
+                            "unsupported-version"
+                        )
+            history_started = not standalone
             if pressure_monitor is not None:
                 pressure_monitor.owner = owner
                 pressure_monitor.active.set()
@@ -7163,9 +7357,11 @@ def launch_client(path, data, args, version, exported, owner=None):
             f"oc-box: {data['distro']} | {data['project']} | {selection}", flush=True
         )
     report = history_recovery.REPORT.get()
+    standalone = is_standalone(data)
     live_sync = None
     if (
-        owner is not None
+        not standalone
+        and owner is not None
         and type(owner) is workspace_service.Owner
         and args.command in ("start", "reset", "web")
         and effective_live_history_sync(args)
@@ -7295,11 +7491,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                 ),
             )
     except (KeyboardInterrupt, SystemExit):
-        if report is not None:
+        if report is not None and not standalone:
             report.attempted = True
         raise
     else:
-        if report is not None:
+        if report is not None and not standalone:
             report.attempted = True
     finally:
         if live_sync is not None:
@@ -7349,6 +7545,12 @@ def launch_client(path, data, args, version, exported, owner=None):
                     sys.modules[__name__], data, owner.connection
                 )
             source_ready = True
+        if standalone:
+            # Standalone workspaces keep all conversations inside the container
+            # volume; update only local workspace session pointers (last/sessions).
+            with loading_stage("Recording workspace session state", stage="session"):
+                refresh_sessions(path, data)
+            return code
         with loading_stage("Syncing session history", stage="history-sync"):
             # Only select the output representation of the existing serial
             # export. The normal owner, checks and helper lifecycle still apply.
@@ -7400,6 +7602,20 @@ def launch_client(path, data, args, version, exported, owner=None):
                 _QUIT_EXPORT_CONNECTION.reset(token)
     except (BoxError, ValueError, KeyError) as exc:
         concise = lifecycle_output.concise()
+        if standalone:
+            if isinstance(exc, HistoryWaitTimeout):
+                startup_output.line(
+                    "oc-box: OpenCode activity did not settle before shutdown; "
+                    "interrupted work may be incomplete. Container data retained inside the standalone workspace volume.",
+                    file=sys.stderr,
+                )
+            else:
+                startup_output.line(
+                    f"oc-box: Standalone session state update skipped ({exc}); "
+                    "container data retained inside the workspace volume.",
+                    file=sys.stderr,
+                )
+            return code or 1
         if report is not None:
             report.reason = _history_failure_reason(exc)
             report.interrupted = getattr(exc, "interrupted_foreground", False)
@@ -7587,13 +7803,22 @@ def purge(path, data, args, *, before_effects=None):
                     check_catalog()
 
             return purge(path, data, args, before_effects=recheck)
+    standalone = is_standalone(data)
+    if standalone and args.delete_sessions:
+        raise BoxError(
+            "--delete-sessions applies only to host-synced workspaces. "
+            "Standalone conversations exist only inside the container volume and are removed with plain 'oc-box purge'."
+        )
     uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
-    skip_history = bool(data.get("restore_incomplete")) or uninitialized_slot
+    skip_history = (
+        standalone or bool(data.get("restore_incomplete")) or uninitialized_slot
+    )
     if not skip_history or args.all or args.delete_sessions:
-        try:
-            dependencies.require("history")
-        except dependencies.DependencyError as exc:
-            raise BoxError(str(exc)) from exc
+        if not standalone:
+            try:
+                dependencies.require("history")
+            except dependencies.DependencyError as exc:
+                raise BoxError(str(exc)) from exc
     project = Path(data["project"])
     marker = project / MARKER
     same = (
@@ -7613,7 +7838,7 @@ def purge(path, data, args, *, before_effects=None):
             + data["id"]
             + "' to retain project files and host history."
         )
-    if not skip_history or args.all or args.delete_sessions:
+    if not standalone and (not skip_history or args.all or args.delete_sessions):
         release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
@@ -7623,7 +7848,12 @@ def purge(path, data, args, *, before_effects=None):
             )
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
-        if args.delete_sessions or args.all:
+        if standalone:
+            summary += (
+                ", AND ALL STANDALONE CONVERSATIONS, CONFIG, AND AUTH IN THE CONTAINER VOLUME "
+                "(not mirrored to host OpenCode; run 'oc-box backup' first to keep them)"
+            )
+        elif args.delete_sessions or args.all:
             summary += ", associated OpenCode conversations"
         if args.all:
             summary += f", AND ALL FILES IN {data['project']}"
@@ -7636,7 +7866,8 @@ def purge(path, data, args, *, before_effects=None):
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
         if (
-            not (args.delete_sessions or args.all)
+            not standalone
+            and not (args.delete_sessions or args.all)
             and not skip_history
             and inspect_owned(data)
             and Path(data["project"]).is_dir()
@@ -7647,19 +7878,20 @@ def purge(path, data, args, *, before_effects=None):
             sync_sessions(path, data)
     finally:
         stop_container(data)
-    if args.delete_sessions or args.all:
-        recorded = session_state(path)
-        for ident in recorded.get("host_sessions", {}).values():
-            if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
-                raise BoxError("Invalid stored session ID.")
-            run(
-                host_command(data, "--pure", "session", "delete", ident),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                timeout=60,
-            )
-    else:
-        retain_archive_provenance(path, data)
+    if not standalone:
+        if args.delete_sessions or args.all:
+            recorded = session_state(path)
+            for ident in recorded.get("host_sessions", {}).values():
+                if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
+                    raise BoxError("Invalid stored session ID.")
+                run(
+                    host_command(data, "--pure", "session", "delete", ident),
+                    env=private_host_env(path, data),
+                    cwd=path.parent / "controller",
+                    timeout=60,
+                )
+        else:
+            retain_archive_provenance(path, data)
     remove_resources(data)
     same = (
         project.is_dir()
@@ -7685,7 +7917,9 @@ def purge(path, data, args, *, before_effects=None):
     print(
         "Workspace purged."
         + (
-            " Project files and OpenCode history retained."
+            " Project files retained (standalone container conversations removed)."
+            if standalone and not args.all
+            else " Project files and OpenCode history retained."
             if not args.all and not args.delete_sessions
             else ""
         )
@@ -7701,6 +7935,7 @@ def parser():
         "command",
         nargs="?",
         choices=(
+            "create",
             "start",
             "stop",
             "sync",
@@ -7841,6 +8076,29 @@ def parser():
         "--distro",
         help="distribution for a new environment; see 'oc-box reset --help' to switch",
     )
+    result.add_argument(
+        "--standalone",
+        action="store_true",
+        help="with create, keep OpenCode binary, config, auth, and DB strictly inside the container (no host OpenCode required)",
+    )
+    result.add_argument(
+        "--opencode-version",
+        dest="opencode_version",
+        metavar="VERSION",
+        help="with create --standalone or reset on a standalone workspace, pin an exact OpenCode 1.x/2.x release (e.g. 2.5.1)",
+    )
+    result.add_argument(
+        "--seed-config",
+        dest="seed_config",
+        action="store_true",
+        help="with create --standalone, make a one-time initial copy of host ~/.config/opencode into the container",
+    )
+    result.add_argument(
+        "--no-start",
+        dest="no_start",
+        action="store_true",
+        help="with create, initialize the workspace and container without launching OpenCode",
+    )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
         "--new",
@@ -7941,8 +8199,8 @@ def parser():
     )
     result.add_argument(
         "--credential-mode",
-        choices=("env", "selected", "vault"),
-        help="with credentials, select env forwarding, explicit names, or the V2 global vault",
+        choices=("none", "env", "selected", "vault"),
+        help="with credentials, select isolated (none), env forwarding, explicit names, or the V2 global vault",
     )
     result.add_argument(
         "--no-vault",
@@ -8281,7 +8539,9 @@ def completion_parser():
     return result
 
 
-_LOGGING_COMMANDS = frozenset({"start", "reset", "stop", "sync", "terminal", "web"})
+_LOGGING_COMMANDS = frozenset(
+    {"create", "start", "reset", "stop", "sync", "terminal", "web"}
+)
 _LOGGING_FLAGS = (
     "--log-dir",
     "--journald",
@@ -8290,10 +8550,15 @@ _LOGGING_FLAGS = (
     "--capture-preparation",
     "--verbose",
 )
-_LOGGING_SCOPE_ERROR = "Launcher logging options apply only to start, reset, stop, sync, terminal, and web."
+_LOGGING_SCOPE_ERROR = "Launcher logging options apply only to create, start, reset, stop, sync, terminal, and web."
 _WEB_ORDER_ERROR = (
     "Use 'oc-box web' first, followed by --project/--workspace/--port/--no-open."
 )
+
+
+def _journal_command_name(command):
+    """Map create onto start in activity_log so older launchers keep reading journals."""
+    return "start" if command == "create" else command
 
 
 def _logging_options_requested(args):
@@ -8318,6 +8583,7 @@ _STATUS_TABLE_ERROR = (
 )
 _JOURNALED_COMMANDS = frozenset(
     {
+        "create",
         "start",
         "stop",
         "sync",
@@ -8347,11 +8613,11 @@ def _validate_table_options(args):
 
 def _validate_logging_options(args):
     if getattr(args, "capture_preparation", False) and (
-        args.command not in ("start", "reset", "sync", "web")
+        args.command not in ("create", "start", "reset", "sync", "web")
         or _informational_request(args)
     ):
         raise BoxError(
-            "--capture-preparation applies only to start, reset, sync, and web."
+            "--capture-preparation applies only to create, start, reset, sync, and web."
         )
     if _logging_options_requested(args) and (
         args.command not in _LOGGING_COMMANDS or _informational_request(args)
@@ -8598,7 +8864,7 @@ def main(argv=None):
             with (
                 log_config.overrides(directory=args.log_dir, journald=args.journald),
                 lifecycle_output.invocation(
-                    args.command,
+                    _journal_command_name(args.command),
                     verbose=args.lifecycle_diagnostics,
                     console_level=args.verbose,
                     capture_preparation=args.capture_preparation,
@@ -8841,6 +9107,11 @@ def _reset_request(path, data, args):
     box = sys.modules[__name__]
     if data.get("version") != 2:
         raise BoxError("Reset requires a supported workspace registration.")
+    if is_standalone(data) and (
+        getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
+    ):
+        raise BoxError("Standalone workspaces do not sync session history to the host.")
     if data.get("restore_incomplete"):
         raise BoxError(
             "This workspace restore did not finish. Preserve its recovery staging before retrying into a new destination."
@@ -8919,6 +9190,19 @@ def _reset_without_launch(path, data, args, request):
     if request.mode == "policy":
         workspace_reset.save_policy(box, path, request)
         return 0
+    if request.mode == "opencode-version":
+        with workspace_lock(path):
+            selected, data = find_workspace(None, data["id"])
+            if selected != path or not data:
+                raise BoxError(
+                    "The workspace registration changed; retry with the intended workspace."
+                )
+            rechecked, _ = _reset_request(path, data, args)
+            if request != rechecked:
+                raise BoxError(
+                    "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+                )
+            return workspace_reset.apply_opencode_version(box, path, data, request)
     with workspace_lock(path):
         selected, data = find_workspace(None, data["id"])
         if selected != path or not data:
@@ -8933,8 +9217,92 @@ def _reset_without_launch(path, data, args, request):
         return workspace_reset.apply_fixed(box, path, data, request, intent)
 
 
+def _validate_standalone_options(args):
+    standalone = bool(getattr(args, "standalone", False))
+    seed_config = bool(getattr(args, "seed_config", False))
+    no_start = bool(getattr(args, "no_start", False))
+    opencode_version = getattr(args, "opencode_version", None)
+    if (standalone or seed_config or no_start) and args.command != "create":
+        raise BoxError(
+            "--standalone, --seed-config, and --no-start apply only to 'oc-box create'."
+        )
+    if seed_config and not standalone:
+        raise BoxError("--seed-config applies only to 'oc-box create --standalone'.")
+    if opencode_version is not None:
+        if args.command == "create":
+            if not standalone:
+                raise BoxError(
+                    "--opencode-version applies only to standalone workspaces ('oc-box create --standalone')."
+                )
+        elif args.command != "reset":
+            raise BoxError(
+                "--opencode-version applies only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
+            )
+        args.opencode_version = validate_standalone_version(opencode_version)
+    if args.command != "create":
+        return
+    if any(
+        (
+            args.status,
+            args.about,
+            args.version,
+            args.json,
+            getattr(args, "table", False),
+            args.workspace,
+            args.resume,
+            args.import_session,
+            args.all,
+            args.delete_sessions,
+            args.yes,
+            args.maintenance,
+            args.persisted,
+            getattr(args, "repair_interrupted", False),
+            getattr(args, "repair_private_home", False),
+            getattr(args, "cleanup", False),
+            getattr(args, "discard_guarded", False),
+            args.check,
+            args.upgrade_force,
+            args.upgrade_rollback,
+            args.auto_update is not None,
+            args.update_channel is not None,
+            args.upgrade_vault,
+            args.upgrade_tui,
+            args.credential_mode,
+            args.env_secret,
+            args.vault_secret,
+            args.clear_credentials,
+        )
+    ):
+        raise BoxError("Unsupported option for 'create'; see 'oc-box create --help'.")
+    if standalone:
+        if any(
+            (
+                getattr(args, "runtime_guard", False),
+                getattr(args, "runtime_slots", False),
+                getattr(args, "convert_legacy_container", False),
+                getattr(args, "rebuild_legacy_container", False),
+            )
+        ):
+            raise BoxError(
+                "Standalone workspaces manage their own in-container OpenCode runtime and cannot use --runtime-guard or --runtime-slots."
+            )
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            or getattr(args, "live_history_sync_sidebar", None) is not None
+        ):
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
+    args._create_only = True
+    args._create_standalone = standalone
+    args._create_seed_config = seed_config
+    args._create_no_start = no_start
+    args.command = "start"
+
+
 def _main_command(args, argv):
     _validate_reset_options(args)
+    _validate_standalone_options(args)
     if getattr(args, "repair_interrupted", False):
         _validate_interrupted_repair_options(args)
         if __package__:
@@ -9475,11 +9843,16 @@ def _main_command(args, argv):
 
         headers = ("WORKSPACE ID", "DISTRO", "PROJECT", "STATUS", "SESSION ID")
         rows = []
+        raw_conditions = []
         for path in workspace_paths():
             data = read_json(path)
             exists, _ = project_condition(data)
+            status_label = f"{exists} (standalone)" if is_standalone(data) else exists
             latest = session_state(path).get("last") or "none"
-            rows.append((data["id"], data["distro"], data["project"], exists, latest))
+            rows.append(
+                (data["id"], data["distro"], data["project"], status_label, latest)
+            )
+            raw_conditions.append((data["id"], data["project"], exists))
         widths = [
             max(len(row[column]) for row in [headers, *rows])
             for column in range(len(headers))
@@ -9490,8 +9863,7 @@ def _main_command(args, argv):
                     value.ljust(width) for value, width in zip(row, widths)
                 ).rstrip()
             )
-        for row in rows:
-            ident, _, project, condition, _ = row
+        for ident, project, condition in raw_conditions:
             if condition in ("identity changed", "marker missing"):
                 print(
                     f"oc-box: {ident}: {condition}. Exit/stop its launcher, then use 'oc-box repair --workspace {ident}' to retain its environment and history.",
@@ -9579,6 +9951,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         args.command != "start"
         or selection is None
         or not selection[1]
+        or is_standalone(selection[1])
         or selection[1].get("ready") is not True
         or not web_studio_compat.is_supported_studio_version(
             selection[1].get("opencode_version")
@@ -9599,8 +9972,13 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 )
             if recheck_route is not None:
                 recheck_route()
+            reset_feature = (
+                "launch-standalone"
+                if selection is not None and is_standalone(selection[1])
+                else "launch"
+            )
             with loading_stage("Checking rootless Podman", stage="backend"):
-                check_backend(feature="launch")
+                check_backend(feature=reset_feature)
             backend_checked = True
         if invalid_registration is not None:
             recheck_route()
@@ -9631,7 +10009,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             recheck_route = routing.enter_context(
                 _ordinary_workspace_route(path, data, args.command)
             )
-        if request.mode in ("preferences", "policy", "fixed"):
+        if request.mode in ("preferences", "policy", "fixed", "opencode-version"):
             recheck_route()
             return _reset_without_launch(path, data, args, request)
         args._reset_request = request
@@ -9684,6 +10062,43 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             selected
             and opencode_compat.major(selected.get("opencode_version", "1.0.0")) == 2
         )
+    selected_data = selection[1] if selection is not None else None
+    if getattr(args, "_create_only", False) and selected_data is not None:
+        raise BoxError(
+            f"A workspace ({selected_data['id']}) is already registered for {selected_data['project']}. "
+            "Use 'oc-box start' to launch it or 'oc-box reset' to change it."
+        )
+    standalone_selected = is_standalone(selected_data) or bool(
+        getattr(args, "_create_standalone", False)
+    )
+    if standalone_selected:
+        if args.command == "sync":
+            raise BoxError(
+                "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+                "Use 'oc-box backup' to export this workspace."
+            )
+        if args.import_session:
+            raise BoxError(
+                "--import-session reads host OpenCode history and cannot be used on a standalone workspace."
+            )
+        if any(
+            (
+                getattr(args, "runtime_guard", False),
+                getattr(args, "runtime_slots", False),
+                getattr(args, "convert_legacy_container", False),
+                getattr(args, "rebuild_legacy_container", False),
+            )
+        ):
+            raise BoxError(
+                "Standalone workspaces manage their own in-container OpenCode runtime and cannot use host-binary runtime safeguards."
+            )
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            or getattr(args, "live_history_sync_sidebar", None) is not None
+        ):
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
     if args.command == "web":
         _, selected = selection
         web_attach_only = bool(
@@ -9694,13 +10109,16 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         if not web_attach_only:
             if recheck_route is not None:
                 recheck_route()
-            args._opencode_release = detect_opencode_release(isolated=True)
+            args._opencode_release = resolve_workspace_version(
+                selected, args, isolated=True
+            )
             _validate_web_release(args, args._opencode_release)
     if recheck_route is not None:
         recheck_route()
     if recheck_bulk is not None:
         recheck_bulk()
     if not args.repair_private_home and not stop_v2 and not backend_checked:
+        launch_feature = "launch-standalone" if standalone_selected else "launch"
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
                 **(
@@ -9709,7 +10127,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     else {}
                 ),
                 **(
-                    {"feature": "launch"}
+                    {"feature": launch_feature}
                     if args.command in ("start", "reset", "sync", "web")
                     else {}
                 ),
@@ -9739,10 +10157,21 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         if args.resume:
             raise BoxError("No workspace/session exists here to resume.")
         project = validate_project(args.project)
+        creating_standalone = bool(getattr(args, "_create_standalone", False))
         version = getattr(args, "_opencode_release", None)
         if version is None:
-            with loading_stage("Checking OpenCode version", stage="version"):
-                version = detect_opencode_release(isolated=args.command == "web")
+            if creating_standalone:
+                requested_version = getattr(args, "opencode_version", None)
+                if requested_version is not None:
+                    version = validate_standalone_version(requested_version)
+                else:
+                    with loading_stage(
+                        "Resolving latest OpenCode release", stage="version"
+                    ):
+                        version = resolve_standalone_opencode_version()
+            else:
+                with loading_stage("Checking OpenCode version", stage="version"):
+                    version = detect_opencode_release(isolated=args.command == "web")
         if args.command == "web":
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
@@ -9766,7 +10195,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
             )
         if args.image_preview:
-            image_preview_snapshot = validate_image_preview(version)
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--image-preview requires native OpenCode 2.x.")
+            if not creating_standalone:
+                image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
         if args.host_drop is True:
             validate_host_drop(version)
@@ -9805,6 +10237,16 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 return updates
 
             path, data = create_workspace(project, chosen_distro, extra=_slot_extra)
+        elif creating_standalone:
+            path, data = create_workspace(
+                project,
+                chosen_distro,
+                extra={
+                    "standalone": True,
+                    "opencode_version": version,
+                    "credentials": {"mode": "none", "env": [], "vault": []},
+                },
+            )
         else:
             path, data = create_workspace(project, chosen_distro)
     if gated and recheck_route is None:
@@ -10121,6 +10563,14 @@ def _locked_workspace_command(
         "purge",
     ) and workspace_reset.pending(sys.modules[__name__], path, data):
         raise BoxError(workspace_reset.PENDING_MESSAGE)
+    if is_standalone(data):
+        if args.command == "sync":
+            raise BoxError(
+                "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+                "Use 'oc-box backup' to export this workspace."
+            )
+        if data.get("slot_volume"):
+            raise BoxError("Standalone workspaces cannot use host digest-slot volumes.")
     if args.command == "sync" and getattr(args, "persisted", False):
         if migration.RECEIPT in data and record is None:
             raise BoxError(
@@ -10244,6 +10694,7 @@ def _locked_workspace_command(
     studio_options = {}
     if (
         not guard
+        and not is_standalone(data)
         and args.command == "start"
         and data.get("ready") is True
         and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
@@ -10289,10 +10740,17 @@ def _locked_workspace_command(
                 **studio_options,
             )
         )
+    if (
+        is_standalone(data)
+        and reset is not None
+        and reset.mode == "recreate"
+        and "opencode_version" in reset.settings
+    ):
+        args._opencode_release = validate_standalone_version(
+            reset.settings["opencode_version"]
+        )
     if args.command == "web":
-        args._opencode_release = getattr(
-            args, "_opencode_release", None
-        ) or detect_opencode_release(isolated=True)
+        args._opencode_release = resolve_workspace_version(data, args, isolated=True)
         _validate_web_release(args, args._opencode_release)
     if (
         args.image_preview
@@ -10303,9 +10761,12 @@ def _locked_workspace_command(
         or getattr(args, "live_history_sync_sidebar", None) is not None
         or getattr(args, "features_sidebar", None) is not None
     ):
-        version = getattr(args, "_opencode_release", None) or detect_opencode_release()
-        if args.image_preview and image_preview_snapshot is None:
-            image_preview_snapshot = validate_image_preview(version)
+        version = resolve_workspace_version(data, args)
+        if args.image_preview:
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--image-preview requires native OpenCode 2.x.")
+            if image_preview_snapshot is None and not is_standalone(data):
+                image_preview_snapshot = validate_image_preview(version)
         if (
             getattr(args, "live_history_sync", None) is not None
             and opencode_compat.major(version) != 2
@@ -10345,10 +10806,11 @@ def _locked_workspace_command(
             version = getattr(args, "_opencode_release", None)
             if version is None:
                 with loading_stage("Checking OpenCode version", stage="version"):
-                    version = detect_opencode_release()
+                    version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             if opencode_compat.major(version) == 2:
-                image_preview_snapshot = validate_image_preview(version)
+                if not is_standalone(data):
+                    image_preview_snapshot = validate_image_preview(version)
                 args._image_preview_enabled = True
             else:
                 startup_output.line(
@@ -10393,9 +10855,7 @@ def _locked_workspace_command(
         )
     if reset is not None and reset.mode == "client":
         if args.no_vault:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
             if opencode_compat.major(version) != 2:
                 raise BoxError("--no-vault requires native OpenCode 2.x.")
@@ -10443,15 +10903,21 @@ def _locked_workspace_command(
         elif reset.mode == "recreate":
             # Identity and credential validation take precedence; validate
             # CLI compatibility before deleting a working container.
-            if (
-                getattr(args, "_opencode_release", None) is not None
-                and detect_opencode_release() != args._opencode_release
-            ):
-                raise BoxError(
-                    "The host OpenCode release changed during credential preparation; reset was not performed. Retry with the intended executable."
+            if is_standalone(data):
+                target_release = reset.settings.get(
+                    "opencode_version", data.get("opencode_version")
                 )
-            if getattr(args, "_opencode_release", None) is None:
-                args._opencode_release = detect_opencode_release()
+                args._opencode_release = validate_standalone_version(target_release)
+            else:
+                if (
+                    getattr(args, "_opencode_release", None) is not None
+                    and detect_opencode_release() != args._opencode_release
+                ):
+                    raise BoxError(
+                        "The host OpenCode release changed during credential preparation; reset was not performed. Retry with the intended executable."
+                    )
+                if getattr(args, "_opencode_release", None) is None:
+                    args._opencode_release = detect_opencode_release()
             if (
                 opencode_compat.major(args._opencode_release) == 2
                 or credentials.has_unlocked_values()
@@ -10619,7 +11085,8 @@ def entrypoint():
             return
         try:
             fields = dict(
-                command=lifecycle_output.command_name() or command,
+                command=lifecycle_output.command_name()
+                or _journal_command_name(command),
                 workspace=lifecycle_output.workspace(),
                 exit_code=code,
                 duration_ms=int((time.monotonic() - started) * 1000),
@@ -10642,7 +11109,7 @@ def entrypoint():
 
     reporting = (
         lifecycle_output.invocation(
-            command,
+            _journal_command_name(command),
             verbose=launch_options.lifecycle_diagnostics,
             console_level=launch_options.verbose,
             capture_preparation=launch_options.capture_preparation,

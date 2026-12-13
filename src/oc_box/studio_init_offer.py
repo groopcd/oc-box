@@ -115,6 +115,7 @@ def _prepare_review(stack, box, path, data, deadline):
         import web_studio_compat as compat
     if (
         not _regular_host()
+        or box.is_standalone(data)
         or not compat.is_supported_studio_version(data.get("opencode_version"))
         or data.get("ready") is not True
         or data.get("distro") == "alpine"
@@ -262,6 +263,7 @@ def owning_review(box, path, data, args):
         import web_studio_compat as compat
     if (
         args.command != "start"
+        or box.is_standalone(data)
         or not compat.is_supported_studio_version(data.get("opencode_version"))
         or any(
             getattr(args, flag, None)

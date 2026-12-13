@@ -218,6 +218,8 @@ def collect_workspace(
     report = {
         "workspace_id": data["id"],
         "distro": data["distro"],
+        "standalone": data.get("standalone") is True,
+        "opencode_version": data.get("opencode_version"),
         "project": data["project"],
         "restore_incomplete": bool(data.get("restore_incomplete")),
         "container_project": data.get("container_project", data["project"]),
@@ -510,6 +512,12 @@ def print_tabular_report(report):
     for item in report["workspaces"]:
         print("\nWorkspace " + cli_table.cell(item["workspace_id"]))
         displayed = dict(item)
+        if displayed.get("standalone"):
+            displayed["mode"] = (
+                f"standalone (OpenCode {displayed.get('opencode_version') or 'unknown'})"
+            )
+            displayed["history"] = "local container volume only"
+            displayed.pop("host_archive_id", None)
         if "podman_args" in displayed:
             displayed["podman_args"] = cli_table.redacted_options(
                 displayed["podman_args"]
@@ -566,6 +574,10 @@ def print_report(report):
     )
     for item in items:
         print(f"\n{item['workspace_id']}")
+        if item.get("standalone"):
+            print(
+                f"  Mode: standalone (OpenCode {item.get('opencode_version') or 'unknown'})"
+            )
         print(f"  Project: {item['project']} ({item['project_status']})")
         if item["container_project"] != item["project"]:
             print(f"  In-container project path: {item['container_project']}")
@@ -585,7 +597,10 @@ def print_report(report):
         print(
             f"  Session: {item['session_id'] or 'none'} | Recorded sessions: {item['recorded_sessions']}"
         )
-        print(f"  Host archive: {item['host_archive_id'] or 'not recorded'}")
+        if item.get("standalone"):
+            print("  History: local container volume only")
+        else:
+            print(f"  Host archive: {item['host_archive_id'] or 'not recorded'}")
         print(
             f"  Created: {item['created_at'] or 'n/a'} | Restarts: {item['restarts'] if item['restarts'] is not None else 'n/a'}"
         )
