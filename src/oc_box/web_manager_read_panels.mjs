@@ -76,6 +76,7 @@ const boolean = value => typeof value === "boolean";
 const category = values => value => values.includes(value);
 const title = value => value[0].toUpperCase() + value.slice(1);
 const yesNo = value => value ? "Yes" : "No";
+const rawBytes = value => `${value} B`;
 const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
 const bytes = value => {
   if (value < 1024) return `${value} B`;
@@ -141,6 +142,13 @@ const storageFields = [
   ["rootfs_bytes", "Root filesystem (may include shared layers)", amount, bytes],
   ["private_home_bytes", "Private home size", amount, bytes],
   ["project_bytes", "Project size", amount, bytes],
+];
+const rawStorageFields = [
+  sample, project, ["private_home_state", "Private home", category(homeStates), title],
+  ["writable_layer_bytes", "Writable container layer", amount, rawBytes],
+  ["rootfs_bytes", "Root filesystem (may include shared layers)", amount, rawBytes],
+  ["private_home_bytes", "Private home size", amount, rawBytes],
+  ["project_bytes", "Project size", amount, rawBytes],
 ];
 
 function dataValue(record, key) {
@@ -304,13 +312,14 @@ function statusResult(document, raw) {
   return grid;
 }
 
-function storageReadings(raw) {
-  const data = fields(raw, fieldNames(storageFields));
+function storageReadings(raw, { humanBytes = true } = {}) {
+  const spec = humanBytes ? storageFields : rawStorageFields;
+  const data = fields(raw, fieldNames(spec));
   if ((data.project_bytes !== null && data.project_status !== "present") ||
       (data.private_home_bytes !== null && data.private_home_state !== "present")) {
     throw new TypeError();
   }
-  return readings(data, storageFields);
+  return readings(data, spec);
 }
 
 /**
@@ -324,6 +333,7 @@ function storageReadings(raw) {
 export function createManagerReadPanels(mount, {
   request, ownsMount = () => true, permits = () => true, canFollow = () => true, sessions,
   sessionActions, sessionTree, sessionBackup, sessionFavorites, openSession = null,
+  humanBytes = true,
 } = {}) {
   if (mount?.localName !== "div" || mount.hasChildNodes() ||
       mounted.has(mount) || typeof request !== "function" || typeof ownsMount !== "function" ||
@@ -485,7 +495,7 @@ export function createManagerReadPanels(mount, {
             navigate: next => void load(panel, "sessions", null, next),
           }) :
           table(document, "Workspace storage snapshot", ["Reading", "Value"],
-            storageReadings(raw), { rowHeaders: true });
+            storageReadings(raw, { humanBytes }), { rowHeaders: true });
         if (!current()) return;
         panel.result.replaceChildren(result);
         panel.notice.textContent = kind === "measure" ? "Storage measurement returned. Unknown sizes have no verified reading."
@@ -957,6 +967,7 @@ async function mountApprovedReads(mount, {
         () => readKey !== null && currentDocument()) : null,
       sessionBackup: sessionBackup?.open,
       openSession: liveMode ? openSession : null,
+      humanBytes: !presentApproval || liveMode,
       permits: allows,
       canFollow: () => readKey !== null,
       ownsMount() {

@@ -64,14 +64,6 @@ _UTC = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})? UTC"
 )
 _AMOUNT = re.compile(r"(0|[1-9][0-9]{0,15}) B")
-_HUMAN_AMOUNT = re.compile(r"([0-9]+(?:\.[0-9]{1,2})?) (KiB|MiB|GiB|TiB|PiB)")
-_UNIT_SCALE = {
-    "KiB": 1024,
-    "MiB": 1024**2,
-    "GiB": 1024**3,
-    "TiB": 1024**4,
-    "PiB": 1024**5,
-}
 
 _BROWSER_MEASUREMENTS: dict[int, tuple[ref, tuple]] = {}
 _HOST_EVIDENCE: dict[int, tuple[ref, tuple]] = {}
@@ -641,14 +633,8 @@ def _snapshot_values(tree, card, *, measured):
                 parsed.append(None)
             else:
                 amount = _AMOUNT.fullmatch(size)
-                if amount is not None:
-                    exact = int(amount[1])
-                else:
-                    human = _HUMAN_AMOUNT.fullmatch(size)
-                    _require(human is not None)
-                    exact = round(float(human[1]) * _UNIT_SCALE[human[2]])
-                _require(0 <= exact <= _MAX_SAFE_INT)
-                parsed.append(exact)
+                _require(amount is not None and int(amount[1]) <= _MAX_SAFE_INT)
+                parsed.append(int(amount[1]))
     else:
         _require(sizes == ["Unknown"] * 4)
         parsed = [None, None, None, None]
