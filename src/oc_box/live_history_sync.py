@@ -141,6 +141,9 @@ MAX_ACTION = 180.0
 QUIET_WIRE_LIMIT = 16 * 1024 * 1024
 KEEPALIVE_IDLE_MAX = 3.5
 PART_PARALLEL_MIN_SPAN = 10000
+# Multi-threaded row hashing only wins on free-threaded Python; under the GIL,
+# HASHLIB_GIL_MINSIZE=2048 causes 4 threads to contend and run slower than 1.
+PART_PARALLEL_ENABLED = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
 TMPFS_MAGIC = 0x01021994
 PROC_SUPER_MAGIC = 0x9FA0
@@ -1055,7 +1058,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
             )
             n_workers = min(4, max(1, os.cpu_count() or 2))
             rowid_bounds = None
-            if not has_user_rowid and n_workers > 1:
+            if PART_PARALLEL_ENABLED and not has_user_rowid and n_workers > 1:
                 try:
                     bounds = conn.execute(
                         f'SELECT MIN(_rowid_), MAX(_rowid_) FROM main."{part_tbl}"'
@@ -4004,15 +4007,24 @@ class LiveBackgroundSync:
                 except OSError:
                     target_size = None
                 use_cli_fallback = target_size is not None and target_size > direct_cap
+                direct_fn = host_archive_service.archive_session_direct
+                use_dict_fastpath = (
+                    not use_cli_fallback
+                    and getattr(direct_fn, "__module__", "")
+                    == host_archive_service.__name__
+                )
                 payload_bytes = None
                 if not use_cli_fallback:
-                    payload_bytes = json.dumps(archived, separators=(",", ":")).encode(
-                        "utf-8"
-                    )
-                    payload_len = len(payload_bytes)
-                    if payload_len > direct_cap:
-                        use_cli_fallback = True
-                        payload_bytes = None
+                    if use_dict_fastpath:
+                        payload_len = target_size if target_size is not None else 0
+                    else:
+                        payload_bytes = json.dumps(
+                            archived, separators=(",", ":")
+                        ).encode("utf-8")
+                        payload_len = len(payload_bytes)
+                        if payload_len > direct_cap:
+                            use_cli_fallback = True
+                            payload_bytes = None
                 else:
                     payload_len = target_size
                 # Keep background writes strictly within Quit's 35s stop window so
@@ -4033,17 +4045,31 @@ class LiveBackgroundSync:
                 try:
                     if not use_cli_fallback:
                         try:
-                            readback = host_archive_service.archive_session_direct(
-                                executable,
-                                host_env,
-                                cwd,
-                                archive_id,
-                                payload_bytes,
-                                replace=replace,
-                                expected_version=self._expected_version,
-                                gate=write_gate,
-                                deadline=write_deadline,
-                            )
+                            if use_dict_fastpath:
+                                readback = direct_fn(
+                                    executable,
+                                    host_env,
+                                    cwd,
+                                    archive_id,
+                                    payload_bytes=None,
+                                    archive_dict=archived,
+                                    replace=replace,
+                                    expected_version=self._expected_version,
+                                    gate=write_gate,
+                                    deadline=write_deadline,
+                                )
+                            else:
+                                readback = direct_fn(
+                                    executable,
+                                    host_env,
+                                    cwd,
+                                    archive_id,
+                                    payload_bytes,
+                                    replace=replace,
+                                    expected_version=self._expected_version,
+                                    gate=write_gate,
+                                    deadline=write_deadline,
+                                )
                         except host_archive_service.DirectArchiveError as exc:
                             if (
                                 exc.category in ("oversize", "unsupported")

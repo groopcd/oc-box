@@ -417,7 +417,8 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.2", {"shell", "subagent"}),
             ("2.5.0", {"shell", "subagent"}),
             ("2.5.1", {"shell", "subagent"}),
-            ("2.6.0", {"shell"}),
+            ("2.6.0", {"shell", "subagent"}),
+            ("3.0.0", {"shell"}),
             ("2.5.0-rc1", {"shell"}),
             ("2.3.01", {"shell"}),
             ("2.3.٢", {"shell"}),
@@ -922,7 +923,9 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.0", True, None),
             ("2.4.2", True, None),
             ("2.5.0", True, None),
-            ("2.6.0", False, None),
+            ("2.6.0", True, None),
+            ("3.0.0", False, None),
+            ("2.6.0-rc1", False, None),
             ("2.4.1", False, "video"),
             ("2.5.0", False, "video"),
             ("2.4.1", False, "codemode"),
@@ -969,7 +972,9 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.1", [self.busy, jobs] * 2, True),
             ("2.4.2", [self.busy, jobs] * 2, True),
             ("2.5.0", [self.busy, jobs] * 2, True),
-            ("2.6.0", [self.busy, jobs] * 2, False),
+            ("2.6.0", [self.busy, jobs] * 2, True),
+            ("3.0.0", [self.busy, jobs] * 2, False),
+            ("2.6.0-rc1", [self.busy, jobs] * 2, False),
             ("2.3.2", [self.idle, jobs, self.busy, jobs], False),
             ("2.3.2", [self.busy, jobs, self.idle, jobs], False),
             (
@@ -2010,6 +2015,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                                         "2.4.3",
                                         "2.5.0",
                                         "2.5.1",
+                                        "2.6.0",
                                     )
                                     and stage == "sync"
                                     and isinstance(error, box.HistoryPending)

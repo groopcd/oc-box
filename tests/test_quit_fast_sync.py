@@ -1447,6 +1447,7 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
                     side_effect=lambda *a, **kw: _SpyProxy(real_connect(*a, **kw)),
                 ),
             ):
+                ns["PART_PARALLEL_ENABLED"] = True
                 ns["PART_PARALLEL_MIN_SPAN"] = 10000
                 res_parallel = ns["_db_session_hashes"](
                     str(par_db), time.monotonic() + 10.0, directory=str(self.project)
@@ -1464,6 +1465,7 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
                 self.assertEqual(first_four[idx - 1][1] + 1, first_four[idx][0])
 
             # Force single-threaded scan and assert 100% bit-for-bit equality!
+            ns["PART_PARALLEL_ENABLED"] = False
             ns["PART_PARALLEL_MIN_SPAN"] = 10**12
             res_single = ns["_db_session_hashes"](
                 str(par_db), time.monotonic() + 10.0, directory=str(self.project)
@@ -1476,6 +1478,7 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             self.assertEqual(res_parallel_all, res_single_all)
 
             # 3. Concurrent WAL write during parallel worker scan MUST fail closed (mid-post-mismatch)!
+            ns["PART_PARALLEL_ENABLED"] = True
             ns["PART_PARALLEL_MIN_SPAN"] = 10000
             fired = {"done": False}
             f_lock = threading.Lock()

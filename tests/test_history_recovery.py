@@ -1742,7 +1742,7 @@ for line in sys.stdin:
                 )
         for release in (
             "2.2.8",
-            "2.6.0",
+            "2.6.0-dev",
             "2.5.0-dev",
             "2.5.0-rc1",
             "2.5.0+unknown",
@@ -1869,7 +1869,7 @@ for line in sys.stdin:
                 "refusal": "custom-podman-options",
             },
             "unsupported-version": {
-                "release": "2.6.0",
+                "release": "2.2.8",
                 "refusal": "unsupported-version",
             },
             "retained-mixed-250": {
