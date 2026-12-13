@@ -2644,6 +2644,142 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
                 self.assertEqual(c4["unchanged"], 6)
                 self.assertEqual(c4["updated"], 0)
 
+    def test_cli_fallback_abort_after_delete_or_import_marks_mutated_true(self):
+        from oc_box import host_archive_service
+
+        with tempfile.TemporaryDirectory(prefix="oc-box-cli-mut-") as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            ws_path = ws_dir / "workspace.json"
+            target = ws_dir / "archive.json"
+            target.write_text("{}")
+            data = {
+                "id": "a" * 32,
+                "project": str(root / "proj"),
+                "opencode_version": "2.5.1",
+            }
+            archive_id = "ses_" + "a" * 12 + "_test"
+            archived = {"info": {"id": archive_id}, "messages": []}
+            host_env = {"HOME": str(root), "PATH": os.environ.get("PATH", "/usr/bin")}
+
+            # Case 1: Stop arrives right after --pure session delete (replace=True) -> mutated=True!
+            sync = lhs.LiveBackgroundSync(
+                box,
+                ws_path,
+                data,
+                {
+                    "url": "http://127.0.0.1:1",
+                    "password": "x" * 40,
+                    "workspace": data["id"],
+                },
+                expected_version="2.5.1",
+                executable="/usr/bin/true",
+                host_env=host_env,
+            )
+
+            def fake_run_replace(cmd, **_kwargs):
+                if "api" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, '{"data":[],"cursor":{"next":null}}', ""
+                    )
+                if "delete" in cmd:
+                    sync._stop_event.set()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with patch.object(box, "run", side_effect=fake_run_replace):
+                with self.assertRaises(host_archive_service.DirectArchiveError) as cm:
+                    sync._archive_via_cli_fallback(
+                        "/usr/bin/true",
+                        host_env,
+                        root,
+                        target,
+                        archived,
+                        archive_id,
+                        replace=True,
+                        latest_state={},
+                        sid="ses_orig",
+                        deadline=time.monotonic() + 30.0,
+                    )
+            self.assertEqual(cm.exception.category, "admission")
+            self.assertTrue(cm.exception.mutated)
+
+            # Case 2: Stop arrives right after --pure import (replace=False) -> mutated=True and records host_sessions!
+            sync2 = lhs.LiveBackgroundSync(
+                box,
+                ws_path,
+                data,
+                {
+                    "url": "http://127.0.0.1:1",
+                    "password": "x" * 40,
+                    "workspace": data["id"],
+                },
+                expected_version="2.5.1",
+                executable="/usr/bin/true",
+                host_env=host_env,
+            )
+            state2 = {}
+
+            def fake_run_import(cmd, **_kwargs):
+                if "import" in cmd:
+                    sync2._stop_event.set()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with patch.object(box, "run", side_effect=fake_run_import):
+                with self.assertRaises(host_archive_service.DirectArchiveError) as cm2:
+                    sync2._archive_via_cli_fallback(
+                        "/usr/bin/true",
+                        host_env,
+                        root,
+                        target,
+                        archived,
+                        archive_id,
+                        replace=False,
+                        latest_state=state2,
+                        sid="ses_orig",
+                        deadline=time.monotonic() + 30.0,
+                    )
+            self.assertEqual(cm2.exception.category, "admission")
+            self.assertTrue(cm2.exception.mutated)
+            self.assertEqual(
+                state2.get("host_sessions", {}).get("ses_orig"), archive_id
+            )
+
+            # Case 3: Stop already set BEFORE import runs -> mutated stays False!
+            sync3 = lhs.LiveBackgroundSync(
+                box,
+                ws_path,
+                data,
+                {
+                    "url": "http://127.0.0.1:1",
+                    "password": "x" * 40,
+                    "workspace": data["id"],
+                },
+                expected_version="2.5.1",
+                executable="/usr/bin/true",
+                host_env=host_env,
+            )
+            sync3._stop_event.set()
+            state3 = {}
+            with self.assertRaises(host_archive_service.DirectArchiveError) as cm3:
+                sync3._archive_via_cli_fallback(
+                    "/usr/bin/true",
+                    host_env,
+                    root,
+                    target,
+                    archived,
+                    archive_id,
+                    replace=False,
+                    latest_state=state3,
+                    sid="ses_orig",
+                    deadline=time.monotonic() + 30.0,
+                )
+            self.assertEqual(cm3.exception.category, "admission")
+            self.assertFalse(cm3.exception.mutated)
+            self.assertEqual(state3, {})
+
 
 if __name__ == "__main__":
     unittest.main()
