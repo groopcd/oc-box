@@ -535,7 +535,9 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         )
         self.conn.commit()
         res_global = self._query_hashes()
-        self.assertEqual(res_global, {"ok": True, "available": False})
+        self.assertEqual(
+            res_global, {"ok": True, "available": False, "reason": "data-invalid"}
+        )
 
     def test_duplicate_part_ordinal_without_pk_marks_session_ineligible(self):
         dup_db = self.root / "dup.db"
@@ -578,12 +580,15 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         # Symlink DB refuses!
         sym = self.root / "sym.db"
         sym.symlink_to(self.db_path)
-        self.assertEqual(self._query_hashes(sym), {"ok": True, "available": False})
+        self.assertEqual(
+            self._query_hashes(sym),
+            {"ok": True, "available": False, "reason": "unsafe-file"},
+        )
 
         # Missing DB refuses!
         self.assertEqual(
             self._query_hashes(self.root / "missing.db"),
-            {"ok": True, "available": False},
+            {"ok": True, "available": False, "reason": "missing-db"},
         )
 
         # Symlink -wal sidecar refuses!
@@ -595,7 +600,10 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         finally:
             c_wal.close()
         (self.root / "wal_sym.db-wal").symlink_to(self.db_path)
-        self.assertEqual(self._query_hashes(wal_db), {"ok": True, "available": False})
+        self.assertEqual(
+            self._query_hashes(wal_db),
+            {"ok": True, "available": False, "reason": "unsafe-file"},
+        )
 
         # Optional blob_v2 without session_id column: empty -> ok, non-empty -> unavailable!
         nosid_db = self.root / "nosid.db"
@@ -607,7 +615,8 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             c_no.execute("INSERT INTO blob_v2 (id, hash) VALUES ('b1', 'h1')")
             c_no.commit()
             self.assertEqual(
-                self._query_hashes(nosid_db), {"ok": True, "available": False}
+                self._query_hashes(nosid_db),
+                {"ok": True, "available": False, "reason": "data-invalid"},
             )
         finally:
             c_no.close()
@@ -623,7 +632,8 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             )
             c_v.commit()
             self.assertEqual(
-                self._query_hashes(view_db), {"ok": True, "available": False}
+                self._query_hashes(view_db),
+                {"ok": True, "available": False, "reason": "schema-invalid"},
             )
         finally:
             c_v.close()
@@ -690,7 +700,7 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         exec(compile(body, "<worker_script>", "exec"), ns)
         self.assertEqual(
             ns["_db_session_hashes"]("//localhost/foo.db", None),
-            {"ok": True, "available": False},
+            {"ok": True, "available": False, "reason": "invalid-path"},
         )
 
     def test_concurrent_wal_write_journal_file_and_hardlink_fail_closed(self):
@@ -699,7 +709,10 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         # 1. Presence of -journal refuses immediately!
         jrn = Path(str(self.db_path) + "-journal")
         jrn.write_bytes(b"")
-        self.assertEqual(self._query_hashes(), {"ok": True, "available": False})
+        self.assertEqual(
+            self._query_hashes(),
+            {"ok": True, "available": False, "reason": "journal-present"},
+        )
         jrn.unlink()
         self.assertTrue(self._query_hashes()["available"])
 
@@ -707,13 +720,16 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         hlink = self.root / "hardlink.db"
         os.link(self.db_path, hlink)
         try:
-            self.assertEqual(self._query_hashes(), {"ok": True, "available": False})
+            self.assertEqual(
+                self._query_hashes(),
+                {"ok": True, "available": False, "reason": "unsafe-file"},
+            )
         finally:
             hlink.unlink()
         self.assertTrue(self._query_hashes()["available"])
 
         # 3. Concurrent WAL write mid-scan (between snapshot acquisition and final SELECT)
-        #    is caught by post_state != mid_state and returns available=False!
+        #    is caught by mid-post check (WAL/shm header change) and returns available=False!
         wal_db = self.root / "concurrent_wal.db"
         wconn = sqlite3.connect(str(wal_db))
         try:
@@ -760,7 +776,10 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             ):
                 raced = ns["_db_session_hashes"](str(wal_db), time.monotonic() + 10.0)
             self.assertTrue(fired["done"])
-            self.assertEqual(raced, {"ok": True, "available": False})
+            self.assertEqual(
+                raced,
+                {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+            )
         finally:
             wconn.close()
 
@@ -827,7 +846,214 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         finally:
             c3.close()
         self.assertEqual(
-            self._query_hashes(dup_mid_db), {"ok": True, "available": False}
+            self._query_hashes(dup_mid_db),
+            {"ok": True, "available": False, "reason": "data-invalid"},
+        )
+
+    def test_readonly_wal_shm_ctime_bump_succeeds_while_shm_header_write_fails_closed(
+        self,
+    ):
+        import struct
+
+        wal_db = self.root / "ro_shm.db"
+        wconn = sqlite3.connect(str(wal_db))
+        try:
+            wconn.execute("PRAGMA journal_mode=WAL")
+            _create_v2_schema(wconn)
+            _insert_session(wconn, "ses_ro", str(self.project), title="RO")
+
+            wal_file = Path(str(wal_db) + "-wal")
+            shm_file = Path(str(wal_db) + "-shm")
+            self.assertTrue(wal_file.is_file())
+            self.assertTrue(shm_file.is_file())
+            self.assertGreaterEqual(shm_file.stat().st_size, 32)
+
+            src = lhs.WORKER_SCRIPT
+            body = src.split('if __name__ == "__main__":', 1)[0]
+            body = body.replace("os.environ.clear()\n", "").replace(
+                'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n', ""
+            )
+            ns = {}
+            exec(compile(body, "<worker_script>", "exec"), ns)
+
+            real_connect = sqlite3.connect
+
+            # 1. Pure read-only SQLite query + explicit -wal ctime / -shm mtime+ctime bump
+            #    while -shm WAL-index header (bytes 0..32) is unchanged -> MUST succeed!
+            ro_fired = {"done": False}
+            wal_st_before = wal_file.lstat()
+            shm_st_before = shm_file.lstat()
+
+            class _ReadOnlySideEffectProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    res = self._inner.execute(sql, *a, **kw)
+                    if not ro_fired["done"] and 'FROM main."session_v2"' in sql:
+                        ro_fired["done"] = True
+                        # Open a concurrent read-only SQLite reader AND bump -wal ctime
+                        # (preserving mtime) + -shm mtime/ctime (simulating read-mark updates).
+                        rconn = real_connect(f"file:{wal_db}?mode=ro", uri=True)
+                        try:
+                            rconn.execute("SELECT count(*) FROM session_v2").fetchone()
+                        finally:
+                            rconn.close()
+                        os.utime(
+                            wal_file,
+                            ns=(
+                                wal_st_before.st_atime_ns + 5000,
+                                wal_st_before.st_mtime_ns,
+                            ),
+                        )
+                        os.utime(
+                            shm_file,
+                            ns=(
+                                shm_st_before.st_atime_ns + 5000,
+                                shm_st_before.st_mtime_ns + 5000,
+                            ),
+                        )
+                    return res
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *a, **kw: _ReadOnlySideEffectProxy(
+                    real_connect(*a, **kw)
+                ),
+            ):
+                res_ro = ns["_db_session_hashes"](
+                    str(wal_db), time.monotonic() + 10.0, directory=str(self.project)
+                )
+            self.assertTrue(ro_fired["done"])
+            self.assertTrue(res_ro["available"])
+            self.assertIn("ses_ro", res_ro["hashes"])
+
+            # 2. Mutating -shm WAL-index header (iChange/mxFrame in bytes 0..32) even with
+            #    identical -wal size & mtime -> MUST fail closed with mid-post-mismatch!
+            hdr_fired = {"done": False}
+            orig_hdr = shm_file.read_bytes()[:32]
+
+            class _ShmHeaderMutateProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    res = self._inner.execute(sql, *a, **kw)
+                    if not hdr_fired["done"] and 'FROM main."session_v2"' in sql:
+                        hdr_fired["done"] = True
+                        fields = list(struct.unpack("<IIIIIIII", orig_hdr))
+                        fields[2] = (fields[2] + 1) & 0xFFFFFFFF  # iChange
+                        fields[4] = (fields[4] + 1) & 0xFFFFFFFF  # mxFrame
+                        mutated = struct.pack("<IIIIIIII", *fields)
+                        fd = os.open(str(shm_file), os.O_RDWR)
+                        try:
+                            os.pwrite(fd, mutated, 0)
+                        finally:
+                            os.close(fd)
+                    return res
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            try:
+                with patch.object(
+                    sqlite3,
+                    "connect",
+                    side_effect=lambda *a, **kw: _ShmHeaderMutateProxy(
+                        real_connect(*a, **kw)
+                    ),
+                ):
+                    res_mut = ns["_db_session_hashes"](
+                        str(wal_db),
+                        time.monotonic() + 10.0,
+                        directory=str(self.project),
+                    )
+                self.assertTrue(hdr_fired["done"])
+                self.assertEqual(
+                    res_mut,
+                    {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+                )
+            finally:
+                # Restore original -shm header before closing wconn cleanly.
+                fd = os.open(str(shm_file), os.O_RDWR)
+                try:
+                    os.pwrite(fd, orig_hdr, 0)
+                finally:
+                    os.close(fd)
+        finally:
+            wconn.close()
+
+    def test_directory_filtering_skips_foreign_rows_and_catches_cross_session_parts(
+        self,
+    ):
+        other_dir = str(self.root / "other_project")
+        _insert_session(self.conn, "ses_target_ok", str(self.project), title="TargetOK")
+        _insert_session(
+            self.conn, "ses_target_cross", str(self.project), title="TargetCross"
+        )
+        _insert_session(self.conn, "ses_foreign_ok", other_dir, title="ForeignOK")
+        _insert_session(
+            self.conn, "ses_foreign_orphan", other_dir, title="ForeignOrphan"
+        )
+
+        # Cross-session part: foreign session_part pointing at target session's message!
+        self.conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES ('msg_ses_target_cross_1', 'ses_foreign_ok', 7, 'text', '{}')"
+        )
+        # Foreign-only orphan part: should NOT poison target directory!
+        self.conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES ('msg_nonexistent_foreign', 'ses_foreign_orphan', 0, 'text', '{}')"
+        )
+        self.conn.commit()
+
+        # Worker defaults to pinned self.project directory!
+        res_target = self._query_hashes()
+        self.assertTrue(res_target["available"])
+        self.assertEqual(set(res_target["hashes"]), {"ses_target_ok"})
+        self.assertEqual(res_target["ineligible"], ["ses_target_cross"])
+        self.assertNotIn("ses_foreign_ok", res_target["hashes"])
+        self.assertNotIn("ses_foreign_orphan", res_target["ineligible"])
+
+        # Passing directory=None scans ALL directories and produces identical hash for target!
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as worker:
+            res_all = worker.db_session_hashes(directory=None)
+            res_other = worker.db_session_hashes(directory=other_dir)
+        self.assertTrue(res_all["available"])
+        self.assertEqual(
+            res_all["hashes"]["ses_target_ok"], res_target["hashes"]["ses_target_ok"]
+        )
+        self.assertIn("ses_target_cross", res_all["ineligible"])
+        self.assertIn("ses_foreign_ok", res_all["ineligible"])
+        self.assertTrue(res_other["available"])
+        self.assertEqual(res_other["hashes"], {})
+        self.assertEqual(
+            set(res_other["ineligible"]), {"ses_foreign_ok", "ses_foreign_orphan"}
+        )
+
+        # Target-side cross-session part pointing at a foreign message ALSO fails closed!
+        _insert_session(self.conn, "ses_target_bad", str(self.project), title="Bad")
+        self.conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES ('msg_ses_foreign_ok_1', 'ses_target_bad', 3, 'text', '{}')"
+        )
+        self.conn.commit()
+        res_target2 = self._query_hashes()
+        self.assertTrue(res_target2["available"])
+        self.assertEqual(set(res_target2["hashes"]), {"ses_target_ok"})
+        self.assertEqual(
+            set(res_target2["ineligible"]), {"ses_target_cross", "ses_target_bad"}
         )
 
 
@@ -1539,9 +1765,299 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(quit_conn)
         self.assertEqual(forced, frozenset({"ses_selected", "ses_bg_touched"}))
 
+        # Legacy stop dict without write_clean falls back to clean_stop=False -> _QUIT_FORCE_ALL.
         quit_conn2, forced2 = run_launch(clean_stop=False)
         self.assertIsNotNone(quit_conn2)
         self.assertIs(forced2, box._QUIT_FORCE_ALL)
+
+    def test_launch_client_decouples_readonly_worker_abort_from_quit_force_all(self):
+        captured = []
+
+        def fake_sync_sessions(path, data, *, announce=True):
+            captured.append(box._QUIT_FORCE_FULL_SESSIONS.get())
+            return True
+
+        def run_case(*, clean_stop: bool, write_clean: bool):
+            captured.clear()
+            owner = workspace_service.Owner.__new__(workspace_service.Owner)
+            owner.connection = {
+                "url": "http://127.0.0.1:42424",
+                "password": "p" * 48,
+                "workspace": self.data["id"],
+            }
+            owner.ready = True
+            owner.closing = True
+            owner.clients = 0
+            owner._named_stop_token = None
+            owner._guest_stop_token = None
+            owner._stop_token = None
+            owner.child = None
+            owner.publish = MagicMock()
+            owner.wait_clients = MagicMock()
+            owner.set_live_history_sync = MagicMock()
+
+            args = MagicMock()
+            args.command = "start"
+            args.new = False
+            args.model = None
+            args.resume = True
+            args.host_drop = None
+            args._activity_timeline = False
+            args._inline_timestamps = False
+
+            fake_live = MagicMock()
+            fake_live.is_alive.return_value = False
+            fake_live.stop.return_value = {
+                "clean_stop": clean_stop,
+                "write_clean": write_clean,
+                "touched_sessions": ["ses_bg_touched"],
+            }
+            fake_live.touched_sessions.return_value = frozenset({"ses_bg_touched"})
+
+            with (
+                patch.object(
+                    box, "refresh_sessions", return_value={"last": "ses_selected"}
+                ),
+                patch.object(box, "effective_live_history_sync", return_value=True),
+                patch.object(
+                    box, "effective_live_history_sync_sidebar", return_value=False
+                ),
+                patch.object(box, "effective_host_file_open", return_value=False),
+                patch.object(box, "effective_host_drop", return_value=False),
+                patch.object(box, "effective_host_clipboard", return_value=False),
+                patch.object(
+                    box, "_client_features_sidebar_payload", return_value=None
+                ),
+                patch.object(
+                    workspace_service, "live_worker_eligible", return_value=True
+                ),
+                patch.object(host_archive_service, "_can_pin_child", return_value=True),
+                patch.object(lhs, "LiveBackgroundSync", return_value=fake_live),
+                patch.object(
+                    workspace_service,
+                    "client_command",
+                    return_value=["/usr/bin/true"],
+                ),
+                patch.object(box, "run_native_tui", return_value=0),
+                patch.object(workspace_service, "cancel_background_jobs_on_exit"),
+                patch.object(workspace_service, "wait_history"),
+                patch.object(box, "sync_sessions", side_effect=fake_sync_sessions),
+            ):
+                box.launch_client(
+                    self.ws_path, self.data, args, "2.5.1", None, owner=owner
+                )
+            return captured[0]
+
+        # Read-only worker abort (clean_stop=False, write_clean=True, thread stopped)
+        # MUST NOT set _QUIT_FORCE_ALL; touched + selected sessions remain forced!
+        forced_ro = run_case(clean_stop=False, write_clean=True)
+        self.assertIsNot(forced_ro, box._QUIT_FORCE_ALL)
+        self.assertEqual(forced_ro, frozenset({"ses_selected", "ses_bg_touched"}))
+
+        # Uncertain host write failure (write_clean=False) MUST still force ALL!
+        forced_wr = run_case(clean_stop=True, write_clean=False)
+        self.assertIs(forced_wr, box._QUIT_FORCE_ALL)
+
+    def test_transient_mid_post_mismatch_retries_once_and_non_transient_does_not_retry(
+        self,
+    ):
+        import io
+
+        for i in range(1, 4):
+            _insert_session(
+                self.conn, f"ses_r_{i:03d}", str(self.project), title=f"R{i}"
+            )
+        self._run_quit_pass()
+
+        def run_with_sequence(seq):
+            calls = []
+            sleeps = []
+            out = io.StringIO()
+            counts = dict.fromkeys(
+                (
+                    "sessions",
+                    "exported",
+                    "unchanged",
+                    "updated",
+                    "pending",
+                    "interrupted",
+                ),
+                0,
+            )
+            live = {**self.srv.endpoint, "workspace": self.data["id"]}
+            self.srv.clear_requests()
+            with lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project),
+                local=True,
+                version="2.5.1",
+                db_path=str(self.db_path),
+            ) as worker:
+                orig_db = worker.db_session_hashes
+
+                def scripted_db(timeout=60.0):
+                    idx = len(calls)
+                    calls.append(idx)
+                    item = seq[idx]
+                    return orig_db(timeout=timeout) if item == "REAL" else item
+
+                worker.db_session_hashes = scripted_db
+                t_live = workspace_service.CONNECTION.set(live)
+                t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+                t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+                t_force = box._QUIT_FORCE_FULL_SESSIONS.set(())
+                try:
+                    with (
+                        patch.object(box, "state_root", return_value=self.state_root),
+                        patch.object(
+                            box.lifecycle_output, "concise", return_value=False
+                        ),
+                        patch.object(
+                            box.time, "sleep", side_effect=lambda d: sleeps.append(d)
+                        ),
+                        patch("sys.stdout", out),
+                    ):
+                        box._sync_sessions(
+                            self.ws_path,
+                            self.data,
+                            time.monotonic(),
+                            "private-endpoint",
+                            counts,
+                        )
+                finally:
+                    box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                    box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                    box._LIVE_EXPORT_WORKER.reset(t_worker)
+                    workspace_service.CONNECTION.reset(t_live)
+            return counts, calls, sleeps, out.getvalue()
+
+        # 1. Transient mid-post-mismatch retries ONCE after 0.2s and succeeds on attempt 2!
+        c1, calls1, sleeps1, out1 = run_with_sequence(
+            [
+                {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+                "REAL",
+            ]
+        )
+        self.assertEqual(len(calls1), 2)
+        self.assertEqual(sleeps1, [0.2])
+        self.assertEqual(c1["exported"], 0)
+        self.assertEqual(c1["unchanged"], 3)
+        self.assertEqual(self.srv.export_requests(), [])
+        self.assertIn("db_fastpath=3,", out1)
+
+        # 2. Persistent mid-post-mismatch caps at 2 attempts (1 retry max) & logs reason!
+        c2, calls2, sleeps2, out2 = run_with_sequence(
+            [
+                {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+                {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+            ]
+        )
+        self.assertEqual(len(calls2), 2)
+        self.assertEqual(sleeps2, [0.2])
+        self.assertEqual(c2["exported"], 3)
+        self.assertIn("db_fastpath=0(mid-post-mismatch),", out2)
+
+        # 3. Non-transient reason (journal-present) NEVER retries (1 attempt, 0 sleeps)!
+        c3, calls3, sleeps3, out3 = run_with_sequence(
+            [{"ok": True, "available": False, "reason": "journal-present"}]
+        )
+        self.assertEqual(len(calls3), 1)
+        self.assertEqual(sleeps3, [])
+        self.assertEqual(c3["exported"], 3)
+        self.assertIn("db_fastpath=0(journal-present),", out3)
+
+    def test_eligible_export_digest_reuses_verified_archives_without_double_hashing(
+        self,
+    ):
+        for i in range(1, 4):
+            _insert_session(
+                self.conn, f"ses_v_{i:03d}", str(self.project), title=f"V{i}"
+            )
+        self._run_quit_pass()
+        st = box.session_state(self.ws_path)
+        archives = self.ws_dir / "history"
+
+        # 1. Direct unit check: verified_archives={sid: True/False} skips _archive_matches_checkpoint!
+        t_worker = box._LIVE_EXPORT_WORKER.set(object())
+        try:
+            with patch.object(
+                box,
+                "_archive_matches_checkpoint",
+                side_effect=AssertionError("should not re-hash"),
+            ):
+                got_ok = box._eligible_export_digest(
+                    self.data,
+                    st,
+                    "ses_v_001",
+                    archives,
+                    verified_archives={"ses_v_001": True},
+                )
+                self.assertEqual(got_ok, st["export_digests"]["ses_v_001"]["sha256"])
+                got_bad = box._eligible_export_digest(
+                    self.data,
+                    st,
+                    "ses_v_002",
+                    archives,
+                    verified_archives={"ses_v_002": False},
+                )
+                self.assertIsNone(got_bad)
+        finally:
+            box._LIVE_EXPORT_WORKER.reset(t_worker)
+
+        # 2. End-to-end _sync_sessions fallback when db_snapshot is unavailable:
+        #    8-thread pool hashes each of the 3 archives ONCE, then _eligible_export_digest
+        #    reuses verified_archives with ZERO second hashing calls!
+        match_calls = []
+        orig_match = box._archive_matches_checkpoint
+
+        def spy_match(target, checkpoint, size):
+            match_calls.append(Path(target).name)
+            return orig_match(target, checkpoint, size)
+
+        counts = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        live = {**self.srv.endpoint, "workspace": self.data["id"]}
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as worker:
+            worker.db_session_hashes = lambda timeout=60.0: {
+                "ok": True,
+                "available": False,
+                "reason": "journal-present",
+            }
+            t_live = workspace_service.CONNECTION.set(live)
+            t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+            t_force = box._QUIT_FORCE_FULL_SESSIONS.set(())
+            try:
+                with (
+                    patch.object(box, "state_root", return_value=self.state_root),
+                    patch.object(
+                        box, "_archive_matches_checkpoint", side_effect=spy_match
+                    ),
+                ):
+                    box._sync_sessions(
+                        self.ws_path,
+                        self.data,
+                        time.monotonic(),
+                        "private-endpoint",
+                        counts,
+                    )
+            finally:
+                box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+        self.assertEqual(counts["exported"], 3)
+        self.assertEqual(counts["unchanged"], 3)
+        # Exactly 3 calls total (once per session in the parallel pool), NOT 6!
+        self.assertEqual(len(match_calls), 3)
 
 
 class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
@@ -1751,11 +2267,215 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             finally:
                 stop2 = sync2.stop(timeout=10.0)
             self.assertTrue(stop2["clean_stop"])
+            self.assertTrue(stop2["write_clean"])
             self.assertEqual(stop2["synced_count"], 0)
             self.assertGreaterEqual(len(checked_calls), 2)
             for _sid, inm, unchanged in checked_calls:
                 self.assertIsNotNone(inm)
                 self.assertTrue(unchanged)
+
+    def test_worker_fast_stdin_eof_abort_and_live_sync_write_clean_separation(self):
+        # 1. Multi-page /message export aborts cleanly in <0.5s (not 5s _EOF_GRACE) on stdin EOF!
+        class _PagedServer:
+            def __init__(self):
+                self.password = "p" * 48
+                self.auth = "Basic " + base64.b64encode(
+                    ("opencode:" + self.password).encode("utf-8")
+                ).decode("ascii")
+                self.pages_served = 0
+                srv = self
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, fmt, *args):
+                        return
+
+                    def do_GET(self):
+                        if self.headers.get("Authorization") != srv.auth:
+                            self.send_response(401)
+                            self.end_headers()
+                            return
+                        srv.pages_served += 1
+                        time.sleep(0.08)
+                        n = srv.pages_served
+                        payload = {
+                            "data": [
+                                {
+                                    "id": f"msg_p_{n}",
+                                    "type": "user",
+                                    "time": {"completed": n},
+                                }
+                            ],
+                            "cursor": {"next": f"cur_{n}" if n < 100 else None},
+                        }
+                        body = json.dumps(payload, separators=(",", ":")).encode(
+                            "utf-8"
+                        )
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "keep-alive")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(body)
+                        except OSError:
+                            pass
+
+                class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                    allow_reuse_address = True
+                    daemon_threads = True
+
+                self._srv = Server(("127.0.0.1", 0), Handler)
+                self.endpoint = {
+                    "url": f"http://127.0.0.1:{self._srv.server_address[1]}",
+                    "password": self.password,
+                }
+                self._t = threading.Thread(
+                    target=self._srv.serve_forever,
+                    kwargs={"poll_interval": 0.02},
+                    daemon=True,
+                )
+                self._t.start()
+
+            def close(self):
+                self._srv.shutdown()
+                self._srv.server_close()
+
+        psrv = _PagedServer()
+        self.addCleanup(psrv.close)
+        abort = threading.Event()
+        worker = lhs.LiveExportWorker(
+            psrv.endpoint,
+            str(self.project),
+            local=True,
+            abort_event=abort,
+            version="2.5.1",
+        )
+        worker.start()
+        timer = threading.Timer(0.18, abort.set)
+        timer.start()
+        try:
+            with self.assertRaises(lhs.LiveWorkerError) as raised:
+                worker.export("ses_paged", timeout=15.0)
+            self.assertEqual(raised.exception.category, "aborted")
+            t_close = time.monotonic()
+            worker.close()
+            close_elapsed = time.monotonic() - t_close
+        finally:
+            timer.cancel()
+        self.assertLess(close_elapsed, 1.0)
+        self.assertLess(psrv.pages_served, 15)
+
+        # 2. LiveExportWorker.close() accepts returncode 2 when self._aborted is True!
+        exit2_script = (
+            "import json, sys\n"
+            "sys.stdin.readline()\n"
+            f"sys.stdout.write(json.dumps({{'protocol': {lhs.PROTOCOL!r}}}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+            "sys.stdin.read()\n"
+            "sys.exit(2)\n"
+        )
+        abort2 = threading.Event()
+        w2 = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            command=[sys.executable, "-c", exit2_script],
+            abort_event=abort2,
+            version="2.5.1",
+        )
+        w2.start()
+        timer2 = threading.Timer(0.1, abort2.set)
+        timer2.start()
+        try:
+            with self.assertRaises(lhs.LiveWorkerError) as r2:
+                w2.export("ses_exit2", timeout=5.0)
+            self.assertEqual(r2.exception.category, "aborted")
+            w2.close()  # Must succeed cleanly without raising cleanup error!
+        finally:
+            timer2.cancel()
+
+        # 3. LiveBackgroundSync keeps write_clean=True on read-only worker cleanup failure
+        #    and resets _worker_cleanup_clean=True once _ensure_worker spawns a fresh healthy worker!
+        _insert_session(self.conn, "ses_bg_ro", str(self.project), title="BG")
+        sync_ro = lhs.LiveBackgroundSync(
+            box,
+            self.ws_path,
+            self.data,
+            self.srv.endpoint,
+            stop_token=self.stop_token,
+            poll_interval=0.05,
+            cooldown_polls=1,
+            executable="/usr/bin/true",
+            host_env=self.host_env,
+            state_root=self.state_root,
+            expected_version="2.5.1",
+        )
+        bad_worker = MagicMock()
+        bad_worker.close.side_effect = lhs.LiveWorkerError(
+            "cleanup", history_source_cleanup_failed=True
+        )
+        sync_ro._worker = bad_worker
+        self.assertFalse(sync_ro._close_worker())
+        m_dirty = sync_ro.metrics()
+        self.assertFalse(m_dirty["clean_stop"])
+        self.assertTrue(m_dirty["write_clean"])
+
+        # Spawning a fresh healthy worker resets _worker_cleanup_clean back to True!
+        fresh_worker = MagicMock()
+        sync_ro._worker_factory = lambda _ev: fresh_worker
+        sync_ro._ensure_worker()
+        self.assertTrue(sync_ro.metrics()["clean_stop"])
+        self.assertTrue(sync_ro.metrics()["write_clean"])
+
+        # 4. Uncertain host archive write failure marks write_clean=False!
+        def fail_mutated(*_a, **_kw):
+            raise host_archive_service.DirectArchiveError(
+                "request", operation="write", mutated=True
+            )
+
+        with (
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=fail_mutated
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            sync_fail = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=1,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=lambda ev: lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=ev,
+                    version="2.5.1",
+                ),
+                expected_version="2.5.1",
+            )
+            sync_fail.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    m = sync_fail.metrics()
+                    if m["errors"] >= 1 and not m["write_clean"]:
+                        break
+                    time.sleep(0.03)
+                self.assertGreaterEqual(sync_fail.metrics()["errors"], 1)
+                self.assertFalse(sync_fail.metrics()["write_clean"])
+            finally:
+                stop_fail = sync_fail.stop(timeout=10.0)
+            self.assertTrue(stop_fail["clean_stop"])
+            self.assertFalse(stop_fail["write_clean"])
 
 
 @unittest.skipUnless(
