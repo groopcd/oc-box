@@ -140,6 +140,7 @@ MAX_PAYLOAD = 1073741824
 MAX_ACTION = 180.0
 QUIET_WIRE_LIMIT = 16 * 1024 * 1024
 KEEPALIVE_IDLE_MAX = 3.5
+PART_PARALLEL_MIN_SPAN = 10000
 
 TMPFS_MAGIC = 0x01021994
 PROC_SUPER_MAGIC = 0x9FA0
@@ -658,12 +659,62 @@ def _db_session_hashes(db_path, deadline, directory=None):
         tracked = frozenset(
             ("session_v2", "session_message", "session_part", "blob_v2", "blob_ref", "session_inbox")
         )
+        known_non_history = frozenset(
+            (
+                "account",
+                "account_state",
+                "artifact",
+                "automation",
+                "blob",
+                "codemode_repl_blob",
+                "codemode_repl_blob_ref",
+                "codemode_repl_session",
+                "control_account",
+                "credential",
+                "data_migration",
+                "env_secret",
+                "event",
+                "event_sequence",
+                "instruction_blob",
+                "instruction_entry",
+                "instruction_state",
+                "job",
+                "kv",
+                "machine",
+                "message",
+                "migration",
+                "part",
+                "permission",
+                "project",
+                "project_directory",
+                "schedule",
+                "session",
+                "session_context_epoch",
+                "session_input",
+                "session_search",
+                "session_search_config",
+                "session_search_content",
+                "session_search_data",
+                "session_search_docsize",
+                "session_search_idx",
+                "session_share",
+                "space",
+                "todo",
+                "workspace",
+                "worktree",
+                "__drizzle_migrations",
+            )
+        )
         ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        tracked_ref_re = re.compile(
+            r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(tracked)) + r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
         # First SELECT actually acquires SQLite's BEGIN DEFERRED read snapshot.
         master_rows = conn.execute(
-            "SELECT name, type, sql FROM main.sqlite_master "
-            "WHERE type IN ('table', 'view') AND substr(name, 1, 7) != 'sqlite_' "
-            "ORDER BY name"
+            "SELECT name, type, tbl_name, sql FROM main.sqlite_master "
+            "WHERE type IN ('table', 'view', 'trigger') AND substr(name, 1, 7) != 'sqlite_' "
+            "ORDER BY type, name"
         ).fetchall()
 
         mid_state, err = _capture_disk_state(fd, change_reason="pre-mid-mismatch")
@@ -672,27 +723,57 @@ def _db_session_hashes(db_path, deadline, directory=None):
         if not _pre_mid_compatible(pre_state, mid_state):
             return _unavail("pre-mid-mismatch")
 
-        all_ddls = {}
+        scoped_ddls = {}
         ddls = {}
-        for name, kind, sql in master_rows:
+        unknown_tables = []
+        for name, kind, tbl_name, sql in master_rows:
             if not isinstance(name, str) or not isinstance(sql, str):
                 return _unavail("schema-invalid")
             low = name.lower()
             norm_sql = " ".join(sql.split())
-            if low in tracked:
-                if (
-                    kind != "table"
-                    or low in ddls
-                    or ident_re.fullmatch(name) is None
-                    or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
-                ):
+            if kind == "table":
+                if low in tracked:
+                    if (
+                        low in ddls
+                        or ident_re.fullmatch(name) is None
+                        or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
+                    ):
+                        return _unavail("schema-invalid")
+                    ddls[low] = (name, norm_sql)
+                    scoped_ddls[(kind, name)] = norm_sql
+                elif low not in known_non_history:
+                    unknown_tables.append(name)
+            elif kind == "view":
+                if low in tracked:
                     return _unavail("schema-invalid")
-                ddls[low] = (name, norm_sql)
-                all_ddls[(kind, name)] = norm_sql
-            elif kind in ("table", "view"):
-                all_ddls[(kind, name)] = norm_sql
+                if tracked_ref_re.search(sql) is not None:
+                    scoped_ddls[(kind, name)] = norm_sql
+            elif kind == "trigger":
+                if (
+                    (isinstance(tbl_name, str) and tbl_name.lower() in tracked)
+                    or tracked_ref_re.search(sql) is not None
+                ):
+                    scoped_ddls[(kind, name)] = norm_sql
         if not {"session_v2", "session_message", "session_part"} <= set(ddls):
             return _unavail("schema-invalid")
+
+        for utbl in unknown_tables:
+            escaped_tbl = utbl.replace("'", "''")
+            try:
+                uxinfo = conn.execute(
+                    f"PRAGMA main.table_xinfo('{escaped_tbl}')"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                if deadline_hit or time.monotonic() > scan_deadline:
+                    return _unavail("deadline")
+                return _unavail("schema-invalid")
+            if not uxinfo:
+                return _unavail("schema-invalid")
+            for urow in uxinfo:
+                if len(urow) < 2 or not isinstance(urow[1], str):
+                    return _unavail("schema-invalid")
+                if urow[1].lower() == "session_id":
+                    return _unavail("schema-invalid")
 
         table_cols = {}
         for low in sorted(ddls):
@@ -716,13 +797,13 @@ def _db_session_hashes(db_path, deadline, directory=None):
         if not {"message_id", "session_id", "ordinal"} <= set(table_cols["session_part"]):
             return _unavail("schema-invalid")
 
-        schema_h = hashlib.sha256(b"oc-box-db-schema-v1\0")
-        for kind, tbl in sorted(all_ddls):
+        schema_h = hashlib.sha256(b"oc-box-db-schema-v2\0")
+        for kind, tbl in sorted(scoped_ddls):
             schema_h.update(kind.encode("utf-8"))
             schema_h.update(b"\0")
             schema_h.update(tbl.encode("utf-8"))
             schema_h.update(b"\0")
-            schema_h.update(all_ddls[(kind, tbl)].encode("utf-8"))
+            schema_h.update(scoped_ddls[(kind, tbl)].encode("utf-8"))
             schema_h.update(b"\0")
         schema_sha256 = schema_h.hexdigest()
 
@@ -760,12 +841,10 @@ def _db_session_hashes(db_path, deadline, directory=None):
 
         ineligible = set()
 
-        for opt_tbl in ("blob_v2", "blob_ref", "session_inbox"):
-            if opt_tbl not in ddls:
-                continue
-            actual_opt = ddls[opt_tbl][0]
+        if "session_inbox" in ddls:
+            actual_opt = ddls["session_inbox"][0]
             sid_col = next(
-                (col for col in table_cols[opt_tbl] if col.lower() == "session_id"),
+                (col for col in table_cols["session_inbox"] if col.lower() == "session_id"),
                 None,
             )
             if sid_col is not None and ident_re.fullmatch(sid_col) is not None:
@@ -810,6 +889,9 @@ def _db_session_hashes(db_path, deadline, directory=None):
 
         msg_hashes = {}
         part_hashes = {}
+        blob_ref_hashes = {}
+        blob_v2_hashes = {}
+        msg_to_sid = {}
         if directory is None or session_rows:
             # Sequential full-table scan 2: session_message (no ORDER BY).
             cur = conn.execute(f'SELECT * FROM main."{ddls["session_message"][0]}"')
@@ -819,7 +901,6 @@ def _db_session_hashes(db_path, deadline, directory=None):
             m_id_idx = m_cols.index("id")
             m_sid_idx = m_cols.index("session_id")
             m_seq_idx = m_cols.index("seq")
-            msg_to_sid = {}
             for row in cur:
                 mid = row[m_id_idx]
                 msid = row[m_sid_idx]
@@ -848,45 +929,329 @@ def _db_session_hashes(db_path, deadline, directory=None):
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
 
-            # Sequential full-table scan 3: session_part (no ORDER BY).
-            cur = conn.execute(f'SELECT * FROM main."{ddls["session_part"][0]}"')
-            p_cols = [d[0] for d in (cur.description or ())]
-            if p_cols != table_cols["session_part"]:
-                return _unavail("schema-invalid")
-            p_mid_idx = p_cols.index("message_id")
-            p_sid_idx = p_cols.index("session_id")
-            p_ord_idx = p_cols.index("ordinal")
-            for row in cur:
-                pmid = row[p_mid_idx]
-                psid = row[p_sid_idx]
-                pord = row[p_ord_idx]
-                if psid not in all_sids and (
-                    not isinstance(psid, str) or sid_re.fullmatch(psid) is None
+        if "blob_ref" in ddls:
+            actual_ref = ddls["blob_ref"][0]
+            ref_cols = table_cols["blob_ref"]
+            ref_sid_idx = next(
+                (i for i, col in enumerate(ref_cols) if col.lower() == "session_id"),
+                None,
+            )
+            ref_mid_idx = next(
+                (i for i, col in enumerate(ref_cols) if col.lower() == "message_id"),
+                None,
+            )
+            if ref_sid_idx is None:
+                if (
+                    conn.execute(
+                        f'SELECT 1 FROM main."{actual_ref}" LIMIT 1'
+                    ).fetchone()
+                    is not None
                 ):
                     return _unavail("data-invalid")
-                expected_sid = msg_to_sid.get(pmid) if isinstance(pmid, str) else None
-                if (
-                    directory is not None
-                    and psid not in session_rows
-                    and (expected_sid is None or expected_sid not in session_rows)
+            elif directory is not None and not session_rows:
+                ref_sid_col = ref_cols[ref_sid_idx]
+                for (bsid,) in conn.execute(
+                    f'SELECT "{ref_sid_col}" FROM main."{actual_ref}"'
                 ):
-                    continue
-                if (
-                    not isinstance(pmid, str)
-                    or not pmid
-                    or type(pord) is not int
-                    or expected_sid is None
-                    or psid != expected_sid
-                ):
-                    if directory is None or psid in session_rows:
-                        ineligible.add(psid)
-                    if expected_sid is not None and (
-                        directory is None or expected_sid in session_rows
+                    if bsid not in all_sids and (
+                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
                     ):
-                        ineligible.add(expected_sid)
-                    continue
-                if psid in session_rows and psid not in ineligible:
-                    part_hashes.setdefault(psid, []).append((pmid, pord, _hash_row(row)))
+                        return _unavail("data-invalid")
+            else:
+                cur = conn.execute(f'SELECT * FROM main."{actual_ref}"')
+                got_cols = [d[0] for d in (cur.description or ())]
+                if got_cols != ref_cols:
+                    return _unavail("schema-invalid")
+                for row in cur:
+                    bsid = row[ref_sid_idx]
+                    if bsid not in all_sids and (
+                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
+                    ):
+                        return _unavail("data-invalid")
+                    if ref_mid_idx is not None:
+                        bmid = row[ref_mid_idx]
+                        expected_sid = (
+                            msg_to_sid.get(bmid) if isinstance(bmid, str) else None
+                        )
+                        if (
+                            directory is not None
+                            and bsid not in session_rows
+                            and (expected_sid is None or expected_sid not in session_rows)
+                        ):
+                            continue
+                        if (
+                            not isinstance(bmid, str)
+                            or not bmid
+                            or expected_sid is None
+                            or bsid != expected_sid
+                        ):
+                            if directory is None or bsid in session_rows:
+                                ineligible.add(bsid)
+                            if expected_sid is not None and (
+                                directory is None or expected_sid in session_rows
+                            ):
+                                ineligible.add(expected_sid)
+                            continue
+                    if bsid in session_rows and bsid not in ineligible:
+                        blob_ref_hashes.setdefault(bsid, []).append(_hash_row(row))
+
+            if time.monotonic() > scan_deadline:
+                return _unavail("deadline")
+
+        if directory is None or session_rows:
+            # Scan 3: session_part (parallel rowid-partitioned when large, else single-threaded).
+            part_tbl = ddls["session_part"][0]
+
+            def _scan_part_cursor(pcur, skip_ineligible):
+                p_cols = [d[0] for d in (pcur.description or ())]
+                if p_cols != table_cols["session_part"]:
+                    return "schema-invalid", None, None
+                p_mid_idx = p_cols.index("message_id")
+                p_sid_idx = p_cols.index("session_id")
+                p_ord_idx = p_cols.index("ordinal")
+                local_parts = {}
+                local_inelig = set()
+                for row in pcur:
+                    pmid = row[p_mid_idx]
+                    psid = row[p_sid_idx]
+                    pord = row[p_ord_idx]
+                    if psid not in all_sids and (
+                        not isinstance(psid, str) or sid_re.fullmatch(psid) is None
+                    ):
+                        return "data-invalid", None, None
+                    expected_sid = msg_to_sid.get(pmid) if isinstance(pmid, str) else None
+                    if (
+                        directory is not None
+                        and psid not in session_rows
+                        and (expected_sid is None or expected_sid not in session_rows)
+                    ):
+                        continue
+                    if (
+                        not isinstance(pmid, str)
+                        or not pmid
+                        or type(pord) is not int
+                        or expected_sid is None
+                        or psid != expected_sid
+                    ):
+                        if directory is None or psid in session_rows:
+                            local_inelig.add(psid)
+                        if expected_sid is not None and (
+                            directory is None or expected_sid in session_rows
+                        ):
+                            local_inelig.add(expected_sid)
+                        continue
+                    if (
+                        psid in session_rows
+                        and psid not in skip_ineligible
+                        and psid not in local_inelig
+                    ):
+                        local_parts.setdefault(psid, []).append(
+                            (pmid, pord, _hash_row(row))
+                        )
+                return None, local_parts, local_inelig
+
+            has_user_rowid = any(
+                col.lower() == "_rowid_" for col in table_cols["session_part"]
+            )
+            n_workers = min(4, max(1, os.cpu_count() or 2))
+            rowid_bounds = None
+            if not has_user_rowid and n_workers > 1:
+                try:
+                    bounds = conn.execute(
+                        f'SELECT MIN(_rowid_), MAX(_rowid_) FROM main."{part_tbl}"'
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    if deadline_hit or time.monotonic() > scan_deadline:
+                        return _unavail("deadline")
+                    bounds = None
+                if (
+                    bounds is not None
+                    and type(bounds[0]) is int
+                    and type(bounds[1]) is int
+                    and bounds[1] - bounds[0] >= PART_PARALLEL_MIN_SPAN
+                ):
+                    rowid_bounds = (bounds[0], bounds[1])
+
+            if rowid_bounds is not None:
+                import concurrent.futures
+                import threading
+
+                min_id, max_id = rowid_bounds
+                span = max_id - min_id + 1
+                eff_workers = min(n_workers, span)
+                step, rem = divmod(span, eff_workers)
+                ranges = []
+                cur_lo = min_id
+                for idx in range(eff_workers):
+                    width = step + (1 if idx < rem else 0)
+                    cur_hi = cur_lo + width - 1
+                    ranges.append((cur_lo, cur_hi))
+                    cur_lo = cur_hi + 1
+
+                abort_scan = threading.Event()
+                initial_inelig = frozenset(ineligible)
+
+                def _scan_part_range(lo, hi):
+                    if abort_scan.is_set():
+                        return "aborted", None, None
+                    if time.monotonic() > scan_deadline:
+                        abort_scan.set()
+                        return "deadline", None, None
+                    wconn = None
+                    w_in_tx = False
+                    w_deadline_hit = False
+                    try:
+                        w_busy_ms = min(
+                            5000,
+                            max(
+                                100,
+                                int(max(0.0, scan_deadline - time.monotonic()) * 1000),
+                            ),
+                        )
+                        wconn = sqlite3.connect(
+                            uri,
+                            uri=True,
+                            timeout=w_busy_ms / 1000.0,
+                            isolation_level=None,
+                        )
+
+                        def _w_progress():
+                            nonlocal w_deadline_hit
+                            if abort_scan.is_set():
+                                return 1
+                            if time.monotonic() > scan_deadline:
+                                w_deadline_hit = True
+                                abort_scan.set()
+                                return 1
+                            return 0
+
+                        wconn.set_progress_handler(_w_progress, 10000)
+                        wconn.execute("PRAGMA trusted_schema=OFF")
+                        wconn.execute("PRAGMA query_only=ON")
+                        wconn.execute(f"PRAGMA busy_timeout={w_busy_ms}")
+                        wconn.execute("BEGIN")
+                        w_in_tx = True
+                        wcur = wconn.execute(
+                            f'SELECT * FROM main."{part_tbl}" '
+                            "WHERE _rowid_ >= ? AND _rowid_ <= ?",
+                            (lo, hi),
+                        )
+                        err_reason, l_parts, l_inelig = _scan_part_cursor(
+                            wcur, initial_inelig
+                        )
+                        if err_reason is not None:
+                            abort_scan.set()
+                            return err_reason, None, None
+                        return None, l_parts, l_inelig
+                    except sqlite3.Error:
+                        if w_deadline_hit or time.monotonic() > scan_deadline:
+                            abort_scan.set()
+                            return "deadline", None, None
+                        if abort_scan.is_set():
+                            return "aborted", None, None
+                        abort_scan.set()
+                        return "sqlite-error", None, None
+                    except ValueError:
+                        abort_scan.set()
+                        return "data-invalid", None, None
+                    except OSError:
+                        abort_scan.set()
+                        return "io-error", None, None
+                    except Exception:
+                        abort_scan.set()
+                        return "io-error", None, None
+                    finally:
+                        if wconn is not None:
+                            if w_in_tx:
+                                try:
+                                    wconn.execute("ROLLBACK")
+                                except Exception:
+                                    pass
+                            try:
+                                wconn.close()
+                            except Exception:
+                                pass
+
+                worker_results = []
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(ranges)
+                ) as pool:
+                    futs = [pool.submit(_scan_part_range, lo, hi) for lo, hi in ranges]
+                    for fut in futs:
+                        worker_results.append(fut.result())
+
+                first_err = None
+                for err_reason, _lp, _li in worker_results:
+                    if err_reason is not None:
+                        if first_err is None or first_err == "aborted":
+                            first_err = err_reason
+                if first_err is not None:
+                    return _unavail("io-error" if first_err == "aborted" else first_err)
+                if time.monotonic() > scan_deadline:
+                    return _unavail("deadline")
+                for _err, _lp, l_inelig in worker_results:
+                    if l_inelig:
+                        ineligible.update(l_inelig)
+                for _err, l_parts, _li in worker_results:
+                    if l_parts:
+                        for psid, items in l_parts.items():
+                            if psid not in ineligible:
+                                part_hashes.setdefault(psid, []).extend(items)
+            else:
+                cur = conn.execute(f'SELECT * FROM main."{part_tbl}"')
+                err_reason, l_parts, l_inelig = _scan_part_cursor(cur, ineligible)
+                if err_reason is not None:
+                    return _unavail(err_reason)
+                if l_inelig:
+                    ineligible.update(l_inelig)
+                if l_parts:
+                    for psid, items in l_parts.items():
+                        if psid not in ineligible:
+                            part_hashes.setdefault(psid, []).extend(items)
+
+            if time.monotonic() > scan_deadline:
+                return _unavail("deadline")
+
+        if "blob_v2" in ddls:
+            actual_bv2 = ddls["blob_v2"][0]
+            bv2_cols = table_cols["blob_v2"]
+            bv2_sid_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "session_id"),
+                None,
+            )
+            if bv2_sid_idx is None:
+                if (
+                    conn.execute(
+                        f'SELECT 1 FROM main."{actual_bv2}" LIMIT 1'
+                    ).fetchone()
+                    is not None
+                ):
+                    return _unavail("data-invalid")
+            elif directory is not None and not session_rows:
+                bv2_sid_col = bv2_cols[bv2_sid_idx]
+                for (bsid,) in conn.execute(
+                    f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
+                ):
+                    if bsid not in all_sids and (
+                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
+                    ):
+                        return _unavail("data-invalid")
+            else:
+                cur = conn.execute(f'SELECT * FROM main."{actual_bv2}"')
+                got_cols = [d[0] for d in (cur.description or ())]
+                if got_cols != bv2_cols:
+                    return _unavail("schema-invalid")
+                for row in cur:
+                    bsid = row[bv2_sid_idx]
+                    if bsid not in all_sids and (
+                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
+                    ):
+                        return _unavail("data-invalid")
+                    if bsid in session_rows and bsid not in ineligible:
+                        blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
+
+            if time.monotonic() > scan_deadline:
+                return _unavail("deadline")
 
         post_state, err = _capture_disk_state(fd, change_reason="mid-post-mismatch")
         if err is not None:
@@ -914,8 +1279,14 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 if dup_part:
                     ineligible.add(sid)
                     continue
+            brefs = blob_ref_hashes.get(sid)
+            if brefs:
+                brefs.sort()
+            bv2s = blob_v2_hashes.get(sid)
+            if bv2s:
+                bv2s.sort()
             final = hashlib.sha256()
-            final.update(f"v1:{schema_sha256}:{sid}:".encode("utf-8"))
+            final.update(f"v2:{schema_sha256}:{sid}:".encode("utf-8"))
             final.update(s_digest)
             final.update(pack_Q(len(msgs) if msgs else 0))
             if msgs:
@@ -924,6 +1295,14 @@ def _db_session_hashes(db_path, deadline, directory=None):
             final.update(pack_Q(len(parts) if parts else 0))
             if parts:
                 for _mid, _ord, digest in parts:
+                    final.update(digest)
+            final.update(pack_Q(len(brefs) if brefs else 0))
+            if brefs:
+                for digest in brefs:
+                    final.update(digest)
+            final.update(pack_Q(len(bv2s) if bv2s else 0))
+            if bv2s:
+                for digest in bv2s:
                     final.update(digest)
             hashes[sid] = final.hexdigest()
 
@@ -2748,6 +3127,7 @@ class LiveBackgroundSync:
 
         self._seen = {}  # sid -> (updated_ts, consecutive_count)
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
+        self._db_seed_attempted = False
         self._failed_watermarks = {}  # sid -> (updated_ts, fail_count, retry_after)
         self._dirty_sids = set()
         self._touched_sids = set()
@@ -3113,6 +3493,143 @@ class LiveBackgroundSync:
             raise LiveWorkerError("protocol")
         return active_env["data"], jobs_env["data"]
 
+    def _seed_watermarks_from_db_hashes(self, worker, sessions, excluded, state):
+        """One-time cold-start watermark seeding from verified cryptographic DB hashes."""
+        if opencode_compat.major(self._data.get("opencode_version", "1.0.0")) != 2:
+            return
+        inv_sha_fn = getattr(self._box, "_inventory_item_sha256", None)
+        ctx_fn = getattr(self._box, "_db_hash_context", None)
+        matcher = getattr(self._box, "_archive_matches_checkpoint", None)
+        if not (callable(inv_sha_fn) and callable(ctx_fn) and callable(matcher)):
+            return
+        db_hashes = state.get("db_hashes")
+        synced_map = state.get("synced")
+        host_sessions = state.get("host_sessions")
+        if (
+            not isinstance(db_hashes, dict)
+            or not db_hashes
+            or not isinstance(synced_map, dict)
+            or not isinstance(host_sessions, dict)
+        ):
+            return
+        archives = self._path.parent / "history"
+        candidates = {}
+        archive_jobs = {}
+        for item in sessions:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("id")
+            if not self._box.valid_session_id(sid) or sid in excluded:
+                continue
+            entry = db_hashes.get(sid)
+            if not isinstance(entry, dict) or set(entry) != {"sha256", "ctx", "size"}:
+                continue
+            time_obj = item.get("time")
+            updated = time_obj.get("updated") if isinstance(time_obj, dict) else None
+            if type(updated) not in (int, float) or not math.isfinite(updated):
+                continue
+            checkpoint = synced_map.get(sid)
+            host_id = host_sessions.get(sid)
+            if (
+                not isinstance(checkpoint, str)
+                or _SHA256_HEX_RE.fullmatch(checkpoint) is None
+                or not self._box.valid_session_id(host_id)
+                or not isinstance(entry.get("sha256"), str)
+                or _SHA256_HEX_RE.fullmatch(entry["sha256"]) is None
+                or not isinstance(entry.get("ctx"), str)
+                or _SHA256_HEX_RE.fullmatch(entry["ctx"]) is None
+                or type(entry.get("size")) is not int
+                or entry["size"] <= 0
+            ):
+                continue
+            try:
+                inv_sha = inv_sha_fn(item)
+            except Exception:
+                continue
+            if (
+                not isinstance(inv_sha, str)
+                or _SHA256_HEX_RE.fullmatch(inv_sha) is None
+            ):
+                continue
+            target = archives / (host_id + ".json")
+            candidates[sid] = (updated, host_id, checkpoint, inv_sha, entry, target)
+            archive_jobs.setdefault((target, checkpoint, entry["size"]), None)
+
+        if not candidates:
+            return
+
+        import concurrent.futures
+
+        max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
+        verified_keys = {}
+        raw_snapshot = None
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="oc-box-bg-seed"
+        ) as pool:
+            futures = {key: pool.submit(matcher, *key) for key in archive_jobs}
+            try:
+                raw_snapshot = worker.db_session_hashes(timeout=30.0)
+            except LiveWorkerError as exc:
+                if exc.category == "aborted" or self._stop_event.is_set():
+                    raise
+                raw_snapshot = None
+            except Exception:
+                raw_snapshot = None
+            finally:
+                for key, fut in futures.items():
+                    try:
+                        verified_keys[key] = bool(fut.result())
+                    except Exception:
+                        verified_keys[key] = False
+
+        if self._stop_event.is_set() or not self._stop_unchanged():
+            return
+        if (
+            not isinstance(raw_snapshot, dict)
+            or raw_snapshot.get("ok") is not True
+            or raw_snapshot.get("available") is not True
+        ):
+            return
+        schema_sha256 = raw_snapshot.get("schema_sha256")
+        hashes = raw_snapshot.get("hashes")
+        ineligible_raw = raw_snapshot.get("ineligible")
+        if (
+            not isinstance(schema_sha256, str)
+            or _SHA256_HEX_RE.fullmatch(schema_sha256) is None
+            or not isinstance(hashes, dict)
+            or not isinstance(ineligible_raw, (list, set, frozenset))
+        ):
+            return
+        ineligible = frozenset(ineligible_raw)
+        for sid, (
+            updated,
+            host_id,
+            checkpoint,
+            inv_sha,
+            entry,
+            target,
+        ) in candidates.items():
+            if sid in ineligible:
+                continue
+            live_db_sha = hashes.get(sid)
+            if (
+                not isinstance(live_db_sha, str)
+                or _SHA256_HEX_RE.fullmatch(live_db_sha) is None
+                or entry["sha256"] != live_db_sha
+            ):
+                continue
+            try:
+                expected_ctx = ctx_fn(
+                    self._data, sid, host_id, checkpoint, schema_sha256, inv_sha
+                )
+            except Exception:
+                continue
+            if entry["ctx"] != expected_ctx:
+                continue
+            if verified_keys.get((target, checkpoint, entry["size"])) is not True:
+                continue
+            self._clean_watermarks[sid] = (updated, checkpoint)
+
     def _cycle(self):
         if self._stop_event.is_set() or not self._stop_unchanged():
             self._stop_event.set()
@@ -3134,6 +3651,20 @@ class LiveBackgroundSync:
 
         state = self._box.session_state(self._path)
         synced_map = state.get("synced", {}) if isinstance(state, dict) else {}
+
+        if not self._db_seed_attempted:
+            self._db_seed_attempted = True
+            if (
+                not self._clean_watermarks
+                and isinstance(state, dict)
+                and isinstance(state.get("db_hashes"), dict)
+                and bool(state["db_hashes"])
+                and callable(getattr(worker, "db_session_hashes", None))
+            ):
+                self._seed_watermarks_from_db_hashes(worker, sessions, excluded, state)
+                if self._stop_event.is_set() or not self._stop_unchanged():
+                    self._stop_event.set()
+                    return
 
         for item in sessions:
             if not isinstance(item, dict):

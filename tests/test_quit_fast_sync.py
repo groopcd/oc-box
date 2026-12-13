@@ -490,7 +490,17 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         _insert_session(self.conn, "ses_orphan", str(self.project), title="HasOrphan")
         _insert_session(self.conn, "ses_cross_a", str(self.project), title="CrossA")
         _insert_session(self.conn, "ses_cross_b", str(self.project), title="CrossB")
+        _insert_session(
+            self.conn, "ses_ref_orphan", str(self.project), title="RefOrphan"
+        )
+        _insert_session(
+            self.conn, "ses_ref_cross_a", str(self.project), title="RefCrossA"
+        )
+        _insert_session(
+            self.conn, "ses_ref_cross_b", str(self.project), title="RefCrossB"
+        )
 
+        # Valid blob_v2 and valid blob_ref (matching msg_ses_ref_1) MUST stay ELIGIBLE!
         self.conn.execute(
             "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('b1', 'ses_blob', 'h1')"
         )
@@ -498,6 +508,7 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
             "VALUES ('ses_ref', 'msg_ses_ref_1', 'h2', 1)"
         )
+        # session_inbox MUST still mark session ineligible!
         self.conn.execute(
             "INSERT INTO session_inbox (id, session_id, payload) "
             "VALUES ('in1', 'ses_inbox', '{}')"
@@ -512,20 +523,31 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
             "VALUES ('msg_ses_cross_a_1', 'ses_cross_b', 99, 'text', '{}')"
         )
+        # Orphan blob_ref referencing missing message_id
+        self.conn.execute(
+            "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+            "VALUES ('ses_ref_orphan', 'msg_nonexistent', 'h_orph', 1)"
+        )
+        # Cross-session blob_ref: blob_ref.session_id = ses_ref_cross_b, message belongs to ses_ref_cross_a
+        self.conn.execute(
+            "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+            "VALUES ('ses_ref_cross_b', 'msg_ses_ref_cross_a_1', 'h_cross', 1)"
+        )
         self.conn.commit()
 
         res = self._query_hashes()
         self.assertTrue(res["available"])
-        self.assertEqual(set(res["hashes"]), {"ses_clean"})
+        self.assertEqual(set(res["hashes"]), {"ses_clean", "ses_blob", "ses_ref"})
         self.assertEqual(
             set(res["ineligible"]),
             {
-                "ses_blob",
-                "ses_ref",
                 "ses_inbox",
                 "ses_orphan",
                 "ses_cross_a",
                 "ses_cross_b",
+                "ses_ref_orphan",
+                "ses_ref_cross_a",
+                "ses_ref_cross_b",
             },
         )
 
@@ -538,6 +560,174 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         self.assertEqual(
             res_global, {"ok": True, "available": False, "reason": "data-invalid"}
         )
+
+    def test_blob_v2_and_blob_ref_one_bit_mutations_and_directory_isolation(self):
+        blob_db = self.root / "blobs_mut.db"
+        other_dir = str(self.root / "other_project")
+        c = sqlite3.connect(str(blob_db))
+        try:
+            _create_v2_schema(c, include_optional=False)
+            c.execute(
+                """
+                CREATE TABLE blob_v2 (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    hash TEXT NOT NULL,
+                    bytes BLOB,
+                    metadata
+                )
+                """
+            )
+            c.execute(
+                """
+                CREATE TABLE blob_ref (
+                    session_id TEXT NOT NULL,
+                    message_id TEXT,
+                    hash TEXT NOT NULL,
+                    seq INTEGER NOT NULL
+                )
+                """
+            )
+            _insert_session(c, "ses_a", str(self.project), title="A", updated=500)
+            _insert_session(c, "ses_b", str(self.project), title="B", updated=500)
+            _insert_session(c, "ses_foreign", other_dir, title="Foreign", updated=500)
+            c.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash, bytes, metadata) "
+                "VALUES ('bv1', 'ses_a', 'sha_aaa', ?, NULL)",
+                (b"\x00\x01\x02\x03",),
+            )
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('ses_a', 'msg_ses_a_1', 'ref_aaa', 1)"
+            )
+            # Foreign-only orphan blob_ref MUST NOT poison target directory!
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('ses_foreign', 'msg_missing_foreign', 'ref_f', 1)"
+            )
+            c.commit()
+
+            r0 = self._query_hashes(blob_db)
+            self.assertTrue(r0["available"])
+            self.assertEqual(set(r0["hashes"]), {"ses_a", "ses_b"})
+            self.assertEqual(r0["ineligible"], [])
+            ha0, hb0 = r0["hashes"]["ses_a"], r0["hashes"]["ses_b"]
+
+            # 1. 1-bit mutation in blob_v2.bytes invalidates ONLY ses_a!
+            c.execute(
+                "UPDATE blob_v2 SET bytes = ? WHERE id = 'bv1'",
+                (b"\x00\x01\x02\x02",),
+            )
+            c.commit()
+            r1 = self._query_hashes(blob_db)
+            self.assertNotEqual(r1["hashes"]["ses_a"], ha0)
+            self.assertEqual(r1["hashes"]["ses_b"], hb0)
+            ha1 = r1["hashes"]["ses_a"]
+
+            # 2. 1-bit mutation in blob_v2.hash invalidates ONLY ses_a!
+            c.execute("UPDATE blob_v2 SET hash = 'sha_aab' WHERE id = 'bv1'")
+            c.commit()
+            r2 = self._query_hashes(blob_db)
+            self.assertNotEqual(r2["hashes"]["ses_a"], ha1)
+            self.assertEqual(r2["hashes"]["ses_b"], hb0)
+
+            # 3. SQLite storage class / metadata mutations in blob_v2 produce 5 distinct hashes!
+            seen = set()
+            for val in (None, 1, 1.0, "1", b"1"):
+                c.execute("UPDATE blob_v2 SET metadata = ? WHERE id = 'bv1'", (val,))
+                c.commit()
+                seen.add(self._query_hashes(blob_db)["hashes"]["ses_a"])
+            self.assertEqual(len(seen), 5)
+
+            # 4. 1-bit mutation in blob_ref.hash and blob_ref.seq invalidates ONLY ses_a!
+            ha_pre_ref = self._query_hashes(blob_db)["hashes"]["ses_a"]
+            c.execute("UPDATE blob_ref SET hash = 'ref_aab' WHERE session_id = 'ses_a'")
+            c.commit()
+            r_ref1 = self._query_hashes(blob_db)
+            self.assertNotEqual(r_ref1["hashes"]["ses_a"], ha_pre_ref)
+            self.assertEqual(r_ref1["hashes"]["ses_b"], hb0)
+
+            c.execute("UPDATE blob_ref SET seq = 2 WHERE session_id = 'ses_a'")
+            c.commit()
+            r_ref2 = self._query_hashes(blob_db)
+            self.assertNotEqual(r_ref2["hashes"]["ses_a"], r_ref1["hashes"]["ses_a"])
+            self.assertEqual(r_ref2["hashes"]["ses_b"], hb0)
+
+            # 5. NULL message_id in blob_ref marks ses_a ineligible (fails closed)!
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('ses_a', NULL, 'ref_null', 3)"
+            )
+            c.commit()
+            r_null_mid = self._query_hashes(blob_db)
+            self.assertTrue(r_null_mid["available"])
+            self.assertEqual(set(r_null_mid["hashes"]), {"ses_b"})
+            self.assertEqual(r_null_mid["ineligible"], ["ses_a"])
+
+            # 6. Cross-directory blob_ref (foreign sid pointing at target msg) marks target ineligible!
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('ses_foreign', 'msg_ses_b_1', 'ref_xdir', 1)"
+            )
+            c.commit()
+            r_xdir = self._query_hashes(blob_db)
+            self.assertTrue(r_xdir["available"])
+            self.assertEqual(r_xdir["hashes"], {})
+            self.assertEqual(set(r_xdir["ineligible"]), {"ses_a", "ses_b"})
+
+            # 7. Malformed session_id in blob_ref fails closed globally!
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('not_a_ses_id', 'msg_ses_b_1', 'ref_bad', 9)"
+            )
+            c.commit()
+            self.assertEqual(
+                self._query_hashes(blob_db),
+                {"ok": True, "available": False, "reason": "data-invalid"},
+            )
+        finally:
+            c.close()
+
+        # 8. blob_ref WITHOUT message_id column still validates session_id and hashes rows;
+        #    blob_ref WITHOUT session_id column fails closed when non-empty.
+        nomid_db = self.root / "blob_ref_nomid.db"
+        c2 = sqlite3.connect(str(nomid_db))
+        try:
+            _create_v2_schema(c2, include_optional=False)
+            c2.execute(
+                "CREATE TABLE blob_ref (session_id TEXT NOT NULL, hash TEXT NOT NULL)"
+            )
+            _insert_session(c2, "ses_nomid", str(self.project), title="NoMid")
+            c2.execute(
+                "INSERT INTO blob_ref (session_id, hash) VALUES ('ses_nomid', 'h1')"
+            )
+            c2.commit()
+            rn0 = self._query_hashes(nomid_db)
+            self.assertTrue(rn0["available"])
+            self.assertEqual(set(rn0["hashes"]), {"ses_nomid"})
+            self.assertEqual(rn0["ineligible"], [])
+            c2.execute("UPDATE blob_ref SET hash = 'h2' WHERE session_id = 'ses_nomid'")
+            c2.commit()
+            rn1 = self._query_hashes(nomid_db)
+            self.assertNotEqual(rn1["hashes"]["ses_nomid"], rn0["hashes"]["ses_nomid"])
+        finally:
+            c2.close()
+
+        nosid_ref_db = self.root / "blob_ref_nosid.db"
+        c3 = sqlite3.connect(str(nosid_ref_db))
+        try:
+            _create_v2_schema(c3, include_optional=False)
+            c3.execute("CREATE TABLE blob_ref (hash TEXT NOT NULL)")
+            _insert_session(c3, "ses_nosid", str(self.project))
+            self.assertTrue(self._query_hashes(nosid_ref_db)["available"])
+            c3.execute("INSERT INTO blob_ref (hash) VALUES ('h1')")
+            c3.commit()
+            self.assertEqual(
+                self._query_hashes(nosid_ref_db),
+                {"ok": True, "available": False, "reason": "data-invalid"},
+            )
+        finally:
+            c3.close()
 
     def test_duplicate_part_ordinal_without_pk_marks_session_ineligible(self):
         dup_db = self.root / "dup.db"
@@ -570,12 +760,78 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         self.assertTrue(r1["available"])
         self.assertNotEqual(r1["schema_sha256"], r0["schema_sha256"])
 
-        # Adding an unrelated table also alters schema_sha256!
-        self.conn.execute("CREATE TABLE future_v2_table (id TEXT PRIMARY KEY)")
+        # Adding an unrelated metadata table (without session_id) keeps schema_sha256 UNCHANGED!
+        self.conn.execute("CREATE TABLE kv_v2 (k TEXT PRIMARY KEY, v TEXT)")
         self.conn.commit()
         r2 = self._query_hashes()
         self.assertTrue(r2["available"])
-        self.assertNotEqual(r2["schema_sha256"], r1["schema_sha256"])
+        self.assertEqual(r2["schema_sha256"], r1["schema_sha256"])
+
+        # Adding a known non-history OpenCode 2.x table WITH session_id also keeps schema_sha256 UNCHANGED!
+        self.conn.execute(
+            "CREATE TABLE session_share (id TEXT PRIMARY KEY, session_id TEXT)"
+        )
+        self.conn.execute(
+            "CREATE TABLE job (id TEXT PRIMARY KEY, session_id TEXT, status TEXT)"
+        )
+        self.conn.commit()
+        r_known = self._query_hashes()
+        self.assertTrue(r_known["available"])
+        self.assertEqual(r_known["schema_sha256"], r1["schema_sha256"])
+
+        # Adding a VIEW or TRIGGER NOT referencing any tracked table keeps schema_sha256 UNCHANGED!
+        self.conn.execute("CREATE VIEW kv_v2_view AS SELECT k FROM kv_v2")
+        self.conn.execute(
+            "CREATE TRIGGER kv_v2_trig AFTER INSERT ON kv_v2 BEGIN SELECT 1; END"
+        )
+        self.conn.commit()
+        r_unrel_vt = self._query_hashes()
+        self.assertTrue(r_unrel_vt["available"])
+        self.assertEqual(r_unrel_vt["schema_sha256"], r1["schema_sha256"])
+
+        # Adding a TRIGGER referencing a tracked table DOES alter schema_sha256!
+        self.conn.execute(
+            "CREATE TRIGGER part_trig AFTER INSERT ON session_part BEGIN SELECT 1; END"
+        )
+        self.conn.commit()
+        r_tracked_trig = self._query_hashes()
+        self.assertTrue(r_tracked_trig["available"])
+        self.assertNotEqual(r_tracked_trig["schema_sha256"], r1["schema_sha256"])
+
+        # Adding an UNKNOWN table WITH a session_id column fails closed with schema-invalid!
+        unk_db = self.root / "unknown_history.db"
+        c_unk = sqlite3.connect(str(unk_db))
+        try:
+            _create_v2_schema(c_unk)
+            _insert_session(c_unk, "ses_u", str(self.project))
+            self.assertTrue(self._query_hashes(unk_db)["available"])
+            c_unk.execute(
+                "CREATE TABLE future_history_v3 (id TEXT PRIMARY KEY, session_id TEXT)"
+            )
+            c_unk.commit()
+            self.assertEqual(
+                self._query_hashes(unk_db),
+                {"ok": True, "available": False, "reason": "schema-invalid"},
+            )
+        finally:
+            c_unk.close()
+
+        # Unknown table with uppercase SESSION_ID column also fails closed with schema-invalid!
+        unk_upper_db = self.root / "unknown_upper.db"
+        c_uu = sqlite3.connect(str(unk_upper_db))
+        try:
+            _create_v2_schema(c_uu)
+            _insert_session(c_uu, "ses_uu", str(self.project))
+            c_uu.execute(
+                "CREATE TABLE custom_events (id TEXT PRIMARY KEY, SESSION_ID TEXT)"
+            )
+            c_uu.commit()
+            self.assertEqual(
+                self._query_hashes(unk_upper_db),
+                {"ok": True, "available": False, "reason": "schema-invalid"},
+            )
+        finally:
+            c_uu.close()
 
         # Symlink DB refuses!
         sym = self.root / "sym.db"
@@ -784,7 +1040,8 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             wconn.close()
 
     def test_case_variant_blob_v2_view_ddl_and_duplicate_message_id_with_null_seq(self):
-        # 1. Case-variant BLOB_V2 with SESSION_ID marks matching session ineligible!
+        # 1. Case-variant BLOB_V2 with SESSION_ID hashes matching session (ELIGIBLE!),
+        #    while case-variant SESSION_INBOX still marks its session ineligible!
         cv_db = self.root / "case_variant.db"
         c = sqlite3.connect(str(cv_db))
         try:
@@ -792,12 +1049,21 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
             c.execute(
                 "CREATE TABLE BLOB_V2 (id TEXT PRIMARY KEY, SESSION_ID TEXT, hash TEXT NOT NULL)"
             )
+            c.execute(
+                "CREATE TABLE SESSION_INBOX (id TEXT PRIMARY KEY, SESSION_ID TEXT, payload TEXT)"
+            )
             _insert_session(c, "ses_clean", str(self.project), title="Clean")
             _insert_session(
                 c, "ses_upper_blob", str(self.project), title="HasUpperBlob"
             )
+            _insert_session(
+                c, "ses_upper_inbox", str(self.project), title="HasUpperInbox"
+            )
             c.execute(
                 "INSERT INTO BLOB_V2 (id, SESSION_ID, hash) VALUES ('b1', 'ses_upper_blob', 'h1')"
+            )
+            c.execute(
+                "INSERT INTO SESSION_INBOX (id, SESSION_ID, payload) VALUES ('i1', 'ses_upper_inbox', '{}')"
             )
             c.commit()
         finally:
@@ -805,10 +1071,24 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
 
         res = self._query_hashes(cv_db)
         self.assertTrue(res["available"])
-        self.assertEqual(set(res["hashes"]), {"ses_clean"})
-        self.assertEqual(res["ineligible"], ["ses_upper_blob"])
+        self.assertEqual(set(res["hashes"]), {"ses_clean", "ses_upper_blob"})
+        self.assertEqual(res["ineligible"], ["ses_upper_inbox"])
 
-        # 2. Adding a non-tracked VIEW alters schema_sha256!
+        # Mutating BLOB_V2.hash invalidates ONLY ses_upper_blob!
+        c_mut = sqlite3.connect(str(cv_db))
+        try:
+            c_mut.execute("UPDATE BLOB_V2 SET hash = 'h2' WHERE id = 'b1'")
+            c_mut.commit()
+        finally:
+            c_mut.close()
+        res_mut = self._query_hashes(cv_db)
+        self.assertTrue(res_mut["available"])
+        self.assertNotEqual(
+            res_mut["hashes"]["ses_upper_blob"], res["hashes"]["ses_upper_blob"]
+        )
+        self.assertEqual(res_mut["hashes"]["ses_clean"], res["hashes"]["ses_clean"])
+
+        # 2. Adding a VIEW referencing a tracked table alters schema_sha256!
         c2 = sqlite3.connect(str(cv_db))
         try:
             c2.execute("CREATE VIEW aux_summary_view AS SELECT id FROM session_v2")
@@ -1055,6 +1335,283 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         self.assertEqual(
             set(res_target2["ineligible"]), {"ses_target_cross", "ses_target_bad"}
         )
+
+    def test_parallel_rowid_session_part_scan_matches_single_threaded_and_fails_closed(
+        self,
+    ):
+        other_dir = str(self.root / "other_par")
+        par_db = self.root / "parallel_parts.db"
+        conn = sqlite3.connect(str(par_db))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _create_v2_schema(conn, part_pk=False)
+            # Multiple sessions with parts spread across wide rowid spans [-5000..25000],
+            # exceeding the default 10000 threshold AND exercising all 4 worker partitions!
+            for idx in range(1, 5):
+                sid = f"ses_par_{idx:02d}"
+                _insert_session(
+                    conn,
+                    sid,
+                    str(self.project),
+                    title=f"Par {idx}",
+                    messages=[
+                        (f"msg_{sid}_1", "user", 1, json.dumps({"n": idx})),
+                        (f"msg_{sid}_2", "assistant", 2, json.dumps({"r": idx})),
+                    ],
+                    parts=[],
+                )
+            _insert_session(
+                conn, "ses_par_dup", str(self.project), title="DupSplit", parts=[]
+            )
+            _insert_session(
+                conn, "ses_par_orph", str(self.project), title="Orph", parts=[]
+            )
+            _insert_session(
+                conn, "ses_par_xtarget", str(self.project), title="XTarget", parts=[]
+            )
+            _insert_session(
+                conn, "ses_par_foreign", other_dir, title="Foreign", parts=[]
+            )
+
+            part_rows = [
+                # Spread across negative, low, mid, and high rowids across 4 ranges!
+                (-5000, "msg_ses_par_01_1", "ses_par_01", 0, "text", '{"a":1}'),
+                (1, "msg_ses_par_01_2", "ses_par_01", 1, "text", '{"a":2}'),
+                (4000, "msg_ses_par_02_1", "ses_par_02", 0, "text", '{"b":1}'),
+                (8500, "msg_ses_par_02_2", "ses_par_02", 0, "text", '{"b":2}'),
+                (12500, "msg_ses_par_03_1", "ses_par_03", 0, "text", '{"c":1}'),
+                (17000, "msg_ses_par_03_2", "ses_par_03", 2, "text", '{"c":2}'),
+                (21000, "msg_ses_par_04_1", "ses_par_04", 0, "text", '{"d":1}'),
+                (25000, "msg_ses_par_04_2", "ses_par_04", 1, "text", '{"d":2}'),
+                # Duplicate (message_id, ordinal) split across FIRST and LAST worker ranges!
+                (-4999, "msg_ses_par_dup_1", "ses_par_dup", 0, "text", '{"dup":1}'),
+                (24999, "msg_ses_par_dup_1", "ses_par_dup", 0, "text", '{"dup":2}'),
+                # Orphan part in middle partition
+                (11111, "msg_missing_par", "ses_par_orph", 0, "text", "{}"),
+                # Cross-directory part in high partition
+                (19999, "msg_ses_par_xtarget_1", "ses_par_foreign", 0, "text", "{}"),
+                # Foreign valid part
+                (15000, "msg_ses_par_foreign_1", "ses_par_foreign", 0, "text", "{}"),
+            ]
+            conn.executemany(
+                "INSERT INTO session_part (rowid, message_id, session_id, ordinal, type, data) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                part_rows,
+            )
+            conn.commit()
+
+            # 1. Real subprocess LiveExportWorker using default PART_PARALLEL_MIN_SPAN=10000
+            res_worker = self._query_hashes(par_db)
+            self.assertTrue(res_worker["available"])
+            self.assertEqual(
+                set(res_worker["hashes"]),
+                {"ses_par_01", "ses_par_02", "ses_par_03", "ses_par_04"},
+            )
+            self.assertEqual(
+                set(res_worker["ineligible"]),
+                {"ses_par_dup", "ses_par_orph", "ses_par_xtarget"},
+            )
+
+            # 2. Direct in-process comparison: parallel vs forced single-threaded MUST be
+            #    100% bit-for-bit identical AND prove parallel actually opened worker connections!
+            src = lhs.WORKER_SCRIPT
+            body = src.split('if __name__ == "__main__":', 1)[0]
+            body = body.replace("os.environ.clear()\n", "").replace(
+                'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n', ""
+            )
+            ns = {}
+            exec(compile(body, "<worker_script>", "exec"), ns)
+
+            real_connect = sqlite3.connect
+            range_queries = []
+            q_lock = threading.Lock()
+
+            class _SpyProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    if "WHERE _rowid_ >= ? AND _rowid_ <= ?" in sql:
+                        with q_lock:
+                            range_queries.append(a[0] if a else None)
+                    return self._inner.execute(sql, *a, **kw)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with (
+                patch.object(os, "cpu_count", return_value=4),
+                patch.object(
+                    sqlite3,
+                    "connect",
+                    side_effect=lambda *a, **kw: _SpyProxy(real_connect(*a, **kw)),
+                ),
+            ):
+                ns["PART_PARALLEL_MIN_SPAN"] = 10000
+                res_parallel = ns["_db_session_hashes"](
+                    str(par_db), time.monotonic() + 10.0, directory=str(self.project)
+                )
+                res_parallel_all = ns["_db_session_hashes"](
+                    str(par_db), time.monotonic() + 10.0, directory=None
+                )
+
+            # Verify 4 disjoint inclusive worker ranges ran for each parallel call!
+            self.assertEqual(len(range_queries), 8)
+            first_four = sorted(range_queries[:4])
+            self.assertEqual(first_four[0][0], -5000)
+            self.assertEqual(first_four[-1][1], 25000)
+            for idx in range(1, len(first_four)):
+                self.assertEqual(first_four[idx - 1][1] + 1, first_four[idx][0])
+
+            # Force single-threaded scan and assert 100% bit-for-bit equality!
+            ns["PART_PARALLEL_MIN_SPAN"] = 10**12
+            res_single = ns["_db_session_hashes"](
+                str(par_db), time.monotonic() + 10.0, directory=str(self.project)
+            )
+            res_single_all = ns["_db_session_hashes"](
+                str(par_db), time.monotonic() + 10.0, directory=None
+            )
+            self.assertEqual(res_parallel, res_single)
+            self.assertEqual(res_parallel, res_worker)
+            self.assertEqual(res_parallel_all, res_single_all)
+
+            # 3. Concurrent WAL write during parallel worker scan MUST fail closed (mid-post-mismatch)!
+            ns["PART_PARALLEL_MIN_SPAN"] = 10000
+            fired = {"done": False}
+            f_lock = threading.Lock()
+
+            class _WriteDuringParallelProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    res = self._inner.execute(sql, *a, **kw)
+                    if "WHERE _rowid_ >= ? AND _rowid_ <= ?" in sql:
+                        do_write = False
+                        with f_lock:
+                            if not fired["done"]:
+                                fired["done"] = True
+                                do_write = True
+                        if do_write:
+                            tw = real_connect(str(par_db))
+                            try:
+                                tw.execute(
+                                    "UPDATE session_v2 SET title = 'RacedPar' WHERE id = 'ses_par_01'"
+                                )
+                                tw.commit()
+                            finally:
+                                tw.close()
+                    return res
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with (
+                patch.object(os, "cpu_count", return_value=4),
+                patch.object(
+                    sqlite3,
+                    "connect",
+                    side_effect=lambda *a, **kw: _WriteDuringParallelProxy(
+                        real_connect(*a, **kw)
+                    ),
+                ),
+            ):
+                res_raced = ns["_db_session_hashes"](
+                    str(par_db), time.monotonic() + 10.0, directory=str(self.project)
+                )
+            self.assertTrue(fired["done"])
+            self.assertEqual(
+                res_raced,
+                {"ok": True, "available": False, "reason": "mid-post-mismatch"},
+            )
+
+            # 4. Worker SQLite error in one partition fails closed with sqlite-error!
+            err_fired = {"done": False}
+            e_lock = threading.Lock()
+
+            class _ErrorWorkerProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    if "WHERE _rowid_ >= ? AND _rowid_ <= ?" in sql:
+                        with e_lock:
+                            if not err_fired["done"]:
+                                err_fired["done"] = True
+                                raise sqlite3.OperationalError("injected-worker-err")
+                    return self._inner.execute(sql, *a, **kw)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with (
+                patch.object(os, "cpu_count", return_value=4),
+                patch.object(
+                    sqlite3,
+                    "connect",
+                    side_effect=lambda *a, **kw: _ErrorWorkerProxy(
+                        real_connect(*a, **kw)
+                    ),
+                ),
+            ):
+                res_werr = ns["_db_session_hashes"](
+                    str(par_db), time.monotonic() + 10.0, directory=str(self.project)
+                )
+            self.assertTrue(err_fired["done"])
+            self.assertEqual(
+                res_werr, {"ok": True, "available": False, "reason": "sqlite-error"}
+            )
+
+            # 5. Malformed session_id in a high-rowid worker partition fails closed with data-invalid!
+            #    Close the connection whose in-process POSIX lock was released by steps 2-4
+            #    in-process scans, then open a fresh WAL writer connection (matching a live
+            #    separate-process OpenCode server) and verify the real worker subprocess!
+            conn.close()
+            conn = sqlite3.connect(str(par_db))
+            conn.execute(
+                "INSERT INTO session_part (rowid, message_id, session_id, ordinal, type, data) "
+                "VALUES (24500, 'msg_bad', 'bad_sid', 0, 'text', '{}')"
+            )
+            conn.commit()
+            self.assertEqual(
+                self._query_hashes(par_db),
+                {"ok": True, "available": False, "reason": "data-invalid"},
+            )
+        finally:
+            conn.close()
+
+        # 6. WITHOUT ROWID session_part falls back cleanly to single-threaded scan!
+        wor_db = self.root / "without_rowid.db"
+        c_wor = sqlite3.connect(str(wor_db))
+        try:
+            c_wor.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT, time_updated INTEGER)"
+            )
+            c_wor.execute(
+                "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT)"
+            )
+            c_wor.execute(
+                "CREATE TABLE session_part ("
+                "message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, "
+                "data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal)) WITHOUT ROWID"
+            )
+            c_wor.execute(
+                "INSERT INTO session_v2 VALUES ('ses_wor', ?, 'WOR', 100)",
+                (str(self.project),),
+            )
+            c_wor.execute(
+                "INSERT INTO session_message VALUES ('msg_wor_1', 'ses_wor', 1, '{}')"
+            )
+            c_wor.execute(
+                "INSERT INTO session_part VALUES ('msg_wor_1', 'ses_wor', 0, '{\"ok\":1}')"
+            )
+            c_wor.commit()
+            res_wor = self._query_hashes(wor_db)
+            self.assertTrue(res_wor["available"])
+            self.assertEqual(set(res_wor["hashes"]), {"ses_wor"})
+            self.assertEqual(res_wor["ineligible"], [])
+        finally:
+            c_wor.close()
 
 
 class WireIfNotMatchOptimizationTests(unittest.TestCase):
@@ -2139,6 +2696,48 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         self.assertEqual(counts2["unchanged"], 3)
         self.assertEqual(len(match_calls), 3)
 
+    def test_quit_fastpath_with_blobs_and_unrelated_schema_table(self):
+        _insert_session(
+            self.conn, "ses_b1", str(self.project), title="WithBlob", updated=100
+        )
+        _insert_session(
+            self.conn, "ses_b2", str(self.project), title="Plain", updated=100
+        )
+        self.conn.execute(
+            "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('blob1', 'ses_b1', 'hash_orig')"
+        )
+        self.conn.execute(
+            "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+            "VALUES ('ses_b1', 'msg_ses_b1_1', 'hash_orig', 1)"
+        )
+        self.conn.commit()
+
+        # 1. Cold Quit seeds db_hashes for BOTH ses_b1 (with valid blobs!) and ses_b2.
+        c1 = self._run_quit_pass()
+        self.assertEqual(c1["exported"], 2)
+        self.assertEqual(c1["updated"], 2)
+        st = box.session_state(self.ws_path)
+        self.assertEqual(set(st["db_hashes"]), {"ses_b1", "ses_b2"})
+
+        # 2. Adding an unrelated metadata table (kv_v2) preserves schema_sha256 -> 0 HTTP exports!
+        self.conn.execute("CREATE TABLE kv_v2 (k TEXT PRIMARY KEY, v TEXT)")
+        self.conn.commit()
+        self.srv.clear_requests()
+        c2 = self._run_quit_pass()
+        self.assertEqual(c2["exported"], 0)
+        self.assertEqual(c2["unchanged"], 2)
+        self.assertEqual(self.srv.export_requests(), [])
+
+        # 3. 1-bit change in blob_v2.hash with UNCHANGED time_updated invalidates ONLY ses_b1!
+        self.conn.execute("UPDATE blob_v2 SET hash = 'hash_orih' WHERE id = 'blob1'")
+        self.conn.commit()
+        self.srv.clear_requests()
+        c3 = self._run_quit_pass()
+        self.assertEqual(c3["exported"], 1)
+        self.assertEqual(c3["unchanged"], 2)
+        self.assertTrue(all("ses_b1" in p for p in self.srv.export_requests()))
+        self.assertFalse(any("ses_b2" in p for p in self.srv.export_requests()))
+
 
 class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
     """Verify LiveBackgroundSync seeds export_digests, uses if_not_match, and tracks touched sessions."""
@@ -2353,6 +2952,185 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             for _sid, inm, unchanged in checked_calls:
                 self.assertIsNotNone(inm)
                 self.assertTrue(unchanged)
+
+    def test_cold_start_db_hash_watermark_seeding_zero_exports_and_graceful_fallback(
+        self,
+    ):
+        for sid, title in (
+            ("ses_seed_ok1", "Seed OK 1"),
+            ("ses_seed_ok2", "Seed OK 2"),
+            ("ses_seed_mut", "Seed Mutated"),
+            ("ses_seed_tamper", "Seed Tampered"),
+            ("ses_seed_busy", "Seed Busy"),
+            ("ses_seed_inbox", "Seed Inbox"),
+            ("ses_seed_new", "Seed Unseeded"),
+        ):
+            _insert_session(self.conn, sid, str(self.project), title=title, updated=500)
+
+        # Pre-populate archives, synced checkpoints, host_sessions, and real db_hashes
+        # for all sessions except ses_seed_new (unseeded).
+        archives = self.ws_dir / "history"
+        state = {
+            "sessions": [
+                "ses_seed_ok1",
+                "ses_seed_ok2",
+                "ses_seed_mut",
+                "ses_seed_tamper",
+                "ses_seed_busy",
+                "ses_seed_inbox",
+            ],
+            "synced": {},
+            "host_sessions": {},
+            "db_hashes": {},
+        }
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as w:
+            inv_items = {item["id"]: item for item in w.sessions()}
+            snap = w.db_session_hashes()
+            self.assertTrue(snap["available"])
+            for sid in state["sessions"]:
+                exp = w.export(sid)
+                archived = box.archive_session(exp, self.data, copy_payload=True)
+                aid = archived["info"]["id"]
+                target = archives / f"{aid}.json"
+                digest = box.atomic_json(target, archived, checksum=True)
+                state["synced"][sid] = digest
+                state["host_sessions"][sid] = aid
+                inv_sha = box._inventory_item_sha256(inv_items[sid])
+                entry = box._db_hash_entry(
+                    self.data,
+                    sid,
+                    aid,
+                    digest,
+                    snap["hashes"][sid],
+                    snap["schema_sha256"],
+                    inv_sha,
+                    target,
+                )
+                self.assertIsNotNone(entry)
+                state["db_hashes"][sid] = entry
+        box.atomic_json(box.session_file(self.ws_path), state)
+
+        # Now apply 4 distinct invalidations WITHOUT changing time_updated:
+        # 1) 1-bit DB mutation on ses_seed_mut
+        self.conn.execute(
+            "UPDATE session_part SET data = ? WHERE session_id = 'ses_seed_mut'",
+            (json.dumps({"text": "mutated part"}),),
+        )
+        # 2) Pending inbox item on ses_seed_inbox (ineligible!)
+        self.conn.execute(
+            "INSERT INTO session_inbox (id, session_id, payload) "
+            "VALUES ('in_bg', 'ses_seed_inbox', '{}')"
+        )
+        self.conn.commit()
+        # 3) Tampered archive file on disk for ses_seed_tamper
+        tamper_target = archives / f"{state['host_sessions']['ses_seed_tamper']}.json"
+        tamper_target.write_text('{"corrupted": true}\n', encoding="utf-8")
+        # 4) Active busy session ses_seed_busy
+        with self.srv.lock:
+            self.srv.active = {"ses_seed_busy": {"type": "running"}}
+
+        db_hash_calls = []
+
+        def factory(abort_event):
+            inner = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project),
+                local=True,
+                worker_timeout=None,
+                abort_event=abort_event,
+                version="2.5.1",
+                db_path=str(self.db_path),
+            )
+            orig_db = inner.db_session_hashes
+
+            def spy_db(timeout=60.0, **kw):
+                db_hash_calls.append(timeout)
+                return orig_db(timeout=timeout, **kw)
+
+            inner.db_session_hashes = spy_db
+            return inner
+
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=self._fake_direct,
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            sync = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.05,
+                cooldown_polls=1,
+                max_sessions_per_cycle=10,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=factory,
+                expected_version="2.5.1",
+            )
+            try:
+                self.srv.clear_requests()
+                # Cycle 1: cold-start seeds ses_seed_ok1 & ses_seed_ok2 immediately!
+                # Because active is non-empty, write_budget=1 so run cycles until all
+                # non-busy unseeded sessions settle.
+                sync._cycle()
+                self.assertTrue(sync._db_seed_attempted)
+                self.assertEqual(len(db_hash_calls), 1)
+                self.assertIn("ses_seed_ok1", sync._clean_watermarks)
+                self.assertIn("ses_seed_ok2", sync._clean_watermarks)
+                self.assertNotIn("ses_seed_busy", sync._clean_watermarks)
+                # Neither unchanged session was touched or exported!
+                self.assertNotIn("ses_seed_ok1", sync.touched_sessions())
+                self.assertNotIn("ses_seed_ok2", sync.touched_sessions())
+
+                # Run more cycles (clearing busy after cycle 2) -> db_session_hashes NEVER called again!
+                for _ in range(5):
+                    sync._cycle()
+                self.assertEqual(len(db_hash_calls), 1)
+
+                exported_paths = self.srv.export_requests()
+                # ZERO HTTP /export or /message calls for unchanged seeded sessions!
+                self.assertFalse(
+                    any(
+                        "ses_seed_ok1" in p or "ses_seed_ok2" in p
+                        for p in exported_paths
+                    )
+                )
+                # Mutated, tampered, inbox-ineligible, and new sessions ALL got exported!
+                for sid in (
+                    "ses_seed_mut",
+                    "ses_seed_tamper",
+                    "ses_seed_inbox",
+                    "ses_seed_new",
+                ):
+                    self.assertTrue(
+                        any(sid in p for p in exported_paths),
+                        f"expected {sid} to be exported; got {exported_paths}",
+                    )
+                # Busy session was NOT exported while active!
+                self.assertFalse(any("ses_seed_busy" in p for p in exported_paths))
+            finally:
+                sync._close_worker()
+
+            # Verify tampered archive healed cleanly!
+            self.assertTrue(
+                box._archive_matches_checkpoint(
+                    tamper_target,
+                    state["synced"]["ses_seed_tamper"],
+                    state["db_hashes"]["ses_seed_tamper"]["size"],
+                )
+            )
 
     def test_worker_fast_stdin_eof_abort_and_live_sync_write_clean_separation(self):
         # 1. Multi-page /message export aborts cleanly in <0.5s (not 5s _EOF_GRACE) on stdin EOF!
