@@ -173,12 +173,91 @@ class ResidentTerminalScope:
         return self._listening.prelisten.manager.origin
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class AttachedTerminalScope:
+    """Terminal-only scope derived from an active live attached/owned Studio pair."""
+
+    owner: object
+    coordinator: object
+    identity: object
+    _listening: object
+
+    def __init__(self, owner, coordinator, *, deadline):
+        if __package__:
+            from . import web_manager_owner as owners
+            from .web_manager_acceptors import PairedAcceptors
+            from .web_studio_guest_owner import GuestOwnerIdentity
+        else:
+            import web_manager_owner as owners
+            from web_manager_acceptors import PairedAcceptors
+            from web_studio_guest_owner import GuestOwnerIdentity
+
+        if (
+            not owners._is_attached(owner)
+            or type(coordinator) is not PairedAcceptors
+            or type(deadline) not in (int, float)
+            or not monotonic() < deadline < float("inf")
+        ):
+            raise ManagerAccessError()
+        identity = owner.identity
+        if (
+            type(identity) is not GuestOwnerIdentity
+            or not _id(identity.workspace_id, 32)
+            or not _id(identity.generation, 32)
+            or not _id(identity.container_id, 64)
+        ):
+            raise ManagerAccessError()
+        object.__setattr__(self, "owner", owner)
+        object.__setattr__(self, "coordinator", coordinator)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "_listening", coordinator._listening)
+        if not self._pair_current() or monotonic() >= deadline:
+            raise ManagerAccessError()
+
+    def _pair_current(self):
+        coordinator = self.coordinator
+        listening = self._listening
+        return (
+            coordinator._listening is listening
+            and listening._scope is self.identity is self.owner.identity
+            and coordinator._native.site is listening.prelisten.native
+            and coordinator._manager.site is listening.prelisten.manager
+            and coordinator._site_current(coordinator._native)
+            and coordinator._site_current(coordinator._manager)
+            and coordinator._owns()
+            and coordinator._live()
+            and self.owner._in_original_scope()
+        )
+
+    @property
+    def workspace_id(self):
+        return self.identity.workspace_id
+
+    @property
+    def owner_generation(self):
+        return self.identity.generation
+
+    @property
+    def container_id(self):
+        return self.identity.container_id
+
+    @property
+    def native_origin(self):
+        return self._listening.prelisten.native.origin
+
+    @property
+    def manager_origin(self):
+        return self._listening.prelisten.manager.origin
+
+
 _TERMINAL_ONLY = frozenset({Capability.TERMINAL_CONTROL})
+_SCOPE_TYPES = (ManagerScope, ResidentTerminalScope, AttachedTerminalScope)
+_TERMINAL_ONLY_SCOPES = (ResidentTerminalScope, AttachedTerminalScope)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class ManagerGrant:
-    scope: ManagerScope | ResidentTerminalScope
+    scope: ManagerScope | ResidentTerminalScope | AttachedTerminalScope
     browser: BrowserSession | GuestGrant
     capabilities: frozenset[Capability]
     expires_at: float
@@ -202,7 +281,7 @@ class ManagerAccess:
     """
 
     def __init__(self, scope, *, observe_owner, observe_browser):
-        if type(scope) not in (ManagerScope, ResidentTerminalScope) or not (
+        if type(scope) not in _SCOPE_TYPES or not (
             callable(observe_owner) and callable(observe_browser)
         ):
             raise ManagerAccessError()
@@ -244,7 +323,7 @@ class ManagerAccess:
             or not capabilities
             or any(type(capability) is not Capability for capability in capabilities)
             or (
-                type(self._scope) is ResidentTerminalScope
+                type(self._scope) in _TERMINAL_ONLY_SCOPES
                 and capabilities != _TERMINAL_ONLY
             )
         ):

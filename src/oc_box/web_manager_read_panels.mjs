@@ -782,6 +782,8 @@ async function mountApprovedReads(mount, {
     serviceWorker?.removeEventListener("controllerchange", destroy);
   }
 
+  const liveMode = actionsMount?.dataset?.liveOperations === "true";
+
   async function verifiedResult(token, limit, project, {
     signal, approval = false, eligible = () => true, priorView = null,
   } = {}) {
@@ -791,8 +793,13 @@ async function mountApprovedReads(mount, {
     const controller = new AbortController();
     pending = controller;
     const deadline = window.performance.now() + readTimeout;
-    const timeout = window.setTimeout(revoke, readTimeout);
-    signal?.addEventListener("abort", revoke, { once: true });
+    const abortOnly = () => {
+      if (pending === controller) pending = null;
+      controller.abort();
+    };
+    const onStop = liveMode ? abortOnly : revoke;
+    const timeout = window.setTimeout(onStop, readTimeout);
+    signal?.addEventListener("abort", onStop, { once: true });
     const check = () => {
       if (!readKey || pending !== controller || controller.signal.aborted ||
           signal?.aborted || !currentDocument() || !eligible() || window.performance.now() >= deadline) {
@@ -832,13 +839,13 @@ async function mountApprovedReads(mount, {
       check();
       return result;
     } catch {
-      // No resend, fallback, or rebind after an uncertain exchange.
-      revoke();
+      // In live Studio, keep other tabs alive when a single read fails/cancels.
+      if (!liveMode) revoke();
       throw unavailable();
     } finally {
       window.clearTimeout(timeout);
-      signal?.removeEventListener("abort", revoke);
-      pending = null;
+      signal?.removeEventListener("abort", onStop);
+      if (pending === controller) pending = null;
     }
   }
 

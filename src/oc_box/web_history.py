@@ -158,7 +158,7 @@ def _scoped_row(raw, directory, *, expected=None, hidden=()):
     return {**row, "isChild": "parentID" in raw}
 
 
-def _inventory(fetch, directory, *, hidden=(), retain=None):
+def _inventory(fetch, directory, *, hidden=(), retain=None, bounded=False):
     """Read a whole cursor walk or refuse. Native offers no snapshot transaction."""
     query = [
         ("directory", _directory(directory)),
@@ -168,8 +168,12 @@ def _inventory(fetch, directory, *, hidden=(), retain=None):
     rows, seen, cursors = [], set(), set()
     cursor = None
     remaining = MAX_TOTAL_BYTES
-    for _ in range(MAX_PAGES):
+    page_limit = 10 if bounded else MAX_PAGES
+    row_limit = 500 if bounded else MAX_ROWS
+    for _ in range(page_limit):
         if remaining <= 0:
+            if bounded:
+                return rows
             _refuse()
         fields = query if cursor is None else [*query, ("cursor", cursor)]
         path = "/api/session?" + urlencode(fields, quote_via=quote)
@@ -183,9 +187,12 @@ def _inventory(fetch, directory, *, hidden=(), retain=None):
             not isinstance(page, dict)
             or not isinstance(items := page.get("data"), list)
             or len(items) > PAGE_SIZE
-            or len(rows) + len(items) > MAX_ROWS
+            or (not bounded and len(rows) + len(items) > row_limit)
             or not isinstance(pagination := page.get("cursor"), dict)
-            or "next" not in pagination
+            or (
+                "next" not in pagination
+                and not (bounded and not items and pagination == {})
+            )
         ):
             _refuse()
         for raw in items:
@@ -197,13 +204,17 @@ def _inventory(fetch, directory, *, hidden=(), retain=None):
             if retain is not None:
                 retain(raw, row)
             rows.append(row)
+            if bounded and len(rows) >= row_limit:
+                return rows
         _cursor(pagination.get("previous"))
-        cursor = _cursor(pagination["next"])
+        cursor = _cursor(pagination.get("next"))
         if cursor is None:
             return rows
         if cursor in cursors:
             _refuse()
         cursors.add(cursor)
+    if bounded:
+        return rows
     _refuse()
 
 
@@ -324,11 +335,11 @@ def _manager_recent(fetch, url, directory, version, pid, *, hidden, retain=None)
         or type(items := page.get("data")) is not list
         or len(items) > MANAGER_LIMIT
         or type(cursor := page.get("cursor")) is not dict
-        or "next" not in cursor
+        or ("next" not in cursor and not (not items and cursor == {}))
     ):
         _refuse()
     _cursor(cursor.get("previous"))
-    following = _cursor(cursor["next"])
+    following = _cursor(cursor.get("next"))
     rows, seen = [], set()
     for raw in items:
         row = _scoped_row(raw, directory, hidden=hidden)
@@ -347,16 +358,22 @@ def _manager_recent(fetch, url, directory, version, pid, *, hidden, retain=None)
     }
 
 
-def _manager_inventory(fetch, url, directory, version, pid, *, hidden, retain):
+def _manager_inventory(
+    fetch, url, directory, version, pid, *, hidden, retain, bounded=False
+):
     """Complete one bounded native cursor walk or expose none of its rows."""
     project = _manager_evidence(fetch, url, directory, version, pid)
     rows = []
 
     def collect(raw, row):
+        if bounded and (
+            raw.get("projectID") != project[0] or raw.get("subpath") != project[3]
+        ):
+            return
         display = _manager_row(raw, row, project)
         rows.append((display, raw.get("parentID"), retain(project, raw)))
 
-    _inventory(fetch, directory, hidden=hidden, retain=collect)
+    _inventory(fetch, directory, hidden=hidden, retain=collect, bounded=bounded)
     if _manager_evidence(fetch, url, directory, version, pid) != project:
         _refuse()
     seen = {row["id"] for row, _, _ in rows}

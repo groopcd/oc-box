@@ -1999,12 +1999,17 @@ class OriginalPairTransport:
                         value if limit is None else conversation._json(value)
                     )
                     if (
-                        detail.get("projectID") != proof.project
+                        (
+                            not owners._is_attached(self._owner)
+                            and detail.get("projectID") != proof.project
+                        )
                         or "parentID" in detail
                         or "archived" in detail.get("time", {})
                     ):
                         native._refuse()
-                if path.startswith(profile.detail.decode("ascii") + "/message?"):
+                if path.startswith(profile.detail.decode("ascii") + "/message?") and (
+                    limit is None or len(value) <= 128
+                ):
                     page = value if limit is None else conversation._json(value)
                     normalized = studio_send._turn_message_page(page)
                     if normalized is not page:
@@ -2024,6 +2029,7 @@ class OriginalPairTransport:
                     expected_version=getattr(
                         ident, "version", conversation.NATIVE_VERSION
                     ),
+                    live_attached=owners._is_attached(self._owner),
                 )
                 if result is not None and self._native_send_review is not None:
                     evidence = self._observe_native_turn(

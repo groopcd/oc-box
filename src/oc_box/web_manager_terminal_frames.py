@@ -29,7 +29,11 @@ class TerminalFramesError(ValueError):
 class TerminalTarget:
     """One host-selected existing session in the original ManagerScope."""
 
-    scope: manager.ManagerScope | manager.ResidentTerminalScope
+    scope: (
+        manager.ManagerScope
+        | manager.ResidentTerminalScope
+        | manager.AttachedTerminalScope
+    )
     session_id: str
 
 
@@ -122,8 +126,7 @@ class ManagerTerminalFrames:
             or approval.grant is not grant
             or type(access) is not manager.ManagerAccess
             or type(grant) is not manager.ManagerGrant
-            or type(target.scope)
-            not in (manager.ManagerScope, manager.ResidentTerminalScope)
+            or type(target.scope) not in manager._SCOPE_TYPES
             or target.scope is not grant.scope
             or grant.browser is not browser
             or type(origin) is not str

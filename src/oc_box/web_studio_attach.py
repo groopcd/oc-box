@@ -613,26 +613,77 @@ class AttachedTerminalBroker:
         pinned = owner.pinned_data()
         connection = owner._connection
         session_id = self._session_id
+        coordinator = self._transport._coordinator
+
+        if __package__:
+            from . import tui_backend
+            from .web_admission import BrowserSession
+        else:
+            import tui_backend
+            from web_admission import BrowserSession
+
+        def check_current():
+            return (
+                not self._closed.is_set()
+                and not use.cancelled
+                and self._reads._grant_is_current(self._grant)
+                and owner._in_original_scope()
+                and coordinator._worker_current(self._transport._pair.manager, use)
+            )
+
+        scope = access.AttachedTerminalScope(owner, coordinator, deadline=deadline)
+        browser = BrowserSession(
+            "live-studio", self._grant.expires_at, secrets.token_urlsafe(32)
+        )
+        registry = access.ManagerAccess(
+            scope,
+            observe_owner=lambda: (
+                scope if check_current() and scope._pair_current() else None
+            ),
+            observe_browser=lambda claimant: (
+                browser if claimant is browser and check_current() else None
+            ),
+        )
+        grant = registry.approve(browser, access._TERMINAL_ONLY)
+        target = terminal_frames.TerminalTarget(scope, session_id)
+        approval = terminal_frames.TerminalApproval(grant, target)
+        admission = terminal_stream.TerminalStreamAdmission(
+            coordinator._workers,
+            use,
+            launch.document,
+            registry,
+            approval,
+            browser,
+            scope.manager_origin,
+            upgrade=upgrade,
+            single_lifetime=False,
+        )
+
+        issued = None
+        closed = False
+
+        def close_handle():
+            nonlocal closed
+            closed = True
 
         def attach_pty(workspace, session, *, existing_only=False):
+            nonlocal issued
             if workspace != owner.data["id"] or session != session_id:
                 raise manager_terminal.ManagerTerminalError(
                     "Mismatched terminal target."
                 )
-            if not owner._in_original_scope():
+            if not check_current():
                 raise manager_terminal.ManagerTerminalError(
                     "Workspace service stopped."
                 )
             target_args = [
-                box.CONTAINER_PYTHON,
-                "-B",
+                "python3",
                 "-c",
-                session_terminal.script_source(),
+                (box.PACKAGE / "session_terminal.py").read_text(),
                 connection["url"],
                 session_id,
+                box.container_project(pinned),
             ]
-            if existing_only:
-                target_args.append(session_terminal.EXISTING_ONLY_ARGUMENT)
             command = workspace_service.client_command(
                 box,
                 pinned,
@@ -642,71 +693,56 @@ class AttachedTerminalBroker:
                 engine_env=owner._engine_env,
                 container=pinned["container"],
             )
-            return SimpleNamespace(
-                command=list(command),
-                env=dict(command.environment),
-                release=lambda: None,
-                existing_only=existing_only,
+            issued = tui_backend.TerminalHandle(
+                list(command),
+                dict(command.environment),
+                close_handle,
+                session_id,
+                existing_only=True,
             )
+            return issued
 
-        class _LiveGrant:
-            def __init__(self, expires_at):
-                self.expires_at = expires_at
+        def observe(original, *, lease, deadline):
+            if (
+                original is admission
+                and (lease is None or (lease is issued and not closed))
+                and monotonic() < deadline
+                and check_current()
+            ):
+                return admission
+            return None
 
-        scope = access.ManagerScope(
-            owner.data["id"],
-            owner.identity.container_id,
-            owner.identity.generation,
-            self._transport._pair.manager.origin,
-            self._transport._pair.native.origin,
-        )
-        mgr_access = access.ManagerAccess(
-            scope,
-            frozenset({Capability.TERMINAL_CONTROL}),
-            self._grant.expires_at,
-        )
-        approval = terminal_frames.TerminalApproval(
-            owner.data["id"],
-            session_id,
-            owner.identity.generation,
-            self._grant.expires_at,
-            existing_only=False,
-        )
-        browser_grant = _LiveGrant(self._grant.expires_at)
-        admission = terminal_stream.TerminalStreamAdmission(
-            workers=self._transport._coordinator._workers,
-            use=use,
-            document=launch.document,
-            access=mgr_access,
-            approval=approval,
-            browser=browser_grant,
-            origin=self._transport._pair.manager.origin,
-            upgrade=upgrade,
-            single_lifetime=False,
-        )
+        def observe_released(original, *, lease, deadline):
+            if (
+                original is admission
+                and lease is issued
+                and closed
+                and monotonic() < deadline
+            ):
+                return lease
+            return None
 
-        def check_current():
-            return (
-                not self._closed.is_set()
-                and self._reads._grant_is_current(self._grant)
-                and owner._in_original_scope()
-            )
-
-        stream = terminal_stream.ManagerTerminalStream(
-            admission,
-            attach=attach_pty,
-            current=check_current,
-        )
         with self._lock:
             previous = self._active
-            self._active = stream
+            self._active = registry
         if previous is not None:
-            previous.revoke()
+            try:
+                previous.close()
+            except Exception:
+                pass
         try:
-            stream.run()
+            terminal_stream.pump_terminal_stream(
+                admission,
+                observe=observe,
+                attach=attach_pty,
+                observe_released=observe_released,
+            )
+        except Exception:
+            pass
         finally:
+            registry.close()
             with self._lock:
-                if self._active is stream:
+                if self._active is registry:
                     self._active = None
 
     def close(self):
@@ -715,7 +751,10 @@ class AttachedTerminalBroker:
             active, self._active = self._active, None
             self._pending = None
         if active is not None:
-            active.revoke()
+            try:
+                active.close()
+            except Exception:
+                pass
 
 
 def _prompt_host_line(terminal, prompt, *, deadline, held):

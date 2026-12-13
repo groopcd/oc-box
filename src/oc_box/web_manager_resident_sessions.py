@@ -696,7 +696,10 @@ def paired_catalog(
             result = web_history._manager_recent(*evidence, hidden=peer._hidden)
         elif retained is None:
             project, entries = web_history._manager_inventory(
-                *evidence, hidden=peer._hidden, retain=choice
+                *evidence,
+                hidden=peer._hidden,
+                retain=choice,
+                bounded=owners._is_attached(owner),
             )
             result = _PairedCatalog(identity, peer.directory, project, entries)
         elif (

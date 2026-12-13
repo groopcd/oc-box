@@ -603,6 +603,41 @@ class ConversationTests(unittest.TestCase):
             ],
         )
 
+    def test_live_attached_conversation_allows_moved_fork_revert_and_global(self):
+        fixture = Fixture()
+        fixture.info["version"] = "2.5.1"
+        fixture.location["project"] = {
+            "id": "global",
+            "directory": "/",
+            "canonical": "/",
+        }
+        fixture.session["projectID"] = "global"
+        fixture.session["subpath"] = None
+        fixture.session["fork"] = {"from": "ses_parent"}
+        fixture.session["revert"] = {"messageID": "msg_old"}
+        moved = {
+            "id": "msg_moved",
+            "type": "location-switched",
+            "time": {"created": 5},
+            "location": {"directory": "/tmp/other"},
+        }
+        u = user(ident="msg_u_live", text="Hello live")
+        a = assistant([{"type": "text", "text": "Hi live"}], ident="msg_a_live")
+        fixture.pages = {None: page([a, u, moved])}
+        fixture.moved = page([moved])
+        result = studio._conversation(
+            fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(
+            [m["id"] for m in result["messages"]], ["msg_u_live", "msg_a_live"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

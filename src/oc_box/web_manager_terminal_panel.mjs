@@ -217,9 +217,10 @@ export function createManagerTerminalPanel(mount, {
     surface?.destroy();
   }
 
-  function finish(own, copy) {
+  function finish(own, copy, { reattachable = false } = {}) {
     if (attempt !== own) return;
     attempt = null;
+    if (reattachable && !singleLifetime && mount.dataset?.reattach === "true") spent = false;
     notice = copy;
     updateNotice = "";
     closeDisplay(own);
@@ -494,8 +495,9 @@ export function createManagerTerminalPanel(mount, {
     try {
       const raw = await detach({ signal: controller.signal });
       if (!current(own)) return;
-      const copy = retirementCopy(checkedStatus(raw, true));
-      if (current(own)) finish(own, copy);
+      const status = checkedStatus(raw, true);
+      const copy = retirementCopy(status);
+      if (current(own)) finish(own, copy, { reattachable: status.cleanup === true });
     } catch {
       if (current(own)) finish(own, retirementUnknown);
     }

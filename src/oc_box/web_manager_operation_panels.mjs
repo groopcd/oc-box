@@ -366,7 +366,7 @@ const workspaceOperations = Object.freeze({
 });
 const liveWorkspaceOperations = Object.freeze({
   ...workspaceOperations,
-  "session-inspect": 110, "session-restore": 116,
+  "session-inspect": 110, "session-restore": 116, "workspace-purge": 112,
 });
 const workspaceResult = Object.freeze({
   p: "waiting-local-review", r: "reviewing", h: "reviewed-not-dispatched",

@@ -1130,6 +1130,10 @@ def _exchange(
         Operation.STOCK_CHOICE,
         Operation.ORIGINAL_MOUNT,
         Operation.STOCK_MOUNT,
+    ) or (
+        operation is Operation.READ_PROOF
+        and manager_page is not None
+        and b'data-live-operations="true"' in manager_page.html
     ):
         deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
     if manager_page is None and (
@@ -1525,7 +1529,7 @@ def _exchange(
             else (Operation.WORKSPACE_ACTION_PROPOSE, Operation.WORKSPACE_ACTION_STATUS)
         )
         return write_review_action(
-            candidate, body, effect_deadline, *actions, b"prhnsu"
+            candidate, body, effect_deadline, *actions, b"prhnsua"
         )
 
     def write_bootstrap(candidate, word, effect_deadline):

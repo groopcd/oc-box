@@ -707,4 +707,5 @@ class _DocumentReads:
                         if proposals is not None and choices:
                             offered = choices
         except Exception:  # Never expose trusted handler diagnostics to ingress.
-            self.close()
+            if approval or not owners._is_attached(self._owner):
+                self.close()

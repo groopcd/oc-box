@@ -185,7 +185,16 @@ def _data(reply):
     return reply["data"]
 
 
-def _snapshot(fetch, origin, directory, route, ident, expected_version=NATIVE_VERSION):
+def _snapshot(
+    fetch,
+    origin,
+    directory,
+    route,
+    ident,
+    expected_version=NATIVE_VERSION,
+    *,
+    live_attached=False,
+):
     info = fetch("/api/info")
     if (
         not isinstance(info, dict)
@@ -205,22 +214,36 @@ def _snapshot(fetch, origin, directory, route, ident, expected_version=NATIVE_VE
         or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id) is None
     ):
         _refuse()
-    project_dir = _directory(project.get("directory"))
-    canonical = _directory(project.get("canonical"))
-    path = PurePosixPath(directory)
-    if not path.is_relative_to(project_dir):
-        _refuse()
-    relative = path.relative_to(project_dir)
-    subpath = None if relative == PurePosixPath(".") else str(relative)
+    if project_id == "global" and project.get("directory") == "/":
+        project_dir = "/"
+        canonical = (
+            "/"
+            if project.get("canonical") == "/"
+            else _directory(project.get("canonical"))
+        )
+        subpath = None
+    else:
+        project_dir = _directory(project.get("directory"))
+        canonical = _directory(project.get("canonical"))
+        path = PurePosixPath(directory)
+        if not path.is_relative_to(project_dir):
+            _refuse()
+        relative = path.relative_to(project_dir)
+        subpath = None if relative == PurePosixPath(".") else str(relative)
     session = _data(fetch(route))
     if (
         not isinstance(session, dict)
         or session.get("id") != ident
-        or session.get("location") != {"directory": directory}
-        or session.get("projectID") != project_id
-        or session.get("subpath") != subpath
-        or "revert" in session
-        or "fork" in session
+        or (
+            not live_attached
+            and (
+                session.get("location") != {"directory": directory}
+                or session.get("projectID") != project_id
+                or session.get("subpath") != subpath
+                or "revert" in session
+                or "fork" in session
+            )
+        )
         or not isinstance(times := session.get("time"), dict)
         or not all(_timestamp(times.get(key)) for key in ("created", "updated"))
         or (
@@ -395,8 +418,54 @@ def _snapshot_scope(snapshot):
     )
 
 
+def _project_live_message(raw, seen, hidden):
+    """Project verified user/assistant text on a live attached Studio workspace."""
+    if (
+        not isinstance(raw, dict)
+        or not _message_id(ident := raw.get("id"))
+        or ident in seen
+        or not isinstance(kind := raw.get("type"), str)
+        or not isinstance(times := raw.get("time"), dict)
+        or not _timestamp(times.get("created"))
+    ):
+        _refuse()
+    seen.add(ident)
+    if kind == "user":
+        text = raw.get("text")
+        if not isinstance(text, str):
+            return None
+    elif kind == "assistant":
+        parts = raw.get("content")
+        if not isinstance(parts, list):
+            return None
+        text_parts = []
+        for part in parts[:MAX_PARTS]:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                text_parts.append(part["text"])
+        text = "\n\n".join(text_parts)
+    else:
+        return None
+    text, clipped = _plain(text, MAX_TEXT_BYTES, hidden, multiline=True)
+    if any(secret in ident for secret in hidden):
+        _refuse()
+    if not text.strip():
+        return None
+    return {"id": ident, "role": kind, "text": text, "truncated": clipped}
+
+
 def _conversation(
-    request, origin, directory, ident, hidden, expected_version=NATIVE_VERSION
+    request,
+    origin,
+    directory,
+    ident,
+    hidden,
+    expected_version=NATIVE_VERSION,
+    *,
+    live_attached=False,
 ):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
@@ -416,9 +485,16 @@ def _conversation(
     route = "/api/session/" + ident
     messages = route + "/message"
     before = _snapshot(
-        fetch, origin, directory, route, ident, expected_version=expected_version
+        fetch,
+        origin,
+        directory,
+        route,
+        ident,
+        expected_version=expected_version,
+        live_attached=live_attached,
     )
-    _require_unmoved(fetch, messages)
+    if not live_attached:
+        _require_unmoved(fetch, messages)
     raw_title = before[-1].get("title")
     title, _ = _plain(
         ident if raw_title is None else raw_title, MAX_TITLE_BYTES, hidden
@@ -430,30 +506,57 @@ def _conversation(
         query.update({"order": "desc"} if cursor is None else {"cursor": cursor})
         items, cursor = _page(fetch(messages + "?" + urlencode(query)), PAGE_SIZE)
         for raw in items:
-            row = _project_message(raw, seen, hidden)
+            row = (
+                _project_live_message(raw, seen, hidden)
+                if live_attached
+                else _project_message(raw, seen, hidden)
+            )
             if row is not None:
-                # List rows do not echo the session ID. Cross-check each row
-                # that will be disclosed via the native session+message route.
-                if _data(fetch(messages + "/" + row["id"])) != raw:
-                    _refuse()
+                if not live_attached:
+                    # List rows do not echo the session ID. Cross-check each row
+                    # that will be disclosed via the native session+message route.
+                    if _data(fetch(messages + "/" + row["id"])) != raw:
+                        _refuse()
                 rows.append(row)
         if cursor is None:
             break
         if cursor in cursors:
             _refuse()
         cursors.add(cursor)
-    _require_unmoved(fetch, messages)
+    if not live_attached:
+        _require_unmoved(fetch, messages)
     after = _snapshot(
-        fetch, origin, directory, route, ident, expected_version=expected_version
+        fetch,
+        origin,
+        directory,
+        route,
+        ident,
+        expected_version=expected_version,
+        live_attached=live_attached,
     )
     if _snapshot_scope(after) != _snapshot_scope(before):
         _refuse()
-    return {
+    ordered = rows[::-1]  # Native's descending walk, presented oldest first.
+    has_earlier = cursor is not None
+    result = {
         "sessionID": ident,
         "title": title.strip() or ident,
-        "messages": rows[::-1],  # Native's descending walk, presented oldest first.
-        "hasEarlier": cursor is not None,
+        "messages": ordered,
+        "hasEarlier": has_earlier,
     }
+    if live_attached:
+        while (
+            len(
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
+            > MAX_OUTPUT_BYTES
+            and ordered
+        ):
+            ordered.pop(0)
+            result["hasEarlier"] = True
+    return result
 
 
 def _request(port, authorization, path, budget):
