@@ -213,6 +213,10 @@ def main():
                         box, ws_path, ws_data, connection, owning=False
                     )
                     require(
+                        attached.resolve_session(session_id) == session_id,
+                        "Explicit session lookup failed on real OpenCode envelope.",
+                    )
+                    require(
                         attached.resolve_session(None) == session_id,
                         "Auto-resolved session did not match active root.",
                     )

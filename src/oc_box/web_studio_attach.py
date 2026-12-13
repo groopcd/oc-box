@@ -263,6 +263,9 @@ class AttachedStudioOwner:
             native_pid,
             live_version,
         )
+        selected_path, fresh_data = box.find_workspace(None, workspace_id)
+        if selected_path == path and isinstance(fresh_data, dict):
+            data = fresh_data
         self.data = dict(data)
         self.owning = owning
         self.stop_token = workspace_control.observe(path)
@@ -370,13 +373,21 @@ class AttachedStudioOwner:
             ownership=self._in_original_scope,
         )
 
+    @staticmethod
+    def _unwrap_session(detail):
+        if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
+            return detail["data"]
+        return detail
+
     def resolve_session(self, requested=None):
         """Resolve explicit --session, active owner session, or latest root."""
         if requested is not None:
             if not valid_session(requested):
                 raise AttachedStudioError(f"Invalid session ID: {requested}")
             try:
-                detail = self.api_request("GET", "/api/session/" + requested)
+                detail = self._unwrap_session(
+                    self.api_request("GET", "/api/session/" + requested)
+                )
             except Exception as exc:
                 raise AttachedStudioError(
                     f"Session {requested} was not found in this workspace."
@@ -394,7 +405,9 @@ class AttachedStudioOwner:
         candidate = self._connection.get("session")
         if isinstance(candidate, str) and valid_session(candidate):
             try:
-                detail = self.api_request("GET", "/api/session/" + candidate)
+                detail = self._unwrap_session(
+                    self.api_request("GET", "/api/session/" + candidate)
+                )
                 if (
                     isinstance(detail, dict)
                     and detail.get("id") == candidate
@@ -1063,6 +1076,7 @@ def _wait_interactive(
 
     if not getattr(terminal, "interactive", True):
         while held() and monotonic() < expires_at:
+            service_all()
             sleep(_SLICE)
         return None
 

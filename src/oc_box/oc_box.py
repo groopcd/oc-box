@@ -1848,8 +1848,14 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
 
 def create_workspace(project, distro, *, extra=None):
     ident = uuid.uuid4().hex
-    folder = state_root() / "workspaces" / ident
-    folder.mkdir(parents=True, mode=0o700)
+    root = state_root()
+    if not root.exists():
+        root.mkdir(parents=True, mode=0o700)
+    workspaces_dir = root / "workspaces"
+    if not workspaces_dir.exists():
+        workspaces_dir.mkdir(mode=0o700)
+    folder = workspaces_dir / ident
+    folder.mkdir(mode=0o700)
     (folder / "controller").mkdir(mode=0o700)
     data = {
         "version": 2,
@@ -7022,6 +7028,8 @@ def launch_client(path, data, args, version, exported, owner=None):
             "GET",
             "/api/session/" + explicit_web,
         )
+        if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
+            detail = detail["data"]
         if (
             not isinstance(detail, dict)
             or detail.get("id") != explicit_web

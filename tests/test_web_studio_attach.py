@@ -127,9 +127,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
 
         def api_explicit(_b, _d, _c, method, path, payload=None):
             if path == "/api/session/ses_explicit":
-                return {"id": "ses_explicit"}
+                return {"data": {"id": "ses_explicit"}}
             if path == "/api/session/ses_child":
-                return {"id": "ses_child", "parentID": "ses_explicit"}
+                return {"data": {"id": "ses_child", "parentID": "ses_explicit"}}
             if path.startswith("/api/session?"):
                 return {
                     "data": [

@@ -20,6 +20,7 @@ if __package__:
         web_history,
         web_manager_access,
         web_manager_data,
+        web_manager_owner as owners,
         web_named_protocol,
         web_named_headers,
     )
@@ -31,6 +32,7 @@ else:
     import web_history
     import web_manager_access
     import web_manager_data
+    import web_manager_owner as owners
     import web_named_protocol
     import web_named_headers
     from web_studio_guest_resident_producer import HeldResidentOwner
@@ -286,7 +288,13 @@ def original_workspace_read(owner, identity, query, *, deadline, current):
     )
     box = owner.owner.box
     record = tui_storage.read_workspace_action(box, scope.workspace_id)
-    if record.row.record_path != owner.owner.path or record.data != owner.data:
+    if owners._is_attached(owner):
+        if record.row.record_path != owner.owner.path or any(
+            record.data.get(key) != owner.data.get(key)
+            for key in ("id", "container", "home_volume", "project", "home", "version")
+        ):
+            raise web_manager_data.ManagerDataError()
+    elif record.row.record_path != owner.owner.path or record.data != owner.data:
         raise web_manager_data.ManagerDataError()
     collector = WorkspaceReportCollector(box, scope, record)
 
@@ -374,7 +382,11 @@ def _original_report(
                 stderr=subprocess.DEVNULL,
             )
             if args == volume_exists or (
-                result.returncode and args in (size_inspect, volume)
+                result.returncode
+                and (
+                    args in (size_inspect, volume)
+                    or (args == stats and owners._is_attached(owner))
+                )
             ):
                 return subprocess.CompletedProcess(args, result.returncode, stdout="")
             if result.returncode:
@@ -382,8 +394,15 @@ def _original_report(
             output.seek(0)
             raw = output.read(_INSPECT_LIMIT + 1)
         if not 0 < len(raw) <= _INSPECT_LIMIT:
+            if args == stats and owners._is_attached(owner):
+                return subprocess.CompletedProcess(args, 0, stdout="")
             raise web_manager_data.ManagerDataError()
-        decoded = json.loads(raw, object_pairs_hook=web_named_protocol._unique)
+        try:
+            decoded = json.loads(raw, object_pairs_hook=web_named_protocol._unique)
+        except (UnicodeDecodeError, ValueError):
+            if args == stats and owners._is_attached(owner):
+                return subprocess.CompletedProcess(args, 0, stdout="")
+            raise web_manager_data.ManagerDataError() from None
         if args in (inspect, size_inspect):
             # A different returned ID must never become a stats selector;
             # a different start stamp is not the inspected owner generation.
@@ -431,6 +450,8 @@ def _original_report(
             type(decoded) is not dict
             or decoded.get("ContainerID") != scope.container_id
         ):
+            if args == stats and owners._is_attached(owner):
+                return subprocess.CompletedProcess(args, 0, stdout="")
             raise web_manager_data.ManagerDataError()
         return subprocess.CompletedProcess(args, 0, stdout=raw.decode("utf-8"))
 
