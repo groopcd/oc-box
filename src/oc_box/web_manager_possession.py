@@ -193,6 +193,7 @@ class _ChatAttempt:
     exchange: object
     text: str | None
     select_session: str | None = None
+    rail: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1050,10 +1051,11 @@ class _Possession:
         ordinal = int.from_bytes(prefix[:4], "big")
         kind = prefix[4]
         live_switch = kind == 4 and owners._is_attached(self._owner)
+        live_rail = kind == 5 and owners._is_attached(self._owner)
         if (
-            (kind in (1, 3) and body)
+            (kind in (1, 3, 5) and body)
             or (kind in (2, 4) and not body)
-            or (kind not in (1, 2, 3) and not live_switch)
+            or (kind not in (1, 2, 3) and not live_switch and not live_rail)
             or (self._read_only_chat and kind == 2)
         ):
             return
@@ -1091,8 +1093,9 @@ class _Possession:
             attempt = self._chat_active = _ChatAttempt(
                 grant,
                 exchange.identity,
-                None if (blocked or live_switch) else text,
+                None if (blocked or live_switch or live_rail) else text,
                 select_session=text if live_switch else None,
+                rail=live_rail,
             )
 
         def exact():

@@ -1988,6 +1988,17 @@ class OriginalPairTransport:
 
         ident, profile = scope.identity, proof.profile
         is_attached = owners._is_attached(self._owner)
+        if is_attached and attempt.rail:
+            active_sid = getattr(self, "_active_chat_session", profile.session)
+            try:
+                checked()
+                result = self._owner.live_session_rail(active_session=active_sid)
+                checked()
+            except Exception:
+                result = None
+            finally:
+                workers.complete(use, activity, confirmed=True)
+            return result
         target_session = (
             attempt.select_session
             if (is_attached and attempt.select_session is not None)

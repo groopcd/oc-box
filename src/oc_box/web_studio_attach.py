@@ -34,6 +34,7 @@ from urllib.parse import quote, urlparse
 if __package__:
     from . import (
         backups,
+        native_tabs,
         opencode_compat,
         session_backups,
         session_terminal,
@@ -41,6 +42,7 @@ if __package__:
         tui_operations,
         tui_sessions,
         tui_storage,
+        ui_state,
         web_guest_worker_drain as workers,
         web_manager_access as access,
         web_manager_archive_receiver as archive_receiver,
@@ -72,6 +74,7 @@ if __package__:
     from .web_manager_stock_session import valid_session
 else:
     import backups
+    import native_tabs
     import opencode_compat
     import session_backups
     import session_terminal
@@ -79,6 +82,7 @@ else:
     import tui_operations
     import tui_sessions
     import tui_storage
+    import ui_state
     import web_guest_worker_drain as workers
     import web_manager_access as access
     import web_manager_archive_receiver as archive_receiver
@@ -381,8 +385,130 @@ class AttachedStudioOwner:
             return detail["data"]
         return detail
 
+    def _open_tui_tabs(self):
+        """Read verified open TUI tabs via ui_state or saved tabs.json."""
+        try:
+            metadata = ui_state._metadata(self._connection)
+            if metadata is not None:
+                snap = ui_state.verified_snapshot(
+                    {"metadata": metadata, "directory": self.workdir},
+                    self.api_request,
+                )
+                if snap.status == "valid":
+                    return list(snap.tabs), "valid", snap.activeRoot
+        except Exception:
+            pass
+        try:
+            snap = native_tabs.inspect(
+                self.owner.box, self.pinned_data(), connection=self._connection
+            )
+            if snap.status == "valid" and snap.tabs:
+                return list(snap.tabs), "saved", None
+        except Exception:
+            pass
+        return [], "missing", None
+
+    @staticmethod
+    def _rail_item(row, tab_set):
+        ident = row.get("id")
+        if not isinstance(ident, str) or not valid_session(ident):
+            return None
+        raw_title = row.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            clean = "".join(
+                ch if ch >= " " and ch != "\x7f" else " " for ch in raw_title.strip()
+            )[:256]
+        else:
+            clean = ident
+        times = row.get("time") if isinstance(row.get("time"), dict) else {}
+        archived = bool(times.get("archived"))
+        return {
+            "id": ident,
+            "title": clean or ident,
+            "archived": archived,
+            "inTabs": ident in tab_set,
+        }
+
+    def live_session_rail(self, active_session=None):
+        """Bounded live Studio session rail catalog (TUI tabs + history + archived)."""
+        tab_ids, tui_status, _ = self._open_tui_tabs()
+        tab_ids = [
+            sid for sid in tab_ids if isinstance(sid, str) and valid_session(sid)
+        ][:64]
+        tab_set = set(tab_ids)
+        rows = []
+        try:
+            query = "/api/session?roots=true&limit=100&directory=" + quote(
+                self.workdir, safe=""
+            )
+            payload = self.api_request("GET", query)
+            raw_rows = (
+                payload.get("data", [])
+                if isinstance(payload, dict)
+                else payload
+                if isinstance(payload, list)
+                else []
+            )
+            rows = [
+                row
+                for row in raw_rows
+                if isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and valid_session(row["id"])
+                and not row.get("parentID")
+            ]
+        except Exception:
+            rows = []
+
+        by_id = {row["id"]: row for row in rows}
+        for sid in tab_ids:
+            if sid not in by_id:
+                try:
+                    detail = self._unwrap_session(
+                        self.api_request("GET", "/api/session/" + sid)
+                    )
+                    if isinstance(detail, dict) and detail.get("id") == sid:
+                        by_id[sid] = detail
+                except Exception:
+                    pass
+
+        tui_tabs = []
+        for sid in tab_ids:
+            row = by_id.get(sid)
+            item = (
+                self._rail_item(row, tab_set)
+                if row is not None
+                else {"id": sid, "title": sid, "archived": False, "inTabs": True}
+            )
+            if item is not None:
+                tui_tabs.append(item)
+
+        history = []
+        archived = []
+        for row in rows:
+            item = self._rail_item(row, tab_set)
+            if item is None:
+                continue
+            if item["archived"]:
+                archived.append(item)
+            else:
+                history.append(item)
+
+        leaf = self.workdir.rstrip("/").rsplit("/", 1)[-1]
+        workspace = (
+            "".join(ch for ch in leaf[:80] if ch.isprintable()).strip() or "Workspace"
+        )
+        return {
+            "workspace": workspace,
+            "active": active_session if isinstance(active_session, str) else "",
+            "tuiStatus": tui_status,
+            "tuiTabs": tui_tabs,
+            "history": history[:100],
+            "archived": archived[:100],
+        }
+
     def resolve_session(self, requested=None):
-        """Resolve explicit --session, active owner session, or latest root."""
+        """Resolve explicit --session, verified TUI tab, active owner session, or latest root."""
         if requested is not None:
             if not valid_session(requested):
                 raise AttachedStudioError(f"Invalid session ID: {requested}")
@@ -404,8 +530,12 @@ class AttachedStudioOwner:
                 )
             return requested
 
-        candidate = self._connection.get("session")
-        if isinstance(candidate, str) and valid_session(candidate):
+        tab_ids, _, tui_active = self._open_tui_tabs()
+        candidates = []
+        for sid in (tui_active, self._connection.get("session"), *(tab_ids[:1])):
+            if isinstance(sid, str) and valid_session(sid) and sid not in candidates:
+                candidates.append(sid)
+        for candidate in candidates:
             try:
                 detail = self._unwrap_session(
                     self.api_request("GET", "/api/session/" + candidate)
@@ -414,6 +544,10 @@ class AttachedStudioOwner:
                     isinstance(detail, dict)
                     and detail.get("id") == candidate
                     and not detail.get("parentID")
+                    and not (
+                        isinstance(detail.get("time"), dict)
+                        and detail["time"].get("archived")
+                    )
                 ):
                     return candidate
             except Exception:

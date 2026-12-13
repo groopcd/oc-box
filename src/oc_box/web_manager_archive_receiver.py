@@ -35,8 +35,11 @@ _HEADERS = frozenset(
     b"host origin connection upgrade sec-websocket-key sec-websocket-version "
     b"sec-websocket-protocol sec-websocket-extensions user-agent accept accept-language "
     b"accept-encoding pragma cache-control sec-fetch-site sec-fetch-mode sec-fetch-dest "
-    b"sec-fetch-user sec-fetch-storage-access sec-gpc dnt priority "
-    b"sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform".split()
+    b"sec-fetch-user sec-fetch-storage-access sec-gpc dnt priority save-data "
+    b"upgrade-insecure-requests sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform "
+    b"sec-ch-ua-platform-version sec-ch-ua-arch sec-ch-ua-bitness sec-ch-ua-model "
+    b"sec-ch-ua-wow64 sec-ch-ua-full-version sec-ch-ua-full-version-list "
+    b"sec-ch-prefers-color-scheme sec-ch-prefers-reduced-motion".split()
 )
 _CODES = {
     State.COMPLETED: b"s",

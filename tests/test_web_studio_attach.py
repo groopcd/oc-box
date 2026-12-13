@@ -367,6 +367,142 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 self.assertIn("/studio#", text)
                 self.assertNotIn("Traceback", text)
 
+    def test_stdlib_terminal_fallback_works_without_pyte(self):
+        from oc_box import tui_terminal, web_manager_terminal_view as tv
+
+        emu = tv._StdlibTerminalEmulator(20, 4)
+        emu.feed(b"\x1b[32mhello\x1b[0m \x1b[1mworld\x1b[0m\r\nline2\x1b[K")
+        row0 = "".join(emu.screen.buffer[0][c].data for c in range(11))
+        row1 = "".join(emu.screen.buffer[1][c].data for c in range(5))
+        self.assertEqual(row0, "hello world")
+        self.assertEqual(row1, "line2")
+        emu.feed(b"\x1b[?1049hALT")
+        self.assertIs(emu.screen, emu.alternate)
+        self.assertEqual("".join(emu.screen.buffer[0][c].data for c in range(3)), "ALT")
+        emu.feed(b"\x1b[?1049l")
+        self.assertIs(emu.screen, emu.main)
+        emu.resize(30, 6)
+        self.assertEqual((emu.screen.columns, emu.screen.lines), (30, 6))
+        self.assertEqual(
+            "".join(emu.screen.buffer[0][c].data for c in range(11)), "hello world"
+        )
+
+        with patch.object(tui_terminal, "TerminalEmulator", None):
+            from oc_box import tui_backend, web_manager_terminal as wmt
+
+            worker = wmt.ManagerTerminal(
+                "a" * 32,
+                "ses_fallback",
+                approved=True,
+                current=lambda: True,
+                attach=lambda *a, **kw: tui_backend.TerminalHandle(
+                    ["true"], {}, lambda: None, "ses_fallback", existing_only=True
+                ),
+            )
+            with self.assertRaises(tv.TerminalViewError):
+                tv.ManagerTerminalView(worker, columns=20, rows=4)
+            view = tv.ManagerTerminalView(
+                worker, columns=20, rows=4, allow_stdlib_fallback=True
+            )
+            self.assertIsInstance(view._emulator, tv._StdlibTerminalEmulator)
+            view.close()
+            worker.detach()
+
+    def test_terminal_upgrade_accepts_brave_privacy_and_client_hint_headers(self):
+        import base64
+        from oc_box import web_manager_terminal_browser as tb
+
+        host = f"manager.{'a' * 32}.localhost:41234".encode("ascii")
+        origin = b"http://" + host
+        proof_word = b".".join(
+            base64.urlsafe_b64encode(value).rstrip(b"=")
+            for value in (b"n" * 32, b"p" * 32)
+        )
+        head = b"\r\n".join(
+            (
+                b"GET " + tb.PATH + b" HTTP/1.1",
+                b"Host: " + host,
+                b"Origin: " + origin,
+                b"Connection: Upgrade",
+                b"Upgrade: websocket",
+                b"Sec-WebSocket-Version: 13",
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                b"Sec-WebSocket-Protocol: "
+                + tb.PROTOCOL
+                + b", oc-box.proof."
+                + proof_word,
+                b"Sec-GPC: 1",
+                b"DNT: 1",
+                b"Priority: u=1, i",
+                b'Sec-CH-UA: "Brave";v="137", "Chromium";v="137"',
+                b"Sec-CH-UA-Mobile: ?0",
+                b'Sec-CH-UA-Platform: "Linux"',
+            )
+        )
+        upgrade = tb.parse_upgrade(head, authority=host, origin=origin)
+        self.assertEqual(upgrade.origin, origin.decode("ascii"))
+        with self.assertRaises(tb.TerminalBrowserError):
+            tb.parse_upgrade(
+                head + b"\r\nCookie: foo=bar", authority=host, origin=origin
+            )
+
+    def test_live_session_rail_groups_tui_tabs_history_and_archived(self):
+        fake = object.__new__(attach.AttachedStudioOwner)
+        fake._connection = {"workspace": "a" * 32}
+        fake.owner = SimpleNamespace(
+            box=SimpleNamespace(container_project=lambda d: "/proj/demo")
+        )
+        fake.data = {"id": "a" * 32, "container": "c1", "project": "/proj/demo"}
+        fake._open_tui_tabs = lambda: (
+            ["ses_tab1", "ses_tab2", "ses_tab3"],
+            "valid",
+            "ses_tab1",
+        )
+        rows = [
+            {
+                "id": "ses_tab1",
+                "title": "web studio",
+                "time": {"created": 1, "updated": 3},
+            },
+            {
+                "id": "ses_tab2",
+                "title": "! history read ahead",
+                "time": {"created": 1, "updated": 2},
+            },
+            {"id": "ses_hist", "title": "Older", "time": {"created": 1, "updated": 1}},
+            {
+                "id": "ses_arch",
+                "title": "Archived one",
+                "time": {"created": 1, "updated": 1, "archived": 99},
+            },
+        ]
+
+        def fake_api(method, path, value=None):
+            if path.startswith("/api/session?"):
+                return {"data": rows}
+            if path == "/api/session/ses_tab3":
+                return {
+                    "data": {
+                        "id": "ses_tab3",
+                        "title": "Agents.md",
+                        "time": {"created": 1, "updated": 4},
+                    }
+                }
+            return {}
+
+        fake.api_request = fake_api
+        rail = fake.live_session_rail(active_session="ses_tab1")
+        self.assertEqual(rail["workspace"], "demo")
+        self.assertEqual(rail["tuiStatus"], "valid")
+        self.assertEqual(
+            [t["id"] for t in rail["tuiTabs"]], ["ses_tab1", "ses_tab2", "ses_tab3"]
+        )
+        self.assertEqual(rail["tuiTabs"][2]["title"], "Agents.md")
+        self.assertEqual(
+            [h["id"] for h in rail["history"]], ["ses_tab1", "ses_tab2", "ses_hist"]
+        )
+        self.assertEqual([a["id"] for a in rail["archived"]], ["ses_arch"])
+
 
 if __name__ == "__main__":
     unittest.main()

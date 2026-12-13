@@ -36,7 +36,7 @@ TERMINAL_PATHS = tuple(
     b"/oc-box/studio/" + name.encode("ascii") for name in TERMINAL_ASSETS
 )
 _LIMIT = 32 * 1024
-_READ_PANELS_LIMIT = 48 * 1024
+_READ_PANELS_LIMIT = 64 * 1024
 _ORIGIN = re.compile(
     rb"http://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )

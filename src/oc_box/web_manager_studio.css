@@ -357,10 +357,12 @@ label[for="studio-chat-draft"] {
   border: 1px solid var(--workspace-line);
   border-radius: 11px;
   background: var(--workspace-card);
-  min-width: 0;
+  width: 100%;
+  min-width: 220px;
   max-width: 100%;
+  justify-self: start;
   overflow: auto;
-  resize: vertical;
+  resize: both;
 }
 
 .workspace-manager-card > *,
@@ -387,10 +389,21 @@ label[for="studio-chat-draft"] {
 }
 
 .workspace-manager-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.workspace-manager-grid > .workspace-manager-card {
+  flex: 0 1 auto;
+  width: min(100%, 420px);
+  min-width: 220px;
+  max-width: 100%;
+  resize: both;
+  overflow: auto;
 }
 
 /* Form controls inside manager panels */
@@ -444,6 +457,12 @@ input[type="checkbox"] {
   background: var(--workspace-card);
   display: grid;
   gap: 12px;
+  width: 100%;
+  min-width: 240px;
+  max-width: 100%;
+  justify-self: start;
+  overflow: auto;
+  resize: both;
 }
 
 #studio-settings legend {
@@ -461,11 +480,12 @@ input[type="checkbox"] {
 /* Tables (Status, Sessions, Logs, Storage) */
 .workspace-manager-table-scroll {
   width: 100%;
+  min-width: 200px;
   max-width: 100%;
   max-height: calc(100dvh - 340px);
-  min-height: 140px;
+  min-height: 110px;
   overflow: auto;
-  resize: vertical;
+  resize: both;
   border: 1px solid var(--workspace-line);
   border-radius: 8px;
   background: var(--workspace-bg);
@@ -480,7 +500,11 @@ input[type="checkbox"] {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
-  min-width: 360px;
+  min-width: 0;
+}
+
+.workspace-manager-session-table .workspace-manager-table {
+  min-width: 480px;
 }
 
 .workspace-manager-table thead th {
@@ -565,6 +589,23 @@ input[type="checkbox"] {
   border-radius: 8px;
   background: #060b12;
   padding: 8px;
+  max-width: 100%;
+  overflow: auto;
+  resize: both;
+}
+
+#studio-terminal > .workspace-manager-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+}
+
+#studio-terminal > .workspace-manager-card > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .workspace-manager-terminal-viewport {
@@ -583,6 +624,360 @@ input[type="checkbox"] {
   border-radius: 8px;
   padding: 8px 10px;
   background: var(--workspace-panel);
+  max-width: 100%;
+  overflow: auto;
+  resize: both;
+}
+
+/* Left Sessions / Open TUI Tabs rail (live 3-pane Studio) */
+#studio-sessions-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 12px;
+  background: var(--workspace-panel);
+  overflow: hidden;
+}
+
+.studio-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio-rail-head h2 {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+#studio-rail-refresh {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+#studio-rail-search {
+  width: 100%;
+  font-size: 13px;
+}
+
+.studio-rail-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: var(--workspace-bg);
+}
+
+.studio-rail-tabs button {
+  flex: 1 1 0;
+  padding: 5px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  border-color: transparent;
+  background: transparent;
+  color: var(--workspace-muted);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.studio-rail-tabs button[aria-selected="true"] {
+  background: var(--workspace-select);
+  border-color: var(--workspace-line-strong);
+  color: var(--workspace-accent);
+}
+
+.studio-rail-section {
+  font: 600 11px/1.2 var(--workspace-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--workspace-muted);
+  margin: 2px 2px 0;
+}
+
+.studio-rail-list {
+  flex: 1 1 0;
+  min-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+.studio-rail-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+}
+
+.studio-rail-item:hover {
+  background: var(--workspace-surface);
+  border-color: var(--workspace-line);
+}
+
+.studio-rail-item[aria-current="true"] {
+  background: var(--workspace-select);
+  border-color: var(--workspace-accent);
+}
+
+.studio-rail-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--workspace-text);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.studio-rail-item small {
+  font-size: 11.5px;
+  color: var(--workspace-muted);
+}
+
+.studio-rail-footer {
+  flex: none;
+  font-size: 12px;
+  color: var(--workspace-muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--workspace-line);
+}
+
+.studio-rail-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--workspace-line);
+}
+
+.studio-rail-nav-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.studio-rail-nav-btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--workspace-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+
+.studio-rail-nav-btn:hover {
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border-color: var(--workspace-line);
+}
+
+.studio-rail-nav-btn[aria-current="true"] {
+  color: var(--workspace-accent);
+  background: var(--workspace-select);
+  border-color: var(--workspace-line-strong);
+}
+
+/* Studio masthead, layout review strip, inspector header & dividers */
+.studio-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+
+.studio-eyebrow {
+  display: block;
+  font: 600 10.5px/1.2 var(--workspace-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--workspace-muted);
+}
+
+#studio-masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--workspace-line);
+  background: var(--workspace-panel);
+}
+
+.studio-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font: 700 16px/1.2 var(--workspace-mono);
+  letter-spacing: -0.03em;
+  color: var(--workspace-accent);
+}
+
+.studio-project {
+  display: flex;
+  flex-direction: column;
+  padding-left: 12px;
+  border-left: 1px solid var(--workspace-line);
+  font-weight: 650;
+  font-size: 13.5px;
+  line-height: 1.25;
+}
+
+.studio-guest-pill,
+.studio-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 999px;
+  background: var(--workspace-bg);
+  color: var(--workspace-muted);
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.studio-top-end {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--workspace-ok);
+  box-shadow: 0 0 0 3px rgba(145, 227, 179, 0.16);
+}
+
+#studio-review-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--workspace-line);
+  background: #0c1520;
+}
+
+.studio-layout-note {
+  font-size: 12.5px;
+  color: var(--workspace-muted);
+}
+
+.studio-layout-note strong {
+  color: var(--workspace-text);
+  font-weight: 650;
+}
+
+.studio-layout-picker {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 9px;
+  background: var(--workspace-bg);
+}
+
+.studio-layout-picker button {
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  border-color: transparent;
+  background: transparent;
+  color: var(--workspace-muted);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.studio-layout-picker button b {
+  font-family: var(--workspace-mono);
+  font-size: 11px;
+  color: var(--workspace-accent);
+  opacity: 0.85;
+}
+
+.studio-layout-picker button[aria-pressed="true"] {
+  background: var(--workspace-select);
+  border-color: var(--workspace-line-strong);
+  color: var(--workspace-accent);
+}
+
+#studio-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 10px;
+  background: var(--workspace-panel);
+}
+
+#studio-inspector-head h2 {
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+#studio-inspector-close {
+  padding: 3px 9px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+#studio-conversation-title {
+  flex: 1 1 100px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--workspace-text);
+  margin-right: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+main[data-studio-rail="true"] #studio-chat-choice {
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 7px 10px;
+}
+
+main[data-studio-rail="true"] #studio-chat-choice button {
+  padding: 5px 9px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  flex: none;
+}
+
+#studio-conversation-title:empty {
+  display: none;
+}
+
+.studio-divider {
+  display: none;
 }
 
 #studio-terminal summary {
@@ -728,6 +1123,207 @@ input[type="checkbox"] {
 
   main:has(> p:not([id])) #studio-session-backup-result {
     grid-row: 6;
+  }
+
+  /* Live 3-pane Studio shell: Sessions | Divider | Chat/Original | Divider | Workspace Inspector */
+  main[data-studio-rail="true"] {
+    max-width: none;
+    padding: 0 12px 12px;
+    column-gap: 0;
+    row-gap: 8px;
+    grid-template-columns:
+      minmax(180px, var(--studio-rail, 260px))
+      10px
+      minmax(340px, 1fr)
+      10px
+      minmax(300px, var(--studio-right, 38%));
+    grid-template-rows: auto auto auto auto minmax(0, 1fr) auto auto;
+  }
+
+  main[data-studio-rail="true"] > h1,
+  main[data-studio-rail="true"] #studio-launch {
+    display: none;
+  }
+
+  main[data-studio-rail="true"] #studio-masthead {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    margin: 0 -12px;
+  }
+
+  main[data-studio-rail="true"] #studio-review-bar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin: -8px -12px 0;
+  }
+
+  main[data-studio-rail="true"] #studio-sessions-rail {
+    grid-column: 1;
+    grid-row: 3 / span 5;
+    height: 100%;
+    max-height: 100%;
+  }
+
+  main[data-studio-rail="true"] .studio-divider {
+    display: block;
+    position: relative;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    border-radius: 4px;
+  }
+
+  main[data-studio-rail="true"] .studio-divider::before {
+    content: "";
+    position: absolute;
+    inset: 4px 4px;
+    border-radius: 2px;
+    background: var(--workspace-line);
+    transition: background-color 120ms ease;
+  }
+
+  main[data-studio-rail="true"] .studio-divider:hover::before,
+  main[data-studio-rail="true"] .studio-divider:focus-visible::before {
+    background: var(--workspace-accent);
+  }
+
+  main[data-studio-rail="true"] #studio-divider-left {
+    grid-column: 2;
+    grid-row: 3 / span 5;
+  }
+
+  main[data-studio-rail="true"] #studio-chat-choice {
+    grid-column: 3;
+    grid-row: 3;
+  }
+
+  main[data-studio-rail="true"] #studio-chat,
+  main[data-studio-rail="true"] #studio-frame {
+    grid-column: 3;
+    grid-row: 4 / span 4;
+  }
+
+  main[data-studio-rail="true"] #studio-divider-right {
+    grid-column: 4;
+    grid-row: 3 / span 5;
+  }
+
+  main[data-studio-rail="true"] #studio-inspector-head {
+    grid-column: 5;
+    grid-row: 3;
+  }
+
+  main[data-studio-rail="true"] #studio-approved-panels {
+    grid-column: 5;
+    grid-row: 4;
+  }
+
+  main[data-studio-rail="true"] #studio-approval-check,
+  main[data-studio-rail="true"] #studio-status,
+  main[data-studio-rail="true"] #studio-settings,
+  main[data-studio-rail="true"] #studio-terminal {
+    grid-column: 5;
+    grid-row: 5;
+  }
+
+  main[data-studio-rail="true"] #studio-workspace-actions {
+    grid-column: 5;
+    grid-row: 6;
+  }
+
+  main[data-studio-rail="true"] #studio-session-backup-result {
+    grid-column: 5;
+    grid-row: 7;
+  }
+
+  main[data-studio-rail="true"] #studio-view-status {
+    display: none;
+  }
+
+  /* B Dashboard: wider right metrics/manager pane */
+  main[data-studio-rail="true"][data-layout="dashboard"] {
+    grid-template-columns:
+      minmax(180px, var(--studio-rail, 240px))
+      10px
+      minmax(300px, 1fr)
+      10px
+      minmax(420px, var(--studio-right, 50%));
+  }
+
+  /* C Chat focus: hide Inspector & right divider */
+  main[data-studio-rail="true"][data-inspector-hidden="true"] {
+    grid-template-columns: minmax(180px, var(--studio-rail, 260px)) 10px minmax(360px, 1fr);
+  }
+
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-divider-right,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-inspector-head,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-approved-panels,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-status,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-settings,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-terminal,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-workspace-actions,
+  main[data-studio-rail="true"][data-inspector-hidden="true"] #studio-session-backup-result {
+    display: none !important;
+  }
+
+  /* Rail collapsed */
+  main[data-studio-rail="true"][data-rail-hidden="true"] {
+    grid-template-columns: minmax(360px, 1fr) 10px minmax(300px, var(--studio-right, 42%));
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-sessions-rail,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-divider-left {
+    display: none !important;
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-chat-choice,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-chat,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-frame {
+    grid-column: 1;
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-divider-right {
+    grid-column: 2;
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-inspector-head,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-approved-panels,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-approval-check,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-status,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-settings,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-terminal,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-workspace-actions,
+  main[data-studio-rail="true"][data-rail-hidden="true"] #studio-session-backup-result {
+    grid-column: 3;
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"][data-inspector-hidden="true"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Full-width Workspace manager view */
+  main[data-studio-rail="true"][data-layout="manager"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  main[data-studio-rail="true"][data-layout="manager"] #studio-sessions-rail,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-divider-left,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-chat-choice,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-chat,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-frame,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-divider-right {
+    display: none !important;
+  }
+
+  main[data-studio-rail="true"][data-layout="manager"] #studio-inspector-head,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-approved-panels,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-approval-check,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-status,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-settings,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-terminal,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-workspace-actions,
+  main[data-studio-rail="true"][data-layout="manager"] #studio-session-backup-result {
+    grid-column: 1;
   }
 }
 

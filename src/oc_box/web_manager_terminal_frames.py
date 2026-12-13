@@ -182,6 +182,9 @@ class ManagerTerminalFrames:
         self._sequence = self._revision = 0
         self._columns, self._rows = _COLUMNS, _ROWS
         self._has_frame = False
+        self._allow_stdlib_fallback = (
+            type(target.scope) is manager.AttachedTerminalScope
+        )
 
     def _require_worker(self):
         if current_thread() is not self._thread or self._busy:
@@ -260,7 +263,14 @@ class ManagerTerminalFrames:
                 return self
             try:
                 self._view = view.ManagerTerminalView(
-                    self._worker, columns=self._columns, rows=self._rows
+                    self._worker,
+                    columns=self._columns,
+                    rows=self._rows,
+                    **(
+                        {"allow_stdlib_fallback": True}
+                        if self._allow_stdlib_fallback
+                        else {}
+                    ),
                 )
             except view.TerminalViewError:
                 self._fail("viewport-unavailable")

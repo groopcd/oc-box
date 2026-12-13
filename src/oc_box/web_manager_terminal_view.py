@@ -17,7 +17,7 @@ links, a source of inputs, or instructions. Do not persist or log it.
 
 from dataclasses import dataclass
 import json
-from unicodedata import category, east_asian_width
+from unicodedata import category, combining, east_asian_width
 
 if __package__:
     from . import tui_terminal
@@ -160,6 +160,360 @@ def encode_viewport(frame, columns, rows) -> bytes:
     return data
 
 
+class _StdlibCell:
+    __slots__ = ("data",)
+
+    def __init__(self, data=" "):
+        self.data = data
+
+
+class _StdlibCursor:
+    __slots__ = ("x", "y", "hidden")
+
+    def __init__(self):
+        self.x = 0
+        self.y = 0
+        self.hidden = False
+
+
+class _StdlibScreen:
+    """Minimal bounded VT100/ANSI character grid for stdlib-only live terminals."""
+
+    def __init__(self, columns, rows):
+        self.columns = columns
+        self.lines = rows
+        self.cursor = _StdlibCursor()
+        self.buffer = {}
+        self._top = 0
+        self._bottom = rows - 1
+        self._saved = None
+        self._pending_wrap = False
+        self.reset()
+
+    def _blank_row(self):
+        return {col: _StdlibCell(" ") for col in range(self.columns)}
+
+    def reset(self):
+        self.buffer = {row: self._blank_row() for row in range(self.lines)}
+        self.cursor.x = 0
+        self.cursor.y = 0
+        self.cursor.hidden = False
+        self._top = 0
+        self._bottom = self.lines - 1
+        self._saved = None
+        self._pending_wrap = False
+
+    def resize(self, columns, rows):
+        new_buf = {}
+        for r in range(rows):
+            old_row = self.buffer.get(r)
+            new_row = {}
+            for c in range(columns):
+                cell = old_row.get(c) if old_row is not None else None
+                new_row[c] = _StdlibCell(cell.data if cell is not None else " ")
+            new_buf[r] = new_row
+        self.columns = columns
+        self.lines = rows
+        self.buffer = new_buf
+        self._top = 0
+        self._bottom = rows - 1
+        self.cursor.x = min(self.cursor.x, columns - 1)
+        self.cursor.y = min(self.cursor.y, rows - 1)
+        self._pending_wrap = False
+
+    def scroll_up(self, count=1):
+        top, bottom = self._top, self._bottom
+        count = max(1, min(count, bottom - top + 1))
+        for r in range(top, bottom - count + 1):
+            self.buffer[r] = self.buffer[r + count]
+        for r in range(bottom - count + 1, bottom + 1):
+            self.buffer[r] = self._blank_row()
+
+    def scroll_down(self, count=1):
+        top, bottom = self._top, self._bottom
+        count = max(1, min(count, bottom - top + 1))
+        for r in range(bottom, top + count - 1, -1):
+            self.buffer[r] = self.buffer[r - count]
+        for r in range(top, top + count):
+            self.buffer[r] = self._blank_row()
+
+    def linefeed(self):
+        self._pending_wrap = False
+        if self.cursor.y == self._bottom:
+            self.scroll_up(1)
+        elif self.cursor.y < self.lines - 1:
+            self.cursor.y += 1
+
+    def reverse_index(self):
+        self._pending_wrap = False
+        if self.cursor.y == self._top:
+            self.scroll_down(1)
+        elif self.cursor.y > 0:
+            self.cursor.y -= 1
+
+    def draw_char(self, ch):
+        if combining(ch):
+            if self.cursor.x > 0:
+                px, py = self.cursor.x - 1, self.cursor.y
+            elif self.cursor.y > 0:
+                px, py = self.columns - 1, self.cursor.y - 1
+            else:
+                return
+            cell = self.buffer[py][px]
+            if len(cell.data) < MAX_CELL_CODEPOINTS:
+                cell.data += ch
+            return
+        wide = east_asian_width(ch) in ("W", "F") and self.columns >= 2
+        if self._pending_wrap:
+            self.cursor.x = 0
+            self.linefeed()
+        if wide and self.cursor.x == self.columns - 1:
+            self.buffer[self.cursor.y][self.cursor.x].data = " "
+            self.cursor.x = 0
+            self.linefeed()
+        row = self.buffer[self.cursor.y]
+        row[self.cursor.x].data = ch
+        if wide:
+            row[self.cursor.x + 1].data = ""
+            if self.cursor.x + 2 >= self.columns:
+                self.cursor.x = self.columns - 1
+                self._pending_wrap = True
+            else:
+                self.cursor.x += 2
+        else:
+            if self.cursor.x + 1 >= self.columns:
+                self._pending_wrap = True
+            else:
+                self.cursor.x += 1
+
+    def erase_display(self, mode):
+        self._pending_wrap = False
+        if mode == 0:
+            self.erase_line(0)
+            for r in range(self.cursor.y + 1, self.lines):
+                self.buffer[r] = self._blank_row()
+        elif mode == 1:
+            for r in range(0, self.cursor.y):
+                self.buffer[r] = self._blank_row()
+            self.erase_line(1)
+        elif mode in (2, 3):
+            for r in range(self.lines):
+                self.buffer[r] = self._blank_row()
+
+    def erase_line(self, mode):
+        self._pending_wrap = False
+        row = self.buffer[self.cursor.y]
+        if mode == 0:
+            for c in range(self.cursor.x, self.columns):
+                row[c].data = " "
+        elif mode == 1:
+            for c in range(0, min(self.cursor.x + 1, self.columns)):
+                row[c].data = " "
+        elif mode == 2:
+            for c in range(self.columns):
+                row[c].data = " "
+
+
+class _StdlibTerminalEmulator:
+    """Stdlib-only VT100/ANSI screen emulator fallback when pyte is absent."""
+
+    def __init__(self, columns=80, rows=24):
+        self.main = _StdlibScreen(columns, rows)
+        self.alternate = _StdlibScreen(columns, rows)
+        self.screen = self.main
+        self.filter = tui_terminal.ControlFilter()
+        self._state = "text"
+        self._buf = ""
+
+    def resize(self, columns, rows):
+        self.main.resize(columns, rows)
+        self.alternate.resize(columns, rows)
+
+    def feed(self, content):
+        text = self.filter.feed(content)
+        for ch in text:
+            if self._state == "text":
+                if ch == "\x1b":
+                    self._state = "esc"
+                    self._buf = ""
+                elif ch == "\r":
+                    self.screen.cursor.x = 0
+                    self.screen._pending_wrap = False
+                elif ch in ("\n", "\v", "\f"):
+                    self.screen.linefeed()
+                elif ch == "\b":
+                    self.screen._pending_wrap = False
+                    if self.screen.cursor.x > 0:
+                        self.screen.cursor.x -= 1
+                elif ch == "\t":
+                    self.screen._pending_wrap = False
+                    nxt = (self.screen.cursor.x // 8 + 1) * 8
+                    self.screen.cursor.x = min(nxt, self.screen.columns - 1)
+                elif ch >= " " and not "\x7f" <= ch <= "\x9f":
+                    self.screen.draw_char(ch)
+            elif self._state == "esc":
+                if ch == "[":
+                    self._state = "csi"
+                    self._buf = ""
+                elif ch in "()%#":
+                    self._state = "charset"
+                else:
+                    self._handle_esc(ch)
+                    self._state = "text"
+            elif self._state == "charset":
+                self._state = "text"
+            elif self._state == "csi":
+                if "@" <= ch <= "~":
+                    self._handle_csi(self._buf, ch)
+                    self._state = "text"
+                    self._buf = ""
+                elif len(self._buf) < 128 and " " <= ch <= "?":
+                    self._buf += ch
+                else:
+                    self._state = "text"
+                    self._buf = ""
+
+    def _handle_esc(self, ch):
+        scr = self.screen
+        if ch == "7":
+            scr._saved = (scr.cursor.x, scr.cursor.y)
+        elif ch == "8" and scr._saved is not None:
+            scr.cursor.x = min(scr._saved[0], scr.columns - 1)
+            scr.cursor.y = min(scr._saved[1], scr.lines - 1)
+            scr._pending_wrap = False
+        elif ch == "D":
+            scr.linefeed()
+        elif ch == "E":
+            scr.cursor.x = 0
+            scr.linefeed()
+        elif ch == "M":
+            scr.reverse_index()
+        elif ch == "c":
+            self.main.reset()
+            self.alternate.reset()
+            self.screen = self.main
+
+    def _handle_csi(self, raw_params, cmd):
+        scr = self.screen
+        private = raw_params.startswith("?")
+        cleaned = raw_params[1:] if private else raw_params
+        if cleaned and any(ch not in "0123456789;" for ch in cleaned):
+            return
+        params = [int(p) if p else 0 for p in cleaned.split(";")] if cleaned else []
+
+        def p(index, default=1):
+            val = params[index] if index < len(params) else 0
+            return default if val == 0 else val
+
+        if private:
+            if cmd in ("h", "l"):
+                enable = cmd == "h"
+                for mode in params:
+                    if mode == 25:
+                        scr.cursor.hidden = not enable
+                    elif mode in (47, 1047, 1049):
+                        if enable and self.screen is self.main:
+                            if mode != 47:
+                                self.alternate.reset()
+                            self.screen = self.alternate
+                        elif not enable:
+                            self.screen = self.main
+            return
+
+        if cmd in ("H", "f"):
+            row = max(0, min(scr.lines - 1, p(0, 1) - 1))
+            col = max(0, min(scr.columns - 1, p(1, 1) - 1))
+            scr.cursor.y = row
+            scr.cursor.x = col
+            scr._pending_wrap = False
+        elif cmd == "A":
+            scr.cursor.y = max(scr._top, scr.cursor.y - p(0, 1))
+            scr._pending_wrap = False
+        elif cmd == "B":
+            scr.cursor.y = min(scr._bottom, scr.cursor.y + p(0, 1))
+            scr._pending_wrap = False
+        elif cmd == "C":
+            scr.cursor.x = min(scr.columns - 1, scr.cursor.x + p(0, 1))
+            scr._pending_wrap = False
+        elif cmd == "D":
+            scr.cursor.x = max(0, scr.cursor.x - p(0, 1))
+            scr._pending_wrap = False
+        elif cmd == "E":
+            scr.cursor.x = 0
+            scr.cursor.y = min(scr._bottom, scr.cursor.y + p(0, 1))
+            scr._pending_wrap = False
+        elif cmd == "F":
+            scr.cursor.x = 0
+            scr.cursor.y = max(scr._top, scr.cursor.y - p(0, 1))
+            scr._pending_wrap = False
+        elif cmd in ("G", "`"):
+            scr.cursor.x = max(0, min(scr.columns - 1, p(0, 1) - 1))
+            scr._pending_wrap = False
+        elif cmd == "d":
+            scr.cursor.y = max(0, min(scr.lines - 1, p(0, 1) - 1))
+            scr._pending_wrap = False
+        elif cmd == "J":
+            scr.erase_display(params[0] if params else 0)
+        elif cmd == "K":
+            scr.erase_line(params[0] if params else 0)
+        elif cmd == "L":
+            n = min(p(0, 1), scr._bottom - scr.cursor.y + 1)
+            if scr._top <= scr.cursor.y <= scr._bottom:
+                for r in range(scr._bottom, scr.cursor.y + n - 1, -1):
+                    scr.buffer[r] = scr.buffer[r - n]
+                for r in range(scr.cursor.y, scr.cursor.y + n):
+                    scr.buffer[r] = scr._blank_row()
+            scr._pending_wrap = False
+        elif cmd == "M":
+            n = min(p(0, 1), scr._bottom - scr.cursor.y + 1)
+            if scr._top <= scr.cursor.y <= scr._bottom:
+                for r in range(scr.cursor.y, scr._bottom - n + 1):
+                    scr.buffer[r] = scr.buffer[r + n]
+                for r in range(scr._bottom - n + 1, scr._bottom + 1):
+                    scr.buffer[r] = scr._blank_row()
+            scr._pending_wrap = False
+        elif cmd == "P":
+            n = min(p(0, 1), scr.columns - scr.cursor.x)
+            row = scr.buffer[scr.cursor.y]
+            for c in range(scr.cursor.x, scr.columns - n):
+                row[c].data = row[c + n].data
+            for c in range(scr.columns - n, scr.columns):
+                row[c].data = " "
+            scr._pending_wrap = False
+        elif cmd == "@":
+            n = min(p(0, 1), scr.columns - scr.cursor.x)
+            row = scr.buffer[scr.cursor.y]
+            for c in range(scr.columns - 1, scr.cursor.x + n - 1, -1):
+                row[c].data = row[c - n].data
+            for c in range(scr.cursor.x, scr.cursor.x + n):
+                row[c].data = " "
+            scr._pending_wrap = False
+        elif cmd == "X":
+            n = min(p(0, 1), scr.columns - scr.cursor.x)
+            row = scr.buffer[scr.cursor.y]
+            for c in range(scr.cursor.x, scr.cursor.x + n):
+                row[c].data = " "
+            scr._pending_wrap = False
+        elif cmd == "S":
+            scr.scroll_up(p(0, 1))
+        elif cmd == "T":
+            scr.scroll_down(p(0, 1))
+        elif cmd == "r":
+            top = max(0, min(scr.lines - 1, p(0, 1) - 1))
+            bottom = max(0, min(scr.lines - 1, p(1, scr.lines) - 1))
+            if top < bottom:
+                scr._top, scr._bottom = top, bottom
+            scr.cursor.x = 0
+            scr.cursor.y = 0
+            scr._pending_wrap = False
+        elif cmd == "s":
+            scr._saved = (scr.cursor.x, scr.cursor.y)
+        elif cmd == "u" and scr._saved is not None:
+            scr.cursor.x = min(scr._saved[0], scr.columns - 1)
+            scr.cursor.y = min(scr._saved[1], scr.lines - 1)
+            scr._pending_wrap = False
+
+
 class ManagerTerminalView:
     """Read/project one exact worker; no emulator callback can reply to its PTY.
 
@@ -174,7 +528,14 @@ class ManagerTerminalView:
     worker, raises a fixed category, and leaves cleanup to that supervisor.
     """
 
-    def __init__(self, worker: ManagerTerminal, *, columns: int = 80, rows: int = 24):
+    def __init__(
+        self,
+        worker: ManagerTerminal,
+        *,
+        columns: int = 80,
+        rows: int = 24,
+        allow_stdlib_fallback: bool = False,
+    ):
         if type(worker) is not ManagerTerminal or worker.status.state != "new":
             raise TerminalViewError("viewport-worker-required")
         if not valid_viewport_size(columns, rows):
@@ -188,6 +549,8 @@ class ManagerTerminalView:
                 emulator = factory(columns, rows, history=0, send=None)
             except Exception:
                 pass
+        if emulator is None and allow_stdlib_fallback is True:
+            emulator = _StdlibTerminalEmulator(columns, rows)
         if emulator is None:
             raise TerminalViewError("viewport-unavailable")
         self._worker = worker

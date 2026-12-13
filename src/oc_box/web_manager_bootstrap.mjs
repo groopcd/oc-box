@@ -43,7 +43,14 @@ function once(target, name, accept, signal) {
   });
 }
 
-function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false) {
+const layoutNotes = Object.freeze({
+  studio: ["Studio.", "Sessions, chat and workspace context. Drag the dividers, or focus one and use the arrow keys."],
+  dashboard: ["Dashboard.", "Live workspace metrics alongside sessions and chat."],
+  focus: ["Chat focus.", "Full-width conversation without the workspace inspector."],
+  manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Backup/Restore, Terminals, and Settings."],
+});
+
+function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false, onPanelsReady = null) {
   function retire() {
     onApproved = null;
     view.destroy();
@@ -80,12 +87,13 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
           tab.setAttribute("aria-selected", String(tab === active));
         }
       };
+      const navActions = [];
       const controls = panels.map(kind => {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = captions[kind];
-        button.addEventListener("click", selected => {
-          if (!selected.isTrusted || !currentPage()) return;
+        const activatePanel = () => {
+          if (!currentPage()) return;
           selectTab(button);
           if (settingsView) {
             settingsView.hide();
@@ -93,7 +101,12 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
           }
           status.hidden = kind === "terminals" || kind === "backups";
           view.show(kind);
+        };
+        button.addEventListener("click", selected => {
+          if (!selected.isTrusted) return;
+          activatePanel();
         });
+        navActions.push({ label: captions[kind], button, activate: activatePanel });
         return button;
       });
       view.show(panels[0]);
@@ -109,15 +122,21 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
         button.type = "button";
         button.textContent = "Settings";
         button.setAttribute("aria-selected", "false");
-        button.addEventListener("click", selected => {
-          if (!selected.isTrusted || !currentPage() || !settingsView.show()) return;
+        const activateSettings = () => {
+          if (!currentPage() || !settingsView.show()) return;
           selectTab(button);
           view.hide();
           status.hidden = true;
           settingsMount.hidden = false;
+        };
+        button.addEventListener("click", selected => {
+          if (!selected.isTrusted) return;
+          activateSettings();
         });
+        navActions.push({ label: "Settings", button, activate: activateSettings });
         tabs.append(button);
       }
+      onPanelsReady?.(navActions);
     } catch { retire(); }
     finally { approval.disabled = false; }
   }
@@ -139,7 +158,7 @@ const turnNotices = Object.freeze({
   verified: "Native turn verified.",
 });
 
-function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false) {
+function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false) {
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
   const notice = document.getElementById("studio-chat-status");
@@ -248,7 +267,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function action(kind, text = "", sample = null) {
     const fromOriginal = sample !== null && sample === originalCheck;
-    const current = () => sample === null ? active()
+    const current = () => sample === null ? (kind === 5 ? alive() : active())
       : fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
     if (!current() || pending || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
@@ -275,7 +294,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const sizeText = response.headers.get("content-length");
       const size = Number(sizeText);
       if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-          size > ((kind === 1 || kind === 4) ? 512 * 1024 : 64)) throw new TypeError();
+          size > ((kind === 1 || kind === 4 || kind === 5) ? 512 * 1024 : 64)) throw new TypeError();
       const buffer = new Uint8Array(size);
       const reader = response.body.getReader();
       let n = 0, ended = false;
@@ -477,38 +496,459 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     stopFollow();
     void load(false);
   });
+  let syncRailActive = () => {};
+  let refreshRail = null;
+  let syncRailManagerNav = () => {};
+
+  async function switchSession(nextID, nextTitle = "") {
+    if (!alive() || pending || opening || typeof nextID !== "string" ||
+        /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
+    stopObservations();
+    if (mount.hidden) show(false);
+    const prev = root;
+    root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
+    chatChoice.dataset.session = nextID;
+    syncRailActive(nextID, nextTitle);
+    composer?.refresh();
+    const ticket = transcript.begin();
+    if (ticket === null) return;
+    try {
+      const value = await action(4, nextID);
+      if (!alive()) return;
+      if (transcript.commit(ticket, value)) notice.textContent = "";
+    } catch {
+      if (alive()) {
+        root = prev;
+        chatChoice.dataset.session = prev.sessionID;
+        syncRailActive(prev.sessionID, "");
+        transcript.commit(ticket, null);
+        notice.textContent = "Could not load the selected session transcript.";
+      }
+    }
+  }
+
+  if (liveRail) {
+    const mainEl = document.querySelector("main");
+    if (mainEl) {
+      const svgNS = "http://www.w3.org/2000/svg";
+      const icon = pathD => {
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("class", "studio-icon");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        const p = document.createElementNS(svgNS, "path");
+        p.setAttribute("d", pathD);
+        svg.append(p);
+        return svg;
+      };
+      mainEl.dataset.studioRail = "true";
+      mainEl.dataset.layout = "studio";
+
+      // 1. Top Masthead matching the Studio README / original design
+      const masthead = document.createElement("header");
+      masthead.id = "studio-masthead";
+      const brand = document.createElement("div");
+      brand.className = "studio-brand";
+      brand.append(icon("m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4.5-17.5 9 5"),
+        document.createTextNode("oc-box"));
+      const project = document.createElement("div");
+      project.className = "studio-project";
+      const projEyebrow = document.createElement("span");
+      projEyebrow.className = "studio-eyebrow";
+      projEyebrow.textContent = "Workspace";
+      const projName = document.createElement("bdi");
+      projName.id = "studio-workspace-name";
+      projName.textContent = "Private workspace";
+      project.append(projEyebrow, projName);
+      const guestTag = document.createElement("span");
+      guestTag.className = "studio-guest-pill";
+      guestTag.append(icon("M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-8 9v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"),
+        document.createTextNode("Live Studio"));
+      const topEnd = document.createElement("div");
+      topEnd.className = "studio-top-end";
+      const privPill = document.createElement("span");
+      privPill.className = "studio-tag";
+      const dot = document.createElement("span");
+      dot.className = "studio-dot";
+      dot.setAttribute("aria-hidden", "true");
+      privPill.append(dot, document.createTextNode("Private workspace"));
+      topEnd.append(privPill);
+      masthead.append(brand, project, guestTag, topEnd);
+
+      // 2. Layout / status bar (A Studio | B Dashboard | C Chat focus | Workspace manager)
+      const reviewBar = document.createElement("div");
+      reviewBar.id = "studio-review-bar";
+      const layoutNote = document.createElement("p");
+      layoutNote.className = "studio-layout-note";
+      const layoutStrong = document.createElement("strong");
+      const layoutDesc = document.createElement("span");
+      layoutNote.append(layoutStrong, document.createTextNode(" "), layoutDesc);
+      const layoutPicker = document.createElement("nav");
+      layoutPicker.className = "studio-layout-picker";
+      layoutPicker.setAttribute("aria-label", "Workspace layout");
+      const layoutButtons = new Map();
+
+      function applyLayout(mode) {
+        const next = Object.hasOwn(layoutNotes, mode) ? mode : "studio";
+        mainEl.dataset.layout = next;
+        mainEl.dataset.inspectorHidden = next === "focus" ? "true" : "false";
+        if (next !== "manager") mainEl.dataset.railHidden = "false";
+        const [lead, detail] = layoutNotes[next];
+        layoutStrong.textContent = lead;
+        layoutDesc.textContent = detail;
+        for (const [k, btn] of layoutButtons) btn.setAttribute("aria-pressed", String(k === next));
+        toggleInspector.setAttribute("aria-pressed", String(next !== "focus"));
+        toggleRail.setAttribute("aria-pressed", String(mainEl.dataset.railHidden !== "true"));
+        rail.hidden = mainEl.dataset.railHidden === "true" || next === "manager";
+      }
+
+      for (const [key, badge, label] of [
+        ["studio", "A", "Studio"],
+        ["dashboard", "B", "Dashboard"],
+        ["focus", "C", "Chat focus"],
+        ["manager", "", "Workspace manager"],
+      ]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.layoutOption = key;
+        if (badge) {
+          const b = document.createElement("b");
+          b.setAttribute("aria-hidden", "true");
+          b.textContent = badge;
+          btn.append(b, document.createTextNode(" " + label));
+        } else {
+          btn.append(icon("M3 4h18v16H3zm7 0v16m0-10h11"), document.createTextNode(" " + label));
+        }
+        btn.addEventListener("click", ev => { if (ev.isTrusted) applyLayout(key); });
+        layoutButtons.set(key, btn);
+        layoutPicker.append(btn);
+      }
+      reviewBar.append(layoutNote, layoutPicker);
+
+      // 3. Left Sessions / Open TUI Tabs rail + Workspace Manager nav
+      const rail = document.createElement("aside");
+      rail.id = "studio-sessions-rail";
+      rail.setAttribute("aria-label", "Workspace sessions");
+      const railHead = document.createElement("div");
+      railHead.className = "studio-rail-head";
+      const railHeading = document.createElement("h2");
+      railHeading.textContent = "Sessions";
+      const railRefresh = document.createElement("button");
+      railRefresh.type = "button";
+      railRefresh.id = "studio-rail-refresh";
+      railRefresh.textContent = "Refresh";
+      railHead.append(railHeading, railRefresh);
+
+      const search = document.createElement("input");
+      search.type = "search";
+      search.id = "studio-rail-search";
+      search.placeholder = "Search sessions";
+      search.setAttribute("aria-label", "Search sessions");
+      search.autocomplete = "off";
+
+      const tabBar = document.createElement("div");
+      tabBar.className = "studio-rail-tabs";
+      tabBar.setAttribute("role", "tablist");
+      const tabDefs = [
+        ["all", "All"],
+        ["tabs", "TUI tabs"],
+        ["archived", "Archived"],
+      ];
+      const tabButtons = new Map();
+      let railSource = "all";
+      let railData = { tuiTabs: [], history: [], archived: [], tuiStatus: "missing", workspace: "" };
+
+      const list = document.createElement("div");
+      list.className = "studio-rail-list";
+
+      const railNav = document.createElement("nav");
+      railNav.className = "studio-rail-nav";
+      railNav.setAttribute("aria-label", "Workspace manager views");
+      const railNavTitle = document.createElement("p");
+      railNavTitle.className = "studio-rail-section";
+      railNavTitle.textContent = "WORKSPACE MANAGER";
+      const railNavList = document.createElement("div");
+      railNavList.className = "studio-rail-nav-list";
+      railNav.append(railNavTitle, railNavList);
+
+      const footer = document.createElement("p");
+      footer.className = "studio-rail-footer";
+      footer.setAttribute("role", "status");
+      footer.textContent = "Loading sessions…";
+
+      // 4. Visible keyboard + mouse draggable dividers
+      const makeDivider = (id, label, kind) => {
+        const div = document.createElement("div");
+        div.id = id;
+        div.className = "studio-divider";
+        div.setAttribute("role", "separator");
+        div.setAttribute("aria-orientation", "vertical");
+        div.setAttribute("aria-label", label);
+        div.title = "Drag or focus and use Left/Right arrows; double-click or Enter to reset";
+        div.tabIndex = 0;
+        let dragging = false;
+        div.addEventListener("pointerdown", ev => {
+          if (!ev.isTrusted || ev.button !== 0) return;
+          dragging = true;
+          div.setPointerCapture?.(ev.pointerId);
+          ev.preventDefault();
+        });
+        div.addEventListener("pointermove", ev => {
+          if (!dragging) return;
+          const r = mainEl.getBoundingClientRect();
+          if (kind === "rail") {
+            const px = Math.min(440, Math.max(180, ev.clientX - r.left - 16));
+            mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
+          } else {
+            const pct = Math.min(68, Math.max(22, ((r.right - ev.clientX) / r.width) * 100));
+            mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
+          }
+        });
+        const stopDrag = () => { dragging = false; };
+        div.addEventListener("pointerup", stopDrag);
+        div.addEventListener("pointercancel", stopDrag);
+        div.addEventListener("dblclick", ev => {
+          if (!ev.isTrusted) return;
+          mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
+        });
+        div.addEventListener("keydown", ev => {
+          if (!ev.isTrusted) return;
+          if (ev.key === "Enter") {
+            mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
+            return;
+          }
+          if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+          ev.preventDefault();
+          const dir = ev.key === "ArrowRight" ? 1 : -1;
+          if (kind === "rail") {
+            const cur = parseFloat(getComputedStyle(mainEl).getPropertyValue("--studio-rail")) || 260;
+            mainEl.style.setProperty("--studio-rail", `${Math.min(440, Math.max(180, Math.round(cur + dir * 20)))}px`);
+          } else {
+            const cur = parseFloat(getComputedStyle(mainEl).getPropertyValue("--studio-right")) || 38;
+            mainEl.style.setProperty("--studio-right", `${Math.min(68, Math.max(22, cur - dir * 2)).toFixed(1)}%`);
+          }
+        });
+        return div;
+      };
+      const leftDivider = makeDivider("studio-divider-left", "Resize sessions pane", "rail");
+      const rightDivider = makeDivider("studio-divider-right", "Resize workspace inspector", "right");
+
+      // 5. Right Workspace Inspector header
+      const inspectorHead = document.createElement("header");
+      inspectorHead.id = "studio-inspector-head";
+      const inspLeft = document.createElement("div");
+      const inspEyebrow = document.createElement("p");
+      inspEyebrow.className = "studio-eyebrow";
+      inspEyebrow.textContent = "Workspace inspector";
+      const inspTitle = document.createElement("h2");
+      inspTitle.id = "studio-inspector-title";
+      inspTitle.textContent = "Status";
+      inspLeft.append(inspEyebrow, inspTitle);
+      const inspClose = document.createElement("button");
+      inspClose.type = "button";
+      inspClose.id = "studio-inspector-close";
+      inspClose.setAttribute("aria-label", "Close inspector");
+      inspClose.textContent = "×";
+      inspClose.addEventListener("click", ev => { if (ev.isTrusted) applyLayout("focus"); });
+      inspectorHead.append(inspLeft, inspClose);
+
+      // Active conversation title inside chatChoice header
+      const convTitle = document.createElement("span");
+      convTitle.id = "studio-conversation-title";
+      convTitle.setAttribute("dir", "auto");
+      convTitle.textContent = "";
+
+      function makeRailRow(item, subtitle) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "studio-rail-item";
+        btn.dataset.sessionId = item.id;
+        btn.title = item.id;
+        btn.setAttribute("aria-current", String(item.id === root.sessionID));
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "studio-rail-title";
+        titleSpan.setAttribute("dir", "auto");
+        titleSpan.textContent = item.title;
+        const meta = document.createElement("small");
+        meta.textContent = subtitle;
+        btn.append(titleSpan, meta);
+        btn.addEventListener("click", ev => {
+          if (!ev.isTrusted || !alive()) return;
+          if (item.archived) {
+            footer.textContent = "Archived session — unarchive in the Sessions tab to resume chat.";
+            return;
+          }
+          if (mainEl.dataset.layout === "manager") applyLayout("studio");
+          void switchSession(item.id, item.title);
+        });
+        return btn;
+      }
+
+      function renderRail() {
+        const query = search.value.trim().toLowerCase();
+        const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
+        for (const [kind, btn] of tabButtons) {
+          btn.setAttribute("aria-selected", String(kind === railSource));
+          if (kind === "tabs") {
+            const count = railData.tuiTabs.length;
+            btn.textContent = count > 0 ? `TUI tabs (${count})` : "TUI tabs";
+          }
+        }
+        const nodes = [];
+        const addGroup = (heading, items, subtitleFor) => {
+          const shown = items.filter(match);
+          if (!shown.length && railSource === "all") return 0;
+          const h = document.createElement("p");
+          h.className = "studio-rail-section";
+          h.textContent = heading;
+          nodes.push(h, ...shown.map(it => makeRailRow(it, subtitleFor(it))));
+          return shown.length;
+        };
+        const tabSet = new Set(railData.tuiTabs.map(it => it.id));
+        if (railSource === "all") {
+          const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
+          const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
+          const nHist = addGroup("WORKSPACE HISTORY", nonTabHist, () => "Workspace history");
+          const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
+          footer.textContent = railData.tuiTabs.length > 0
+            ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s) · ${nHist} history · ${nArch} archived.`
+            : `${nHist} recent session(s) · ${nArch} archived.`;
+        } else if (railSource === "tabs") {
+          const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
+          footer.textContent = railData.tuiTabs.length > 0
+            ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s).`
+            : "No active TUI tabs reported. Switch to All for workspace history.";
+        } else {
+          const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
+          footer.textContent = `${nArch} of ${railData.archived.length} archived session(s).`;
+        }
+        list.replaceChildren(...nodes);
+        const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === root.sessionID);
+        if (cur) convTitle.textContent = cur.title;
+      }
+
+      for (const [kind, label] of tabDefs) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("role", "tab");
+        btn.textContent = label;
+        btn.addEventListener("click", ev => {
+          if (!ev.isTrusted) return;
+          railSource = kind;
+          renderRail();
+        });
+        tabButtons.set(kind, btn);
+        tabBar.append(btn);
+      }
+
+      search.addEventListener("input", () => renderRail());
+      syncRailActive = (activeId, nextTitle = "") => {
+        for (const btn of list.querySelectorAll("button.studio-rail-item")) {
+          btn.setAttribute("aria-current", String(btn.dataset.sessionId === activeId));
+        }
+        if (nextTitle) convTitle.textContent = nextTitle;
+        else {
+          const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === activeId);
+          if (cur) convTitle.textContent = cur.title;
+        }
+      };
+
+      syncRailManagerNav = (navActions = []) => {
+        const syncSelected = () => {
+          const selected = navActions.find(a => a.button.getAttribute("aria-selected") === "true");
+          if (selected) inspTitle.textContent = selected.label;
+          for (const nb of railNavList.querySelectorAll("button")) {
+            nb.setAttribute("aria-current", String(nb.textContent === selected?.label));
+          }
+        };
+        const navItems = navActions.map(({ label, button: panelBtn, activate }) => {
+          const nb = document.createElement("button");
+          nb.type = "button";
+          nb.className = "studio-rail-nav-btn";
+          nb.textContent = label;
+          nb.addEventListener("click", ev => {
+            if (!ev.isTrusted) return;
+            if (mainEl.dataset.layout === "focus") applyLayout("studio");
+            activate();
+            syncSelected();
+          });
+          panelBtn.addEventListener("click", () => queueMicrotask(syncSelected));
+          return nb;
+        });
+        railNavList.replaceChildren(...navItems);
+        syncSelected();
+      };
+
+      refreshRail = async () => {
+        if (!alive() || pending || opening) return;
+        railRefresh.disabled = true;
+        try {
+          const data = await action(5);
+          if (!alive() || !data || typeof data !== "object") return;
+          railData = {
+            tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
+            history: Array.isArray(data.history) ? data.history : [],
+            archived: Array.isArray(data.archived) ? data.archived : [],
+            tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
+            workspace: typeof data.workspace === "string" ? data.workspace : "",
+          };
+          if (railData.workspace) projName.textContent = railData.workspace;
+          renderRail();
+        } catch {
+          if (alive()) footer.textContent = "Could not load workspace sessions.";
+        } finally {
+          railRefresh.disabled = false;
+        }
+      };
+      railRefresh.addEventListener("click", ev => { if (ev.isTrusted) void refreshRail(); });
+
+      rail.append(railHead, search, tabBar, list, railNav, footer);
+
+      const toggleRail = document.createElement("button");
+      toggleRail.type = "button";
+      toggleRail.id = "studio-toggle-rail";
+      toggleRail.textContent = "Sessions";
+      toggleRail.setAttribute("aria-pressed", "true");
+      toggleRail.addEventListener("click", ev => {
+        if (!ev.isTrusted) return;
+        const hidden = rail.hidden = !rail.hidden;
+        mainEl.dataset.railHidden = hidden ? "true" : "false";
+        toggleRail.setAttribute("aria-pressed", String(!hidden));
+      });
+      const toggleInspector = document.createElement("button");
+      toggleInspector.type = "button";
+      toggleInspector.id = "studio-toggle-inspector";
+      toggleInspector.textContent = "Inspector";
+      toggleInspector.setAttribute("aria-pressed", "true");
+      toggleInspector.addEventListener("click", ev => {
+        if (!ev.isTrusted) return;
+        applyLayout(mainEl.dataset.inspectorHidden === "true" ? "studio" : "focus");
+      });
+
+      mainEl.insertBefore(masthead, mainEl.firstChild);
+      mainEl.insertBefore(reviewBar, masthead.nextSibling);
+      mainEl.insertBefore(rail, chatChoice);
+      mainEl.insertBefore(leftDivider, chatChoice);
+      mainEl.insertBefore(rightDivider, tabs);
+      mainEl.insertBefore(inspectorHead, tabs);
+      chatChoice.insertBefore(convTitle, chatChoice.firstChild);
+      chatChoice.insertBefore(toggleRail, viewStatus);
+      chatChoice.insertBefore(toggleInspector, viewStatus);
+      applyLayout("studio");
+    }
+  }
+
   chatChoice.hidden = false;
   mount.hidden = mount.inert = false;
   frameHost.hidden = frameHost.inert = true;
   viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
-  void load(true);
+  void load(true).finally(() => { if (refreshRail) void refreshRail(); });
   return Object.freeze({
-    async openSession(nextID) {
-      if (!alive() || pending || opening || typeof nextID !== "string" ||
-          /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
-      stopObservations();
-      if (mount.hidden) show(false);
-      const prev = root;
-      root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
-      chatChoice.dataset.session = nextID;
-      composer?.refresh();
-      const ticket = transcript.begin();
-      if (ticket === null) return;
-      try {
-        const value = await action(4, nextID);
-        if (!alive()) return;
-        if (transcript.commit(ticket, value)) notice.textContent = "";
-      } catch {
-        if (alive()) {
-          root = prev;
-          chatChoice.dataset.session = prev.sessionID;
-          transcript.commit(ticket, null);
-          notice.textContent = "Could not load the selected session transcript.";
-        }
-      }
-    },
+    openSession: switchSession,
+    refreshRail: () => { if (refreshRail) void refreshRail(); },
+    syncManagerNav: navActions => syncRailManagerNav(navActions),
   });
 }
 
@@ -657,35 +1097,57 @@ async function enroll() {
     proofSent = true;
     if (chatMode) {
       frame.remove();
-      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage);
+      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels);
     }
     const mainEl = document.querySelector("main");
     if (mainEl && typeof PointerEvent === "function") {
-      let dragging = false;
-      const inGutter = x => {
-        if (window.innerWidth < 1120) return false;
-        const left = document.getElementById("studio-chat-choice")?.getBoundingClientRect();
+      let dragKind = null;
+      const gutterAt = x => {
+        if (window.innerWidth < 1120) return null;
+        const rail = document.getElementById("studio-sessions-rail");
+        const mid = document.getElementById("studio-chat-choice")?.getBoundingClientRect();
         const right = tabs.getBoundingClientRect();
-        return left && right.width > 0 && x >= left.right - 4 && x <= right.left + 4;
+        if (rail && !rail.hidden && mid) {
+          const rr = rail.getBoundingClientRect();
+          if (rr.width > 0 && x >= rr.right - 5 && x <= mid.left + 5) return "rail";
+        }
+        if (mid && right.width > 0 && x >= mid.right - 5 && x <= right.left + 5) return "right";
+        return null;
       };
       mainEl.addEventListener("pointermove", ev => {
-        if (dragging) {
+        if (dragKind === "rail") {
           const r = mainEl.getBoundingClientRect();
-          const pct = Math.min(72, Math.max(28, ((ev.clientX - r.left) / r.width) * 100));
-          mainEl.style.setProperty("--studio-left", `${pct.toFixed(1)}%`);
+          const px = Math.min(440, Math.max(180, ev.clientX - r.left - 18));
+          mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
+        } else if (dragKind === "right") {
+          const r = mainEl.getBoundingClientRect();
+          if (mainEl.dataset.studioRail === "true") {
+            const pct = Math.min(68, Math.max(22, ((r.right - ev.clientX) / r.width) * 100));
+            mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
+          } else {
+            const pct = Math.min(72, Math.max(28, ((ev.clientX - r.left) / r.width) * 100));
+            mainEl.style.setProperty("--studio-left", `${pct.toFixed(1)}%`);
+          }
         } else {
-          mainEl.style.cursor = inGutter(ev.clientX) ? "col-resize" : "";
+          mainEl.style.cursor = gutterAt(ev.clientX) ? "col-resize" : "";
         }
       });
       mainEl.addEventListener("pointerdown", ev => {
-        if (!ev.isTrusted || ev.button !== 0 || !inGutter(ev.clientX)) return;
-        dragging = true;
+        const hit = gutterAt(ev.clientX);
+        if (!ev.isTrusted || ev.button !== 0 || !hit) return;
+        dragKind = hit;
         mainEl.setPointerCapture?.(ev.pointerId);
         ev.preventDefault();
       });
-      mainEl.addEventListener("pointerup", () => { dragging = false; mainEl.style.cursor = ""; });
+      mainEl.addEventListener("pointerup", () => { dragKind = null; mainEl.style.cursor = ""; });
       mainEl.addEventListener("dblclick", ev => {
-        if (ev.isTrusted && inGutter(ev.clientX)) mainEl.style.removeProperty("--studio-left");
+        const hit = gutterAt(ev.clientX);
+        if (!ev.isTrusted || !hit) return;
+        if (hit === "rail") mainEl.style.removeProperty("--studio-rail");
+        else {
+          mainEl.style.removeProperty("--studio-right");
+          mainEl.style.removeProperty("--studio-left");
+        }
       });
     }
     launch.textContent = autoPanels
@@ -693,7 +1155,7 @@ async function enroll() {
       : "Manager document verified. Type APPROVE in the launcher terminal, then select Show approved panels here.";
     offerApprovedPanels(view, currentPage, settingsView, approvalRequired
       ? () => { chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, readOnly, sendOnly); }
-      : null, autoPanels);
+      : null, autoPanels, navActions => chatApi?.syncManagerNav?.(navActions));
   } finally {
     if (!proofSent) {
       view?.destroy();

@@ -76,9 +76,28 @@ const boolean = value => typeof value === "boolean";
 const category = values => value => values.includes(value);
 const title = value => value[0].toUpperCase() + value.slice(1);
 const yesNo = value => value ? "Yes" : "No";
-const bytes = value => `${value} B`;
-const seconds = value => `${value} s`;
-const percent = value => `${value}%`;
+const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+const bytes = value => {
+  if (value < 1024) return `${value} B`;
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < byteUnits.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toFixed(size >= 100 ? 1 : 2)} ${byteUnits[unit]}`;
+};
+const seconds = value => {
+  if (value < 60) return `${value} s`;
+  const days = Math.floor(value / 86400);
+  const hours = Math.floor((value % 86400) / 3600);
+  const mins = Math.floor((value % 3600) / 60);
+  const secs = value % 60;
+  if (days) return `${days}d ${hours}h ${mins}m`;
+  if (hours) return `${hours}h ${mins}m ${secs}s`;
+  return `${mins}m ${secs}s`;
+};
+const percent = value => `${Math.round(value * 100) / 100}%`;
 const quota = format => value => value === 0 ? "0 (no reported limit)" : format(value);
 const utc = value => value.replace("T", " ").replace(/(?:Z|\+00:00)$/u, " UTC");
 const fullMatch = (pattern, value) => typeof value === "string" && pattern.exec(value)?.[0] === value;
