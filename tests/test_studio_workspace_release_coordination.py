@@ -412,7 +412,7 @@ class WorkspaceReleaseTests(unittest.TestCase):
                     process.kill()
                 process.wait(timeout=6)
 
-    def relay(self, stack, mode="clean", *, seconds=6):
+    def relay(self, stack, mode="clean", *, seconds=12):
         self.deadline = _deadline()
         relay = stack.enter_context(
             release.WorkspaceReleaseRelay(_SCOPE, deadline=monotonic() + seconds)

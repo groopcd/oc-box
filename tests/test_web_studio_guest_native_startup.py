@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -326,6 +326,10 @@ class ResidentNativeStartupTests(_ResidentNativeFixture):
         opened = self.launch(line=b"", exit_code=17)
         child, _, _ = opened
         self.assertTrue(select.select([child.stdout], [], [], 8)[0])
+        deadline = monotonic() + 8
+        while os.waitid(os.P_PID, child.pid, _PEEK) is None and monotonic() < deadline:
+            sleep(0.01)
+        self.assertIsNotNone(os.waitid(os.P_PID, child.pid, _PEEK))
         held = self.bind(opened)
         with patch.object(startup.wire, "_exchange") as get:
             self.assertIs(held.wait_ready(deadline=monotonic() + 8), Result.REFUSED)
