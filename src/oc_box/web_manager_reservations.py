@@ -165,6 +165,7 @@ class DualReservations:
         self._acceptors = None
         self._retirement = None
         self._opened = opened = {}
+        self._fallback_retire_failed = set()
         if _retain is not None:
             _retain(self)
         addresses = {}
@@ -207,6 +208,7 @@ class DualReservations:
                         # Fall back cleanly to a kernel-chosen ephemeral port
                         # on a fresh socket so the identity snapshot stays exact.
                         if not _retire(opened.pop(role)):
+                            self._fallback_retire_failed.add(role)
                             raise service._GatewayListenerError() from None
                         stream = socket.socket(
                             socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
@@ -438,7 +440,13 @@ class DualReservations:
         self._phase = _Phase.FENCED
         if self._retirement is None:
             self._retirement = CloseReview(False, False)
-            self._retirement = _retire_pair(self._opened)
+            review = _retire_pair(self._opened)
+            self._retirement = CloseReview(
+                native=review.native
+                and Role.NATIVE not in self._fallback_retire_failed,
+                manager=review.manager
+                and Role.MANAGER not in self._fallback_retire_failed,
+            )
         return self._retirement
 
     def close(self) -> CloseReview:

@@ -2070,6 +2070,7 @@ def run_live_studio(
     send_only=False,
     ssh_mode=False,
     port_hints=None,
+    ssh_nonce=None,
 ):
     """Serve Studio directly against a live attached or owned V2 workspace.
 
@@ -2083,6 +2084,14 @@ def run_live_studio(
         raise AttachedStudioError("Invalid Studio loopback port.")
     if ssh_mode:
         no_open = True
+    validated_nonce = (
+        ssh_nonce
+        if ssh_mode
+        and isinstance(ssh_nonce, str)
+        and len(ssh_nonce) == 32
+        and all(ch in "0123456789abcdef" for ch in ssh_nonce)
+        else None
+    )
     manager_hint = 0
     native_hint = 0
     if (
@@ -2196,8 +2205,11 @@ def run_live_studio(
                 if ssh_mode:
                     mgr_port = pair.manager.address[1]
                     nat_port = pair.native.address[1]
+                    ref_suffix = (
+                        f" ref={validated_nonce}" if validated_nonce is not None else ""
+                    )
                     ssh_notice = (
-                        f"SSH ports: manager={mgr_port} native={nat_port}\n"
+                        f"SSH ports: manager={mgr_port} native={nat_port}{ref_suffix}\n"
                         "Forward from your local machine:\n"
                         f"  ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
                         f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"

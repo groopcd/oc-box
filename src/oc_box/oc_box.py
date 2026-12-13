@@ -9113,11 +9113,11 @@ def main(argv=None):
             raise BoxError("--port must be 0 (automatic) or 1..65535.")
         if web.session is not None and not valid_session_id(web.session):
             raise BoxError("--session must be a valid native session ID.")
-        if web.remote_oc_box is not None and not web.ssh_host:
+        if web.remote_oc_box is not None and web.ssh_host is None:
             raise BoxError(
                 "--remote-oc-box applies only with 'oc-box web --ssh-host DEST'."
             )
-        if web.ssh_host:
+        if web.ssh_host is not None:
             if __package__:
                 from . import web_ssh
             else:
@@ -9127,13 +9127,18 @@ def main(argv=None):
             except web_ssh.WebSSHError as exc:
                 raise BoxError(str(exc)) from None
         raw_port_hints = os.environ.pop("OC_BOX_SSH_PORT_HINTS", None)
+        raw_ssh_nonce = os.environ.pop("OC_BOX_SSH_NONCE", None)
         port_hints = None
-        if web.ssh and raw_port_hints:
+        ssh_nonce = None
+        if web.ssh and (raw_port_hints or raw_ssh_nonce):
             if __package__:
                 from . import web_ssh
             else:
                 import web_ssh
-            port_hints = web_ssh.parse_port_hints(raw_port_hints)
+            if raw_port_hints:
+                port_hints = web_ssh.parse_port_hints(raw_port_hints)
+            if raw_ssh_nonce:
+                ssh_nonce = web_ssh.parse_nonce(raw_ssh_nonce)
         selectors = (
             ["--workspace", web.workspace]
             if web.workspace
@@ -9144,6 +9149,7 @@ def main(argv=None):
         args.no_open = web.no_open or web.ssh
         args.web_ssh = web.ssh
         args._web_ssh_port_hints = port_hints
+        args._web_ssh_nonce = ssh_nonce
         args.web_session = web.session
         args.web_read_only = web.read_only
         args.web_send_only = web.send_only

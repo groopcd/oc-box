@@ -1146,12 +1146,50 @@ Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
 setters, terminals, or manager writes. `--no-open` prints the one-use Studio
 link without launching a host browser, and `--port N` selects the manager
-loopback port (`0` by default). For remote access over SSH, run
-`oc-box web --ssh-host DEST --project /remote/path` from your local machine to
-automatically forward both Studio loopback ports 1:1 and open Studio locally (no
-local Podman or OpenCode needed), or run `oc-box web --ssh` on the remote host
-to print the exact two-port `ssh -N -L` command. Press `Ctrl-C` (or `Enter` on
-an interactive terminal) to disconnect Studio cleanly.
+loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
+terminal) to disconnect Studio cleanly.
+
+**Accessing Studio over SSH**
+
+Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
+`native`) with exact `Host`/`Origin` port checks, both ports must be forwarded
+1:1. Two workflows are supported:
+
+1. **From your local machine (one command, automatic forwarding — no local
+   Podman or OpenCode needed):**
+
+   ```sh
+   # Open or attach to a remote project's Studio in your local browser:
+   oc-box web --ssh-host user@devbox --project /work/demo
+
+   # Attach read-only using an existing remote workspace ID (or ~/.ssh/config alias):
+   oc-box web --ssh-host devbox --workspace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --read-only
+
+   # Forward both ports automatically without opening a browser, using a custom remote binary:
+   oc-box web --ssh-host user@devbox --project /work/demo --no-open --remote-oc-box /opt/oc-box/bin/oc-box
+   ```
+
+   Local `oc-box` opens one multiplexed SSH session, forwards both exact remote
+   loopback ports to local `127.0.0.1`, and opens Studio locally once both
+   tunnels are active. Remote vault unlocks, backup passphrases, and
+   confirmations remain on that interactive SSH terminal.
+
+2. **From inside an existing SSH session on the remote host:**
+
+   ```sh
+   # On the remote host:
+   oc-box web --ssh --project ~/devel/demo
+   ```
+
+   This implies `--no-open` and prints the exact two-port command to run from
+   your local machine before opening the printed Studio URL (complete the
+   forward and initial page load within Studio's 30-second pairing window):
+
+   ```text
+   SSH ports: manager=41234 native=41235
+   Forward from your local machine:
+     ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>
+   ```
 
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI
 clients before final history sync and container stop. Closing one attached
@@ -3146,6 +3184,17 @@ SSH session to prepare Studio for SSH port forwarding: implies `--no-open`,
 keeps both Studio origins bound strictly to `127.0.0.1`, and prints both bound
 browser loopback ports (`manager` and `native`) with a ready-to-copy two-port
 `ssh -N -L` command while keeping the internal container service port private.
+When forwarding manually from a second local terminal, start the `ssh -N -L`
+tunnel and open the printed URL within Studio's 30-second initial pairing
+window.
+
+```sh
+# On the remote host:
+oc-box web --ssh --project ~/devel/demo
+
+# Fix the manager port (the sibling native port is still printed for you):
+oc-box web --ssh --project ~/devel/demo --port 18080
+```
 
 ### --ssh-host DEST
 
@@ -3163,7 +3212,14 @@ locally once both tunnels are active (unless `--no-open` is passed). Remote
 vault, backup, and confirmation prompts remain on the interactive SSH terminal.
 
 ```sh
+# Standard remote project launch (opens local Chromium/Brave automatically):
 oc-box web --ssh-host user@devbox --project /work/demo
+
+# Using an ~/.ssh/config host alias and an existing remote workspace ID:
+oc-box web --ssh-host devbox --workspace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+# Read-only inspection without auto-opening a browser window:
+oc-box web --ssh-host user@devbox --project /work/demo --read-only --no-open
 ```
 
 ### --remote-oc-box PATH
@@ -3171,6 +3227,11 @@ oc-box web --ssh-host user@devbox --project /work/demo
 Web only (requires `--ssh-host`). Override the remote `oc-box` executable name
 or path (`/...`, `~/...`, or command name) instead of searching remote `PATH`
 and standard user install locations.
+
+```sh
+oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box ~/.local/bin/oc-box
+oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-box/bin/oc-box
+```
 
 ### --session ID
 

@@ -3348,6 +3348,7 @@ def web_session(box, data, connection, args):
                 send_only=getattr(args, "web_send_only", False),
                 ssh_mode=getattr(args, "web_ssh", False),
                 port_hints=getattr(args, "_web_ssh_port_hints", None),
+                ssh_nonce=getattr(args, "_web_ssh_nonce", None),
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc

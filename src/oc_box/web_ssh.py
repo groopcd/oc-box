@@ -7,63 +7,89 @@ import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
-import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+from threading import Thread
+from time import monotonic
 import tty
 
 
 PORT_HINTS_ENV = "OC_BOX_SSH_PORT_HINTS"
+NONCE_ENV = "OC_BOX_SSH_NONCE"
 _DEST_PLAIN = re.compile(r"^[A-Za-z0-9_\[][A-Za-z0-9._@:\[\]-]{0,254}$")
 _DEST_URI = re.compile(r"^ssh://[A-Za-z0-9_\[][A-Za-z0-9._@:\[\]-]{0,248}$")
 _REMOTE_EXEC = re.compile(
     r"^(?:/|~/)[A-Za-z0-9._/@+~-]{1,510}$|^[A-Za-z0-9._-]{1,128}$"
 )
 _WORKSPACE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SESSION_ID = re.compile(r"^ses[A-Za-z0-9_-]{1,128}$")
+_NONCE = re.compile(r"^[0-9a-f]{32}$")
 _PORT_HINTS = re.compile(r"^([1-9][0-9]{3,4}),([1-9][0-9]{3,4})$")
+_SAFE_BARE_SHELL = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+_STUDIO_HEADER_LINE = re.compile(r"^oc-box Studio \([^)]+\):$")
 _SSH_PORTS_LINE = re.compile(
-    r"^SSH ports: manager=([1-9][0-9]{0,4}) native=([1-9][0-9]{0,4})$"
+    r"^SSH ports: manager=([1-9][0-9]{0,4}) native=([1-9][0-9]{0,4})(?: ref=([0-9a-f]{32}))?$"
 )
 _STUDIO_URL_LINE = re.compile(
     r"^(http://manager\.[0-9a-f]{32}\.localhost:([1-9][0-9]{0,4})/studio#[A-Za-z0-9_-]{8,})$"
 )
-_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _MAX_LINE_BYTES = 4096
+_MAX_BLOCK_LINES = 4
+_ABORT_WAIT_SECONDS = 3.0
+_DESKTOP_ENV_KEYS = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "DESKTOP_SESSION",
+    "XDG_DATA_DIRS",
+    "DBUS_SESSION_BUS_ADDRESS",
+)
 
-# Fixed, constant POSIX sh launcher (no interpolated user data; zero single
-# quotes inside the script body). Resolves remote oc-box on PATH first, then
-# checks standard user install locations, exports non-secret port hints if
-# provided, and execs oc-box directly so TTY and signals pass straight through.
+# Fixed, constant POSIX sh launcher containing ZERO single quotes, ZERO
+# backslashes, and ZERO exclamation marks so single-quoting it is 100% literal
+# across sh, bash, zsh, dash, fish, csh, and tcsh login shells.
+# Resolves remote oc-box on PATH first, then checks standard user install
+# locations (rejecting directories and shell builtins), exports non-secret
+# port hints and launch correlation nonce, and execs oc-box directly.
 _REMOTE_BOOTSTRAP = (
-    "hints=$1; override=$2; shift 2; "
+    "hints=$1; override=$2; nonce=$3; shift 3; "
+    'bin=""; '
     'if [ -n "$override" ]; then '
     '  case "$override" in '
-    '    "~/"*) bin="$HOME/${override#"~/"}" ;; '
-    '    /*) bin="$override" ;; '
-    '    *) bin=$(command -v "$override" 2>/dev/null || true) ;; '
+    '    "~/"*) cand="$HOME/${override#"~/"}" ;; '
+    '    /*) cand="$override" ;; '
+    '    *) cand=$(command -v "$override" 2>/dev/null || true) ;; '
     "  esac; "
-    '  if [ -z "$bin" ] || [ ! -x "$bin" ] || [ -d "$bin" ]; then '
-    '    printf "oc-box-ssh-error: remote-oc-box-not-found\\n" >&2; exit 127; '
-    "  fi; "
+    '  case "$cand" in '
+    '    */*) if [ -x "$cand" ] && [ -f "$cand" ]; then bin="$cand"; fi ;; '
+    "  esac; "
     "else "
-    "  bin=$(command -v oc-box 2>/dev/null || true); "
+    "  cand=$(command -v oc-box 2>/dev/null || true); "
+    '  case "$cand" in '
+    '    */*) if [ -x "$cand" ] && [ -f "$cand" ]; then bin="$cand"; fi ;; '
+    "  esac; "
     '  if [ -z "$bin" ]; then '
     '    for cand in "$HOME/.local/bin/oc-box" "$HOME/.local/share/oc-box/bin/oc-box" "/usr/local/bin/oc-box"; do '
-    '      if [ -x "$cand" ] && [ ! -d "$cand" ]; then bin="$cand"; break; fi; '
+    '      if [ -x "$cand" ] && [ -f "$cand" ]; then bin="$cand"; break; fi; '
     "    done; "
     "  fi; "
-    '  if [ -z "$bin" ]; then '
-    '    printf "oc-box-ssh-error: remote-oc-box-not-found\\n" >&2; exit 127; '
-    "  fi; "
+    "fi; "
+    'if [ -z "$bin" ]; then '
+    '  echo "oc-box-ssh-error: remote-oc-box-not-found ref=$nonce" >&2; exit 127; '
     "fi; "
     'if [ -n "$hints" ]; then export OC_BOX_SSH_PORT_HINTS="$hints"; fi; '
+    'if [ -n "$nonce" ]; then export OC_BOX_SSH_NONCE="$nonce"; fi; '
     'exec "$bin" "$@"'
 )
 
@@ -74,6 +100,32 @@ class WebSSHError(RuntimeError):
 
 def _has_control_chars(value):
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def shell_quote(value):
+    """Quote a string safely across POSIX sh, bash, zsh, dash, fish, csh, and tcsh.
+
+    Emits ', \\, and ! outside single quotes as \\', \\\\, and \\!, keeping every
+    single-quoted segment free of characters whose quoting semantics differ
+    across login shells.
+    """
+    if not value:
+        return "''"
+    if _SAFE_BARE_SHELL.fullmatch(value):
+        return value
+    parts = []
+    chunk = []
+    for ch in value:
+        if ch in ("'", "\\", "!"):
+            if chunk:
+                parts.append("'" + "".join(chunk) + "'")
+                chunk.clear()
+            parts.append("\\" + ch)
+        else:
+            chunk.append(ch)
+    if chunk:
+        parts.append("'" + "".join(chunk) + "'")
+    return "".join(parts)
 
 
 def validate_destination(dest):
@@ -98,6 +150,7 @@ def validate_remote_executable(path):
     if (
         not isinstance(path, str)
         or not path
+        or path in (".", "..")
         or path.startswith("-")
         or _has_control_chars(path)
         or any(ch.isspace() for ch in path)
@@ -119,6 +172,13 @@ def parse_port_hints(raw):
     if 1024 <= first <= 65535 and 1024 <= second <= 65535 and first != second:
         return (first, second)
     return None
+
+
+def parse_nonce(raw):
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    return stripped if _NONCE.fullmatch(stripped) else None
 
 
 def choose_local_port_hints(explicit_manager_port=0):
@@ -193,16 +253,21 @@ def build_remote_web_args(web):
             or _has_control_chars(project_str)
         ):
             raise WebSSHError("Invalid --project path for --ssh-host.")
-        args.extend(["--project", project_str])
+        # Use --project=... so paths starting with '-' cannot smuggle flags.
+        args.append(f"--project={project_str}")
 
     session = getattr(web, "session", None)
     if session is not None:
-        args.extend(["--session", str(session)])
+        if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+            raise WebSSHError("--session must be a valid native session ID.")
+        args.extend(["--session", session])
     if getattr(web, "read_only", False):
         args.append("--read-only")
     elif getattr(web, "send_only", False):
         args.append("--send-only")
     port = getattr(web, "port", 0)
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise WebSSHError("--port must be 0 (automatic) or 1..65535.")
     if port:
         args.extend(["--port", str(port)])
     if getattr(web, "no_vault", False):
@@ -229,7 +294,7 @@ def build_remote_web_args(web):
             or _has_control_chars(log_dir_str)
         ):
             raise WebSSHError("Invalid --log-dir path for --ssh-host.")
-        args.extend(["--log-dir", log_dir_str])
+        args.append(f"--log-dir={log_dir_str}")
 
     journald = getattr(web, "journald", None)
     if journald is True:
@@ -248,21 +313,26 @@ def build_remote_web_args(web):
     return args
 
 
-def build_remote_command(remote_args, *, port_hints=None, remote_oc_box=None):
+def build_remote_command(
+    remote_args, *, port_hints=None, remote_oc_box=None, nonce=None
+):
     override = validate_remote_executable(remote_oc_box) or ""
     hints = ""
     if port_hints is not None:
         parsed = parse_port_hints(f"{port_hints[0]},{port_hints[1]}")
         if parsed is not None:
             hints = f"{parsed[0]},{parsed[1]}"
-    quoted_args = " ".join(shlex.quote(arg) for arg in remote_args)
+    nonce_str = parse_nonce(nonce) or ""
+    quoted_args = " ".join(shell_quote(arg) for arg in remote_args)
     return (
         "sh -c "
-        + shlex.quote(_REMOTE_BOOTSTRAP)
+        + shell_quote(_REMOTE_BOOTSTRAP)
         + " _ "
-        + shlex.quote(hints)
+        + shell_quote(hints)
         + " "
-        + shlex.quote(override)
+        + shell_quote(override)
+        + " "
+        + shell_quote(nonce_str)
         + (" " + quoted_args if quoted_args else "")
     )
 
@@ -270,11 +340,11 @@ def build_remote_command(remote_args, *, port_hints=None, remote_oc_box=None):
 def _create_control_path():
     candidates = []
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
+    if xdg and os.path.isabs(xdg) and "%" not in xdg:
         try:
-            st = os.stat(xdg)
+            st = os.lstat(xdg)
             if (
-                os.path.isdir(xdg)
+                stat.S_ISDIR(st.st_mode)
                 and st.st_uid == os.geteuid()
                 and not (st.st_mode & 0o077)
             ):
@@ -282,7 +352,7 @@ def _create_control_path():
         except OSError:
             pass
     tmp = tempfile.gettempdir()
-    if tmp not in candidates:
+    if tmp and os.path.isabs(tmp) and "%" not in tmp and tmp not in candidates:
         candidates.append(tmp)
     if "/tmp" not in candidates:
         candidates.append("/tmp")
@@ -293,8 +363,9 @@ def _create_control_path():
             ctl_dir = tempfile.mkdtemp(prefix="ocbox-ssh-", dir=base)
             os.chmod(ctl_dir, 0o700)
             ctl_path = Path(ctl_dir) / "c"
-            # Stay safely under the ~104-byte Unix domain socket sun_path limit.
-            if len(os.fsencode(str(ctl_path))) < 96:
+            # OpenSSH muxserver_listen() appends a 17-byte '.<16 hex>' suffix
+            # before rename(); keep <= 84 bytes to fit Linux (107) and BSD/macOS (103).
+            if "%" not in str(ctl_path) and len(os.fsencode(str(ctl_path))) <= 84:
                 return Path(ctl_dir), ctl_path
         except OSError:
             pass
@@ -343,10 +414,18 @@ def build_ssh_forward_command(ssh_bin, ctl_path, dest, manager_port, native_port
         raise WebSSHError("Invalid Studio loopback ports reported by remote host.")
     return [
         ssh_bin,
+        "-F",
+        "/dev/null",
         "-S",
         str(ctl_path),
         "-O",
         "forward",
+        "-o",
+        "ClearAllForwardings=no",
+        "-o",
+        "GatewayPorts=no",
+        "-o",
+        "ExitOnForwardFailure=yes",
         "-L",
         f"127.0.0.1:{manager_port}:127.0.0.1:{manager_port}",
         "-L",
@@ -356,24 +435,61 @@ def build_ssh_forward_command(ssh_bin, ctl_path, dest, manager_port, native_port
     ]
 
 
-def _open_browser_link(url):
-    """Open the Studio URL in the local browser via stdin (never argv)."""
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys, webbrowser; webbrowser.open(sys.stdin.read())",
-            ],
-            input=url,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+def build_ssh_exit_command(ssh_bin, ctl_path, dest):
+    return [
+        ssh_bin,
+        "-F",
+        "/dev/null",
+        "-S",
+        str(ctl_path),
+        "-O",
+        "exit",
+        "--",
+        dest,
+    ]
+
+
+def _sanitized_browser_env(box):
+    env = dict(box.maintenance_host_env())
+    for key in _DESKTOP_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    return env
+
+
+def _open_browser_link(url, box):
+    """Open the Studio URL locally without blocking the SSH PTY or leaking secrets."""
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return
+    env = _sanitized_browser_env(box)
+
+    def _launch():
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import sys, webbrowser; webbrowser.open(sys.stdin.read())",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+            try:
+                proc.communicate(input=url.encode("utf-8"), timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            pass
+
+    Thread(target=_launch, daemon=True).start()
 
 
 def _copy_winsize(src_fd, dst_fd):
@@ -404,9 +520,19 @@ def _write_all(fd, data):
     return True
 
 
-def _clean_line(raw_bytes):
-    text = raw_bytes.decode("utf-8", errors="replace").replace("\r", "")
-    return _ANSI_ESCAPE.sub("", text).strip()
+def _strict_ascii_line(raw_bytes):
+    """Return stripped printable ASCII line, or None if it contains control/escape bytes.
+
+    Rejects mid-line CR (\\r) and ANSI escape sequences so spoofed or
+    visually-overwritten terminal output cannot trigger port forwarding.
+    """
+    if raw_bytes.endswith(b"\n"):
+        raw_bytes = raw_bytes[:-1]
+    if raw_bytes.endswith(b"\r"):
+        raw_bytes = raw_bytes[:-1]
+    if any(byte < 0x20 or byte > 0x7E for byte in raw_bytes):
+        return None
+    return raw_bytes.decode("ascii").strip()
 
 
 def _stream_fd(stream):
@@ -436,83 +562,126 @@ def run_ssh_web(box, web, *, open_browser=None):
     if not ssh_bin:
         raise WebSSHError("OpenSSH client 'ssh' was not found on PATH.")
 
-    port = getattr(web, "port", 0)
-    if port:
+    explicit_port = getattr(web, "port", 0)
+    if explicit_port:
         try:
-            box.workspace_service.preflight_port(port)
+            box.workspace_service.preflight_port(explicit_port)
+        except PermissionError:
+            raise WebSSHError(
+                f"Cannot bind privileged local loopback port 127.0.0.1:{explicit_port}; "
+                "use an unprivileged port (1024..65535) or omit --port."
+            ) from None
         except OSError:
             raise WebSSHError(
-                f"Local loopback port 127.0.0.1:{port} is already in use; choose another --port or omit it."
+                f"Local loopback port 127.0.0.1:{explicit_port} is already in use; "
+                "choose another --port or omit it."
             ) from None
 
-    port_hints = choose_local_port_hints(port)
+    nonce = secrets.token_hex(16)
+    port_hints = choose_local_port_hints(explicit_port)
     remote_cmd = build_remote_command(
-        remote_args, port_hints=port_hints, remote_oc_box=remote_exec
+        remote_args, port_hints=port_hints, remote_oc_box=remote_exec, nonce=nonce
     )
     ctl_dir, ctl_path = _create_control_path()
     master_cmd = build_ssh_master_command(ssh_bin, ctl_path, dest, remote_cmd)
-    browser_opener = open_browser or _open_browser_link
+    browser_opener = (
+        open_browser
+        if open_browser is not None
+        else (lambda url: _open_browser_link(url, box))
+    )
 
     stdin_fd = _stream_fd(sys.stdin)
     stdout_fd = _stream_fd(sys.stdout)
     stdin_is_tty = stdin_fd is not None and os.isatty(stdin_fd)
     orig_termios = None
     orig_winch = None
+    orig_term = None
     master_fd = None
     slave_fd = None
     proc = None
 
+    expect_ports = False
+    url_lines_left = 0
     forwarded_ports = None
     forward_failed = None
     browser_opened = False
     remote_missing = False
     remote_unsupported = False
+    abort_deadline = None
     line_buf = bytearray()
+    line_oversized = False
     scan_done = False
 
-    def handle_line(clean):
-        nonlocal forwarded_ports, forward_failed, browser_opened
-        nonlocal remote_missing, remote_unsupported, scan_done
-        if not clean or scan_done:
+    def handle_line(raw_line):
+        nonlocal expect_ports, url_lines_left, forwarded_ports, forward_failed
+        nonlocal browser_opened, remote_missing, remote_unsupported
+        nonlocal abort_deadline, scan_done
+        if scan_done:
             return
-        if "oc-box-ssh-error: remote-oc-box-not-found" in clean:
+        clean = _strict_ascii_line(raw_line)
+        if clean is None or not clean:
+            if expect_ports:
+                expect_ports = False
+            return
+        if clean == f"oc-box-ssh-error: remote-oc-box-not-found ref={nonce}":
             remote_missing = True
             return
         if "unrecognized arguments: --ssh" in clean:
             remote_unsupported = True
             return
         if forwarded_ports is None:
-            ports_match = _SSH_PORTS_LINE.fullmatch(clean)
-            if ports_match:
-                mgr_port = int(ports_match.group(1))
-                nat_port = int(ports_match.group(2))
-                try:
-                    fwd_cmd = build_ssh_forward_command(
-                        ssh_bin, ctl_path, dest, mgr_port, nat_port
-                    )
-                    fwd = subprocess.run(
-                        fwd_cmd,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=15,
-                        check=False,
-                    )
-                except (WebSSHError, OSError, subprocess.SubprocessError):
-                    fwd = None
-                if fwd is None or fwd.returncode != 0:
-                    forward_failed = (mgr_port, nat_port)
-                    scan_done = True
-                    if master_fd is not None:
-                        _write_all(master_fd, b"\x03")
-                    return
-                forwarded_ports = (mgr_port, nat_port)
-                notice = (
-                    f"\r\noc-box: Forwarded Studio loopback ports {mgr_port} and {nat_port} "
-                    "on 127.0.0.1 via SSH.\r\n"
-                ).encode("utf-8")
-                _emit_stdout(stdout_fd, notice)
+            if _STUDIO_HEADER_LINE.fullmatch(clean):
+                expect_ports = True
                 return
+            if not expect_ports:
+                return
+            expect_ports = False
+            ports_match = _SSH_PORTS_LINE.fullmatch(clean)
+            if not ports_match or ports_match.group(3) != nonce:
+                return
+            mgr_port = int(ports_match.group(1))
+            nat_port = int(ports_match.group(2))
+            if explicit_port:
+                if mgr_port != explicit_port or not 1024 <= nat_port <= 65535:
+                    return
+            elif not (1024 <= mgr_port <= 65535 and 1024 <= nat_port <= 65535):
+                return
+            if mgr_port == nat_port:
+                return
+            try:
+                fwd_cmd = build_ssh_forward_command(
+                    ssh_bin, ctl_path, dest, mgr_port, nat_port
+                )
+                fwd = subprocess.run(
+                    fwd_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except (WebSSHError, OSError, subprocess.SubprocessError):
+                fwd = None
+            if fwd is None or fwd.returncode != 0:
+                forward_failed = (mgr_port, nat_port)
+                scan_done = True
+                abort_deadline = monotonic() + _ABORT_WAIT_SECONDS
+                _emit_stdout(
+                    stdout_fd,
+                    b"\r\noc-box: Local SSH port forwarding failed; disconnecting remote Studio...\r\n",
+                )
+                if master_fd is not None:
+                    _write_all(master_fd, b"\x03")
+                return
+            forwarded_ports = (mgr_port, nat_port)
+            url_lines_left = _MAX_BLOCK_LINES
+            notice = (
+                f"\r\noc-box: Forwarded Studio loopback ports {mgr_port} and {nat_port} "
+                "on 127.0.0.1 via SSH.\r\n"
+            ).encode("utf-8")
+            _emit_stdout(stdout_fd, notice)
+            return
+
         if not browser_opened and forwarded_ports is not None:
             url_match = _STUDIO_URL_LINE.fullmatch(clean)
             if url_match and int(url_match.group(2)) == forwarded_ports[0]:
@@ -520,13 +689,48 @@ def run_ssh_web(box, web, *, open_browser=None):
                 scan_done = True
                 if not getattr(web, "no_open", False):
                     browser_opener(url_match.group(1))
+                return
+            url_lines_left -= 1
+            if url_lines_left <= 0:
+                scan_done = True
+
+    def feed_bytes(chunk):
+        nonlocal line_oversized
+        if scan_done:
+            return
+        for piece in chunk.splitlines(keepends=True):
+            if piece.endswith(b"\n"):
+                if not line_oversized and len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
+                    line_buf.extend(piece)
+                    handle_line(bytes(line_buf))
+                line_buf.clear()
+                line_oversized = False
+            elif not line_oversized:
+                if len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
+                    line_buf.extend(piece)
+                else:
+                    line_buf.clear()
+                    line_oversized = True
+
+    def flush_pending():
+        nonlocal line_oversized
+        if not scan_done and not line_oversized and line_buf:
+            handle_line(bytes(line_buf))
+        line_buf.clear()
+        line_oversized = False
 
     try:
         master_fd, slave_fd = pty.openpty()
         if stdin_is_tty:
             _copy_winsize(stdin_fd, slave_fd)
+        # Attach slave_fd as child ssh's own controlling TTY in a new session
+        # so OpenSSH /dev/tty auth prompts and SIGWINCH resizes work reliably.
+        child_code = (
+            "import fcntl,os,sys,termios; os.setsid(); "
+            "fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])"
+        )
         proc = subprocess.Popen(
-            master_cmd,
+            [sys.executable, "-B", "-c", child_code, *master_cmd],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -534,6 +738,15 @@ def run_ssh_web(box, web, *, open_browser=None):
         )
         os.close(slave_fd)
         slave_fd = None
+
+        def on_sigterm(_signum, _frame):
+            nonlocal abort_deadline
+            if abort_deadline is None:
+                abort_deadline = monotonic() + _ABORT_WAIT_SECONDS
+                if master_fd is not None:
+                    _write_all(master_fd, b"\x03")
+
+        orig_term = signal.signal(signal.SIGTERM, on_sigterm)
 
         if stdin_is_tty:
             orig_termios = termios.tcgetattr(stdin_fd)
@@ -547,8 +760,10 @@ def run_ssh_web(box, web, *, open_browser=None):
 
         watch_stdin = stdin_is_tty
         while True:
+            if abort_deadline is not None and monotonic() >= abort_deadline:
+                break
             read_fds = [master_fd]
-            if watch_stdin:
+            if watch_stdin and abort_deadline is None:
                 read_fds.append(stdin_fd)
             try:
                 ready, _, _ = select.select(read_fds, [], [], 0.1)
@@ -559,23 +774,14 @@ def run_ssh_web(box, web, *, open_browser=None):
                     chunk = os.read(master_fd, 4096)
                 except OSError as exc:
                     if exc.errno == errno.EIO:
+                        flush_pending()
                         break
                     raise
                 if not chunk:
+                    flush_pending()
                     break
                 _emit_stdout(stdout_fd, chunk)
-                if not scan_done:
-                    for piece in chunk.splitlines(keepends=True):
-                        if piece.endswith(b"\n"):
-                            if len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
-                                line_buf.extend(piece)
-                                handle_line(_clean_line(bytes(line_buf)))
-                            line_buf.clear()
-                        else:
-                            if len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
-                                line_buf.extend(piece)
-                            else:
-                                line_buf.clear()
+                feed_bytes(chunk)
             if watch_stdin and stdin_fd in ready:
                 try:
                     key_data = os.read(stdin_fd, 4096)
@@ -587,7 +793,6 @@ def run_ssh_web(box, web, *, open_browser=None):
                     else:
                         _write_all(master_fd, key_data)
             if proc.poll() is not None:
-                # Drain any remaining buffered output on the PTY master.
                 while True:
                     try:
                         r, _, _ = select.select([master_fd], [], [], 0)
@@ -602,20 +807,15 @@ def run_ssh_web(box, web, *, open_browser=None):
                     if not tail:
                         break
                     _emit_stdout(stdout_fd, tail)
-                    if not scan_done:
-                        for piece in tail.splitlines(keepends=True):
-                            if piece.endswith(b"\n"):
-                                if len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
-                                    line_buf.extend(piece)
-                                    handle_line(_clean_line(bytes(line_buf)))
-                                line_buf.clear()
-                            elif len(line_buf) + len(piece) <= _MAX_LINE_BYTES:
-                                line_buf.extend(piece)
-                if not scan_done and line_buf:
-                    handle_line(_clean_line(bytes(line_buf)))
-                    line_buf.clear()
+                    feed_bytes(tail)
+                flush_pending()
                 break
     finally:
+        if orig_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, orig_term)
+            except ValueError:
+                pass
         if orig_winch is not None:
             try:
                 signal.signal(signal.SIGWINCH, orig_winch)
@@ -638,17 +838,20 @@ def run_ssh_web(box, web, *, open_browser=None):
                 pass
         if proc is not None and proc.poll() is None:
             try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
                 try:
-                    proc.kill()
-                    proc.wait(timeout=2)
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
                 except (OSError, subprocess.SubprocessError):
-                    pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
         try:
             subprocess.run(
-                [ssh_bin, "-S", str(ctl_path), "-O", "exit", "--", dest],
+                build_ssh_exit_command(ssh_bin, ctl_path, dest),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -659,21 +862,23 @@ def run_ssh_web(box, web, *, open_browser=None):
             pass
         shutil.rmtree(ctl_dir, ignore_errors=True)
 
+    rc = proc.returncode if proc is not None and proc.returncode is not None else 1
     if forward_failed is not None:
         mgr_port, nat_port = forward_failed
         raise WebSSHError(
             f"Could not forward Studio loopback ports {mgr_port} and {nat_port} on local 127.0.0.1. "
             "One of those local ports may already be in use; retry or pass an explicit free --port."
         )
-    if remote_missing:
-        raise WebSSHError(
-            f"oc-box was not found on remote host {dest!r} "
-            "(checked remote PATH, ~/.local/bin/oc-box, ~/.local/share/oc-box/bin/oc-box, and /usr/local/bin/oc-box). "
-            "Install oc-box on the remote host or pass --remote-oc-box PATH."
-        )
-    if remote_unsupported:
-        raise WebSSHError(
-            f"Remote oc-box on {dest!r} does not support '--ssh'. "
-            "Upgrade oc-box on the remote host to use automatic SSH forwarding."
-        )
-    return proc.returncode if proc is not None and proc.returncode is not None else 1
+    if forwarded_ports is None and rc != 0:
+        if remote_missing:
+            raise WebSSHError(
+                f"oc-box was not found on remote host {dest!r} "
+                "(checked remote PATH, ~/.local/bin/oc-box, ~/.local/share/oc-box/bin/oc-box, and /usr/local/bin/oc-box). "
+                "Install oc-box on the remote host or pass --remote-oc-box PATH."
+            )
+        if remote_unsupported:
+            raise WebSSHError(
+                f"Remote oc-box on {dest!r} does not support '--ssh'. "
+                "Upgrade oc-box on the remote host to use automatic SSH forwarding."
+            )
+    return rc

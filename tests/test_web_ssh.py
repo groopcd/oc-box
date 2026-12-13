@@ -5,12 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -53,12 +53,21 @@ class WebSSHValidationTests(unittest.TestCase):
         for good in ("oc-box", "/usr/local/bin/oc-box", "~/.local/bin/oc-box"):
             with self.subTest(good=good):
                 self.assertEqual(web_ssh.validate_remote_executable(good), good)
-        for bad in ("", "-x", "oc-box;id", "/tmp/a b", "foo\nbar", "relative/path"):
+        for bad in (
+            "",
+            ".",
+            "..",
+            "-x",
+            "oc-box;id",
+            "/tmp/a b",
+            "foo\nbar",
+            "relative/path",
+        ):
             with self.subTest(bad=bad):
                 with self.assertRaises(web_ssh.WebSSHError):
                     web_ssh.validate_remote_executable(bad)
 
-    def test_parse_port_hints(self):
+    def test_parse_port_hints_and_nonce(self):
         self.assertEqual(web_ssh.parse_port_hints("41000,41001"), (41000, 41001))
         for bad in (
             None,
@@ -71,8 +80,41 @@ class WebSSHValidationTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(web_ssh.parse_port_hints(bad))
+        self.assertEqual(web_ssh.parse_nonce("a" * 32), "a" * 32)
+        for bad_nonce in (None, "", "A" * 32, "a" * 31, "g" * 32):
+            with self.subTest(bad_nonce=bad_nonce):
+                self.assertIsNone(web_ssh.parse_nonce(bad_nonce))
 
-    def test_web_parser_and_cli_validation(self):
+    def test_shell_quote_is_safe_across_posix_fish_and_csh_and_bootstrap_has_no_specials(
+        self,
+    ):
+        for ch in ("'", "\\", "!"):
+            self.assertNotIn(ch, web_ssh._REMOTE_BOOTSTRAP)
+        hostile = """/work/a'"\\! ; id ; #"""
+        quoted = web_ssh.shell_quote(hostile)
+        # No single-quoted segment may contain ', \, or ! (fish/csh breakout safe).
+        in_sq = False
+        i = 0
+        while i < len(quoted):
+            ch = quoted[i]
+            if not in_sq and ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = not in_sq
+            elif in_sq:
+                self.assertNotIn(ch, ("'", "\\", "!"), quoted)
+            i += 1
+        self.assertFalse(in_sq)
+        res = subprocess.run(
+            ["/bin/sh", "-c", f"printf '%s' {quoted}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(res.stdout, hostile)
+
+    def test_web_parser_and_cli_validation_including_empty_ssh_host(self):
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()):
                 service.parse_web_args(["--ssh", "--ssh-host", "devbox"])
@@ -95,7 +137,6 @@ class WebSSHValidationTests(unittest.TestCase):
         self.assertEqual(parsed_local.ssh_host, "devbox")
         self.assertEqual(parsed_local.remote_oc_box, "~/.local/bin/oc-box")
 
-        # Host-mode CLI checks (strip OC_BOX_CONTAINER when running tests inside oc-box)
         host_env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
         with patch.dict(os.environ, host_env, clear=True):
             # --remote-oc-box refused without --ssh-host
@@ -107,6 +148,17 @@ class WebSSHValidationTests(unittest.TestCase):
                 box.BoxError, "--project REMOTE_PATH or --workspace ID"
             ):
                 box.main(["web", "--ssh-host", "devbox"])
+
+            # Empty --ssh-host "" MUST fail closed instead of falling through locally
+            with (
+                patch.object(
+                    box,
+                    "check_backend",
+                    side_effect=AssertionError("must not fall through to local web"),
+                ),
+                self.assertRaisesRegex(box.BoxError, "Invalid --ssh-host"),
+            ):
+                box.main(["web", "--ssh-host", "", "--project", "/work/demo"])
 
         # --ssh-host refused inside container
         with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
@@ -137,13 +189,12 @@ class WebSSHValidationTests(unittest.TestCase):
         self.assertEqual(web_args.ssh_host, "devbox")
         self.assertEqual(str(web_args.project), "/work/demo")
 
-    def test_build_commands_enforce_hardened_ssh_options(self):
+    def test_build_commands_enforce_hardened_ssh_options_and_no_arg_smuggling(self):
         web = service.parse_web_args(
             [
                 "--ssh-host",
                 "alice@devbox",
-                "--project",
-                "/work/my demo",
+                "--project=-weird",
                 "--session",
                 "ses_fixture123",
                 "--read-only",
@@ -151,6 +202,7 @@ class WebSSHValidationTests(unittest.TestCase):
                 "18080",
                 "--no-vault",
                 "--no-live-history-sync",
+                "--log-dir=/tmp/ocbox-logs",
                 "--verbose=info",
             ]
         )
@@ -160,8 +212,7 @@ class WebSSHValidationTests(unittest.TestCase):
             [
                 "web",
                 "--ssh",
-                "--project",
-                "/work/my demo",
+                "--project=-weird",
                 "--session",
                 "ses_fixture123",
                 "--read-only",
@@ -169,9 +220,22 @@ class WebSSHValidationTests(unittest.TestCase):
                 "18080",
                 "--no-vault",
                 "--no-live-history-sync",
+                "--log-dir=/tmp/ocbox-logs",
                 "--verbose=info",
             ],
         )
+        # Direct validation of session & port inside build_remote_web_args
+        with self.assertRaises(web_ssh.WebSSHError):
+            web_ssh.build_remote_web_args(
+                SimpleNamespace(project="/work/demo", workspace=None, session="bad/ses")
+            )
+        with self.assertRaises(web_ssh.WebSSHError):
+            web_ssh.build_remote_web_args(
+                SimpleNamespace(
+                    project="/work/demo", workspace=None, session=None, port=99999
+                )
+            )
+
         cmd = web_ssh.build_ssh_master_command(
             "/usr/bin/ssh", Path("/tmp/ctl/c"), "alice@devbox", "remote-cmd"
         )
@@ -190,10 +254,18 @@ class WebSSHValidationTests(unittest.TestCase):
             fwd,
             [
                 "/usr/bin/ssh",
+                "-F",
+                "/dev/null",
                 "-S",
                 "/tmp/ctl/c",
                 "-O",
                 "forward",
+                "-o",
+                "ClearAllForwardings=no",
+                "-o",
+                "GatewayPorts=no",
+                "-o",
+                "ExitOnForwardFailure=yes",
                 "-L",
                 "127.0.0.1:41234:127.0.0.1:41234",
                 "-L",
@@ -202,10 +274,51 @@ class WebSSHValidationTests(unittest.TestCase):
                 "alice@devbox",
             ],
         )
+        exit_cmd = web_ssh.build_ssh_exit_command(
+            "/usr/bin/ssh", Path("/tmp/ctl/c"), "alice@devbox"
+        )
+        self.assertEqual(exit_cmd[:3], ["/usr/bin/ssh", "-F", "/dev/null"])
         with self.assertRaises(web_ssh.WebSSHError):
             web_ssh.build_ssh_forward_command(
                 "/usr/bin/ssh", Path("/tmp/ctl/c"), "alice@devbox", 41234, 41234
             )
+
+    def test_control_path_length_percent_and_symlink_safety_and_browser_env_sanitization(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real"
+            target.mkdir(mode=0o700)
+            link = root / "symlink-xdg"
+            link.symlink_to(target)
+            pct = root / "dir%h"
+            pct.mkdir(mode=0o700)
+            for bad_xdg in (str(link), str(pct), "relative/dir"):
+                with self.subTest(xdg=bad_xdg):
+                    with patch.dict(os.environ, {"XDG_RUNTIME_DIR": bad_xdg}):
+                        ctl_dir, ctl_path = web_ssh._create_control_path()
+                        try:
+                            self.assertNotEqual(str(ctl_dir.parent), bad_xdg)
+                            self.assertNotIn("%", str(ctl_path))
+                            self.assertLessEqual(len(os.fsencode(str(ctl_path))), 84)
+                        finally:
+                            import shutil
+
+                            shutil.rmtree(ctl_dir, ignore_errors=True)
+
+        with patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-secret",
+                "PERSONAL_GITHUB_TOKEN": "ghp_secret",
+                "DISPLAY": ":0",
+            },
+        ):
+            env = web_ssh._sanitized_browser_env(box)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("PERSONAL_GITHUB_TOKEN", env)
+        self.assertEqual(env.get("DISPLAY"), ":0")
 
 
 class RemoteBootstrapTests(unittest.TestCase):
@@ -214,23 +327,26 @@ class RemoteBootstrapTests(unittest.TestCase):
         target.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
-            'print(json.dumps({"argv": sys.argv[1:], "hints": os.environ.get("OC_BOX_SSH_PORT_HINTS")}))\n'
+            'print(json.dumps({"argv": sys.argv[1:], "hints": os.environ.get("OC_BOX_SSH_PORT_HINTS"), "nonce": os.environ.get("OC_BOX_SSH_NONCE")}))\n'
         )
         target.chmod(0o755)
 
-    def test_assume_and_check_finds_path_then_user_bin_then_override_and_refuses_missing(
+    def test_assume_and_check_finds_fallback_override_rejects_builtins_and_preserves_hostile_args(
         self,
     ):
+        nonce = "c" * 32
+        hostile_path = """/work/dir with spaces '"\\! $(id)"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_home = root / "home"
             fake_home.mkdir()
             empty_path = "/bin:/usr/bin"
 
-            # 1. Missing everywhere -> exit 127 + marker
+            # 1. Missing everywhere -> exit 127 + nonce-tagged marker
             remote_cmd = web_ssh.build_remote_command(
-                ["web", "--ssh", "--project", "/work/dir with spaces; $(id)"],
+                ["web", "--ssh", f"--project={hostile_path}"],
                 port_hints=(41000, 41001),
+                nonce=nonce,
             )
             res_missing = subprocess.run(
                 ["/bin/sh", "-c", remote_cmd],
@@ -240,10 +356,26 @@ class RemoteBootstrapTests(unittest.TestCase):
             )
             self.assertEqual(res_missing.returncode, 127)
             self.assertIn(
-                "oc-box-ssh-error: remote-oc-box-not-found", res_missing.stderr
+                f"oc-box-ssh-error: remote-oc-box-not-found ref={nonce}",
+                res_missing.stderr,
             )
 
-            # 2. Found in $HOME/.local/bin/oc-box when not on PATH; args stay literal (no injection)
+            # 2. Shell builtin name like "cd" or "eval" via --remote-oc-box MUST be refused
+            res_builtin = subprocess.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    web_ssh.build_remote_command(
+                        ["web", "--ssh"], remote_oc_box="eval", nonce=nonce
+                    ),
+                ],
+                env={"HOME": str(fake_home), "PATH": empty_path},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_builtin.returncode, 127)
+
+            # 3. Found in $HOME/.local/bin/oc-box when not on PATH; hostile arg stays literal
             user_bin = fake_home / ".local/bin/oc-box"
             self._make_stub_oc_box(user_bin)
             res_fallback = subprocess.run(
@@ -255,17 +387,18 @@ class RemoteBootstrapTests(unittest.TestCase):
             self.assertEqual(res_fallback.returncode, 0, res_fallback.stderr)
             payload = json.loads(res_fallback.stdout)
             self.assertEqual(
-                payload["argv"],
-                ["web", "--ssh", "--project", "/work/dir with spaces; $(id)"],
+                payload["argv"], ["web", "--ssh", f"--project={hostile_path}"]
             )
             self.assertEqual(payload["hints"], "41000,41001")
+            self.assertEqual(payload["nonce"], nonce)
 
-            # 3. Override with ~/custom/oc-box
+            # 4. Override with ~/custom/oc-box
             custom_bin = fake_home / "custom/oc-box"
             self._make_stub_oc_box(custom_bin)
             remote_override = web_ssh.build_remote_command(
                 ["web", "--ssh", "--workspace", "a" * 32],
                 remote_oc_box="~/custom/oc-box",
+                nonce=nonce,
             )
             res_override = subprocess.run(
                 ["/bin/sh", "-c", remote_override],
@@ -276,12 +409,18 @@ class RemoteBootstrapTests(unittest.TestCase):
             self.assertEqual(res_override.returncode, 0, res_override.stderr)
             self.assertEqual(
                 json.loads(res_override.stdout),
-                {"argv": ["web", "--ssh", "--workspace", "a" * 32], "hints": None},
+                {
+                    "argv": ["web", "--ssh", "--workspace", "a" * 32],
+                    "hints": None,
+                    "nonce": nonce,
+                },
             )
 
 
 class DualReservationsPortHintTests(unittest.TestCase):
-    def test_hints_used_when_free_and_fallback_when_occupied(self):
+    def test_hints_used_when_free_fallback_when_occupied_and_retire_failure_honest(
+        self,
+    ):
         hints = web_ssh.choose_local_port_hints(0)
         self.assertIsNotNone(hints)
         mgr_hint, nat_hint = hints
@@ -297,7 +436,6 @@ class DualReservationsPortHintTests(unittest.TestCase):
         finally:
             alloc.close()
 
-        # Occupy mgr_hint and nat_hint; hints must fall back cleanly to distinct ephemeral ports
         with (
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1,
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2,
@@ -322,9 +460,16 @@ class DualReservationsPortHintTests(unittest.TestCase):
             with self.assertRaises(reservations.ReservationError):
                 reservations.DualReservations(manager_port=busy_mgr)
 
+            # Fallback _retire failure MUST report cleanup_confirmed=False
+            with patch.object(reservations, "_retire", return_value=False):
+                with self.assertRaises(reservations.ReservationError) as ctx:
+                    reservations.DualReservations(manager_port_hint=busy_mgr)
+            self.assertFalse(ctx.exception.cleanup_confirmed)
+
 
 class RemoteSSHModeOutputTests(unittest.TestCase):
-    def test_main_web_ssh_implies_no_open_and_consumes_port_hints_env(self):
+    def test_main_web_ssh_implies_no_open_and_consumes_hints_and_nonce_env(self):
+        nonce = "d" * 32
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project = root / "project"
@@ -332,6 +477,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             host_env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
             host_env["OC_BOX_STATE_HOME"] = str(root / "state")
             host_env[web_ssh.PORT_HINTS_ENV] = "42000,42001"
+            host_env[web_ssh.NONCE_ENV] = nonce
             with patch.dict(os.environ, host_env, clear=True):
                 ws_path, data = box.create_workspace(project, "debian")
                 data.update(ready=True, opencode_version="2.5.1")
@@ -362,16 +508,18 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 ):
                     rc = box.main(["web", "--ssh", "--project", str(project)])
                     self.assertNotIn(web_ssh.PORT_HINTS_ENV, os.environ)
+                    self.assertNotIn(web_ssh.NONCE_ENV, os.environ)
             self.assertEqual(rc, 0)
             _, kwargs = run_live.call_args
             self.assertTrue(kwargs["no_open"])
             self.assertTrue(kwargs["ssh_mode"])
             self.assertEqual(kwargs["port_hints"], (42000, 42001))
+            self.assertEqual(kwargs["ssh_nonce"], nonce)
 
-    def test_run_live_studio_ssh_mode_prints_both_ports_and_skips_browser(self):
-        from time import monotonic
-        from types import SimpleNamespace
-
+    def test_run_live_studio_ssh_mode_prints_both_ports_with_nonce_and_skips_browser(
+        self,
+    ):
+        nonce = "e" * 32
         written = []
 
         class FakeTerminal:
@@ -457,6 +605,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 no_open=False,
                 ssh_mode=True,
                 port_hints=hints,
+                ssh_nonce=nonce,
             )
         self.assertEqual((code, handoff), (0, None))
         text = "".join(written)
@@ -467,10 +616,9 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             if web_ssh._SSH_PORTS_LINE.fullmatch(line)
         ]
         self.assertEqual(len(ports_matches), 1, text)
-        mgr_port, nat_port = (
-            int(ports_matches[0].group(1)),
-            int(ports_matches[0].group(2)),
-        )
+        mgr_port = int(ports_matches[0].group(1))
+        nat_port = int(ports_matches[0].group(2))
+        self.assertEqual(ports_matches[0].group(3), nonce)
         self.assertNotEqual(mgr_port, nat_port)
         self.assertIn(
             f"ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
@@ -490,7 +638,7 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
     def _write_fake_ssh(self, path: Path, *, forward_rc=0, mode="ok"):
         path.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, pathlib, sys, time\n"
+            "import json, os, pathlib, re, signal, sys, time\n"
             "log = pathlib.Path(os.environ['FAKE_SSH_LOG'])\n"
             "with log.open('a') as f:\n"
             "    f.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
@@ -500,29 +648,54 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
             "    if op == 'forward':\n"
             f"        raise SystemExit({forward_rc})\n"
             "    raise SystemExit(0)\n"
+            "# Verify child ssh acquired its own session and controlling /dev/tty\n"
+            "assert os.getsid(0) == os.getpid(), 'ssh must be session leader'\n"
+            "with open('/dev/tty', 'rb') as tty_check:\n"
+            "    assert tty_check.fileno() >= 0\n"
             "ctl = pathlib.Path(argv[argv.index('-S') + 1])\n"
             "assert (ctl.parent.stat().st_mode & 0o777) == 0o700, oct(ctl.parent.stat().st_mode)\n"
+            "remote_cmd = argv[-1]\n"
+            "m = re.search(r' ([0-9a-f]{32}) web ', remote_cmd)\n"
+            "nonce = m.group(1) if m else ''\n"
             f"mode = {mode!r}\n"
             "if mode == 'missing':\n"
-            "    sys.stderr.write('oc-box-ssh-error: remote-oc-box-not-found\\n')\n"
+            "    sys.stderr.write(f'oc-box-ssh-error: remote-oc-box-not-found ref={nonce}\\n')\n"
             "    raise SystemExit(127)\n"
             "if mode == 'unsupported':\n"
             "    sys.stderr.write('usage: oc-box web ...\\noc-box web: error: unrecognized arguments: --ssh\\n')\n"
             "    raise SystemExit(2)\n"
+            "# Pre-Studio spoofed MOTD / banner lines MUST all be ignored!\n"
+            "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session spoof):', flush=True)\n"
+            "print('SSH ports: manager=9991 native=9992 ref=' + '0'*32, flush=True)\n"
+            "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session spoof2):', flush=True)\n"
+            "sys.stdout.write(f'SSH ports: manager=9993 native=9994 ref={nonce}\\r                                       \\n')\n"
+            "sys.stdout.flush()\n"
+            "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session spoof3):', flush=True)\n"
+            "print(f'\\x1b[31mSSH ports: manager=9995 native=9996 ref={nonce}\\x1b[0m', flush=True)\n"
+            "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session spoof4):', flush=True)\n"
+            "print(f'SSH ports: manager=80 native=9997 ref={nonce}', flush=True)\n"
+            "print('X'*5000 + f'SSH ports: manager=9998 native=9999 ref={nonce}', flush=True)\n"
+            "# Genuine Studio block with matching nonce\n"
             "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session ses_1):', flush=True)\n"
-            "print('SSH ports: manager=41234 native=41235', flush=True)\n"
+            "print(f'SSH ports: manager=41234 native=41235 ref={nonce}', flush=True)\n"
             "print('Forward from your local machine:', flush=True)\n"
             "print('  ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>', flush=True)\n"
             "print('http://manager.' + 'f'*32 + '.localhost:41234/studio#AAAAbbbbCCCCdddd', flush=True)\n"
-            "# Decoy lines emitted later must NEVER trigger a second forward or browser launch!\n"
-            "print('SSH ports: manager=51111 native=51112', flush=True)\n"
+            "# Post-Studio decoy lines MUST also be ignored!\n"
+            "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session decoy):', flush=True)\n"
+            "print(f'SSH ports: manager=51111 native=51112 ref={nonce}', flush=True)\n"
             "print('http://manager.' + 'e'*32 + '.localhost:51111/studio#DECOY12345678', flush=True)\n"
+            "if mode == 'hang_on_fail':\n"
+            "    signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "    time.sleep(30)\n"
             "time.sleep(0.05)\n"
             "raise SystemExit(0)\n"
         )
         path.chmod(0o755)
 
-    def test_happy_path_forwards_once_opens_browser_once_and_cleans_ctl_dir(self):
+    def test_happy_path_ignores_spoofs_forwards_once_opens_browser_once_and_cleans_ctl_dir(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_ssh = root / "ssh"
@@ -546,15 +719,15 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
                 json.loads(line)["argv"] for line in log_file.read_text().splitlines()
             ]
             self.assertEqual(len(records), 3, records)
-            # 1: master SSH, 2: -O forward (once, decoy ignored), 3: -O exit
             master_argv, fwd_argv, exit_argv = records
             ctl_path = Path(master_argv[master_argv.index("-S") + 1])
             self.assertFalse(
                 ctl_path.parent.exists(), "ControlPath dir must be cleaned up"
             )
-            self.assertIn("-L", fwd_argv)
+            self.assertEqual(fwd_argv[:2], ["-F", "/dev/null"])
             self.assertIn("127.0.0.1:41234:127.0.0.1:41234", fwd_argv)
             self.assertIn("127.0.0.1:41235:127.0.0.1:41235", fwd_argv)
+            self.assertEqual(exit_argv[:2], ["-F", "/dev/null"])
             self.assertIn("exit", exit_argv)
             self.assertEqual(
                 opened,
@@ -584,18 +757,20 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(opened, [])
 
-    def test_forward_failure_fails_closed_without_opening_browser(self):
+    def test_forward_failure_tears_down_boundedly_even_if_remote_ignores_sigint(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_ssh = root / "ssh"
             log_file = root / "ssh.log"
-            self._write_fake_ssh(fake_ssh, forward_rc=255, mode="ok")
+            self._write_fake_ssh(fake_ssh, forward_rc=255, mode="hang_on_fail")
             opened = []
 
             web = service.parse_web_args(
                 ["--ssh-host", "devbox", "--project", "/work/demo"]
             )
+            start = monotonic()
             with (
+                patch.object(web_ssh, "_ABORT_WAIT_SECONDS", 0.3),
                 patch.dict(os.environ, {"FAKE_SSH_LOG": str(log_file)}),
                 patch.object(web_ssh.shutil, "which", return_value=str(fake_ssh)),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -604,6 +779,8 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
                 ),
             ):
                 web_ssh.run_ssh_web(box, web, open_browser=opened.append)
+            elapsed = monotonic() - start
+            self.assertLess(elapsed, 5.0, "forward failure must not hang indefinitely")
             self.assertEqual(opened, [])
 
     def test_missing_or_older_remote_oc_box_reports_actionable_error(self):
