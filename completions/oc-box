@@ -32,7 +32,7 @@ _oc_box()
     local selectors='--project --workspace'
     local launch_logs='--journald --no-journald --log-dir --lifecycle-diagnostics --verbose'
     local preparation='--capture-preparation'
-    local standalone_create='--standalone --opencode-version --seed-config --no-start'
+    local standalone_create='--standalone --opencode-version --verify-runtime --seed-config --no-start'
     local create_launch='--distro --new --model --cpus --memory --pids-limit --device --podman-arg --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar --features-sidebar --no-features-sidebar --image-preview --no-image-preview --host-file-open --no-host-file-open --host-drop --no-host-drop --host-clipboard --no-host-clipboard --host-clipboard-symlinks --no-host-clipboard-symlinks'
     local launch='--distro --new --resume --import-session --model --cpus --memory --pids-limit --device --podman-arg --clear-devices --clear-podman-args --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar --features-sidebar --no-features-sidebar --image-preview --no-image-preview --host-file-open --no-host-file-open --host-drop --no-host-drop --host-clipboard --no-host-clipboard --host-clipboard-symlinks --no-host-clipboard-symlinks'
     local reset='--plan --recreate --swap --auto-pids-max --auto-cpus-max --auto-memory-max --auto-swap-max'
@@ -136,7 +136,7 @@ _oc_box()
     case $command in
         create) options="$help --project $standalone_create $create_launch $launch_logs $preparation" ;;
         start) options="$help $selectors $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
-        reset) options="$help $selectors ${launch/--import-session /} --opencode-version $launch_logs $preparation $reset" ;;
+        reset) options="$help $selectors ${launch/--import-session /} --opencode-version --verify-runtime --no-verify-runtime $launch_logs $preparation $reset" ;;
         sync) options="$help $selectors $launch_logs $preparation --persisted --repair-interrupted --cpus --memory --pids-limit" ;;
         stop) options="$help $selectors $launch_logs" ;;
         repair) options="$help $selectors --private-home" ;;

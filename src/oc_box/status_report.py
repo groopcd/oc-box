@@ -220,6 +220,15 @@ def collect_workspace(
         "distro": data["distro"],
         "standalone": data.get("standalone") is True,
         "opencode_version": data.get("opencode_version"),
+        "verify_runtime": data.get("standalone") is True
+        and data.get("verify_runtime") is True,
+        "runtime_digest": (
+            data.get("runtime_digest")
+            if data.get("standalone") is True
+            and data.get("verify_runtime") is True
+            and isinstance(data.get("runtime_digest"), str)
+            else None
+        ),
         "project": data["project"],
         "restore_incomplete": bool(data.get("restore_incomplete")),
         "container_project": data.get("container_project", data["project"]),
@@ -578,6 +587,14 @@ def print_report(report):
             print(
                 f"  Mode: standalone (OpenCode {item.get('opencode_version') or 'unknown'})"
             )
+            if item.get("verify_runtime"):
+                digest = item.get("runtime_digest")
+                status_text = (
+                    f"verified ({digest[:12]})"
+                    if isinstance(digest, str) and len(digest) >= 12
+                    else "enabled (pending first launch)"
+                )
+                print(f"  Runtime artifact verification: {status_text}")
         print(f"  Project: {item['project']} ({item['project_status']})")
         if item["container_project"] != item["project"]:
             print(f"  In-container project path: {item['container_project']}")

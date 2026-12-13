@@ -81,7 +81,13 @@ _OPTION_GROUPS = {
     "create-project": ("Project selection", ("project",)),
     "standalone": (
         "Workspace creation and standalone isolation",
-        ("standalone", "opencode_version", "seed_config", "no_start"),
+        (
+            "standalone",
+            "opencode_version",
+            "--verify-runtime",
+            "seed_config",
+            "no_start",
+        ),
     ),
     "session": ("Session and model", ("new", "resume", "import_session", "model")),
     "create-session": ("Initial session and model", ("new", "model")),
@@ -107,8 +113,8 @@ _OPTION_GROUPS = {
     ),
     "reset-limits": ("Fixed limits (stopped, no rebuild)", (*_RESOURCE_KEYS, "swap")),
     "reset-standalone": (
-        "Standalone version (stopped, no rebuild)",
-        ("opencode_version",),
+        "Standalone runtime (stopped, no rebuild)",
+        ("opencode_version", "verify_runtime"),
     ),
     "reset-creation": (
         "Creation settings (changes require --recreate)",

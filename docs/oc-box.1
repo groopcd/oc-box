@@ -8,7 +8,7 @@ oc\-box \- persistent rootless Podman environments for mainline OpenCode.
 .PP
 .nf
 .fam C
-oc\-box create [\-\-project PATH] [\-\-standalone] [\-\-opencode\-version VERSION] [\-\-seed\-config] [\-\-no\-start] [CREATE\-OPTIONS] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box create [\-\-project PATH] [\-\-standalone] [\-\-opencode\-version VERSION] [\-\-verify\-runtime] [\-\-seed\-config] [\-\-no\-start] [CREATE\-OPTIONS] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box [start] [\-\-project PATH | \-\-workspace ID] [START\-OPTIONS] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box stop [\-\-project PATH | \-\-workspace ID] [LIFECYCLE\-LOG\-OPTIONS]
 oc\-box sync [\-\-project PATH | \-\-workspace ID] [\-\-persisted | [\-\-cpus N] [\-\-memory SIZE] [\-\-pids\-limit N]] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
@@ -158,6 +158,8 @@ OpenCode is installed inside the container at the pinned canonical 1.x or 2.x re
 Conversations, OpenCode configuration, and provider authentication stay strictly inside the container's private home volume. Host OpenCode config and auth are not copied automatically, and conversation history is never mirrored to the host OpenCode database (so \fBsync\fR and \fB\-\-import\-session\fR do not apply, and the right\-sidebar live sync indicator reports \fBLocal only\fR).
 .IP "\(bu" 2
 Credential forwarding defaults to mode \fBnone\fR: no host environment tokens or vault entries are forwarded (only non\-secret \fBCOLORTERM\fR/\fBLANG\fR and container runtime settings pass through), and the host vault is not unlocked unless you explicitly change the policy later with \fBoc\-box credentials\fR\&.
+.IP "\(bu" 2
+Pass \fB\-\-verify\-runtime\fR with \fB\-\-standalone\fR on OpenCode 2.x to verify the installed container OpenCode ELF SHA\-256 against the official npm tarball (using stdlib HTTPS and \fB\-\-ignore\-scripts\fR, with zero host OpenCode required) and pin that digest in workspace metadata for offline tamper detection on subsequent launches and full restores. Toggle later on a stopped standalone workspace with \fBoc\-box reset \-\-verify\-runtime\fR / \fB\-\-no\-verify\-runtime\fR\&.
 .IP "\(bu" 2
 Pass \fB\-\-seed\-config\fR with \fB\-\-standalone\fR to make a one\-time initial copy of host \fB~/\:.config/\:opencode\fR into the private container home during creation; later launches do not re\-sync host configuration automatically.
 .IP "\(bu" 2
@@ -1214,6 +1216,16 @@ With \fBcreate \-\-standalone\fR, pin an exact canonical OpenCode 1.x or 2.x rel
 .fam C
 oc\-box create \-\-project ~/devel/demo \-\-standalone \-\-opencode\-version 2.5.1
 oc\-box reset \-\-project ~/devel/demo \-\-opencode\-version 2.5.1
+.fam T
+.fi
+.SS \-\-verify\-runtime, \-\-no\-verify\-runtime
+.PP
+With \fBcreate \-\-standalone\fR (OpenCode 2.x only), \fB\-\-verify\-runtime\fR verifies the container's installed OpenCode ELF binary SHA\-256 against the official \fB@opencode/\:cli\fR npm platform tarball (checking npm \fBdist.integrity\fR SHA\-512 over anonymous stdlib HTTPS, installing with \fB\-\-ignore\-scripts\fR, and materializing the verified ELF) without needing host OpenCode or host \fBnpm\fR\&. The verified SHA\-256 is pinned in workspace metadata so subsequent launches and full\-backup restores detect binary tampering offline. Use \fBoc\-box reset \-\-verify\-runtime\fR or \fB\-\-no\-verify\-runtime\fR on a **stopped standalone workspace** to enable or disable verification later. Refused on non\-standalone workspaces and OpenCode 1.x.
+.PP
+.nf
+.fam C
+oc\-box create \-\-project ~/devel/demo \-\-standalone \-\-opencode\-version 2.5.1 \-\-verify\-runtime
+oc\-box reset \-\-project ~/devel/demo \-\-no\-verify\-runtime
 .fam T
 .fi
 .SS \-\-seed\-config

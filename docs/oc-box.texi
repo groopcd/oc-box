@@ -44,7 +44,7 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 @chapter Synopsis
 
 @example
-oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
@@ -198,6 +198,8 @@ OpenCode is installed inside the container at the pinned canonical 1.x or 2.x re
 Conversations, OpenCode configuration, and provider authentication stay strictly inside the container's private home volume. Host OpenCode config and auth are not copied automatically, and conversation history is never mirrored to the host OpenCode database (so @code{sync} and @code{--import-session} do not apply, and the right-sidebar live sync indicator reports @code{Local only}).
 @item
 Credential forwarding defaults to mode @code{none}: no host environment tokens or vault entries are forwarded (only non-secret @code{COLORTERM}/@code{LANG} and container runtime settings pass through), and the host vault is not unlocked unless you explicitly change the policy later with @code{oc-box credentials}.
+@item
+Pass @code{--verify-runtime} with @code{--standalone} on OpenCode 2.x to verify the installed container OpenCode ELF SHA-256 against the official npm tarball (using stdlib HTTPS and @code{--ignore-scripts}, with zero host OpenCode required) and pin that digest in workspace metadata for offline tamper detection on subsequent launches and full restores. Toggle later on a stopped standalone workspace with @code{oc-box reset --verify-runtime} / @code{--no-verify-runtime}.
 @item
 Pass @code{--seed-config} with @code{--standalone} to make a one-time initial copy of host @code{~/.config/opencode} into the private container home during creation; later launches do not re-sync host configuration automatically.
 @item
@@ -1250,6 +1252,15 @@ With @code{create --standalone}, pin an exact canonical OpenCode 1.x or 2.x rele
 @example
 oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1
 oc-box reset --project ~/devel/demo --opencode-version 2.5.1
+@end example
+
+@section --verify-runtime, --no-verify-runtime
+
+With @code{create --standalone} (OpenCode 2.x only), @code{--verify-runtime} verifies the container's installed OpenCode ELF binary SHA-256 against the official @code{@@opencode/cli} npm platform tarball (checking npm @code{dist.integrity} SHA-512 over anonymous stdlib HTTPS, installing with @code{--ignore-scripts}, and materializing the verified ELF) without needing host OpenCode or host @code{npm}. The verified SHA-256 is pinned in workspace metadata so subsequent launches and full-backup restores detect binary tampering offline. Use @code{oc-box reset --verify-runtime} or @code{--no-verify-runtime} on a **stopped standalone workspace** to enable or disable verification later. Refused on non-standalone workspaces and OpenCode 1.x.
+
+@example
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --verify-runtime
+oc-box reset --project ~/devel/demo --no-verify-runtime
 @end example
 
 @section --seed-config

@@ -373,7 +373,7 @@ def fingerprint(prefix):
         return proof
 
 
-def platform_package(*, glibc_runtime=False):
+def platform_package(*, glibc_runtime=False, musl_runtime=False):
     machine = os.uname().machine
     platform = {"x86_64": "x64", "aarch64": "arm64"}.get(machine)
     if platform is None:
@@ -386,7 +386,7 @@ def platform_package(*, glibc_runtime=False):
             raise ValueError()
         if not re.search(rb"(^|\s)avx2(\s|$)", flags, re.IGNORECASE):
             variant = "-baseline"
-    if not glibc_runtime and not os.confstr("CS_GNU_LIBC_VERSION"):
+    if musl_runtime or (not glibc_runtime and not os.confstr("CS_GNU_LIBC_VERSION")):
         variant += "-musl"
     return "@opencode/cli-linux-" + platform + variant
 
@@ -673,12 +673,14 @@ def platform_payload(stream, package, version):
     return proof
 
 
-def official_digest(version):
+def official_digest(version, *, musl_runtime=False):
     if not _VERSION.fullmatch(version):
         raise ValueError()
-    # Guarded catalog workspaces are native Linux, on glibc distributions.
-    # Compare against what the destination installer should choose.
-    package = platform_package(glibc_runtime=True)
+    # Guarded catalog workspaces are native Linux on glibc distributions;
+    # standalone Alpine workspaces opt in to --musl explicitly.
+    package = platform_package(
+        glibc_runtime=not musl_runtime, musl_runtime=musl_runtime
+    )
     metadata = release_manifest("@opencode/cli", version)
     wrapper_commands(metadata, package, version)
     return payload_digest(package, version)
@@ -686,7 +688,10 @@ def official_digest(version):
 
 if __name__ == "__main__":
     try:
-        print(official_digest(sys.argv[1]), flush=True)
+        musl = len(sys.argv) == 3 and sys.argv[2] == "--musl"
+        if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and not musl):
+            raise ValueError()
+        print(official_digest(sys.argv[1], musl_runtime=musl), flush=True)
     except Exception:
         raise SystemExit(1) from None
 """

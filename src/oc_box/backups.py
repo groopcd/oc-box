@@ -648,6 +648,11 @@ def safe_config(data):
         result["opencode_version"] = data["opencode_version"]
     if data.get("standalone") is True:
         result["standalone"] = True
+        if data.get("verify_runtime") is True:
+            result["verify_runtime"] = True
+            digest = data.get("runtime_digest")
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                result["runtime_digest"] = digest
     if "swap" in data:
         result["swap"] = data["swap"]
     return result
@@ -1242,6 +1247,26 @@ def validate_manifest(box, value):
         raise BackupError(
             "Standalone backup manifest requires a valid canonical opencode_version."
         )
+    if "verify_runtime" in config:
+        if type(config["verify_runtime"]) is not bool:
+            raise BackupError(
+                "Invalid standalone runtime verification setting in backup."
+            )
+        if config["verify_runtime"] is True and (
+            config.get("standalone") is not True
+            or box.opencode_compat.major(config.get("opencode_version", "1.0.0")) != 2
+        ):
+            raise BackupError(
+                "Standalone runtime verification in backup requires standalone OpenCode 2.x."
+            )
+    if "runtime_digest" in config:
+        digest = config["runtime_digest"]
+        if (
+            config.get("verify_runtime") is not True
+            or type(digest) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise BackupError("Invalid standalone runtime digest in backup.")
     if (
         len(config["devices"]) > 128
         or len(config["podman_args"]) > 128
@@ -1958,6 +1983,14 @@ def _restore_workspace(
             data["opencode_version"] = config["opencode_version"]
         if config.get("standalone") is True:
             data["standalone"] = True
+            if config.get("verify_runtime") is True:
+                data["verify_runtime"] = True
+                # Keep pinned runtime_digest on full restore (offline verification);
+                # portable restore re-verifies for the restoring host's CPU/arch on first start.
+                if manifest["kind"] == "full" and isinstance(
+                    config.get("runtime_digest"), str
+                ):
+                    data["runtime_digest"] = config["runtime_digest"]
         if "swap" in config:
             data["swap"] = config["swap"]
         stage_attempted = False

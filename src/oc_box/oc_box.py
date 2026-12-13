@@ -3666,9 +3666,90 @@ def config_archive(
     return buffer.getvalue()
 
 
-def ensure_opencode_version(data, version):
-    """Use exactly the host release, including downgrades; never fall back."""
+def verify_standalone_official_digest(version, *, musl=False):
+    """Fetch and verify the official OpenCode 2.x ELF SHA-256 via stdlib HTTPS."""
+    version = validate_standalone_version(version)
+    if opencode_compat.major(version) != 2:
+        raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+    if __package__:
+        from . import native_preflight
+    else:
+        import native_preflight
+    error = (
+        f"Cannot verify official OpenCode {version} artifact from npm. "
+        "Check registry access or disable --verify-runtime."
+    )
+    try:
+        with loading_stage(
+            f"Verifying official OpenCode {version} artifact", stage="version"
+        ):
+            result = run(
+                [
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    native_preflight.ARTIFACT_SOURCE,
+                    version,
+                    *(("--musl",) if musl else ()),
+                ],
+                cwd="/",
+                env={"PATH": runtime_safeguard._HOST_PROBE_PATH, "LANG": "C.UTF-8"},
+                stdin=subprocess.DEVNULL,
+                timeout=120,
+                capture=True,
+                private=True,
+                check=False,
+            )
+    except (OSError, ValueError, BoxError):
+        raise BoxError(error) from None
+    digest = result.stdout.strip() if result.returncode == 0 else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BoxError(error)
+    return digest
+
+
+def _standalone_container_digest(data, *, materialize=None):
+    """Fingerprint or materialize /opt/oc-box/runtime inside a standalone container."""
+    if __package__:
+        from . import native_preflight
+    else:
+        import native_preflight
+    options = (
+        () if materialize is None else ("--materialize", materialize[0], materialize[1])
+    )
+    try:
+        result = podman(
+            "exec",
+            "--workdir",
+            "/",
+            data["container"],
+            *runtime_safeguard.SYSTEM_HELPER,
+            "-c",
+            native_preflight.FINGERPRINT_SOURCE,
+            runtime_safeguard.PREFIX,
+            *options,
+            capture=True,
+            private=True,
+            check=False,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    except (BoxError, OSError, UnicodeError, ValueError):
+        return None
+    digest = result.stdout.strip()
+    return (
+        digest
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", digest)
+        else None
+    )
+
+
+def ensure_opencode_version(data, version, *, path=None):
+    """Use exactly the pinned/host release; verify artifact SHA-256 when enabled."""
     guarded = runtime_safeguard.current()
+    verified_standalone = (
+        not guarded and is_standalone(data) and data.get("verify_runtime") is True
+    )
+    expected_digest = None
     if guarded:
         digest = runtime_safeguard.container_digest(sys.modules[__name__], data)
         install = digest != guarded.record.digest
@@ -3690,6 +3771,29 @@ def ensure_opencode_version(data, version):
                 "The installed OpenCode artifact changed in a guarded workspace; "
                 "no replacement runtime was started."
             )
+    elif verified_standalone:
+        if opencode_compat.major(version) != 2:
+            raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+        pinned_digest = data.get("runtime_digest")
+        has_pinned = (
+            isinstance(pinned_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", pinned_digest) is not None
+            and data.get("opencode_version") == version
+        )
+        expected_digest = (
+            pinned_digest
+            if has_pinned
+            else verify_standalone_official_digest(
+                version, musl=(data.get("distro") == "alpine")
+            )
+        )
+        observed = _standalone_container_digest(data)
+        install = observed != expected_digest
+        if install and has_pinned and observed is not None:
+            raise BoxError(
+                "The installed standalone OpenCode binary did not match its pinned SHA-256 digest; "
+                "refusing to launch. Run 'oc-box reset --recreate' to rebuild cleanly."
+            )
     else:
         current = run(
             exec_command(data, [CONTAINER_OPENCODE, "--version"]),
@@ -3703,6 +3807,36 @@ def ensure_opencode_version(data, version):
     if install:
         if guarded:
             runtime_safeguard.install_container(sys.modules[__name__], data)
+        elif verified_standalone:
+            run(
+                exec_command(
+                    data,
+                    [
+                        "npm",
+                        "install",
+                        "--global",
+                        "--force",
+                        "--ignore-scripts",
+                        "--prefix",
+                        "/opt/oc-box/runtime",
+                        "--no-audit",
+                        "--no-fund",
+                        f"@opencode/cli@{version}",
+                    ],
+                ),
+                timeout=600,
+                preparation="native-cli-install",
+                detail_step="npm-cli-install",
+            )
+            materialized = _standalone_container_digest(
+                data, materialize=(version, expected_digest)
+            )
+            verified = _standalone_container_digest(data)
+            if materialized != expected_digest or verified != expected_digest:
+                raise BoxError(
+                    f"Installed standalone OpenCode {version} failed SHA-256 artifact verification; "
+                    "refusing to launch."
+                )
         else:
             run(
                 exec_command(
@@ -3723,7 +3857,12 @@ def ensure_opencode_version(data, version):
                 preparation="native-cli-install",
                 detail_step="npm-cli-install",
             )
-    if install or guarded:
+    if verified_standalone and expected_digest is not None:
+        if data.get("runtime_digest") != expected_digest:
+            data["runtime_digest"] = expected_digest
+            if path is not None:
+                atomic_json(path, data, durable=True)
+    if install or guarded or verified_standalone:
         installed = run(
             exec_command(data, [CONTAINER_OPENCODE, "--version"]),
             capture=True,
@@ -3791,7 +3930,7 @@ def prepare_runtime(
     )
     # Install the exact upstream version (pinned standalone or host-matched).
     # Node/npm/uv are also used by the user's ordinary MCP/LSP setup.
-    ensure_opencode_version(data, version)
+    ensure_opencode_version(data, version, path=path)
     v2 = opencode_compat.major(version) == 2
     if v2:
         # Seed the V2-only database from a consistent SQLite snapshot once.
@@ -8215,6 +8354,22 @@ def parser():
         action="store_true",
         help="with create, initialize the workspace and container without launching OpenCode",
     )
+    verify_rt_choice = result.add_mutually_exclusive_group()
+    verify_rt_choice.add_argument(
+        "--verify-runtime",
+        dest="verify_runtime",
+        action="store_const",
+        const=True,
+        default=None,
+        help="with create --standalone or reset on standalone V2, verify the installed OpenCode ELF SHA-256 against the official npm tarball and pin it",
+    )
+    verify_rt_choice.add_argument(
+        "--no-verify-runtime",
+        dest="verify_runtime",
+        action="store_const",
+        const=False,
+        help="with reset on standalone V2, disable standalone OpenCode runtime SHA-256 verification",
+    )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
         "--new",
@@ -9338,12 +9493,23 @@ def _validate_standalone_options(args):
     seed_config = bool(getattr(args, "seed_config", False))
     no_start = bool(getattr(args, "no_start", False))
     opencode_version = getattr(args, "opencode_version", None)
+    verify_runtime = getattr(args, "verify_runtime", None)
     if (standalone or seed_config or no_start) and args.command != "create":
         raise BoxError(
             "--standalone, --seed-config, and --no-start apply only to 'oc-box create'."
         )
     if seed_config and not standalone:
         raise BoxError("--seed-config applies only to 'oc-box create --standalone'.")
+    if verify_runtime is not None:
+        if args.command == "create":
+            if not standalone or verify_runtime is False:
+                raise BoxError(
+                    "--verify-runtime applies only to 'oc-box create --standalone' (use --no-verify-runtime with 'oc-box reset')."
+                )
+        elif args.command != "reset":
+            raise BoxError(
+                "--verify-runtime/--no-verify-runtime apply only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
+            )
     if opencode_version is not None:
         if args.command == "create":
             if not standalone:
@@ -9355,6 +9521,8 @@ def _validate_standalone_options(args):
                 "--opencode-version applies only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
             )
         args.opencode_version = validate_standalone_version(opencode_version)
+        if verify_runtime is True and opencode_compat.major(args.opencode_version) != 2:
+            raise BoxError("--verify-runtime requires native OpenCode 2.x.")
     if args.command != "create":
         return
     if any(
@@ -10354,6 +10522,11 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
 
             path, data = create_workspace(project, chosen_distro, extra=_slot_extra)
         elif creating_standalone:
+            if (
+                getattr(args, "verify_runtime", None) is True
+                and opencode_compat.major(version) != 2
+            ):
+                raise BoxError("--verify-runtime requires native OpenCode 2.x.")
             path, data = create_workspace(
                 project,
                 chosen_distro,
@@ -10361,6 +10534,11 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     "standalone": True,
                     "opencode_version": version,
                     "credentials": {"mode": "none", "env": [], "vault": []},
+                    **(
+                        {"verify_runtime": True}
+                        if getattr(args, "verify_runtime", None) is True
+                        else {}
+                    ),
                 },
             )
         else:

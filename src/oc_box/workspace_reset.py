@@ -58,6 +58,7 @@ def legacy(args):
     return not (
         args.reset_recreate
         or getattr(args, "opencode_version", None) is not None
+        or getattr(args, "verify_runtime", None) is not None
         or any(getattr(args, name) for name in (*_NATIVE_SWITCHES, *_CREATION_OPTIONS))
         or any(
             getattr(args, name) is not None
@@ -191,6 +192,26 @@ def request(box, args, data):
                 "--opencode-version applies only to standalone workspaces; ordinary workspaces always match the host OpenCode version."
             )
         opencode_version = box.validate_standalone_version(opencode_version)
+    verify_runtime = getattr(args, "verify_runtime", None)
+    if verify_runtime is not None:
+        if not box.is_standalone(data):
+            raise box.BoxError(
+                "--verify-runtime/--no-verify-runtime apply only to standalone workspaces."
+            )
+        target_ver = opencode_version or data.get("opencode_version", "1.0.0")
+        if verify_runtime is True and box.opencode_compat.major(target_ver) != 2:
+            raise box.BoxError("--verify-runtime requires native OpenCode 2.x.")
+    if (
+        opencode_version is not None
+        and box.opencode_compat.major(opencode_version) != 2
+        and (
+            verify_runtime is True
+            or (verify_runtime is None and data.get("verify_runtime") is True)
+        )
+    ):
+        raise box.BoxError(
+            "Pass --no-verify-runtime before switching a standalone workspace to OpenCode 1.x."
+        )
     native = any(getattr(args, name) for name in _NATIVE_SWITCHES) or any(
         getattr(args, name) is not None for name in _NATIVE_VALUES
     )
@@ -205,18 +226,19 @@ def request(box, args, data):
             preferences,
             native,
             opencode_version is not None,
+            verify_runtime is not None,
         )
     ):
         raise box.BoxError(
             "Save automatic resource ceilings separately from other reset changes."
         )
     if (
-        opencode_version is not None
+        (opencode_version is not None or verify_runtime is not None)
         and not explicit
         and any((structural, limits, preferences, native))
     ):
         raise box.BoxError(
-            "Change a standalone workspace's --opencode-version separately from other reset options, or pass --recreate."
+            "Change standalone --opencode-version/--verify-runtime separately from other reset options, or pass --recreate."
         )
     if settings and not explicit:
         mode = "recreate-required"
@@ -226,12 +248,25 @@ def request(box, args, data):
             "opencode_version"
         ):
             settings = {**settings, "opencode_version": opencode_version}
-    elif opencode_version is not None:
-        if opencode_version == data.get("opencode_version"):
+        if verify_runtime is not None and verify_runtime != bool(
+            data.get("verify_runtime") is True
+        ):
+            settings = {**settings, "verify_runtime": verify_runtime}
+    elif opencode_version is not None or verify_runtime is not None:
+        standalone_updates = {}
+        if opencode_version is not None and opencode_version != data.get(
+            "opencode_version"
+        ):
+            standalone_updates["opencode_version"] = opencode_version
+        if verify_runtime is not None and verify_runtime != bool(
+            data.get("verify_runtime") is True
+        ):
+            standalone_updates["verify_runtime"] = verify_runtime
+        if not standalone_updates:
             mode = "unchanged"
         else:
             mode = "opencode-version"
-            settings = {"opencode_version": opencode_version}
+            settings = standalone_updates
     elif limits and (native or preferences):
         raise box.BoxError(
             "Apply fixed resource limits separately from client or preference options."
@@ -276,6 +311,16 @@ def settings_for_recreation(data, request, distros):
     # Reset rebuilds the catalog OS, including for a full restore. Keep
     # restored internal paths for the preserved home and native history.
     desired = {**data, **request.settings, **_saved_values(request.limits)}
+    if desired.get("standalone") is True:
+        if desired.get("verify_runtime") is False:
+            desired.pop("verify_runtime", None)
+            desired.pop("runtime_digest", None)
+        elif (
+            "opencode_version" in request.settings
+            or "distro" in request.settings
+            or "verify_runtime" in request.settings
+        ):
+            desired.pop("runtime_digest", None)
     desired.update(image=distros[desired["distro"]][0], ready=False)
     return desired
 
@@ -528,11 +573,19 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
 
 def apply_opencode_version(box, path, data, request):
     if not box.is_standalone(data):
-        raise box.BoxError("--opencode-version applies only to standalone workspaces.")
+        raise box.BoxError(
+            "--opencode-version/--verify-runtime apply only to standalone workspaces."
+        )
     target = request.settings.get("opencode_version")
-    if not isinstance(target, str):
-        raise box.BoxError("Missing target OpenCode version.")
-    target = box.validate_standalone_version(target)
+    verify_runtime = request.settings.get("verify_runtime")
+    if target is None and verify_runtime is None:
+        raise box.BoxError("Missing target standalone runtime change.")
+    if target is not None:
+        if not isinstance(target, str):
+            raise box.BoxError("Missing target OpenCode version.")
+        target = box.validate_standalone_version(target)
+    if verify_runtime is not None and type(verify_runtime) is not bool:
+        raise box.BoxError("Invalid standalone runtime verification value.")
     info = box.inspect_owned(data)
     if info is not None:
         state = info.get("State") if isinstance(info, dict) else None
@@ -544,14 +597,34 @@ def apply_opencode_version(box, path, data, request):
             or status not in ("created", "configured", "exited", "stopped")
         ):
             raise box.BoxError(
-                "The workspace container must be stopped before changing --opencode-version. "
+                "The workspace container must be stopped before changing standalone runtime settings. "
                 f"Exit its launcher or run 'oc-box stop --workspace {data['id']}' first."
             )
-    updated = {**data, "opencode_version": target}
+    updated = dict(data)
+    if target is not None:
+        updated["opencode_version"] = target
+        updated.pop("runtime_digest", None)
+    if verify_runtime is True:
+        if box.opencode_compat.major(updated.get("opencode_version", "1.0.0")) != 2:
+            raise box.BoxError("--verify-runtime requires native OpenCode 2.x.")
+        updated["verify_runtime"] = True
+        updated.pop("runtime_digest", None)
+    elif verify_runtime is False:
+        updated.pop("verify_runtime", None)
+        updated.pop("runtime_digest", None)
     box.atomic_json(path, updated, durable=True)
+    parts = []
+    if target is not None:
+        parts.append(f"OpenCode version={target}")
+    if verify_runtime is not None:
+        parts.append(
+            "runtime artifact verification="
+            + ("enabled" if verify_runtime else "disabled")
+        )
     print(
-        f"Updated standalone workspace OpenCode version to {target}. "
-        "The next launch will install and activate it inside the container."
+        "Updated standalone workspace settings ("
+        + ", ".join(parts)
+        + "). The next launch will apply and verify them inside the container."
     )
     return 0
 

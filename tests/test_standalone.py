@@ -831,6 +831,227 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             self.assertIn("marker missing (standalone)", stdout_buf.getvalue())
             self.assertIn("oc-box repair --workspace", stderr_buf.getvalue())
 
+    def test_verify_runtime_artifact_checks_pinning_tamper_refusal_reset_and_backups(
+        self,
+    ):
+        from oc_box import status_report
+
+        digest_a = "a" * 64
+        digest_b = "b" * 64
+
+        # CLI validation: --verify-runtime refused on start, non-standalone create, or V1.
+        for bad_argv in (
+            ["start", "--verify-runtime"],
+            ["create", "--verify-runtime"],
+            ["create", "--standalone", "--no-verify-runtime"],
+            [
+                "create",
+                "--standalone",
+                "--opencode-version",
+                "1.19.5",
+                "--verify-runtime",
+            ],
+        ):
+            with self.subTest(argv=bad_argv):
+                with self.assertRaises(box.BoxError):
+                    box.main(bad_argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, project, path, data = self._make_workspace(tmp, standalone=True)
+            data["verify_runtime"] = True
+            box.atomic_json(path, data)
+
+            # First install fetches official digest, runs npm --ignore-scripts + materialize, pins runtime_digest!
+            run_calls = []
+
+            def fake_run(argv, **_kw):
+                run_calls.append(list(argv))
+                if isinstance(argv, list) and "--version" in argv:
+                    return MagicMock(returncode=0, stdout="2.5.1\n", stderr="")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.object(
+                    box, "verify_standalone_official_digest", return_value=digest_a
+                ) as official_mock,
+                patch.object(
+                    box,
+                    "_standalone_container_digest",
+                    side_effect=[None, digest_a, digest_a],
+                ) as fp_mock,
+                patch.object(box, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                box.ensure_opencode_version(data, "2.5.1", path=path)
+            official_mock.assert_called_once_with("2.5.1", musl=False)
+            self.assertEqual(fp_mock.call_count, 3)
+            self.assertTrue(
+                any("--ignore-scripts" in cmd for cmd in run_calls), run_calls
+            )
+            self.assertEqual(data["runtime_digest"], digest_a)
+            self.assertEqual(box.read_json(path)["runtime_digest"], digest_a)
+
+            # Subsequent warm launch verifies locally offline (no npm registry call)!
+            with (
+                patch.object(
+                    box,
+                    "verify_standalone_official_digest",
+                    side_effect=AssertionError(
+                        "should verify offline via pinned digest"
+                    ),
+                ),
+                patch.object(
+                    box, "_standalone_container_digest", return_value=digest_a
+                ),
+                patch.object(box, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                box.ensure_opencode_version(data, "2.5.1", path=path)
+
+            # Tampered container binary (observed != pinned runtime_digest) FAILS CLOSED!
+            with (
+                patch.object(
+                    box,
+                    "verify_standalone_official_digest",
+                    side_effect=AssertionError("must fail closed before network"),
+                ),
+                patch.object(
+                    box, "_standalone_container_digest", return_value=digest_b
+                ),
+                patch.object(
+                    box,
+                    "run",
+                    side_effect=AssertionError("must not run tampered binary"),
+                ),
+            ):
+                with self.assertRaisesRegex(box.BoxError, "pinned SHA-256"):
+                    box.ensure_opencode_version(data, "2.5.1", path=path)
+
+            # Alpine standalone passes musl=True to verify_standalone_official_digest!
+            alpine_data = {
+                **data,
+                "distro": "alpine",
+            }
+            alpine_data.pop("runtime_digest", None)
+            with (
+                patch.object(
+                    box, "verify_standalone_official_digest", return_value=digest_b
+                ) as musl_mock,
+                patch.object(
+                    box, "_standalone_container_digest", return_value=digest_b
+                ),
+                patch.object(box, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                box.ensure_opencode_version(alpine_data, "2.5.1")
+            musl_mock.assert_called_once_with("2.5.1", musl=True)
+
+            # Reset --opencode-version clears stale runtime_digest; reset --no-verify-runtime disables both.
+            req_ver = workspace_reset.request(
+                box,
+                box.parser().parse_args(["reset", "--opencode-version", "2.4.1"]),
+                data,
+            )
+            with (
+                patch.object(
+                    box,
+                    "inspect_owned",
+                    return_value={
+                        "State": {"Running": False, "Paused": False, "Status": "exited"}
+                    },
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                workspace_reset.apply_opencode_version(box, path, data, req_ver)
+            saved_after_ver = box.read_json(path)
+            self.assertEqual(saved_after_ver["opencode_version"], "2.4.1")
+            self.assertTrue(saved_after_ver["verify_runtime"])
+            self.assertNotIn("runtime_digest", saved_after_ver)
+
+            # Switching to 1.x while verify_runtime=True requires --no-verify-runtime.
+            with self.assertRaisesRegex(box.BoxError, "--no-verify-runtime"):
+                workspace_reset.request(
+                    box,
+                    box.parser().parse_args(["reset", "--opencode-version", "1.19.5"]),
+                    saved_after_ver,
+                )
+
+            req_off = workspace_reset.request(
+                box,
+                box.parser().parse_args(["reset", "--no-verify-runtime"]),
+                saved_after_ver,
+            )
+            with (
+                patch.object(
+                    box,
+                    "inspect_owned",
+                    return_value={
+                        "State": {"Running": False, "Paused": False, "Status": "exited"}
+                    },
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                workspace_reset.apply_opencode_version(
+                    box, path, saved_after_ver, req_off
+                )
+            saved_off = box.read_json(path)
+            self.assertNotIn("verify_runtime", saved_off)
+            self.assertNotIn("runtime_digest", saved_off)
+
+            # Backup safe_config / validate_manifest / status_report preserve verify_runtime + runtime_digest.
+            cfg = backups.safe_config(data)
+            self.assertTrue(cfg["verify_runtime"])
+            self.assertEqual(cfg["runtime_digest"], digest_a)
+            manifest = {
+                "version": 1,
+                "kind": "full",
+                "created_at": "2026-12-13T00:00:00Z",
+                "architecture": "x86_64",
+                "source_workspace_id": data["id"],
+                "project": data["project"],
+                "container_project": data["project"],
+                "configuration": cfg,
+                "sessions": {"sessions": [], "last": None},
+                "image_id": "sha256:" + "1" * 64,
+                "expanded_byte_limit": 1024 * 1024,
+                "components": [
+                    "project.age",
+                    "home.age",
+                    "registry.age",
+                    "image.age",
+                    "manifest.age",
+                ],
+            }
+            backups.validate_manifest(box, manifest)
+            with self.assertRaises(backups.BackupError):
+                backups.validate_manifest(
+                    box,
+                    {
+                        **manifest,
+                        "configuration": {**cfg, "runtime_digest": "not-a-sha"},
+                    },
+                )
+
+            rep = status_report.collect_workspace(
+                path,
+                data,
+                podman=lambda *_a, **_kw: MagicMock(returncode=1, stdout="", stderr=""),
+                session_state=lambda _p: {"sessions": [], "last": None},
+                now=1700000001,
+                include_storage=False,
+            )
+            self.assertTrue(rep["verify_runtime"])
+            self.assertEqual(rep["runtime_digest"], digest_a)
+            s_out = io.StringIO()
+            with contextlib.redirect_stdout(s_out):
+                status_report.print_report(
+                    {"sampled_at": "2026-12-13T00:00:00Z", "workspaces": [rep]}
+                )
+            self.assertIn(
+                f"Runtime artifact verification: verified ({digest_a[:12]})",
+                s_out.getvalue(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
