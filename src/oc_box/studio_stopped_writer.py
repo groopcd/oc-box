@@ -16,7 +16,7 @@ import signal
 import stat
 import subprocess
 from threading import active_count, current_thread, main_thread
-from time import monotonic
+from time import monotonic, sleep
 
 if __package__:
     from . import history_overlap_writer as child_io
@@ -307,6 +307,44 @@ class Writer:
         _require(not errors)
         return code, output, restore._native_limits(code, output)
 
+    def _wait_exec(self, native, deadline):
+        # Linux closes O_CLOEXEC errpipe and wakes vfork() inside execve()
+        # before load_elf_binary() finishes swapping mm/exe_file and running
+        # create_elf_tables() (which populates /proc/<pid>/cmdline and environ).
+        # Wait briefly only while the still-alive direct child is visibly in
+        # that in-flight execve() transition; _child_current() still performs
+        # the full strict identity check immediately afterward.
+        child = self._child
+        proc = f"/proc/{child.pid}"
+        settle_until = min(deadline, monotonic() + 5.0)
+        with ExitStack() as stack:
+            parent_exe = prepared._open(stack, "/proc/self/exe", guest._PROC)
+            while True:
+                _left(deadline)
+                _require(os.waitid(os.P_PIDFD, self._pidfd, guest._PEEK) is None)
+                with ExitStack() as probe:
+                    try:
+                        current_exe = prepared._open(probe, proc + "/exe", guest._PROC)
+                    except FileNotFoundError:
+                        # Transient NULL mm->exe_file during exec_mmap(); a
+                        # zombie child fails the waitid check immediately.
+                        _require(
+                            os.waitid(os.P_PIDFD, self._pidfd, guest._PEEK) is None
+                        )
+                        settling = True
+                    else:
+                        if guest._same_fd(current_exe, native):
+                            settling = not prepared._read_proc(
+                                child.pid, "cmdline"
+                            ) or not prepared._read_proc(child.pid, "environ")
+                        elif guest._same_fd(current_exe, parent_exe):
+                            settling = True
+                        else:
+                            return
+                if not settling or monotonic() >= settle_until:
+                    return
+                sleep(min(0.002, max(0.0, settle_until - monotonic())))
+
     def _child_current(self, native, pins, env, deadline):
         _left(deadline)
         child = self._child
@@ -462,6 +500,7 @@ class Writer:
                 with admit_spawn(pins, request.fresh_ids, deadline) as admitted:
                     _require(admitted is pins)
                     self._start("--stdio", native, pins, writer_env, deadline)
+                self._wait_exec(native, deadline)
                 self._child_current(native, pins, writer_env, deadline)
                 _require(
                     gate(

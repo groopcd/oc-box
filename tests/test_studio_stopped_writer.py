@@ -341,6 +341,56 @@ class StoppedWriterTests(unittest.TestCase):
         )
         self.assertEqual((self.cwd / "received").read_bytes(), b"")
 
+    def test_in_flight_execve_proc_visibility_settles_before_dispatch_only(self):
+        real_read_proc = carrier.prepared._read_proc
+        transient = {"cmdline": 1, "environ": 1}
+
+        def pre_dispatch_transient(pid, name):
+            if transient.get(name, 0) > 0:
+                transient[name] -= 1
+                return b""
+            return real_read_proc(pid, name)
+
+        with patch.object(
+            carrier.prepared, "_read_proc", side_effect=pre_dispatch_transient
+        ):
+            result = self.run_writer()
+        self.assertEqual(
+            result,
+            carrier.Observation(
+                restore.NativeAcknowledgment.ACCEPTED, True, True, True, False
+            ),
+        )
+        self.assertEqual(transient, {"cmdline": 0, "environ": 0})
+
+        # Post-DISPATCH _child_current must never retry an empty/changed /proc view.
+        self.writer = carrier.Writer()
+        self.calls.clear()
+        dispatched = False
+
+        def mark_dispatched(phase):
+            nonlocal dispatched
+            if phase is carrier.Phase.DISPATCH:
+                dispatched = True
+
+        def post_dispatch_empty(pid, name):
+            if dispatched and name == "cmdline":
+                return b""
+            return real_read_proc(pid, name)
+
+        with patch.object(
+            carrier.prepared, "_read_proc", side_effect=post_dispatch_empty
+        ):
+            refused = self.run_writer(on_gate=mark_dispatched)
+        self.assertEqual(self.calls[-1], carrier.Phase.DISPATCH)
+        self.assertEqual(
+            refused,
+            carrier.Observation(
+                restore.NativeAcknowledgment.UNCONFIRMED, True, False, True, False
+            ),
+        )
+        self.assertEqual((self.cwd / "received").read_bytes(), b"")
+
     def test_exact_reap_does_not_infer_an_acknowledgment(self):
         for mode, acknowledgment in (
             ("stderr", restore.NativeAcknowledgment.UNCONFIRMED),

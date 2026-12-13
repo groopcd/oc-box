@@ -455,13 +455,23 @@ class AgeEnvelopeTests(unittest.TestCase):
         try:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                if select.select([master], [], [], 0.1)[0]:
+                prompt_ready = step < len(prompts) and prompts[step] in seen[offset:]
+                if select.select([master], [], [], 0.01 if prompt_ready else 0.1)[0]:
                     seen.extend(os.read(master, 65536))
-                if step < len(prompts) and prompts[step] in seen[offset:]:
+                # age prints "Enter passphrase: " before term.ReadPassword
+                # clears termios.ECHO via TCSETS; wait until ECHO is disabled
+                # before typing so automated PTY input does not outrun tcsetattr.
+                if (
+                    step < len(prompts)
+                    and prompts[step] in seen[offset:]
+                    and not (termios.tcgetattr(slave)[3] & termios.ECHO)
+                ):
                     os.write(master, phrase + b"\n")
                     offset = len(seen)
                     step += 1
                 if process.poll() is not None:
+                    while select.select([master], [], [], 0)[0]:
+                        seen.extend(os.read(master, 65536))
                     break
             self.assertIsNotNone(process.poll(), bytes(seen))
             self.assertEqual(process.returncode, 0, bytes(seen))
