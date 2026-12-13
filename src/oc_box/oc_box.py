@@ -4337,7 +4337,9 @@ def _export_digest_entry(data, ident, host_id, checkpoint, export_sha256, target
     }
 
 
-def _eligible_export_digest(data, state, ident, archives, *, allow_background=False):
+def _eligible_export_digest(
+    data, state, ident, archives, *, allow_background=False, verified_archives=None
+):
     if (
         history_reader.current() is not None
         or _GUARDED_PURGE_HISTORY.get() is not None
@@ -4362,6 +4364,13 @@ def _eligible_export_digest(data, state, ident, archives, *, allow_background=Fa
     ):
         return None
     target = archives / (host_id + ".json")
+    if verified_archives is not None and ident in verified_archives:
+        if verified_archives[ident] is not True:
+            return None
+        db_hashes = state.get("db_hashes")
+        db_entry = db_hashes.get(ident) if isinstance(db_hashes, dict) else None
+        if isinstance(db_entry, dict) and db_entry.get("size") == entry["size"]:
+            return entry["sha256"]
     if not _archive_matches_checkpoint(target, checkpoint, entry["size"]):
         return None
     return entry["sha256"]
@@ -5509,6 +5518,8 @@ def _sync_sessions(path, data, started, source_mode, counts):
     digests_seeded = False
     db_snapshot = None
     db_ineligible = frozenset()
+    db_fastpath_hits = 0
+    db_fastpath_reason = None
     verified_archives = {}
     if use_db_hash_fastpath and state.get("sessions"):
         candidates = {}
@@ -5541,33 +5552,57 @@ def _sync_sessions(path, data, started, source_mode, counts):
                         "ineligible": inelig,
                     },
                     inelig,
+                    None,
                 )
-            return None, frozenset()
+            if __package__:
+                from . import live_history_sync
+            else:
+                import live_history_sync
+            reason = (
+                raw_snapshot.get("reason") if isinstance(raw_snapshot, dict) else None
+            )
+            if (
+                not isinstance(reason, str)
+                or reason not in live_history_sync.DB_HASH_UNAVAILABLE_REASONS
+            ):
+                reason = "unavailable"
+            return None, frozenset(), reason
 
         def _call_db_hashes():
             if __package__:
                 from . import live_history_sync
             else:
                 import live_history_sync
-            try:
-                raw_snapshot = worker.db_session_hashes(timeout=60.0)
-            except live_history_sync.LiveWorkerError as exc:
-                text = (
-                    opencode_v2_io.HISTORY_TRANSPORT
-                    if exc.category == "transport"
-                    else "OpenCode 2.x history worker timed out."
-                    if exc.category == "timeout"
-                    else "OpenCode 2.x history worker failed."
-                )
-                error = BoxError(text)
-                if exc.category in ("timeout", "transport"):
-                    error.history_source_read_failed = True
-                if exc.history_source_cleanup_failed:
-                    error.history_source_cleanup_failed = True
-                raise error from None
-            if getattr(worker, "_failed", False) is True:
-                raise BoxError("OpenCode 2.x history worker failed.")
-            return raw_snapshot
+            for attempt in range(2):
+                try:
+                    raw_snapshot = worker.db_session_hashes(timeout=60.0)
+                except live_history_sync.LiveWorkerError as exc:
+                    text = (
+                        opencode_v2_io.HISTORY_TRANSPORT
+                        if exc.category == "transport"
+                        else "OpenCode 2.x history worker timed out."
+                        if exc.category == "timeout"
+                        else "OpenCode 2.x history worker failed."
+                    )
+                    error = BoxError(text)
+                    if exc.category in ("timeout", "transport"):
+                        error.history_source_read_failed = True
+                    if exc.history_source_cleanup_failed:
+                        error.history_source_cleanup_failed = True
+                    raise error from None
+                if getattr(worker, "_failed", False) is True:
+                    raise BoxError("OpenCode 2.x history worker failed.")
+                if (
+                    attempt == 0
+                    and isinstance(raw_snapshot, dict)
+                    and raw_snapshot.get("ok") is True
+                    and raw_snapshot.get("available") is False
+                    and raw_snapshot.get("reason")
+                    in ("pre-mid-mismatch", "mid-post-mismatch")
+                ):
+                    time.sleep(0.2)
+                    continue
+                return raw_snapshot
 
         if candidates:
             import concurrent.futures
@@ -5583,7 +5618,9 @@ def _sync_sessions(path, data, started, source_mode, counts):
                     for sid, cand in candidates.items()
                 }
                 raw_snapshot = _call_db_hashes()
-                db_snapshot, db_ineligible = _parse_db_snapshot(raw_snapshot)
+                db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
+                    raw_snapshot
+                )
                 for sid, fut in futures.items():
                     try:
                         verified_archives[sid] = bool(fut.result())
@@ -5591,7 +5628,9 @@ def _sync_sessions(path, data, started, source_mode, counts):
                         verified_archives[sid] = False
         else:
             raw_snapshot = _call_db_hashes()
-            db_snapshot, db_ineligible = _parse_db_snapshot(raw_snapshot)
+            db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
+                raw_snapshot
+            )
         if detailed and db_phase is not None:
             source_seconds += time.monotonic() - db_phase
 
@@ -5647,6 +5686,7 @@ def _sync_sessions(path, data, started, source_mode, counts):
             force_full=force_full,
             verified_archives=verified_archives,
         ):
+            db_fastpath_hits += 1
             counts["unchanged"] += 1
             continue
         phase = time.monotonic() if detailed else None
@@ -5654,7 +5694,9 @@ def _sync_sessions(path, data, started, source_mode, counts):
             report.phase = "source export"
         digest_out = {} if use_digest_fastpath else None
         if_not_match = (
-            _eligible_export_digest(data, state, ident, archives)
+            _eligible_export_digest(
+                data, state, ident, archives, verified_archives=verified_archives
+            )
             if use_digest_fastpath
             else None
         )
@@ -5935,11 +5977,25 @@ def _sync_sessions(path, data, started, source_mode, counts):
     if digests_seeded and not audited and guarded_purge is None:
         atomic_json(session_file(path), state)
     if detailed:
+        if source_mode == "private-endpoint":
+            if not use_db_hash_fastpath:
+                db_fastpath_field = ", db_fastpath=off"
+            elif db_snapshot is not None:
+                db_fastpath_field = f", db_fastpath={db_fastpath_hits}"
+            elif not state.get("sessions"):
+                db_fastpath_field = ", db_fastpath=0"
+            else:
+                db_fastpath_field = (
+                    f", db_fastpath=0({db_fastpath_reason or 'unavailable'})"
+                )
+        else:
+            db_fastpath_field = ""
         startup_output.line(
             f"oc-box: History sync summary: source={source_mode}, "
             f"sessions={counts['sessions']}, exported={counts['exported']}, "
             f"unchanged={counts['unchanged']}, updated={counts['updated']}, "
-            f"pending={counts['pending']}, elapsed={time.monotonic() - started:.1f}s.",
+            f"pending={counts['pending']}{db_fastpath_field}, "
+            f"elapsed={time.monotonic() - started:.1f}s.",
             flush=True,
         )
         startup_output.line(
@@ -7312,8 +7368,12 @@ def launch_client(path, data, args, version, exported, owner=None):
                 else None
             )
             live_sync_clean = live_sync is None or bool(
-                isinstance(live_sync_stop, dict)
-                and live_sync_stop.get("clean_stop") is True
+                not live_sync.is_alive()
+                and isinstance(live_sync_stop, dict)
+                and live_sync_stop.get(
+                    "write_clean", live_sync_stop.get("clean_stop", False)
+                )
+                is True
             )
             if isinstance(live_sync_stop, dict):
                 touched = live_sync_stop.get("touched_sessions")
