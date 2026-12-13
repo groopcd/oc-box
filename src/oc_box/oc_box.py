@@ -1216,6 +1216,33 @@ def state_root():
 
 def _json_byte_chunks(value):
     """Keep the original archive bytes without hashing every JSON token."""
+    if (
+        type(value) is dict
+        and "messages" in value
+        and type(value["messages"]) is list
+        and value["messages"]
+        and all(type(key) is str for key in value)
+    ):
+        dumps = json.dumps
+        items = list(value.items())
+        last_item = len(items) - 1
+        yield b"{\n"
+        for idx, (key, item_value) in enumerate(items):
+            comma = ",\n" if idx < last_item else "\n"
+            key_prefix = "  " + dumps(key) + ": "
+            if key == "messages":
+                yield (key_prefix + "[\n").encode("utf-8")
+                last_msg = len(item_value) - 1
+                for m_idx, msg in enumerate(item_value):
+                    rendered = "    " + dumps(msg, indent=2).replace("\n", "\n    ")
+                    yield (
+                        rendered + (",\n" if m_idx < last_msg else "\n  ]" + comma)
+                    ).encode("utf-8")
+            else:
+                rendered = dumps(item_value, indent=2).replace("\n", "\n  ")
+                yield (key_prefix + rendered + comma).encode("utf-8")
+        yield b"}\n"
+        return
     fragments = json.JSONEncoder(indent=2).iterencode(value)
     parts, size = [], 0
     for fragment in fragments:
@@ -4493,7 +4520,14 @@ def _export_digest_entry(data, ident, host_id, checkpoint, export_sha256, target
 
 
 def _eligible_export_digest(
-    data, state, ident, archives, *, allow_background=False, verified_archives=None
+    data,
+    state,
+    ident,
+    archives,
+    *,
+    allow_background=False,
+    verified_archives=None,
+    verified_archive_keys=None,
 ):
     if (
         history_reader.current() is not None
@@ -4519,6 +4553,10 @@ def _eligible_export_digest(
     ):
         return None
     target = archives / (host_id + ".json")
+    if verified_archive_keys is not None:
+        cache_key = (target, checkpoint, entry["size"])
+        if cache_key in verified_archive_keys:
+            return entry["sha256"] if verified_archive_keys[cache_key] is True else None
     if verified_archives is not None and ident in verified_archives:
         if verified_archives[ident] is not True:
             return None
@@ -5575,27 +5613,68 @@ def _write_history_archive(
     """Return the digest without replacing a verified unchanged private copy."""
     if not isinstance(checkpoint, str) and publish_gate is None:
         return atomic_json(path, archived, checksum=True)
+    target = Path(path)
     digest, size, buffered = hashlib.sha256(), 0, []
-    for chunk in _json_byte_chunks(archived):
-        digest.update(chunk)
-        size += len(chunk)
-        if buffered is not None:
-            if size > _HISTORY_ARCHIVE_BUFFER:
+    tmp = None
+    stream = None
+    try:
+        for chunk in _json_byte_chunks(archived):
+            digest.update(chunk)
+            size += len(chunk)
+            if stream is not None:
+                stream.write(chunk)
+            elif size > _HISTORY_ARCHIVE_BUFFER:
+                # Spill large archives directly to a private staging file so we
+                # never pay a second full encode pass while keeping RAM bounded.
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                candidate = target.with_name(
+                    target.name + "." + uuid.uuid4().hex + ".tmp"
+                )
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                )
+                tmp = candidate
+                try:
+                    os.fchmod(fd, 0o600)
+                    stream = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                stream.writelines(buffered)
                 buffered = None
+                stream.write(chunk)
             else:
                 buffered.append(chunk)
-    verified = digest.hexdigest()
-    if verified == checkpoint and _archive_matches_checkpoint(path, verified, size):
+        if stream is not None:
+            stream.close()
+            stream = None
+        verified = digest.hexdigest()
+        if verified == checkpoint and _archive_matches_checkpoint(
+            target, verified, size
+        ):
+            return verified
+        if before_replace is not None:
+            before_replace()
+        if tmp is not None:
+            if publish_gate is None:
+                tmp.replace(target)
+            else:
+                with publish_gate():
+                    tmp.replace(target)
+            tmp = None
+            return verified
+        with _atomic_json_file(target, binary=True, publish_gate=publish_gate) as out:
+            out.writelines(buffered)
         return verified
-    if before_replace is not None:
-        before_replace()
-    if buffered is None and publish_gate is None:
-        # Bound extra memory even for very large transcripts. Only a changed
-        # or damaged oversized archive needs the second encoder pass.
-        return atomic_json(path, archived, checksum=True)
-    with _atomic_json_file(path, binary=True, publish_gate=publish_gate) as stream:
-        stream.writelines(_json_byte_chunks(archived) if buffered is None else buffered)
-    return verified
+    finally:
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def _sync_sessions(path, data, started, source_mode, counts):
@@ -5680,14 +5759,39 @@ def _sync_sessions(path, data, started, source_mode, counts):
     db_fastpath_hits = 0
     db_fastpath_reason = None
     verified_archives = {}
+    verified_archive_keys = {}
     if use_db_hash_fastpath and state.get("sessions"):
         candidates = {}
+        archive_jobs = {}
+        export_digests_map = state.get("export_digests")
+        synced_map = state.get("synced", {})
+        host_sessions_map = state.get("host_sessions", {})
         for sid in state.get("sessions", []):
-            if not valid_session_id(sid) or sid in force_full:
+            if not valid_session_id(sid):
                 continue
-            cand = _db_hash_candidate(state, sid, archives, inventory_by_sid)
-            if cand is not None:
-                candidates[sid] = cand
+            if sid not in force_full:
+                cand = _db_hash_candidate(state, sid, archives, inventory_by_sid)
+                if cand is not None:
+                    candidates[sid] = cand
+                    archive_jobs.setdefault((cand[4], cand[1], cand[3]["size"]), None)
+            if isinstance(export_digests_map, dict):
+                ed_entry = export_digests_map.get(sid)
+                checkpoint = synced_map.get(sid)
+                host_id = host_sessions_map.get(sid)
+                if (
+                    isinstance(ed_entry, dict)
+                    and _valid_sha256(checkpoint)
+                    and valid_session_id(host_id)
+                    and _valid_sha256(ed_entry.get("sha256"))
+                    and type(ed_entry.get("size")) is int
+                    and ed_entry["size"] > 0
+                    and ed_entry.get("ctx")
+                    == _export_digest_context(data, sid, host_id, checkpoint)
+                ):
+                    archive_jobs.setdefault(
+                        (archives / (host_id + ".json"), checkpoint, ed_entry["size"]),
+                        None,
+                    )
         db_phase = time.monotonic() if detailed else None
         if report is not None:
             report.phase = "source export"
@@ -5763,28 +5867,32 @@ def _sync_sessions(path, data, started, source_mode, counts):
                     continue
                 return raw_snapshot
 
-        if candidates:
+        if archive_jobs:
             import concurrent.futures
 
-            max_workers = min(8, max(1, os.cpu_count() or 4), len(candidates))
+            max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=max_workers, thread_name_prefix="oc-box-archive-check"
             ) as pool:
                 futures = {
-                    sid: pool.submit(
-                        _archive_matches_checkpoint, cand[4], cand[1], cand[3]["size"]
-                    )
-                    for sid, cand in candidates.items()
+                    key: pool.submit(_archive_matches_checkpoint, *key)
+                    for key in archive_jobs
                 }
                 raw_snapshot = _call_db_hashes()
                 db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
                     raw_snapshot
                 )
-                for sid, fut in futures.items():
+                for key, fut in futures.items():
                     try:
-                        verified_archives[sid] = bool(fut.result())
+                        verified_archive_keys[key] = bool(fut.result())
                     except Exception:
-                        verified_archives[sid] = False
+                        verified_archive_keys[key] = False
+                for sid, cand in candidates.items():
+                    verified_archives[sid] = bool(
+                        verified_archive_keys.get(
+                            (cand[4], cand[1], cand[3]["size"]), False
+                        )
+                    )
         else:
             raw_snapshot = _call_db_hashes()
             db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
@@ -5854,7 +5962,12 @@ def _sync_sessions(path, data, started, source_mode, counts):
         digest_out = {} if use_digest_fastpath else None
         if_not_match = (
             _eligible_export_digest(
-                data, state, ident, archives, verified_archives=verified_archives
+                data,
+                state,
+                ident,
+                archives,
+                verified_archives=verified_archives,
+                verified_archive_keys=verified_archive_keys,
             )
             if use_digest_fastpath
             else None
@@ -7300,6 +7413,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         selected_session, allow_creation = native_tab_selection(
             data, selected_session, owner.connection
         )
+    mutated_selected = False
     if owner:
         selected_model = opencode_compat.model(args.model) if args.model else None
         if not selected_session and allow_creation:
@@ -7318,6 +7432,7 @@ def launch_client(path, data, args, version, exported, owner=None):
             if not valid_session_id(selected_session):
                 raise BoxError("Invalid OpenCode 2.x session creation response.")
             created_session = True
+            mutated_selected = True
         elif selected_model:
             workspace_service.api(
                 sys.modules[__name__],
@@ -7327,8 +7442,9 @@ def launch_client(path, data, args, version, exported, owner=None):
                 "/api/session/" + selected_session + "/model",
                 {"model": selected_model},
             )
+            mutated_selected = True
         owner.publish(selected_session)
-    if valid_session_id(selected_session):
+    if mutated_selected and valid_session_id(selected_session):
         force_full_sids.add(selected_session)
     command = opencode_compat.tui(
         version,

@@ -1691,7 +1691,14 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             )
             return True
 
-        def run_launch(*, clean_stop: bool, command: str = "start", exit_code: int = 0):
+        def run_launch(
+            *,
+            clean_stop: bool,
+            command: str = "start",
+            exit_code: int = 0,
+            new_session: bool = False,
+            model: str | None = None,
+        ):
             captured.clear()
             owner = workspace_service.Owner.__new__(workspace_service.Owner)
             owner.connection = {
@@ -1712,9 +1719,9 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
 
             args = MagicMock()
             args.command = command
-            args.new = False
-            args.model = None
-            args.resume = True
+            args.new = new_session
+            args.model = model
+            args.resume = not new_session
             args.host_drop = None
             args.web_session = None
             args._activity_timeline = False
@@ -1728,10 +1735,16 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             }
             fake_live.touched_sessions.return_value = frozenset({"ses_bg_touched"})
 
+            def fake_api(_box, _data, _conn, method, route, payload=None):
+                if method == "POST" and route == "/api/session":
+                    return {"data": {"id": "ses_created"}}
+                return {"data": {}}
+
             with (
                 patch.object(
                     box, "refresh_sessions", return_value={"last": "ses_selected"}
                 ),
+                patch.object(workspace_service, "api", side_effect=fake_api),
                 patch.object(box, "effective_live_history_sync", return_value=True),
                 patch.object(
                     box, "effective_live_history_sync_sidebar", return_value=False
@@ -1763,15 +1776,23 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
                 )
             return captured[0]
 
+        # Plain resumed selected_session is NOT forced out of cryptographic db_hashes
+        # (only bg-touched sessions are forced), avoiding wasted huge-session re-exports.
         quit_conn, forced = run_launch(clean_stop=True)
         self.assertIsNotNone(quit_conn)
-        self.assertEqual(forced, frozenset({"ses_selected", "ses_bg_touched"}))
+        self.assertEqual(forced, frozenset({"ses_bg_touched"}))
+
+        # Newly created sessions and model-mutated selected sessions ARE forced.
+        _, forced_new = run_launch(clean_stop=True, new_session=True)
+        self.assertEqual(forced_new, frozenset({"ses_created", "ses_bg_touched"}))
+        _, forced_model = run_launch(clean_stop=True, model="prov/mod")
+        self.assertEqual(forced_model, frozenset({"ses_selected", "ses_bg_touched"}))
 
         # Owning `oc-box web` clean exit enables the same cryptographic Quit
         # connection and touched-session forwarding.
         web_quit_conn, web_forced = run_launch(clean_stop=True, command="web")
         self.assertIsNotNone(web_quit_conn)
-        self.assertEqual(web_forced, frozenset({"ses_selected", "ses_bg_touched"}))
+        self.assertEqual(web_forced, frozenset({"ses_bg_touched"}))
 
         # Non-zero `oc-box web` exit still disables `_QUIT_EXPORT_CONNECTION`.
         web_fail_conn, _ = run_launch(clean_stop=True, command="web", exit_code=1)
@@ -1861,10 +1882,10 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
             return captured[0]
 
         # Read-only worker abort (clean_stop=False, write_clean=True, thread stopped)
-        # MUST NOT set _QUIT_FORCE_ALL; touched + selected sessions remain forced!
+        # MUST NOT set _QUIT_FORCE_ALL; bg-touched sessions remain forced!
         forced_ro = run_case(clean_stop=False, write_clean=True)
         self.assertIsNot(forced_ro, box._QUIT_FORCE_ALL)
-        self.assertEqual(forced_ro, frozenset({"ses_selected", "ses_bg_touched"}))
+        self.assertEqual(forced_ro, frozenset({"ses_bg_touched"}))
 
         # Uncertain host write failure (write_clean=False) MUST still force ALL!
         forced_wr = run_case(clean_stop=True, write_clean=False)
@@ -2069,6 +2090,53 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         self.assertEqual(counts["exported"], 3)
         self.assertEqual(counts["unchanged"], 3)
         # Exactly 3 calls total (once per session in the parallel pool), NOT 6!
+        self.assertEqual(len(match_calls), 3)
+
+        # 3. Sessions forced via force_full or with db_hashes popped (as after
+        #    LiveBackgroundSync) are ALSO pre-verified in the parallel pool once,
+        #    not hashed serially in _eligible_export_digest!
+        st_pop = box.session_state(self.ws_path)
+        st_pop["db_hashes"].pop("ses_v_002", None)
+        box.atomic_json(box.session_file(self.ws_path), st_pop)
+        match_calls.clear()
+        counts2 = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as worker2:
+            t_live = workspace_service.CONNECTION.set(live)
+            t_worker = box._LIVE_EXPORT_WORKER.set(worker2)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+            t_force = box._QUIT_FORCE_FULL_SESSIONS.set(frozenset({"ses_v_001"}))
+            try:
+                with (
+                    patch.object(box, "state_root", return_value=self.state_root),
+                    patch.object(
+                        box, "_archive_matches_checkpoint", side_effect=spy_match
+                    ),
+                ):
+                    box._sync_sessions(
+                        self.ws_path,
+                        self.data,
+                        time.monotonic(),
+                        "private-endpoint",
+                        counts2,
+                    )
+            finally:
+                box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+        # ses_v_003 hits db_fastpath; ses_v_001 (force_full) and ses_v_002 (db_hashes popped)
+        # export with if_not_match, reusing their single parallel archive verification.
+        self.assertEqual(counts2["exported"], 2)
+        self.assertEqual(counts2["unchanged"], 3)
         self.assertEqual(len(match_calls), 3)
 
 

@@ -53,8 +53,10 @@ _CHILDREN = "/api/session?parentID={target}&limit=1"
 _DEFAULT_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_BYTES = _DEFAULT_MIN_ARCHIVE_BYTES
 MIN_DYNAMIC_ARCHIVE_BYTES = 16 * 1024 * 1024
-MAX_DYNAMIC_ARCHIVE_BYTES = 256 * 1024 * 1024
+_BASE_DYNAMIC_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_DYNAMIC_ARCHIVE_BYTES = 512 * 1024 * 1024
 _DYNAMIC_RAM_DIVISOR = 8
+_HIGH_DYNAMIC_RAM_DIVISOR = 16
 _READBACK_HEADROOM_BYTES = 16 * 1024 * 1024
 _MAX_HEADER = 8192
 _MAX_REPLY = 65536
@@ -112,11 +114,12 @@ def _host_mem_available_bytes():
 def direct_archive_limit(max_bytes=None):
     """Compute the direct-HTTP archive byte bound from live host free memory.
 
-    Uses 1/8 of live ``MemAvailable`` clamped to ``[16 MiB, 256 MiB]`` so low-RAM
-    hosts shrink the in-memory direct buffer and spill large transcripts to the
-    CLI path, while hosts with headroom keep large sessions on the fast direct
-    path. Falls back to ``MAX_ARCHIVE_BYTES`` (64 MiB) if ``/proc/meminfo`` is
-    unavailable, and honors any explicitly lowered ``MAX_ARCHIVE_BYTES``.
+    Uses 1/8 of live ``MemAvailable`` up to 256 MiB, and 1/16 above 256 MiB up
+    to 512 MiB (clamped to ``[16 MiB, 512 MiB]``), so low/medium-RAM hosts keep
+    in-memory buffers conservative while high-RAM hosts (>= 8 GiB available)
+    keep 256–512 MiB sessions on the fast direct path. Falls back to
+    ``MAX_ARCHIVE_BYTES`` (64 MiB) if ``/proc/meminfo`` is unavailable, and
+    honors any explicitly lowered ``MAX_ARCHIVE_BYTES``.
     """
     if max_bytes is not None:
         if type(max_bytes) is not int or max_bytes < 1:
@@ -132,6 +135,11 @@ def direct_archive_limit(max_bytes=None):
     if type(available) is not int or available <= 0:
         return min(configured, ceiling)
     dynamic = available // _DYNAMIC_RAM_DIVISOR
+    if dynamic > _BASE_DYNAMIC_ARCHIVE_BYTES:
+        dynamic = max(
+            _BASE_DYNAMIC_ARCHIVE_BYTES,
+            available // _HIGH_DYNAMIC_RAM_DIVISOR,
+        )
     return max(MIN_DYNAMIC_ARCHIVE_BYTES, min(ceiling, dynamic))
 
 
@@ -319,28 +327,42 @@ def _prepare_import_body(
     ):
         raise DirectArchiveError("binding", operation=operation)
     del archive
-    payload = {
-        "location": {"directory": cwd_str},
-        "info": info,
-        "messages": messages,
-    }
-    del info, messages
+    dumps = json.dumps
+    body = bytearray()
+
+    def append_bytes(chunk):
+        if len(chunk) > limit - len(body):
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
+        body.extend(chunk)
+
     try:
-        encoder = json.JSONEncoder(
-            allow_nan=False, ensure_ascii=False, separators=(",", ":")
-        )
-        body = bytearray()
-        for part in encoder.iterencode(payload):
-            encoded = part.encode("utf-8")
-            if len(encoded) > limit - len(body):
-                raise DirectArchiveError("oversize", mutated=False, operation=operation)
-            body.extend(encoded)
+        prefix = (
+            '{"location":'
+            + dumps(
+                {"directory": cwd_str},
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + ',"info":'
+            + dumps(info, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+            + ',"messages":['
+        ).encode("utf-8")
+        append_bytes(prefix)
+        for idx, msg in enumerate(messages):
+            encoded = dumps(
+                msg, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            if idx:
+                append_bytes(b",")
+            append_bytes(encoded)
+        append_bytes(b"]}")
     except DirectArchiveError:
         raise
     except (ValueError, TypeError, RecursionError):
         raise DirectArchiveError("binding", operation=operation) from None
     finally:
-        del payload
+        del info, messages
     return body
 
 
@@ -679,7 +701,7 @@ class _Exchange:
             raise DirectArchiveError("request", operation=self.operation)
         size = int(length)
         while len(body) < size:
-            chunk = self._read(min(65536, size - len(body)))
+            chunk = self._read(min(262144, size - len(body)))
             if not chunk:
                 raise DirectArchiveError("request", operation=self.operation)
             body.extend(chunk)

@@ -893,11 +893,58 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 with self.assertRaises(has.DirectArchiveError) as ctx:
                     exchange.receive(close=True, max_body=cap)
                 self.assertEqual(ctx.exception.category, "request")
-                # Header read asks for _MAX_HEADER (8192); body loop asks for 65536.
-                self.assertEqual(65536 in reads, expect_body_read)
+                # Header read asks for _MAX_HEADER (8192); body loop asks for 262144.
+                self.assertEqual(262144 in reads, expect_body_read)
             finally:
                 server.close()
                 client.close()
+
+    def test_prepare_import_body_matches_json_dumps_and_enforces_exact_oversize(self):
+        aid = "ses_archive_body"
+        sample = _sample_payload(aid, self.cwd)
+        sample["info"]["title"] = "línea \\ 🧪"
+        sample["messages"].append(
+            {
+                "id": "msg_second",
+                "type": "user",
+                "text": "second message",
+                "time": {"created": 1002},
+            }
+        )
+        raw = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        expected = json.dumps(
+            {
+                "location": {"directory": str(self.cwd)},
+                "info": sample["info"],
+                "messages": sample["messages"],
+            },
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        actual = bytes(
+            has._prepare_import_body(
+                aid, raw, str(self.cwd), max_bytes=len(expected), operation="write"
+            )
+        )
+        self.assertEqual(actual, expected)
+        with self.assertRaises(has.DirectArchiveError) as ctx:
+            has._prepare_import_body(
+                aid, raw, str(self.cwd), max_bytes=len(expected) - 1, operation="write"
+            )
+        self.assertEqual(ctx.exception.category, "oversize")
+        self.assertFalse(ctx.exception.mutated)
+        self.assertEqual(has.MAX_DYNAMIC_ARCHIVE_BYTES, 512 * 1024 * 1024)
+        # 4 GiB available stays safely at 256 MiB; 6 GiB -> 384 MiB; 8 GiB -> 512 MiB.
+        for avail_gib, expected_mib in ((4, 256), (6, 384), (8, 512)):
+            with patch.object(
+                has,
+                "_host_mem_available_bytes",
+                return_value=avail_gib * 1024 * 1024 * 1024,
+            ):
+                self.assertEqual(has.direct_archive_limit(), expected_mib * 1024 * 1024)
 
 
 if __name__ == "__main__":
