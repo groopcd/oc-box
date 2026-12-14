@@ -429,39 +429,44 @@ class ConfigSyncCacheTests(unittest.TestCase):
                     tar_called.append(True)
                     return real_tar_open(*args, **kwargs)
 
-                if case == "foreign-uid":
-                    real_read = sync_config._read_sync_stamp
-                    with (
-                        patch.object(
-                            sync_config.tarfile, "open", side_effect=spy_tar_open
-                        ),
-                        patch.object(
-                            sync_config,
-                            "_read_sync_stamp",
-                            side_effect=lambda cfg, _euid: real_read(
-                                cfg, os.geteuid() + 1
+                with (config / "opencode.json").open("rb"):
+                    if case == "foreign-uid":
+                        real_read = sync_config._read_sync_stamp
+                        with (
+                            patch.object(
+                                sync_config.tarfile, "open", side_effect=spy_tar_open
                             ),
-                        ),
-                    ):
-                        self.assertTrue(sync_config.sync_config(home, archive, "2.5.1"))
-                else:
-                    with patch.object(
-                        sync_config.tarfile, "open", side_effect=spy_tar_open
-                    ):
-                        self.assertTrue(sync_config.sync_config(home, archive, "2.5.1"))
+                            patch.object(
+                                sync_config,
+                                "_read_sync_stamp",
+                                side_effect=lambda cfg, _euid: real_read(
+                                    cfg, os.geteuid() + 1
+                                ),
+                            ),
+                        ):
+                            self.assertTrue(
+                                sync_config.sync_config(home, archive, "2.5.1")
+                            )
+                    else:
+                        with patch.object(
+                            sync_config.tarfile, "open", side_effect=spy_tar_open
+                        ):
+                            self.assertTrue(
+                                sync_config.sync_config(home, archive, "2.5.1")
+                            )
 
-                self.assertEqual(
-                    len(tar_called), 1, f"{case} did not trigger full resync"
-                )
-                st = stamp_path.lstat()
-                self.assertTrue(stat.S_ISREG(st.st_mode))
-                self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
-                self.assertEqual(st.st_nlink, 1)
-                self.assertNotEqual(
-                    (config / "opencode.json").lstat().st_ino, before_ino
-                )
-                if case == "symlink-stamp":
-                    self.assertFalse(stamp_path.is_symlink())
+                    self.assertEqual(
+                        len(tar_called), 1, f"{case} did not trigger full resync"
+                    )
+                    st = stamp_path.lstat()
+                    self.assertTrue(stat.S_ISREG(st.st_mode))
+                    self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+                    self.assertEqual(st.st_nlink, 1)
+                    self.assertNotEqual(
+                        (config / "opencode.json").lstat().st_ino, before_ino
+                    )
+                    if case == "symlink-stamp":
+                        self.assertFalse(stamp_path.is_symlink())
 
     def test_archive_cannot_inject_sync_stamp_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,17 +683,21 @@ class ConfigSyncCacheTests(unittest.TestCase):
             sync_config.sync_config(home1, archive1, "2.5.1")
             self.assertFalse(planted_dir.exists())
 
-            # 3. Standalone: planting absent DEPENDENCY_FILES (bun.lock) invalidates fast-skip!
+            # 3. Standalone: even when bun.lock appeared in the input archive (skipped by
+            #    standalone extraction), it MUST still be in absent_managed so planting it
+            #    later invalidates fast-skip!
             home2 = root / "h2"
             cfg2 = home2 / ".config/opencode"
             archive2 = _make_archive(
                 {
                     "AGENTS.md": b"\n\n# oc-box environment for this launch\nNote.\n",
                     "oc-box-profile.json": b'{"shell":"/bin/bash"}\n',
+                    "bun.lock": b"ignored-in-standalone\n",
                 }
             )
             sync_config.sync_config(home2, archive2, "2.5.1", standalone=True)
             _install_verified_v2_sdk(home2, "2.5.1")
+            self.assertFalse((cfg2 / "bun.lock").exists())
             (cfg2 / "bun.lock").write_text("rogue-lock", encoding="utf-8")
             resynced = {"called": False}
             real_open = sync_config.tarfile.open

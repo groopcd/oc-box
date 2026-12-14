@@ -1715,6 +1715,30 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         finally:
             bc.close()
 
+        # 4. Replacing blobs/ with a symlink fails closed (never skips verification!).
+        sym_store_dir = self.root / "with_symlink_blobs"
+        sym_store_dir.mkdir()
+        real_blobs = self.root / "real_blobs_target"
+        real_blobs.mkdir()
+        (real_blobs / good_hash).write_bytes(good_bytes)
+        (sym_store_dir / "blobs").symlink_to(real_blobs)
+        sym_db = sym_store_dir / "oc-box-v2.db"
+        sc = sqlite3.connect(str(sym_db))
+        try:
+            _create_v2_schema(sc)
+            _insert_session(sc, "ses_sym_blob", str(self.project))
+            sc.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('b_sym', 'ses_sym_blob', ?)",
+                (good_hash,),
+            )
+            sc.commit()
+            res_sym = self._query_hashes(sym_db)
+            self.assertTrue(res_sym["available"])
+            self.assertIn("ses_sym_blob", res_sym["ineligible"])
+            self.assertNotIn("ses_sym_blob", res_sym["hashes"])
+        finally:
+            sc.close()
+
 
 class WireIfNotMatchOptimizationTests(unittest.TestCase):
     """Verify _checked_export skips _read_quiet_wire on unchanged if_not_match hits."""
@@ -3491,6 +3515,64 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             )
         self.assertTrue(closed["called"])
         self.assertIsNone(sync._worker)
+
+        # And _cycle() returns cleanly without reusing a closed worker after seed closes it.
+        sync2 = lhs.LiveBackgroundSync(
+            box,
+            self.ws_path,
+            self.data,
+            self.srv.endpoint,
+            stop_token=self.stop_token,
+            poll_interval=0.05,
+            cooldown_polls=1,
+            executable="/usr/bin/true",
+            host_env=self.host_env,
+            state_root=self.state_root,
+            expected_version="2.5.1",
+        )
+        poll_calls = []
+
+        class _CycleWorker:
+            _failed = True
+
+            def sessions(self, *, timeout=15.0):
+                return [{"id": "ses_seed_fail", "time": {"updated": 100}}]
+
+            def db_session_hashes(self, *, timeout=30.0):
+                raise lhs.LiveWorkerError("transport")
+
+            def close(self):
+                pass
+
+        cw = _CycleWorker()
+        sync2._worker = cw
+        with (
+            patch.object(sync2, "_ensure_worker", return_value=cw),
+            patch.object(
+                sync2,
+                "_poll_activity",
+                side_effect=lambda w: (poll_calls.append(w), ({}, []))[1],
+            ),
+            patch.object(
+                box,
+                "session_state",
+                return_value={
+                    "synced": {"ses_seed_fail": "c" * 64},
+                    "host_sessions": {"ses_seed_fail": "ses_seed_fail"},
+                    "db_hashes": {
+                        "ses_seed_fail": {
+                            "sha256": "a" * 64,
+                            "ctx": "b" * 64,
+                            "size": 10,
+                        }
+                    },
+                },
+            ),
+        ):
+            sync2._cycle()
+        self.assertIsNone(sync2._worker)
+        self.assertEqual(len(poll_calls), 1)
+        self.assertEqual(sync2.metrics()["errors"], 0)
 
 
 @unittest.skipUnless(

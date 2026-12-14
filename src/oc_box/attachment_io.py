@@ -433,10 +433,15 @@ def _retire_probe_child(child, deadline):
             eof = False
             try:
                 eof_wait = min(0.5, max(0.05, deadline - time.monotonic()))
-                ready, _, _ = select.select([stdout_fd], [], [], eof_wait)
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    poller.register(stdout_fd, select.POLLIN | select.POLLHUP)
+                    ready = bool(poller.poll(int(eof_wait * 1000)))
+                else:
+                    ready = bool(select.select([stdout_fd], [], [], eof_wait)[0])
                 if ready:
                     eof = os.read(stdout_fd, 1) == b""
-            except OSError:
+            except (OSError, ValueError):
                 eof = False
             if eof:
                 try:
@@ -655,9 +660,14 @@ def probe_direct_queue_capability(
                     ],
                 }
             )
-            # Refuse if host /etc/opencode exists because system config outranks
-            # inline OPENCODE_CONFIG_CONTENT policies.
-            if os.path.lexists("/etc/opencode"):
+            # Refuse if host /etc/opencode exists or cannot be confirmed absent
+            # because system config outranks inline OPENCODE_CONFIG_CONTENT policies.
+            try:
+                os.lstat("/etc/opencode")
+                return False
+            except FileNotFoundError:
+                pass
+            except OSError:
                 return False
             probe_env = {
                 "HOME": str(home),

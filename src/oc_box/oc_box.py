@@ -5367,7 +5367,8 @@ def _archive_host_session_direct(
             target_size = None
     direct_fn = host_archive_service.archive_session_direct
     use_dict_fastpath = (
-        getattr(direct_fn, "__module__", "") == host_archive_service.__name__
+        target_size is not None
+        and getattr(direct_fn, "__module__", "") == host_archive_service.__name__
     )
     payload_bytes = None
     if use_dict_fastpath:
@@ -5977,7 +5978,7 @@ def _prefetch_small_exports(data, live, items):
                             total_prefetched_bytes[0] + body_len
                             > _PREFETCH_MAX_TOTAL_BYTES
                         ):
-                            continue
+                            return
                         total_prefetched_bytes[0] += body_len
                     try:
                         decoded = json.loads(body)
@@ -5998,12 +5999,12 @@ def _prefetch_small_exports(data, live, items):
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="oc-box-export-prefetch"
     ) as pool:
-        futs = [
-            pool.submit(contextvars.copy_context().run, _run_worker)
-            for _ in range(worker_count)
-        ]
         cleanup_err = None
         try:
+            futs = [
+                pool.submit(contextvars.copy_context().run, _run_worker)
+                for _ in range(worker_count)
+            ]
             for fut in futs:
                 try:
                     fut.result()

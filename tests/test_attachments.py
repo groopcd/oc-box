@@ -1360,22 +1360,28 @@ sys.exit(EXIT_CODE)
         with self.assertRaises(ProcessLookupError):
             os.kill(grandchild_pid, 0)
 
-        # 2. If host /etc/opencode exists, probe refuses without spawning.
+        # 2. If host /etc/opencode exists or cannot be verified absent, probe refuses without spawning.
         log = self.root / "etc-check.jsonl"
         fake = self._make_fake_binary(
             "opencode-etc", mode="pass", reported_version="2.5.1", log_path=log
         )
-        real_lexists = os.path.lexists
-        with patch.object(
-            attachment_io.os.path,
-            "lexists",
-            side_effect=lambda p: True if p == "/etc/opencode" else real_lexists(p),
+        real_lstat = os.lstat
+        for side_effect in (
+            lambda p, *a, **kw: (
+                real_lstat(fake) if p == "/etc/opencode" else real_lstat(p, *a, **kw)
+            ),
+            lambda p, *a, **kw: (
+                (_ for _ in ()).throw(PermissionError("denied"))
+                if p == "/etc/opencode"
+                else real_lstat(p, *a, **kw)
+            ),
         ):
-            self.assertFalse(
-                attachment_io.probe_direct_queue_capability(
-                    fake, version="2.5.1", timeout=5.0, cache={}
+            with patch.object(attachment_io.os, "lstat", side_effect=side_effect):
+                self.assertFalse(
+                    attachment_io.probe_direct_queue_capability(
+                        fake, version="2.5.1", timeout=5.0, cache={}
+                    )
                 )
-            )
         self.assertFalse(log.exists())
 
         # 3. Non-ELF script succeeds when isolated probe passes, but is NOT cached in

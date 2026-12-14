@@ -1187,6 +1187,26 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 {"info": {"id": aid}, "messages": [{"parts": [{2: "bad"}]}]},
                 str(self.cwd),
             ),
+            (
+                "nested_non_str_key_in_tuple",
+                aid,
+                {"info": {"id": aid, "x": ({1: "a", "1": "b"},)}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "nested_non_str_key_in_ordered_dict",
+                aid,
+                {
+                    "info": {
+                        "id": aid,
+                        "x": __import__("collections").OrderedDict(
+                            [(1, "a"), ("1", "b")]
+                        ),
+                    },
+                    "messages": [],
+                },
+                str(self.cwd),
+            ),
         ]
         for forbidden in ("parentID", "permission", "permissions", "fork", "revert"):
             bad_info = _sample_payload(aid, self.cwd)
@@ -1203,6 +1223,14 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 self.assertFalse(ctx.exception.mutated)
                 self.assertEqual(ctx.exception.operation, "write")
                 self.assertNotIn(SECRET_TEXT, str(ctx.exception))
+
+        # Deep shared acyclic diamond DAG must finish in linear time (not O(2^N)).
+        node = {"leaf": "ok"}
+        for _ in range(30):
+            node = {"a": node, "b": node}
+        started = time.monotonic()
+        has._assert_str_dict_keys(node, operation="write")
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_archive_session_direct_dict_mode_end_to_end_and_input_exclusivity(self):
         aid = "ses_direct_dict_001"

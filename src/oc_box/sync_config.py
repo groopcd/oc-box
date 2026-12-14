@@ -540,7 +540,8 @@ def _build_sync_stamp(
         dict.fromkeys(
             p
             for p in absent_candidates
-            if not any(n == p or n.startswith(p + "/") for n in norm)
+            if p not in files
+            and not any(k.startswith(p + "/") for k in files)
             and not _path_lexists_safe(config, p)
         )
     )

@@ -3814,6 +3814,8 @@ class LiveBackgroundSync:
                 if self._stop_event.is_set() or not self._stop_unchanged():
                     self._stop_event.set()
                     return
+                if self._worker is None:
+                    return
 
         for item in sessions:
             if not isinstance(item, dict):

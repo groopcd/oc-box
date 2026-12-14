@@ -630,6 +630,12 @@ class StatusDbBloatTests(unittest.TestCase):
             proc_hard = _run_probe(db_path, ws_dir)
             self.assertIsNone(status_report.parse_db_bloat_report(proc_hard.stdout))
 
+            # Leading double-slash (//localhost/...) URI authority path fails closed.
+            dbl = "//localhost" + str(db_path)
+            self.assertIsNone(status_report.inspect_v2_db_bloat(dbl, ws_dir))
+            proc_dbl = _run_probe(Path(dbl), ws_dir)
+            self.assertIsNone(status_report.parse_db_bloat_report(proc_dbl.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()

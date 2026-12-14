@@ -526,7 +526,7 @@ _DB_BLOAT_NOTABLE_FREELIST_BYTES = 1024 * 1024
 V2_DB_BLOAT_PROBE = (
     "import json,os,sqlite3,stat,sys,time,urllib.parse\n"
     "def _open_no_follow(ap):\n"
-    " if not ap.startswith('/') or os.path.normpath(ap)!=ap or ap=='/':return None,None\n"
+    " if not ap.startswith('/') or ap.startswith('//') or os.path.normpath(ap)!=ap or ap=='/':return None,None\n"
     " ps=[x for x in ap.split('/') if x]\n"
     " if not ps or any(x in ('.','..') for x in ps):return None,None\n"
     " df=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC\n"
@@ -605,8 +605,13 @@ V2_DB_BLOAT_PROBE = (
     "   else:\n"
     "    r=conn.execute(f'SELECT COUNT(*) FROM main.\"{t}\"').fetchone()\n"
     "    lr+=int(r[0])\n"
-    "  lst2=os.lstat(leaf,dir_fd=dfd)\n"
-    "  if (lst2.st_dev,lst2.st_ino)!=(st.st_dev,st.st_ino):return\n"
+    "  dfd2,fd2=_open_no_follow(ap)\n"
+    "  if fd2 is None:return\n"
+    "  try:\n"
+    "   st2=os.fstat(fd2)\n"
+    "   if (st2.st_dev,st2.st_ino)!=(st.st_dev,st.st_ino):return\n"
+    "  finally:\n"
+    "   os.close(fd2);os.close(dfd2)\n"
     "  out={'db_bytes':int(st.st_size),'wal_bytes':int(wb),'freelist_bytes':int(ps[0]*fc[0]),'workspace_sessions':ws_s,'workspace_part_bytes':ws_b,'other_existing_sessions':oe_s,'other_existing_part_bytes':oe_b,'deleted_dir_count':len(dds),'deleted_dir_sessions':dd_s,'deleted_dir_part_bytes':dd_b,'legacy_v1_rows':lr,'legacy_v1_bytes':lb}\n"
     "  if any(type(v) is not int or v<0 for v in out.values()):return\n"
     "  sys.stdout.write(json.dumps(out,sort_keys=True,separators=(',',':'))+'\\n')\n"
@@ -697,6 +702,7 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
     def _open_no_follow(abs_target):
         if (
             not abs_target.startswith("/")
+            or abs_target.startswith("//")
             or os.path.normpath(abs_target) != abs_target
             or abs_target == "/"
         ):
@@ -876,9 +882,16 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
                 row = conn.execute(f'SELECT COUNT(*) FROM main."{table}"').fetchone()
                 legacy_v1_rows += int(row[0])
 
-        lst_after = os.lstat(leaf_name, dir_fd=dir_fd)
-        if (lst_after.st_dev, lst_after.st_ino) != (st.st_dev, st.st_ino):
+        dir_fd2, fd2 = _open_no_follow(abs_path)
+        if fd2 is None:
             return None
+        try:
+            st_after = os.fstat(fd2)
+            if (st_after.st_dev, st_after.st_ino) != (st.st_dev, st.st_ino):
+                return None
+        finally:
+            os.close(fd2)
+            os.close(dir_fd2)
 
         return _validate_db_bloat_report(
             {
