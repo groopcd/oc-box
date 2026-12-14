@@ -295,7 +295,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     controls();
     try {
       const value = encoder.encode(text);
-      if (value.length > 4096) throw new TypeError();
+      if (value.length > (kind === 11 ? 14 * 1024 * 1024 : 4096)) throw new TypeError();
       const prefix = new Uint8Array(5);
       new DataView(prefix.buffer).setUint32(0, ++ordinal);
       prefix[4] = kind;
@@ -345,27 +345,40 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const transcript = (liveRail && livePanelsMod?.createLiveTranscriptView)
     ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection)
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
-  const composer = readOnly ? null : modules[1].createStudioComposerView(
-    document.getElementById("workspace-studio-composer"), selection,
-    async ({ sessionID, generation, text }) => {
-      if (!active() || pending || opening || sessionID !== root.sessionID ||
-          generation !== root.generation) return "refused";
-      stopFollow();
-      const epoch = viewEpoch;
-      const result = await action(2, text);
-      if (!result || Object.keys(result).length !== 1 ||
-          !["queued", "refused", "unconfirmed"].includes(result.status)) throw new TypeError();
-      if (result.status === "queued" && active()) {
-        notice.textContent = manual;
-        if (liveRail) {
-          scheduleChatPoll(750);
-        } else {
-          // A display-side failure cannot change the verified Send receipt.
-          try { followOnce(epoch); } catch { stopFollow(); }
-        }
+  const composerMount = document.getElementById("workspace-studio-composer");
+  const composerSend = async ({ sessionID, generation, text, files = [] }) => {
+    if (liveRail) {
+      for (let i = 0; i < 60 && pending && active() && !opening; i += 1) {
+        await new Promise(r => setTimeout(r, 50));
       }
-      return result.status;
-    }, { retainUncertainty: true });
+    }
+    if (!active() || pending || opening || sessionID !== root.sessionID ||
+        generation !== root.generation) return "refused";
+    stopFollow();
+    const epoch = viewEpoch;
+    const result = (liveRail && Array.isArray(files) && files.length > 0)
+      ? await action(11, JSON.stringify({ text, files }))
+      : await action(2, text);
+    const code = result?.status;
+    if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
+      throw new TypeError();
+    }
+    if (!liveRail && Object.keys(result).length !== 1) throw new TypeError();
+    if (code === "queued" && active()) {
+      notice.textContent = manual;
+      if (liveRail) {
+        scheduleChatPoll(650);
+      } else {
+        // A display-side failure cannot change the verified Send receipt.
+        try { followOnce(epoch); } catch { stopFollow(); }
+      }
+    }
+    return liveRail ? result : code;
+  };
+  const composer = readOnly ? null
+    : (liveRail && livePanelsMod?.createLiveComposerView)
+      ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend)
+      : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
 
   async function load(first, sample = null) {
     const current = () => sample === null ? active() : currentFollow(sample);

@@ -704,9 +704,11 @@ Each engine verifies pure-DOM assistant Markdown rendering and XSS blocking
 live messages alongside literal user prompts, fluid full-width Chat focus
 reflow (>1000px), live Chat auto-refresh without a manual Refresh button,
 symmetric Status card row heights, the right-pane `Sidebar` ↔ `Inspector` swap
-without duplicate sidebars, zero-scroll attached Terminal viewport fitting with
-`Set exact size` directly below the action toolbar and dynamic PTY row resize
-across `1600×900` and `1440×900` viewports, and zero uncaught page errors. The
+without duplicate sidebars, live composer `Shift+Enter` newline, `Enter` and
+`Send` queueing, PNG/text file attachment queueing with transcript badges,
+zero-scroll attached Terminal viewport fitting (with redundant `Set exact size`
+removed) across `1600×900` and `1440×900` viewports, and zero uncaught page
+errors. The
 `studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
 `chromium` and `firefox` in parallel on CI pushes, pull requests, and release
 pipelines. This fixture replaces the outer Podman exec boundary with local

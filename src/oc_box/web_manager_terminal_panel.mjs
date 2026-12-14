@@ -194,10 +194,13 @@ export function createManagerTerminalPanel(mount, {
       }
     }
     active.inputSurface.hidden = !projected;
-    active.dock.hidden = active.hint.hidden = active.exact.hidden =
-      !view?.docked || (!projected && view.operation !== "resize");
+    const dockHidden = !view?.docked || (!projected && view.operation !== "resize");
+    active.dock.hidden = active.hint.hidden = dockHidden;
+    if (active.exact) active.exact.hidden = dockHidden;
     const resizeDisabled = !projected || view.operation !== null;
-    active.resize.disabled = active.columns.disabled = active.rows.disabled = resizeDisabled;
+    if (active.resize) active.resize.disabled = resizeDisabled;
+    if (active.columns) active.columns.disabled = resizeDisabled;
+    if (active.rows) active.rows.disabled = resizeDisabled;
     active.openWindow.hidden = view?.docked === false;
     active.openWindow.disabled = resizeDisabled || !view.mayOpen;
     // Keep keyboard focus while a resize waits for acknowledgment and its frame.
@@ -271,8 +274,8 @@ export function createManagerTerminalPanel(mount, {
       updateNotice = view.acknowledged ? "Host accepted local resize; waiting for its projected viewport."
         : "Waiting for host resize acknowledgment and a new viewport.";
     } else if (view.revision !== previous?.revision && view.revision !== 0) {
-      own.panel.columns.value = String(view.columns);
-      own.panel.rows.value = String(view.rows);
+      if (own.panel.columns) own.panel.columns.value = String(view.columns);
+      if (own.panel.rows) own.panel.rows.value = String(view.rows);
       updateNotice = `Local resize and viewport confirmed at ${view.columns} columns and ${view.rows} rows; ` +
         "native size was not verified.";
     } else if (view.operation === "input" && previous?.operation !== "input") updateNotice = "";
@@ -401,9 +404,9 @@ export function createManagerTerminalPanel(mount, {
     // Keyboard/assistive button activation exposes the non-drag alternative;
     // the click following a pointer gesture must not change focus or resize.
     grip.addEventListener("click", event => {
-      if (!trusted(event) || event.detail !== 0 || resizeReady(panel) === null) return;
+      if (!trusted(event) || event.detail !== 0 || resizeReady(panel) === null || !panel.exact) return;
       panel.exact.open = true;
-      panel.columns.focus();
+      panel.columns?.focus();
     });
   }
 
@@ -440,8 +443,8 @@ export function createManagerTerminalPanel(mount, {
             verifyDockResize(event) {
               const control = event.currentTarget;
               if (control !== event.target) return false;
-              if (control === panel.resize) return event.type === "click" && !control.disabled &&
-                panel.exact.parentNode === panel.root && panel.exact.contains(control);
+              if (panel.resize && control === panel.resize) return event.type === "click" && !control.disabled &&
+                panel.exact?.parentNode === panel.root && panel.exact.contains(control);
               return control === panel.grip && document.activeElement === control &&
                 (event.type === "pointerup" || (event.type === "keydown" && arrowSteps.has(event.key)));
             },
@@ -513,10 +516,10 @@ export function createManagerTerminalPanel(mount, {
   function build() {
     const root = element(document, "section", "workspace-manager-card");
     const toolbar = element(document, "div", "workspace-manager-toolbar");
-    const exact = element(document, "details");
-    const size = element(document, "div", "workspace-manager-toolbar");
-    const [columnField, columns] = dimension(document, "Columns", columnsDefault, maxColumns);
-    const [rowField, rows] = dimension(document, "Rows", rowsDefault, maxRows);
+    const exact = reattachMode ? null : element(document, "details");
+    const size = reattachMode ? null : element(document, "div", "workspace-manager-toolbar");
+    const [columnField, columns] = reattachMode ? [null, null] : dimension(document, "Columns", columnsDefault, maxColumns);
+    const [rowField, rows] = reattachMode ? [null, null] : dimension(document, "Rows", rowsDefault, maxRows);
     const status = element(document, "p");
     status.setAttribute("role", "status");
     const actionStatus = element(document, "p");
@@ -604,7 +607,6 @@ export function createManagerTerminalPanel(mount, {
         if (panel.fitTimer !== null) win.clearTimeout(panel.fitTimer);
         panel.fitTimer = win.setTimeout(runFit, delay);
       };
-      exact.addEventListener("toggle", () => panel.scheduleFit?.(30));
       if (typeof win?.ResizeObserver === "function") {
         panel.observer = new win.ResizeObserver(() => panel.scheduleFit(120));
         panel.observer.observe(dock);
@@ -613,14 +615,16 @@ export function createManagerTerminalPanel(mount, {
     }
     panel.attach = button(document, "Request terminal attachment", () => void attachFrom(panel));
     panel.detach = singleLifetime ? null : button(document, "Withdraw attachment request", () => void detachFrom(panel));
-    panel.resize = button(document, "Resize local client", event => resizeFrom(panel, event));
+    panel.resize = reattachMode ? null : button(document, "Resize local client", event => resizeFrom(panel, event));
     panel.openWindow = element(document, "button", "workspace-manager-terminal-popout", "Open in new window");
     panel.openWindow.type = "button";
     toolbar.append(panel.attach);
     if (panel.detach !== null) toolbar.append(panel.detach);
     toolbar.append(panel.openWindow);
-    size.append(columnField, rowField, panel.resize);
-    exact.append(element(document, "summary", "", "Set exact size"), size);
+    if (!reattachMode) {
+      size.append(columnField, rowField, panel.resize);
+      exact.append(element(document, "summary", "", "Set exact size"), size);
+    }
     dock.append(screenMount, grip, preview);
     const intro = element(document, "p", "",
       "This requests control of the host-selected existing session terminal. Approve on the host. " +
@@ -628,7 +632,7 @@ export function createManagerTerminalPanel(mount, {
       "Do not enter passwords or other secrets here.");
     if (reattachMode) {
       root.append(element(document, "h3", "", "Existing session terminal"), intro,
-        toolbar, exact, status, actionStatus, windowNotice, inputSurface, dock, hint);
+        toolbar, status, actionStatus, windowNotice, inputSurface, dock, hint);
     } else {
       root.append(element(document, "h3", "", "Existing session terminal"), intro,
         toolbar, status, actionStatus, windowNotice, inputSurface, dock, hint, exact);

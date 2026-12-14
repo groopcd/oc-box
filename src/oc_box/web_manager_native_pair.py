@@ -2030,12 +2030,21 @@ class OriginalPairTransport:
                 elif action_kind == 10:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
                     result = self._owner.live_session_sidebar(active_session=active_sid)
+                elif action_kind == 11:
+                    import json as _json
+
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    result = self._owner.live_send_with_files(
+                        active_sid, _json.loads(action_text)
+                    )
                 else:
                     result = None
                 checked()
             except Exception:
                 result = (
-                    {"ok": False, "message": "Live workspace action failed."}
+                    {"status": "refused"}
+                    if action_kind == 11
+                    else {"ok": False, "message": "Live workspace action failed."}
                     if action_kind in (7, 9)
                     else None
                 )
@@ -2138,7 +2147,9 @@ class OriginalPairTransport:
                         0,
                         attempt.admission,
                     )
-                    route = studio_send._preflight(get, send_scope)
+                    route = studio_send._preflight(
+                        get, send_scope, live_attached=is_attached
+                    )
                 else:
                     with self._native_turn_reader(
                         turn,

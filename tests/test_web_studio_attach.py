@@ -738,6 +738,67 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 self.assertEqual(sb["plugins"][0]["id"], "oc-box.ui-state")
                 self.assertTrue(len(sb["features"]) >= 5)
 
+                # Live attachment send validates MIME, base64, and posts inline files
+                import base64
+
+                posted = []
+
+                def fake_send_api(method, path, body=None):
+                    if method == "GET" and path == "/api/session/ses_sb1":
+                        return {
+                            "data": {
+                                "id": "ses_sb1",
+                                "time": {"created": 1, "updated": 2},
+                            }
+                        }
+                    if method == "POST" and path == "/api/session/ses_sb1/prompt":
+                        posted.append(body)
+                        return {
+                            "data": {
+                                "id": "msg_att1",
+                                "sessionID": "ses_sb1",
+                                "type": "user",
+                                "delivery": "queue",
+                            }
+                        }
+                    return {}
+
+                fake.api_request = fake_send_api
+                png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode("ascii")
+                ok = fake.live_send_with_files(
+                    "ses_sb1",
+                    {
+                        "text": "check image",
+                        "files": [
+                            {
+                                "name": "../shot.png",
+                                "mime": "image/png",
+                                "data": png_b64,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(ok["status"], "queued")
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(posted[0]["files"][0]["name"], "shot.png")
+                self.assertTrue(
+                    posted[0]["files"][0]["uri"].startswith("data:image/png;base64,")
+                )
+                bad_mime = fake.live_send_with_files(
+                    "ses_sb1",
+                    {
+                        "text": "bad",
+                        "files": [
+                            {
+                                "name": "a.bin",
+                                "mime": "application/octet-stream",
+                                "data": png_b64,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(bad_mime["status"], "refused")
+
 
 if __name__ == "__main__":
     unittest.main()

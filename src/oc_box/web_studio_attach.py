@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
@@ -1410,6 +1411,129 @@ class AttachedStudioOwner:
         except Exception:
             pass
         return None
+
+    def live_send_with_files(self, session_id, payload):
+        """Queue a live Studio prompt with validated image/PDF/text attachments."""
+        import base64 as _base64
+
+        if not valid_session(session_id) or not isinstance(payload, dict):
+            return {"status": "refused", "message": "Invalid send request."}
+        raw_text = payload.get("text", "")
+        raw_files = payload.get("files")
+        if (
+            not isinstance(raw_text, str)
+            or len(raw_text.encode("utf-8")) > 16384
+            or any(
+                (ord(ch) < 32 or 127 <= ord(ch) < 160) and ch not in "\t\n"
+                for ch in raw_text
+            )
+            or not isinstance(raw_files, list)
+            or not 1 <= len(raw_files) <= 4
+        ):
+            return {
+                "status": "refused",
+                "message": "Attachment request is out of bounds.",
+            }
+
+        allowed_exact = {
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "application/pdf",
+            "application/json",
+            "application/xml",
+            "application/javascript",
+            "application/x-yaml",
+            "application/toml",
+        }
+        mime_token = re.compile(r"text/[a-z0-9.+-]{1,48}")
+        max_file_bytes = 8 * 1024 * 1024
+        max_total_bytes = 10 * 1024 * 1024
+        total_raw = 0
+        validated = []
+
+        for item in raw_files:
+            if not isinstance(item, dict):
+                return {"status": "refused", "message": "Malformed attachment entry."}
+            mime = str(item.get("mime") or "").strip().lower().split(";", 1)[0]
+            if mime not in allowed_exact and mime_token.fullmatch(mime) is None:
+                return {
+                    "status": "refused",
+                    "message": f"Unsupported file type: {mime or 'unknown'}.",
+                }
+            b64 = item.get("data")
+            if not isinstance(b64, str) or not b64 or len(b64) > 11_500_000:
+                return {
+                    "status": "refused",
+                    "message": "Attachment exceeds size limit.",
+                }
+            try:
+                raw = _base64.b64decode(b64, validate=True)
+            except (ValueError, UnicodeError):
+                return {
+                    "status": "refused",
+                    "message": "Attachment encoding is invalid.",
+                }
+            if not 0 < len(raw) <= max_file_bytes:
+                return {
+                    "status": "refused",
+                    "message": "Attachment exceeds 8 MiB limit.",
+                }
+            total_raw += len(raw)
+            if total_raw > max_total_bytes:
+                return {
+                    "status": "refused",
+                    "message": "Total attachment size exceeds 10 MiB limit.",
+                }
+            raw_name = str(item.get("name") or "attachment")
+            safe_name = (
+                raw_name.replace("\\", "/").rsplit("/", 1)[-1].strip() or "attachment"
+            )
+            safe_name = (
+                "".join(ch for ch in safe_name if 32 <= ord(ch) < 127)[:120].strip()
+                or "attachment"
+            )
+            validated.append(
+                {
+                    "uri": f"data:{mime};base64,{b64}",
+                    "name": safe_name,
+                    "source": {"type": "inline"},
+                }
+            )
+
+        # Verify target session exists and is not archived before posting.
+        try:
+            detail = self.api_request("GET", f"/api/session/{session_id}")
+            sess = detail.get("data") if isinstance(detail, dict) else None
+            if (
+                not isinstance(sess, dict)
+                or sess.get("id") != session_id
+                or (isinstance(sess.get("time"), dict) and "archived" in sess["time"])
+            ):
+                return {"status": "refused", "message": "Session is unavailable."}
+        except Exception:
+            return {"status": "refused", "message": "Could not verify target session."}
+
+        body = {
+            "text": raw_text,
+            "files": validated,
+            "delivery": "queue",
+            "resume": True,
+        }
+        try:
+            reply = self.api_request("POST", f"/api/session/{session_id}/prompt", body)
+            admitted = reply.get("data") if isinstance(reply, dict) else None
+            if (
+                isinstance(admitted, dict)
+                and admitted.get("sessionID") == session_id
+                and admitted.get("type") == "user"
+                and admitted.get("delivery") == "queue"
+            ):
+                return {"status": "queued"}
+        except Exception:
+            return {"status": "unconfirmed"}
+        return {"status": "unconfirmed"}
 
 
 def open_browser_link(url, box):

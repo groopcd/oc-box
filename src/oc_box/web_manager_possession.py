@@ -1042,9 +1042,7 @@ class _Possession:
             request.role is not ports.Role.MANAGER
             or getattr(self.coordinator._active, "exchange", None) is not exchange
             or type(data) is not bytes
-            or not ingress._CHAT_HEADER
-            <= len(data)
-            <= ingress._CHAT_HEADER + ingress._CHAT_TEXT_MAX
+            or len(data) < ingress._CHAT_HEADER
             or not exchange.current(request)
         ):
             return
@@ -1055,21 +1053,30 @@ class _Possession:
         live_rail = kind == 5 and owners._is_attached(self._owner)
         live_read_op = kind in (6, 8, 10) and owners._is_attached(self._owner)
         live_write_op = kind in (7, 9) and owners._is_attached(self._owner)
+        live_send_attach = kind == 11 and owners._is_attached(self._owner)
+        max_body = (
+            ingress._CHAT_LIVE_ATTACH_MAX
+            if live_send_attach
+            else ingress._CHAT_TEXT_MAX
+        )
+        if len(body) > max_body:
+            return
         if (
             (kind in (1, 3, 5, 6, 8, 10) and body)
-            or (kind in (2, 4, 7, 9) and not body)
+            or (kind in (2, 4, 7, 9, 11) and not body)
             or (
                 kind not in (1, 2, 3)
                 and not live_switch
                 and not live_rail
                 and not live_read_op
                 and not live_write_op
+                and not live_send_attach
             )
-            or (self._read_only_chat and kind == 2)
+            or (self._read_only_chat and kind in (2, 11))
         ):
             return
         try:
-            text = body.decode("utf-8") if kind in (2, 4, 7, 9) else None
+            text = body.decode("utf-8") if kind in (2, 4, 7, 9, 11) else None
         except UnicodeError:
             return
         if live_switch and not valid_session(text):
@@ -1099,14 +1106,24 @@ class _Possession:
                     and (choices.choosing is not None or choices.uncertain)
                 )
             )
-            live_any = live_switch or live_rail or live_read_op or live_write_op
+            live_any = (
+                live_switch
+                or live_rail
+                or live_read_op
+                or live_write_op
+                or live_send_attach
+            )
             attempt = self._chat_active = _ChatAttempt(
                 grant,
                 exchange.identity,
                 None if (blocked or live_any) else text,
                 select_session=text if live_switch else None,
                 rail=live_rail,
-                live_action=(kind, text) if (live_read_op or live_write_op) else None,
+                live_action=(
+                    (kind, text)
+                    if (live_read_op or live_write_op or live_send_attach)
+                    else None
+                ),
             )
 
         def exact():

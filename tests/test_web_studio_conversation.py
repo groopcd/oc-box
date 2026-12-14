@@ -676,6 +676,30 @@ class ConversationTests(unittest.TestCase):
             len(rev_res["messages"][0]["text"].encode("utf-8")), studio.MAX_TEXT_BYTES
         )
 
+    def test_live_attached_projects_user_file_attachments_even_when_text_empty(self):
+        live_fixture = Fixture()
+        live_fixture.info["version"] = "2.5.1"
+        u_img = user(
+            ident="msg_u_img",
+            text="",
+            files=[{"name": "shot.png", "mime": "image/png", "data": "AAAA"}],
+        )
+        live_fixture.pages = {None: page([u_img])}
+        res = studio._conversation(
+            live_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(len(res["messages"]), 1)
+        self.assertEqual(
+            res["messages"][0]["files"],
+            [{"name": "shot.png", "mime": "image/png"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -544,7 +544,7 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
     return payload if raw else web_studio_conversation._json(payload)
 
 
-def _preflight(get, scope):
+def _preflight(get, scope, *, live_attached=False):
     route = "/api/session/" + scope.session_id
 
     def target():
@@ -555,13 +555,23 @@ def _preflight(get, scope):
             route,
             scope.session_id,
             expected_version=scope.version,
+            live_attached=live_attached,
         )
         session = evidence[-1]
-        if "parentID" in session or "archived" in session["time"]:
+        if (not live_attached and "parentID" in session) or "archived" in session[
+            "time"
+        ]:
             _refuse()
         return evidence
 
     before = target()
+    if live_attached:
+        after = target()
+        if web_studio_conversation._snapshot_scope(
+            after
+        ) != web_studio_conversation._snapshot_scope(before):
+            _refuse()
+        return route + "/prompt"
     web_studio_conversation._require_unmoved(get, route + "/message")
     active = web_studio_conversation._data(get("/api/session/active"))
     if (

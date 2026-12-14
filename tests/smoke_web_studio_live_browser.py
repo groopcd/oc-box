@@ -89,7 +89,17 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             (m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"),
             "",
         )
-        reply = "AUTO_POLL_ARRIVED_OK" if "SECOND_TURN_TRIGGER" in str(last_user) else LONG_MD
+        u_str = str(last_user)
+        if "ENTER_SEND_PROBE" in u_str:
+            reply = "ENTER_SEND_ACK_OK"
+        elif "BUTTON_SEND_PROBE" in u_str:
+            reply = "BUTTON_SEND_ACK_OK"
+        elif "ATTACH_SEND_PROBE" in u_str:
+            reply = "ATTACH_SEND_ACK_OK"
+        elif "SECOND_TURN_TRIGGER" in u_str:
+            reply = "AUTO_POLL_ARRIVED_OK"
+        else:
+            reply = LONG_MD
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -230,16 +240,10 @@ def _measure_terminal(page) -> dict:
         """() => {
           const term = document.getElementById("studio-terminal");
           const card = term.querySelector(".workspace-manager-card");
-          const toolbar = term.querySelector(".workspace-manager-toolbar");
-          const det = term.querySelector("details");
           const dock = term.querySelector(".workspace-manager-terminal-dock");
           const vp = term.querySelector(".workspace-manager-terminal-viewport");
-          const tr = toolbar.getBoundingClientRect();
-          const dr = det.getBoundingClientRect();
-          const kr = dock.getBoundingClientRect();
           return {
-            detailsBelowToolbar: dr.top >= tr.bottom - 2,
-            detailsAboveDock: dr.bottom <= kr.top + 2,
+            exactSizeAbsent: term.querySelector("details") === null,
             docScrollH: document.documentElement.scrollHeight,
             innerH: window.innerHeight,
             termScrollH: term.scrollHeight,
@@ -430,6 +434,72 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
+                # 4b. Composer Shift+Enter newline + Enter key send + Send button click + PNG/text file attachment send!
+                editor = page.locator("#workspace-studio-composer textarea")
+                editor.click()
+                editor.type("ENTER_SEND_PROBE line1")
+                editor.press("Shift+Enter")
+                editor.type("line2")
+                assert "\n" in editor.input_value(), (
+                    "Shift+Enter must insert a newline without sending"
+                )
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("ENTER_SEND_ACK_OK")""",
+                    timeout=30_000,
+                )
+
+                editor.click()
+                editor.type("BUTTON_SEND_PROBE")
+                page.locator("#workspace-studio-composer button.send").click()
+                page.wait_for_function(
+                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("BUTTON_SEND_ACK_OK")""",
+                    timeout=30_000,
+                )
+
+                import base64 as _b64
+
+                png_bytes = _b64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
+                with page.expect_file_chooser() as fc_info:
+                    page.locator(
+                        "#workspace-studio-composer .studio-attach-btn"
+                    ).click()
+                fc_info.value.set_files(
+                    [
+                        {
+                            "name": "sample.png",
+                            "mimeType": "image/png",
+                            "buffer": png_bytes,
+                        },
+                        {
+                            "name": "notes.txt",
+                            "mimeType": "text/plain",
+                            "buffer": b"attached note\n",
+                        },
+                    ]
+                )
+                page.wait_for_function(
+                    """() => document.querySelectorAll("#workspace-studio-composer .studio-attach-chip").length === 2""",
+                    timeout=10_000,
+                )
+                # Files must NOT auto-send before explicit user Send
+                assert (
+                    "ATTACH_SEND_ACK_OK"
+                    not in page.locator("#workspace-studio-transcript").inner_text()
+                )
+                editor.click()
+                editor.type("ATTACH_SEND_PROBE")
+                page.locator("#workspace-studio-composer button.send").click()
+                page.wait_for_function(
+                    """() => {
+                      const tr = document.getElementById("workspace-studio-transcript")?.textContent || "";
+                      return tr.includes("ATTACH_SEND_ACK_OK") && tr.includes("sample.png") && tr.includes("notes.txt");
+                    }""",
+                    timeout=30_000,
+                )
+
                 # 5. Switch back to Studio -> verify Status card deck symmetry
                 page.locator(".studio-layout-picker button", has_text="Studio").click()
                 page.wait_for_function(
@@ -511,31 +581,18 @@ def run_browser_smoke(
                 page.wait_for_timeout(500)
                 term_1600 = _measure_terminal(page)
 
-                page.locator("#studio-terminal details summary").click()
-                page.wait_for_timeout(450)
-                term_exact_open = _measure_terminal(page)
-
-                page.locator("#studio-terminal details summary").click()
                 page.set_viewport_size({"width": 1440, "height": 900})
                 page.wait_for_timeout(450)
                 term_1440 = _measure_terminal(page)
 
                 for label, t in (
                     ("term_1600", term_1600),
-                    ("term_exact_open", term_exact_open),
                     ("term_1440", term_1440),
                 ):
-                    assert t["detailsBelowToolbar"] and t["detailsAboveDock"], (
-                        label,
-                        t,
-                    )
+                    assert t["exactSizeAbsent"], (label, t)
                     assert (
                         t["termNoVScroll"] and t["cardNoVScroll"] and t["docNoVScroll"]
                     ), (label, t)
-                assert term_exact_open["rows"] <= term_1600["rows"], (
-                    term_exact_open,
-                    term_1600,
-                )
                 assert page_errors == [], f"Uncaught browser page errors: {page_errors}"
 
                 return {
@@ -544,7 +601,6 @@ def run_browser_smoke(
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "term_rows_1600": term_1600["rows"],
-                    "term_rows_exact_open": term_exact_open["rows"],
                     "term_rows_1440": term_1440["rows"],
                     "page_errors": page_errors,
                 }

@@ -1768,9 +1768,9 @@ function _liveFields(record, keys) {
   return Object.fromEntries(keys.map(key => [key, _liveDataValue(record, key)]));
 }
 
-function _liveText(value, limit, multiline = false) {
-  if (typeof value !== "string" || value.length > limit || !value.trim() ||
-      (!multiline && value !== value.trim()) ||
+function _liveText(value, limit, multiline = false, allowEmpty = false) {
+  if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim()) ||
+      (!multiline && !allowEmpty && value !== value.trim()) ||
       _LIVE_CONTROLS.test(multiline ? value.replace(/[\n\t]/gu, "") : value) ||
       _LIVE_ENCODER.encode(value).byteLength > limit) throw new TypeError();
 }
@@ -1789,12 +1789,31 @@ function _checkedLiveProjection(value, expectedID) {
   const seen = new Set();
   checked.messages = [];
   for (let i = 0; i < length; i++) {
-    const row = _liveFields(_liveDataValue(messages, String(i)), ["id", "role", "text", "truncated"]);
+    const rawRow = _liveDataValue(messages, String(i));
+    if (!rawRow || typeof rawRow !== "object") throw new TypeError();
+    const hasFiles = Object.hasOwn(rawRow, "files");
+    const row = _liveFields(
+      rawRow,
+      hasFiles ? ["id", "role", "text", "truncated", "files"] : ["id", "role", "text", "truncated"],
+    );
     if (typeof row.id !== "string" || !_LIVE_MSG_RE.test(row.id) || seen.has(row.id) ||
         (row.role !== "user" && row.role !== "assistant") || typeof row.truncated !== "boolean") {
       throw new TypeError();
     }
-    _liveText(row.text, _LIVE_MAX_TEXT, true);
+    let cleanFiles = null;
+    if (hasFiles) {
+      if (!Array.isArray(row.files) || row.files.length === 0 || row.files.length > 16) {
+        throw new TypeError();
+      }
+      cleanFiles = row.files.map(item => {
+        const f = _liveFields(item, ["name", "mime"]);
+        _liveText(f.name, 128, false, false);
+        _liveText(f.mime, 64, false, true);
+        return f;
+      });
+      row.files = cleanFiles;
+    }
+    _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
     seen.add(row.id);
     checked.messages.push(row);
   }
@@ -1816,12 +1835,24 @@ function _liveMessage(document, row) {
   const badge = _liveEl(document, "span", "avatar", name[0]);
   badge.setAttribute("aria-hidden", "true");
   by.append(badge, _liveEl(document, "strong", "", name));
+  entry.append(by);
   if (row.role === "assistant") {
-    entry.append(by, renderMarkdown(document, row.text));
+    entry.append(renderMarkdown(document, row.text));
   } else {
-    const body = _liveEl(document, "p", "", row.text);
-    body.setAttribute("dir", "auto");
-    entry.append(by, body);
+    if (Array.isArray(row.files) && row.files.length > 0) {
+      const tray = _liveEl(document, "div", "studio-msg-files");
+      for (const f of row.files) {
+        const chip = _liveEl(document, "span", "studio-msg-file-chip");
+        chip.textContent = f.mime ? `${f.name} (${f.mime})` : f.name;
+        tray.append(chip);
+      }
+      entry.append(tray);
+    }
+    if (row.text.trim()) {
+      const body = _liveEl(document, "p", "", row.text);
+      body.setAttribute("dir", "auto");
+      entry.append(body);
+    }
   }
   if (row.truncated) {
     entry.append(_liveEl(document, "small", "transcript-notice transcript-clipped", "Message clipped."));
@@ -1939,4 +1970,402 @@ export function createLiveTranscriptView(mount, readSelection) {
   }
 
   return Object.freeze({ begin, beginRefresh, commit, clear });
+}
+
+// =========================================================================
+// Live Studio Composer — Enter to send, Shift+Enter newline, Attach/Drop/Paste
+// =========================================================================
+
+const _COMP_MOUNT_ID = "workspace-studio-composer";
+const _COMP_MOUNTED = new WeakSet();
+const _COMP_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u;
+const _COMP_MAX_TEXT = 4096;
+const _COMP_MAX_FILES = 4;
+const _COMP_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const _COMP_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const _COMP_ALLOWED_MIME = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp",
+  "application/pdf", "application/json", "application/xml",
+  "application/javascript", "application/x-yaml", "application/toml",
+]);
+const _COMP_TEXT_EXT = new Map([
+  ["md", "text/markdown"], ["txt", "text/plain"], ["log", "text/plain"], ["csv", "text/csv"],
+  ["json", "application/json"], ["yaml", "application/x-yaml"], ["yml", "application/x-yaml"],
+  ["toml", "application/toml"], ["xml", "application/xml"], ["html", "text/html"],
+  ["css", "text/css"], ["js", "text/javascript"], ["mjs", "text/javascript"],
+  ["ts", "text/plain"], ["tsx", "text/plain"], ["py", "text/x-python"], ["sh", "text/x-shellscript"],
+  ["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"],
+  ["gif", "image/gif"], ["webp", "image/webp"], ["pdf", "application/pdf"],
+]);
+
+function _resolveAttachMime(file) {
+  const raw = String(file?.type || "").trim().toLowerCase().split(";", 1)[0];
+  if (_COMP_ALLOWED_MIME.has(raw) || /^text\/[a-z0-9.+-]{1,48}$/u.test(raw)) return raw;
+  const ext = String(file?.name || "").split(".").pop()?.toLowerCase() ?? "";
+  return _COMP_TEXT_EXT.get(ext) ?? null;
+}
+
+function _formatBytesShort(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function _compSvg(document, pathD) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", pathD);
+  svg.append(p);
+  return svg;
+}
+
+function _readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = typeof reader.result === "string" ? reader.result : "";
+      const comma = url.indexOf(",");
+      if (comma < 0) reject(new TypeError("Invalid file encoding."));
+      else resolve(url.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new TypeError("Could not read file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function createLiveComposerView(mount, readSelection, send) {
+  if (mount?.localName !== "div" || mount.id !== _COMP_MOUNT_ID ||
+      mount.hasChildNodes() || _COMP_MOUNTED.has(mount) || mount.closest("form") ||
+      typeof readSelection !== "function" || typeof send !== "function") {
+    throw new TypeError("Live Studio composer requires its own empty mount.");
+  }
+  _COMP_MOUNTED.add(mount);
+  const document = mount.ownerDocument;
+  const noteID = _COMP_MOUNT_ID + "-note";
+  const compose = document.createElement("div");
+  compose.className = "compose";
+  const tray = document.createElement("div");
+  tray.className = "studio-attach-tray";
+  tray.hidden = true;
+  const foot = document.createElement("div");
+  foot.className = "compose-foot studio-compose-foot";
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.multiple = true;
+  fileInput.hidden = true;
+  fileInput.accept = "image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.json,.py,.js,.ts,.mjs,.css,.html,.yaml,.yml,.toml,.sh,.csv,.log";
+  const attachBtn = document.createElement("button");
+  attachBtn.type = "button";
+  attachBtn.className = "studio-attach-btn";
+  attachBtn.title = "Attach images, PDFs, or text files (or drag & drop / Ctrl+V)";
+  attachBtn.append(
+    _compSvg(document, "M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 1 1-2.8-2.8l8.5-8.5"),
+    " Attach",
+  );
+  const button = document.createElement("button");
+  button.className = "send";
+  button.type = "button";
+  button.append(_compSvg(document, "M12 20V4m-6 6 6-6 6 6"), " Send");
+  foot.append(attachBtn, fileInput, button);
+  const note = document.createElement("p");
+  note.id = noteID;
+  note.className = "composition-note";
+  note.textContent = "Enter to send · Shift+Enter for newline · Attach, drop, or paste images/files (sent only on Send).";
+  const status = document.createElement("p");
+  status.className = "composition-note composition-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-atomic", "true");
+
+  let editor = null;
+  let draft = null;
+  let pending = null;
+  let composing = false;
+  let staging = false;
+
+  function sameSel(a, b) {
+    return a !== null && b !== null && a.sessionID === b.sessionID && a.generation === b.generation;
+  }
+
+  function current() {
+    if (!mount.isConnected || mount.ownerDocument !== document || mount.closest("form")) return null;
+    try {
+      const { sessionID, generation } = readSelection() ?? {};
+      if (typeof sessionID === "string" && _LIVE_SESSION_RE.test(sessionID) &&
+          Number.isSafeInteger(generation) && generation >= 0) return { sessionID, generation };
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function stillCurrent(owner) {
+    const sel = current();
+    if (draft !== owner) return false;
+    if (sameSel(owner.selection, sel)) return true;
+    clear();
+    return false;
+  }
+
+  function renderTray() {
+    if (!draft || draft.files.length === 0) {
+      tray.hidden = true;
+      tray.replaceChildren();
+      return;
+    }
+    tray.hidden = false;
+    const owner = draft;
+    const chips = owner.files.map((item, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "studio-attach-chip";
+      const iconPath = item.mime.startsWith("image/")
+        ? "M4 5h16v14H4z M8 10a1.5 1.5 0 1 0 0-.01 M20 16l-5-5-4 4-2-2-5 5"
+        : "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6";
+      chip.append(_compSvg(document, iconPath));
+      const label = document.createElement("span");
+      label.className = "studio-attach-name";
+      label.textContent = `${item.name} (${_formatBytesShort(item.size)})`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "studio-attach-rm";
+      rm.textContent = "×";
+      rm.setAttribute("aria-label", `Remove ${item.name}`);
+      rm.addEventListener("click", ev => {
+        if (!ev.isTrusted || draft !== owner || pending !== null) return;
+        owner.files.splice(idx, 1);
+        owner.revision = {};
+        revalidate(owner);
+        render();
+      });
+      chip.append(label, rm);
+      return chip;
+    });
+    tray.replaceChildren(...chips);
+  }
+
+  function revalidate(owner) {
+    const text = owner.text;
+    const tooLong = text.length > _COMP_MAX_TEXT || _LIVE_ENCODER.encode(text).byteLength > _COMP_MAX_TEXT;
+    const invalid = _COMP_CONTROLS.test(text);
+    const hasContent = Boolean(text.trim()) || owner.files.length > 0;
+    owner.valid = !tooLong && !invalid && hasContent;
+    if (tooLong) owner.notice = "Message exceeds the 4 KiB text limit.";
+    else if (invalid) owner.notice = "Message contains unsupported control characters.";
+  }
+
+  function render() {
+    mount.hidden = draft === null;
+    if (editor) editor.disabled = draft === null;
+    attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
+    button.disabled = !draft?.valid || pending !== null || staging || composing ||
+      (editor !== null && editor.value !== draft.text);
+    renderTray();
+    const copy = draft === null ? ""
+      : staging ? "Reading attachment…"
+      : pending === null ? draft.notice
+      : pending === draft ? "Sending to native OpenCode…" : "Waiting for a previous Send to settle…";
+    if (status.textContent !== copy) status.textContent = copy;
+  }
+
+  async function stageFiles(fileList) {
+    const owner = draft;
+    if (!owner || !stillCurrent(owner) || pending !== null) return;
+    const incoming = Array.from(fileList || []).filter(f => f && typeof f.size === "number");
+    if (incoming.length === 0) return;
+    staging = true;
+    owner.notice = "";
+    render();
+    try {
+      let total = owner.files.reduce((acc, f) => acc + f.size, 0);
+      for (const file of incoming) {
+        if (draft !== owner || !stillCurrent(owner)) return;
+        if (owner.files.length >= _COMP_MAX_FILES) {
+          owner.notice = `Up to ${_COMP_MAX_FILES} attachments per message.`;
+          break;
+        }
+        const mime = _resolveAttachMime(file);
+        if (!mime) {
+          owner.notice = `Unsupported file type: ${file.name || file.type || "unknown"}.`;
+          continue;
+        }
+        if (file.size <= 0 || file.size > _COMP_MAX_FILE_BYTES) {
+          owner.notice = `${file.name || "File"} exceeds the 8 MiB per-file limit.`;
+          continue;
+        }
+        if (total + file.size > _COMP_MAX_TOTAL_BYTES) {
+          owner.notice = "Total attachments exceed the 10 MiB per-message limit.";
+          break;
+        }
+        const b64 = await _readFileBase64(file);
+        if (draft !== owner || !stillCurrent(owner)) return;
+        const name = (file.name || (mime.startsWith("image/") ? `pasted.${mime.split("/")[1]}` : "attachment"))
+          .replace(/[\\/]/gu, "_").slice(0, 120);
+        owner.files.push({ name, mime, size: file.size, data: b64 });
+        total += file.size;
+        owner.revision = {};
+      }
+      if (draft === owner) revalidate(owner);
+    } catch {
+      if (draft === owner) owner.notice = "Could not read one or more selected files.";
+    } finally {
+      staging = false;
+      render();
+    }
+  }
+
+  async function triggerSend() {
+    const owner = draft;
+    if (owner === null || pending !== null || staging || composing ||
+        !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
+    const revision = owner.revision;
+    const text = owner.text;
+    const files = owner.files.map(({ name, mime, data }) => ({ name, mime, data }));
+    const action = Object.freeze({ ...owner.selection, text, files });
+    pending = owner;
+    owner.notice = "";
+    render();
+    let result;
+    try { result = await send(action); }
+    catch { result = "unconfirmed"; }
+    pending = null;
+    const visible = draft;
+    if (visible !== null && !stillCurrent(visible)) return;
+    if (visible === owner) {
+      const code = typeof result === "string" ? result : result?.status;
+      if (code === "queued") {
+        if (owner.revision === revision && editor.value === text) {
+          editor.value = owner.text = "";
+          owner.files = [];
+          owner.valid = false;
+        }
+        owner.notice = "";
+      } else if (code === "refused") {
+        owner.notice = (typeof result === "object" && result?.message)
+          || "Not sent. Native OpenCode was not asked to queue this message.";
+      } else {
+        owner.notice = "Send unconfirmed. Check the transcript to see whether the message was queued.";
+      }
+    }
+    render();
+  }
+
+  function clear() {
+    draft = null;
+    composing = false;
+    staging = false;
+    fileInput.value = "";
+    if (editor !== null) editor.value = "";
+    editor = document.createElement("textarea");
+    editor.spellcheck = false;
+    editor.setAttribute("autocomplete", "off");
+    editor.setAttribute("autocorrect", "off");
+    editor.setAttribute("dir", "auto");
+    editor.setAttribute("aria-label", "Message");
+    editor.setAttribute("aria-describedby", noteID);
+    editor.placeholder = "Ask about the workspace… (Enter to send, Shift+Enter for newline, drop/paste images or files)";
+    editor.addEventListener("input", ev => {
+      if (!ev.isTrusted || draft === null || !stillCurrent(draft)) return;
+      const val = editor.value;
+      if (val !== draft.text) draft.revision = {};
+      if (val.length > _COMP_MAX_TEXT) {
+        editor.value = draft.text;
+        draft.notice = "Message exceeds the 4 KiB text limit.";
+      } else {
+        draft.text = val;
+        draft.notice = "";
+      }
+      revalidate(draft);
+      render();
+    });
+    editor.addEventListener("compositionstart", ev => {
+      if (!ev.isTrusted || draft === null) return;
+      composing = true;
+      render();
+    });
+    editor.addEventListener("compositionend", ev => {
+      if (!ev.isTrusted || draft === null) return;
+      composing = false;
+      render();
+    });
+    editor.addEventListener("keydown", ev => {
+      if (!ev.isTrusted || ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey ||
+          ev.isComposing || composing) return;
+      ev.preventDefault();
+      void triggerSend();
+    });
+    editor.addEventListener("paste", ev => {
+      if (!ev.isTrusted || !ev.clipboardData) return;
+      const files = [];
+      for (const item of Array.from(ev.clipboardData.items || [])) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length === 0 && ev.clipboardData.files?.length) {
+        files.push(...Array.from(ev.clipboardData.files));
+      }
+      if (files.length > 0) {
+        ev.preventDefault();
+        void stageFiles(files);
+      }
+    });
+    compose.replaceChildren(tray, editor, foot);
+    render();
+  }
+
+  attachBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted || draft === null || pending !== null || staging) return;
+    fileInput.value = "";
+    fileInput.click();
+  });
+  fileInput.addEventListener("change", () => {
+    if (!fileInput.files?.length) return;
+    const picked = Array.from(fileInput.files);
+    void stageFiles(picked).finally(() => { fileInput.value = ""; });
+  });
+  let dragDepth = 0;
+  compose.addEventListener("dragenter", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+    dragDepth += 1;
+    compose.classList.add("is-drop-active");
+  });
+  compose.addEventListener("dragover", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+  });
+  compose.addEventListener("dragleave", ev => {
+    if (!ev.isTrusted) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) compose.classList.remove("is-drop-active");
+  });
+  compose.addEventListener("drop", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+    dragDepth = 0;
+    compose.classList.remove("is-drop-active");
+    if (ev.dataTransfer?.files?.length) void stageFiles(ev.dataTransfer.files);
+  });
+  button.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    void triggerSend();
+  });
+
+  function refresh() {
+    const sel = current();
+    if (draft === null && sel === null) return;
+    if (!sameSel(draft?.selection ?? null, sel)) {
+      clear();
+      if (sel !== null) {
+        draft = { selection: sel, text: "", files: [], revision: null, valid: false, notice: "" };
+        render();
+      }
+    }
+  }
+
+  clear();
+  mount.append(compose, note, status);
+  return Object.freeze({ refresh, clear });
 }

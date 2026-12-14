@@ -734,6 +734,64 @@ class NativeTurnProofTests(unittest.TestCase):
             ):
                 studio._settled_turn(changed, user, digest, "queue", model)
 
+    def test_live_attached_preflight_allows_moved_busy_sessions_but_refuses_archived(
+        self,
+    ):
+        session = {
+            "id": ID,
+            "projectID": "other_project",
+            "subpath": None,
+            "location": {"directory": "/tmp/worktree/other"},
+            "parentID": "ses_parent",
+            "revert": {"messageID": "msg_old"},
+            "fork": {"from": "ses_base"},
+            "title": "Moved worktree session",
+            "time": {"created": 1, "updated": 2},
+        }
+        info = {"version": "2.5.1", "urls": [ORIGIN], "pid": 42}
+        loc = {
+            "directory": PROJECT,
+            "project": {
+                "id": "main_proj",
+                "directory": "/worktree/repository",
+                "canonical": "/worktree/repository",
+            },
+        }
+
+        def fake_get(path):
+            if path == "/api/info":
+                return info
+            if path == "/api/location":
+                return loc
+            if path == ROUTE:
+                return {"data": session}
+            if path.startswith(ROUTE + "/message"):
+                return {
+                    "data": [{"id": "msg_moved", "type": "location-switched"}],
+                    "cursor": {"next": None, "previous": None},
+                }
+            if path == "/api/session/active":
+                return {"data": {ID: {"type": "running"}}}
+            if path == ROUTE + "/inbox":
+                return {"data": [{"id": "msg_q1"}]}
+            raise AssertionError(path)
+
+        sc = scope(version="2.5.1")
+        # Non-live reviewed mode still refuses moved/forked/busy sessions
+        with self.assertRaises(
+            (studio.SendError, studio.web_studio_conversation.ConversationError)
+        ):
+            studio._preflight(fake_get, sc, live_attached=False)
+        # Live attached mode permits queueing into moved/worktree/busy sessions
+        self.assertEqual(
+            studio._preflight(fake_get, sc, live_attached=True),
+            ROUTE + "/prompt",
+        )
+        # Archived sessions are still refused even in live attached mode
+        session["time"]["archived"] = 3
+        with self.assertRaises(studio.SendError):
+            studio._preflight(fake_get, sc, live_attached=True)
+
 
 if __name__ == "__main__":
     unittest.main()

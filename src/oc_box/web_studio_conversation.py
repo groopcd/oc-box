@@ -431,10 +431,30 @@ def _project_live_message(raw, seen, hidden):
     ):
         _refuse()
     seen.add(ident)
+    files_meta = []
     if kind == "user":
         text = raw.get("text")
+        if text is None:
+            text = ""
         if not isinstance(text, str):
             return None
+        raw_files = raw.get("files")
+        if isinstance(raw_files, list):
+            for item in raw_files[:16]:
+                if not isinstance(item, dict):
+                    continue
+                fname, _ = _plain(
+                    str(item.get("name") or item.get("filename") or "attachment"),
+                    128,
+                    hidden,
+                )
+                fmime, _ = _plain(
+                    str(item.get("mime") or ""),
+                    64,
+                    hidden,
+                )
+                if fname.strip():
+                    files_meta.append({"name": fname.strip(), "mime": fmime.strip()})
     elif kind == "assistant":
         parts = raw.get("content")
         if not isinstance(parts, list):
@@ -453,9 +473,12 @@ def _project_live_message(raw, seen, hidden):
     text, clipped = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
     if any(secret in ident for secret in hidden):
         _refuse()
-    if not text.strip():
+    if not text.strip() and not files_meta:
         return None
-    return {"id": ident, "role": kind, "text": text, "truncated": clipped}
+    row = {"id": ident, "role": kind, "text": text, "truncated": clipped}
+    if files_meta:
+        row["files"] = files_meta
+    return row
 
 
 def _conversation(

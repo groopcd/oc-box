@@ -38,6 +38,7 @@ DOCUMENT_PATH = b"/oc-box/studio/document"
 CHAT_PATH = b"/oc-box/studio/chat"
 _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
+_CHAT_LIVE_ATTACH_MAX = 14 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
 MOUNT_CHALLENGE_PATH = b"/oc-box/studio/before-mount/challenge"
 MOUNT_CONFIRM_PATH = b"/oc-box/studio/before-mount/confirm"
@@ -633,6 +634,7 @@ def _head(
     chat=False,
     read_only_chat=False,
     send_only_chat=False,
+    live_attach_chat=False,
     workspace_only=False,
     terminal_enabled=False,
     deferred_mount=False,
@@ -669,14 +671,22 @@ def _head(
         and start == b"POST " + CHAT_PATH + b" HTTP/1.1"
     ):
         length = fields.get(b"content-length", b"")
+        max_chat_body = (
+            _CHAT_LIVE_ATTACH_MAX
+            if (live_attach_chat and not read_only_chat)
+            else _CHAT_TEXT_MAX
+        )
+        length_pattern = (
+            rb"[1-9][0-9]{0,7}"
+            if (live_attach_chat and not read_only_chat)
+            else rb"[1-9][0-9]{0,3}"
+        )
         if (
             origin != expected
             or b"cookie" in fields
             or fields.get(b"content-type") != b"application/octet-stream"
-            or re.fullmatch(rb"[1-9][0-9]{0,3}", length) is None
-            or not _CHAT_HEADER
-            <= (size := int(length))
-            <= _CHAT_HEADER + _CHAT_TEXT_MAX
+            or re.fullmatch(length_pattern, length) is None
+            or not _CHAT_HEADER <= (size := int(length)) <= _CHAT_HEADER + max_chat_body
             or (read_only_chat and size != _CHAT_HEADER)
         ):
             raise IngressError()
@@ -1108,6 +1118,8 @@ def _exchange(
         chat=manager_page is not None and manager_page.chat_transcript is not None,
         read_only_chat=read_only_chat,
         send_only_chat=manager_page is not None and manager_page.send_only_chat,
+        live_attach_chat=manager_page is not None
+        and manager_page.live_panels is not None,
         workspace_only=manager_page is not None and manager_page.workspace_only,
         terminal_enabled=terminal_enabled,
         deferred_mount=(
@@ -1192,11 +1204,20 @@ def _exchange(
         raise IngressError()
     body = buffer[end + len(_HEAD_END) :]
     del buffer
+    if operation is Operation.CHAT and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+        deadline = max(deadline, monotonic() + 20.0)
     while len(body) < size:
-        body.extend(recv(size - len(body) + 1))
+        want = size - len(body)
+        body.extend(recv(min(65536, want) if want > 65536 else want + 1))
     if len(body) != size or not no_surplus():
         raise IngressError()
     if read_only_chat and operation is Operation.CHAT and body[4] not in (1, 3):
+        raise IngressError()
+    if (
+        operation is Operation.CHAT
+        and body[4] != 11
+        and size > _CHAT_HEADER + _CHAT_TEXT_MAX
+    ):
         raise IngressError()
     prompt = None
     choice = None
