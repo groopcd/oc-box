@@ -2282,6 +2282,11 @@ def run_live_studio(
                         f"SSH ports: manager={mgr_port} native={nat_port}{ref_suffix}\n"
                     )
                     if validated_nonce is None:
+                        disconnect_keys = (
+                            "press Enter or Ctrl-C here"
+                            if tty is not None
+                            else "press Ctrl-C here"
+                        )
                         disconnect_effect = (
                             "Disconnecting an owning Studio syncs history and stops the container cleanly."
                             if owning
@@ -2290,12 +2295,12 @@ def run_live_studio(
                         ssh_guide = (
                             "\nTo open Studio from your local machine:\n"
                             "  1. Run this tunnel in a local terminal (replace <remote-host> with user@host\n"
-                            "     or an ~/.ssh/config alias; ssh -N stays silent with no prompt — leave it open):\n"
+                            "     or an ~/.ssh/config alias; ssh -N stays silent with no prompt -- leave it open):\n"
                             f"       ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
                             f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"
                             "  2. Within 5 minutes, paste the full URL above (including #...) into Chromium\n"
                             "     or Brave on that local machine.\n"
-                            "  3. When finished, press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).\n"
+                            f"  3. When finished, {disconnect_keys} (and Ctrl-C on the local ssh tunnel).\n"
                             f"     {disconnect_effect}\n"
                             "\n"
                             "Tip: If oc-box is installed on your local machine (no Podman or OpenCode needed there),\n"

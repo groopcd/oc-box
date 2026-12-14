@@ -1305,45 +1305,44 @@ cleanly.
 
 Because Studio binds two loopback origins on ‘127.0.0.1’ (‘manager’ and
 ‘native’) with exact ‘Host’/‘Origin’ port checks, both ports must be
-forwarded 1:1.  Two workflows are supported:
+forwarded 1:1.  Two workflows are supported.
 
-1.  **From your local machine (one command, automatic forwarding — no
-local Podman or OpenCode needed):**
+From your local machine (one command, automatic forwarding - no local
+Podman or OpenCode needed):
 
-"'sh # Open or attach to a remote project's Studio in your local
-browser: oc-box web -ssh-host user@devbox -project /work/demo
+     # Open or attach to a remote project's Studio in your local browser:
+     oc-box web --ssh-host user@devbox --project /work/demo
 
-# Attach read-only using an existing remote workspace ID (or
-~/.ssh/config alias): oc-box web -ssh-host devbox -workspace
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -read-only
+     # Attach read-only using an existing remote workspace ID (or ~/.ssh/config alias):
+     oc-box web --ssh-host devbox --workspace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --read-only
 
-# Forward both ports automatically without opening a browser, using a
-custom remote binary: oc-box web -ssh-host user@devbox -project
-/work/demo -no-open -remote-oc-box /opt/oc-box/bin/oc-box "'
+     # Forward both ports automatically without opening a browser, using a custom remote binary:
+     oc-box web --ssh-host user@devbox --project /work/demo --no-open --remote-oc-box /opt/oc-box/bin/oc-box
 
 Local ‘oc-box’ opens one multiplexed SSH session, forwards both exact
 remote loopback ports to local ‘127.0.0.1’, and opens Studio locally
 once both tunnels are active.  Remote vault unlocks, backup passphrases,
 and confirmations remain on that interactive SSH terminal.
 
-2.  **From inside an existing SSH session on the remote host:**
+From inside an existing SSH session on the remote host:
 
-"‘sh # On the remote host: oc-box web --ssh --project ~/devel/demo ’‘’
+     # On the remote host:
+     oc-box web --ssh --project ~/devel/demo
 
 This implies ‘--no-open’, extends the initial one-use pairing window to
 5 minutes, and prints step-by-step local instructions with the exact
 two-port ‘ssh -N -L’ command and Studio URL:
 
-"'text SSH ports: manager=41234 native=41235
-http://manager.<32-hex>.localhost:41234/studio#<one-use-token>
+     SSH ports: manager=41234 native=41235
+     http://manager.<32-hex>.localhost:41234/studio#<one-use-token>
 
-To open Studio from your local machine: 1.  Run this tunnel in a local
-terminal (replace <remote-host> with user@host or an ~/.ssh/config
-alias; ssh -N stays silent with no prompt — leave it open): ssh -N -L
-127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235
-<remote-host> 2.  Within 5 minutes, paste the full URL above (including
-#...)  into Chromium or Brave on that local machine.  3.  When finished,
-press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).  "'
+     To open Studio from your local machine:
+       1. Run this tunnel in a local terminal (replace <remote-host> with user@host
+          or an ~/.ssh/config alias; ssh -N stays silent with no prompt -- leave it open):
+            ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>
+       2. Within 5 minutes, paste the full URL above (including #...) into Chromium
+          or Brave on that local machine.
+       3. When finished, press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).
 
 The owner keeps the lifecycle lock and waits for attached
 terminal/web/TUI clients before final history sync and container stop.
@@ -6535,20 +6534,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6558
 Node: Commands12538
-Node: Options196638
-Node: Lifecycle and persistence283062
-Node: Distribution images285481
-Node: Sessions and recovery290768
-Node: Devices and host permissions297454
-Node: Resource reports299811
-Node: Configuration and environment302151
-Node: Files313532
-Node: Exit status324442
-Node: Examples325850
-Node: Troubleshooting328018
-Node: Installation and manuals340685
-Node: Authors and license351091
-Node: See also351698
+Node: Options196695
+Node: Lifecycle and persistence283119
+Node: Distribution images285538
+Node: Sessions and recovery290825
+Node: Devices and host permissions297511
+Node: Resource reports299868
+Node: Configuration and environment302208
+Node: Files313589
+Node: Exit status324499
+Node: Examples325907
+Node: Troubleshooting328075
+Node: Installation and manuals340742
+Node: Authors and license351148
+Node: See also351755
 
 End Tag Table
 

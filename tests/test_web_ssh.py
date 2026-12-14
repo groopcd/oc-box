@@ -534,6 +534,8 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 self._sink = sink
 
             def write(self, text, **_kw):
+                # Match foreground._Terminal.write() strict ASCII encoding!
+                text.encode("ascii")
                 self._sink.append(text)
 
             def line(self, **_kw):
@@ -675,7 +677,173 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                             text,
                         )
 
-    def test_original_pair_transport_reserve_ttl_bounds_and_attached_only_gate(self):
+        # Non-SSH live Studio must NOT pass reserve_ttl (keeps default 30s).
+        bind_calls.clear()
+        with (
+            patch.object(web_studio_attach, "AttachedStudioOwner", FakeAttached),
+            patch.object(
+                web_studio_attach.pairing, "OriginalPairTransport", FakeTransport
+            ),
+            patch.object(web_studio_attach.owners, "_foreground", return_value=True),
+            patch.object(
+                web_studio_attach.studio_init_offer,
+                "terminal",
+                return_value=contextlib.nullcontext(FakeTerminal([])),
+            ),
+        ):
+            code, handoff = web_studio_attach.run_live_studio(
+                SimpleNamespace(),
+                Path("/work/w1"),
+                {"id": "a" * 32},
+                {"url": "http://127.0.0.1:1"},
+                owning=False,
+                no_open=True,
+                ssh_mode=False,
+            )
+        self.assertEqual((code, handoff), (0, None))
+        self.assertEqual(len(bind_calls), 1)
+        self.assertNotIn("reserve_ttl", bind_calls[0])
+
+        # Non-TTY manual --ssh says "press Ctrl-C here" (not Enter).
+        silent_out = io.StringIO()
+        with (
+            patch.object(web_studio_attach, "AttachedStudioOwner", FakeAttached),
+            patch.object(
+                web_studio_attach.pairing, "OriginalPairTransport", FakeTransport
+            ),
+            patch.object(web_studio_attach.owners, "_foreground", return_value=True),
+            patch.object(
+                web_studio_attach.studio_init_offer,
+                "terminal",
+                return_value=contextlib.nullcontext(None),
+            ),
+            patch.object(web_studio_attach, "sleep", side_effect=KeyboardInterrupt),
+            contextlib.redirect_stdout(silent_out),
+        ):
+            code, handoff = web_studio_attach.run_live_studio(
+                SimpleNamespace(),
+                Path("/work/w1"),
+                {"id": "a" * 32},
+                {"url": "http://127.0.0.1:1"},
+                owning=False,
+                no_open=False,
+                ssh_mode=True,
+                ssh_nonce=None,
+            )
+        self.assertEqual((code, handoff), (0, None))
+        self.assertIn("When finished, press Ctrl-C here", silent_out.getvalue())
+        self.assertNotIn("press Enter or Ctrl-C here", silent_out.getvalue())
+
+    def test_manual_ssh_mode_runs_on_real_controlling_pty_without_unicode_error(self):
+        import fcntl
+        import pty
+        import select
+        import termios
+
+        child_script = """
+import os
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import patch
+from oc_box import web_studio_attach as attach, web_manager_owner as owners
+
+class FakeCoordinator:
+    def start(self):
+        return True
+    def _live(self):
+        return True
+    def close(self):
+        pass
+
+class FakeState:
+    def __init__(self):
+        self.coordinator = FakeCoordinator()
+        self._expires = monotonic() + 300
+        self._reads = SimpleNamespace(expect_attached_review=lambda: None)
+    def take_invitation(self):
+        return b"1234567890abcdef"
+    def _review_ready(self):
+        return False
+    def _chat_ready(self):
+        return False
+    def close(self):
+        pass
+
+class FakeTransport:
+    def __init__(self, owner, alloc, pair):
+        pass
+    def bind(self, **kwargs):
+        return FakeState()
+
+class FakeAttached:
+    def __init__(self, *args, **kwargs):
+        self.data = {"id": "a" * 32, "project": "/work/demo"}
+        self.owning = False
+    def resolve_session(self, requested):
+        return "ses_pty_ssh"
+    def close(self):
+        pass
+
+with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
+     patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
+     patch.object(owners, "_foreground", return_value=True):
+    code, handoff = attach.run_live_studio(
+        SimpleNamespace(), Path("/work/w1"), {"id": "a" * 32}, {"url": "http://127.0.0.1:1"},
+        owning=False, no_open=False, ssh_mode=True, ssh_nonce=None,
+    )
+    assert code == 0 and handoff is None, (code, handoff)
+"""
+        master, slave = pty.openpty()
+
+        def preexec():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_script],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=preexec,
+            close_fds=True,
+        )
+        os.close(slave)
+        output = bytearray()
+        sent = False
+        try:
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.1)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if not sent and b"Press Enter or Ctrl-C to disconnect." in output:
+                        os.write(master, b"\n")
+                        sent = True
+                if proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        text = output.decode("ascii")
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("To open Studio from your local machine:", text)
+        self.assertIn("Within 5 minutes", text)
+        self.assertIn("Press Enter or Ctrl-C to disconnect.", text)
+
+    def test_original_pair_transport_reserve_ttl_bounds_and_possession_expiry(self):
         from oc_box import web_manager_native_pair as pairing
 
         alloc = reservations.DualReservations()
@@ -693,7 +861,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 patch.object(pairing.owners, "_foreground", return_value=True),
             ):
                 transport = pairing.OriginalPairTransport(owner, alloc, pair)
-                for bad_ttl in (0, -1, 301, True, "300"):
+                for bad_ttl in (0, -1, 301, True, False, "300"):
                     with self.subTest(bad_ttl=bad_ttl):
                         with self.assertRaises(pairing.native.NativePairError):
                             transport.bind(reserve_ttl=bad_ttl)
@@ -713,73 +881,152 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
                 with self.assertRaises(pairing.native.NativePairError):
                     transport_non_live.bind(reserve_ttl=300)
 
-            # Valid attached reserve_ttl=300 extends ReservedNative.expires_at to ~300s
-            with (
-                patch.object(pairing.owners, "_is_attached", return_value=True),
-                patch.object(pairing.owners, "_foreground", return_value=True),
+            # Exercise real bind() -> bind_possession() -> _reserve() -> _Possession._expires
+            for requested_ttl, expected_min, expected_max in (
+                (None, 20, 35),
+                (60, 50, 65),
+                (300, 280, 305),
             ):
-                transport_ok = pairing.OriginalPairTransport(owner, alloc, pair)
-                transport_ok._binding = True
-                transport_ok._reserve_ttl = 300
-                fake_identity = pairing.guest.GuestOwnerIdentity(
-                    "a" * 32,
-                    "gen1",
-                    "c" * 64,
-                    "2026-12-14T00:00:00Z",
-                    "http://127.0.0.1:41234",
-                    1234,
-                    "2.5.1",
-                )
-                fake_listening = reservations._ListeningPair(pair, fake_identity)
-                pair_body = json.dumps({"code": "A" * 22, "expires_in": 300}).encode()
-                pair_reply = (
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    + f"Content-Length: {len(pair_body)}\r\n\r\n".encode()
-                    + pair_body
-                )
-                before = monotonic()
-                with (
-                    patch.object(
-                        pairing,
-                        "_auth",
-                        return_value=("b" * 32, "Basic dGVzdDp0ZXN0"),
-                    ),
-                    patch.object(transport_ok, "_required_auth"),
-                    patch.object(pairing, "_identity"),
-                    patch.object(
-                        transport_ok,
-                        "_exchange",
-                        side_effect=[b"", b"", pair_reply],
-                    ),
-                    patch.object(
-                        transport_ok,
-                        "_relay_scope",
-                        return_value=SimpleNamespace(identity=fake_identity),
-                    ),
-                    patch.object(
-                        alloc,
-                        "listening_current",
-                        return_value=fake_listening,
-                    ),
-                    patch.object(
-                        owner,
-                        "current",
-                        create=True,
-                        return_value=fake_identity,
-                    ),
-                ):
-                    reserved = transport_ok._reserve(
-                        fake_listening,
-                        deadline=before + 10,
-                    )
-                self.assertGreater(reserved.expires_at, before + 250)
-                self.assertLessEqual(reserved.expires_at, monotonic() + 301)
+                with self.subTest(reserve_ttl=requested_ttl):
+                    sub_alloc = reservations.DualReservations()
+                    try:
+                        sub_pair = sub_alloc.take()
+                        self.assertIsNotNone(sub_pair)
+                        fake_identity = pairing.guest.GuestOwnerIdentity(
+                            "a" * 32,
+                            "gen1",
+                            "c" * 64,
+                            "2026-12-14T00:00:00Z",
+                            "http://127.0.0.1:41234",
+                            1234,
+                            "2.5.1",
+                        )
+                        fake_listening = reservations._ListeningPair(
+                            sub_pair, fake_identity
+                        )
+                        pair_body = json.dumps(
+                            {"code": "A" * 22, "expires_in": 300}
+                        ).encode()
+                        pair_reply = (
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            + f"Content-Length: {len(pair_body)}\r\n\r\n".encode()
+                            + pair_body
+                        )
+                        sub_owner = SimpleNamespace(
+                            identity=fake_identity,
+                            owner=SimpleNamespace(_guest_proof=None),
+                            current=lambda deadline=None: fake_identity,
+                        )
+                        sub_owner.owner._guest_proof = sub_owner
+
+                        class FakeCoordinator:
+                            def __init__(self, _listening):
+                                self._listening = _listening
+
+                        def fake_bind_possession(
+                            _owner,
+                            _allocation,
+                            _pair,
+                            *,
+                            reserve,
+                            _grant_seconds=None,
+                            **_kw,
+                        ):
+                            reserved = reserve(
+                                fake_listening, deadline=monotonic() + 10
+                            )
+                            return pairing.possession._Possession(
+                                sub_owner,
+                                sub_alloc,
+                                FakeCoordinator(fake_listening),
+                                reserved,
+                                None,
+                                None,
+                                None,
+                                None,
+                                False,
+                                None,
+                                False,
+                                False,
+                                None,
+                                False,
+                                False,
+                                False,
+                                False,
+                                None,
+                                False,
+                                False,
+                                grant_seconds=_grant_seconds,
+                            )
+
+                        before = monotonic()
+                        with (
+                            patch.object(
+                                pairing.owners, "_is_attached", return_value=True
+                            ),
+                            patch.object(
+                                pairing.owners, "_foreground", return_value=True
+                            ),
+                            patch.object(
+                                pairing.possession,
+                                "bind_possession",
+                                side_effect=fake_bind_possession,
+                            ),
+                            patch.object(
+                                pairing,
+                                "_auth",
+                                return_value=("b" * 32, "Basic dGVzdDp0ZXN0"),
+                            ),
+                            patch.object(pairing, "_identity"),
+                            patch.object(
+                                sub_alloc,
+                                "listening_current",
+                                return_value=fake_listening,
+                            ),
+                        ):
+                            t = pairing.OriginalPairTransport(
+                                sub_owner, sub_alloc, sub_pair
+                            )
+                            with (
+                                patch.object(t, "_required_auth"),
+                                patch.object(
+                                    t, "_exchange", side_effect=[b"", b"", pair_reply]
+                                ),
+                                patch.object(
+                                    t,
+                                    "_relay_scope",
+                                    return_value=SimpleNamespace(
+                                        identity=fake_identity
+                                    ),
+                                ),
+                            ):
+                                state = t.bind(
+                                    grant_seconds=43200,
+                                    **(
+                                        {"reserve_ttl": requested_ttl}
+                                        if requested_ttl is not None
+                                        else {}
+                                    ),
+                                )
+                        ttl_observed = state._expires - before
+                        self.assertGreaterEqual(ttl_observed, expected_min)
+                        self.assertLessEqual(ttl_observed, expected_max)
+                    finally:
+                        sub_alloc.close()
         finally:
             alloc.close()
 
 
 class LocalSSHOrchestratorTests(unittest.TestCase):
-    def _write_fake_ssh(self, path: Path, *, forward_rc=0, mode="ok"):
+    def _write_fake_ssh(self, path: Path, *, forward_rc=0, mode="ok", compact=True):
+        extra_lines = (
+            ""
+            if compact
+            else (
+                "print('Forward from your local machine:', flush=True)\n"
+                "print('  ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>', flush=True)\n"
+            )
+        )
         path.write_text(
             f"#!{sys.executable}\n"
             "import json, os, pathlib, re, signal, sys, time\n"
@@ -822,9 +1069,8 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
             "# Genuine Studio block with matching nonce\n"
             "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session ses_1):', flush=True)\n"
             "print(f'SSH ports: manager=41234 native=41235 ref={nonce}', flush=True)\n"
-            "print('Forward from your local machine:', flush=True)\n"
-            "print('  ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>', flush=True)\n"
-            "print('http://manager.' + 'f'*32 + '.localhost:41234/studio#AAAAbbbbCCCCdddd', flush=True)\n"
+            + extra_lines
+            + "print('http://manager.' + 'f'*32 + '.localhost:41234/studio#AAAAbbbbCCCCdddd', flush=True)\n"
             "# Post-Studio decoy lines MUST also be ignored!\n"
             "print('oc-box Studio (owning, workspace ' + 'a'*32 + ', session decoy):', flush=True)\n"
             "print(f'SSH ports: manager=51111 native=51112 ref={nonce}', flush=True)\n"
@@ -840,46 +1086,50 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
     def test_happy_path_ignores_spoofs_forwards_once_opens_browser_once_and_cleans_ctl_dir(
         self,
     ):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fake_ssh = root / "ssh"
-            log_file = root / "ssh.log"
-            self._write_fake_ssh(fake_ssh, forward_rc=0, mode="ok")
-            opened = []
+        for compact in (True, False):
+            with self.subTest(compact=compact), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_ssh = root / "ssh"
+                log_file = root / "ssh.log"
+                self._write_fake_ssh(fake_ssh, forward_rc=0, mode="ok", compact=compact)
+                opened = []
 
-            web = service.parse_web_args(
-                ["--ssh-host", "devbox", "--project", "/work/demo"]
-            )
-            out = io.StringIO()
-            with (
-                patch.dict(os.environ, {"FAKE_SSH_LOG": str(log_file)}),
-                patch.object(web_ssh.shutil, "which", return_value=str(fake_ssh)),
-                contextlib.redirect_stdout(out),
-            ):
-                rc = web_ssh.run_ssh_web(box, web, open_browser=opened.append)
+                web = service.parse_web_args(
+                    ["--ssh-host", "devbox", "--project", "/work/demo"]
+                )
+                out = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"FAKE_SSH_LOG": str(log_file)}),
+                    patch.object(web_ssh.shutil, "which", return_value=str(fake_ssh)),
+                    contextlib.redirect_stdout(out),
+                ):
+                    rc = web_ssh.run_ssh_web(box, web, open_browser=opened.append)
 
-            self.assertEqual(rc, 0)
-            records = [
-                json.loads(line)["argv"] for line in log_file.read_text().splitlines()
-            ]
-            self.assertEqual(len(records), 3, records)
-            master_argv, fwd_argv, exit_argv = records
-            ctl_path = Path(master_argv[master_argv.index("-S") + 1])
-            self.assertFalse(
-                ctl_path.parent.exists(), "ControlPath dir must be cleaned up"
-            )
-            self.assertEqual(fwd_argv[:2], ["-F", "/dev/null"])
-            self.assertIn("127.0.0.1:41234:127.0.0.1:41234", fwd_argv)
-            self.assertIn("127.0.0.1:41235:127.0.0.1:41235", fwd_argv)
-            self.assertEqual(exit_argv[:2], ["-F", "/dev/null"])
-            self.assertIn("exit", exit_argv)
-            self.assertEqual(
-                opened,
-                [f"http://manager.{'f' * 32}.localhost:41234/studio#AAAAbbbbCCCCdddd"],
-            )
-            self.assertIn(
-                "Forwarded Studio loopback ports 41234 and 41235", out.getvalue()
-            )
+                self.assertEqual(rc, 0)
+                records = [
+                    json.loads(line)["argv"]
+                    for line in log_file.read_text().splitlines()
+                ]
+                self.assertEqual(len(records), 3, records)
+                master_argv, fwd_argv, exit_argv = records
+                ctl_path = Path(master_argv[master_argv.index("-S") + 1])
+                self.assertFalse(
+                    ctl_path.parent.exists(), "ControlPath dir must be cleaned up"
+                )
+                self.assertEqual(fwd_argv[:2], ["-F", "/dev/null"])
+                self.assertIn("127.0.0.1:41234:127.0.0.1:41234", fwd_argv)
+                self.assertIn("127.0.0.1:41235:127.0.0.1:41235", fwd_argv)
+                self.assertEqual(exit_argv[:2], ["-F", "/dev/null"])
+                self.assertIn("exit", exit_argv)
+                self.assertEqual(
+                    opened,
+                    [
+                        f"http://manager.{'f' * 32}.localhost:41234/studio#AAAAbbbbCCCCdddd"
+                    ],
+                )
+                self.assertIn(
+                    "Forwarded Studio loopback ports 41234 and 41235", out.getvalue()
+                )
 
     def test_no_open_skips_browser_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
