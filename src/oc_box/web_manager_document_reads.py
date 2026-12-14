@@ -223,12 +223,19 @@ class _DocumentReads:
     def _live(self):
         # Called under the state lock. No callbacks that may acquire it.
         now = monotonic()
-        if self._grant is not None and (
-            now >= self._grant.expires_at
-            or (self._pending is not None and now >= self._pending.expires_at)
-            or not self._coordinator._live()
-        ):
-            self._close_locked()
+        if self._grant is not None:
+            if (
+                self._pending is not None
+                and now >= self._pending.expires_at
+                and owners._is_attached(self._owner)
+            ):
+                self._pending = None
+            if (
+                now >= self._grant.expires_at
+                or (self._pending is not None and now >= self._pending.expires_at)
+                or not self._coordinator._live()
+            ):
+                self._close_locked()
         return self._grant is not None
 
     def phase(self, listening, *, deadline):
@@ -545,7 +552,10 @@ class _DocumentReads:
                     written = exchange._write_read_nonce(request, nonce, deadline)
                 finally:
                     if not written:
-                        self._close_locked()
+                        if approval or not owners._is_attached(self._owner):
+                            self._close_locked()
+                        else:
+                            self._pending = None
                 return
             if (
                 request.operation
@@ -560,7 +570,10 @@ class _DocumentReads:
             # The matching attempt spends the nonce even on refusal.
             self._pending = None
             wanted = pending.query
-            deadline = min(deadline, pending.expires_at)
+            live_attached = not approval and owners._is_attached(self._owner)
+            challenge_deadline = min(grant.expires_at, pending.expires_at)
+            if not live_attached:
+                deadline = min(deadline, challenge_deadline)
             target = b"approval" if wanted is None else ingress._READ_TARGETS[wanted]
             transcript = _PROOF_DOMAIN + target + b"\0" + nonce
             session_view = pending.session_view
@@ -571,12 +584,14 @@ class _DocumentReads:
             if (
                 wanted != query
                 or (step and session_view is not self._session_view)
+                or monotonic() >= challenge_deadline
                 or monotonic() >= deadline
                 or not hmac.compare_digest(
                     hmac.digest(self._key, transcript, "sha256"), proof
                 )
             ):
-                self._close_locked()
+                if not live_attached:
+                    self._close_locked()
                 return
             identity = exchange.identity
             proposals = self._session_proposals if browse else None
@@ -585,13 +600,17 @@ class _DocumentReads:
             def retired(confirmed):
                 with self._lock:
                     if confirmed is not True:
-                        self._close_locked()
+                        if not live_attached:
+                            self._close_locked()
+                        elif self._using is identity:
+                            self._using = None
                         return False
                     if self._using is not identity:
                         return True
                     self._using = None
                     if monotonic() >= deadline:
-                        self._close_locked()
+                        if not live_attached:
+                            self._close_locked()
                     elif shown is not None and self._grant is grant:
                         self._session_view = shown
                         if offered is not None:
@@ -620,12 +639,15 @@ class _DocumentReads:
             with self._lock:
                 if not self._live() or self._using is not identity:
                     return False
-            if (
-                not exchange.current_after_phase(request, deadline)
-                or self._paired_for(launch.document.response)
-                is not launch.document.pairing
-            ):
+            pairing_ok = (
+                self._paired_for(launch.document.response) is launch.document.pairing
+            )
+            if not pairing_ok:
                 self.close()
+                return False
+            if not exchange.current_after_phase(request, deadline):
+                if not live_attached:
+                    self.close()
                 return False
             with self._lock:
                 return (
@@ -699,7 +721,8 @@ class _DocumentReads:
             with self._lock:
                 if self._live() and self._grant is grant and self._using is identity:
                     if not exchange._write_read_result(request, query, body, deadline):
-                        self._close_locked()
+                        if not live_attached:
+                            self._close_locked()
                     elif approval:
                         self._approval_reported = True
                     elif browse:

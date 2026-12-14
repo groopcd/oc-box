@@ -618,7 +618,12 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
 
                 def fake_sb_api(method, path, value=None):
                     if path == "/api/session/active":
-                        return {"data": {"ses_sb1": {"type": "running"}}}
+                        return {
+                            "data": {
+                                "ses_sb1": {"type": "running"},
+                                "ses_sb_child": {"type": "running"},
+                            }
+                        }
                     if path == "/api/session/ses_sb1":
                         return {
                             "data": {
@@ -652,6 +657,8 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                                 {
                                     "id": "job_1",
                                     "kind": "subagent",
+                                    "sessionID": "ses_sb1",
+                                    "childSessionID": "ses_sb_child",
                                     "title": "Explorer",
                                     "status": "running",
                                 }
@@ -907,6 +914,63 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_live_sidebar_ignores_stale_subagent_and_live_reads_survive_expired_nonce(
+        self,
+    ):
+        from time import monotonic
+        from oc_box import web_manager_document_reads as doc_reads
+
+        # 1. Stale/cancelled subagent row in /api/experimental/job must not show as running
+        fake = object.__new__(attach.AttachedStudioOwner)
+        fake.data = {"id": "a" * 32, "distro": "tumbleweed", "project": "/tmp"}
+        fake.owner = type("O", (), {"path": Path("/tmp"), "box": box})()
+
+        def fake_api(method, path, body=None):
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/experimental/job"):
+                return {
+                    "data": [
+                        {
+                            "id": "job_old_sub",
+                            "kind": "subagent",
+                            "sessionID": "ses_s1",
+                            "childSessionID": "ses_dead_child",
+                            "title": "Old cancelled review",
+                            "status": "running",
+                        },
+                        {
+                            "id": "job_foreign",
+                            "kind": "shell",
+                            "sessionID": "ses_other",
+                            "title": "Other tab job",
+                            "status": "running",
+                        },
+                    ]
+                }
+            return {"data": []}
+
+        fake.api_request = fake_api
+        sb = fake.live_session_sidebar("ses_s1")
+        self.assertEqual(len(sb["jobs"]), 1)
+        self.assertFalse(sb["jobs"][0]["running"])
+        self.assertEqual(sb["jobs"][0]["status"], "settled")
+
+        # 2. Live attached DocumentReads clears an expired pending nonce instead of closing grant
+        reads_obj = object.__new__(doc_reads._DocumentReads)
+        reads_obj._owner = fake
+        reads_obj._coordinator = type("C", (), {"_live": lambda self: True})()
+        reads_obj._grant = doc_reads.ReadGrant(None, frozenset(), monotonic() + 3600)
+        reads_obj._pending = doc_reads._PendingRead(
+            b"x" * 32, None, monotonic() - 10, None
+        )
+        reads_obj._closed = type("E", (), {"set": lambda self: None})()
+        closed_called = []
+        reads_obj._close_locked = lambda: closed_called.append(True)
+        self.assertTrue(reads_obj._live())
+        self.assertIsNone(reads_obj._pending)
+        self.assertEqual(closed_called, [])
 
 
 if __name__ == "__main__":

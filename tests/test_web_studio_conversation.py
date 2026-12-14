@@ -796,6 +796,47 @@ class ConversationTests(unittest.TestCase):
         )
         self.assertNotIn("activity", res_idle)
 
+        # 5. Stale/cancelled subagent row (status="running" in DB, child NOT in /api/session/active)
+        #    and foreign-session jobs must NOT trigger phantom "1 background task running…"
+        stale_jobs = [
+            {
+                "id": "job_stale_sub",
+                "kind": "subagent",
+                "sessionID": ID,
+                "childSessionID": "ses_cancelled_child",
+                "status": "running",
+            },
+            {
+                "id": "job_other_tab",
+                "kind": "shell",
+                "sessionID": "ses_other_tab",
+                "status": "running",
+            },
+        ]
+        res_stale = studio._conversation(
+            req_with_state({}, stale_jobs),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertNotIn("activity", res_stale)
+
+        # 6. Truly active subagent whose childSessionID IS in /api/session/active DOES show up
+        res_live_sub = studio._conversation(
+            req_with_state({"ses_cancelled_child": {"type": "running"}}, stale_jobs),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_live_sub["activity"]["phase"], "jobs")
+        self.assertEqual(res_live_sub["activity"]["jobs"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

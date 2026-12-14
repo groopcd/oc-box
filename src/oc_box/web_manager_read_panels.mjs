@@ -822,13 +822,14 @@ async function mountApprovedReads(mount, {
     }
     const controller = new AbortController();
     pending = controller;
-    const deadline = window.performance.now() + readTimeout;
+    const timeoutMs = liveMode ? (token === "measure" ? 45000 : 20000) : readTimeout;
+    const deadline = window.performance.now() + timeoutMs;
     const abortOnly = () => {
       if (pending === controller) pending = null;
       controller.abort();
     };
     const onStop = liveMode ? abortOnly : revoke;
-    const timeout = window.setTimeout(onStop, readTimeout);
+    const timeout = window.setTimeout(onStop, timeoutMs);
     signal?.addEventListener("abort", onStop, { once: true });
     const check = () => {
       if (!readKey || pending !== controller || controller.signal.aborted ||

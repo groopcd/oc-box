@@ -483,6 +483,42 @@ def _project_live_message(raw, seen, hidden):
     return row
 
 
+def _job_is_live_running(job, session_id, active_sessions):
+    """Return True only if an OpenCode job is genuinely running for `session_id`."""
+    if not isinstance(job, dict) or job.get("status") != "running":
+        return False
+    job_sid = job.get("sessionID")
+    if isinstance(job_sid, str) and job_sid and job_sid != session_id:
+        return False
+    if job.get("kind") == "subagent":
+        if not isinstance(active_sessions, dict) or not active_sessions:
+            return False
+        child_sid = None
+        for key in ("childSessionID", "child_session_id"):
+            val = job.get(key)
+            if isinstance(val, str) and val:
+                child_sid = val
+                break
+        if child_sid is None:
+            rec = job.get("recovery")
+            if isinstance(rec, dict) and isinstance(rec.get("childSessionID"), str):
+                child_sid = rec["childSessionID"]
+        if child_sid is None:
+            meta = job.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("sessionID"), str):
+                child_sid = meta["sessionID"]
+        if child_sid is None:
+            jid = job.get("id")
+            if isinstance(jid, str) and jid.startswith("ses"):
+                child_sid = jid
+        if child_sid is not None:
+            return child_sid in active_sessions
+        # Subagent job with no identifiable child ID cannot be verified as active
+        # unless at least one non-parent session is actively running.
+        return any(k != session_id for k in active_sessions)
+    return True
+
+
 def _conversation(
     request,
     origin,
@@ -622,14 +658,17 @@ def _conversation(
         # so an unavailable optional endpoint never aborts transcript reads.
         running = False
         active_state_type = ""
+        active_map = {}
         running_jobs = 0
         try:
             raw_active = _data(fetch("/api/session/active"))
-            if isinstance(raw_active, dict) and ident in raw_active:
-                running = True
-                entry = raw_active.get(ident)
-                if isinstance(entry, dict) and isinstance(entry.get("type"), str):
-                    active_state_type = entry["type"].strip().lower()
+            if isinstance(raw_active, dict):
+                active_map = raw_active
+                if ident in raw_active:
+                    running = True
+                    entry = raw_active.get(ident)
+                    if isinstance(entry, dict) and isinstance(entry.get("type"), str):
+                        active_state_type = entry["type"].strip().lower()
         except Exception:
             pass
         try:
@@ -640,7 +679,7 @@ def _conversation(
                 running_jobs = sum(
                     1
                     for j in raw_jobs[:64]
-                    if isinstance(j, dict) and j.get("status") == "running"
+                    if _job_is_live_running(j, ident, active_map)
                 )
         except Exception:
             pass

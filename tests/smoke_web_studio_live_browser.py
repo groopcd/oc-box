@@ -93,6 +93,10 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
         if "SLOW_THINK_PROBE" in u_str:
             time.sleep(2.2)
             reply = "SLOW_THINK_ACK_OK"
+        elif "QUEUED_WHILE_THINKING_PROBE" in u_str:
+            reply = "QUEUED_WHILE_THINKING_ACK_OK"
+        elif "SECOND_TAB_SEED" in u_str:
+            reply = "SECOND_TAB_READY_OK"
         elif "ENTER_SEND_PROBE" in u_str:
             reply = "ENTER_SEND_ACK_OK"
         elif "BUTTON_SEND_PROBE" in u_str:
@@ -165,6 +169,16 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             "location": {{"directory": str(proj)}},
             "title": "web studio",
         }})["data"]["id"]
+        s2 = native_api(url, pw, "POST", "/api/session", {{
+            "location": {{"directory": str(proj)}},
+            "title": "second studio tab",
+        }})["data"]["id"]
+        subprocess.run(
+            [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s2,
+             "--model", "mockprov/mock-model", "SECOND_TAB_SEED"],
+            cwd=str(proj), env=env_run, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=45, check=True,
+        )
         subprocess.run(
             [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s1,
              "--model", "mockprov/mock-model", "**keep user literal** please review"],
@@ -549,28 +563,109 @@ def run_browser_smoke(
                     }"""
                 )
 
-                # 4c. Delayed LLM turn: verify live Thinking indicator appears while working and hides once idle!
+                # 4c. Delayed LLM turn: verify live Thinking indicator appears while working,
+                #     composer stays UNLOCKED and accepts & queues another message mid-flight,
+                #     and thinking bar hides once both turns settle!
                 editor.click()
                 editor.type("SLOW_THINK_PROBE")
                 editor.press("Enter")
                 page.wait_for_function(
                     """() => {
                       const bar = document.getElementById("studio-thinking-bar");
-                      return bar !== null && bar.hidden === false && (bar.textContent || "").length > 0;
+                      const ta = document.querySelector("#workspace-studio-composer textarea");
+                      return bar !== null && bar.hidden === false && ta !== null && ta.disabled === false;
                     }""",
                     timeout=10_000,
                 )
+                editor.click()
+                editor.type("QUEUED_WHILE_THINKING_PROBE")
+                editor.press("Enter")
                 page.wait_for_function(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript")?.textContent || "";
                       const bar = document.getElementById("studio-thinking-bar");
-                      return tr.includes("SLOW_THINK_ACK_OK") && bar !== null && bar.hidden === true;
+                      return tr.includes("SLOW_THINK_ACK_OK") && tr.includes("QUEUED_WHILE_THINKING_ACK_OK") &&
+                        bar !== null && bar.hidden === true;
                     }""",
-                    timeout=30_000,
+                    timeout=35_000,
                 )
 
-                # 5. Switch back to Studio -> verify Status card deck symmetry
+                # 4d. First-click session switching (never dropped by background pollers!)
+                page.locator(
+                    "#studio-sessions-rail button.studio-rail-item",
+                    has_text="second studio tab",
+                ).click()
+                page.wait_for_function(
+                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SECOND_TAB_READY_OK")""",
+                    timeout=20_000,
+                )
+                page.locator(
+                    "#studio-sessions-rail button.studio-rail-item",
+                    has_text="web studio",
+                ).click()
+                page.wait_for_function(
+                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SLOW_THINK_ACK_OK")""",
+                    timeout=20_000,
+                )
+
+                # 5. Switch back to Studio -> verify Status, Settings, Logs, Storage + Measure usage!
                 page.locator(".studio-layout-picker button", has_text="Studio").click()
+                page.wait_for_function(
+                    """() => document.querySelectorAll("#studio-live-status .studio-dash-card").length >= 6""",
+                    timeout=15_000,
+                )
+                # Verify Settings loads cleanly on first click (never starved by pollers)
+                page.locator(
+                    "#studio-approved-panels button", has_text="Settings"
+                ).click()
+                page.wait_for_function(
+                    """() => document.querySelectorAll("#studio-live-settings .studio-settings-card").length >= 4""",
+                    timeout=15_000,
+                )
+                # Verify Logs refresh, Storage refresh + Measure usage, and Logs refresh AGAIN (grant stays alive!)
+                page.locator("#studio-approved-panels button", has_text="Logs").click()
+                page.locator("#studio-status button", has_text="Refresh logs").click()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.getElementById("studio-status")?.textContent || "";
+                      return !t.includes("Workspace snapshot could not be verified.") && !t.includes("Reading workspace snapshot");
+                    }""",
+                    timeout=20_000,
+                )
+                page.locator(
+                    "#studio-approved-panels button", has_text="Storage"
+                ).click()
+                page.locator(
+                    "#studio-status button", has_text="Refresh storage"
+                ).click()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.getElementById("studio-status")?.textContent || "";
+                      return t.includes("Snapshot returned.") || t.includes("Workspace snapshot could not be verified.");
+                    }""",
+                    timeout=20_000,
+                )
+                page.locator("#studio-status button", has_text="Measure usage").click()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.getElementById("studio-status")?.textContent || "";
+                      return t.includes("Storage measurement returned.") || t.includes("Storage measurement could not be verified.");
+                    }""",
+                    timeout=20_000,
+                )
+                # Critical resilience check: Logs & Terminals MUST STILL WORK after a Storage/Measure error!
+                page.locator("#studio-approved-panels button", has_text="Logs").click()
+                page.locator("#studio-status button", has_text="Refresh logs").click()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.getElementById("studio-status")?.textContent || "";
+                      return !t.includes("Workspace snapshot could not be verified.") && !t.includes("Reading workspace snapshot");
+                    }""",
+                    timeout=20_000,
+                )
+                page.locator(
+                    "#studio-approved-panels button", has_text="Status"
+                ).click()
                 page.wait_for_function(
                     """() => document.querySelectorAll("#studio-live-status .studio-dash-card").length >= 6""",
                     timeout=15_000,

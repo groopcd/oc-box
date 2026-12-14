@@ -1217,12 +1217,17 @@ def _exchange(
         Operation.STOCK_CHOICE,
         Operation.ORIGINAL_MOUNT,
         Operation.STOCK_MOUNT,
-    ) or (
+    ):
+        deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
+    elif (
         operation is Operation.READ_PROOF
         and manager_page is not None
         and b'data-live-operations="true"' in manager_page.html
     ):
-        deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
+        live_read_seconds = (
+            45.0 if query is not None and query.kind is ReadKind.MEASURE else 20.0
+        )
+        deadline = max(deadline, monotonic() + live_read_seconds)
     if manager_page is None and (
         operation in _PAGE_ASSETS
         or operation is Operation.NATIVE_BOOTSTRAP

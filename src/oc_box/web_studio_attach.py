@@ -629,6 +629,10 @@ class AttachedStudioOwner:
             except Exception:
                 pass
             try:
+                if __package__:
+                    from .web_studio_conversation import _job_is_live_running
+                else:
+                    from web_studio_conversation import _job_is_live_running
                 raw_jobs = self.api_request(
                     "GET", f"/api/experimental/job?sessionID={sid}"
                 )
@@ -639,15 +643,22 @@ class AttachedStudioOwner:
                     if isinstance(raw_jobs, list)
                     else []
                 )
-                running_j = [
+                scoped_items = [
                     j
                     for j in items
-                    if isinstance(j, dict) and j.get("status") == "running"
+                    if isinstance(j, dict)
+                    and (
+                        not isinstance(j.get("sessionID"), str)
+                        or not j["sessionID"]
+                        or j["sessionID"] == sid
+                    )
                 ]
+                running_j = [
+                    j for j in scoped_items if _job_is_live_running(j, sid, active_map)
+                ]
+                running_ids = {id(j) for j in running_j}
                 other_j = [
-                    j
-                    for j in reversed(items)
-                    if isinstance(j, dict) and j.get("status") != "running"
+                    j for j in reversed(scoped_items) if id(j) not in running_ids
                 ]
                 for j in (running_j + other_j)[:12]:
                     jid = str(j.get("id") or "")
@@ -655,14 +666,20 @@ class AttachedStudioOwner:
                     jtitle = str(
                         j.get("title") or j.get("description") or j.get("agent") or jid
                     )[:120]
-                    jstatus = str(j.get("status") or "unknown")[:24]
+                    is_live_run = id(j) in running_ids
+                    raw_status = str(j.get("status") or "unknown")[:24]
+                    jstatus = (
+                        "running"
+                        if is_live_run
+                        else ("settled" if raw_status == "running" else raw_status)
+                    )
                     job_rows.append(
                         {
                             "id": jid[:80],
                             "kind": jkind[:24],
                             "title": jtitle,
                             "status": jstatus,
-                            "running": jstatus == "running",
+                            "running": is_live_run,
                         }
                     )
             except Exception:

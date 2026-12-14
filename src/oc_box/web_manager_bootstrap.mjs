@@ -54,12 +54,6 @@ function once(target, name, accept, signal) {
   });
 }
 
-const layoutNotes = Object.freeze({
-  studio: ["Studio.", "Sessions, chat and workspace context. Drag the dividers, or focus one and use the arrow keys."],
-  focus: ["Chat focus.", "Full-width conversation without the workspace inspector."],
-  manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Backup/Restore, Terminals, and Settings."],
-});
-
 function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoActivate = false, onPanelsReady = null, onPanelChange = null) {
   function retire() {
     onApproved = null;
@@ -214,7 +208,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     ? "Message queued; transcript updates automatically."
     : "Queueing does not confirm execution or a reply. Use Refresh transcript to check again.";
   let ordinal = 0, pending = null, opening = false, attempted = false;
-  let prioritySend = false;
+  let priorityOps = 0, switchSeq = 0;
   let pendingWaiters = [];
   let lastTranscriptKey = "";
   let chatActive = false;
@@ -231,6 +225,19 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const t = setTimeout(done, timeoutMs);
       pendingWaiters.push(done);
     });
+  }
+
+  async function withPriority(fn) {
+    priorityOps += 1;
+    try {
+      const dl = performance.now() + 10000;
+      while ((pending || opening) && alive() && performance.now() < dl) {
+        await waitForIdle(Math.max(50, dl - performance.now()));
+      }
+      return await fn();
+    } finally {
+      priorityOps -= 1;
+    }
   }
   let stockFrame = null, stockMounted = false, stockWindow = null;
   let originalCheck = null;
@@ -387,14 +394,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
-    if (liveRail) prioritySend = true;
-    try {
-      if (liveRail) {
-        const deadline = performance.now() + 10000;
-        while (pending && active() && !opening && performance.now() < deadline) {
-          await waitForIdle(Math.max(50, deadline - performance.now()));
-        }
-      }
+    const run = async () => {
       if (!active() || pending || opening || sessionID !== root.sessionID ||
           generation !== root.generation) return "refused";
       stopFollow();
@@ -416,14 +416,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           });
           scheduleChatPoll(500);
         } else {
-          // A display-side failure cannot change the verified Send receipt.
           try { followOnce(epoch); } catch { stopFollow(); }
         }
       }
       return liveRail ? result : code;
-    } finally {
-      if (liveRail) prioritySend = false;
-    }
+    };
+    return liveRail ? withPriority(run) : run();
   };
   const composer = readOnly ? null
     : (liveRail && livePanelsMod?.createLiveComposerView)
@@ -478,7 +476,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function pollLiveTranscript() {
-    if (!liveRail || prioritySend || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (!liveRail || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
     const sid = root.sessionID;
     try {
@@ -650,490 +648,71 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let syncRailManagerNav = () => {};
   let handleLivePanel = null;
 
-  async function runLive(kind, text = "", { wait = false } = {}) {
-    if (!alive() || prioritySend) return null;
+  async function runLive(kind, text = "", { wait = false, priority = false } = {}) {
+    if (!alive()) return null;
+    if (priority) {
+      return withPriority(() => (!alive() || pending || opening) ? null : action(kind, text));
+    }
+    if (priorityOps > 0) return null;
     if (wait) {
-      for (let i = 0; i < 50 && (pending || opening) && alive() && !prioritySend; i += 1) {
-        await new Promise(r => setTimeout(r, 60));
+      const dl = performance.now() + 3000;
+      while ((pending || opening) && alive() && priorityOps === 0 && performance.now() < dl) {
+        await waitForIdle(Math.max(50, dl - performance.now()));
       }
     }
-    if (!alive() || prioritySend || pending || opening) return null;
+    if (!alive() || priorityOps > 0 || pending || opening) return null;
     return action(kind, text);
   }
 
   async function switchSession(nextID, nextTitle = "") {
-    if (!alive() || pending || opening || typeof nextID !== "string" ||
+    if (!alive() || typeof nextID !== "string" ||
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
-    stopObservations();
+    const seq = ++switchSeq;
     if (mount.hidden) show(false);
-    const prev = root;
-    root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
-    chatChoice.dataset.session = nextID;
     syncRailActive(nextID, nextTitle);
-    composer?.refresh();
-    const ticket = transcript.begin();
-    if (ticket === null) return;
-    try {
-      const value = await action(4, nextID);
-      if (!alive()) return;
-      if (transcript.commit(ticket, value)) {
-        lastTranscriptKey = transcriptKey(nextID, value);
-        syncActivity(value);
-        notice.textContent = "";
+    await withPriority(async () => {
+      if (seq !== switchSeq || !alive() || pending || opening) return;
+      stopObservations();
+      const prev = root;
+      root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
+      chatChoice.dataset.session = nextID;
+      composer?.refresh();
+      const ticket = transcript.begin();
+      if (ticket === null) return;
+      try {
+        const value = await action(4, nextID);
+        if (!alive() || seq !== switchSeq) return;
+        if (transcript.commit(ticket, value)) {
+          lastTranscriptKey = transcriptKey(nextID, value);
+          syncActivity(value);
+          notice.textContent = "";
+        }
+        if (refreshSidebar) void refreshSidebar();
+        if (liveRail) scheduleChatPoll();
+      } catch {
+        if (alive() && seq === switchSeq) {
+          root = prev;
+          chatChoice.dataset.session = prev.sessionID;
+          syncRailActive(prev.sessionID, "");
+          transcript.commit(ticket, null);
+          notice.textContent = "Could not load the selected session transcript.";
+        }
       }
-      if (refreshSidebar) void refreshSidebar();
-      if (liveRail) scheduleChatPoll();
-    } catch {
-      if (alive()) {
-        root = prev;
-        chatChoice.dataset.session = prev.sessionID;
-        syncRailActive(prev.sessionID, "");
-        transcript.commit(ticket, null);
-        notice.textContent = "Could not load the selected session transcript.";
-      }
-    }
+    });
   }
 
-  if (liveRail) {
+  if (liveRail && livePanelsMod?.mountLiveStudioShell) {
     const mainEl = document.querySelector("main");
     if (mainEl) {
-      const svgNS = "http://www.w3.org/2000/svg";
-      const icon = pathD => {
-        const svg = document.createElementNS(svgNS, "svg");
-        svg.setAttribute("class", "studio-icon");
-        svg.setAttribute("viewBox", "0 0 24 24");
-        svg.setAttribute("aria-hidden", "true");
-        const p = document.createElementNS(svgNS, "path");
-        p.setAttribute("d", pathD);
-        svg.append(p);
-        return svg;
-      };
-      mainEl.dataset.studioRail = "true";
-      mainEl.dataset.layout = "studio";
-
-      // 1. Top Masthead matching the Studio README / original design
-      const masthead = document.createElement("header");
-      masthead.id = "studio-masthead";
-      const brand = document.createElement("div");
-      brand.className = "studio-brand";
-      brand.append(icon("m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4.5-17.5 9 5"),
-        document.createTextNode("oc-box"));
-      const project = document.createElement("div");
-      project.className = "studio-project";
-      const projEyebrow = document.createElement("span");
-      projEyebrow.className = "studio-eyebrow";
-      projEyebrow.textContent = "Workspace";
-      const projName = document.createElement("bdi");
-      projName.id = "studio-workspace-name";
-      projName.textContent = "Private workspace";
-      project.append(projEyebrow, projName);
-      const guestTag = document.createElement("span");
-      guestTag.className = "studio-guest-pill";
-      guestTag.append(icon("M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-8 9v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"),
-        document.createTextNode("Live Studio"));
-      const topEnd = document.createElement("div");
-      topEnd.className = "studio-top-end";
-      const privPill = document.createElement("span");
-      privPill.className = "studio-tag";
-      const dot = document.createElement("span");
-      dot.className = "studio-dot";
-      dot.setAttribute("aria-hidden", "true");
-      privPill.append(dot, document.createTextNode("Private workspace"));
-      topEnd.append(privPill);
-      masthead.append(brand, project, guestTag, topEnd);
-
-      // 2. Layout / status bar (A Studio | B Dashboard | C Chat focus | Workspace manager)
-      const reviewBar = document.createElement("div");
-      reviewBar.id = "studio-review-bar";
-      const layoutNote = document.createElement("p");
-      layoutNote.className = "studio-layout-note";
-      const layoutStrong = document.createElement("strong");
-      const layoutDesc = document.createElement("span");
-      layoutNote.append(layoutStrong, document.createTextNode(" "), layoutDesc);
-      const layoutPicker = document.createElement("nav");
-      layoutPicker.className = "studio-layout-picker";
-      layoutPicker.setAttribute("aria-label", "Workspace layout");
-      const layoutButtons = new Map();
-
-      let sessionSidebarApi = null;
-      function applyLayout(mode, rightPane = null) {
-        const next = Object.hasOwn(layoutNotes, mode) ? mode : "studio";
-        const pane = rightPane ?? (next === "focus" ? "none" : "inspector");
-        mainEl.dataset.layout = next;
-        mainEl.dataset.rightPane = pane;
-        mainEl.dataset.inspectorHidden = pane === "none" ? "true" : "false";
-        if (next !== "manager") mainEl.dataset.railHidden = "false";
-        const [lead, detail] = layoutNotes[next];
-        layoutStrong.textContent = lead;
-        layoutDesc.textContent = detail;
-        for (const [k, btn] of layoutButtons) btn.setAttribute("aria-pressed", String(k === next));
-        toggleInspector.setAttribute("aria-pressed", String(pane === "inspector"));
-        toggleSidebar.setAttribute("aria-pressed", String(pane === "sidebar"));
-        toggleRail.setAttribute("aria-pressed", String(mainEl.dataset.railHidden !== "true"));
-        rail.hidden = mainEl.dataset.railHidden === "true" || next === "manager";
-        sessionSidebarApi?.setDock(pane === "sidebar" ? "right" : "rail", mainEl, () => applyLayout("focus", "none"));
-      }
-
-      for (const [key, badge, label] of [
-        ["studio", "", "Studio"],
-        ["focus", "", "Chat focus"],
-        ["manager", "", "Workspace manager"],
-      ]) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.dataset.layoutOption = key;
-        if (key === "manager") {
-          btn.append(icon("M3 4h18v16H3zm7 0v16m0-10h11"), document.createTextNode(" " + label));
-        } else {
-          btn.textContent = label;
-        }
-        btn.addEventListener("click", ev => { if (ev.isTrusted) applyLayout(key); });
-        layoutButtons.set(key, btn);
-        layoutPicker.append(btn);
-      }
-      reviewBar.append(layoutNote, layoutPicker);
-
-      // 3. Left Sessions / Open TUI Tabs rail + Workspace Manager nav
-      const rail = document.createElement("aside");
-      rail.id = "studio-sessions-rail";
-      rail.setAttribute("aria-label", "Workspace sessions");
-      const railHead = document.createElement("div");
-      railHead.className = "studio-rail-head";
-      const railHeading = document.createElement("h2");
-      railHeading.textContent = "Sessions";
-      const railLive = document.createElement("span");
-      railLive.className = "studio-sidebar-state is-running";
-      railLive.textContent = "● Live";
-      railHead.append(railHeading, railLive);
-
-      const search = document.createElement("input");
-      search.type = "search";
-      search.id = "studio-rail-search";
-      search.placeholder = "Search sessions";
-      search.setAttribute("aria-label", "Search sessions");
-      search.autocomplete = "off";
-
-      const tabBar = document.createElement("div");
-      tabBar.className = "studio-rail-tabs";
-      tabBar.setAttribute("role", "tablist");
-      const tabDefs = [
-        ["all", "All"],
-        ["tabs", "TUI tabs"],
-        ["archived", "Archived"],
-      ];
-      const tabButtons = new Map();
-      let railSource = "all";
-      let railData = { tuiTabs: [], history: [], archived: [], tuiStatus: "missing", workspace: "" };
-
-      const list = document.createElement("div");
-      list.className = "studio-rail-list";
-      if (livePanelsMod?.makeSkeleton) list.append(livePanelsMod.makeSkeleton(document, 5, "rail"));
-
-      const footer = document.createElement("p");
-      footer.className = "studio-rail-footer";
-      footer.setAttribute("role", "status");
-      footer.textContent = "Loading sessions…";
-
-      // 4. Visible keyboard + mouse draggable dividers
-      const makeDivider = (id, label, kind) => {
-        const div = document.createElement("div");
-        div.id = id;
-        div.className = "studio-divider";
-        div.setAttribute("role", "separator");
-        div.setAttribute("aria-orientation", "vertical");
-        div.setAttribute("aria-label", label);
-        div.title = "Drag or focus and use Left/Right arrows; double-click or Enter to reset";
-        div.tabIndex = 0;
-        div.addEventListener("pointerdown", ev => {
-          if (!ev.isTrusted || ev.button !== 0) return;
-          ev.preventDefault();
-          ev.stopPropagation();
-          const win = document.defaultView;
-          const onMove = me => {
-            if (!(me.buttons & 1)) { stopDrag(); return; }
-            const r = mainEl.getBoundingClientRect();
-            if (kind === "rail") {
-              const px = Math.min(440, Math.max(180, me.clientX - r.left - 16));
-              mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
-            } else {
-              const pct = Math.min(68, Math.max(22, ((r.right - me.clientX) / r.width) * 100));
-              mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
-              for (const el of document.querySelectorAll(
-                "#studio-terminal > .workspace-manager-card, #studio-terminal .workspace-manager-terminal-dock, #studio-terminal details"
-              )) {
-                if (el.style.width) el.style.width = "";
-              }
-            }
-          };
-          const stopDrag = () => {
-            win?.removeEventListener("pointermove", onMove);
-            win?.removeEventListener("pointerup", stopDrag);
-            win?.removeEventListener("pointercancel", stopDrag);
-            win?.removeEventListener("blur", stopDrag);
-          };
-          win?.addEventListener("pointermove", onMove);
-          win?.addEventListener("pointerup", stopDrag);
-          win?.addEventListener("pointercancel", stopDrag);
-          win?.addEventListener("blur", stopDrag);
-        });
-        div.addEventListener("dblclick", ev => {
-          if (!ev.isTrusted) return;
-          mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
-        });
-        div.addEventListener("keydown", ev => {
-          if (!ev.isTrusted) return;
-          if (ev.key === "Enter") {
-            mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
-            return;
-          }
-          if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-          ev.preventDefault();
-          const dir = ev.key === "ArrowRight" ? 1 : -1;
-          if (kind === "rail") {
-            const cur = parseFloat(getComputedStyle(mainEl).getPropertyValue("--studio-rail")) || 260;
-            mainEl.style.setProperty("--studio-rail", `${Math.min(440, Math.max(180, Math.round(cur + dir * 20)))}px`);
-          } else {
-            const cur = parseFloat(getComputedStyle(mainEl).getPropertyValue("--studio-right")) || 38;
-            mainEl.style.setProperty("--studio-right", `${Math.min(68, Math.max(22, cur - dir * 2)).toFixed(1)}%`);
-          }
-        });
-        return div;
-      };
-      const leftDivider = makeDivider("studio-divider-left", "Resize sessions pane", "rail");
-      const rightDivider = makeDivider("studio-divider-right", "Resize workspace inspector", "right");
-
-      // 5. Right Workspace Inspector header
-      const inspectorHead = document.createElement("header");
-      inspectorHead.id = "studio-inspector-head";
-      const inspLeft = document.createElement("div");
-      const inspEyebrow = document.createElement("p");
-      inspEyebrow.className = "studio-eyebrow";
-      inspEyebrow.textContent = "Workspace inspector";
-      const inspTitle = document.createElement("h2");
-      inspTitle.id = "studio-inspector-title";
-      inspTitle.textContent = "Status";
-      inspLeft.append(inspEyebrow, inspTitle);
-      const inspClose = document.createElement("button");
-      inspClose.type = "button";
-      inspClose.id = "studio-inspector-close";
-      inspClose.setAttribute("aria-label", "Close inspector");
-      inspClose.textContent = "×";
-      inspClose.addEventListener("click", ev => { if (ev.isTrusted) applyLayout("focus"); });
-      inspectorHead.append(inspLeft, inspClose);
-
-      // Active conversation title inside chatChoice header
-      const convTitle = document.createElement("span");
-      convTitle.id = "studio-conversation-title";
-      convTitle.setAttribute("dir", "auto");
-      convTitle.textContent = "";
-
-      function makeRailRow(item, subtitle) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "studio-rail-item";
-        btn.dataset.sessionId = item.id;
-        btn.title = item.id;
-        btn.setAttribute("aria-current", String(item.id === root.sessionID));
-        const titleSpan = document.createElement("span");
-        titleSpan.className = "studio-rail-title";
-        titleSpan.setAttribute("dir", "auto");
-        titleSpan.textContent = item.title;
-        const meta = document.createElement("small");
-        meta.textContent = subtitle;
-        btn.append(titleSpan, meta);
-        btn.addEventListener("click", ev => {
-          if (!ev.isTrusted || !alive()) return;
-          if (item.archived) {
-            footer.textContent = "Archived session — unarchive in the Sessions tab to resume chat.";
-            return;
-          }
-          if (mainEl.dataset.layout === "manager") applyLayout("studio");
-          void switchSession(item.id, item.title);
-        });
-        return btn;
-      }
-
-      function renderRail() {
-        const query = search.value.trim().toLowerCase();
-        const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
-        for (const [kind, btn] of tabButtons) {
-          btn.setAttribute("aria-selected", String(kind === railSource));
-          if (kind === "tabs") {
-            const count = railData.tuiTabs.length;
-            btn.textContent = count > 0 ? `TUI tabs (${count})` : "TUI tabs";
-          }
-        }
-        const nodes = [];
-        const addGroup = (heading, items, subtitleFor) => {
-          const shown = items.filter(match);
-          if (!shown.length && railSource === "all") return 0;
-          const h = document.createElement("p");
-          h.className = "studio-rail-section";
-          h.textContent = heading;
-          nodes.push(h, ...shown.map(it => makeRailRow(it, subtitleFor(it))));
-          return shown.length;
-        };
-        const tabSet = new Set(railData.tuiTabs.map(it => it.id));
-        if (railSource === "all") {
-          const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
-          const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
-          const nHist = addGroup("WORKSPACE HISTORY", nonTabHist, () => "Workspace history");
-          const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
-          footer.textContent = railData.tuiTabs.length > 0
-            ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s) · ${nHist} history · ${nArch} archived.`
-            : `${nHist} recent session(s) · ${nArch} archived.`;
-        } else if (railSource === "tabs") {
-          const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
-          footer.textContent = railData.tuiTabs.length > 0
-            ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s).`
-            : "No active TUI tabs reported. Switch to All for workspace history.";
-        } else {
-          const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
-          footer.textContent = `${nArch} of ${railData.archived.length} archived session(s).`;
-        }
-        list.replaceChildren(...nodes);
-        const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === root.sessionID);
-        if (cur) convTitle.textContent = cur.title;
-      }
-
-      for (const [kind, label] of tabDefs) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.setAttribute("role", "tab");
-        btn.textContent = label;
-        btn.addEventListener("click", ev => {
-          if (!ev.isTrusted) return;
-          railSource = kind;
-          renderRail();
-        });
-        tabButtons.set(kind, btn);
-        tabBar.append(btn);
-      }
-
-      search.addEventListener("input", () => renderRail());
-      syncRailActive = (activeId, nextTitle = "") => {
-        for (const btn of list.querySelectorAll("button.studio-rail-item")) {
-          btn.setAttribute("aria-current", String(btn.dataset.sessionId === activeId));
-        }
-        if (nextTitle) convTitle.textContent = nextTitle;
-        else {
-          const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === activeId);
-          if (cur) convTitle.textContent = cur.title;
-        }
-      };
-
-      syncRailManagerNav = (navActions = []) => {
-        const syncSelected = () => {
-          const selected = navActions.find(a => a.button.getAttribute("aria-selected") === "true");
-          if (selected) inspTitle.textContent = selected.label;
-        };
-        for (const { button: panelBtn } of navActions) {
-          panelBtn.addEventListener("click", () => queueMicrotask(syncSelected));
-        }
-        syncSelected();
-      };
-
-      refreshRail = async ({ wait = false } = {}) => {
-        if (!alive() || document.hidden || rail.hidden) return;
-        try {
-          const data = await runLive(5, "", { wait });
-          if (!alive() || !data || typeof data !== "object") return;
-          railData = {
-            tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
-            history: Array.isArray(data.history) ? data.history : [],
-            archived: Array.isArray(data.archived) ? data.archived : [],
-            tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
-            workspace: typeof data.workspace === "string" ? data.workspace : "",
-          };
-          if (railData.workspace) projName.textContent = railData.workspace;
-          renderRail();
-        } catch {
-          if (alive() && !railData.tuiTabs.length && !railData.history.length) {
-            footer.textContent = "Could not load workspace sessions.";
-          }
-        }
-      };
-      let railTimer = null;
-      const scheduleRailPoll = (delayMs = 5000) => {
-        if (railTimer !== null) clearTimeout(railTimer);
-        railTimer = null;
-        if (!alive() || document.hidden) return;
-        railTimer = setTimeout(async () => {
-          railTimer = null;
-          await refreshRail({ wait: false });
-          if (alive() && !document.hidden) scheduleRailPoll(5000);
-        }, delayMs);
-      };
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden && railTimer !== null) {
-          clearTimeout(railTimer);
-          railTimer = null;
-        } else if (!document.hidden && alive()) {
-          scheduleRailPoll(500);
-        }
-      }, listenerOptions);
-      scheduleRailPoll(4500);
-
-      rail.append(railHead, search, tabBar, list, footer);
-
-      const toggleRail = document.createElement("button");
-      toggleRail.type = "button";
-      toggleRail.id = "studio-toggle-rail";
-      toggleRail.textContent = "Sessions";
-      toggleRail.setAttribute("aria-pressed", "true");
-      toggleRail.addEventListener("click", ev => {
-        if (!ev.isTrusted) return;
-        const hidden = rail.hidden = !rail.hidden;
-        mainEl.dataset.railHidden = hidden ? "true" : "false";
-        toggleRail.setAttribute("aria-pressed", String(!hidden));
+      const shell = livePanelsMod.mountLiveStudioShell({
+        document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+        alive, runLive, listenerOptions, getSessionId: () => root.sessionID, switchSession,
       });
-      const toggleSidebar = document.createElement("button");
-      toggleSidebar.type = "button";
-      toggleSidebar.id = "studio-toggle-sidebar";
-      toggleSidebar.textContent = "Sidebar";
-      toggleSidebar.setAttribute("aria-pressed", "false");
-      toggleSidebar.addEventListener("click", ev => {
-        if (!ev.isTrusted) return;
-        if (mainEl.dataset.rightPane === "sidebar") applyLayout("focus", "none");
-        else applyLayout("studio", "sidebar");
-      });
-      const toggleInspector = document.createElement("button");
-      toggleInspector.type = "button";
-      toggleInspector.id = "studio-toggle-inspector";
-      toggleInspector.textContent = "Inspector";
-      toggleInspector.setAttribute("aria-pressed", "true");
-      toggleInspector.addEventListener("click", ev => {
-        if (!ev.isTrusted) return;
-        if (mainEl.dataset.rightPane === "inspector") applyLayout("focus", "none");
-        else applyLayout("studio", "inspector");
-      });
-
-      mainEl.insertBefore(masthead, mainEl.firstChild);
-      mainEl.insertBefore(reviewBar, masthead.nextSibling);
-      mainEl.insertBefore(rail, chatChoice);
-      mainEl.insertBefore(leftDivider, chatChoice);
-      mainEl.insertBefore(rightDivider, tabs);
-      mainEl.insertBefore(inspectorHead, tabs);
-      chatChoice.insertBefore(convTitle, chatChoice.firstChild);
-      chatChoice.insertBefore(toggleRail, viewStatus);
-      chatChoice.insertBefore(toggleSidebar, viewStatus);
-      chatChoice.insertBefore(toggleInspector, viewStatus);
-      // Drop Original OpenCode switcher UI and manual Refresh transcript button in live Studio.
-      chat.hidden = true;
-      stock.hidden = true;
-      refresh.hidden = true;
-
-      if (livePanelsMod) {
-        handleLivePanel = livePanelsMod.mountLiveStudioPanels({
-          document, mainEl, status, alive, runLive, listenerOptions,
-        });
-        sessionSidebarApi = livePanelsMod.mountSessionSidebar({
-          document, rail, beforeNode: footer, alive, runLive,
-        });
-        refreshSidebar = sessionSidebarApi.refresh;
-      }
-
-      applyLayout("studio", "inspector");
+      syncRailActive = shell.syncRailActive;
+      syncRailManagerNav = shell.syncRailManagerNav;
+      refreshRail = shell.refreshRail;
+      refreshSidebar = shell.refreshSidebar;
+      handleLivePanel = shell.handleLivePanel;
     }
   }
 
