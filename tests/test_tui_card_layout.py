@@ -11,6 +11,8 @@ AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
     from oc_box.tui import DemoBackend
     from oc_box.tui_app import DashboardApp
+    from oc_box.tui_logs import LogEntry
+    from oc_box.tui_status import BoxedCollapsible
     from textual.screen import Screen
     from textual.widgets import (
         Button,
@@ -18,6 +20,7 @@ if AVAILABLE:
         DataTable,
         Input,
         Select,
+        Static,
         TabbedContent,
     )
 
@@ -388,3 +391,284 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query_one("#pref-auto-refresh").value)
                 self.assertTrue(app._settings_snapshot()["auto_refresh"])
                 self.assertIsNone(app.catalog)
+
+    async def test_status_panels_adapt_on_the_fly_without_empty_spaces(self):
+        class AdaptiveBackend(TwoWorkspaces):
+            def collect(self, *, scan_storage=False):
+                report = super().collect(scan_storage=scan_storage)
+                first = report["workspaces"][0]
+                first["started_at"] = "2026-01-01T00:00:00Z"
+                first["pressure"] = {
+                    "version": 1,
+                    "container": first["container_id"],
+                    "started_at": first["started_at"],
+                    "observed_at": 1767225660,
+                    "status": "warning",
+                    "resources": {
+                        "tasks": {
+                            "used": 25,
+                            "limit": 256,
+                            "limit_kind": "finite",
+                            "headroom": 231,
+                            "peak": 30,
+                            "denials": 0,
+                            "level": "healthy",
+                        },
+                        "cpu": {
+                            "used": 500,
+                            "limit": 4000,
+                            "limit_kind": "finite",
+                            "headroom": 3500,
+                            "peak": None,
+                            "denials": None,
+                            "level": "healthy",
+                        },
+                        "memory": {
+                            "used": 2 * 1024**3,
+                            "limit": 8 * 1024**3,
+                            "limit_kind": "finite",
+                            "headroom": 6 * 1024**3,
+                            "peak": 3 * 1024**3,
+                            "denials": 0,
+                            "level": "warning",
+                        },
+                        "swap": {
+                            "used": 0,
+                            "limit": None,
+                            "limit_kind": "unlimited",
+                            "headroom": None,
+                            "peak": None,
+                            "denials": None,
+                            "level": "unavailable",
+                        },
+                    },
+                }
+                return report
+
+            def logs(self, workspace=None):
+                self.log_samples += 1
+                return [
+                    LogEntry(
+                        f"2026-01-01T12:00:{i:02d}Z",
+                        "oc-box",
+                        "info",
+                        f"Synthetic event #{i:02d}",
+                    )
+                    for i in range(1, 25)
+                ]
+
+        app = DashboardApp(AdaptiveBackend(), demo=True, read_only=True)
+        with patch.object(app, "_tick"):
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self.ready(app, pilot)
+                dashboard = app.query_one("#status-dashboard")
+                ws_card = app.query_one("#workspace-card")
+                table = app.query_one("#workspaces", DataTable)
+                inspector = app.query_one("#workspace-inspector", Collapsible)
+                pressure = app.query_one("#workspace-pressure", BoxedCollapsible)
+                details = app.query_one("#workspace-details", BoxedCollapsible)
+                activity_card = app.query_one("#activity-card")
+                activity = app.query_one("#overview-activity", Static)
+
+                # Wide collapsed: flush heights, side-by-side boxed collapsibles,
+                # zero horizontal overflow in Workspaces, activity fills bottom.
+                self.assertEqual(ws_card.region.height, inspector.region.height)
+                self.assertEqual(pressure.region.y, details.region.y)
+                self.assertGreater(details.region.x, pressure.region.right)
+                self.assertEqual(pressure.region.height, 2)
+                self.assertEqual(details.region.height, 2)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+                self.assertFalse(table.show_horizontal_scrollbar)
+                self.assertLessEqual(
+                    table.virtual_size.width, table.scrollable_content_region.width
+                )
+                self.assertTrue(
+                    app.query_one("#workspace-pressure CollapsibleTitle")
+                    .render()
+                    .plain.startswith("╭─ ▶ Resource pressure ")
+                )
+                self.assertTrue(
+                    app.query_one("#workspace-details CollapsibleTitle")
+                    .render()
+                    .plain.startswith("╭─ ▶ Workspace details and mounts ")
+                )
+                rows_140 = len(activity.render().plain.splitlines())
+
+                # Resizing taller grows retained activity to fill viewport with more rows.
+                await pilot.resize_terminal(180, 55)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+                rows_180 = len(activity.render().plain.splitlines())
+                self.assertGreater(rows_180, rows_140)
+                self.assertFalse(table.show_horizontal_scrollbar)
+                self.assertLessEqual(
+                    table.virtual_size.width, table.scrollable_content_region.width
+                )
+
+                # Expanding only Resource pressure stacks full-width and shrinks activity.
+                pressure.collapsed = False
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(
+                    pressure.region.width, dashboard.scrollable_content_region.width
+                )
+                self.assertEqual(details.region.y, pressure.region.bottom)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+                self.assertLess(activity_card.region.height, 20)
+
+                # Expanding only Workspace details stacks full-width too.
+                pressure.collapsed = True
+                details.collapsed = False
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(
+                    details.region.width, dashboard.scrollable_content_region.width
+                )
+                self.assertEqual(details.region.y, pressure.region.bottom)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+                # Expanding both for a running workspace places them side-by-side at matched height.
+                pressure.collapsed = False
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(pressure.region.y, details.region.y)
+                self.assertEqual(pressure.region.height, details.region.height)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+                # Switching to a stopped workspace (1-line pressure) stacks them cleanly.
+                app.query_one("#workspace-picker", Select).value = "b" * 32
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(
+                    pressure.region.width, dashboard.scrollable_content_region.width
+                )
+                self.assertEqual(pressure.region.height, 3)
+                self.assertEqual(details.region.y, pressure.region.bottom)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+                # Collapsing both returns to side-by-side and re-expands activity.
+                pressure.collapsed = True
+                details.collapsed = True
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(pressure.region.y, details.region.y)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+                # Compact sizes adapt without empty bottom space, including when
+                # an open collapsible leaves fewer than 5 rows for Retained activity.
+                await pilot.resize_terminal(90, 28)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertTrue(activity_card.display)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+                pressure.collapsed = False
+                await pilot.pause()
+                await pilot.pause()
+                if activity_card.display:
+                    self.assertEqual(
+                        activity_card.region.bottom, dashboard.region.bottom
+                    )
+                else:
+                    self.assertEqual(details.region.bottom, dashboard.region.bottom)
+                pressure.collapsed = True
+                await pilot.pause()
+                await pilot.pause()
+
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertFalse(activity_card.display)
+                self.assertEqual(details.region.bottom, dashboard.region.bottom)
+
+                # Returning from compact to wide restores side-by-side flush layout.
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertFalse(inspector.collapsed)
+                self.assertEqual(ws_card.region.height, inspector.region.height)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+    async def test_wide_threshold_many_workspaces_and_session_lease_keep_layout_flush(
+        self,
+    ):
+        from types import SimpleNamespace
+
+        class ManyWorkspaces(DemoBackend):
+            def collect(self, *, scan_storage=False):
+                report = super().collect(scan_storage=scan_storage)
+                template = report["workspaces"][0]
+                report["workspaces"] = []
+                for index in range(25):
+                    item = copy.deepcopy(template)
+                    item.update(
+                        workspace_id=f"{index + 1:032x}",
+                        project=f"/synthetic/long-project-name-{index:02}",
+                        mounts=[
+                            {
+                                "source": f"/host/very/long/path/workspace-{index:02}",
+                                "destination": f"/container/very/long/path/workspace-{index:02}",
+                                "writable": True,
+                                "type": "bind",
+                            }
+                        ],
+                    )
+                    report["workspaces"].append(item)
+                return report
+
+        app = DashboardApp(ManyWorkspaces(), demo=True, read_only=True)
+        with patch.object(app, "_tick"):
+            async with app.run_test(size=(118, 38)) as pilot:
+                await self.ready(app, pilot)
+                table = app.query_one("#workspaces", DataTable)
+                ws_card = app.query_one("#workspace-card")
+                inspector = app.query_one("#workspace-inspector", Collapsible)
+                dashboard = app.query_one("#status-dashboard")
+                activity_card = app.query_one("#activity-card")
+
+                for size in ((118, 38), (120, 40), (130, 40), (140, 44)):
+                    with self.subTest(size=size):
+                        await pilot.resize_terminal(*size)
+                        await pilot.pause()
+                        await pilot.pause()
+                        self.assertFalse(table.show_horizontal_scrollbar)
+                        self.assertLessEqual(
+                            table.virtual_size.width,
+                            table.scrollable_content_region.width,
+                        )
+                        self.assertEqual(ws_card.region.height, inspector.region.height)
+                        self.assertEqual(
+                            activity_card.region.bottom, dashboard.region.bottom
+                        )
+
+                # Connecting a workspace session source while Status is active wraps
+                # #workspace-source-context and keeps Workspaces height-matched.
+                app.catalog = SimpleNamespace(
+                    origin="workspace",
+                    store="a" * 64,
+                )
+                app._render_sessions()
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(ws_card.region.height, inspector.region.height)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+    async def test_empty_inventory_wide_shrinks_workspace_card_to_match_inspector(self):
+        class EmptyWide(DemoBackend):
+            def collect(self, **kwargs):
+                report = super().collect(**kwargs)
+                report["workspaces"] = []
+                return report
+
+        app = DashboardApp(EmptyWide(), demo=True, read_only=True)
+        with patch.object(app, "_tick"):
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self.ready(app, pilot)
+                ws_card = app.query_one("#workspace-card")
+                inspector = app.query_one("#workspace-inspector", Collapsible)
+                activity_card = app.query_one("#activity-card")
+                dashboard = app.query_one("#status-dashboard")
+                self.assertEqual(ws_card.region.height, inspector.region.height)
+                self.assertEqual(ws_card.region.height, 7)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)

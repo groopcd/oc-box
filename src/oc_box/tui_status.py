@@ -8,7 +8,8 @@ from pathlib import Path
 
 from rich.style import Style
 from rich.text import Text
-from textual.widgets import Static
+from textual.widgets import Collapsible, Static
+from textual.widgets.collapsible import CollapsibleTitle
 
 if __package__:
     from .status_report import byte_size
@@ -682,6 +683,106 @@ class HostResourceCards(_CardPanel):
         history.append(history_suffix, style=styles["muted"])
         rows.append(history)
         self.update(self._card_box(rows, self.caption, width, styles))
+
+
+_MEASURE_STYLES = dict.fromkeys(
+    ("title", "muted", "cpu", "memory", "storage", "border", "critical"), ""
+)
+
+
+def pressure_line_count(item, width):
+    """Exact rendered line count of PressureDetails for one workspace at width."""
+    return len(_pressure_rows(item, max(1, width), _MEASURE_STYLES))
+
+
+class BoxedCollapsibleTitle(CollapsibleTitle):
+    """Rounded top border header that matches Selected workspace's box design."""
+
+    DEFAULT_CSS = """
+    BoxedCollapsibleTitle {
+        width: 1fr;
+        height: 1;
+        padding: 0;
+        color: $primary;
+        text-style: none;
+        background: $surface;
+        text-wrap: nowrap;
+        text-overflow: clip;
+        &:hover {
+            background: $primary 12%;
+            color: $primary;
+        }
+        &:focus {
+            background: $primary 20%;
+            color: $accent;
+            text-style: bold;
+        }
+    }
+    """
+
+    def _update_label(self) -> None:
+        assert self.label is not None
+        width = self.content_size.width or self.size.width
+        symbol = self.collapsed_symbol if self.collapsed else self.expanded_symbol
+        title_text = f"{symbol} {plain(self.label.plain)}"
+        if width < 4:
+            self.update(_line(title_text, max(1, width)))
+            return
+        caption = _line(f" {title_text} ", width - 4)
+        result = Text(no_wrap=True)
+        result.append("╭─")
+        result.append_text(caption)
+        result.append("─" * max(0, width - 3 - caption.cell_len) + "╮")
+        if self.collapsed:
+            result.append("\n╰" + "─" * (width - 2) + "╯")
+        self.update(result)
+
+    def on_resize(self) -> None:
+        self._update_label()
+
+
+class BoxedCollapsible(Collapsible):
+    """Collapsible framed with the same rounded edges as Selected workspace."""
+
+    DEFAULT_CSS = """
+    BoxedCollapsible {
+        width: 1fr;
+        height: auto;
+        background: $surface;
+        border: none;
+        padding: 0;
+        margin: 0;
+        &:focus-within {
+            background-tint: transparent;
+        }
+        &:ansi {
+            border: none;
+            background: $panel;
+        }
+    }
+    BoxedCollapsible.-collapsed > BoxedCollapsibleTitle {
+        height: 2;
+    }
+    BoxedCollapsible > Contents {
+        width: 1fr;
+        height: auto;
+        border-left: round $primary;
+        border-right: round $primary;
+        border-bottom: round $primary;
+        border-top: none;
+        padding: 0 1;
+        background: $surface;
+    }
+    """
+
+    def __init__(self, *children, title="Toggle", collapsed=True, **kwargs):
+        super().__init__(*children, title=title, collapsed=collapsed, **kwargs)
+        self._title = BoxedCollapsibleTitle(
+            label=title,
+            collapsed_symbol=self._title.collapsed_symbol,
+            expanded_symbol=self._title.expanded_symbol,
+            collapsed=collapsed,
+        )
 
 
 class PressureDetails(_CardPanel):

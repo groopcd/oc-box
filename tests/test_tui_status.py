@@ -4,6 +4,10 @@ import unittest
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("rich", "textual"))
 if AVAILABLE:
+    from rich.cells import cell_len
+    from textual.app import App, ComposeResult
+    from textual.widgets import Collapsible, Static
+
     from oc_box import tui_status as status
     from oc_box.tui import DemoBackend
 
@@ -119,6 +123,157 @@ class StatusMeterTests(unittest.TestCase):
                     self.assertIn("█", boxed.plain)
                     self.assertIn("░", boxed.plain)
                     self.assertEqual(len(boxed.split("\n")), len(body.split("\n")) + 2)
+
+    def test_pressure_line_count_matches_pressure_rows_across_widths(self):
+        started = "2026-01-01T00:00:00Z"
+        running = DemoBackend().collect()["workspaces"][0]
+        running["started_at"] = started
+        running["pressure"] = {
+            "version": 1,
+            "container": running["container_id"],
+            "started_at": started,
+            "observed_at": 1767225660,
+            "status": "warning",
+            "resources": {
+                "tasks": {
+                    "used": 25,
+                    "limit": 256,
+                    "limit_kind": "finite",
+                    "headroom": 231,
+                    "peak": 30,
+                    "denials": 0,
+                    "level": "healthy",
+                },
+                "memory": {
+                    "used": 2 * 1024**3,
+                    "limit": 8 * 1024**3,
+                    "limit_kind": "finite",
+                    "headroom": 6 * 1024**3,
+                    "peak": 3 * 1024**3,
+                    "denials": 0,
+                    "level": "warning",
+                },
+            },
+        }
+        stopped = {**running, "state": "stopped"}
+        styles = dict.fromkeys(
+            ("title", "muted", "cpu", "memory", "storage", "border", "critical"), ""
+        )
+        for item in (None, stopped, running):
+            for width in (1, 16, 40, 80, 120):
+                with self.subTest(state=item and item.get("state"), width=width):
+                    self.assertEqual(
+                        status.pressure_line_count(item, width),
+                        len(status._pressure_rows(item, width, styles)),
+                    )
+
+
+@unittest.skipUnless(AVAILABLE, "optional Textual dependencies are not installed")
+class BoxedCollapsibleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_boxed_collapsible_matches_selected_workspace_borders_and_bounds(
+        self,
+    ):
+        class BoxApp(App):
+            def compose(self) -> ComposeResult:
+                with status.BoxedCollapsible(
+                    title="Resource pressure", collapsed=True, id="pressure"
+                ):
+                    yield Static("Pressure · warning\nObserved 2026-01-01")
+
+        app = BoxApp()
+        async with app.run_test(size=(60, 12)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#pressure", Collapsible)
+            title = app.query_one("#pressure CollapsibleTitle")
+            self.assertIsInstance(title, status.BoxedCollapsibleTitle)
+            for width in (1, 3, 4, 16, 48, 60):
+                await pilot.resize_terminal(width, 12)
+                await pilot.pause()
+                for row in title.render().split("\n"):
+                    self.assertLessEqual(cell_len(row.plain), width)
+            self.assertEqual(box.region.height, 2)
+            collapsed_lines = [
+                strip.text for strip in app.screen._compositor.render_strips()[:2]
+            ]
+            self.assertTrue(collapsed_lines[0].startswith("╭─ ▶ Resource pressure "))
+            self.assertTrue(collapsed_lines[0].endswith("╮"))
+            self.assertTrue(
+                collapsed_lines[1].startswith("╰") and collapsed_lines[1].endswith("╯")
+            )
+
+            box.collapsed = False
+            await pilot.pause()
+            self.assertEqual(box.region.height, 4)
+            expanded_lines = [
+                strip.text for strip in app.screen._compositor.render_strips()[:4]
+            ]
+            self.assertTrue(expanded_lines[0].startswith("╭─ ▼ Resource pressure "))
+            self.assertTrue(expanded_lines[0].endswith("╮"))
+            self.assertTrue(
+                expanded_lines[1].startswith("│ Pressure · warning")
+                and expanded_lines[1].endswith("│")
+            )
+            self.assertTrue(
+                expanded_lines[3].startswith("╰") and expanded_lines[3].endswith("╯")
+            )
+            for width in (1, 3, 4, 16, 48, 60):
+                await pilot.resize_terminal(width, 12)
+                await pilot.pause()
+                for row in title.render().split("\n"):
+                    self.assertLessEqual(cell_len(row.plain), width)
+
+    async def test_pressure_line_count_matches_mounted_pressure_details(self):
+        class PressureApp(App):
+            CSS = "PressureDetails { padding: 0; }"
+
+            def compose(self) -> ComposeResult:
+                yield status.PressureDetails(id="details")
+
+        started = "2026-01-01T00:00:00Z"
+        running = DemoBackend().collect()["workspaces"][0]
+        running["started_at"] = started
+        running["pressure"] = {
+            "version": 1,
+            "container": running["container_id"],
+            "started_at": started,
+            "observed_at": 1767225660,
+            "status": "warning",
+            "resources": {
+                "tasks": {
+                    "used": 25,
+                    "limit": 256,
+                    "limit_kind": "finite",
+                    "headroom": 231,
+                    "peak": 30,
+                    "denials": 0,
+                    "level": "healthy",
+                },
+                "memory": {
+                    "used": 2 * 1024**3,
+                    "limit": 8 * 1024**3,
+                    "limit_kind": "finite",
+                    "headroom": 6 * 1024**3,
+                    "peak": 3 * 1024**3,
+                    "denials": 0,
+                    "level": "warning",
+                },
+            },
+        }
+        stopped = {**running, "state": "stopped"}
+        app = PressureApp()
+        async with app.run_test(size=(80, 30)) as pilot:
+            widget = app.query_one("#details", status.PressureDetails)
+            for width in (24, 48, 80):
+                await pilot.resize_terminal(width, 30)
+                await pilot.pause()
+                for item in (None, stopped, running):
+                    with self.subTest(state=item and item.get("state"), width=width):
+                        widget.update_snapshot(item)
+                        await pilot.pause()
+                        self.assertEqual(
+                            status.pressure_line_count(item, widget.content_size.width),
+                            len(widget.render().plain.splitlines()),
+                        )
 
 
 if __name__ == "__main__":

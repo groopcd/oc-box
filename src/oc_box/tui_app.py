@@ -70,12 +70,14 @@ if __package__:
         SelectableRichLog,
     )
     from .tui_status import (
+        BoxedCollapsible,
         HostResourceCards,
         MonitorPanel,
         PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_line_count,
         pressure_status,
     )
     from .tui_settings import (
@@ -118,12 +120,14 @@ else:
         SelectableRichLog,
     )
     from tui_status import (
+        BoxedCollapsible,
         HostResourceCards,
         MonitorPanel,
         PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_line_count,
         pressure_status,
     )
     from tui_settings import (
@@ -156,6 +160,12 @@ class LogTable(_CurrentLogSelection, SelectableDataTable):
 
 class LogRaw(_CurrentLogSelection, SelectableRichLog):
     pass
+
+
+class _StatusDashboard(VerticalScroll):
+    def on_resize(self, _event):
+        if self.app.is_running:
+            self.app._sync_status_layout()
 
 
 LIMIT_STEPS = {
@@ -389,12 +399,18 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     #content, #content > ContentSwitcher, TabPane { height: 1fr; min-height: 0; }
     #content > Tabs { display: none; }
     #status-dashboard { padding: 0; }
-    #system-report { margin-bottom: 1; }
+    #system-report { margin-bottom: 0; padding: 0; }
     #overview-body { height: auto; }
+    #overview-details { height: auto; }
+    #overview-details.-stacked { layout: vertical; }
+    #overview-details.-side-by-side { layout: horizontal; }
+    #overview-details.-side-by-side > #workspace-pressure { margin-right: 1; }
+    #overview-details.-stacked > #workspace-pressure { margin-right: 0; }
+    BoxedCollapsible.-scroll-body > Contents { height: 1fr; overflow-y: auto; }
     .card { border: round $primary 25%; background: $surface; padding: 0 1; }
     .card-title { height: 1; color: $primary; text-style: bold; }
     .card-caption { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
-    #workspace-card { width: 1fr; height: 17; margin-right: 1; }
+    #workspace-card { width: 1fr; height: 16; margin-right: 1; }
     #workspace-card-header { height: 1; }
     #workspace-card-header .card-title { width: 1fr; text-wrap: nowrap;
       text-overflow: ellipsis; }
@@ -402,32 +418,33 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
       border: none; padding: 0 1; color: $primary; }
     #show-fleet-pressure.-style-default:focus, #show-fleet-pressure.-style-default:hover {
       background: $primary 22%; }
-    #workspace-inspector { width: 40%; height: auto; padding: 0;
+    #workspace-inspector { width: 48; height: auto; padding: 0;
       border: none; background: $surface; }
-    #workspace-inspector > CollapsibleTitle { display: none; }
+    #workspace-inspector > CollapsibleTitle { display: none; padding: 0 1; color: $primary; }
     #workspace-inspector > Contents { padding: 0; }
     #workspace-source-context { height: auto; color: $text-muted; padding: 0 1; }
-    #workspace-details, #workspace-pressure { padding: 0; border: none; margin: 0; }
+    #workspace-pressure-report { padding: 0; }
+    #status-summary { height: auto; padding: 0; }
     #workspace-limit-card { height: auto; layers: readings adjusters; }
-    #workspace-limit-card > #full-diagnostics { layer: readings; }
+    #workspace-limit-card > #full-diagnostics { layer: readings; padding: 0; }
     #workspace-limit-card > .limit-step-row { layer: adjusters; dock: right;
-      width: 7; height: 1; margin-right: 3; background: $surface; }
+      width: 7; height: 1; margin-right: 2; background: $surface; }
     #limit-cpu-controls { offset: 0 3; }
     #limit-memory-controls { offset: 0 6; }
     #workspace-limit-card .limit-step-row Button { width: 3; min-width: 0;
       height: 1; padding: 0; border: none; }
     #workspace-limit-card .limit-step-row Button:focus,
     #workspace-limit-card .limit-step-row Button:hover { background: $primary 30%; }
-    #workspace-limit-actions { height: 3; padding: 0 1; }
+    #workspace-limit-actions { height: 3; padding: 0; }
     #workspace-limit-actions Button { width: auto; min-width: 10; padding: 0; margin-right: 1; }
     #workspace-limit-actions #fix-pressure { min-width: 7; margin-right: 0; }
     #apply-live-limits.-style-default:disabled, #fix-apply.-style-default:disabled,
     #fix-pressure.-style-default:disabled {
       border: round $primary 35% !important;
       background: $surface !important; color: $text-muted; }
-    #activity-card { height: 8; margin-top: 1; }
-    #overview-activity { height: 4; text-wrap: nowrap; text-overflow: ellipsis; }
-    #status-summary, #settings-info, #terminal-info { height: auto; padding: 1; }
+    #activity-card { height: auto; margin-top: 0; }
+    #overview-activity { height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+    #settings-info, #terminal-info { height: auto; padding: 1; }
     MonitorPanel { height: auto; width: 1fr; padding: 0 1;
       text-wrap: nowrap; text-overflow: clip; }
     #full-diagnostics .monitor--border { color: $warning; }
@@ -484,10 +501,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     Screen.compact #log-view-tools { min-height: 4; }
     Screen.compact.settings-view ToastRack { margin-bottom: 5; }
     Screen.compact #overview-body { layout: vertical; }
-    Screen.compact #workspace-card { width: 1fr; height: 11; margin-right: 0; }
+    Screen.compact #workspace-card { width: 1fr; margin-right: 0; }
     Screen.compact #workspace-inspector { width: 1fr; }
     Screen.compact #workspace-inspector > CollapsibleTitle { display: block; }
-    Screen.compact #activity-card { display: none; }
     """
     BINDINGS = [
         Binding("f1", "clipboard_help", "Clipboard help", priority=True),
@@ -591,7 +607,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._session_favorites = set()
         self._favorites_busy = False
         self._picker_options = None
-        self._activity_revision = -1
+        self._activity_revision = (-1, 0)
+        self._activity_rows = 4
+        self._workspace_col_widths = None
+        self._status_layout_key = None
         self._compact_layout = None
         self._catalog_generation = 0
         self.cpu_history = []
@@ -662,7 +681,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 yield Static("No workspace selected.", id="nav-context", markup=False)
             with TabbedContent(id="content", initial="status"):
                 with TabPane("Status", id="status"):
-                    with VerticalScroll(id="status-dashboard"):
+                    with _StatusDashboard(id="status-dashboard"):
                         yield HostResourceCards("system", id="system-report")
                         with Horizontal(id="overview-body"):
                             with Vertical(id="workspace-card", classes="card"):
@@ -720,27 +739,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 )
                                                 button.active_effect_duration = 0
                                                 yield button
-                                with Collapsible(
-                                    title="Resource pressure", id="workspace-pressure"
-                                ):
-                                    yield PressureDetails(
-                                        id="workspace-pressure-report"
-                                    )
                                 yield Static(
                                     "Native sessions: not connected.",
                                     id="workspace-source-context",
                                     markup=False,
                                 )
-                                with Collapsible(
-                                    title="Workspace details and mounts",
-                                    collapsed=not DEFAULT_SETTINGS["details"],
-                                    id="workspace-details",
-                                ):
-                                    yield Static(
-                                        "Select a workspace",
-                                        id="status-summary",
-                                        markup=False,
-                                    )
                                 with Horizontal(id="workspace-limit-actions"):
                                     yield Button(
                                         "Scan sizes", id="scan-storage", disabled=True
@@ -760,6 +763,21 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                         disabled=True,
                                         tooltip="Review fixes for a warning or critical pressure reading.",
                                     )
+                        with Horizontal(id="overview-details", classes="-side-by-side"):
+                            with BoxedCollapsible(
+                                title="Resource pressure", id="workspace-pressure"
+                            ):
+                                yield PressureDetails(id="workspace-pressure-report")
+                            with BoxedCollapsible(
+                                title="Workspace details and mounts",
+                                collapsed=not DEFAULT_SETTINGS["details"],
+                                id="workspace-details",
+                            ):
+                                yield Static(
+                                    "Select a workspace",
+                                    id="status-summary",
+                                    markup=False,
+                                )
                         with Vertical(id="activity-card", classes="card"):
                             yield Static("RETAINED ACTIVITY", classes="card-title")
                             yield Static(
@@ -1035,7 +1053,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_text(
             "#view-title", "Status / Overview" if tab == "status" else labels[tab]
         )
-        if tab == "settings":
+        if tab == "status":
+            self._sync_status_layout()
+        elif tab == "settings":
             panel = self.query_one(SettingsPanel)
             if not panel.dirty:
                 panel.load_values(self._settings_snapshot())
@@ -1054,11 +1074,251 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
     def _responsive_layout(self, width, height):
         compact = width < 118 or height < 32
-        if compact == self._compact_layout:
+        if compact != self._compact_layout:
+            self._compact_layout = compact
+            self.query_one("#body").screen.set_class(compact, "compact")
+            self.query_one("#workspace-inspector", Collapsible).collapsed = compact
+        self._sync_status_layout()
+
+    def _handle_collapsible_toggle(self, event):
+        if event.collapsible.id in {
+            "workspace-inspector",
+            "workspace-pressure",
+            "workspace-details",
+        }:
+            self._sync_status_layout()
+
+    def on_collapsible_expanded(self, event):
+        self._handle_collapsible_toggle(event)
+
+    def on_collapsible_collapsed(self, event):
+        self._handle_collapsible_toggle(event)
+
+    def _wrapped_lines(self, value, width):
+        width = max(1, width)
+        if not value:
+            return 1
+        try:
+            return max(1, len(Text(value).wrap(self.console, width)))
+        except Exception:
+            return max(
+                1,
+                sum(
+                    max(1, (len(line) + width - 1) // width)
+                    for line in value.splitlines() or [""]
+                ),
+            )
+
+    def _sync_workspace_columns(self, table_width):
+        table = self.query_one("#workspaces", DataTable)
+        columns = table.ordered_columns
+        if len(columns) != 6:
             return
-        self._compact_layout = compact
-        self.query_one("#body").screen.set_class(compact, "compact")
-        self.query_one("#workspace-inspector", Collapsible).collapsed = compact
+        usable = table_width - 2 * table.cell_padding * len(columns)
+        widths = [14, 7, 8, 6, 8, 9]
+        trim_floors = ((0, 9), (5, 6), (4, 6), (2, 7), (1, 6), (3, 5))
+        extra_caps = (0, 1, 0, 1, 2, 1)
+        deficit = sum(widths) - usable
+        if deficit > 0:
+            for index, floor in trim_floors:
+                if deficit <= 0:
+                    break
+                cut = min(deficit, widths[index] - floor)
+                widths[index] -= cut
+                deficit -= cut
+        extra = max(0, usable - sum(widths))
+        for index, cap in enumerate(extra_caps):
+            if not extra or not cap:
+                continue
+            grant = min(extra, cap)
+            widths[index] += grant
+            extra -= grant
+        widths[0] += extra
+        target = tuple(widths)
+        if target == self._workspace_col_widths:
+            return
+        self._workspace_col_widths = target
+        for column, width in zip(columns, target):
+            column.width = width
+        table._clear_caches()
+        table._update_dimensions(())
+        table.refresh()
+
+    def _sync_status_layout(self):
+        if (
+            not self.is_running
+            or not self.is_mounted
+            or not self.query("#status-dashboard")
+            or not self.query("#content")
+            or self.query_one("#content", TabbedContent).active != "status"
+        ):
+            return
+        compact = bool(self._compact_layout)
+        dashboard = self.query_one("#status-dashboard")
+        if dashboard.size.width <= 0 or dashboard.size.height <= 0:
+            return
+        base_w = dashboard.size.width
+        viewport_h = dashboard.size.height
+
+        system = self.query_one("#system-report", MonitorPanel)
+        if system.content_size.width > 0 and system.render().plain:
+            system_h = len(system.render().plain.splitlines())
+        else:
+            system_h = 6 if base_w >= 104 else 5
+
+        item = self._workspace()
+        ws_count = len(self.report["workspaces"])
+        inspector = self.query_one("#workspace-inspector", Collapsible)
+        pressure = self.query_one("#workspace-pressure", Collapsible)
+        details = self.query_one("#workspace-details", Collapsible)
+        details_row = self.query_one("#overview-details")
+        workspace_card = self.query_one("#workspace-card")
+        activity_card = self.query_one("#activity-card")
+
+        p_open = not pressure.collapsed
+        d_open = not details.collapsed
+        summary_text = self._text_snapshots.get("#status-summary", "Select a workspace")
+        source_text = self._text_snapshots.get(
+            "#workspace-source-context", "Native sessions: not connected."
+        )
+
+        if not compact:
+            inspector_w = min(58, max(36, round(base_w * 0.42)))
+            inspector_w = min(inspector_w, max(36, base_w - 65))
+            diag_h = 12 if item else 3
+            source_h = self._wrapped_lines(source_text, max(1, inspector_w - 2))
+            overview_h = diag_h + source_h + 3
+            half_w = max(1, (base_w - 1) // 2)
+            avail_details = max(0, viewport_h - system_h - overview_h - 5)
+
+            if not p_open and not d_open:
+                side_by_side = True
+                p_h = d_h = None
+                details_h = 2
+            elif p_open and not d_open:
+                side_by_side = False
+                p_nat = pressure_line_count(item, max(1, base_w - 4)) + 2
+                p_cap = max(14, avail_details - 2)
+                p_h = p_cap if p_nat > p_cap else None
+                d_h = None
+                details_h = (p_h or p_nat) + 2
+            elif d_open and not p_open:
+                side_by_side = False
+                d_nat = self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                d_cap = max(14, avail_details - 2)
+                p_h = None
+                d_h = d_cap if d_nat > d_cap else None
+                details_h = 2 + (d_h or d_nat)
+            else:
+                p_nat_half = pressure_line_count(item, max(1, half_w - 4)) + 2
+                d_nat_half = self._wrapped_lines(summary_text, max(1, half_w - 4)) + 2
+                if p_nat_half >= 6:
+                    side_by_side = True
+                    cap = max(14, avail_details)
+                    target = min(max(p_nat_half, d_nat_half), cap)
+                    p_h = d_h = target
+                    details_h = target
+                else:
+                    side_by_side = False
+                    p_nat = pressure_line_count(item, max(1, base_w - 4)) + 2
+                    d_nat = self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                    d_cap = max(14, avail_details - p_nat)
+                    p_h = None
+                    d_h = d_cap if d_nat > d_cap else None
+                    details_h = p_nat + (d_h or d_nat)
+
+            remaining = viewport_h - system_h - overview_h - details_h
+            activity_visible = True
+            activity_h = max(5, remaining)
+            activity_rows = max(1, activity_h - 4)
+            ws_h = overview_h
+            will_scroll = system_h + overview_h + details_h + activity_h > viewport_h
+            content_w = max(1, base_w - (2 if will_scroll else 0))
+            card_w = max(1, content_w - inspector_w - 1)
+            ws_visible_rows = max(1, ws_h - 5)
+            table_w = max(1, card_w - 4 - (2 if ws_count > ws_visible_rows else 0))
+            inspector_width_style = inspector_w
+        else:
+            side_by_side = not p_open and not d_open and base_w >= 82
+            p_h = d_h = None
+            diag_h = 12 if item else 3
+            source_h = self._wrapped_lines(source_text, max(1, base_w - 2))
+            inspector_h = 1 if inspector.collapsed else (1 + diag_h + source_h + 3)
+            if not p_open and not d_open:
+                details_h = 2 if side_by_side else 4
+            else:
+                p_nat = (
+                    pressure_line_count(item, max(1, base_w - 4)) + 2 if p_open else 2
+                )
+                d_nat = (
+                    self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                    if d_open
+                    else 2
+                )
+                details_h = p_nat + d_nat
+            ws_natural = 5 + max(1, ws_count)
+            avail = viewport_h - system_h - inspector_h - details_h
+            if not p_open and not d_open and inspector.collapsed:
+                if avail >= 11:
+                    activity_visible = True
+                    ws_h = min(max(6, ws_natural), avail - 5)
+                    activity_h = max(5, avail - ws_h)
+                    activity_rows = max(1, activity_h - 4)
+                else:
+                    activity_visible = False
+                    ws_h = max(6, avail)
+                    activity_h = 5
+                    activity_rows = 1
+            else:
+                ws_h = min(max(6, ws_natural), 11)
+                if avail - ws_h >= 5:
+                    activity_visible = True
+                    activity_h = max(5, avail - ws_h)
+                    activity_rows = max(1, activity_h - 4)
+                else:
+                    activity_visible = False
+                    ws_h = max(ws_h, avail)
+                    activity_h = 5
+                    activity_rows = 1
+            will_scroll = (
+                system_h
+                + ws_h
+                + inspector_h
+                + details_h
+                + (activity_h if activity_visible else 0)
+                > viewport_h
+            )
+            content_w = max(1, base_w - (2 if will_scroll else 0))
+            ws_visible_rows = max(1, ws_h - 5)
+            table_w = max(1, content_w - 4 - (2 if ws_count > ws_visible_rows else 0))
+            inspector_width_style = "1fr"
+
+        layout_key = (
+            compact,
+            inspector_width_style,
+            ws_h,
+            side_by_side,
+            p_h,
+            d_h,
+            activity_visible,
+            activity_h,
+            table_w,
+        )
+        if layout_key != self._status_layout_key:
+            self._status_layout_key = layout_key
+            inspector.styles.width = inspector_width_style
+            workspace_card.styles.height = ws_h
+            details_row.set_class(side_by_side, "-side-by-side")
+            details_row.set_class(not side_by_side, "-stacked")
+            for box, height in ((pressure, p_h), (details, d_h)):
+                box.styles.height = "auto" if height is None else height
+                box.set_class(height is not None, "-scroll-body")
+            activity_card.display = activity_visible
+            activity_card.styles.height = activity_h
+            self._sync_workspace_columns(table_w)
+        if activity_rows != self._activity_rows:
+            self._activity_rows = activity_rows
+            self._render_overview_activity()
 
     def _sync_workspace_picker(self):
         choices = tuple(
@@ -1098,9 +1358,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 if self.catalog.origin == "workspace"
                 else " · process-local checks"
             )
+        previous_source = self._text_snapshots.get("#workspace-source-context")
         self._update_text("#workspace-source-context", source)
         self._update_text("#host-summary", self._host_heading())
         self._render_monitoring_state()
+        if source != previous_source:
+            self._sync_status_layout()
 
     def _host_heading(self):
         mode = " READ ONLY" if self.read_only else " DEMO" if self.demo else ""
@@ -1412,6 +1675,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ]
         if values["details"]:
             self.query_one("#workspace-inspector", Collapsible).collapsed = False
+        self._sync_status_layout()
         scope_select = self.query_one("#session-scope", Select)
         if values["session_scope"] != scope_select.value:
             self._session_scope_explicit = True
@@ -1879,6 +2143,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 "#settings-info",
                 "Select a registered workspace to inspect its resource settings.",
             )
+            self._sync_status_layout()
             return
         size = status_report.byte_size
         metrics, storage = item.get("metrics") or {}, item.get("storage") or {}
@@ -1935,6 +2200,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             "A CPU quota is not CPU affinity; a memory ceiling does not reserve RAM.\n"
             "No enforced workspace disk quota is configured by oc-box.",
         )
+        self._sync_status_layout()
 
     def on_data_table_row_selected(self, event):
         if not self.is_running or not event.data_table.is_attached:
@@ -2595,7 +2861,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if changed:
             self._log_revision += 1
         self._render_logs()
-        if reset_private or self._activity_revision != self._log_revision:
+        if reset_private or self._activity_revision != (
+            self._log_revision,
+            max(1, self._activity_rows),
+        ):
             if reset_private:
                 self._clear_log_selection(self.query_one("#overview-activity", Static))
             self._render_overview_activity()
@@ -2648,7 +2917,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         output = self.query_one("#overview-activity", Static)
         if output.text_selection is not None:
             return
-        entries = self.logs.search("", source="oc-box")[-4:]
+        limit = max(1, self._activity_rows)
+        entries = self.logs.search("", source="oc-box")[-limit:]
         rows = [
             f"{entry.timestamp[11:19] if len(entry.timestamp) >= 19 else entry.timestamp}  {entry.message}"
             for entry in entries
@@ -2656,7 +2926,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_text(
             "#overview-activity", "\n".join(rows) or "No retained oc-box activity."
         )
-        self._activity_revision = self._log_revision
+        self._activity_revision = (self._log_revision, limit)
 
     def _log_scope(self):
         source = self.query_one("#log-source", Select).value
