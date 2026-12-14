@@ -438,6 +438,7 @@ def run_browser_smoke(
                         userLiteral: (userP?.textContent || "").includes("**keep user literal**"),
                         refreshHidden: document.getElementById("studio-refresh-chat")?.hidden === true,
                         railNavGone: document.querySelector(".studio-rail-nav") === null,
+                        railTabsGone: document.querySelector(".studio-rail-tabs") === null,
                         studioMdW: Math.round(md.getBoundingClientRect().width),
                       };
                     }"""
@@ -455,7 +456,11 @@ def run_browser_smoke(
                     md_check
                 )
                 assert md_check["hasSentinel"] and md_check["userLiteral"], md_check
-                assert md_check["refreshHidden"] and md_check["railNavGone"], md_check
+                assert (
+                    md_check["refreshHidden"]
+                    and md_check["railNavGone"]
+                    and md_check["railTabsGone"]
+                ), md_check
 
                 # 3. Verify Chat focus fluid width > 1000px
                 page.locator(

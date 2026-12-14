@@ -1273,31 +1273,50 @@ input[type="checkbox"] {
   font-size: 13px;
 }
 
-.studio-rail-tabs {
+.studio-rail-history {
+  margin-top: 4px;
+  border-top: 1px solid rgba(36, 52, 71, 0.7);
+  padding-top: 6px;
+}
+
+.studio-rail-history-summary {
   display: flex;
-  gap: 4px;
-  padding: 3px;
-  border: 1px solid var(--workspace-line);
-  border-radius: 8px;
-  background: var(--workspace-bg);
-}
-
-.studio-rail-tabs button {
-  flex: 1 1 0;
-  padding: 5px 6px;
-  font-size: 12px;
-  font-weight: 600;
-  border-color: transparent;
-  background: transparent;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 2px;
+  cursor: pointer;
+  list-style: none;
+  font: 600 11px/1.2 var(--workspace-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--workspace-muted);
-  border-radius: 6px;
-  white-space: nowrap;
 }
 
-.studio-rail-tabs button[aria-selected="true"] {
-  background: var(--workspace-select);
-  border-color: var(--workspace-line-strong);
-  color: var(--workspace-accent);
+.studio-rail-history-summary::-webkit-details-marker {
+  display: none;
+}
+
+.studio-rail-history-summary::before {
+  content: "▸";
+  font-size: 11px;
+  margin-right: 4px;
+  transition: transform 120ms ease;
+}
+
+.studio-rail-history[open] > .studio-rail-history-summary::before {
+  transform: rotate(90deg);
+}
+
+.studio-rail-history-summary > span:first-child {
+  margin-right: auto;
+}
+
+.studio-rail-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
 }
 
 .studio-rail-section {

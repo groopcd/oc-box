@@ -2737,13 +2737,8 @@ export function mountLiveStudioShell({
   search.setAttribute("aria-label", "Search sessions");
   search.autocomplete = "off";
 
-  const tabBar = document.createElement("div");
-  tabBar.className = "studio-rail-tabs";
-  tabBar.setAttribute("role", "tablist");
-  const tabDefs = [["all", "All"], ["tabs", "TUI tabs"], ["archived", "Archived"]];
-  const tabButtons = new Map();
-  let railSource = "all";
-  let railData = { tuiTabs: [], history: [], archived: [], tuiStatus: "missing", workspace: "" };
+  let historyOpen = null;
+  let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
 
   const list = document.createElement("div");
   list.className = "studio-rail-list";
@@ -2861,10 +2856,6 @@ export function mountLiveStudioShell({
     btn.append(titleSpan, meta);
     btn.addEventListener("click", ev => {
       if (!ev.isTrusted || !alive()) return;
-      if (item.archived) {
-        footer.textContent = "Archived session — unarchive in the Sessions tab to resume chat.";
-        return;
-      }
       if (mainEl.dataset.layout === "manager") applyLayout("studio");
       void switchSession(item.id, item.title);
     });
@@ -2874,58 +2865,54 @@ export function mountLiveStudioShell({
   function renderRail() {
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
-    for (const [kind, btn] of tabButtons) {
-      btn.setAttribute("aria-selected", String(kind === railSource));
-      if (kind === "tabs") {
-        const count = railData.tuiTabs.length;
-        btn.textContent = count > 0 ? `TUI tabs (${count})` : "TUI tabs";
-      }
-    }
+    const activeId = getSessionId();
+    const tabSet = new Set(railData.tuiTabs.map(it => it.id));
+    const shownTabs = railData.tuiTabs.filter(match);
+    const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
+    const shownHist = nonTabHist.filter(match);
+
     const nodes = [];
-    const addGroup = (heading, items, subtitleFor) => {
-      const shown = items.filter(match);
-      if (!shown.length && railSource === "all") return 0;
+    if (shownTabs.length > 0) {
       const h = document.createElement("p");
       h.className = "studio-rail-section";
-      h.textContent = heading;
-      nodes.push(h, ...shown.map(it => makeRailRow(it, subtitleFor(it))));
-      return shown.length;
-    };
-    const tabSet = new Set(railData.tuiTabs.map(it => it.id));
-    if (railSource === "all") {
-      const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
-      const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
-      const nHist = addGroup("WORKSPACE HISTORY", nonTabHist, () => "Workspace history");
-      const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
-      footer.textContent = railData.tuiTabs.length > 0
-        ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s) · ${nHist} history · ${nArch} archived.`
-        : `${nHist} recent session(s) · ${nArch} archived.`;
-    } else if (railSource === "tabs") {
-      const nTabs = addGroup("OPEN TUI TABS", railData.tuiTabs, () => "Open TUI tab");
-      footer.textContent = railData.tuiTabs.length > 0
-        ? `${nTabs} of ${railData.tuiTabs.length} open TUI tab(s).`
-        : "No active TUI tabs reported. Switch to All for workspace history.";
+      h.textContent = "OPEN TUI TABS";
+      nodes.push(h, ...shownTabs.map(it => makeRailRow(it, "Open TUI tab")));
+    }
+
+    if (shownHist.length > 0) {
+      const activeInHist = shownHist.some(it => it.id === activeId);
+      const det = document.createElement("details");
+      det.className = "studio-rail-history";
+      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
+      det.open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
+      det.addEventListener("toggle", () => {
+        if (!query && railData.tuiTabs.length > 0) historyOpen = det.open;
+      });
+      const sum = document.createElement("summary");
+      sum.className = "studio-rail-history-summary";
+      const label = document.createElement("span");
+      label.textContent = "Recent history";
+      const badge = document.createElement("span");
+      badge.className = "studio-sb-badge";
+      badge.textContent = String(shownHist.length);
+      sum.append(label, badge);
+      const body = document.createElement("div");
+      body.className = "studio-rail-history-list";
+      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history")));
+      det.append(sum, body);
+      nodes.push(det);
+    }
+
+    if (railData.tuiTabs.length > 0) {
+      footer.textContent = nonTabHist.length > 0
+        ? `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s) · ${shownHist.length} history.`
+        : `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s).`;
     } else {
-      const nArch = addGroup("ARCHIVED IN WORKSPACE", railData.archived, () => "Archived · Preview in Sessions");
-      footer.textContent = `${nArch} of ${railData.archived.length} archived session(s).`;
+      footer.textContent = `${shownHist.length} recent session(s).`;
     }
     list.replaceChildren(...nodes);
-    const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === getSessionId());
+    const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
     if (cur) convTitle.textContent = cur.title;
-  }
-
-  for (const [kind, label] of tabDefs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.setAttribute("role", "tab");
-    btn.textContent = label;
-    btn.addEventListener("click", ev => {
-      if (!ev.isTrusted) return;
-      railSource = kind;
-      renderRail();
-    });
-    tabButtons.set(kind, btn);
-    tabBar.append(btn);
   }
 
   search.addEventListener("input", () => renderRail());
@@ -2935,7 +2922,7 @@ export function mountLiveStudioShell({
     }
     if (nextTitle) convTitle.textContent = nextTitle;
     else {
-      const cur = [...railData.tuiTabs, ...railData.history, ...railData.archived].find(x => x.id === activeId);
+      const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
       if (cur) convTitle.textContent = cur.title;
     }
   };
@@ -2959,7 +2946,6 @@ export function mountLiveStudioShell({
       railData = {
         tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
         history: Array.isArray(data.history) ? data.history : [],
-        archived: Array.isArray(data.archived) ? data.archived : [],
         tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
         workspace: typeof data.workspace === "string" ? data.workspace : "",
       };
@@ -2992,7 +2978,7 @@ export function mountLiveStudioShell({
   }, listenerOptions);
   scheduleRailPoll(4500);
 
-  rail.append(railHead, search, tabBar, list, footer);
+  rail.append(railHead, search, list, footer);
 
   const toggleRail = document.createElement("button");
   toggleRail.type = "button";
