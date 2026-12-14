@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import hmac
 import re
+import ssl
 from threading import Event, current_thread
 from time import monotonic, sleep
 
@@ -754,6 +755,7 @@ class OriginalPairTransport:
         single_lifetime_terminal=True,
         grant_seconds=None,
         reserve_ttl=None,
+        tls=None,
     ):
         """Bind one unstarted possession instance with the fixed producers.
 
@@ -815,6 +817,25 @@ class OriginalPairTransport:
                     not attached
                     or type(reserve_ttl) is not int
                     or not 1 <= reserve_ttl <= 300
+                )
+            )
+            or (
+                tls is not None
+                and (
+                    not attached
+                    or type(tls) is not dict
+                    or set(tls.keys()) != {ports.Role.NATIVE, ports.Role.MANAGER}
+                    or tls[ports.Role.NATIVE] is tls[ports.Role.MANAGER]
+                    or not all(isinstance(ctx, ssl.SSLContext) for ctx in tls.values())
+                    or self._pair.native.scheme != "https"
+                    or self._pair.manager.scheme != "https"
+                )
+            )
+            or (
+                tls is None
+                and (
+                    self._pair.native.scheme != "http"
+                    or self._pair.manager.scheme != "http"
                 )
             )
             or (manager_terminal and not (workspace_only or attached))
@@ -961,6 +982,7 @@ class OriginalPairTransport:
             ),
             **({"_grant_seconds": grant_seconds} if grant_seconds is not None else {}),
             **({"_live_operations": True} if attached and manager_settings else {}),
+            **({"_tls": tls} if tls is not None else {}),
             **(
                 {"_resident": self._resident_lease}
                 if self._resident_lease is not None

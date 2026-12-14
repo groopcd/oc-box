@@ -1942,6 +1942,7 @@ def bind_possession(
     _single_lifetime_terminal=True,
     _grant_seconds=None,
     _live_operations=False,
+    _tls=None,
 ):
     """Build the unstarted host state without a serving entrypoint.
 
@@ -2155,6 +2156,7 @@ def bind_possession(
             else {}
         ),
         **({"_resident": _resident} if _resident is not None else {}),
+        **({"_tls": _tls} if _tls is not None else {}),
     )
     try:
         if _retain_coordinator is not None:

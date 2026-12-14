@@ -39,10 +39,10 @@ TERMINAL_PATHS = tuple(
 _LIMIT = 32 * 1024
 _READ_PANELS_LIMIT = 96 * 1024
 _ORIGIN = re.compile(
-    rb"http://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
+    rb"(https?)://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )
 _RESULT_ORIGIN = re.compile(
-    rb"ws://result\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
+    rb"(wss?)://result\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )
 _CSP = b"Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; "
 _REFERRER = b"\r\nReferrer-Policy: origin\r\n"
@@ -164,13 +164,15 @@ def load(
         or (chat and selected is None)
         or left is None
         or right is None
-        or left[1] != b"manager"
-        or right[1] != b"native"
-        or left[2] != right[2]
-        or left[3] == right[3]
-        or not all(0 < int(match[3]) <= 65535 for match in (left, right))
+        or left[1] != right[1]
+        or left[2] != b"manager"
+        or right[2] != b"native"
+        or left[3] != right[3]
+        or left[4] == right[4]
+        or not all(0 < int(match[4]) <= 65535 for match in (left, right))
     ):
         raise ValueError("The fixed Studio browser origins are unavailable.")
+    ws_scheme = b"wss" if left[1] == b"https" else b"ws"
     connections = [b"'self'"]
     result_attribute = b""
     if archive_result is not None:
@@ -179,15 +181,16 @@ def load(
         if (
             not settings
             or match is None
-            or match[1] != left[2]
-            or match[2] in (left[3], right[3])
-            or int(match[2]) > 65535
+            or match[1] != ws_scheme
+            or match[2] != left[3]
+            or match[3] in (left[4], right[4])
+            or int(match[3]) > 65535
         ):
             raise ValueError("The fixed Studio archive result origin is unavailable.")
         connections.append(result)
         result_attribute = b' data-archive-result="' + result + b'"'
     if terminal:
-        connections.append(b"ws://" + manager.removeprefix(b"http://"))
+        connections.append(ws_scheme + b"://" + manager.split(b"://", 1)[1])
     manager_csp = _CSP.replace(
         b"script-src 'self';", b"script-src 'self'; style-src 'self';"
     ).replace(b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";")

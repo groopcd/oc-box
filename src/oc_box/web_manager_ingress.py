@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 import re
 import socket
+import ssl
 from time import monotonic
 from types import MappingProxyType
 from typing import Callable
@@ -1018,33 +1019,46 @@ def _exchange(
 
     written = False
 
+    def _probe_stream():
+        """Nonblocking idle/eof/data probe safe for both TCP and TLS sockets."""
+        stream.setblocking(False)
+        if isinstance(stream, ssl.SSLSocket):
+            if stream.pending() > 0:
+                return "data"
+            try:
+                chunk = stream.recv(1)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return "idle"
+            return "eof" if chunk == b"" else "data"
+        try:
+            chunk = stream.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return "idle"
+        return "eof" if chunk == b"" else "data"
+
     def no_surplus(*, allow_eof=True):
         if not live():
             return False
-        # A nonblocking peek catches already-queued bytes even if recv split
+        # A nonblocking probe catches already-queued bytes even if recv split
         # exactly at the declared length. There is never a second dispatch.
-        stream.setblocking(False)
-        try:
-            eof = stream.recv(1, socket.MSG_PEEK) == b""
-            return (
-                allow_eof
-                and eof
-                and (
-                    written
-                    or operation
-                    not in (
-                        Operation.STOCK_SEND,
-                        Operation.STOCK_CHOICE,
-                        Operation.CHAT,
-                        Operation.SESSION_ACTION_PROPOSE,
-                        Operation.SESSION_TREE_INSPECT,
-                        Operation.WORKSPACE_ACTION_PROPOSE,
-                        Operation.TERMINAL_CHALLENGE,
-                    )
-                )
-            )
-        except BlockingIOError:
+        status = _probe_stream()
+        if status == "idle":
             return True
+        if status != "eof":
+            return False
+        return allow_eof and (
+            written
+            or operation
+            not in (
+                Operation.STOCK_SEND,
+                Operation.STOCK_CHOICE,
+                Operation.CHAT,
+                Operation.SESSION_ACTION_PROPOSE,
+                Operation.SESSION_TREE_INSPECT,
+                Operation.WORKSPACE_ACTION_PROPOSE,
+                Operation.TERMINAL_CHALLENGE,
+            )
+        )
 
     def phase():
         if live():
@@ -1063,6 +1077,65 @@ def _exchange(
     if end + len(_HEAD_END) > _HEAD_LIMIT:
         raise IngressError()
     head = bytes(buffer[:end])
+    if (
+        site.role is ports.Role.NATIVE
+        and site.scheme == "https"
+        and head.partition(b"\r\n")[0] == b"GET /oc-box/studio/tls-ready HTTP/1.1"
+    ):
+        # Static zero-cookie helper so users can accept the sibling self-signed
+        # HTTPS certificate in a top-level browser tab before iframe enrollment.
+        if end + len(_HEAD_END) != len(buffer):
+            raise IngressError()
+        req_lines = head.split(b"\r\n")[1:]
+        if not 1 <= len(req_lines) <= 48:
+            raise IngressError()
+        seen_host = None
+        seen_headers = set()
+        for raw_line in req_lines:
+            name_raw, colon, val_raw = raw_line.partition(b":")
+            if (
+                not colon
+                or _NAME.fullmatch(name_raw) is None
+                or any(not 32 <= ch <= 126 for ch in val_raw)
+            ):
+                raise IngressError()
+            name = name_raw.lower()
+            if name in seen_headers or name in _FORBIDDEN or name == b"cookie":
+                raise IngressError()
+            seen_headers.add(name)
+            val = val_raw.strip(b" ")
+            if name == b"host":
+                seen_host = val
+            elif name == b"content-length" and val != b"0":
+                raise IngressError()
+        if seen_host != site.authority.encode("ascii") or _probe_stream() not in (
+            "idle",
+            "eof",
+        ):
+            raise IngressError()
+        body = (
+            b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            b"<title>oc-box Studio TLS</title></head><body>"
+            b"<p>oc-box Studio sibling TLS certificate accepted. "
+            b"Close this tab and return to the Studio tab.</p>"
+            b"</body></html>"
+        )
+        reply_bytes = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/html; charset=utf-8\r\n"
+            b"X-Content-Type-Options: nosniff\r\n"
+            b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+            b"Referrer-Policy: no-referrer\r\n"
+            b"Cache-Control: no-store\r\n"
+            b"Connection: close\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+        )
+        remaining = deadline - monotonic()
+        if remaining > 0 and live():
+            stream.settimeout(min(2.0, remaining))
+            stream.sendall(reply_bytes)
+        return
     terminal_enabled = (
         terminal_broker is not None
         and site.role is ports.Role.MANAGER
@@ -1354,12 +1427,8 @@ def _exchange(
             return False
         # A receive-only stream has no next request. EOF also stops it,
         # even while the native service is quiet.
-        stream.setblocking(False)
         try:
-            stream.recv(1, socket.MSG_PEEK)
-            return False
-        except BlockingIOError:
-            return True
+            return _probe_stream() == "idle"
         except OSError:
             return False
 
@@ -1518,13 +1587,9 @@ def _exchange(
         ):
             return False
         try:
-            stream.setblocking(False)
-            stream.recv(1, socket.MSG_PEEK)
-        except BlockingIOError:
-            return True
+            return _probe_stream() == "idle"
         except OSError:
-            pass
-        return False
+            return False
 
     def write_tree_result(candidate, body, effect_deadline):
         nonlocal written
@@ -1680,6 +1745,7 @@ def bind_ingress(
     _stock_session=False,
     _resident=None,
     _terminal_broker=None,
+    _tls=None,
 ):
     """Bind role handlers to the original owner/worker, without starting them.
 
@@ -1726,5 +1792,6 @@ def bind_ingress(
         native=route(native),
         capacity=capacity,
         **({"_resident": _resident} if _resident is not None else {}),
+        **({"_tls": _tls} if _tls is not None else {}),
     )
     return coordinator

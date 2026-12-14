@@ -1,6 +1,6 @@
 // Only the reserved pre-native document runs this module; stock is unchanged.
 const notice = document.getElementById("studio-opening");
-const originPattern = /^http:\/\/(manager|native)\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
+const originPattern = /^(https?):\/\/(manager|native)\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
 const word32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
 const word = value => typeof value === "string" && word32.exec(value)?.[0] === value;
 const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-")
@@ -63,8 +63,9 @@ async function mount() {
   const mountPath = notice?.dataset.mountPath;
   const route = `/server/${encode(new TextEncoder().encode(origin))}/session/`;
   const root = mountPath?.slice(route.length);
-  if (!isSecureContext || !own || own[0] !== origin || own[1] !== "native" ||
-      !parentSite || parentSite[0] !== manager || parentSite[1] !== "manager" || own[2] !== parentSite[2] ||
+  if (!isSecureContext || !own || own[0] !== origin || own[2] !== "native" ||
+      !parentSite || parentSite[0] !== manager || parentSite[2] !== "manager" ||
+      own[1] !== parentSite[1] || own[3] !== parentSite[3] ||
       window.parent === window || window.parent !== window.top || location.href !== framePath ||
       (mountPath !== "/" && (!mountPath?.startsWith(route) ||
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(root)?.[0] !== root)) ||

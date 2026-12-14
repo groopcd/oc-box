@@ -9775,6 +9775,7 @@ def main(argv=None):
         args.command, args.port = "web", web.port
         args.no_open = web.no_open or web.ssh
         args.web_ssh = web.ssh
+        args.web_ssl = web.ssl
         args._web_ssh_port_hints = port_hints
         args._web_ssh_nonce = ssh_nonce
         args.web_session = web.session
@@ -9788,6 +9789,15 @@ def main(argv=None):
         args.lifecycle_diagnostics = web.lifecycle_diagnostics
         args.capture_preparation = web.capture_preparation
         args.verbose = web.verbose
+        if web.ssl:
+            if __package__:
+                from . import web_ssl
+            else:
+                import web_ssl
+            try:
+                web_ssl.require_openssl()
+            except web_ssl.WebSSLError as error:
+                raise BoxError(str(error)) from None
         workspace_service.preflight_port(web.port)
     else:
         args = parser().parse_args(argv)

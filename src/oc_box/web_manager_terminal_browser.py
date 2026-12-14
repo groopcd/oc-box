@@ -65,7 +65,7 @@ def parse_upgrade(head, *, authority, origin):
     if (
         host is None
         or int(host[1]) > 65535
-        or origin != b"http://" + authority
+        or origin not in (b"http://" + authority, b"https://" + authority)
         or type(head) is not bytes
         or not 1 <= len(head) <= _HEAD_LIMIT - 4
     ):

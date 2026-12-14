@@ -40,7 +40,7 @@ _SSH_PORTS_LINE = re.compile(
     r"^SSH ports: manager=([1-9][0-9]{0,4}) native=([1-9][0-9]{0,4})(?: ref=([0-9a-f]{32}))?$"
 )
 _STUDIO_URL_LINE = re.compile(
-    r"^(http://manager\.[0-9a-f]{32}\.localhost:([1-9][0-9]{0,4})/studio#[A-Za-z0-9_-]{8,})$"
+    r"^(https?://manager\.[0-9a-f]{32}\.localhost:([1-9][0-9]{0,4})/studio#[A-Za-z0-9_-]{8,})$"
 )
 _MAX_LINE_BYTES = 4096
 _MAX_BLOCK_LINES = 4
@@ -270,6 +270,8 @@ def build_remote_web_args(web):
         raise WebSSHError("--port must be 0 (automatic) or 1..65535.")
     if port:
         args.extend(["--port", str(port)])
+    if getattr(web, "ssl", False):
+        args.append("--ssl")
     if getattr(web, "no_vault", False):
         args.append("--no-vault")
 
@@ -604,17 +606,21 @@ def run_ssh_web(box, web, *, open_browser=None):
     url_lines_left = 0
     forwarded_ports = None
     forward_failed = None
+    scheme_mismatch = False
     browser_opened = False
     remote_missing = False
     remote_unsupported = False
+    remote_ssl_unsupported = False
     abort_deadline = None
     line_buf = bytearray()
     line_oversized = False
     scan_done = False
+    expected_scheme = "https" if getattr(web, "ssl", False) else "http"
 
     def handle_line(raw_line):
         nonlocal expect_ports, url_lines_left, forwarded_ports, forward_failed
-        nonlocal browser_opened, remote_missing, remote_unsupported
+        nonlocal scheme_mismatch, browser_opened, remote_missing
+        nonlocal remote_unsupported, remote_ssl_unsupported
         nonlocal abort_deadline, scan_done
         if scan_done:
             return
@@ -628,6 +634,9 @@ def run_ssh_web(box, web, *, open_browser=None):
             return
         if "unrecognized arguments: --ssh" in clean:
             remote_unsupported = True
+            return
+        if "unrecognized arguments: --ssl" in clean:
+            remote_ssl_unsupported = True
             return
         if forwarded_ports is None:
             if _STUDIO_HEADER_LINE.fullmatch(clean):
@@ -685,6 +694,17 @@ def run_ssh_web(box, web, *, open_browser=None):
         if not browser_opened and forwarded_ports is not None:
             url_match = _STUDIO_URL_LINE.fullmatch(clean)
             if url_match and int(url_match.group(2)) == forwarded_ports[0]:
+                if not url_match.group(1).startswith(expected_scheme + "://"):
+                    scheme_mismatch = True
+                    scan_done = True
+                    abort_deadline = monotonic() + _ABORT_WAIT_SECONDS
+                    _emit_stdout(
+                        stdout_fd,
+                        b"\r\noc-box: Remote Studio URL scheme did not match requested --ssl mode; disconnecting...\r\n",
+                    )
+                    if master_fd is not None:
+                        _write_all(master_fd, b"\x03")
+                    return
                 browser_opened = True
                 scan_done = True
                 if not getattr(web, "no_open", False):
@@ -868,6 +888,11 @@ def run_ssh_web(box, web, *, open_browser=None):
         shutil.rmtree(ctl_dir, ignore_errors=True)
 
     rc = proc.returncode if proc is not None and proc.returncode is not None else 1
+    if scheme_mismatch:
+        raise WebSSHError(
+            f"Remote Studio returned a URL that did not match expected scheme {expected_scheme}://; "
+            "refusing to open Studio."
+        )
     if forward_failed is not None:
         mgr_port, nat_port = forward_failed
         raise WebSSHError(
@@ -880,6 +905,11 @@ def run_ssh_web(box, web, *, open_browser=None):
                 f"oc-box was not found on remote host {dest!r} "
                 "(checked remote PATH, ~/.local/bin/oc-box, ~/.local/share/oc-box/bin/oc-box, and /usr/local/bin/oc-box). "
                 "Install oc-box on the remote host or pass --remote-oc-box PATH."
+            )
+        if remote_ssl_unsupported:
+            raise WebSSHError(
+                f"Remote oc-box on {dest!r} does not support '--ssl'. "
+                "Upgrade oc-box on the remote host to use transient HTTPS over SSH."
             )
         if remote_unsupported:
             raise WebSSHError(

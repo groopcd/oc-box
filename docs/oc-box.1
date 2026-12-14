@@ -28,7 +28,7 @@ oc\-box doctor [\-\-json | \-\-table] [\-\-feature FEATURE]...
 oc\-box runtime\-check VERSION
 oc\-box completion bash
 oc\-box addon [NAME [on|off]] [\-\-project PATH | \-\-workspace ID]
-oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-read\-only | \-\-send\-only] [\-\-port N] [\-\-no\-open] [\-\-ssh | \-\-ssh\-host DEST [\-\-remote\-oc\-box PATH]] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-read\-only | \-\-send\-only] [\-\-port N] [\-\-no\-open] [\-\-ssl] [\-\-ssh | \-\-ssh\-host DEST [\-\-remote\-oc\-box PATH]] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box \-\-status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box logs [\-\-log\-dir PATH] [\-\-project PATH | \-\-workspace ID] [\-\-level LEVEL | \-\-verbose[=LEVEL]] [\-\-limit N] [\-\-tail [\-\-details]] [\-f | \-\-follow] [\-\-json | \-\-table]
@@ -1138,6 +1138,22 @@ Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a f
 .SS \-\-no\-open
 .PP
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
+.SS \-\-ssl
+.PP
+Web only. Serve Studio over HTTPS/WSS using an automatic, transient per\-run self\-signed ECDSA P\-256 TLS certificate generated via system \fBopenssl\fR and loaded directly into SNI\-isolated in\-memory \fBssl.SSLContext\fR objects (all temporary key/certificate files are unlinked before serving begins). Extends the initial one\-use pairing window to 5 minutes so you have time to accept the browser's self\-signed certificate warning (and, if prompted in Studio, open the one\-click sibling\-origin certificate link and return to Studio). Compatible with local \fBoc\-box web \-\-ssl\fR, remote \fBoc\-box web \-\-ssh \-\-ssl\fR, and one\-command \fBoc\-box web \-\-ssh\-host DEST \-\-ssl\fR (which refuses any plain \fBhttp:/\:/\:\fR downgrade).
+.PP
+.nf
+.fam C
+# Local transient HTTPS Studio:
+oc\-box web \-\-project ~/devel/demo \-\-ssl
+
+# Remote SSH\-forwarded transient HTTPS Studio in one command:
+oc\-box web \-\-ssh\-host user@devbox \-\-project /work/demo \-\-ssl
+
+# Inside an existing remote SSH session:
+oc\-box web \-\-ssh \-\-ssl \-\-project ~/devel/demo
+.fam T
+.fi
 .SS \-\-ssh
 .PP
 Web only (mutually exclusive with \fB\-\-ssh\-host\fR). Run on a remote host inside an SSH session to prepare Studio for SSH port forwarding: implies \fB\-\-no\-open\fR, keeps both Studio origins bound strictly to \fB127.0.0.1\fR, extends the initial one\-use pairing window to 5 minutes, and prints step\-by\-step instructions with both bound browser loopback ports (\fBmanager\fR and \fBnative\fR), a ready\-to\-copy two\-port \fBssh \-N \-L\fR command, the one\-use Studio URL, and a one\-command \fB\-\-ssh\-host\fR tip while keeping the internal container service port private.

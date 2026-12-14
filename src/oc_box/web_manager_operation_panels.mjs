@@ -452,11 +452,13 @@ export async function mountWorkspaceProposals(mount, window, readKey, currentDoc
   const loopbackOffline = window.navigator?.onLine === false;
   const origin = window.location.origin;
   const archiveOrigin = session?.archiveOrigin ?? mount.dataset?.archiveResult;
-  const sibling = /^http:\/\/manager\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})$/u.exec(origin);
-  const receiver = /^ws:\/\/result\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})$/u.exec(archiveOrigin);
+  const sibling = /^(https?):\/\/manager\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})$/u.exec(origin);
+  const receiver = /^(wss?):\/\/result\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})$/u.exec(archiveOrigin);
   const receive = sibling !== null && sibling[0] === origin && receiver !== null &&
-    receiver[0] === archiveOrigin && receiver[1] === sibling[1] &&
-    receiver[2] !== sibling[2] && Number(receiver[2]) <= 65535 &&
+    receiver[0] === archiveOrigin &&
+    receiver[1] === (sibling[1] === "https" ? "wss" : "ws") &&
+    receiver[2] === sibling[2] &&
+    receiver[3] !== sibling[3] && Number(receiver[3]) <= 65535 &&
     typeof window.WebSocket === "function" && window.WebSocket.OPEN === 1 &&
     typeof originalDocument === "function";
   const encoder = new TextEncoder();

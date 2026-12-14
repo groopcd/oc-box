@@ -4,6 +4,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 import errno
 import socket
+import ssl
 from threading import Event, Thread, current_thread, local
 from time import monotonic
 
@@ -78,7 +79,9 @@ class PairedAcceptors:
     exchange, never dispatch to the other role.
     """
 
-    def __init__(self, allocation, listening, *, observe, native, manager, capacity=64):
+    def __init__(
+        self, allocation, listening, *, observe, native, manager, capacity=64, tls=None
+    ):
         if (
             type(allocation) is not ports.DualReservations
             or type(listening) is not ports._ListeningPair
@@ -89,8 +92,24 @@ class PairedAcceptors:
             )
         ):
             raise AcceptorError()
+        if tls is not None:
+            if (
+                type(tls) is not dict
+                or set(tls.keys()) != {ports.Role.NATIVE, ports.Role.MANAGER}
+                or tls[ports.Role.NATIVE] is tls[ports.Role.MANAGER]
+                or not all(isinstance(ctx, ssl.SSLContext) for ctx in tls.values())
+                or listening.prelisten.native.scheme != "https"
+                or listening.prelisten.manager.scheme != "https"
+            ):
+                raise AcceptorError()
+        elif (
+            listening.prelisten.native.scheme != "http"
+            or listening.prelisten.manager.scheme != "http"
+        ):
+            raise AcceptorError()
         self._allocation, self._listening = allocation, listening
         self._observe = observe
+        self._tls = dict(tls) if tls is not None else None
         self._foreground = current_thread()
         self._native = _Acceptor(listening.prelisten.native, native)
         self._manager = _Acceptor(listening.prelisten.manager, manager)
@@ -276,6 +295,27 @@ class PairedAcceptors:
                 raise
             if not self._site_current(row) or not peer_ok:
                 raise AcceptorError()
+            if self._tls is not None:
+                try:
+                    # Wrap before worker registration with no handshake I/O on
+                    # the acceptor thread; detachment transfers exact FD ownership.
+                    stream = self._tls[row.site.role].wrap_socket(
+                        stream,
+                        server_side=True,
+                        do_handshake_on_connect=False,
+                        suppress_ragged_eofs=False,
+                    )
+                    pending.stream = stream
+                except OSError as error:
+                    if error.errno in (errno.ENOTCONN, errno.ECONNRESET, errno.EPIPE):
+                        # CPython SSLSocket._create() calls sock.detach() before
+                        # checking peer state and closes the OS FD on error.
+                        if stream.fileno() < 0:
+                            row.pending = None
+                        return
+                    raise
+                if not workers._same(stream, pending.stamp):
+                    raise AcceptorError()
             try:
                 tracked = self._workers.dispatch(
                     stream, lambda use: Context().run(self._run, row, pending, use)
@@ -319,6 +359,22 @@ class PairedAcceptors:
             self.fence()
             raise
         if not self._fenced.is_set():
+            if self._tls is not None:
+                if type(use.stream) is not ssl.SSLSocket:
+                    row.failed.set()
+                    self.fence()
+                    raise AcceptorError()
+                try:
+                    use.stream.settimeout(5.0)
+                    use.stream.do_handshake()
+                    if use.stream.selected_alpn_protocol() not in (None, "http/1.1"):
+                        return
+                except (ssl.SSLError, OSError):
+                    # A browser aborting a handshake on a self-signed cert
+                    # warning is per-connection, never an owner/server failure.
+                    return
+                if self._fenced.is_set() or not self._workers.current(use):
+                    return
             self._active.registration = (row, pending, use)
             try:
                 row.handle(row.site, use)

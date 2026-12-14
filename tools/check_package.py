@@ -66,6 +66,7 @@ _HISTORY_RUNTIME = (
 _WEB_RUNTIME_FILES = (
     "studio_init_offer.py",
     "web_ssh.py",
+    "web_ssl.py",
     "web_sessions.py",
     "web_sessions.js",
     "web_sessions.css",

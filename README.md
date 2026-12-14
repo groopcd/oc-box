@@ -170,6 +170,7 @@ reading activity logs. Help does not need or change a workspace.
 | Open the existing V2 session shell | `oc-box terminal --project ~/devel/demo` |
 | Open the live browser workspace in Studio | `oc-box web --project ~/devel/demo` |
 | Open a remote host's Studio locally over SSH | `oc-box web --ssh-host user@devbox --project /work/demo` |
+| Open Studio over transient self-signed HTTPS | `oc-box web --project ~/devel/demo --ssl` |
 | Inspect workspaces in the optional dashboard | `oc-box tui --read-only` |
 | Read fixed startup/preparation metadata | `oc-box logs --tail` |
 | Import history, repair identity or rebuild the OS | [Manage workspaces](docs/guides/workspaces.md) |

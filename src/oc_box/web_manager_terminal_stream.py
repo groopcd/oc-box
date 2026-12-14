@@ -5,6 +5,7 @@ from enum import IntEnum
 import math
 import select
 import socket
+import ssl
 import struct
 from threading import Event, Lock, local
 from time import monotonic
@@ -234,13 +235,18 @@ class _Pump:
     def _flags(self, event, milliseconds):
         if not self.admission.workers.current(self.use):
             raise TerminalStreamError()
+        buffered = (
+            bool(event & select.POLLIN)
+            and isinstance(self.stream, ssl.SSLSocket)
+            and self.stream.pending() > 0
+        )
         poller = select.poll()
         fd = self.stream.fileno()
         poller.register(fd, event | _GONE)
-        result = dict(poller.poll(milliseconds)).get(fd, 0)
+        result = dict(poller.poll(0 if buffered else milliseconds)).get(fd, 0)
         if result & _GONE or not self.admission.workers.current(self.use):
             raise TerminalStreamError()
-        return result
+        return (result | select.POLLIN) if buffered else result
 
     def _ready(self, event, end, authorize):
         while (left := end - monotonic()) > 0:
@@ -262,14 +268,23 @@ class _Pump:
     def _write_wire(self, record, end, authorize, *, upgrading=False):
         for part in record:
             pending = memoryview(part)
+            wait_event = select.POLLOUT
             while pending:
-                if not self._ready(select.POLLOUT, end, authorize):
+                if not self._ready(wait_event, end, authorize):
                     raise TerminalStreamError()
-                if upgrading and self._flags(select.POLLIN, 0) & select.POLLIN:
+                if (
+                    upgrading
+                    and wait_event == select.POLLOUT
+                    and self._flags(select.POLLIN, 0) & select.POLLIN
+                ):
                     raise TerminalStreamError()
+                wait_event = select.POLLOUT
                 try:
                     count = self.stream.send(pending)
-                except BlockingIOError:
+                except (BlockingIOError, ssl.SSLWantWriteError):
+                    continue
+                except ssl.SSLWantReadError:
+                    wait_event = select.POLLIN
                     continue
                 if count <= 0:
                     raise TerminalStreamError()
@@ -288,14 +303,19 @@ class _Pump:
     def _read_exact(self, size, end):
         data = bytearray(size)
         pending = memoryview(data)
+        wait_event = select.POLLIN
         while pending:
             if not self._ready(
-                select.POLLIN, end, lambda: self.authorized(end, self.issued)
+                wait_event, end, lambda: self.authorized(end, self.issued)
             ):
                 raise TerminalStreamError()
+            wait_event = select.POLLIN
             try:
                 count = self.stream.recv_into(pending)
-            except BlockingIOError:
+            except (BlockingIOError, ssl.SSLWantReadError):
+                continue
+            except ssl.SSLWantWriteError:
+                wait_event = select.POLLOUT
                 continue
             if count <= 0:
                 raise TerminalStreamError()

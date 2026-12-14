@@ -46,6 +46,7 @@ RUNTIME_FILES = (
     "web_sessions.css",
     "web_studio_attach.py",
     "web_ssh.py",
+    "web_ssl.py",
     "web_manager_access.py",
     "web_manager_join.py",
     "web_manager_data.py",

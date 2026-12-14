@@ -2,7 +2,7 @@
 // Load before enrollment. Prepare with the original document's key and slot,
 // then call checkAvailability once from the explicit panel discovery gesture.
 // Only its authenticated host-arm response can make show() reveal anything.
-const manager = /^http:\/\/manager\.[0-9a-f]{32}\.localhost:[1-9][0-9]{0,4}$/u;
+const manager = /^https?:\/\/manager\.[0-9a-f]{32}\.localhost:[1-9][0-9]{0,4}$/u;
 const word32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
 const hmac256 = { name: "HMAC", hash: "SHA-256" };
 const prefix = "/oc-box/studio/settings/";

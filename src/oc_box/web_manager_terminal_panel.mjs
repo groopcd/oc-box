@@ -704,11 +704,12 @@ function counterAt(view, offset) {
 /** One browser-standard WebSocket on this manager origin. No native endpoint or cookie. */
 export function createManagerTerminalTransport(window, { sign, current, singleLifetime = true } = {}) {
   const origin = window.location.origin;
-  if (!/^http:\/\/manager\.[0-9a-f]{32}\.localhost:[1-9][0-9]{0,4}$/u.test(origin) ||
+  if (!/^https?:\/\/manager\.[0-9a-f]{32}\.localhost:[1-9][0-9]{0,4}$/u.test(origin) ||
       typeof sign !== "function" || typeof current !== "function" ||
       typeof singleLifetime !== "boolean") throw new TypeError();
   const challengeURL = origin + challengePath;
-  const socketURL = "ws://" + origin.slice("http://".length) + socketPath;
+  const socketURL = (origin.startsWith("https://") ? "wss://" : "ws://") +
+    origin.slice(origin.indexOf("://") + 3) + socketPath;
   let spent = false;
   let stream = null;
   let serial = 0, revision = 0, sequence = 0, pending = null;

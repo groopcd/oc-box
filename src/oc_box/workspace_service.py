@@ -3641,12 +3641,17 @@ def web_session(box, data, connection, args):
                 ssh_mode=getattr(args, "web_ssh", False),
                 port_hints=getattr(args, "_web_ssh_port_hints", None),
                 ssh_nonce=getattr(args, "_web_ssh_nonce", None),
+                ssl_mode=getattr(args, "web_ssl", False),
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc
         if launch_ctx["owning"]:
             args._pending_owned_backup = pending_backup
         return code
+    if getattr(args, "web_ssl", False):
+        raise box.BoxError(
+            "'oc-box web --ssl' requires a Studio launch context and cannot fall back to plain HTTP."
+        )
     with open_web_session(box, data, connection, args) as gateway:
         try:
             opener = build_opener(ProxyHandler({}))
@@ -3729,6 +3734,11 @@ def web_parser():
         "--no-open",
         action="store_true",
         help="print the one-use Studio link without opening a browser; keep Studio running",
+    )
+    result.add_argument(
+        "--ssl",
+        action="store_true",
+        help="serve Studio over HTTPS using an automatic transient per-run self-signed TLS certificate (compatible with --ssh and --ssh-host; expect a browser warning)",
     )
     ssh_group = result.add_mutually_exclusive_group()
     ssh_group.add_argument(

@@ -93,7 +93,7 @@ class _OwnerObserver:
 
 
 def bind_owner(
-    owner, allocation, pair, *, native, manager, capacity=64, _resident=None
+    owner, allocation, pair, *, native, manager, capacity=64, _resident=None, _tls=None
 ):
     """Spend the real owner's single claim and return unstarted acceptors.
 
@@ -163,6 +163,7 @@ def bind_owner(
             native=native,
             manager=manager,
             capacity=capacity,
+            **({"tls": _tls} if _tls is not None else {}),
         )
     except BaseException:
         allocation.close()

@@ -13,8 +13,8 @@ const captions = Object.freeze({
   status: "Status", sessions: "Sessions", logs: "Logs", storage: "Storage", backups: "Backup/Restore",
   terminals: "Terminals",
 });
-const manager = /^http:\/\/manager\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
-const native = /^http:\/\/native\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
+const manager = /^(https?):\/\/manager\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
+const native = /^(https?):\/\/native\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
 const word32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
 const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-")
   .replaceAll("/", "_").replace(/=$/u, "");
@@ -1138,18 +1138,20 @@ async function enroll() {
       (terminalMount && (!terminalMount.hidden || terminalMount.hasChildNodes())) ||
       !frameHost || frameHost.hasChildNodes() ||
       window !== window.top || !isSecureContext || !left || !right || right[0] !== nativeOrigin ||
-      left[0] !== origin || left[1] !== right[1] || location.pathname !== "/studio" ||
+      left[0] !== origin || left[1] !== right[1] || left[2] !== right[2] || location.pathname !== "/studio" ||
       location.search || navigator.serviceWorker?.controller) throw new TypeError();
+  const isHttps = left[1] === "https";
   let invitation = location.hash.slice(1);
   history.replaceState(null, "", endpoint);
   if (word32.exec(invitation)?.[0] !== invitation) {
     launch.textContent = "Open the complete one-use Studio link printed in the launcher terminal.";
     return;
   }
+  const enrollWindow = isHttps ? 180000 : 25000;
   const controller = new AbortController();
-  const deadline = performance.now() + 25000;
+  const deadline = performance.now() + enrollWindow;
   const abort = () => controller.abort();
-  const timer = setTimeout(abort, 25000);
+  const timer = setTimeout(abort, enrollWindow);
   window.addEventListener("pagehide", abort, { once: true });
   const currentPage = () => document === original && location.href === endpoint &&
     status.isConnected && approval.isConnected && tabs.isConnected &&
@@ -1228,14 +1230,95 @@ async function enroll() {
     const frame = document.createElement("iframe");
     frame.title = "Original Studio workspace";
     frame.hidden = chatMode;
-    const committed = once(window, "message", event =>
-      event.origin === nativeOrigin && event.source === frame.contentWindow &&
-      event.data?.slot === slot && typeof event.data?.commitment === "string" &&
-      word32.exec(event.data.commitment)?.[0] === event.data.commitment, controller.signal);
-    const loaded = once(frame, "load", () => true, controller.signal);
+    const tlsRetryAbort = new AbortController();
+    let committedValue = null;
+    let navLoadDone = false;
+    let tlsPromptShown = false;
+    let tlsHintTimer = null;
+    let retryCooldownUntil = 0;
+    const frameReady = new Promise((resolve, reject) => {
+      const cleanup = () => {
+        window.removeEventListener("message", onMessage);
+        frame.removeEventListener("load", onLoad);
+        controller.signal.removeEventListener("abort", onAbort);
+      };
+      const maybeResolve = () => {
+        if (committedValue !== null && navLoadDone) {
+          cleanup();
+          resolve(committedValue);
+        }
+      };
+      const onMessage = event => {
+        if (event.origin === nativeOrigin && event.source === frame.contentWindow &&
+            event.data?.slot === slot && typeof event.data?.commitment === "string" &&
+            word32.exec(event.data.commitment)?.[0] === event.data.commitment) {
+          committedValue = event.data.commitment;
+          tlsRetryAbort.abort();
+          maybeResolve();
+        }
+      };
+      const onLoad = () => {
+        navLoadDone = true;
+        maybeResolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException("aborted", "AbortError"));
+      };
+      if (controller.signal.aborted) {
+        onAbort();
+        return;
+      }
+      window.addEventListener("message", onMessage);
+      frame.addEventListener("load", onLoad);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
     frame.src = `${nativeOrigin}/oc-box/studio/frame`;
     frameHost.append(frame);
-    const [{ data: { commitment } }] = await Promise.all([committed, loaded]);
+    if (isHttps) {
+      const retryFrame = () => {
+        if (controller.signal.aborted || tlsRetryAbort.signal.aborted ||
+            committedValue !== null || frame.parentNode !== frameHost) return;
+        const now = performance.now();
+        if (now < retryCooldownUntil) return;
+        retryCooldownUntil = now + 1500;
+        navLoadDone = false;
+        frame.src = `${nativeOrigin}/oc-box/studio/frame`;
+      };
+      tlsHintTimer = setTimeout(() => {
+        if (controller.signal.aborted || tlsRetryAbort.signal.aborted ||
+            committedValue !== null || !launch) return;
+        tlsPromptShown = true;
+        launch.replaceChildren();
+        launch.append(document.createTextNode(
+          "Self-signed HTTPS: accept the transient certificate on the sibling Studio origin, then return here. "
+        ));
+        const link = document.createElement("a");
+        link.href = `${nativeOrigin}/oc-box/studio/tls-ready`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "1. Accept sibling certificate";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.textContent = "2. Retry Studio connection";
+        retryBtn.addEventListener("click", event => {
+          if (event && event.isTrusted === false) return;
+          retryFrame();
+        }, { signal: tlsRetryAbort.signal });
+        launch.append(link, document.createTextNode(" "), retryBtn);
+        window.addEventListener("focus", () => retryFrame(), { signal: tlsRetryAbort.signal });
+      }, 2000);
+    }
+    let commitment;
+    try {
+      commitment = await frameReady;
+    } finally {
+      tlsRetryAbort.abort();
+      if (tlsHintTimer !== null) clearTimeout(tlsHintTimer);
+      if (tlsPromptShown && launch?.isConnected) {
+        launch.textContent = "Linking the Studio workspace…";
+      }
+    }
     current();
 
     const slotBytes = decode(slot);

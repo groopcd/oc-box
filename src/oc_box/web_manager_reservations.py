@@ -48,6 +48,7 @@ class _ReservedSite:
     address: tuple[str, int]
     _socket: socket.socket
     _identity: tuple[int, int, int]
+    scheme: str = "http"
 
     @property
     def authority(self):
@@ -55,7 +56,7 @@ class _ReservedSite:
 
     @property
     def origin(self):
-        return f"http://{self.authority}"
+        return f"{self.scheme}://{self.authority}"
 
     def _current(self, *, listening):
         return service._gateway_listener_snapshot(
@@ -154,7 +155,10 @@ class DualReservations:
         manager_port=0,
         manager_port_hint=0,
         native_port_hint=0,
+        scheme="http",
     ):
+        if scheme not in ("http", "https"):
+            raise ReservationError(cleanup_confirmed=True)
         for candidate in (manager_port, manager_port_hint, native_port_hint):
             if type(candidate) is not int or not 0 <= candidate <= 65535:
                 raise ReservationError(cleanup_confirmed=True)
@@ -237,6 +241,7 @@ class DualReservations:
                     f"{role.value}.{label}.localhost",
                     addresses[role],
                     *opened[role],
+                    scheme=scheme,
                 )
                 for role in _ROLES
             }

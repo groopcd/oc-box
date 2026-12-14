@@ -5,6 +5,7 @@ from enum import Enum
 import errno
 import os
 import socket
+import ssl
 import stat
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
@@ -142,7 +143,7 @@ class AcceptedWorkers:
         The callback runs as ``run(AcceptedWorker)``. Do not close, detach,
         duplicate, transfer, or retain the borrowed stream beyond the worker.
         """
-        if type(stream) is not socket.socket or not callable(run):
+        if type(stream) not in (socket.socket, ssl.SSLSocket) or not callable(run):
             return False
         try:
             stamp = _stamp(stream)
@@ -435,7 +436,7 @@ class AcceptedWorkers:
         use._cancelled.set()
         if same and not row.closed:
             try:
-                use.stream.shutdown(socket.SHUT_RDWR)
+                socket.socket.shutdown(use.stream, socket.SHUT_RDWR)
             except OSError as error:
                 if error.errno != errno.ENOTCONN:
                     self._failed = True

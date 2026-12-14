@@ -2302,6 +2302,7 @@ def run_live_studio(
     ssh_mode=False,
     port_hints=None,
     ssh_nonce=None,
+    ssl_mode=False,
 ):
     """Serve Studio directly against a live attached or owned V2 workspace.
 
@@ -2371,7 +2372,10 @@ def run_live_studio(
             terminal.interactive = True
 
         try:
-            reserve_kwargs = {"manager_port": port}
+            reserve_kwargs = {
+                "manager_port": port,
+                **({"scheme": "https"} if ssl_mode else {}),
+            }
             if not port and manager_hint:
                 reserve_kwargs["manager_port_hint"] = manager_hint
             if native_hint:
@@ -2380,6 +2384,22 @@ def run_live_studio(
             pair = allocation.take()
             if pair is None:
                 raise AttachedStudioError("Could not reserve Studio loopback origins.")
+            tls_contexts = None
+            if ssl_mode:
+                if __package__:
+                    from . import web_ssl
+                else:
+                    import web_ssl
+                try:
+                    mgr_ctx, nat_ctx = web_ssl.create_transient_studio_tls(
+                        pair.manager.hostname, pair.native.hostname
+                    )
+                except web_ssl.WebSSLError as exc:
+                    raise AttachedStudioError(str(exc)) from None
+                tls_contexts = {
+                    ports.Role.MANAGER: mgr_ctx,
+                    ports.Role.NATIVE: nat_ctx,
+                }
             transport = pairing.OriginalPairTransport(attached, allocation, pair)
             attached._reviewed_gateway = transport
 
@@ -2400,7 +2420,8 @@ def run_live_studio(
                 auto_panels=full_mode,
                 single_lifetime_terminal=False,
                 grant_seconds=LIVE_GRANT_SECONDS,
-                **({"reserve_ttl": 300} if ssh_mode else {}),
+                **({"reserve_ttl": 300} if (ssh_mode or ssl_mode) else {}),
+                **({"tls": tls_contexts} if tls_contexts is not None else {}),
             )
             coordinator = state.coordinator
             if full_mode:
@@ -2435,6 +2456,12 @@ def run_live_studio(
             try:
                 ssh_header = ""
                 ssh_guide = ""
+                ssl_note = (
+                    "Transient self-signed HTTPS enabled for this run; accept the browser warning "
+                    "(and the sibling origin prompt if shown).\n"
+                    if ssl_mode and (not ssh_mode or validated_nonce is None)
+                    else ""
+                )
                 if ssh_mode:
                     mgr_port = pair.manager.address[1]
                     nat_port = pair.native.address[1]
@@ -2455,6 +2482,12 @@ def run_live_studio(
                             if owning
                             else "Disconnecting an attached Studio leaves the running workspace untouched."
                         )
+                        ssl_flag = " --ssl" if ssl_mode else ""
+                        ssl_step = (
+                            "     Accept the transient self-signed certificate warning (and sibling prompt if shown).\n"
+                            if ssl_mode
+                            else ""
+                        )
                         ssh_guide = (
                             "\nTo open Studio from your local machine:\n"
                             "  1. Run this tunnel in a local terminal (replace <remote-host> with user@host\n"
@@ -2463,18 +2496,20 @@ def run_live_studio(
                             f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"
                             "  2. Within 5 minutes, paste the full URL above (including #...) into Chromium\n"
                             "     or Brave on that local machine.\n"
+                            f"{ssl_step}"
                             f"  3. When finished, {disconnect_keys} (and Ctrl-C on the local ssh tunnel).\n"
                             f"     {disconnect_effect}\n"
                             "\n"
                             "Tip: If oc-box is installed on your local machine (no Podman or OpenCode needed there),\n"
                             "run one command locally instead for automatic forwarding and browser launch:\n"
-                            f"  oc-box web --ssh-host <remote-host> --workspace {attached.data['id']}\n"
+                            f"  oc-box web --ssh-host <remote-host> --workspace {attached.data['id']}{ssl_flag}\n"
                             "\n"
                         )
                 terminal.write(
                     f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
                     f"{ssh_header}"
                     f"{url}\n"
+                    f"{ssl_note if not ssh_mode else ''}"
                     f"{ssh_guide}"
                     f"{disconnect_hint}",
                     deadline=monotonic() + 5,
