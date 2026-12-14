@@ -1616,6 +1616,105 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         finally:
             c_wor.close()
 
+    def test_unknown_history_linking_tables_cross_session_blob_ref_and_on_disk_blobs(
+        self,
+    ):
+        # 1. Unknown table with history-linking columns (message_id/part_id/blob_id/sid/sessionid)
+        #    or DDL referencing tracked tables MUST fail closed as schema-invalid!
+        for label, ddl in (
+            ("message_id_col", "CREATE TABLE future_attach (id TEXT, message_id TEXT)"),
+            ("part_id_col", "CREATE TABLE future_part_meta (id TEXT, part_id TEXT)"),
+            ("blob_id_col", "CREATE TABLE future_blob_map (id TEXT, blob_id TEXT)"),
+            ("sessionid_col", "CREATE TABLE future_camel (id TEXT, sessionId TEXT)"),
+            (
+                "fk_ref_tracked",
+                "CREATE TABLE future_fk (id TEXT, owner TEXT REFERENCES session_v2(id))",
+            ),
+        ):
+            with self.subTest(case=label):
+                tdb = self.root / f"unk_{label}.db"
+                tc = sqlite3.connect(str(tdb))
+                try:
+                    _create_v2_schema(tc)
+                    _insert_session(tc, "ses_unk", str(self.project))
+                    tc.execute(ddl)
+                    tc.commit()
+                    self.assertEqual(
+                        self._query_hashes(tdb),
+                        {"ok": True, "available": False, "reason": "schema-invalid"},
+                    )
+                finally:
+                    tc.close()
+
+        # 2. blob_ref pointing at a hash owned solely by another session in blob_v2
+        #    marks the referencing session ineligible!
+        cross_db = self.root / "blob_cross.db"
+        cc = sqlite3.connect(str(cross_db))
+        try:
+            _create_v2_schema(cc)
+            _insert_session(cc, "ses_owner", str(self.project))
+            _insert_session(cc, "ses_thief", str(self.project))
+            h_own = "a" * 64
+            cc.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('b1', 'ses_owner', ?)",
+                (h_own,),
+            )
+            cc.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+                "VALUES ('ses_thief', 'msg_ses_thief_1', ?, 1)",
+                (h_own,),
+            )
+            cc.commit()
+            res_cross = self._query_hashes(cross_db)
+            self.assertTrue(res_cross["available"])
+            self.assertIn("ses_owner", res_cross["hashes"])
+            self.assertIn("ses_thief", res_cross["ineligible"])
+            self.assertNotIn("ses_thief", res_cross["hashes"])
+        finally:
+            cc.close()
+
+        # 3. When an on-disk blobs/ directory exists beside the DB, matching regular
+        #    blob files stay eligible while missing or tampered files fail closed!
+        blob_store_dir = self.root / "with_blobs"
+        blob_store_dir.mkdir()
+        blobs_dir = blob_store_dir / "blobs"
+        blobs_dir.mkdir()
+        blob_db = blob_store_dir / "oc-box-v2.db"
+        good_bytes = b"exact-blob-payload"
+        good_hash = hashlib.sha256(good_bytes).hexdigest()
+        bad_bytes = b"original-payload"
+        bad_hash = hashlib.sha256(bad_bytes).hexdigest()
+        missing_hash = "b" * 64
+        (blobs_dir / good_hash).write_bytes(good_bytes)
+        (blobs_dir / bad_hash).write_bytes(b"TAMPERED-payload")
+        bc = sqlite3.connect(str(blob_db))
+        try:
+            _create_v2_schema(bc)
+            bc.execute("ALTER TABLE blob_v2 ADD COLUMN bytes INTEGER")
+            _insert_session(bc, "ses_blob_ok", str(self.project))
+            _insert_session(bc, "ses_blob_tampered", str(self.project))
+            _insert_session(bc, "ses_blob_missing", str(self.project))
+            bc.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash, bytes) VALUES ('b_ok', 'ses_blob_ok', ?, ?)",
+                (good_hash, len(good_bytes)),
+            )
+            bc.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash, bytes) VALUES ('b_bad', 'ses_blob_tampered', ?, ?)",
+                (bad_hash, len(bad_bytes)),
+            )
+            bc.execute(
+                "INSERT INTO blob_v2 (id, session_id, hash, bytes) VALUES ('b_miss', 'ses_blob_missing', ?, ?)",
+                (missing_hash, 12),
+            )
+            bc.commit()
+            res_blobs = self._query_hashes(blob_db)
+            self.assertTrue(res_blobs["available"])
+            self.assertIn("ses_blob_ok", res_blobs["hashes"])
+            self.assertIn("ses_blob_tampered", res_blobs["ineligible"])
+            self.assertIn("ses_blob_missing", res_blobs["ineligible"])
+        finally:
+            bc.close()
+
 
 class WireIfNotMatchOptimizationTests(unittest.TestCase):
     """Verify _checked_export skips _read_quiet_wire on unchanged if_not_match hits."""
@@ -3337,6 +3436,61 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
                 stop_fail = sync_fail.stop(timeout=10.0)
             self.assertTrue(stop_fail["clean_stop"])
             self.assertFalse(stop_fail["write_clean"])
+
+    def test_seed_watermarks_closes_failed_worker_on_db_hashes_error(self):
+        sync = lhs.LiveBackgroundSync(
+            box,
+            self.ws_path,
+            self.data,
+            self.srv.endpoint,
+            stop_token=self.stop_token,
+            poll_interval=0.05,
+            cooldown_polls=1,
+            executable="/usr/bin/true",
+            host_env=self.host_env,
+            state_root=self.state_root,
+            expected_version="2.5.1",
+        )
+        closed = {"called": False}
+
+        class _FailingSeedWorker:
+            _failed = True
+
+            def db_session_hashes(self, *, timeout=30.0):
+                raise lhs.LiveWorkerError("transport")
+
+            def close(self):
+                closed["called"] = True
+
+        worker = _FailingSeedWorker()
+        sync._worker = worker
+        # Seed state with one valid candidate so _seed_watermarks_from_db_hashes runs.
+        with patch.object(
+            sync,
+            "_close_worker",
+            side_effect=lambda: (
+                closed.__setitem__("called", True),
+                setattr(sync, "_worker", None),
+            ),
+        ):
+            sync._seed_watermarks_from_db_hashes(
+                worker,
+                [{"id": "ses_seed_fail", "time": {"updated": 100}}],
+                set(),
+                {
+                    "synced": {"ses_seed_fail": "c" * 64},
+                    "host_sessions": {"ses_seed_fail": "ses_seed_fail"},
+                    "db_hashes": {
+                        "ses_seed_fail": {
+                            "sha256": "a" * 64,
+                            "ctx": "b" * 64,
+                            "size": 10,
+                        }
+                    },
+                },
+            )
+        self.assertTrue(closed["called"])
+        self.assertIsNone(sync._worker)
 
 
 @unittest.skipUnless(

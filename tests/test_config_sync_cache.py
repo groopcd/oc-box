@@ -644,6 +644,63 @@ class ConfigSyncCacheTests(unittest.TestCase):
             shutil.rmtree(cfg / "node_modules")
             self.assertFalse(sync_config.sync_config(home, archive, "1.19.5"))
 
+    def test_same_size_same_mtime_tamper_extra_file_and_standalone_absent_dep_invalidate(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Non-standalone: same-size + restored-mtime tamper MUST trigger resync!
+            home1 = root / "h1"
+            cfg1 = home1 / ".config/opencode"
+            archive1 = _make_archive(
+                {
+                    "opencode.jsonc": b'{"theme":"aaaa"}\n',
+                    "AGENTS.md": b"# clean\n",
+                }
+            )
+            sync_config.sync_config(home1, archive1, "2.5.1")
+            _install_verified_v2_sdk(home1, "2.5.1")
+            target = cfg1 / "opencode.jsonc"
+            orig_st = target.lstat()
+            target.write_bytes(b'{"theme":"EVIL"}\n')
+            os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            sync_config.sync_config(home1, archive1, "2.5.1")
+            self.assertEqual(target.read_bytes(), b'{"theme":"aaaa"}\n')
+
+            # 2. Non-standalone: planting an extra file OR empty dir MUST wipe & resync!
+            planted_file = cfg1 / "rogue.js"
+            planted_file.write_text("evil", encoding="utf-8")
+            sync_config.sync_config(home1, archive1, "2.5.1")
+            self.assertFalse(planted_file.exists())
+
+            planted_dir = cfg1 / "rogue-empty-dir"
+            planted_dir.mkdir()
+            sync_config.sync_config(home1, archive1, "2.5.1")
+            self.assertFalse(planted_dir.exists())
+
+            # 3. Standalone: planting absent DEPENDENCY_FILES (bun.lock) invalidates fast-skip!
+            home2 = root / "h2"
+            cfg2 = home2 / ".config/opencode"
+            archive2 = _make_archive(
+                {
+                    "AGENTS.md": b"\n\n# oc-box environment for this launch\nNote.\n",
+                    "oc-box-profile.json": b'{"shell":"/bin/bash"}\n',
+                }
+            )
+            sync_config.sync_config(home2, archive2, "2.5.1", standalone=True)
+            _install_verified_v2_sdk(home2, "2.5.1")
+            (cfg2 / "bun.lock").write_text("rogue-lock", encoding="utf-8")
+            resynced = {"called": False}
+            real_open = sync_config.tarfile.open
+
+            def spy_open(*a, **kw):
+                resynced["called"] = True
+                return real_open(*a, **kw)
+
+            with patch.object(sync_config.tarfile, "open", side_effect=spy_open):
+                sync_config.sync_config(home2, archive2, "2.5.1", standalone=True)
+            self.assertTrue(resynced["called"])
+
 
 if __name__ == "__main__":
     unittest.main()

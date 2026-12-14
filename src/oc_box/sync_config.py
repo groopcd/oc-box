@@ -196,6 +196,7 @@ def write_cache_state(state_file, state):
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -245,7 +246,80 @@ def _stat_managed_file(config, relpath, euid):
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_uid != euid or info.st_nlink != 1:
         return None
-    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "ino": info.st_ino}
+    target_path = cursor / parts[-1]
+    fd = None
+    try:
+        fd = os.open(target_path, _FILE_FLAGS)
+        finfo = os.fstat(fd)
+        if (
+            finfo.st_dev,
+            finfo.st_ino,
+            finfo.st_size,
+            finfo.st_mtime_ns,
+            finfo.st_ctime_ns,
+        ) != (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        ):
+            return None
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            while chunk := stream.read(65536):
+                digest.update(chunk)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return {
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+        "ctime_ns": info.st_ctime_ns,
+        "mode": stat.S_IMODE(info.st_mode),
+        "ino": info.st_ino,
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _list_config_tree_strict(config, euid):
+    """Walk ~/.config/opencode (excluding node_modules and stamp) rejecting symlinks."""
+    found_files = set()
+    found_dirs = set()
+    stack = [(config, "")]
+    while stack:
+        current, rel_prefix = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            return None
+        for entry in entries:
+            name = entry.name
+            if not rel_prefix and name in ("node_modules", SYNC_STAMP_NAME):
+                continue
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(info.st_mode) or info.st_uid != euid:
+                return None
+            if stat.S_ISDIR(info.st_mode):
+                found_dirs.add(rel)
+                stack.append((Path(entry.path), rel))
+            elif stat.S_ISREG(info.st_mode):
+                if info.st_nlink != 1:
+                    return None
+                found_files.add(rel)
+            else:
+                return None
+    return found_files, found_dirs
 
 
 def _path_lexists_safe(config, relpath):
@@ -290,11 +364,14 @@ def _validate_sync_stamp(data):
         if (
             not _valid_relpath(relpath)
             or not isinstance(meta, dict)
-            or set(meta) != {"size", "mtime_ns", "ino"}
+            or set(meta) != {"size", "mtime_ns", "ctime_ns", "mode", "ino", "sha256"}
             or any(
-                type(meta[k]) is not int or (k != "mtime_ns" and meta[k] < 0)
-                for k in ("size", "mtime_ns", "ino")
+                type(meta[k]) is not int
+                or (k not in ("mtime_ns", "ctime_ns") and meta[k] < 0)
+                for k in ("size", "mtime_ns", "ctime_ns", "mode", "ino")
             )
+            or not isinstance(meta["sha256"], str)
+            or _SHA256_RE.fullmatch(meta["sha256"]) is None
         ):
             return None
     return data
@@ -454,12 +531,19 @@ def _build_sync_stamp(
         n == "plugins/oc-box-ui-state" or n.startswith("plugins/oc-box-ui-state/")
         for n in norm
     )
-    absent = [
-        p
-        for p in _MANAGED_OPTIONAL_PATHS
-        if not any(n == p or n.startswith(p + "/") for n in norm)
-        and not _path_lexists_safe(config, p)
-    ]
+    absent_candidates = (
+        (*_MANAGED_OPTIONAL_PATHS, *DEPENDENCY_FILES)
+        if standalone
+        else _MANAGED_OPTIONAL_PATHS
+    )
+    absent = list(
+        dict.fromkeys(
+            p
+            for p in absent_candidates
+            if not any(n == p or n.startswith(p + "/") for n in norm)
+            and not _path_lexists_safe(config, p)
+        )
+    )
     modules = config / "node_modules"
     return {
         "version": SYNC_STAMP_VERSION,
@@ -498,6 +582,25 @@ def _try_fast_skip(
             return False, None
     for relpath, expected in stamp["files"].items():
         if _stat_managed_file(config, relpath, euid) != expected:
+            return False, None
+    if not standalone:
+        # In non-standalone mode, any extra/untracked file or directory planted in
+        # ~/.config/opencode/ must trigger a full clean wipe+re-extract.
+        observed = _list_config_tree_strict(config, euid)
+        if observed is None:
+            return False, None
+        observed_files, observed_dirs = observed
+        expected_files = {
+            rel for rel in stamp["files"] if not rel.startswith("node_modules/")
+        }
+        if stamp["has_cli_json"]:
+            expected_files.add("cli.json")
+        expected_dirs = set()
+        for rel in expected_files:
+            parts = PurePosixPath(rel).parts
+            for i in range(1, len(parts)):
+                expected_dirs.add("/".join(parts[:i]))
+        if observed_files != expected_files or observed_dirs != expected_dirs:
             return False, None
     if not stamp["has_ui_state"] and _path_lexists_safe(
         config, "plugins/oc-box-ui-state"
@@ -577,9 +680,16 @@ def _refresh_stamp_after_sdk_install(config, version, source_hash):
         if meta is None:
             return False
         updated_files[rel] = meta
+    updated_absent = [p for p in stamp["absent_managed"] if p not in updated_files]
     return _write_sync_stamp(
         config,
-        {**stamp, "reused": True, "has_node_modules": True, "files": updated_files},
+        {
+            **stamp,
+            "reused": True,
+            "has_node_modules": True,
+            "absent_managed": updated_absent,
+            "files": updated_files,
+        },
     )
 
 

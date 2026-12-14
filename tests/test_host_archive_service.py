@@ -1175,6 +1175,18 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 {"info": {"id": aid}, "messages": [circular]},
                 str(self.cwd),
             ),
+            (
+                "nested_non_str_key_in_info",
+                aid,
+                {"info": {"id": aid, "meta": {1: "bad"}}, "messages": []},
+                str(self.cwd),
+            ),
+            (
+                "nested_non_str_key_in_messages",
+                aid,
+                {"info": {"id": aid}, "messages": [{"parts": [{2: "bad"}]}]},
+                str(self.cwd),
+            ),
         ]
         for forbidden in ("parentID", "permission", "permissions", "fork", "revert"):
             bad_info = _sample_payload(aid, self.cwd)

@@ -348,6 +348,38 @@ def _encode_import_body(info, messages, cwd_str, limit, *, operation="write"):
     return body
 
 
+def _assert_str_dict_keys(root, *, operation="write"):
+    active = set()
+    stack = [(root, False)]
+    while stack:
+        current, leaving = stack.pop()
+        obj_id = id(current)
+        if leaving:
+            active.discard(obj_id)
+            continue
+        t = type(current)
+        if t is dict:
+            if obj_id in active:
+                raise DirectArchiveError("binding", operation=operation)
+            active.add(obj_id)
+            stack.append((current, True))
+            for key, value in current.items():
+                if type(key) is not str:
+                    raise DirectArchiveError("binding", operation=operation)
+                vt = type(value)
+                if vt is dict or vt is list:
+                    stack.append((value, False))
+        elif t is list:
+            if obj_id in active:
+                raise DirectArchiveError("binding", operation=operation)
+            active.add(obj_id)
+            stack.append((current, True))
+            for item in current:
+                it = type(item)
+                if it is dict or it is list:
+                    stack.append((item, False))
+
+
 def _prepare_import_body_from_dict(
     archive_id, archive, cwd_str, *, max_bytes=None, operation="write"
 ):
@@ -355,6 +387,8 @@ def _prepare_import_body_from_dict(
         raise DirectArchiveError("binding", operation=operation)
     limit = direct_archive_limit(max_bytes)
     info, messages = _extract_archive_parts(archive_id, archive, operation=operation)
+    _assert_str_dict_keys(info, operation=operation)
+    _assert_str_dict_keys(messages, operation=operation)
     del archive
     try:
         return _encode_import_body(info, messages, cwd_str, limit, operation=operation)

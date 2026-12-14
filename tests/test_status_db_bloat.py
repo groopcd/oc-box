@@ -139,6 +139,13 @@ class StatusDbBloatTests(unittest.TestCase):
         )
         conn.execute("INSERT INTO part VALUES (?, ?, ?)", ("v1_p1", "v1_m1", v1_part_1))
         conn.commit()
+        if keep_wal_open:
+            # Checkpoint base rows to the main DB (since immutable=1 strictly reads
+            # main DB without mutating -shm), then write a live uncheckpointed WAL
+            # transaction so -wal (>0 bytes) and -shm are actively present on disk.
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            conn.execute("INSERT INTO scratch_bloat VALUES (9999, ?)", ("W" * 8192,))
+            conn.commit()
 
         expected_counts = {
             "workspace_sessions": 2,
@@ -188,8 +195,10 @@ class StatusDbBloatTests(unittest.TestCase):
             )
             try:
                 wal_path = db_dir / "oc-box-v2.db-wal"
+                shm_path = db_dir / "oc-box-v2.db-shm"
                 self.assertTrue(wal_path.is_file())
                 self.assertGreater(wal_path.stat().st_size, 0)
+                self.assertTrue(shm_path.is_file())
 
                 before_db = (
                     db_path.lstat().st_size,
@@ -201,26 +210,36 @@ class StatusDbBloatTests(unittest.TestCase):
                     wal_path.lstat().st_mtime_ns,
                     wal_path.read_bytes(),
                 )
+                before_shm = (
+                    shm_path.lstat().st_size,
+                    shm_path.lstat().st_mtime_ns,
+                    shm_path.read_bytes(),
+                )
                 before_names = sorted(p.name for p in db_dir.iterdir())
 
-                direct = status_report.inspect_v2_db_bloat(db_path, workspace_dir)
-                self.assertIsNotNone(direct)
-                self.assertEqual(set(direct), set(status_report.V2_DB_BLOAT_KEYS))
-                self.assertEqual(direct["db_bytes"], db_path.stat().st_size)
-                self.assertEqual(direct["wal_bytes"], wal_path.stat().st_size)
-                self.assertGreater(direct["wal_bytes"], 0)
-                self.assertGreater(direct["freelist_bytes"], 0)
-                for key, value in expected.items():
-                    self.assertEqual(direct[key], value, key)
+                # Even with read-only 0o444 -shm, immutable=1 succeeds without touching -shm!
+                shm_path.chmod(0o444)
+                try:
+                    direct = status_report.inspect_v2_db_bloat(db_path, workspace_dir)
+                    self.assertIsNotNone(direct)
+                    self.assertEqual(set(direct), set(status_report.V2_DB_BLOAT_KEYS))
+                    self.assertEqual(direct["db_bytes"], db_path.stat().st_size)
+                    self.assertEqual(direct["wal_bytes"], wal_path.stat().st_size)
+                    self.assertGreater(direct["wal_bytes"], 0)
+                    self.assertGreater(direct["freelist_bytes"], 0)
+                    for key, value in expected.items():
+                        self.assertEqual(direct[key], value, key)
 
-                # Subprocess probe under python3 -I -S -B must match identically.
-                proc = _run_probe(db_path, workspace_dir)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(proc.stderr, "")
-                parsed = status_report.parse_db_bloat_report(proc.stdout)
-                self.assertEqual(parsed, direct)
+                    # Subprocess probe under python3 -I -S -B must match identically.
+                    proc = _run_probe(db_path, workspace_dir)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, "")
+                    parsed = status_report.parse_db_bloat_report(proc.stdout)
+                    self.assertEqual(parsed, direct)
+                finally:
+                    shm_path.chmod(0o600)
 
-                # Strictly read-only: DB & WAL mtime, size, bytes, and dir entries untouched!
+                # Strictly read-only: DB, WAL, AND -shm mtime, size, bytes, and dir entries untouched!
                 self.assertEqual(sorted(p.name for p in db_dir.iterdir()), before_names)
                 self.assertEqual(
                     (
@@ -237,6 +256,14 @@ class StatusDbBloatTests(unittest.TestCase):
                         wal_path.read_bytes(),
                     ),
                     before_wal,
+                )
+                self.assertEqual(
+                    (
+                        shm_path.lstat().st_size,
+                        shm_path.lstat().st_mtime_ns,
+                        shm_path.read_bytes(),
+                    ),
+                    before_shm,
                 )
 
                 # Never leaks raw foreign paths, titles, or session IDs.
@@ -541,6 +568,67 @@ class StatusDbBloatTests(unittest.TestCase):
             proc = _run_probe(db_path, Path(ws_with_slash))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(status_report.parse_db_bloat_report(proc.stdout), direct)
+
+    def test_ancestor_symlink_hardlink_null_empty_and_symlink_session_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            symlink_target = root / "sym-target"
+            symlink_target.mkdir()
+            symlink_dir = root / "sym-dir"
+            symlink_dir.symlink_to(symlink_target)
+            db_path = real_dir / "oc-box-v2.db"
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO session_v2 VALUES (?, ?)",
+                [
+                    ("ses_ws", str(ws_dir)),
+                    ("ses_null", None),
+                    ("ses_empty", ""),
+                    ("ses_rel", "relative/path"),
+                    ("ses_sym", str(symlink_dir)),
+                    ("ses_gone", str(root / "definitely-gone")),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            # Ancestor symlink fails closed on both direct helper and subprocess probe.
+            parent_link = root / "parent-link"
+            parent_link.symlink_to(real_dir)
+            self.assertIsNone(
+                status_report.inspect_v2_db_bloat(parent_link / "oc-box-v2.db", ws_dir)
+            )
+            proc_link = _run_probe(parent_link / "oc-box-v2.db", ws_dir)
+            self.assertEqual(proc_link.returncode, 0)
+            self.assertIsNone(status_report.parse_db_bloat_report(proc_link.stdout))
+
+            # NULL/""/relative dirs do NOT inflate deleted_dir_count; symlinked dir is
+            # rejected by lstat (not S_ISDIR) and counted as deleted rather than existing.
+            direct = status_report.inspect_v2_db_bloat(db_path, ws_dir)
+            self.assertIsNotNone(direct)
+            self.assertEqual(direct["workspace_sessions"], 1)
+            self.assertEqual(direct["other_existing_sessions"], 0)
+            self.assertEqual(
+                direct["deleted_dir_count"], 2
+            )  # sym-dir + definitely-gone
+            self.assertEqual(direct["deleted_dir_sessions"], 5)
+            proc = _run_probe(db_path, ws_dir)
+            self.assertEqual(status_report.parse_db_bloat_report(proc.stdout), direct)
+
+            # Hard-linked DB (st_nlink > 1) fails closed.
+            hard = real_dir / "hardlink.db"
+            os.link(db_path, hard)
+            self.assertIsNone(status_report.inspect_v2_db_bloat(db_path, ws_dir))
+            proc_hard = _run_probe(db_path, ws_dir)
+            self.assertIsNone(status_report.parse_db_bloat_report(proc_hard.stdout))
 
 
 if __name__ == "__main__":

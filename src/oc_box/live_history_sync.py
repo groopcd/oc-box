@@ -745,7 +745,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
                     ddls[low] = (name, norm_sql)
                     scoped_ddls[(kind, name)] = norm_sql
                 elif low not in known_non_history:
-                    unknown_tables.append(name)
+                    unknown_tables.append((name, norm_sql))
             elif kind == "view":
                 if low in tracked:
                     return _unavail("schema-invalid")
@@ -760,7 +760,22 @@ def _db_session_hashes(db_path, deadline, directory=None):
         if not {"session_v2", "session_message", "session_part"} <= set(ddls):
             return _unavail("schema-invalid")
 
-        for utbl in unknown_tables:
+        _history_link_cols = frozenset(
+            (
+                "session_id",
+                "sessionid",
+                "sid",
+                "message_id",
+                "messageid",
+                "part_id",
+                "partid",
+                "blob_id",
+                "blobid",
+            )
+        )
+        for utbl, usql in unknown_tables:
+            if tracked_ref_re.search(usql) is not None:
+                return _unavail("schema-invalid")
             escaped_tbl = utbl.replace("'", "''")
             try:
                 uxinfo = conn.execute(
@@ -775,7 +790,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
             for urow in uxinfo:
                 if len(urow) < 2 or not isinstance(urow[1], str):
                     return _unavail("schema-invalid")
-                if urow[1].lower() == "session_id":
+                if urow[1].lower() in _history_link_cols:
                     return _unavail("schema-invalid")
 
         table_cols = {}
@@ -932,6 +947,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
 
+        blob_ref_session_hashes = {}
         if "blob_ref" in ddls:
             actual_ref = ddls["blob_ref"][0]
             ref_cols = table_cols["blob_ref"]
@@ -941,6 +957,10 @@ def _db_session_hashes(db_path, deadline, directory=None):
             )
             ref_mid_idx = next(
                 (i for i, col in enumerate(ref_cols) if col.lower() == "message_id"),
+                None,
+            )
+            ref_hash_idx = next(
+                (i for i, col in enumerate(ref_cols) if col.lower() == "hash"),
                 None,
             )
             if ref_sid_idx is None:
@@ -997,6 +1017,8 @@ def _db_session_hashes(db_path, deadline, directory=None):
                             continue
                     if bsid in session_rows and bsid not in ineligible:
                         blob_ref_hashes.setdefault(bsid, []).append(_hash_row(row))
+                        if ref_hash_idx is not None and isinstance(row[ref_hash_idx], str):
+                            blob_ref_session_hashes.setdefault(bsid, set()).add(row[ref_hash_idx])
 
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
@@ -1222,36 +1244,158 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 (i for i, col in enumerate(bv2_cols) if col.lower() == "session_id"),
                 None,
             )
-            if bv2_sid_idx is None:
-                if (
-                    conn.execute(
-                        f'SELECT 1 FROM main."{actual_bv2}" LIMIT 1'
-                    ).fetchone()
-                    is not None
-                ):
-                    return _unavail("data-invalid")
-            elif directory is not None and not session_rows:
-                bv2_sid_col = bv2_cols[bv2_sid_idx]
-                for (bsid,) in conn.execute(
-                    f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
-                ):
-                    if bsid not in all_sids and (
-                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
+            bv2_hash_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "hash"),
+                None,
+            )
+            bv2_bytes_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "bytes"),
+                None,
+            )
+            bv2_owners_by_hash = {}
+            blobs_dir = os.path.join(os.path.dirname(db_path), "blobs")
+            blobs_exists = os.path.lexists(blobs_dir)
+            blobs_fd = None
+            if blobs_exists:
+                try:
+                    blobs_fd = os.open(
+                        blobs_dir,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    bdst = os.fstat(blobs_fd)
+                    if bdst.st_uid != uid:
+                        os.close(blobs_fd)
+                        blobs_fd = None
+                except OSError:
+                    blobs_fd = None
+            try:
+                if bv2_sid_idx is None:
+                    if (
+                        conn.execute(
+                            f'SELECT 1 FROM main."{actual_bv2}" LIMIT 1'
+                        ).fetchone()
+                        is not None
                     ):
                         return _unavail("data-invalid")
-            else:
-                cur = conn.execute(f'SELECT * FROM main."{actual_bv2}"')
-                got_cols = [d[0] for d in (cur.description or ())]
-                if got_cols != bv2_cols:
-                    return _unavail("schema-invalid")
-                for row in cur:
-                    bsid = row[bv2_sid_idx]
-                    if bsid not in all_sids and (
-                        not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None
+                elif directory is not None and not session_rows:
+                    bv2_sid_col = bv2_cols[bv2_sid_idx]
+                    for (bsid,) in conn.execute(
+                        f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
                     ):
-                        return _unavail("data-invalid")
-                    if bsid in session_rows and bsid not in ineligible:
-                        blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
+                        if bsid not in all_sids:
+                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
+                                return _unavail("data-invalid")
+                else:
+                    cur = conn.execute(f'SELECT * FROM main."{actual_bv2}"')
+                    got_cols = [d[0] for d in (cur.description or ())]
+                    if got_cols != bv2_cols:
+                        return _unavail("schema-invalid")
+                    for row in cur:
+                        bsid = row[bv2_sid_idx]
+                        if bsid not in all_sids:
+                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
+                                return _unavail("data-invalid")
+                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str):
+                                bv2_owners_by_hash.setdefault(row[bv2_hash_idx], set()).add(bsid)
+                            continue
+                        bhash = (
+                            row[bv2_hash_idx]
+                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str)
+                            else None
+                        )
+                        if bhash is not None:
+                            bv2_owners_by_hash.setdefault(bhash, set()).add(bsid)
+                        if bsid in session_rows and bsid not in ineligible:
+                            if blobs_exists and bhash is not None:
+                                # When an on-disk blobs/ entry exists beside the DB, fail
+                                # closed if blobs/ is unsafe/symlinked or the pinned blob
+                                # file does not match its content hash.
+                                if blobs_fd is None or re.fullmatch(r"[0-9a-f]{64}", bhash) is None:
+                                    ineligible.add(bsid)
+                                    continue
+                                blob_ok = False
+                                for sub in (None, bhash[:2]):
+                                    sub_fd = None
+                                    bfd = None
+                                    try:
+                                        parent_fd = blobs_fd
+                                        if sub is not None:
+                                            sub_fd = os.open(
+                                                sub,
+                                                os.O_RDONLY
+                                                | os.O_DIRECTORY
+                                                | os.O_NOFOLLOW
+                                                | os.O_CLOEXEC,
+                                                dir_fd=blobs_fd,
+                                            )
+                                            if os.fstat(sub_fd).st_uid != uid:
+                                                continue
+                                            parent_fd = sub_fd
+                                        bfd = os.open(
+                                            bhash,
+                                            os.O_RDONLY
+                                            | os.O_NOFOLLOW
+                                            | os.O_NONBLOCK
+                                            | os.O_CLOEXEC,
+                                            dir_fd=parent_fd,
+                                        )
+                                        bst = os.fstat(bfd)
+                                        if (
+                                            stat.S_ISREG(bst.st_mode)
+                                            and bst.st_uid == uid
+                                            and bst.st_nlink == 1
+                                            and (
+                                                bv2_bytes_idx is None
+                                                or type(row[bv2_bytes_idx]) is not int
+                                                or bst.st_size == row[bv2_bytes_idx]
+                                            )
+                                        ):
+                                            bh = hashlib.sha256()
+                                            with os.fdopen(bfd, "rb") as bf:
+                                                bfd = None
+                                                while True:
+                                                    if time.monotonic() > scan_deadline:
+                                                        return _unavail("deadline")
+                                                    blk = bf.read(65536)
+                                                    if not blk:
+                                                        break
+                                                    bh.update(blk)
+                                            if bh.hexdigest() == bhash:
+                                                blob_ok = True
+                                                break
+                                    except OSError:
+                                        pass
+                                    finally:
+                                        if bfd is not None:
+                                            try:
+                                                os.close(bfd)
+                                            except OSError:
+                                                pass
+                                        if sub_fd is not None:
+                                            try:
+                                                os.close(sub_fd)
+                                            except OSError:
+                                                pass
+                                if not blob_ok:
+                                    ineligible.add(bsid)
+                                    continue
+                            blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
+                    # Fail closed if a session's blob_ref points at a hash owned solely by
+                    # another (or orphaned) session in blob_v2.
+                    for rsid, rhashes in blob_ref_session_hashes.items():
+                        if rsid in ineligible:
+                            continue
+                        for rh in rhashes:
+                            owners = bv2_owners_by_hash.get(rh)
+                            if owners is not None and rsid not in owners:
+                                ineligible.add(rsid)
+                                break
+            finally:
+                if blobs_fd is not None:
+                    try:
+                        os.close(blobs_fd)
+                    except OSError:
+                        pass
 
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
@@ -3575,6 +3719,8 @@ class LiveBackgroundSync:
             except LiveWorkerError as exc:
                 if exc.category == "aborted" or self._stop_event.is_set():
                     raise
+                if getattr(worker, "_failed", False):
+                    self._close_worker()
                 raw_snapshot = None
             except Exception:
                 raw_snapshot = None

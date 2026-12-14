@@ -288,19 +288,22 @@ def _probe_executable_identity(executable, deadline):
             return None
         digest = hashlib.sha256()
         remaining = before.st_size
+        magic = b""
         while remaining > 0:
             if time.monotonic() >= deadline:
                 return None
             chunk = os.read(fd, min(1024 * 1024, remaining))
             if not chunk:
                 return None
+            if len(magic) < 4:
+                magic += chunk[: 4 - len(magic)]
             remaining -= len(chunk)
             digest.update(chunk)
         after = os.fstat(fd)
         stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
         if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != stamp:
             return None
-        return resolved, (*stamp, digest.hexdigest())
+        return resolved, (*stamp, digest.hexdigest()), magic == b"\x7fELF"
     except OSError:
         return None
     finally:
@@ -426,8 +429,13 @@ def _retire_probe_child(child, deadline):
                     child.wait(timeout=2.0)
             code = None
         if was_alive and not forced and code == 0 and child.stdout is not None:
+            stdout_fd = child.stdout.fileno()
+            eof = False
             try:
-                eof = os.read(child.stdout.fileno(), 1) == b""
+                eof_wait = min(0.5, max(0.05, deadline - time.monotonic()))
+                ready, _, _ = select.select([stdout_fd], [], [], eof_wait)
+                if ready:
+                    eof = os.read(stdout_fd, 1) == b""
             except OSError:
                 eof = False
             if eof:
@@ -437,10 +445,11 @@ def _retire_probe_child(child, deadline):
                     retired = True
                 except OSError:
                     retired = False
-                else:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    retired = False
+        if not retired:
+            # Always clean up any surviving process-group members on forced,
+            # nonzero, or incomplete-EOF shutdown.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(child.pid, signal.SIGKILL)
     finally:
         if child.stdin is not None:
             with contextlib.suppress(OSError):
@@ -603,7 +612,7 @@ def probe_direct_queue_capability(
     pinned = _probe_executable_identity(executable, deadline)
     if pinned is None:
         return False
-    resolved, identity = pinned
+    resolved, identity, is_elf = pinned
     cache_key = (*identity, version)
 
     if cache is None:
@@ -646,10 +655,14 @@ def probe_direct_queue_capability(
                     ],
                 }
             )
+            # Refuse if host /etc/opencode exists because system config outranks
+            # inline OPENCODE_CONFIG_CONTENT policies.
+            if os.path.lexists("/etc/opencode"):
+                return False
             probe_env = {
                 "HOME": str(home),
                 "OPENCODE_TEST_HOME": str(home),
-                "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "LANG": "C.UTF-8",
                 "TMPDIR": str(root),
                 "XDG_CONFIG_HOME": str(config),
@@ -690,10 +703,20 @@ def probe_direct_queue_capability(
                 )
                 parsed = _probe_read_ready(child, deadline)
                 if parsed is not None:
-                    request = _probe_http(parsed, password, deadline)
-                    probed_ok = _probe_verify_behavior(
-                        request, str(project), version, deadline
-                    )
+                    exe_match = True
+                    if is_elf:
+                        try:
+                            proc_exe = os.stat(f"/proc/{child.pid}/exe")
+                            exe_match = (proc_exe.st_dev, proc_exe.st_ino) == identity[
+                                :2
+                            ]
+                        except OSError:
+                            exe_match = False
+                    if exe_match:
+                        request = _probe_http(parsed, password, deadline)
+                        probed_ok = _probe_verify_behavior(
+                            request, str(project), version, deadline
+                        )
             finally:
                 retired_ok = _retire_probe_child(child, deadline)
     except Exception:
@@ -702,24 +725,30 @@ def probe_direct_queue_capability(
     if not (probed_ok and retired_ok):
         return False
 
-    # Re-verify executable metadata did not change mid-probe before caching.
+    # Re-verify executable metadata did not change mid-probe (without following
+    # symlinks) before caching.
     try:
-        after = os.stat(resolved)
+        after = os.lstat(resolved)
     except OSError:
         return False
     if (
-        after.st_dev,
-        after.st_ino,
-        after.st_size,
-        after.st_mtime_ns,
-    ) != identity[:4]:
+        not stat.S_ISREG(after.st_mode)
+        or (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        )
+        != identity[:4]
+    ):
         return False
 
     if cache is None:
-        with _DIRECT_QUEUE_PROBE_LOCK:
-            if len(_DIRECT_QUEUE_PROBE_CACHE) >= _MAX_PROBE_CACHE:
-                _DIRECT_QUEUE_PROBE_CACHE.clear()
-            _DIRECT_QUEUE_PROBE_CACHE[cache_key] = True
+        if is_elf:
+            with _DIRECT_QUEUE_PROBE_LOCK:
+                if len(_DIRECT_QUEUE_PROBE_CACHE) >= _MAX_PROBE_CACHE:
+                    _DIRECT_QUEUE_PROBE_CACHE.clear()
+                _DIRECT_QUEUE_PROBE_CACHE[cache_key] = True
     elif isinstance(cache, dict):
         cache[cache_key] = True
     else:

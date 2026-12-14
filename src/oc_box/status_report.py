@@ -525,6 +525,19 @@ _DB_BLOAT_NOTABLE_FREELIST_BYTES = 1024 * 1024
 
 V2_DB_BLOAT_PROBE = (
     "import json,os,sqlite3,stat,sys,time,urllib.parse\n"
+    "def _open_no_follow(ap):\n"
+    " if not ap.startswith('/') or os.path.normpath(ap)!=ap or ap=='/':return None,None\n"
+    " ps=[x for x in ap.split('/') if x]\n"
+    " if not ps or any(x in ('.','..') for x in ps):return None,None\n"
+    " df=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC\n"
+    " cur=os.open('/',df)\n"
+    " try:\n"
+    "  for seg in ps[:-1]:\n"
+    "   nxt=os.open(seg,df,dir_fd=cur);os.close(cur);cur=nxt\n"
+    "  fd=os.open(ps[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=cur)\n"
+    "  return cur,fd\n"
+    " except OSError:\n"
+    "  os.close(cur);return None,None\n"
     "def main():\n"
     " if len(sys.argv)<3:return\n"
     " p,ws=sys.argv[1],sys.argv[2]\n"
@@ -533,23 +546,24 @@ V2_DB_BLOAT_PROBE = (
     "  try:to=float(sys.argv[3])\n"
     "  except ValueError:return\n"
     " if not p or '\\x00' in p or not (to>0 and to<3600):return\n"
-    " fd=None;conn=None\n"
+    " ap=os.path.abspath(p)\n"
+    " dfd=fd=conn=None\n"
     " try:\n"
-    "  fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)\n"
-    "  st=os.fstat(fd)\n"
-    "  if not stat.S_ISREG(st.st_mode):return\n"
-    "  ap=os.path.abspath(p)\n"
-    "  lst=os.lstat(ap)\n"
+    "  dfd,fd=_open_no_follow(ap)\n"
+    "  if fd is None:return\n"
+    "  uid=os.geteuid();st=os.fstat(fd)\n"
+    "  if not stat.S_ISREG(st.st_mode) or st.st_uid!=uid or st.st_nlink!=1:return\n"
+    "  leaf=os.path.basename(ap)\n"
+    "  lst=os.lstat(leaf,dir_fd=dfd)\n"
     "  if (lst.st_dev,lst.st_ino)!=(st.st_dev,st.st_ino):return\n"
     "  sc={}\n"
     "  for suf in ('-wal','-shm','-journal'):\n"
-    "   try:sst=os.lstat(ap+suf)\n"
+    "   try:sst=os.lstat(leaf+suf,dir_fd=dfd)\n"
     "   except FileNotFoundError:sc[suf]=None;continue\n"
-    "   if not stat.S_ISREG(sst.st_mode):return\n"
+    "   if not stat.S_ISREG(sst.st_mode) or sst.st_uid!=uid or sst.st_nlink!=1:return\n"
     "   sc[suf]=sst.st_size\n"
     "  wb=sc['-wal'] or 0\n"
-    "  base='file:'+urllib.parse.quote(ap,safe='/')\n"
-    "  uri=base+('?mode=ro&vfs=unix&readonly_shm=1' if wb>0 and sc['-shm'] is not None and sc['-journal'] is None else '?mode=ro&immutable=1')\n"
+    "  uri='file:'+urllib.parse.quote(ap,safe='/')+'?mode=ro&immutable=1'\n"
     "  dl=time.monotonic()+to\n"
     "  conn=sqlite3.connect(uri,uri=True,timeout=min(0.2,to),isolation_level=None,cached_statements=0)\n"
     "  conn.set_progress_handler(lambda:int(time.monotonic()>=dl),1000)\n"
@@ -565,19 +579,22 @@ V2_DB_BLOAT_PROBE = (
     "  if not ps or not fc or type(ps[0]) is not int or type(fc[0]) is not int or ps[0]<0 or fc[0]<0:return\n"
     "  has_sp='session_part' in tbls and {'session_id','data'}<={r[1] for r in conn.execute(\"PRAGMA main.table_info('session_part')\").fetchall()}\n"
     "  q=('SELECT s.directory,COUNT(s.id),COALESCE(SUM(COALESCE(p.b,0)),0) FROM main.session_v2 AS s LEFT JOIN (SELECT session_id,SUM(length(CAST(data AS BLOB))) AS b FROM main.session_part GROUP BY session_id) AS p ON p.session_id=s.id GROUP BY s.directory' if has_sp else 'SELECT directory,COUNT(id),0 FROM main.session_v2 GROUP BY directory')\n"
-    "  wn=os.path.normpath(ws) if ws else ''\n"
+    "  wn=os.path.normpath(ws) if (isinstance(ws,str) and ws.startswith('/')) else ''\n"
     "  ws_s=ws_b=oe_s=oe_b=dd_s=dd_b=0;dds=set()\n"
     "  for d,cnt,pb in conn.execute(q).fetchall():\n"
     "   cnt=int(cnt);pb=int(pb)\n"
-    "   if isinstance(d,str) and (d==ws or (d and wn and os.path.normpath(d)==wn)):\n"
+    "   valid_d=isinstance(d,str) and d.startswith('/') and '\\x00' not in d\n"
+    "   dn=os.path.normpath(d) if valid_d else ''\n"
+    "   if valid_d and wn and dn==wn:\n"
     "    ws_s+=cnt;ws_b+=pb\n"
+    "   elif not valid_d:\n"
+    "    dd_s+=cnt;dd_b+=pb\n"
     "   else:\n"
     "    ex=False\n"
-    "    if isinstance(d,str) and d:\n"
-    "     try:ex=os.path.exists(d)\n"
-    "     except (OSError,ValueError):ex=False\n"
+    "    try:ex=stat.S_ISDIR(os.lstat(dn).st_mode)\n"
+    "    except (OSError,ValueError):ex=False\n"
     "    if ex:oe_s+=cnt;oe_b+=pb\n"
-    "    else:dds.add(os.path.normpath(d) if isinstance(d,str) and d else '');dd_s+=cnt;dd_b+=pb\n"
+    "    else:dds.add(dn);dd_s+=cnt;dd_b+=pb\n"
     "  lr=lb=0\n"
     "  for t in ('message','part'):\n"
     "   if t not in tbls:continue\n"
@@ -588,6 +605,8 @@ V2_DB_BLOAT_PROBE = (
     "   else:\n"
     "    r=conn.execute(f'SELECT COUNT(*) FROM main.\"{t}\"').fetchone()\n"
     "    lr+=int(r[0])\n"
+    "  lst2=os.lstat(leaf,dir_fd=dfd)\n"
+    "  if (lst2.st_dev,lst2.st_ino)!=(st.st_dev,st.st_ino):return\n"
     "  out={'db_bytes':int(st.st_size),'wal_bytes':int(wb),'freelist_bytes':int(ps[0]*fc[0]),'workspace_sessions':ws_s,'workspace_part_bytes':ws_b,'other_existing_sessions':oe_s,'other_existing_part_bytes':oe_b,'deleted_dir_count':len(dds),'deleted_dir_sessions':dd_s,'deleted_dir_part_bytes':dd_b,'legacy_v1_rows':lr,'legacy_v1_bytes':lb}\n"
     "  if any(type(v) is not int or v<0 for v in out.values()):return\n"
     "  sys.stdout.write(json.dumps(out,sort_keys=True,separators=(',',':'))+'\\n')\n"
@@ -598,6 +617,9 @@ V2_DB_BLOAT_PROBE = (
     "   except Exception:pass\n"
     "  if fd is not None:\n"
     "   try:os.close(fd)\n"
+    "   except OSError:pass\n"
+    "  if dfd is not None:\n"
+    "   try:os.close(dfd)\n"
     "   except OSError:pass\n"
     "main()\n"
 )
@@ -672,37 +694,63 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
     except ImportError:
         return None
 
+    def _open_no_follow(abs_target):
+        if (
+            not abs_target.startswith("/")
+            or os.path.normpath(abs_target) != abs_target
+            or abs_target == "/"
+        ):
+            return None, None
+        parts = [seg for seg in abs_target.split("/") if seg]
+        if not parts or any(seg in (".", "..") for seg in parts):
+            return None, None
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        cur_fd = os.open("/", dir_flags)
+        try:
+            for seg in parts[:-1]:
+                nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            leaf_fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=cur_fd,
+            )
+            return cur_fd, leaf_fd
+        except OSError:
+            os.close(cur_fd)
+            return None, None
+
+    abs_path = os.path.abspath(db_str)
+    dir_fd = None
     fd = None
     conn = None
     try:
-        fd = os.open(db_str, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        dir_fd, fd = _open_no_follow(abs_path)
+        if fd is None:
             return None
-        abs_path = os.path.abspath(db_str)
-        lst = os.lstat(abs_path)
+        uid = os.geteuid()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+            return None
+        leaf_name = os.path.basename(abs_path)
+        lst = os.lstat(leaf_name, dir_fd=dir_fd)
         if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
             return None
         sidecars = {}
         for suffix in ("-wal", "-shm", "-journal"):
             try:
-                sst = os.lstat(abs_path + suffix)
+                sst = os.lstat(leaf_name + suffix, dir_fd=dir_fd)
             except FileNotFoundError:
                 sidecars[suffix] = None
                 continue
-            if not stat.S_ISREG(sst.st_mode):
+            if not stat.S_ISREG(sst.st_mode) or sst.st_uid != uid or sst.st_nlink != 1:
                 return None
             sidecars[suffix] = sst.st_size
         wal_bytes = sidecars["-wal"] or 0
-        base_uri = "file:" + urllib.parse.quote(abs_path, safe="/")
-        if (
-            wal_bytes > 0
-            and sidecars["-shm"] is not None
-            and sidecars["-journal"] is None
-        ):
-            uri = base_uri + "?mode=ro&vfs=unix&readonly_shm=1"
-        else:
-            uri = base_uri + "?mode=ro&immutable=1"
+        # Always open with immutable=1 so SQLite never maps -shm O_RDWR or
+        # writes reader read-marks into -shm. WAL size is still reported from lstat.
+        uri = "file:" + urllib.parse.quote(abs_path, safe="/") + "?mode=ro&immutable=1"
 
         deadline = time.monotonic() + float(timeout)
         conn = sqlite3.connect(
@@ -767,7 +815,11 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
                 "SELECT directory, COUNT(id), 0 FROM main.session_v2 GROUP BY directory"
             )
 
-        ws_norm = os.path.normpath(ws_raw) if ws_raw else ""
+        ws_norm = (
+            os.path.normpath(ws_raw)
+            if isinstance(ws_raw, str) and ws_raw.startswith("/")
+            else ""
+        )
         workspace_sessions = 0
         workspace_part_bytes = 0
         other_existing_sessions = 0
@@ -779,28 +831,29 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
         for directory, count, part_bytes in conn.execute(query).fetchall():
             sess_count = int(count)
             sess_bytes = int(part_bytes)
-            if isinstance(directory, str) and (
-                directory == ws_raw
-                or (directory and ws_norm and os.path.normpath(directory) == ws_norm)
-            ):
+            valid_dir = (
+                isinstance(directory, str)
+                and directory.startswith("/")
+                and "\x00" not in directory
+            )
+            dir_norm = os.path.normpath(directory) if valid_dir else ""
+            if valid_dir and ws_norm and dir_norm == ws_norm:
                 workspace_sessions += sess_count
                 workspace_part_bytes += sess_bytes
+            elif not valid_dir:
+                deleted_dir_sessions += sess_count
+                deleted_dir_part_bytes += sess_bytes
             else:
                 exists = False
-                if isinstance(directory, str) and directory:
-                    try:
-                        exists = os.path.exists(directory)
-                    except (OSError, ValueError):
-                        exists = False
+                try:
+                    exists = stat.S_ISDIR(os.lstat(dir_norm).st_mode)
+                except (OSError, ValueError):
+                    exists = False
                 if exists:
                     other_existing_sessions += sess_count
                     other_existing_part_bytes += sess_bytes
                 else:
-                    deleted_dirs.add(
-                        os.path.normpath(directory)
-                        if isinstance(directory, str) and directory
-                        else ""
-                    )
+                    deleted_dirs.add(dir_norm)
                     deleted_dir_sessions += sess_count
                     deleted_dir_part_bytes += sess_bytes
 
@@ -822,6 +875,10 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
             else:
                 row = conn.execute(f'SELECT COUNT(*) FROM main."{table}"').fetchone()
                 legacy_v1_rows += int(row[0])
+
+        lst_after = os.lstat(leaf_name, dir_fd=dir_fd)
+        if (lst_after.st_dev, lst_after.st_ino) != (st.st_dev, st.st_ino):
+            return None
 
         return _validate_db_bloat_report(
             {
@@ -850,6 +907,11 @@ def inspect_v2_db_bloat(db_path, workspace_directory, *, timeout=5.0):
         if fd is not None:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
             except OSError:
                 pass
 

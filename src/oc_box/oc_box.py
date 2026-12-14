@@ -5860,6 +5860,7 @@ def _write_history_archive(
 
 
 _PREFETCH_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+_PREFETCH_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _PREFETCH_MIN_SESSIONS = 4
 _PREFETCH_MAX_WORKERS = 3
 
@@ -5913,6 +5914,7 @@ def _prefetch_small_exports(data, live, items):
     else:
         import live_history_sync
     import concurrent.futures
+    import contextvars
     import queue
 
     worker_count = min(_PREFETCH_MAX_WORKERS, max(1, len(items) // 2))
@@ -5924,6 +5926,8 @@ def _prefetch_small_exports(data, live, items):
         work_queue.put(entry)
     results = {}
     results_lock = threading.Lock()
+    total_prefetched_bytes = [0]
+    abort_event = threading.Event()
 
     def _run_worker():
         aux = live_history_sync.LiveExportWorker(
@@ -5933,15 +5937,16 @@ def _prefetch_small_exports(data, live, items):
             data=data,
             connection=live,
             version=version,
+            abort_event=abort_event,
         )
         try:
             aux.start()
         except Exception:
-            with contextlib.suppress(Exception):
-                aux.close()
+            # Propagate cleanup failure if aux.close() cannot verify retirement.
+            aux.close()
             return
         try:
-            while True:
+            while not abort_event.is_set():
                 try:
                     ident, if_not_match = work_queue.get_nowait()
                 except queue.Empty:
@@ -5961,7 +5966,19 @@ def _prefetch_small_exports(data, live, items):
                     if if_not_match is None or sha256 != if_not_match:
                         return
                     outcome = ("unchanged", sha256, bool(interrupted))
+                    with results_lock:
+                        results[ident] = outcome
                 else:
+                    body_len = len(body) if isinstance(body, (bytes, bytearray)) else 0
+                    if body_len <= 0 or body_len > _PREFETCH_MAX_ARCHIVE_BYTES:
+                        continue
+                    with results_lock:
+                        if (
+                            total_prefetched_bytes[0] + body_len
+                            > _PREFETCH_MAX_TOTAL_BYTES
+                        ):
+                            continue
+                        total_prefetched_bytes[0] += body_len
                     try:
                         decoded = json.loads(body)
                         if not isinstance(decoded, dict) or set(decoded) != {"data"}:
@@ -5973,22 +5990,29 @@ def _prefetch_small_exports(data, live, items):
                     except Exception:
                         return
                     outcome = ("exported", exported, sha256, bool(interrupted))
-                with results_lock:
-                    results[ident] = outcome
+                    with results_lock:
+                        results[ident] = outcome
         finally:
             aux.close()
 
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="oc-box-export-prefetch"
     ) as pool:
-        futs = [pool.submit(_run_worker) for _ in range(worker_count)]
+        futs = [
+            pool.submit(contextvars.copy_context().run, _run_worker)
+            for _ in range(worker_count)
+        ]
         cleanup_err = None
-        for fut in futs:
-            try:
-                fut.result()
-            except live_history_sync.LiveWorkerError as exc:
-                if exc.history_source_cleanup_failed and cleanup_err is None:
-                    cleanup_err = exc
+        try:
+            for fut in futs:
+                try:
+                    fut.result()
+                except live_history_sync.LiveWorkerError as exc:
+                    if exc.history_source_cleanup_failed and cleanup_err is None:
+                        cleanup_err = exc
+        except BaseException:
+            abort_event.set()
+            raise
         if cleanup_err is not None:
             error = BoxError(
                 "OpenCode 2.x history worker cleanup could not be verified."
@@ -6206,11 +6230,16 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
 
                 max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
                 arch_started = time.monotonic()
+
+                def _timed_archive_check(key):
+                    ok = bool(_archive_matches_checkpoint(*key))
+                    return ok, time.monotonic()
+
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=max_workers, thread_name_prefix="oc-box-archive-check"
                 ) as pool:
                     futures = {
-                        key: pool.submit(_archive_matches_checkpoint, *key)
+                        key: pool.submit(_timed_archive_check, key)
                         for key in archive_jobs
                     }
                     db_started = time.monotonic()
@@ -6219,12 +6248,16 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
                         raw_snapshot
                     )
+                    arch_finished = arch_started
                     for key, fut in futures.items():
                         try:
-                            verified_archive_keys[key] = bool(fut.result())
+                            ok, ended = fut.result()
+                            verified_archive_keys[key] = ok
+                            if ended > arch_finished:
+                                arch_finished = ended
                         except Exception:
                             verified_archive_keys[key] = False
-                    archive_check_seconds = time.monotonic() - arch_started
+                    archive_check_seconds = max(0.0, arch_finished - arch_started)
                     for sid, cand in candidates.items():
                         verified_archives[sid] = bool(
                             verified_archive_keys.get(

@@ -250,6 +250,81 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                 decoded["location"], {"directory": str(ws_dir / "controller")}
             )
 
+    def test_prefetch_small_exports_cleanup_propagation_byte_cap_and_context_binding(
+        self,
+    ):
+        from oc_box import live_history_sync
+
+        data = {"id": "e" * 32, "project": "/proj", "opencode_version": "2.5.1"}
+        live = {"url": "http://127.0.0.1:9999", "password": "pw"}
+        items = [(f"ses_{i}", None) for i in range(6)]
+
+        # 1. Cleanup failure when aux.start() raises MUST propagate as BoxError with
+        #    history_source_cleanup_failed=True (never swallowed!).
+        class _FailStartAndCloseWorker:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("start boom")
+
+            def close(self):
+                raise live_history_sync.LiveWorkerError(
+                    "transport", history_source_cleanup_failed=True
+                )
+
+        with patch.object(
+            live_history_sync, "LiveExportWorker", _FailStartAndCloseWorker
+        ):
+            with self.assertRaises(box.BoxError) as ctx:
+                box._prefetch_small_exports(data, live, items)
+        self.assertTrue(getattr(ctx.exception, "history_source_cleanup_failed", False))
+
+        # 2. Cumulative byte budget caps buffered payloads AND ContextVar state is copied.
+        seen_context_values = []
+        payload_text = "x" * 2048
+
+        class _BudgetWorker:
+            def __init__(self, *args, **kwargs):
+                self._abort = kwargs.get("abort_event")
+
+            def start(self):
+                seen_context_values.append(box._QUIET_SYNC_BINDING.get())
+
+            def export_checked(self, ident, **_kwargs):
+                doc = {
+                    "data": {
+                        "info": {
+                            "id": ident,
+                            "location": {"directory": "/proj"},
+                            "time": {"created": 1, "updated": 2, "idle": 2},
+                        },
+                        "messages": [{"text": payload_text}],
+                    }
+                }
+                raw = json.dumps(doc).encode("utf-8")
+                return raw, "a" * 64, False, False
+
+            def close(self):
+                pass
+
+        token = box._QUIET_SYNC_BINDING.set({"sentinel": "copied"})
+        try:
+            with (
+                patch.object(live_history_sync, "LiveExportWorker", _BudgetWorker),
+                patch.object(box, "_PREFETCH_MAX_TOTAL_BYTES", 5000),
+                patch.object(box, "validate_session_export", return_value=None),
+            ):
+                prefetched = box._prefetch_small_exports(data, live, items)
+        finally:
+            box._QUIET_SYNC_BINDING.reset(token)
+
+        # Each payload is ~2.2 KB; 5000-byte total cap allows at most 2 buffered sessions!
+        self.assertGreaterEqual(len(prefetched), 1)
+        self.assertLessEqual(len(prefetched), 2)
+        self.assertTrue(seen_context_values)
+        self.assertTrue(all(v == {"sentinel": "copied"} for v in seen_context_values))
+
 
 if __name__ == "__main__":
     unittest.main()

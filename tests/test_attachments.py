@@ -1318,3 +1318,74 @@ sys.exit(EXIT_CODE)
             )
         )
         self.assertEqual(len(log.read_text().splitlines()), 3)
+
+    def test_probe_hardening_grandchild_eof_etc_opencode_and_non_elf_global_cache(self):
+        # 1. Surviving grandchild holding stdout open must NOT hang _retire_probe_child,
+        #    must return False, and must SIGKILL the process group.
+        pid_file = self.root / "grandchild.pid"
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                    f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                    "sys.stdin.read()"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        wait_dl = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < wait_dl:
+            time.sleep(0.02)
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        started = time.monotonic()
+        retired = attachment_io._retire_probe_child(child, time.monotonic() + 5.0)
+        elapsed = time.monotonic() - started
+        self.assertFalse(retired)
+        self.assertLess(elapsed, 3.0)
+        # Process group must be gone after SIGKILL cleanup.
+        kill_dl = time.monotonic() + 2.0
+        while time.monotonic() < kill_dl:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+        # 2. If host /etc/opencode exists, probe refuses without spawning.
+        log = self.root / "etc-check.jsonl"
+        fake = self._make_fake_binary(
+            "opencode-etc", mode="pass", reported_version="2.5.1", log_path=log
+        )
+        real_lexists = os.path.lexists
+        with patch.object(
+            attachment_io.os.path,
+            "lexists",
+            side_effect=lambda p: True if p == "/etc/opencode" else real_lexists(p),
+        ):
+            self.assertFalse(
+                attachment_io.probe_direct_queue_capability(
+                    fake, version="2.5.1", timeout=5.0, cache={}
+                )
+            )
+        self.assertFalse(log.exists())
+
+        # 3. Non-ELF script succeeds when isolated probe passes, but is NOT cached in
+        #    the process-wide global cache when cache=None.
+        with attachment_io._DIRECT_QUEUE_PROBE_LOCK:
+            attachment_io._DIRECT_QUEUE_PROBE_CACHE.clear()
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                fake, version="2.5.1", timeout=10.0, cache=None
+            )
+        )
+        with attachment_io._DIRECT_QUEUE_PROBE_LOCK:
+            self.assertEqual(attachment_io._DIRECT_QUEUE_PROBE_CACHE, {})
