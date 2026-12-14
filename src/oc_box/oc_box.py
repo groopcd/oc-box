@@ -9955,7 +9955,10 @@ def main(argv=None):
                     )
                     res = web_ssl.install_local_ca()
                     verb = "Created" if res.created else "Verified existing"
-                    print(f"{verb} private local Studio CA: {res.ca_cert_path}")
+                    print(
+                        f"{verb} passphrase-encrypted, .localhost-constrained local Studio CA: "
+                        f"{res.ca_cert_path}"
+                    )
                     if res.trusted_stores:
                         print(
                             f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s):"

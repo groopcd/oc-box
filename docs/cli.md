@@ -3191,23 +3191,27 @@ browser. Studio still runs until Ctrl-C or workspace stop.
 Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf
 certificate generated via system `openssl` and loaded directly into SNI-isolated
 in-memory `ssl.SSLContext` objects (all temporary leaf files are unlinked before
-serving begins).
+serving begins). Works identically with both host-linked and `--standalone`
+workspaces because Studio HTTPS always terminates on the host loopback.
 
-- **With an opt-in local Studio CA (`oc-box web --ssl-install-ca`):** Automatically
-  signs each ephemeral per-run leaf certificate with your private local CA so
-  Studio opens locally in one tab with **zero browser warnings**.
+- **With an opt-in encrypted local Studio CA (`oc-box web --ssl-install-ca`):**
+  Prompts independently on `/dev/tty` for your Studio CA passphrase (strictly
+  separate from the container vault) and signs each ephemeral per-run leaf
+  certificate via `/proc/self/fd` + pipe FD so Studio opens locally in one tab
+  with **zero browser warnings**.
 - **Without a local CA (or over `--ssh` / `--ssh-host`):** Mints a transient
-  self-signed certificate and uses an automatic **same-tab redirect bounce**
-  (`manager` → `native /oc-box/studio/tls-bounce` `303` → `manager`) so you
-  simply click through the two browser certificate prompts in one single tab
-  without opening a second tab (with a fallback link if `sessionStorage` is
-  disabled). Extends the initial one-use pairing window to 5 minutes.
+  self-signed certificate with zero prompts and uses an automatic **same-tab
+  redirect bounce** (`manager` → `native /oc-box/studio/tls-bounce` `303` →
+  `manager`) so you click through the two browser certificate prompts in one
+  single tab without opening a second tab (with a fallback link if
+  `sessionStorage` is disabled). Extends the initial one-use pairing window to
+  5 minutes.
 - Compatible with local `oc-box web --ssl`, remote `oc-box web --ssh --ssl`,
   and one-command `oc-box web --ssh-host DEST --ssl` (which refuses any plain
   `http://` downgrade).
 
 ```sh
-# Optional one-time setup for zero-warning local HTTPS:
+# Optional one-time setup for zero-warning local HTTPS (passphrase-encrypted CA):
 oc-box web --ssl-install-ca
 
 # Local HTTPS Studio (warning-free if local CA installed, else automatic same-tab bounce):
@@ -3225,11 +3229,23 @@ oc-box web --ssh --ssl --project ~/devel/demo
 Web host-only standalone command (cannot be combined with Studio launch or SSH
 options; never starts, unlocks, or mutates workspaces). Creates a private local
 ECDSA P-256 root CA under `~/.local/share/oc-box/web-tls/studio-ca/` (mode
-`0700`, excluded from container mounts) and, after explicit typed controlling-TTY
-confirmation (`TRUST LOCAL CA`), installs only the public CA certificate into
-verified Chromium/Brave (`~/.pki/nssdb`) and Firefox user NSS trust stores via
-system `certutil`. If `certutil` is unavailable, prints the `ca.pem` path for
-manual browser import.
+`0700`, excluded from container mounts) with:
+
+- **Critical X.509 `nameConstraints`** (`permitted;DNS:.localhost` and excluded
+  IPv4/IPv6 ranges) and 1-year validity, so browsers cryptographically refuse
+  any certificate signed by this CA for public internet domains or IP addresses.
+- **Passphrase-encrypted PKCS#8 private key (`ca-key.pem`):** Key generation is
+  piped directly from `openssl genpkey` into `openssl pkcs8 -topk8 -v2
+  aes-256-cbc -scrypt` via a kernel pipe using a dedicated Studio CA passphrase
+  prompted on `/dev/tty` (strictly independent from `credentials/vault.json`; no
+  plaintext CA private key is ever written to disk, and no `cryptography`
+  package is required).
+
+After explicit typed controlling-TTY confirmation (`TRUST LOCAL CA`), installs
+only the public CA certificate into verified Chromium/Brave/Chrome (including
+Flatpak) and Firefox user NSS trust stores via system `certutil` (with
+post-approval TOCTOU and `pkcs11.txt` checks). If `certutil` is unavailable,
+prints the `ca.pem` path for manual browser import.
 
 ```sh
 oc-box web --ssl-install-ca

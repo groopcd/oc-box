@@ -723,6 +723,7 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
             def close(self):
                 pass
 
+        test_ca_pw = "StudioCA-Passphrase-2026!"
         for label, ssh_mode, use_ca in (
             ("local-ssl-self-signed", False, False),
             ("local-ssl-ca-signed", False, True),
@@ -739,8 +740,22 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                         env = dict(os.environ)
                         env.pop("OC_BOX_CONTAINER", None)
                         with patch.dict(os.environ, env, clear=True):
-                            web_ssl.install_local_ca(ca_dir=ca_dir, install_trust=False)
+                            web_ssl.install_local_ca(
+                                ca_dir=ca_dir,
+                                install_trust=False,
+                                passphrase_reader=lambda _prompt: test_ca_pw,
+                            )
+                    prompt_mock = (
+                        Mock(
+                            side_effect=AssertionError(
+                                "ssh_mode must never prompt for remote CA passphrase"
+                            )
+                        )
+                        if ssh_mode or not use_ca
+                        else Mock(return_value=test_ca_pw)
+                    )
                     with (
+                        patch.object(web_ssl.secret_prompt, "read_secret", prompt_mock),
                         patch.object(
                             web_ssl.box_paths, "web_tls_home", return_value=tls_home
                         ),
@@ -785,6 +800,10 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                     self.assertEqual(
                         bool(bind_calls[0].get("tls_bounce", False)), expect_bounce
                     )
+                    if use_ca and not ssh_mode:
+                        prompt_mock.assert_called_once()
+                    else:
+                        prompt_mock.assert_not_called()
                     tls_arg = bind_calls[0].get("tls")
                     self.assertIsInstance(tls_arg, dict)
                     self.assertEqual(
@@ -1264,6 +1283,7 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                 with self.assertRaisesRegex(web_ssl.WebSSLError, "outside containers"):
                     web_ssl._require_host_user(allow_root=True)
 
+            ca_pw = "Dedicated-Studio-CA-Secret-99!"
             with (
                 patch.dict(os.environ, env, clear=True),
                 patch.object(web_ssl, "_require_host_user"),
@@ -1276,13 +1296,14 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                         ca_dir=ca_dir,
                         install_trust=True,
                         approve=lambda: False,
+                        passphrase_reader=lambda _p: ca_pw,
                         nss_roots=[chromium_nss, firefox_nss, evil_nss],
                         certutil_bin=str(fake_certutil),
                     )
                 self.assertFalse(ca_dir.exists())
                 self.assertFalse(log_file.exists())
 
-                # 1b. Swapping cert9.db or injecting pkcs11 module during approve() fails closed!
+                # 1b. Swapping pkcs11.txt during approve() fails closed BEFORE creating CA or running certutil!
                 def tamper_during_approve():
                     (chromium_nss / "pkcs11.txt").write_text(
                         "library=/tmp/evil.so\nname=Evil\n"
@@ -1294,11 +1315,13 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                         ca_dir=ca_dir,
                         install_trust=True,
                         approve=tamper_during_approve,
+                        passphrase_reader=lambda _p: ca_pw,
                         nss_roots=[chromium_nss],
                         certutil_bin=str(fake_certutil),
                     )
+                self.assertFalse(ca_dir.exists())
                 self.assertFalse(log_file.exists())
-                # Restore valid pkcs11.txt and remove CA created during aborted trust step
+                # Restore valid pkcs11.txt
                 (chromium_nss / "pkcs11.txt").write_text(
                     "library=\n"
                     "name=NSS Internal PKCS #11 Module\n"
@@ -1306,15 +1329,24 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                     "NSS=Flags=internal,critical\n"
                 )
                 (chromium_nss / "pkcs11.txt").chmod(0o600)
-                web_ssl.remove_local_ca(
-                    ca_dir=ca_dir, nss_roots=[], certutil_bin=str(fake_certutil)
-                )
 
-                # 2. Approved install creates CA + trusts Chromium & Firefox, skips evil_nss
+                # 1c. Passphrase mismatch fails closed without creating CA files
+                mismatch_vals = iter(["First-Passphrase-1!", "Different-Passphrase-2!"])
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "do not match"):
+                    web_ssl.install_local_ca(
+                        ca_dir=ca_dir,
+                        install_trust=False,
+                        passphrase_reader=lambda _p: next(mismatch_vals),
+                    )
+                self.assertEqual(list(ca_dir.iterdir()), [])
+                ca_dir.rmdir()
+
+                # 2. Approved install creates encrypted PKCS#8 CA with critical .localhost Name Constraints
                 res = web_ssl.install_local_ca(
                     ca_dir=ca_dir,
                     install_trust=True,
                     approve=lambda: True,
+                    passphrase_reader=lambda _p: ca_pw,
                     nss_roots=[chromium_nss, firefox_nss, evil_nss],
                     certutil_bin=str(fake_certutil),
                 )
@@ -1326,6 +1358,36 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                 self.assertEqual(
                     stat.S_IMODE((ca_dir / "ca-key.pem").stat().st_mode), 0o600
                 )
+
+                # Verify ca-key.pem is strictly encrypted PKCS#8 (ZERO plaintext private key!)
+                key_pem = (ca_dir / "ca-key.pem").read_text("ascii")
+                self.assertTrue(
+                    key_pem.startswith("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+                )
+                self.assertNotIn("BEGIN PRIVATE KEY", key_pem)
+                self.assertNotIn("BEGIN EC PRIVATE KEY", key_pem)
+
+                # Verify CA X.509 properties: critical Name Constraints for .localhost + excluded IPs
+                import subprocess
+
+                ca_text = subprocess.run(
+                    [
+                        web_ssl.require_openssl(),
+                        "x509",
+                        "-in",
+                        str(ca_dir / "ca.pem"),
+                        "-noout",
+                        "-text",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                ).stdout
+                self.assertIn("CA:TRUE, pathlen:0", ca_text)
+                self.assertIn("X509v3 Name Constraints: critical", ca_text)
+                self.assertIn("DNS:.localhost", ca_text)
+                self.assertIn("IP:0.0.0.0/0.0.0.0", ca_text)
 
                 entries = [
                     json.loads(line)
@@ -1342,10 +1404,20 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                         "CA private key must never be piped to certutil",
                     )
 
-                # 3. create_studio_tls signs ephemeral leaf verified strictly against ca.pem!
+                # 3. Wrong passphrase MUST fail closed (never silently downgrade to self-signed!)
                 lbl = "d" * 32
                 mgr_host = f"manager.{lbl}.localhost"
                 nat_host = f"native.{lbl}.localhost"
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "passphrase"):
+                    web_ssl.create_studio_tls(
+                        mgr_host,
+                        nat_host,
+                        allow_local_ca=True,
+                        ca_dir=ca_dir,
+                        passphrase_reader=lambda _p: "Wrong-Passphrase-999!",
+                    )
+
+                # 3b. Correct passphrase signs ephemeral leaf verified strictly against ca.pem!
                 tmp_leaf = root / "leaf-tmp"
                 tmp_leaf.mkdir(mode=0o700)
                 with patch.dict(
@@ -1353,7 +1425,11 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                     {"TMPDIR": str(tmp_leaf), "XDG_RUNTIME_DIR": str(tmp_leaf)},
                 ):
                     bundle = web_ssl.create_studio_tls(
-                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                        mgr_host,
+                        nat_host,
+                        allow_local_ca=True,
+                        ca_dir=ca_dir,
+                        passphrase_reader=lambda _p: ca_pw,
                     )
                 self.assertTrue(bundle.ca_signed)
                 self.assertEqual(list(tmp_leaf.iterdir()), [])
@@ -1385,25 +1461,131 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                             c_in.write(d)
                     self.assertEqual(srv.selected_alpn_protocol(), "http/1.1")
 
+                # 3c. Verify critical Name Constraints reject non-.localhost domain (example.com) and IP (127.0.0.1)
+                for rogue_name, rogue_san in (
+                    ("rogue_dns", "DNS:example.com"),
+                    ("rogue_ip", "IP:127.0.0.1"),
+                ):
+                    r_cnf = root / f"{rogue_name}.cnf"
+                    r_ext = root / f"{rogue_name}.ext"
+                    r_csr = root / f"{rogue_name}.csr"
+                    r_key = root / f"{rogue_name}-key.pem"
+                    r_crt = root / f"{rogue_name}.pem"
+                    r_cnf.write_text(
+                        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=example.com\n"
+                    )
+                    r_ext.write_text(
+                        f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName={rogue_san}\n"
+                    )
+                    subprocess.run(
+                        [
+                            web_ssl.require_openssl(),
+                            "req",
+                            "-new",
+                            "-newkey",
+                            "ec",
+                            "-pkeyopt",
+                            "ec_paramgen_curve:prime256v1",
+                            "-nodes",
+                            "-sha256",
+                            "-config",
+                            str(r_cnf),
+                            "-keyout",
+                            str(r_key),
+                            "-out",
+                            str(r_csr),
+                        ],
+                        check=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    r_pw, w_pw = os.pipe()
+                    os.write(w_pw, (ca_pw + "\n").encode("utf-8"))
+                    os.close(w_pw)
+                    try:
+                        subprocess.run(
+                            [
+                                web_ssl.require_openssl(),
+                                "x509",
+                                "-req",
+                                "-in",
+                                str(r_csr),
+                                "-CA",
+                                str(ca_dir / "ca.pem"),
+                                "-CAkey",
+                                str(ca_dir / "ca-key.pem"),
+                                "-passin",
+                                f"fd:{r_pw}",
+                                "-set_serial",
+                                "0x1234567890abcdef",
+                                "-days",
+                                "1",
+                                "-sha256",
+                                "-extfile",
+                                str(r_ext),
+                                "-out",
+                                str(r_crt),
+                            ],
+                            pass_fds=(r_pw,),
+                            check=True,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    finally:
+                        os.close(r_pw)
+                    ver = subprocess.run(
+                        [
+                            web_ssl.require_openssl(),
+                            "verify",
+                            "-CAfile",
+                            str(ca_dir / "ca.pem"),
+                            str(r_crt),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        ver.returncode, 0, f"Name Constraints must reject {rogue_san}"
+                    )
+
                 # Cross-role SNI MUST still fail even when CA-signed!
                 with self.assertRaises(ssl.SSLError):
                     _memory_handshake(bundle.manager_ctx, nat_host)
 
-                # 4. Tampered provenance / unsafe permissions MUST fail closed on create_studio_tls
-                saved_rec = (ca_dir / ".studio-ca-v1").read_bytes()
-                (ca_dir / ".studio-ca-v1").write_bytes(
+                # 4. Tampered provenance / unsafe permissions / legacy v1 MUST fail closed on create_studio_tls
+                saved_rec = (ca_dir / ".studio-ca-v2").read_bytes()
+                (ca_dir / ".studio-ca-v2").write_bytes(
                     b"0" * 64 + b"\n" + b"0" * 64 + b"\n"
                 )
                 with self.assertRaisesRegex(web_ssl.WebSSLError, "provenance"):
                     web_ssl.create_studio_tls(
-                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                        mgr_host,
+                        nat_host,
+                        allow_local_ca=True,
+                        ca_dir=ca_dir,
+                        passphrase_reader=lambda _p: ca_pw,
                     )
-                (ca_dir / ".studio-ca-v1").write_bytes(saved_rec)
+                (ca_dir / ".studio-ca-v2").write_bytes(saved_rec)
+
+                # Legacy .studio-ca-v1 refused fail-closed
+                (ca_dir / ".studio-ca-v2").rename(ca_dir / ".studio-ca-v1")
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "Legacy unencrypted"):
+                    web_ssl.create_studio_tls(
+                        mgr_host,
+                        nat_host,
+                        allow_local_ca=True,
+                        ca_dir=ca_dir,
+                        passphrase_reader=lambda _p: ca_pw,
+                    )
+                (ca_dir / ".studio-ca-v1").rename(ca_dir / ".studio-ca-v2")
 
                 ca_dir.chmod(0o755)
                 with self.assertRaisesRegex(web_ssl.WebSSLError, "permissions"):
                     web_ssl.create_studio_tls(
-                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                        mgr_host,
+                        nat_host,
+                        allow_local_ca=True,
+                        ca_dir=ca_dir,
+                        passphrase_reader=lambda _p: ca_pw,
                     )
 
                 # 5. remove_local_ca recovers 0755 dir, untrusts both NSS DBs, and deletes CA files
@@ -1470,7 +1652,10 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                     rc = box.main(["web", "--ssl-install-ca"])
                 self.assertEqual(rc, 0)
                 mock_install.assert_called_once()
-                self.assertIn("Created private local Studio CA", out.getvalue())
+                self.assertIn(
+                    "passphrase-encrypted, .localhost-constrained local Studio CA",
+                    out.getvalue(),
+                )
 
                 out2 = io.StringIO()
                 with (

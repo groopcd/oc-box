@@ -1153,12 +1153,12 @@ Web only. Print the one-use Studio browser link instead of invoking the host bro
 
 @section --ssl
 
-Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf certificate generated via system @code{openssl} and loaded directly into SNI-isolated in-memory @code{ssl.SSLContext} objects (all temporary leaf files are unlinked before serving begins).
+Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf certificate generated via system @code{openssl} and loaded directly into SNI-isolated in-memory @code{ssl.SSLContext} objects (all temporary leaf files are unlinked before serving begins). Works identically with both host-linked and @code{--standalone} workspaces because Studio HTTPS always terminates on the host loopback.
 
-- **With an opt-in local Studio CA (@code{oc-box web --ssl-install-ca}):** Automatically   signs each ephemeral per-run leaf certificate with your private local CA so   Studio opens locally in one tab with **zero browser warnings**. - **Without a local CA (or over @code{--ssh} / @code{--ssh-host}):** Mints a transient   self-signed certificate and uses an automatic **same-tab redirect bounce**   (@code{manager} → @code{native /oc-box/studio/tls-bounce} @code{303} → @code{manager}) so you   simply click through the two browser certificate prompts in one single tab   without opening a second tab (with a fallback link if @code{sessionStorage} is   disabled). Extends the initial one-use pairing window to 5 minutes. - Compatible with local @code{oc-box web --ssl}, remote @code{oc-box web --ssh --ssl},   and one-command @code{oc-box web --ssh-host DEST --ssl} (which refuses any plain   @code{http://} downgrade).
+- **With an opt-in encrypted local Studio CA (@code{oc-box web --ssl-install-ca}):**   Prompts independently on @code{/dev/tty} for your Studio CA passphrase (strictly   separate from the container vault) and signs each ephemeral per-run leaf   certificate via @code{/proc/self/fd} + pipe FD so Studio opens locally in one tab   with **zero browser warnings**. - **Without a local CA (or over @code{--ssh} / @code{--ssh-host}):** Mints a transient   self-signed certificate with zero prompts and uses an automatic **same-tab   redirect bounce** (@code{manager} → @code{native /oc-box/studio/tls-bounce} @code{303} →   @code{manager}) so you click through the two browser certificate prompts in one   single tab without opening a second tab (with a fallback link if   @code{sessionStorage} is disabled). Extends the initial one-use pairing window to   5 minutes. - Compatible with local @code{oc-box web --ssl}, remote @code{oc-box web --ssh --ssl},   and one-command @code{oc-box web --ssh-host DEST --ssl} (which refuses any plain   @code{http://} downgrade).
 
 @example
-# Optional one-time setup for zero-warning local HTTPS:
+# Optional one-time setup for zero-warning local HTTPS (passphrase-encrypted CA):
 oc-box web --ssl-install-ca
 
 # Local HTTPS Studio (warning-free if local CA installed, else automatic same-tab bounce):
@@ -1173,7 +1173,11 @@ oc-box web --ssh --ssl --project ~/devel/demo
 
 @section --ssl-install-ca
 
-Web host-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P-256 root CA under @code{~/.local/share/oc-box/web-tls/studio-ca/} (mode @code{0700}, excluded from container mounts) and, after explicit typed controlling-TTY confirmation (@code{TRUST LOCAL CA}), installs only the public CA certificate into verified Chromium/Brave (@code{~/.pki/nssdb}) and Firefox user NSS trust stores via system @code{certutil}. If @code{certutil} is unavailable, prints the @code{ca.pem} path for manual browser import.
+Web host-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P-256 root CA under @code{~/.local/share/oc-box/web-tls/studio-ca/} (mode @code{0700}, excluded from container mounts) with:
+
+- **Critical X.509 @code{nameConstraints}** (@code{permitted;DNS:.localhost} and excluded   IPv4/IPv6 ranges) and 1-year validity, so browsers cryptographically refuse   any certificate signed by this CA for public internet domains or IP addresses. - **Passphrase-encrypted PKCS#8 private key (@code{ca-key.pem}):** Key generation is   piped directly from @code{openssl genpkey} into @code{openssl pkcs8 -topk8 -v2   aes-256-cbc -scrypt} via a kernel pipe using a dedicated Studio CA passphrase   prompted on @code{/dev/tty} (strictly independent from @code{credentials/vault.json}; no   plaintext CA private key is ever written to disk, and no @code{cryptography}   package is required).
+
+After explicit typed controlling-TTY confirmation (@code{TRUST LOCAL CA}), installs only the public CA certificate into verified Chromium/Brave/Chrome (including Flatpak) and Firefox user NSS trust stores via system @code{certutil} (with post-approval TOCTOU and @code{pkcs11.txt} checks). If @code{certutil} is unavailable, prints the @code{ca.pem} path for manual browser import.
 
 @example
 oc-box web --ssl-install-ca

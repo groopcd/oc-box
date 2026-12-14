@@ -1141,13 +1141,13 @@ Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a f
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
 .SS \-\-ssl
 .PP
-Web only. Serve Studio over HTTPS/WSS using a fresh per\-run ECDSA P\-256 leaf certificate generated via system \fBopenssl\fR and loaded directly into SNI\-isolated in\-memory \fBssl.SSLContext\fR objects (all temporary leaf files are unlinked before serving begins).
+Web only. Serve Studio over HTTPS/WSS using a fresh per\-run ECDSA P\-256 leaf certificate generated via system \fBopenssl\fR and loaded directly into SNI\-isolated in\-memory \fBssl.SSLContext\fR objects (all temporary leaf files are unlinked before serving begins). Works identically with both host\-linked and \fB\-\-standalone\fR workspaces because Studio HTTPS always terminates on the host loopback.
 .PP
-\- **With an opt\-in local Studio CA (\fBoc\-box web \-\-ssl\-install\-ca\fR):** Automatically   signs each ephemeral per\-run leaf certificate with your private local CA so   Studio opens locally in one tab with **zero browser warnings**. \- **Without a local CA (or over \fB\-\-ssh\fR / \fB\-\-ssh\-host\fR):** Mints a transient   self\-signed certificate and uses an automatic **same\-tab redirect bounce**   (\fBmanager\fR → \fBnative /\:oc\-box/\:studio/\:tls\-bounce\fR \fB303\fR → \fBmanager\fR) so you   simply click through the two browser certificate prompts in one single tab   without opening a second tab (with a fallback link if \fBsessionStorage\fR is   disabled). Extends the initial one\-use pairing window to 5 minutes. \- Compatible with local \fBoc\-box web \-\-ssl\fR, remote \fBoc\-box web \-\-ssh \-\-ssl\fR,   and one\-command \fBoc\-box web \-\-ssh\-host DEST \-\-ssl\fR (which refuses any plain   \fBhttp:/\:/\:\fR downgrade).
+\- **With an opt\-in encrypted local Studio CA (\fBoc\-box web \-\-ssl\-install\-ca\fR):**   Prompts independently on \fB/\:dev/\:tty\fR for your Studio CA passphrase (strictly   separate from the container vault) and signs each ephemeral per\-run leaf   certificate via \fB/\:proc/\:self/\:fd\fR + pipe FD so Studio opens locally in one tab   with **zero browser warnings**. \- **Without a local CA (or over \fB\-\-ssh\fR / \fB\-\-ssh\-host\fR):** Mints a transient   self\-signed certificate with zero prompts and uses an automatic **same\-tab   redirect bounce** (\fBmanager\fR → \fBnative /\:oc\-box/\:studio/\:tls\-bounce\fR \fB303\fR →   \fBmanager\fR) so you click through the two browser certificate prompts in one   single tab without opening a second tab (with a fallback link if   \fBsessionStorage\fR is disabled). Extends the initial one\-use pairing window to   5 minutes. \- Compatible with local \fBoc\-box web \-\-ssl\fR, remote \fBoc\-box web \-\-ssh \-\-ssl\fR,   and one\-command \fBoc\-box web \-\-ssh\-host DEST \-\-ssl\fR (which refuses any plain   \fBhttp:/\:/\:\fR downgrade).
 .PP
 .nf
 .fam C
-# Optional one\-time setup for zero\-warning local HTTPS:
+# Optional one\-time setup for zero\-warning local HTTPS (passphrase\-encrypted CA):
 oc\-box web \-\-ssl\-install\-ca
 
 # Local HTTPS Studio (warning\-free if local CA installed, else automatic same\-tab bounce):
@@ -1162,7 +1162,11 @@ oc\-box web \-\-ssh \-\-ssl \-\-project ~/devel/demo
 .fi
 .SS \-\-ssl\-install\-ca
 .PP
-Web host\-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P\-256 root CA under \fB~/\:.local/\:share/\:oc\-box/\:web\-tls/\:studio\-ca/\:\fR (mode \fB0700\fR, excluded from container mounts) and, after explicit typed controlling\-TTY confirmation (\fBTRUST LOCAL CA\fR), installs only the public CA certificate into verified Chromium/Brave (\fB~/\:.pki/\:nssdb\fR) and Firefox user NSS trust stores via system \fBcertutil\fR\&. If \fBcertutil\fR is unavailable, prints the \fBca.pem\fR path for manual browser import.
+Web host\-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P\-256 root CA under \fB~/\:.local/\:share/\:oc\-box/\:web\-tls/\:studio\-ca/\:\fR (mode \fB0700\fR, excluded from container mounts) with:
+.PP
+\- **Critical X.509 \fBnameConstraints\fR** (\fBpermitted;DNS:.localhost\fR and excluded   IPv4/IPv6 ranges) and 1\-year validity, so browsers cryptographically refuse   any certificate signed by this CA for public internet domains or IP addresses. \- **Passphrase\-encrypted PKCS#8 private key (\fBca\-key.pem\fR):** Key generation is   piped directly from \fBopenssl genpkey\fR into \fBopenssl pkcs8 \-topk8 \-v2   aes\-256\-cbc \-scrypt\fR via a kernel pipe using a dedicated Studio CA passphrase   prompted on \fB/\:dev/\:tty\fR (strictly independent from \fBcredentials/\:vault.json\fR; no   plaintext CA private key is ever written to disk, and no \fBcryptography\fR   package is required).
+.PP
+After explicit typed controlling\-TTY confirmation (\fBTRUST LOCAL CA\fR), installs only the public CA certificate into verified Chromium/Brave/Chrome (including Flatpak) and Firefox user NSS trust stores via system \fBcertutil\fR (with post\-approval TOCTOU and \fBpkcs11.txt\fR checks). If \fBcertutil\fR is unavailable, prints the \fBca.pem\fR path for manual browser import.
 .PP
 .nf
 .fam C

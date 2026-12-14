@@ -1,10 +1,12 @@
-"""Transient per-run TLS contexts and opt-in local Studio CA for 'oc-box web --ssl'.
+"""Transient per-run TLS contexts and opt-in encrypted local Studio CA for 'oc-box web --ssl'.
 
 Stdlib-only: invokes system 'openssl' to mint ephemeral ECDSA P-256 leaf
 certificates covering both Studio loopback origins for a single invocation,
-either signed by an opt-in verified local Studio CA (zero browser warnings) or
-self-signed (automatic same-tab browser bounce). All temporary leaf files live
-in a private 0700 directory and are unlinked immediately before serving begins.
+either signed by an opt-in passphrase-encrypted, .localhost-constrained local
+Studio CA (zero browser warnings) or self-signed (automatic same-tab browser
+bounce). All temporary leaf files live in a private 0700 directory and are
+unlinked immediately before serving begins. No plaintext CA private key is
+ever written to disk.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -24,9 +26,11 @@ import tempfile
 
 if __package__:
     from . import paths as box_paths
+    from . import secret_prompt
     from . import web_local_origins
 else:
     import paths as box_paths
+    import secret_prompt
     import web_local_origins
 
 
@@ -37,11 +41,19 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 _CA_CERT_NAME = "ca.pem"
 _CA_KEY_NAME = "ca-key.pem"
-_CA_RECORD_NAME = ".studio-ca-v1"
+_CA_RECORD_NAME = ".studio-ca-v2"
+_LEGACY_CA_RECORD_NAME = ".studio-ca-v1"
 _CA_FILES = frozenset((_CA_CERT_NAME, _CA_KEY_NAME, _CA_RECORD_NAME))
 _CERT_LIMIT = 96 * 1024
 _KEY_LIMIT = 32 * 1024
 _NSS_REQUIRED = frozenset(("cert9.db", "key4.db", "pkcs11.txt"))
+_ENCRYPTED_KEY_HEADER = b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+_CA_DAYS = "365"
+_CA_NAME_CONSTRAINTS = (
+    "critical,permitted;DNS:.localhost,"
+    "excluded;IP:0.0.0.0/0.0.0.0,"
+    "excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0"
+)
 
 
 class WebSSLError(RuntimeError):
@@ -102,6 +114,48 @@ def _validate_hosts(manager_host, native_host):
             "Studio manager and native hostnames do not share one session label."
         )
     return manager_host, native_host
+
+
+def _wipe_bytes(buf):
+    for idx in range(len(buf)):
+        buf[idx] = 0
+
+
+def _encode_passphrase(raw):
+    if type(raw) is not str or not raw or any(ch in raw for ch in ("\0", "\r", "\n")):
+        raise WebSSLError(
+            "Studio CA passphrase must be non-empty single-line text without control characters."
+        )
+    encoded = bytearray(raw.encode("utf-8"))
+    if len(encoded) > secret_prompt.MAX_PASSPHRASE_BYTES:
+        _wipe_bytes(encoded)
+        raise WebSSLError("Studio CA passphrase exceeds the 1024-byte maximum length.")
+    return encoded
+
+
+@contextmanager
+def _passphrase_pipe(passphrase_buf):
+    """Provide an anonymous read-only pipe FD carrying passphrase + newline for openssl."""
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(r_fd, False)
+    os.set_inheritable(w_fd, False)
+    payload = bytearray(passphrase_buf)
+    payload.append(10)  # '\n' line terminator expected by openssl -passin/-passout fd:
+    try:
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                count = os.write(w_fd, view[written:])
+                if count <= 0:
+                    raise OSError("short pipe write")
+                written += count
+        finally:
+            _wipe_bytes(payload)
+            os.close(w_fd)
+        yield r_fd
+    finally:
+        os.close(r_fd)
 
 
 def _temp_parent_dir():
@@ -234,111 +288,111 @@ def _ca_nickname(cert_bytes):
     return "oc-box Studio Local CA " + hashlib.sha256(cert_bytes).hexdigest()[:16]
 
 
-def _no_password():
-    raise ValueError
+def _verify_ca_constraints(openssl_bin, cert_fd):
+    """Require critical X.509 Name Constraints limiting the CA strictly to .localhost."""
+    os.lseek(cert_fd, 0, os.SEEK_SET)
+    try:
+        res = subprocess.run(
+            [
+                openssl_bin,
+                "x509",
+                "-in",
+                f"/proc/self/fd/{cert_fd}",
+                "-noout",
+                "-ext",
+                "nameConstraints",
+            ],
+            cwd="/",
+            env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(cert_fd,),
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise WebSSLError(
+            "Could not inspect local Studio CA Name Constraints."
+        ) from None
+    out = res.stdout.decode("utf-8", errors="replace") if res.stdout else ""
+    if (
+        res.returncode != 0
+        or "X509v3 Name Constraints: critical" not in out
+        or "DNS:.localhost" not in out
+    ):
+        raise WebSSLError(
+            "Local Studio CA certificate lacks critical .localhost Name Constraints; "
+            "run 'oc-box web --ssl-remove-ca' and re-run 'oc-box web --ssl-install-ca'."
+        )
 
 
-def _verify_ca_pair_fds(cert_fd, key_fd):
+def _verify_encrypted_ca_pair_fds(cert_fd, key_fd, passphrase_str):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         ctx.load_cert_chain(
             certfile=f"/proc/self/fd/{cert_fd}",
             keyfile=f"/proc/self/fd/{key_fd}",
-            password=_no_password,
+            password=lambda: passphrase_str,
         )
     except (OSError, ssl.SSLError, ValueError):
         raise WebSSLError(
-            "Local Studio CA certificate and private key failed verification."
+            "Could not unlock the local Studio CA private key; check the Studio CA passphrase."
         ) from None
 
 
 @contextmanager
-def _open_verified_local_ca(ca_dir=None):
-    """Yield (cert_fd, key_fd, cert_bytes) for a verified private local CA, or None."""
+def _open_verified_local_ca(openssl_bin, *, ca_dir=None):
+    """Yield (cert_fd, key_fd, cert_bytes) for a verified encrypted local Studio CA, or None."""
     target = Path(ca_dir) if ca_dir is not None else studio_ca_dir()
     with ExitStack() as stack:
         try:
             dir_fd = stack.enter_context(_open_dir(target, private_leaf=True))
         except FileNotFoundError:
-            dir_fd = None
-        if dir_fd is not None:
-            cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
-            try:
-                with os.scandir(cursor) as entries:
-                    names = {entry.name for entry in entries}
-            finally:
-                os.close(cursor)
-            if names != _CA_FILES:
-                raise WebSSLError(
-                    "Local Studio CA directory has incomplete or unrecognized state; "
-                    "run 'oc-box web --ssl-remove-ca' and re-run 'oc-box web --ssl-install-ca'."
-                )
-            try:
-                cert_fd, cert_bytes = _open_and_read_owner_file(
-                    dir_fd, _CA_CERT_NAME, _CERT_LIMIT
-                )
-                stack.callback(os.close, cert_fd)
-                key_fd, key_bytes = _open_and_read_owner_file(
-                    dir_fd, _CA_KEY_NAME, _KEY_LIMIT
-                )
-                stack.callback(os.close, key_fd)
-                rec_fd, rec_bytes = _open_and_read_owner_file(
-                    dir_fd, _CA_RECORD_NAME, 256
-                )
-                os.close(rec_fd)
-            except OSError:
-                raise WebSSLError(
-                    "Could not read local Studio CA files; verify permissions or run 'oc-box web --ssl-remove-ca'."
-                ) from None
-            if rec_bytes != _ca_provenance(cert_bytes, key_bytes):
-                raise WebSSLError(
-                    "Local Studio CA provenance check failed; run 'oc-box web --ssl-remove-ca' to reset."
-                )
-            _verify_ca_pair_fds(cert_fd, key_fd)
-            yield cert_fd, key_fd, cert_bytes
-            return
-
-        # Optional read-only fallback: reuse an existing verified mkcert CA from
-        # 'oc-box web tls setup localhost' if the user already created one.
-        if ca_dir is not None:
             yield None
             return
-        legacy_root = box_paths.web_tls_home() / "localhost"
+        cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
         try:
-            legacy_fd = stack.enter_context(_open_dir(legacy_root, private_leaf=True))
-            legacy_ca_fd = stack.enter_context(
-                _open_dir(legacy_root / "ca", private_leaf=True)
+            with os.scandir(cursor) as entries:
+                names = {entry.name for entry in entries}
+        finally:
+            os.close(cursor)
+        if _LEGACY_CA_RECORD_NAME in names and _CA_RECORD_NAME not in names:
+            raise WebSSLError(
+                "Legacy unencrypted local Studio CA found; run 'oc-box web --ssl-remove-ca' "
+                "and re-run 'oc-box web --ssl-install-ca' to create an encrypted, .localhost-constrained CA."
             )
-        except (FileNotFoundError, WebSSLError, OSError):
-            yield None
-            return
+        if names != _CA_FILES:
+            raise WebSSLError(
+                "Local Studio CA directory has incomplete or unrecognized state; "
+                "run 'oc-box web --ssl-remove-ca' and re-run 'oc-box web --ssl-install-ca'."
+            )
         try:
-            rec_fd, rec_bytes = _open_and_read_owner_file(
-                legacy_fd, ".generated-v1", 4 * 65
-            )
-            os.close(rec_fd)
             cert_fd, cert_bytes = _open_and_read_owner_file(
-                legacy_ca_fd, "rootCA.pem", _CERT_LIMIT
+                dir_fd, _CA_CERT_NAME, _CERT_LIMIT
             )
             stack.callback(os.close, cert_fd)
             key_fd, key_bytes = _open_and_read_owner_file(
-                legacy_ca_fd, "rootCA-key.pem", _KEY_LIMIT
+                dir_fd, _CA_KEY_NAME, _KEY_LIMIT
             )
             stack.callback(os.close, key_fd)
-            rec_lines = rec_bytes.splitlines()
-            if (
-                len(rec_lines) != 4
-                or rec_lines[2]
-                != hashlib.sha256(cert_bytes).hexdigest().encode("ascii")
-                or rec_lines[3] != hashlib.sha256(key_bytes).hexdigest().encode("ascii")
-            ):
-                yield None
-                return
-            _verify_ca_pair_fds(cert_fd, key_fd)
-        except (OSError, WebSSLError):
-            yield None
-            return
+            rec_fd, rec_bytes = _open_and_read_owner_file(dir_fd, _CA_RECORD_NAME, 256)
+            os.close(rec_fd)
+        except OSError:
+            raise WebSSLError(
+                "Could not read local Studio CA files; verify permissions or run 'oc-box web --ssl-remove-ca'."
+            ) from None
+        if not key_bytes.lstrip().startswith(_ENCRYPTED_KEY_HEADER):
+            raise WebSSLError(
+                "Local Studio CA private key is not an encrypted PKCS#8 key; "
+                "run 'oc-box web --ssl-remove-ca' and re-run 'oc-box web --ssl-install-ca'."
+            )
+        if rec_bytes != _ca_provenance(cert_bytes, key_bytes):
+            raise WebSSLError(
+                "Local Studio CA provenance check failed; run 'oc-box web --ssl-remove-ca' to reset."
+            )
+        _verify_ca_constraints(openssl_bin, cert_fd)
         yield cert_fd, key_fd, cert_bytes
 
 
@@ -379,13 +433,14 @@ def _build_server_context(cert_path, key_path, hostname):
     return context
 
 
-def _run_openssl(args, *, pass_fds=(), error_message):
+def _run_openssl(args, *, pass_fds=(), input_bytes=None, error_message):
     try:
         result = subprocess.run(
             args,
             cwd="/",
             env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
-            stdin=subprocess.DEVNULL,
+            input=input_bytes,
+            stdin=(subprocess.DEVNULL if input_bytes is None else None),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             umask=0o077,
@@ -453,7 +508,13 @@ def _mint_self_signed(openssl_bin, root, manager_host, native_host):
 
 
 def _mint_ca_signed(
-    openssl_bin, root, manager_host, native_host, ca_cert_fd, ca_key_fd
+    openssl_bin,
+    root,
+    manager_host,
+    native_host,
+    ca_cert_fd,
+    ca_key_fd,
+    passphrase_buf,
 ):
     csr_cnf = root / "leaf.cnf"
     ext_cnf = root / "ext.cnf"
@@ -501,30 +562,36 @@ def _mint_ca_signed(
     os.lseek(ca_cert_fd, 0, os.SEEK_SET)
     os.lseek(ca_key_fd, 0, os.SEEK_SET)
     serial = "0x" + secrets.token_hex(16)
-    _run_openssl(
-        [
-            openssl_bin,
-            "x509",
-            "-req",
-            "-in",
-            str(csr_path),
-            "-CA",
-            f"/proc/self/fd/{ca_cert_fd}",
-            "-CAkey",
-            f"/proc/self/fd/{ca_key_fd}",
-            "-set_serial",
-            serial,
-            "-days",
-            "1",
-            "-sha256",
-            "-extfile",
-            str(ext_cnf),
-            "-out",
-            str(cert_path),
-        ],
-        pass_fds=(ca_cert_fd, ca_key_fd),
-        error_message="Could not sign the ephemeral Studio TLS certificate with the local CA.",
-    )
+    with _passphrase_pipe(passphrase_buf) as pw_fd:
+        _run_openssl(
+            [
+                openssl_bin,
+                "x509",
+                "-req",
+                "-in",
+                str(csr_path),
+                "-CA",
+                f"/proc/self/fd/{ca_cert_fd}",
+                "-CAkey",
+                f"/proc/self/fd/{ca_key_fd}",
+                "-passin",
+                f"fd:{pw_fd}",
+                "-set_serial",
+                serial,
+                "-days",
+                "1",
+                "-sha256",
+                "-extfile",
+                str(ext_cnf),
+                "-out",
+                str(cert_path),
+            ],
+            pass_fds=(ca_cert_fd, ca_key_fd, pw_fd),
+            error_message=(
+                "Could not unlock or sign with the local Studio CA private key; "
+                "check the Studio CA passphrase."
+            ),
+        )
     os.lseek(ca_cert_fd, 0, os.SEEK_SET)
     _run_openssl(
         [
@@ -544,13 +611,33 @@ def _mint_ca_signed(
     return cert_path, key_path
 
 
-def create_studio_tls(manager_host, native_host, *, allow_local_ca=True, ca_dir=None):
+def _prompt_ca_unlock(passphrase_reader=None):
+    try:
+        if passphrase_reader is not None:
+            raw = passphrase_reader("Studio CA passphrase: ")
+        else:
+            raw = secret_prompt.read_secret("Studio CA passphrase: ")
+    except (OSError, ValueError, EOFError, KeyboardInterrupt):
+        raise WebSSLError(
+            "Studio CA passphrase prompt was cancelled or no controlling TTY is available."
+        ) from None
+    return _encode_passphrase(raw)
+
+
+def create_studio_tls(
+    manager_host,
+    native_host,
+    *,
+    allow_local_ca=True,
+    ca_dir=None,
+    passphrase_reader=None,
+):
     """Mint one ephemeral ECDSA P-256 leaf cert and return StudioTLSBundle.
 
-    When ``allow_local_ca`` is True and a verified private local CA exists,
-    signs the ephemeral leaf cert with that CA (``ca_signed=True``) without
-    copying the CA private key to temporary storage. Otherwise mints a fresh
-    transient self-signed certificate (``ca_signed=False``).
+    When ``allow_local_ca`` is True and a verified encrypted local Studio CA
+    exists, prompts independently for the Studio CA passphrase on /dev/tty and
+    signs the ephemeral leaf cert via /proc/self/fd + pipe FD (never writing a
+    plaintext CA key to disk). Otherwise mints a transient self-signed cert.
     """
     manager_host, native_host = _validate_hosts(manager_host, native_host)
     openssl_bin = require_openssl()
@@ -574,17 +661,24 @@ def create_studio_tls(manager_host, native_host, *, allow_local_ca=True, ca_dir=
         root = Path(tmp)
         ca_signed = False
         if allow_local_ca:
-            with _open_verified_local_ca(ca_dir=ca_dir) as verified_ca:
+            with _open_verified_local_ca(openssl_bin, ca_dir=ca_dir) as verified_ca:
                 if verified_ca is not None:
                     ca_cert_fd, ca_key_fd, _ = verified_ca
-                    cert_path, key_path = _mint_ca_signed(
-                        openssl_bin,
-                        root,
-                        manager_host,
-                        native_host,
-                        ca_cert_fd,
-                        ca_key_fd,
+                    passphrase_buf = _prompt_ca_unlock(
+                        passphrase_reader=passphrase_reader
                     )
+                    try:
+                        cert_path, key_path = _mint_ca_signed(
+                            openssl_bin,
+                            root,
+                            manager_host,
+                            native_host,
+                            ca_cert_fd,
+                            ca_key_fd,
+                            passphrase_buf,
+                        )
+                    finally:
+                        _wipe_bytes(passphrase_buf)
                     ca_signed = True
                 else:
                     cert_path, key_path = _mint_self_signed(
@@ -769,8 +863,10 @@ def _approve_tty_trust():
             os.write(
                 fd,
                 b"Trusting the local oc-box Studio CA lets host browsers accept oc-box Studio HTTPS\n"
-                b"certificates without warnings. This modifies your user browser NSS trust stores.\n"
-                b"Never share the CA private key (~/.local/share/oc-box/web-tls/studio-ca/ca-key.pem).\n"
+                b"certificates for *.localhost without warnings (critical Name Constraints block\n"
+                b"all non-.localhost domains and IP addresses). The CA private key is stored\n"
+                b"passphrase-encrypted (PKCS#8 Scrypt+AES-256) and never written in plaintext.\n"
+                b"This modifies your user browser NSS trust stores. Never share ca-key.pem.\n"
                 b"Type TRUST LOCAL CA to continue: ",
             )
             return os.read(fd, 128) in (b"TRUST LOCAL CA\n", b"TRUST LOCAL CA\r\n")
@@ -780,8 +876,28 @@ def _approve_tty_trust():
         return False
 
 
-def _generate_studio_ca(openssl_bin, dir_fd, ca_path):
-    """Create ca.pem, ca-key.pem, and .studio-ca-v1 inside a locked 0700 dir."""
+def _prompt_new_ca_passphrase(passphrase_reader=None):
+    try:
+        minimum = secret_prompt.passphrase_minimum("studio_ca")
+        raw = secret_prompt.new_passphrase(
+            "Studio CA", minimum, reader=passphrase_reader
+        )
+    except (OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
+        if isinstance(exc, ValueError):
+            raise WebSSLError(str(exc)) from None
+        raise WebSSLError(
+            "Studio CA passphrase creation was cancelled or no controlling TTY is available."
+        ) from None
+    return raw, _encode_passphrase(raw)
+
+
+def _generate_studio_ca(openssl_bin, dir_fd, passphrase_str, passphrase_buf):
+    """Create .localhost-constrained ca.pem, encrypted PKCS#8 ca-key.pem, and .studio-ca-v2.
+
+    The raw CA private key is generated in memory and piped directly into
+    'openssl pkcs8 -topk8 -v2 aes-256-cbc -scrypt' so no plaintext CA private
+    key is ever written to disk.
+    """
     tag = secrets.token_hex(4)
     ca_cnf_text = (
         "[req]\n"
@@ -796,6 +912,7 @@ def _generate_studio_ca(openssl_bin, dir_fd, ca_path):
         "basicConstraints = critical,CA:TRUE,pathlen:0\n"
         "keyUsage = critical,keyCertSign,cRLSign\n"
         "subjectKeyIdentifier = hash\n"
+        f"nameConstraints = {_CA_NAME_CONSTRAINTS}\n"
     )
     with tempfile.TemporaryDirectory(
         prefix=".ca-stage-", dir=f"/proc/self/fd/{dir_fd}"
@@ -807,39 +924,119 @@ def _generate_studio_ca(openssl_bin, dir_fd, ca_path):
         cert_path = stage / _CA_CERT_NAME
         rec_path = stage / _CA_RECORD_NAME
         _write_private_file(cnf_path, ca_cnf_text.encode("ascii"))
-        _run_openssl(
-            [
-                openssl_bin,
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-sha256",
-                "-days",
-                "3650",
-                "-config",
-                str(cnf_path),
-                "-keyout",
-                str(key_path),
-                "-out",
-                str(cert_path),
-            ],
-            pass_fds=(dir_fd,),
-            error_message="Could not generate the local Studio CA certificate with openssl.",
-        )
+
+        # Pipe raw EC key directly from 'openssl genpkey' into 'openssl pkcs8'
+        # through a kernel pipe so no plaintext CA private key ever touches
+        # disk or Python heap memory.
+        r_key, w_key = os.pipe()
+        os.set_inheritable(r_key, False)
+        os.set_inheritable(w_key, False)
+        gen_proc = None
+        enc_proc = None
+        try:
+            with _passphrase_pipe(passphrase_buf) as pw_fd:
+                gen_proc = subprocess.Popen(
+                    [
+                        openssl_bin,
+                        "genpkey",
+                        "-algorithm",
+                        "EC",
+                        "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1",
+                    ],
+                    cwd="/",
+                    env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
+                    stdin=subprocess.DEVNULL,
+                    stdout=w_key,
+                    stderr=subprocess.DEVNULL,
+                    umask=0o077,
+                )
+                os.close(w_key)
+                w_key = -1
+                enc_proc = subprocess.Popen(
+                    [
+                        openssl_bin,
+                        "pkcs8",
+                        "-topk8",
+                        "-v2",
+                        "aes-256-cbc",
+                        "-scrypt",
+                        "-passout",
+                        f"fd:{pw_fd}",
+                        "-out",
+                        str(key_path),
+                    ],
+                    cwd="/",
+                    env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
+                    stdin=r_key,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    umask=0o077,
+                    pass_fds=(dir_fd, pw_fd),
+                )
+                os.close(r_key)
+                r_key = -1
+                enc_rc = enc_proc.wait(timeout=30)
+                gen_rc = gen_proc.wait(timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            raise WebSSLError(
+                "Could not generate and encrypt the local Studio CA private key with openssl."
+            ) from None
+        finally:
+            if w_key >= 0:
+                os.close(w_key)
+            if r_key >= 0:
+                os.close(r_key)
+            for proc in (gen_proc, enc_proc):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.SubprocessError:
+                        pass
+        if gen_rc != 0 or enc_rc != 0:
+            raise WebSSLError(
+                "Could not generate and encrypt the local Studio CA private key with openssl."
+            )
+
+        with _passphrase_pipe(passphrase_buf) as pw_fd:
+            _run_openssl(
+                [
+                    openssl_bin,
+                    "req",
+                    "-x509",
+                    "-new",
+                    "-key",
+                    str(key_path),
+                    "-passin",
+                    f"fd:{pw_fd}",
+                    "-sha256",
+                    "-days",
+                    _CA_DAYS,
+                    "-config",
+                    str(cnf_path),
+                    "-out",
+                    str(cert_path),
+                ],
+                pass_fds=(dir_fd, pw_fd),
+                error_message="Could not generate the local Studio CA certificate with openssl.",
+            )
+
         os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
         cert_bytes = cert_path.read_bytes()
         key_bytes = key_path.read_bytes()
+        if not key_bytes.lstrip().startswith(_ENCRYPTED_KEY_HEADER):
+            raise WebSSLError(
+                "Generated Studio CA key was not encrypted as PKCS#8; refusing to store it."
+            )
         _write_private_file(rec_path, _ca_provenance(cert_bytes, key_bytes))
         with (
             open(cert_path, "rb") as c_h,
             open(key_path, "rb") as k_h,
         ):
-            _verify_ca_pair_fds(c_h.fileno(), k_h.fileno())
+            _verify_ca_constraints(openssl_bin, c_h.fileno())
+            _verify_encrypted_ca_pair_fds(c_h.fileno(), k_h.fileno(), passphrase_str)
         os.unlink(cnf_path)
         stage_dir_fd = os.open(stage.name, _DIR_FLAGS, dir_fd=dir_fd)
         try:
@@ -855,14 +1052,16 @@ def install_local_ca(
     ca_dir=None,
     install_trust=True,
     approve=None,
+    passphrase_reader=None,
     nss_roots=None,
     certutil_bin=None,
 ):
-    """Create (or reuse) the private local Studio CA and optionally install NSS trust.
+    """Create (or reuse) the encrypted local Studio CA and optionally install NSS trust.
 
     When ``install_trust`` is True, requires explicit typed approval on /dev/tty
     (or an injected ``approve`` callable returning True) before touching any
-    browser NSS database.
+    browser NSS database. When creating a new CA, prompts twice for a dedicated
+    Studio CA passphrase (strictly separate from the container vault).
     """
     _require_host_user(allow_root=not install_trust)
     openssl_bin = require_openssl()
@@ -883,6 +1082,18 @@ def install_local_ca(
                 raise WebSSLError(
                     "Local Studio CA browser trust approval was not given; nothing was modified."
                 )
+            # Re-verify NSS DBs immediately after interactive approval before
+            # creating CA material or invoking certutil.
+            for nss_path, nss_fd, expected_ids in nss_dbs:
+                _validate_nss_pkcs11(nss_path, nss_fd)
+                current_ids = (
+                    _verify_sqlite_file(nss_fd, "cert9.db"),
+                    _verify_sqlite_file(nss_fd, "key4.db"),
+                )
+                if current_ids != expected_ids:
+                    raise WebSSLError(
+                        "Browser NSS database changed after approval; refusing trust update."
+                    )
 
         try:
             dir_fd = stack.enter_context(
@@ -908,13 +1119,27 @@ def install_local_ca(
 
         created = False
         if not names:
-            cert_bytes = _generate_studio_ca(openssl_bin, dir_fd, target)
+            passphrase_str, passphrase_buf = _prompt_new_ca_passphrase(
+                passphrase_reader=passphrase_reader
+            )
+            try:
+                cert_bytes = _generate_studio_ca(
+                    openssl_bin, dir_fd, passphrase_str, passphrase_buf
+                )
+            finally:
+                _wipe_bytes(passphrase_buf)
+                passphrase_str = ""
             created = True
         elif names == _CA_FILES:
-            with _open_verified_local_ca(ca_dir=target) as verified:
+            with _open_verified_local_ca(openssl_bin, ca_dir=target) as verified:
                 if verified is None:
                     raise WebSSLError("Could not verify existing local Studio CA.")
                 _, _, cert_bytes = verified
+        elif _LEGACY_CA_RECORD_NAME in names:
+            raise WebSSLError(
+                "Legacy unencrypted local Studio CA found; run 'oc-box web --ssl-remove-ca' "
+                "and re-run 'oc-box web --ssl-install-ca'."
+            )
         else:
             raise WebSSLError(
                 "Local Studio CA directory has unrecognized state; run 'oc-box web --ssl-remove-ca' first."
@@ -1054,7 +1279,12 @@ def remove_local_ca(*, ca_dir=None, nss_roots=None, certutil_bin=None):
                 except (OSError, subprocess.SubprocessError):
                     pass
 
-        for name in (_CA_KEY_NAME, _CA_CERT_NAME, _CA_RECORD_NAME):
+        for name in (
+            _CA_KEY_NAME,
+            _CA_CERT_NAME,
+            _CA_RECORD_NAME,
+            _LEGACY_CA_RECORD_NAME,
+        ):
             try:
                 os.unlink(name, dir_fd=dir_fd)
             except FileNotFoundError:

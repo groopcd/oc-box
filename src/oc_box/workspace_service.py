@@ -3883,9 +3883,9 @@ def web_parser():
         "--ssl-install-ca",
         action="store_true",
         help=(
-            "host-only one-time setup: create a private local Studio CA and (after typed "
-            "confirmation) trust it in user browser NSS databases so 'oc-box web --ssl' opens "
-            "with zero browser warnings"
+            "host-only one-time setup: create a passphrase-encrypted (PKCS#8 Scrypt+AES-256), "
+            ".localhost-constrained local Studio CA (1-year validity) and (after typed confirmation) "
+            "trust it in user browser NSS databases so 'oc-box web --ssl' opens with zero warnings"
         ),
     )
     ssl_ca_group.add_argument(

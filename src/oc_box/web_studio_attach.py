@@ -2410,7 +2410,9 @@ def run_live_studio(
                     import web_ssl
                 try:
                     tls_bundle = web_ssl.create_studio_tls(
-                        pair.manager.hostname, pair.native.hostname
+                        pair.manager.hostname,
+                        pair.native.hostname,
+                        allow_local_ca=(not ssh_mode),
                     )
                 except web_ssl.WebSSLError as exc:
                     raise AttachedStudioError(str(exc)) from None
