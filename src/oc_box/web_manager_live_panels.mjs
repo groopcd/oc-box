@@ -211,6 +211,7 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       card.classList.add("is-custom-size");
       const start = { x: ev.clientX, y: ev.clientY, w: r.width, h: r.height };
       const onMove = me => {
+        if (!(me.buttons & 1)) { onUp(); return; }
         const maxW = Math.max(220, deck.clientWidth || 1200);
         const nextW = Math.min(maxW, Math.max(200, Math.round(start.w + (me.clientX - start.x))));
         card.style.width = `${nextW}px`;
@@ -223,10 +224,12 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
         win?.removeEventListener("pointermove", onMove);
         win?.removeEventListener("pointerup", onUp);
         win?.removeEventListener("pointercancel", onUp);
+        win?.removeEventListener("blur", onUp);
       };
       win?.addEventListener("pointermove", onMove);
       win?.addEventListener("pointerup", onUp);
       win?.addEventListener("pointercancel", onUp);
+      win?.addEventListener("blur", onUp);
     });
     resizer.addEventListener("dblclick", ev => {
       if (!ev.isTrusted) return;
@@ -910,13 +913,7 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
   heading.textContent = "SESSION SIDEBAR";
   const runPill = document.createElement("span");
   runPill.className = "studio-sidebar-state";
-  const refBtn = document.createElement("button");
-  refBtn.type = "button";
-  refBtn.className = "studio-sidebar-refresh";
-  refBtn.textContent = "↻";
-  refBtn.title = "Refresh session sidebar";
-  refBtn.setAttribute("aria-label", "Refresh session sidebar");
-  head.append(heading, runPill, refBtn);
+  head.append(heading, runPill);
 
   const body = document.createElement("div");
   body.className = "studio-sidebar-body";
@@ -933,6 +930,7 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     const startY = ev.clientY;
     const startH = sidebar.getBoundingClientRect().height;
     const onMove = me => {
+      if (!(me.buttons & 1)) { onUp(); return; }
       const maxH = Math.max(120, Math.round(rail.clientHeight * 0.65));
       const nextH = Math.min(maxH, Math.max(90, Math.round(startH - (me.clientY - startY))));
       rail.style.setProperty("--studio-sidebar-h", `${nextH}px`);
@@ -941,19 +939,23 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
       win?.removeEventListener("pointermove", onMove);
       win?.removeEventListener("pointerup", onUp);
       win?.removeEventListener("pointercancel", onUp);
+      win?.removeEventListener("blur", onUp);
     };
     win?.addEventListener("pointermove", onMove);
     win?.addEventListener("pointerup", onUp);
     win?.addEventListener("pointercancel", onUp);
+    win?.addEventListener("blur", onUp);
   });
   hsplit.addEventListener("dblclick", ev => {
     if (ev.isTrusted) rail.style.removeProperty("--studio-sidebar-h");
   });
 
+  const openState = new Map();
   function sectionDetails(titleText, badgeText, openByDefault = false) {
     const det = document.createElement("details");
     det.className = "studio-sb-group";
-    det.open = openByDefault;
+    det.open = openState.has(titleText) ? openState.get(titleText) : openByDefault;
+    det.addEventListener("toggle", () => openState.set(titleText, det.open));
     const sum = document.createElement("summary");
     sum.textContent = titleText;
     if (badgeText) {
@@ -971,15 +973,19 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     runPill.classList.toggle("is-running", Boolean(data.running));
 
     const nodes = [];
-    // 1. Context (tokens, model, cost)
+    // 1. Context (live context window usage + model + cost)
+    const ctx = data.context || {};
     const tok = data.tokens || {};
-    const ctxDet = sectionDetails("Context", `${fmtTokens(tok.total || 0)} tok`, true);
+    const ctxBadge = ctx.limit > 0
+      ? `${fmtTokens(ctx.used || 0)} (${ctx.percent ?? 0}%)`
+      : `${fmtTokens(ctx.used || tok.total || 0)} tok`;
+    const ctxDet = sectionDetails("Context", ctxBadge, true);
     const kv = document.createElement("dl");
     kv.className = "studio-kv studio-sb-kv";
     const rows = [
+      ...(ctx.limit > 0 ? [["Window", `${fmtTokens(ctx.used || 0)} / ${fmtTokens(ctx.limit)}`]] : []),
       ...(data.model ? [["Model", data.model]] : []),
       ["Input / Out", `${fmtTokens(tok.input || 0)} / ${fmtTokens(tok.output || 0)}`],
-      ...((tok.cache_read || tok.cache_write) ? [["Cache R/W", `${fmtTokens(tok.cache_read || 0)} / ${fmtTokens(tok.cache_write || 0)}`]] : []),
       ...(tok.reasoning ? [["Reasoning", fmtTokens(tok.reasoning)]] : []),
       ["Cost", `$${Number(data.cost || 0).toFixed(4)}`],
     ];
@@ -991,7 +997,7 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     ctxDet.append(kv);
     nodes.push(ctxDet);
 
-    // 2. Todos
+    // 2. Todos (always show open when present)
     const todos = Array.isArray(data.todos) ? data.todos : [];
     if (todos.length > 0) {
       const done = todos.filter(t => t.status === "completed").length;
@@ -1036,44 +1042,60 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
       nodes.push(diffDet);
     }
 
-    // 4. Subagents / child sessions
-    const children = Array.isArray(data.children) ? data.children : [];
-    if (children.length > 0) {
-      const chDet = sectionDetails("Subagents", String(children.length), false);
+    // 4. Jobs & Subagents (live from /api/experimental/job?sessionID=...)
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (jobs.length > 0) {
+      const runningCount = jobs.filter(j => j.running).length;
+      const badge = runningCount > 0 ? `${runningCount} running` : String(jobs.length);
+      const jDet = sectionDetails("Jobs & Subagents", badge, runningCount > 0);
       const ul = document.createElement("ul");
       ul.className = "studio-sb-list";
-      for (const c of children) {
+      for (const j of jobs) {
         const li = document.createElement("li");
-        li.textContent = `${c.running ? "● " : "○ "}${c.title}`;
-        li.title = c.id;
+        li.className = j.running ? "is-on" : "is-off";
+        li.textContent = `${j.running ? "●" : "○"} [${j.kind}] ${j.title}`;
+        li.title = `${j.id} (${j.status})`;
         ul.append(li);
       }
-      chDet.append(ul);
-      nodes.push(chDet);
+      jDet.append(ul);
+      nodes.push(jDet);
     }
 
-    // 5. MCP & Plugins
+    // 5. MCP servers (separate from Plugins, matching terminal OpenCode!)
     const mcps = Array.isArray(data.mcp) ? data.mcp : [];
-    const plugins = Array.isArray(data.plugins) ? data.plugins : [];
-    if (mcps.length > 0 || plugins.length > 0) {
-      const mpDet = sectionDetails("MCP & Plugins", String(mcps.length + plugins.length), false);
+    if (mcps.length > 0) {
+      const connCount = mcps.filter(m => m.status === "connected").length;
+      const mcpBadge = connCount === mcps.length ? String(connCount) : `${connCount}/${mcps.length}`;
+      const mDet = sectionDetails("MCP", mcpBadge, connCount > 0);
       const ul = document.createElement("ul");
       ul.className = "studio-sb-list";
       for (const m of mcps) {
         const li = document.createElement("li");
-        li.textContent = `MCP · ${m.name} (${m.status})`;
+        li.className = m.status === "connected" ? "is-on" : "is-off";
+        li.textContent = `${m.status === "connected" ? "●" : "○"} ${m.name} · ${m.status}`;
         ul.append(li);
       }
-      for (const p of plugins) {
-        const li = document.createElement("li");
-        li.textContent = `Plugin · ${p.id} (${p.status})`;
-        ul.append(li);
-      }
-      mpDet.append(ul);
-      nodes.push(mpDet);
+      mDet.append(ul);
+      nodes.push(mDet);
     }
 
-    // 6. oc-box Features
+    // 6. Plugins (separate collapsed section)
+    const plugins = Array.isArray(data.plugins) ? data.plugins : [];
+    if (plugins.length > 0) {
+      const pDet = sectionDetails("Plugins", String(plugins.length), false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const p of plugins) {
+        const li = document.createElement("li");
+        li.className = p.status === "active" ? "is-on" : "is-off";
+        li.textContent = `${p.status === "active" ? "●" : "○"} ${p.id}`;
+        ul.append(li);
+      }
+      pDet.append(ul);
+      nodes.push(pDet);
+    }
+
+    // 7. oc-box Features
     const feats = Array.isArray(data.features) ? data.features : [];
     if (feats.length > 0) {
       const onCount = feats.filter(f => f.enabled).length;
@@ -1093,19 +1115,34 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     body.replaceChildren(...nodes);
   }
 
-  async function refresh() {
-    if (!alive()) return;
-    refBtn.disabled = true;
+  let sbTimer = null;
+  async function refresh({ wait = false } = {}) {
+    if (!alive() || document.hidden || rail.hidden) return;
     try {
-      const data = await runLive(10, "", { wait: true });
+      const data = await runLive(10, "", { wait });
       if (data && alive()) renderSidebar(data);
-    } catch {
-      if (alive()) body.textContent = "Session sidebar unavailable.";
-    } finally {
-      refBtn.disabled = false;
-    }
+    } catch { /* retry on next tick */ }
   }
 
-  refBtn.addEventListener("click", ev => { if (ev.isTrusted) void refresh(); });
-  return Object.freeze({ refresh });
+  function scheduleSidebar(delayMs = 3500) {
+    if (sbTimer !== null) clearTimeout(sbTimer);
+    sbTimer = null;
+    if (!alive() || document.hidden) return;
+    sbTimer = setTimeout(async () => {
+      sbTimer = null;
+      await refresh({ wait: false });
+      if (alive() && !document.hidden) scheduleSidebar(3500);
+    }, delayMs);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && sbTimer !== null) {
+      clearTimeout(sbTimer);
+      sbTimer = null;
+    } else if (!document.hidden && alive()) {
+      scheduleSidebar(300);
+    }
+  });
+  scheduleSidebar(1200);
+  return Object.freeze({ refresh: () => refresh({ wait: true }) });
 }

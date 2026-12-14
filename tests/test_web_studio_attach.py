@@ -639,9 +639,25 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                                 {"file": "src/app.py", "additions": 14, "deletions": 2}
                             ]
                         }
-                    if path.startswith("/api/session?parentID=ses_sb1"):
-                        return {"data": [{"id": "ses_child1", "title": "Explorer"}]}
-                    if path.startswith("/api/session/ses_sb1/message"):
+                    if path == "/api/experimental/session/ses_sb1/context/usage":
+                        return {
+                            "data": {
+                                "estimatedTotal": 42000,
+                                "window": {"measured": 42000, "limit": 200000},
+                            }
+                        }
+                    if path == "/api/experimental/job?sessionID=ses_sb1":
+                        return {
+                            "data": [
+                                {
+                                    "id": "job_1",
+                                    "kind": "subagent",
+                                    "title": "Explorer",
+                                    "status": "running",
+                                }
+                            ]
+                        }
+                    if path == "/api/session/ses_sb1/context":
                         return {
                             "data": [
                                 {
@@ -652,18 +668,22 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                                     },
                                     "content": [
                                         {
-                                            "tool": "todowrite",
-                                            "input": {
-                                                "todos": [
-                                                    {
-                                                        "content": "Step one",
-                                                        "status": "completed",
-                                                    },
-                                                    {
-                                                        "content": "Step two",
-                                                        "status": "in_progress",
-                                                    },
-                                                ]
+                                            "type": "tool",
+                                            "name": "todowrite",
+                                            "state": {
+                                                "status": "completed",
+                                                "input": {
+                                                    "todos": [
+                                                        {
+                                                            "content": "Step one",
+                                                            "status": "completed",
+                                                        },
+                                                        {
+                                                            "content": "Step two",
+                                                            "status": "in_progress",
+                                                        },
+                                                    ]
+                                                },
                                             },
                                         }
                                     ],
@@ -671,7 +691,23 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                             ]
                         }
                     if path.startswith("/api/mcp"):
-                        return {"data": {"exa": {"status": "connected"}}}
+                        return {
+                            "data": [
+                                {"name": "exa", "status": {"status": "connected"}},
+                                {
+                                    "name": "duckduckgo",
+                                    "status": {"status": "connected"},
+                                },
+                                {
+                                    "name": "brave-search",
+                                    "status": {"status": "connected"},
+                                },
+                                {
+                                    "name": "disabled-one",
+                                    "status": {"status": "disabled"},
+                                },
+                            ]
+                        }
                     if path.startswith("/api/plugin"):
                         return {
                             "data": [
@@ -684,11 +720,21 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 sb = fake.live_session_sidebar("ses_sb1")
                 self.assertTrue(sb["running"])
                 self.assertEqual(sb["model"], "copilot/gemini-4")
-                self.assertEqual(sb["tokens"]["total"], 2100)
+                self.assertEqual(sb["context"]["used"], 42000)
+                self.assertEqual(sb["context"]["limit"], 200000)
+                self.assertEqual(sb["context"]["percent"], 21.0)
                 self.assertEqual(len(sb["todos"]), 2)
                 self.assertEqual(sb["diff"][0]["file"], "src/app.py")
-                self.assertEqual(sb["children"][0]["id"], "ses_child1")
-                self.assertEqual(sb["mcp"][0]["name"], "exa")
+                self.assertEqual(sb["jobs"][0]["id"], "job_1")
+                self.assertTrue(sb["jobs"][0]["running"])
+                self.assertEqual(
+                    [(m["name"], m["status"]) for m in sb["mcp"][:3]],
+                    [
+                        ("brave-search", "connected"),
+                        ("duckduckgo", "connected"),
+                        ("exa", "connected"),
+                    ],
+                )
                 self.assertEqual(sb["plugins"][0]["id"], "oc-box.ui-state")
                 self.assertTrue(len(sb["features"]) >= 5)
 

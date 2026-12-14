@@ -517,13 +517,66 @@ class AttachedStudioOwner:
         )
         q = "?location%5Bdirectory%5D=" + quote(self.workdir, safe="")
         detail = {}
+        usage = {}
         active_map = {}
         diff_rows = []
-        child_rows = []
+        job_rows = []
         mcp_rows = []
         plugin_rows = []
         todos = []
         model_label = ""
+
+        def extract_from_messages(msgs):
+            nonlocal model_label
+            for msg in msgs:
+                if not isinstance(msg, dict):
+                    continue
+                if not model_label and msg.get("type") == "assistant":
+                    mdl = msg.get("model")
+                    if isinstance(mdl, dict):
+                        pid = str(mdl.get("providerID") or "")
+                        mid = str(mdl.get("modelID") or "")
+                        if mid:
+                            model_label = f"{pid}/{mid}" if pid else mid
+                if not todos:
+                    parts = (
+                        msg.get("content")
+                        if isinstance(msg.get("content"), list)
+                        else []
+                    )
+                    for part in reversed(parts):
+                        if not isinstance(part, dict):
+                            continue
+                        tool_name = str(part.get("name") or part.get("tool") or "")
+                        if tool_name == "todowrite":
+                            state = (
+                                part.get("state")
+                                if isinstance(part.get("state"), dict)
+                                else {}
+                            )
+                            inp = (
+                                state.get("input")
+                                if isinstance(state.get("input"), dict)
+                                else part.get("input")
+                            )
+                            if isinstance(inp, dict) and isinstance(
+                                inp.get("todos"), list
+                            ):
+                                for t in inp["todos"][:30]:
+                                    if isinstance(t, dict) and isinstance(
+                                        t.get("content"), str
+                                    ):
+                                        todos.append(
+                                            {
+                                                "content": t["content"][:180],
+                                                "status": str(
+                                                    t.get("status") or "pending"
+                                                )[:24],
+                                            }
+                                        )
+                                break
+                if model_label and todos:
+                    break
 
         try:
             act = self.api_request("GET", "/api/session/active")
@@ -539,6 +592,16 @@ class AttachedStudioOwner:
                 )
                 if isinstance(raw_det, dict):
                     detail = raw_det
+            except Exception:
+                pass
+            try:
+                raw_usage = self.api_request(
+                    "GET", f"/api/experimental/session/{sid}/context/usage"
+                )
+                if isinstance(raw_usage, dict) and isinstance(
+                    raw_usage.get("data"), dict
+                ):
+                    usage = raw_usage["data"]
             except Exception:
                 pass
             try:
@@ -565,94 +628,80 @@ class AttachedStudioOwner:
             except Exception:
                 pass
             try:
-                raw_ch = self.api_request(
-                    "GET", f"/api/session?parentID={sid}&limit=20"
+                raw_jobs = self.api_request(
+                    "GET", f"/api/experimental/job?sessionID={sid}"
                 )
                 items = (
-                    raw_ch.get("data", [])
-                    if isinstance(raw_ch, dict)
-                    else raw_ch
-                    if isinstance(raw_ch, list)
+                    raw_jobs.get("data", [])
+                    if isinstance(raw_jobs, dict)
+                    else raw_jobs
+                    if isinstance(raw_jobs, list)
                     else []
                 )
-                for ch in items[:20]:
-                    if (
-                        isinstance(ch, dict)
-                        and isinstance(ch.get("id"), str)
-                        and valid_session(ch["id"])
-                    ):
-                        ch_title = str(ch.get("title") or ch["id"])[:120]
-                        child_rows.append(
-                            {
-                                "id": ch["id"],
-                                "title": ch_title,
-                                "running": ch["id"] in active_map,
-                            }
-                        )
+                running_j = [
+                    j
+                    for j in items
+                    if isinstance(j, dict) and j.get("status") == "running"
+                ]
+                other_j = [
+                    j
+                    for j in reversed(items)
+                    if isinstance(j, dict) and j.get("status") != "running"
+                ]
+                for j in (running_j + other_j)[:12]:
+                    jid = str(j.get("id") or "")
+                    jkind = str(j.get("kind") or "job")
+                    jtitle = str(
+                        j.get("title") or j.get("description") or j.get("agent") or jid
+                    )[:120]
+                    jstatus = str(j.get("status") or "unknown")[:24]
+                    job_rows.append(
+                        {
+                            "id": jid[:80],
+                            "kind": jkind[:24],
+                            "title": jtitle,
+                            "status": jstatus,
+                            "running": jstatus == "running",
+                        }
+                    )
             except Exception:
                 pass
             try:
-                raw_msgs = self.api_request(
-                    "GET", f"/api/session/{sid}/message?limit=30&order=desc"
-                )
-                msgs = (
-                    raw_msgs.get("data", [])
-                    if isinstance(raw_msgs, dict)
-                    else raw_msgs
-                    if isinstance(raw_msgs, list)
+                raw_ctx = self.api_request("GET", f"/api/session/{sid}/context")
+                ctx_msgs = (
+                    raw_ctx.get("data", [])
+                    if isinstance(raw_ctx, dict)
+                    else raw_ctx
+                    if isinstance(raw_ctx, list)
                     else []
                 )
-                for msg in msgs:
-                    if not isinstance(msg, dict):
-                        continue
-                    if not model_label and msg.get("type") == "assistant":
-                        mdl = msg.get("model")
-                        if isinstance(mdl, dict):
-                            pid = str(mdl.get("providerID") or "")
-                            mid = str(mdl.get("modelID") or "")
-                            if mid:
-                                model_label = f"{pid}/{mid}" if pid else mid
-                    if not todos:
-                        parts = (
-                            msg.get("content")
-                            if isinstance(msg.get("content"), list)
-                            else []
-                        )
-                        for part in reversed(parts):
-                            if not isinstance(part, dict):
-                                continue
-                            tool_name = str(part.get("tool") or part.get("name") or "")
-                            if tool_name == "todowrite":
-                                inp = part.get("input") or (
-                                    part.get("state") or {}
-                                ).get("input")
-                                if isinstance(inp, dict) and isinstance(
-                                    inp.get("todos"), list
-                                ):
-                                    for t in inp["todos"][:25]:
-                                        if isinstance(t, dict) and isinstance(
-                                            t.get("content"), str
-                                        ):
-                                            todos.append(
-                                                {
-                                                    "content": t["content"][:180],
-                                                    "status": str(
-                                                        t.get("status") or "pending"
-                                                    )[:24],
-                                                }
-                                            )
-                                    break
-                    if model_label and todos:
-                        break
+                extract_from_messages(reversed(ctx_msgs))
             except Exception:
                 pass
+            if not todos or not model_label:
+                try:
+                    raw_msgs = self.api_request(
+                        "GET", f"/api/session/{sid}/message?limit=100&order=desc"
+                    )
+                    msgs = (
+                        raw_msgs.get("data", [])
+                        if isinstance(raw_msgs, dict)
+                        else raw_msgs
+                        if isinstance(raw_msgs, list)
+                        else []
+                    )
+                    extract_from_messages(msgs)
+                except Exception:
+                    pass
 
         try:
             raw_mcp = self.api_request("GET", "/api/mcp" + q)
             data = raw_mcp.get("data") if isinstance(raw_mcp, dict) else raw_mcp
             if isinstance(data, dict):
                 for name, info in list(data.items())[:25]:
-                    st = info.get("status") if isinstance(info, dict) else str(info)
+                    st = info.get("status") if isinstance(info, dict) else info
+                    if isinstance(st, dict):
+                        st = st.get("status") or st.get("type")
                     mcp_rows.append(
                         {"name": str(name)[:80], "status": str(st or "unknown")[:32]}
                     )
@@ -660,13 +709,22 @@ class AttachedStudioOwner:
                 for info in data[:25]:
                     if isinstance(info, dict):
                         name = str(info.get("name") or info.get("id") or "")
-                        st = str(
-                            info.get("status")
-                            or (info.get("state") or {}).get("status")
-                            or "unknown"
-                        )
+                        raw_st = info.get("status")
+                        if isinstance(raw_st, dict):
+                            st = raw_st.get("status") or raw_st.get("type") or "unknown"
+                        elif isinstance(raw_st, str):
+                            st = raw_st
+                        else:
+                            st = (
+                                (info.get("state") or {}).get("status")
+                                if isinstance(info.get("state"), dict)
+                                else "unknown"
+                            )
                         if name:
-                            mcp_rows.append({"name": name[:80], "status": st[:32]})
+                            mcp_rows.append({"name": name[:80], "status": str(st)[:32]})
+            mcp_rows.sort(
+                key=lambda r: (0 if r["status"] == "connected" else 1, r["name"])
+            )
         except Exception:
             pass
 
@@ -679,7 +737,7 @@ class AttachedStudioOwner:
                 if isinstance(raw_pl, list)
                 else []
             )
-            for pl in items[:25]:
+            for pl in items[:30]:
                 if isinstance(pl, dict) and pl.get("id"):
                     st = (
                         (pl.get("state") or {}).get("status")
@@ -718,6 +776,9 @@ class AttachedStudioOwner:
         t_reas = int(tok.get("reasoning") or 0)
         t_cr = int(cache.get("read") or 0)
         t_cw = int(cache.get("write") or 0)
+        win = usage.get("window") if isinstance(usage.get("window"), dict) else {}
+        win_measured = int(win.get("measured") or usage.get("estimatedTotal") or 0)
+        win_limit = int(win.get("limit") or 0)
         cost = detail.get("cost")
         return {
             "session_id": sid or "",
@@ -727,6 +788,13 @@ class AttachedStudioOwner:
             "cost": float(cost)
             if isinstance(cost, (int, float)) and math.isfinite(cost)
             else 0.0,
+            "context": {
+                "used": win_measured,
+                "limit": win_limit,
+                "percent": round((win_measured / win_limit) * 100.0, 1)
+                if win_limit > 0
+                else None,
+            },
             "tokens": {
                 "input": t_in,
                 "output": t_out,
@@ -737,7 +805,7 @@ class AttachedStudioOwner:
             },
             "todos": todos,
             "diff": diff_rows,
-            "children": child_rows,
+            "jobs": job_rows,
             "mcp": mcp_rows,
             "plugins": plugin_rows,
             "features": features,

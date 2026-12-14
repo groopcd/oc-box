@@ -658,11 +658,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       railHead.className = "studio-rail-head";
       const railHeading = document.createElement("h2");
       railHeading.textContent = "Sessions";
-      const railRefresh = document.createElement("button");
-      railRefresh.type = "button";
-      railRefresh.id = "studio-rail-refresh";
-      railRefresh.textContent = "Refresh";
-      railHead.append(railHeading, railRefresh);
+      const railLive = document.createElement("span");
+      railLive.className = "studio-sidebar-state is-running";
+      railLive.textContent = "● Live";
+      railHead.append(railHeading, railLive);
 
       const search = document.createElement("input");
       search.type = "search";
@@ -711,33 +710,38 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         div.setAttribute("aria-label", label);
         div.title = "Drag or focus and use Left/Right arrows; double-click or Enter to reset";
         div.tabIndex = 0;
-        let dragging = false;
         div.addEventListener("pointerdown", ev => {
           if (!ev.isTrusted || ev.button !== 0) return;
-          dragging = true;
-          div.setPointerCapture?.(ev.pointerId);
           ev.preventDefault();
-        });
-        div.addEventListener("pointermove", ev => {
-          if (!dragging) return;
-          const r = mainEl.getBoundingClientRect();
-          if (kind === "rail") {
-            const px = Math.min(440, Math.max(180, ev.clientX - r.left - 16));
-            mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
-          } else {
-            const pct = Math.min(68, Math.max(22, ((r.right - ev.clientX) / r.width) * 100));
-            mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
-            // Clear stale manual widths on terminal boxes so they track the resized Inspector pane seamlessly.
-            for (const el of document.querySelectorAll(
-              "#studio-terminal > .workspace-manager-card, #studio-terminal .workspace-manager-terminal-dock, #studio-terminal details"
-            )) {
-              if (el.style.width) el.style.width = "";
+          ev.stopPropagation();
+          const win = document.defaultView;
+          const onMove = me => {
+            if (!(me.buttons & 1)) { stopDrag(); return; }
+            const r = mainEl.getBoundingClientRect();
+            if (kind === "rail") {
+              const px = Math.min(440, Math.max(180, me.clientX - r.left - 16));
+              mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
+            } else {
+              const pct = Math.min(68, Math.max(22, ((r.right - me.clientX) / r.width) * 100));
+              mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
+              for (const el of document.querySelectorAll(
+                "#studio-terminal > .workspace-manager-card, #studio-terminal .workspace-manager-terminal-dock, #studio-terminal details"
+              )) {
+                if (el.style.width) el.style.width = "";
+              }
             }
-          }
+          };
+          const stopDrag = () => {
+            win?.removeEventListener("pointermove", onMove);
+            win?.removeEventListener("pointerup", stopDrag);
+            win?.removeEventListener("pointercancel", stopDrag);
+            win?.removeEventListener("blur", stopDrag);
+          };
+          win?.addEventListener("pointermove", onMove);
+          win?.addEventListener("pointerup", stopDrag);
+          win?.addEventListener("pointercancel", stopDrag);
+          win?.addEventListener("blur", stopDrag);
         });
-        const stopDrag = () => { dragging = false; };
-        div.addEventListener("pointerup", stopDrag);
-        div.addEventListener("pointercancel", stopDrag);
         div.addEventListener("dblclick", ev => {
           if (!ev.isTrusted) return;
           mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
@@ -910,11 +914,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         syncSelected();
       };
 
-      refreshRail = async () => {
-        if (!alive() || pending || opening) return;
-        railRefresh.disabled = true;
+      refreshRail = async ({ wait = false } = {}) => {
+        if (!alive() || document.hidden || rail.hidden) return;
         try {
-          const data = await action(5);
+          const data = await runLive(5, "", { wait });
           if (!alive() || !data || typeof data !== "object") return;
           railData = {
             tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
@@ -926,15 +929,31 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           if (railData.workspace) projName.textContent = railData.workspace;
           renderRail();
         } catch {
-          if (alive()) footer.textContent = "Could not load workspace sessions.";
-        } finally {
-          railRefresh.disabled = false;
+          if (alive() && !railData.tuiTabs.length && !railData.history.length) {
+            footer.textContent = "Could not load workspace sessions.";
+          }
         }
       };
-      railRefresh.addEventListener("click", ev => {
-        if (!ev.isTrusted) return;
-        void refreshRail().finally(() => { if (refreshSidebar) void refreshSidebar(); });
-      });
+      let railTimer = null;
+      const scheduleRailPoll = (delayMs = 5000) => {
+        if (railTimer !== null) clearTimeout(railTimer);
+        railTimer = null;
+        if (!alive() || document.hidden) return;
+        railTimer = setTimeout(async () => {
+          railTimer = null;
+          await refreshRail({ wait: false });
+          if (alive() && !document.hidden) scheduleRailPoll(5000);
+        }, delayMs);
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden && railTimer !== null) {
+          clearTimeout(railTimer);
+          railTimer = null;
+        } else if (!document.hidden && alive()) {
+          scheduleRailPoll(500);
+        }
+      }, listenerOptions);
+      scheduleRailPoll(4500);
 
       rail.append(railHead, search, tabBar, list, railNav, footer);
 
@@ -993,7 +1012,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   controls();
   composer?.refresh();
   void load(true).finally(() => {
-    if (refreshRail) void refreshRail().finally(() => { if (refreshSidebar) void refreshSidebar(); });
+    if (refreshRail) void refreshRail({ wait: true }).finally(() => { if (refreshSidebar) void refreshSidebar(); });
   });
   return Object.freeze({
     openSession: switchSession,
@@ -1153,54 +1172,39 @@ async function enroll() {
       if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod);
     }
     const mainEl = document.querySelector("main");
-    if (mainEl && typeof PointerEvent === "function") {
-      let dragKind = null;
+    if (mainEl && mainEl.dataset.studioRail !== "true" && typeof PointerEvent === "function") {
       const gutterAt = x => {
         if (window.innerWidth < 1120) return null;
-        const rail = document.getElementById("studio-sessions-rail");
         const mid = document.getElementById("studio-chat-choice")?.getBoundingClientRect();
         const right = tabs.getBoundingClientRect();
-        if (rail && !rail.hidden && mid) {
-          const rr = rail.getBoundingClientRect();
-          if (rr.width > 0 && x >= rr.right - 5 && x <= mid.left + 5) return "rail";
-        }
         if (mid && right.width > 0 && x >= mid.right - 5 && x <= right.left + 5) return "right";
         return null;
       };
       mainEl.addEventListener("pointermove", ev => {
-        if (dragKind === "rail") {
-          const r = mainEl.getBoundingClientRect();
-          const px = Math.min(440, Math.max(180, ev.clientX - r.left - 18));
-          mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
-        } else if (dragKind === "right") {
-          const r = mainEl.getBoundingClientRect();
-          if (mainEl.dataset.studioRail === "true") {
-            const pct = Math.min(68, Math.max(22, ((r.right - ev.clientX) / r.width) * 100));
-            mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
-          } else {
-            const pct = Math.min(72, Math.max(28, ((ev.clientX - r.left) / r.width) * 100));
-            mainEl.style.setProperty("--studio-left", `${pct.toFixed(1)}%`);
-          }
-        } else {
-          mainEl.style.cursor = gutterAt(ev.clientX) ? "col-resize" : "";
-        }
+        mainEl.style.cursor = gutterAt(ev.clientX) ? "col-resize" : "";
       });
       mainEl.addEventListener("pointerdown", ev => {
-        const hit = gutterAt(ev.clientX);
-        if (!ev.isTrusted || ev.button !== 0 || !hit) return;
-        dragKind = hit;
-        mainEl.setPointerCapture?.(ev.pointerId);
+        if (!ev.isTrusted || ev.button !== 0 || !gutterAt(ev.clientX)) return;
         ev.preventDefault();
+        const onMove = me => {
+          if (!(me.buttons & 1)) { stop(); return; }
+          const r = mainEl.getBoundingClientRect();
+          const pct = Math.min(72, Math.max(28, ((me.clientX - r.left) / r.width) * 100));
+          mainEl.style.setProperty("--studio-left", `${pct.toFixed(1)}%`);
+        };
+        const stop = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", stop);
+          window.removeEventListener("pointercancel", stop);
+          window.removeEventListener("blur", stop);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", stop);
+        window.addEventListener("pointercancel", stop);
+        window.addEventListener("blur", stop);
       });
-      mainEl.addEventListener("pointerup", () => { dragKind = null; mainEl.style.cursor = ""; });
       mainEl.addEventListener("dblclick", ev => {
-        const hit = gutterAt(ev.clientX);
-        if (!ev.isTrusted || !hit) return;
-        if (hit === "rail") mainEl.style.removeProperty("--studio-rail");
-        else {
-          mainEl.style.removeProperty("--studio-right");
-          mainEl.style.removeProperty("--studio-left");
-        }
+        if (ev.isTrusted && gutterAt(ev.clientX)) mainEl.style.removeProperty("--studio-left");
       });
     }
     launch.textContent = autoPanels
