@@ -203,8 +203,23 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     ? "Message queued; transcript updates automatically."
     : "Queueing does not confirm execution or a reply. Use Refresh transcript to check again.";
   let ordinal = 0, pending = null, opening = false, attempted = false;
+  let prioritySend = false;
+  let pendingWaiters = [];
   let lastTranscriptKey = "";
   let chatPollTimer = null;
+
+  function waitForIdle(timeoutMs = 10000) {
+    if (!pending) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(t);
+        pendingWaiters = pendingWaiters.filter(fn => fn !== done);
+        resolve();
+      };
+      const t = setTimeout(done, timeoutMs);
+      pendingWaiters.push(done);
+    });
+  }
   let stockFrame = null, stockMounted = false, stockWindow = null;
   let originalCheck = null;
   let follow = null, viewEpoch = {};
@@ -339,6 +354,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     } finally {
       pending = null;
       controls();
+      if (pendingWaiters.length) {
+        const waiters = pendingWaiters;
+        pendingWaiters = [];
+        for (const wake of waiters) wake();
+      }
     }
   }
 
@@ -347,33 +367,39 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [] }) => {
-    if (liveRail) {
-      for (let i = 0; i < 60 && pending && active() && !opening; i += 1) {
-        await new Promise(r => setTimeout(r, 50));
-      }
-    }
-    if (!active() || pending || opening || sessionID !== root.sessionID ||
-        generation !== root.generation) return "refused";
-    stopFollow();
-    const epoch = viewEpoch;
-    const result = (liveRail && Array.isArray(files) && files.length > 0)
-      ? await action(11, JSON.stringify({ text, files }))
-      : await action(2, text);
-    const code = result?.status;
-    if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
-      throw new TypeError();
-    }
-    if (!liveRail && Object.keys(result).length !== 1) throw new TypeError();
-    if (code === "queued" && active()) {
-      notice.textContent = manual;
+    if (liveRail) prioritySend = true;
+    try {
       if (liveRail) {
-        scheduleChatPoll(650);
-      } else {
-        // A display-side failure cannot change the verified Send receipt.
-        try { followOnce(epoch); } catch { stopFollow(); }
+        const deadline = performance.now() + 10000;
+        while (pending && active() && !opening && performance.now() < deadline) {
+          await waitForIdle(Math.max(50, deadline - performance.now()));
+        }
       }
+      if (!active() || pending || opening || sessionID !== root.sessionID ||
+          generation !== root.generation) return "refused";
+      stopFollow();
+      const epoch = viewEpoch;
+      const result = (liveRail && Array.isArray(files) && files.length > 0)
+        ? await action(11, JSON.stringify({ text, files }))
+        : await action(2, text);
+      const code = result?.status;
+      if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
+        throw new TypeError();
+      }
+      if (!liveRail && Object.keys(result).length !== 1) throw new TypeError();
+      if (code === "queued" && active()) {
+        notice.textContent = manual;
+        if (liveRail) {
+          scheduleChatPoll(650);
+        } else {
+          // A display-side failure cannot change the verified Send receipt.
+          try { followOnce(epoch); } catch { stopFollow(); }
+        }
+      }
+      return liveRail ? result : code;
+    } finally {
+      if (liveRail) prioritySend = false;
     }
-    return liveRail ? result : code;
   };
   const composer = readOnly ? null
     : (liveRail && livePanelsMod?.createLiveComposerView)
@@ -415,7 +441,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function pollLiveTranscript() {
-    if (!liveRail || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (!liveRail || prioritySend || !active() || document.hidden || mount.inert || pending || opening) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
     const sid = root.sessionID;
     try {
@@ -586,13 +612,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let handleLivePanel = null;
 
   async function runLive(kind, text = "", { wait = false } = {}) {
-    if (!alive()) return null;
+    if (!alive() || prioritySend) return null;
     if (wait) {
-      for (let i = 0; i < 50 && (pending || opening) && alive(); i += 1) {
+      for (let i = 0; i < 50 && (pending || opening) && alive() && !prioritySend; i += 1) {
         await new Promise(r => setTimeout(r, 60));
       }
     }
-    if (!alive() || pending || opening) return null;
+    if (!alive() || prioritySend || pending || opening) return null;
     return action(kind, text);
   }
 

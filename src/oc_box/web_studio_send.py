@@ -566,11 +566,6 @@ def _preflight(get, scope, *, live_attached=False):
 
     before = target()
     if live_attached:
-        after = target()
-        if web_studio_conversation._snapshot_scope(
-            after
-        ) != web_studio_conversation._snapshot_scope(before):
-            _refuse()
         return route + "/prompt"
     web_studio_conversation._require_unmoved(get, route + "/message")
     active = web_studio_conversation._data(get("/api/session/active"))

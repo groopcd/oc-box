@@ -444,10 +444,21 @@ def run_browser_smoke(
                     "Shift+Enter must insert a newline without sending"
                 )
                 editor.press("Enter")
-                page.wait_for_function(
-                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("ENTER_SEND_ACK_OK")""",
-                    timeout=30_000,
-                )
+                try:
+                    page.wait_for_function(
+                        """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("ENTER_SEND_ACK_OK")""",
+                        timeout=30_000,
+                    )
+                except Exception as exc:
+                    diag = page.evaluate(
+                        """() => ({
+                          val: document.querySelector("#workspace-studio-composer textarea")?.value,
+                          status: document.querySelector("#workspace-studio-composer .composition-status")?.textContent,
+                          chatNotice: document.getElementById("studio-chat-status")?.textContent,
+                          btnDisabled: document.querySelector("#workspace-studio-composer button.send")?.disabled,
+                        })"""
+                    )
+                    raise AssertionError(f"Enter send timed out: {diag}") from exc
 
                 editor.click()
                 editor.type("BUTTON_SEND_PROBE")
