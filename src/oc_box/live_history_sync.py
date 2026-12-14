@@ -2305,6 +2305,8 @@ class LiveExportWorker:
         version=None,
         status_dir=None,
         db_path=None,
+        gate=contextlib.nullcontext,
+        spawn_options=None,
     ):
         self._endpoint = _validate_endpoint(endpoint)
         self._directory = _validate_directory(directory)
@@ -2345,7 +2347,15 @@ class LiveExportWorker:
         self._worker_timeout = worker_timeout
         self._action_timeout = float(action_timeout)
         self._startup_timeout = float(startup_timeout)
+        if not callable(gate):
+            raise LiveWorkerError("binding")
+        if spawn_options is not None and (
+            not isinstance(spawn_options, dict) or not set(spawn_options) <= {"cwd"}
+        ):
+            raise LiveWorkerError("binding")
         self._abort_event = abort_event
+        self._gate = gate
+        self._spawn_options = dict(spawn_options) if spawn_options is not None else {}
         self._version = (
             version
             if version is not None
@@ -2482,21 +2492,33 @@ class LiveExportWorker:
         cmd, env = self._build_command()
         deadline = time.monotonic() + self._startup_timeout
         try:
-            self._child = subprocess.Popen(
-                cmd,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                start_new_session=True,
-            )
+            with self._gate():
+                self._child = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    start_new_session=True,
+                    **self._spawn_options,
+                )
             if hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD"):
                 self._pidfd = os.pidfd_open(self._child.pid)
             os.set_blocking(self._child.stdin.fileno(), False)
             os.set_blocking(self._child.stdout.fileno(), False)
-        except Exception:
+        except Exception as exc:
             self._failed = True
+            if self._gate is not contextlib.nullcontext:
+                if __package__:
+                    from . import history_recovery
+                else:
+                    import history_recovery
+                if isinstance(
+                    exc,
+                    (history_recovery.RecoveryError, workspace_control.ControlError),
+                ):
+                    raise
             raise LiveWorkerError("startup") from None
 
         init_msg = {
@@ -2514,7 +2536,12 @@ class LiveExportWorker:
         if len(init_payload) > MAX_CONTROL:
             self._failed = True
             raise LiveWorkerError("binding")
-        self._write_all(init_payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            with self._gate():
+                self._write_all(init_payload, min(deadline, time.monotonic() + 5.0))
+        except BaseException:
+            self._failed = True
+            raise
         try:
             greeting = json.loads(
                 self._read_exact(4096, deadline, line=True).decode("utf-8")
@@ -2607,7 +2634,12 @@ class LiveExportWorker:
             raise LiveWorkerError("binding")
 
         deadline = time.monotonic() + eff_timeout + 0.5
-        self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            with self._gate():
+                self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        except BaseException:
+            self._failed = True
+            raise
         try:
             header = json.loads(
                 self._read_exact(MAX_CONTROL, deadline, line=True).decode("utf-8")
@@ -2914,7 +2946,12 @@ class LiveExportWorker:
             raise LiveWorkerError("binding")
 
         deadline = time.monotonic() + eff_timeout + 0.5
-        self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            with self._gate():
+                self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        except BaseException:
+            self._failed = True
+            raise
         try:
             header = json.loads(
                 self._read_exact(MAX_CONTROL, deadline, line=True).decode("utf-8")
@@ -3084,18 +3121,25 @@ def busy_session_trees(sessions, active, jobs):
 
 
 @contextlib.contextmanager
-def host_archive_lock(state_root, *, blocking=True):
+def host_archive_lock(state_root, *, blocking=True, deadline=None):
     """Exclusive flock on ``<state_root>/.host-archive.lock`` without symlink following.
 
     When ``blocking=False``, yields ``True`` if acquired or ``False`` immediately
     if held by another process. When ``blocking=True``, retries on unlink/replace
-    races and yields ``True`` once held.
+    races and yields ``True`` once held (or ``False`` if ``deadline`` expires).
     """
     root = Path(state_root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = root / _LOCK_NAME
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     while True:
+        if deadline is not None and (
+            type(deadline) not in (int, float) or not math.isfinite(deadline)
+        ):
+            raise ValueError("Invalid host archive lock deadline.")
+        if blocking and deadline is not None and time.monotonic() >= deadline:
+            yield False
+            return
         fd = os.open(lock_path, flags, 0o600)
         try:
             info = os.fstat(fd)
@@ -3103,11 +3147,19 @@ def host_archive_lock(state_root, *, blocking=True):
                 raise OSError("Unsafe host archive lock file.")
             if stat.S_IMODE(info.st_mode) & 0o077:
                 os.fchmod(fd, 0o600)
+            use_nonblock = (not blocking) or (deadline is not None)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if use_nonblock else 0))
             except BlockingIOError:
-                yield False
-                return
+                if not blocking:
+                    yield False
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield False
+                    return
+                time.sleep(min(0.05, remaining))
+                continue
             try:
                 current = os.stat(lock_path, follow_symlinks=False)
             except FileNotFoundError:
@@ -3707,13 +3759,18 @@ class LiveBackgroundSync:
 
         import concurrent.futures
 
+        def _abortable_match(*args):
+            if self._stop_event.is_set() or not self._stop_unchanged():
+                return False
+            return bool(matcher(*args))
+
         max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
         verified_keys = {}
         raw_snapshot = None
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="oc-box-bg-seed"
         ) as pool:
-            futures = {key: pool.submit(matcher, *key) for key in archive_jobs}
+            futures = {key: pool.submit(_abortable_match, *key) for key in archive_jobs}
             try:
                 raw_snapshot = worker.db_session_hashes(timeout=30.0)
             except LiveWorkerError as exc:
@@ -3725,11 +3782,22 @@ class LiveBackgroundSync:
             except Exception:
                 raw_snapshot = None
             finally:
-                for key, fut in futures.items():
-                    try:
-                        verified_keys[key] = bool(fut.result())
-                    except Exception:
-                        verified_keys[key] = False
+                stopping = self._stop_event.is_set() or not self._stop_unchanged()
+                usable = (
+                    not stopping
+                    and isinstance(raw_snapshot, dict)
+                    and raw_snapshot.get("ok") is True
+                    and raw_snapshot.get("available") is True
+                )
+                if not usable:
+                    for fut in futures.values():
+                        fut.cancel()
+                else:
+                    for key, fut in futures.items():
+                        try:
+                            verified_keys[key] = bool(fut.result())
+                        except Exception:
+                            verified_keys[key] = False
 
         if self._stop_event.is_set() or not self._stop_unchanged():
             return

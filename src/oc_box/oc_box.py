@@ -29,6 +29,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+_SUBPROCESS_POPEN = subprocess.Popen
+
 # Older auto-updaters can exec this flat script directly, without the
 # installed wrapper's -B. Keep a pinned install immutable in both cases.
 if not __package__ and __name__ == "__main__":
@@ -4809,6 +4811,91 @@ def _db_hash_candidate(state, ident, archives, inventory_by_sid):
     return (host_id, checkpoint, inv_sha, entry, archives / (host_id + ".json"))
 
 
+def _recovery_reader_eligible(data, reader, live, *, audited=False, guarded_purge=None):
+    """True only for a live, non-audited, fenced post-stop Reader matching this workspace."""
+    reader_cls = getattr(history_reader, "Reader", None)
+    fence = history_recovery.FENCE.get()
+    ws_id = data.get("id")
+    container_id = data.get("container")
+    return (
+        isinstance(ws_id, str)
+        and bool(ws_id)
+        and isinstance(container_id, str)
+        and bool(container_id)
+        and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and not audited
+        and guarded_purge is None
+        and runtime_safeguard.current() is None
+        and _QUIET_SYNC_BINDING.get() is None
+        and workspace_service.quiet_history_source() is None
+        and isinstance(reader_cls, type)
+        and isinstance(reader, reader_cls)
+        and getattr(reader, "audited_host", None) is None
+        and not getattr(reader, "audited_startup", False)
+        and getattr(reader, "_runtime_digest", None) is None
+        and isinstance(fence, tuple)
+        and len(fence) == 2
+        and isinstance(fence[1], history_recovery.Source)
+        and fence[1].container_id == container_id
+        and fence[1].runtime_digest is None
+        and isinstance(reader.child, _SUBPROCESS_POPEN)
+        and reader.child.poll() is None
+        and isinstance(getattr(reader, "data", None), dict)
+        and reader.data.get("id") == ws_id
+        and reader.data.get("container") == container_id
+        and reader.data.get("home") == data.get("home")
+        and reader.data.get("opencode_version") == data.get("opencode_version")
+        and isinstance(getattr(reader, "connection", None), dict)
+        and isinstance(live, dict)
+        and live.get("workspace") == ws_id
+        and {k: reader.connection.get(k) for k in ("url", "password")}
+        == {k: live.get(k) for k in ("url", "password")}
+    )
+
+
+def _quiet_sync_source_eligible(
+    data, worker, live, *, audited=False, guarded_purge=None
+):
+    """True only for an exact, verified quiet-source manual sync matching this container."""
+    binding = _QUIET_SYNC_BINDING.get()
+    quiet_source = workspace_service.quiet_history_source()
+    ws_id = data.get("id")
+    container_id = data.get("container")
+    return (
+        isinstance(ws_id, str)
+        and bool(ws_id)
+        and isinstance(container_id, str)
+        and bool(container_id)
+        and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and not audited
+        and guarded_purge is None
+        and runtime_safeguard.current() is None
+        and history_reader.current() is None
+        and history_recovery.FENCE.get() is None
+        and isinstance(binding, _QuietSyncBinding)
+        and binding.start_verified is True
+        and container_id == binding.container
+        and isinstance(quiet_source, workspace_service.HistorySource)
+        and getattr(quiet_source, "exact", False) is True
+        and getattr(quiet_source, "stopped_source", False) is True
+        and workspace_service.LIFECYCLE_LOCK.get() is not None
+        and getattr(quiet_source, "_lifecycle_lock", None)
+        is workspace_service.LIFECYCLE_LOCK.get()
+        and isinstance(getattr(quiet_source, "data", None), dict)
+        and quiet_source.data.get("id") == ws_id
+        and quiet_source.data.get("container") == container_id
+        and quiet_source.data.get("home") == data.get("home")
+        and quiet_source.data.get("opencode_version") == data.get("opencode_version")
+        and isinstance(getattr(quiet_source, "child", None), _SUBPROCESS_POPEN)
+        and quiet_source.child.poll() is None
+        and live is not None
+        and live is getattr(quiet_source, "connection", None)
+        and live.get("workspace") == ws_id
+        and worker is not None
+        and callable(getattr(worker, "db_session_hashes", None))
+    )
+
+
 def _eligible_db_hash(
     data,
     state,
@@ -4821,17 +4908,29 @@ def _eligible_db_hash(
     verified_archives=None,
 ):
     live = workspace_service.live_connection()
+    reader = history_reader.current()
+    worker = _LIVE_EXPORT_WORKER.get()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    ordinary_quit_ok = (
+        reader is None
+        and guarded_purge is None
+        and history_recovery.FENCE.get() is None
+        and runtime_safeguard.current() is None
+        and _QUIET_SYNC_BINDING.get() is None
+        and workspace_service.quiet_history_source() is None
+        and worker is not None
+        and live is not None
+        and live.get("workspace") == data.get("id")
+        and live is _QUIT_EXPORT_CONNECTION.get()
+    )
+    recovery_ok = _recovery_reader_eligible(
+        data, reader, live, audited=False, guarded_purge=guarded_purge
+    )
+    quiet_sync_ok = _quiet_sync_source_eligible(
+        data, worker, live, audited=False, guarded_purge=guarded_purge
+    )
     if (
-        history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
-        or history_recovery.FENCE.get() is not None
-        or runtime_safeguard.current() is not None
-        or _QUIET_SYNC_BINDING.get() is not None
-        or workspace_service.quiet_history_source() is not None
-        or _LIVE_EXPORT_WORKER.get() is None
-        or live is None
-        or live.get("workspace") != data.get("id")
-        or live is not _QUIT_EXPORT_CONNECTION.get()
+        not (ordinary_quit_ok or recovery_ok or quiet_sync_ok)
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
         or ident in force_full
         or not isinstance(db_snapshot, dict)
@@ -5291,10 +5390,21 @@ _DEFAULT_VERIFY_HOST_ARCHIVE = verify_host_archive
 
 
 def _direct_host_archive_eligible(data):
+    reader = history_reader.current()
+    fence = history_recovery.FENCE.get()
+    in_recovery = reader is not None or fence is not None
+    if in_recovery:
+        live = workspace_service.live_connection()
+        if not _recovery_reader_eligible(
+            data,
+            reader,
+            live,
+            audited=getattr(reader, "audited_host", None) is not None,
+            guarded_purge=_GUARDED_PURGE_HISTORY.get(),
+        ):
+            return False
     if (
-        history_reader.current() is not None
-        or history_recovery.FENCE.get() is not None
-        or runtime_safeguard.current() is not None
+        runtime_safeguard.current() is not None
         or _GUARDED_PURGE_HISTORY.get() is not None
         or run is not _DEFAULT_RUN
         or _run_host_archive is not _DEFAULT_RUN_HOST_ARCHIVE
@@ -5310,19 +5420,29 @@ def _direct_host_archive_eligible(data):
 
 
 @contextlib.contextmanager
-def _acquired_host_archive_lock():
+def _acquired_host_archive_lock(*, deadline=None):
     """Acquire the host archive flock, mapping only lock-acquisition OSError."""
     if __package__:
         from . import live_history_sync
     else:
         import live_history_sync
-    cm = live_history_sync.host_archive_lock(state_root(), blocking=True)
+    lock_kwargs = {"blocking": True}
+    if deadline is not None:
+        lock_kwargs["deadline"] = deadline
+    cm = live_history_sync.host_archive_lock(state_root(), **lock_kwargs)
     try:
-        cm.__enter__()
+        acquired = cm.__enter__()
     except OSError:
         raise BoxError(
             "Cannot acquire host archive lock; history sync remains pending."
         ) from None
+    if not acquired:
+        cm.__exit__(None, None, None)
+        if history_recovery.FENCE.get() is not None:
+            raise history_recovery.RecoveryError("deadline")
+        raise BoxError(
+            "Cannot acquire host archive lock; history sync remains pending."
+        )
     try:
         yield
     finally:
@@ -5352,7 +5472,8 @@ def _archive_host_session_direct(
         import host_archive_service
 
     executable = host_command(data)[0]
-    env = private_host_env(path, data)
+    recovery_fenced = history_recovery.FENCE.get() is not None
+    env = None if recovery_fenced else private_host_env(path, data)
     cwd = path.parent / "controller"
     archive_id = archived["info"]["id"]
     direct_limit = host_archive_service.direct_archive_limit()
@@ -5383,7 +5504,45 @@ def _archive_host_session_direct(
     live_active = workspace_service.live_connection() is not None
     expected_version = version if live_active else None
     write_timeout = host_archive_service.scaled_archive_timeout(payload_len)
-    with _acquired_host_archive_lock():
+    deadline = time.monotonic() + write_timeout
+    gate_kwargs = {}
+    captured_gate_exc = [None]
+    lock_deadline = None
+    if recovery_fenced:
+        rem = history_recovery.remaining()
+        if rem is None or rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        deadline = min(deadline, time.monotonic() + float(rem))
+        lock_deadline = deadline
+
+        @contextlib.contextmanager
+        def _capturing_admit():
+            try:
+                with history_recovery.admit():
+                    yield
+            except (
+                history_recovery.RecoveryError,
+                workspace_control.ControlError,
+            ) as exc:
+                if captured_gate_exc[0] is None:
+                    captured_gate_exc[0] = exc
+                raise
+
+        write_completed = [False]
+
+        def _before_readback():
+            write_completed[0] = True
+            return private_host_env(path, data)
+
+        gate_kwargs["gate"] = _capturing_admit
+        gate_kwargs["before_readback"] = _before_readback
+    else:
+        write_completed = [False]
+    with _acquired_host_archive_lock(
+        **({"deadline": lock_deadline} if lock_deadline is not None else {})
+    ):
+        if env is None:
+            env = private_host_env(path, data)
         try:
             if use_dict_fastpath:
                 readback = direct_fn(
@@ -5396,7 +5555,8 @@ def _archive_host_session_direct(
                     replace=replace,
                     expected_version=expected_version,
                     fence_version=version,
-                    deadline=time.monotonic() + write_timeout,
+                    deadline=deadline,
+                    **gate_kwargs,
                 )
             else:
                 readback = direct_fn(
@@ -5408,7 +5568,8 @@ def _archive_host_session_direct(
                     replace=replace,
                     expected_version=expected_version,
                     fence_version=version,
-                    deadline=time.monotonic() + write_timeout,
+                    deadline=deadline,
+                    **gate_kwargs,
                 )
         except host_archive_service.DirectArchiveError as exc:
             if (
@@ -5419,8 +5580,22 @@ def _archive_host_session_direct(
                 return False
             if exc.mutated and not replace and state is not None and ident is not None:
                 state.setdefault("host_sessions", {})[ident] = archive_id
-                with contextlib.suppress(OSError):
-                    atomic_json(session_file(path), state)
+                with contextlib.suppress(
+                    OSError,
+                    history_recovery.RecoveryError,
+                    workspace_control.ControlError,
+                ):
+                    with (
+                        history_recovery.admit()
+                        if recovery_fenced
+                        else contextlib.nullcontext()
+                    ):
+                        atomic_json(session_file(path), state)
+            if recovery_fenced and not exc.history_destination_cleanup_failed:
+                if captured_gate_exc[0] is not None:
+                    raise captured_gate_exc[0] from None
+                if exc.category == "deadline":
+                    raise history_recovery.RecoveryError("deadline") from None
             if exc.category == "child-sessions":
                 error = BoxError(
                     "Host archive has linked child sessions; refusing recursive replacement. "
@@ -5437,6 +5612,26 @@ def _archive_host_session_direct(
             if exc.history_destination_cleanup_failed:
                 error.history_destination_cleanup_failed = True
             raise error from None
+        except BaseException as exc:
+            if (
+                (write_completed[0] or getattr(exc, "mutated", False))
+                and not replace
+                and state is not None
+                and ident is not None
+            ):
+                state.setdefault("host_sessions", {})[ident] = archive_id
+                with contextlib.suppress(
+                    OSError,
+                    history_recovery.RecoveryError,
+                    workspace_control.ControlError,
+                ):
+                    with (
+                        history_recovery.admit()
+                        if recovery_fenced
+                        else contextlib.nullcontext()
+                    ):
+                        atomic_json(session_file(path), state)
+            raise
         finally:
             del payload_bytes
     if report is not None:
@@ -5446,8 +5641,17 @@ def _archive_host_session_direct(
     except BaseException:
         if not replace and state is not None and ident is not None:
             state.setdefault("host_sessions", {})[ident] = archive_id
-            with contextlib.suppress(OSError):
-                atomic_json(session_file(path), state)
+            with contextlib.suppress(
+                OSError,
+                history_recovery.RecoveryError,
+                workspace_control.ControlError,
+            ):
+                with (
+                    history_recovery.admit()
+                    if recovery_fenced
+                    else contextlib.nullcontext()
+                ):
+                    atomic_json(session_file(path), state)
         raise
     return True
 
@@ -5481,7 +5685,7 @@ def _live_export_pass(data):
         and quiet_source.exact
         and binding.start_verified
         and data.get("container") == binding.container
-        and isinstance(quiet_source.child, subprocess.Popen)
+        and isinstance(quiet_source.child, _SUBPROCESS_POPEN)
     )
     if not ordinary_live and not quiet_live:
         yield
@@ -5496,6 +5700,7 @@ def _live_export_pass(data):
         worker = live_history_sync.LiveExportWorker(
             {key: live[key] for key in ("url", "password")},
             container_project(data),
+            data=data,
             command=list(command),
             command_env=command.environment,
             version=data.get("opencode_version"),
@@ -5874,21 +6079,23 @@ def _select_quit_fastpath(
     Hierarchy:
     1. Future native server digest endpoint (capability hook; unused until
        upstream OpenCode ships a verified server-side digest contract).
-    2. Pinned read-only SQLite ``db_session_hashes`` (ordinary clean Quit).
+    2. Pinned read-only SQLite ``db_session_hashes`` (ordinary clean Quit,
+       verified quiet ``oc-box sync``, or non-audited post-stop ``history_recovery``).
     3. Checked HTTP ``export_digests`` (``if_not_match``).
     4. Full serial export.
     """
+    reader = history_reader.current()
     use_digest = (
         opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
         and worker is not None
         and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
         and not audited
-        and history_reader.current() is None
+        and reader is None
         and guarded_purge is None
         and history_recovery.FENCE.get() is None
         and runtime_safeguard.current() is None
     )
-    use_db_hash = (
+    ordinary_db_hash = (
         use_digest
         and not force_full_all
         and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
@@ -5899,8 +6106,27 @@ def _select_quit_fastpath(
         and workspace_service.quiet_history_source() is None
         and callable(getattr(worker, "db_session_hashes", None))
     )
-    if use_db_hash:
+    quiet_sync_db_hash = (
+        use_digest
+        and not force_full_all
+        and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
+        and _quiet_sync_source_eligible(
+            data, worker, live, audited=audited, guarded_purge=guarded_purge
+        )
+    )
+    recovery_db_hash = (
+        not force_full_all
+        and run is _DEFAULT_RUN
+        and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
+        and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
+        and _recovery_reader_eligible(
+            data, reader, live, audited=audited, guarded_purge=guarded_purge
+        )
+    )
+    if ordinary_db_hash or quiet_sync_db_hash:
         return "db-hashes", True, True
+    if recovery_db_hash:
+        return "db-hashes", False, True
     if use_digest:
         return "export-digests", True, False
     return "full", False, False
@@ -6195,6 +6421,75 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     from . import live_history_sync
                 else:
                     import live_history_sync
+                if worker is None:
+                    reader = history_reader.current()
+                    if not _recovery_reader_eligible(
+                        data, reader, live, audited=audited, guarded_purge=guarded_purge
+                    ):
+                        return None
+                    rem = float(reader.remaining())
+                    if rem <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    reader_timeout = min(60.0, rem)
+                    call_deadline = time.monotonic() + reader_timeout
+                    cmd = reader.command(
+                        [
+                            "python3",
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            live_history_sync.WORKER_SCRIPT,
+                        ]
+                    )
+                    reader_worker = live_history_sync.LiveExportWorker(
+                        {key: live[key] for key in ("url", "password")},
+                        container_project(data),
+                        data=data,
+                        command=list(cmd),
+                        command_env=cmd.environment,
+                        version=data.get("opencode_version"),
+                        worker_timeout=min(120.0, reader_timeout + 5.0),
+                        action_timeout=reader_timeout,
+                        startup_timeout=min(30.0, reader_timeout),
+                        gate=history_recovery.admit,
+                        spawn_options=getattr(cmd, "engine_spawn_options", None),
+                    )
+                    active_exc = None
+                    try:
+                        reader_worker.start()
+                        left = min(
+                            call_deadline - time.monotonic(), float(reader.remaining())
+                        )
+                        if left <= 0:
+                            raise history_recovery.RecoveryError("deadline")
+                        result = reader_worker.db_session_hashes(timeout=left)
+                        if float(reader.remaining()) <= 0:
+                            raise history_recovery.RecoveryError("deadline")
+                        return result
+                    except live_history_sync.LiveWorkerError:
+                        if float(reader.remaining()) <= 0:
+                            err = history_recovery.RecoveryError("deadline")
+                            active_exc = err
+                            raise err from None
+                        return None
+                    except BaseException as exc:
+                        active_exc = exc
+                        raise
+                    finally:
+                        try:
+                            reader_worker.close()
+                        except live_history_sync.LiveWorkerError as exc:
+                            if exc.history_source_cleanup_failed:
+                                if active_exc is not None:
+                                    with contextlib.suppress(AttributeError, TypeError):
+                                        active_exc.history_source_cleanup_failed = True
+                                else:
+                                    error = BoxError(
+                                        "OpenCode 2.x history worker cleanup could not be verified."
+                                    )
+                                    error.history_source_cleanup_failed = True
+                                    raise error from None
                 for attempt in range(2):
                     try:
                         raw_snapshot = worker.db_session_hashes(timeout=60.0)
@@ -6244,20 +6539,29 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         for key in archive_jobs
                     }
                     db_started = time.monotonic()
-                    raw_snapshot = _call_db_hashes()
+                    try:
+                        raw_snapshot = _call_db_hashes()
+                    except BaseException:
+                        for fut in futures.values():
+                            fut.cancel()
+                        raise
                     db_hash_seconds = time.monotonic() - db_started
                     db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
                         raw_snapshot
                     )
                     arch_finished = arch_started
-                    for key, fut in futures.items():
-                        try:
-                            ok, ended = fut.result()
-                            verified_archive_keys[key] = ok
-                            if ended > arch_finished:
-                                arch_finished = ended
-                        except Exception:
-                            verified_archive_keys[key] = False
+                    if db_snapshot is None and not use_digest_fastpath:
+                        for fut in futures.values():
+                            fut.cancel()
+                    else:
+                        for key, fut in futures.items():
+                            try:
+                                ok, ended = fut.result()
+                                verified_archive_keys[key] = ok
+                                if ended > arch_finished:
+                                    arch_finished = ended
+                            except Exception:
+                                verified_archive_keys[key] = False
                     archive_check_seconds = max(0.0, arch_finished - arch_started)
                     for sid, cand in candidates.items():
                         verified_archives[sid] = bool(
@@ -6315,10 +6619,19 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
 
         prefetched_exports = {}
         if (
-            fastpath_mode == "db-hashes"
+            fastpath_mode in ("db-hashes", "export-digests")
             and worker is not None
             and not getattr(worker, "_local", False)
             and getattr(worker, "_box", None) is not None
+            and live is not None
+            and live.get("workspace") == data.get("id")
+            and guarded_purge is None
+            and not audited
+            and history_reader.current() is None
+            and history_recovery.FENCE.get() is None
+            and _QUIET_SYNC_BINDING.get() is None
+            and workspace_service.quiet_history_source() is None
+            and runtime_safeguard.current() is None
             and run is _DEFAULT_RUN
             and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
             and state.get("sessions")
@@ -6698,11 +7011,18 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
             counts["updated"] += 1
             destination_seconds += time.monotonic() - phase
         if digests_seeded and not audited and guarded_purge is None:
-            atomic_json(session_file(path), state)
+            with (
+                history_recovery.admit()
+                if history_recovery.FENCE.get() is not None
+                else contextlib.nullcontext()
+            ):
+                atomic_json(session_file(path), state)
         if detailed:
-            if source_mode == "private-endpoint":
+            if source_mode in ("private-endpoint", "post-stop-reader"):
                 if not use_db_hash_fastpath:
-                    db_fastpath_field = ", db_fastpath=off"
+                    db_fastpath_field = (
+                        ", db_fastpath=off" if source_mode == "private-endpoint" else ""
+                    )
                 elif db_snapshot is not None:
                     db_fastpath_field = f", db_fastpath={db_fastpath_hits}"
                 elif not state.get("sessions"):

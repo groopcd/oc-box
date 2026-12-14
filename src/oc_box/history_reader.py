@@ -2922,9 +2922,24 @@ class Reader:
                     and args[5] == "history-worker"
                     and args[6] == self.box.CONTAINER_OPENCODE
                 )
+                or (
+                    self.audited_host is None
+                    and not self.audited_startup
+                    and self._runtime_digest is None
+                    and len(args) == 6
+                    and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
+                    and args[5] == self._live_worker_script()
+                )
             ):
                 raise _boxed(self.box, "client-command")
         return self._helper_command("command", args)
+
+    def _live_worker_script(self):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        return live_history_sync.WORKER_SCRIPT
 
     def _container_command(self, arguments):
         # Lease and worker spawns bypass box.run, so build the same engine-bound

@@ -1333,13 +1333,19 @@ MAX_STDIN = 16384
 MAX_JOBS_BODY = 4 * 1024 * 1024
 MAX_CANCEL_BODY = 65536
 MAX_JOBS = 128
+MAX_SESSIONS = 128
 ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,252}")
 
 
-def emit(supported, cancelled):
+def emit(supported, cancelled, interrupted=0):
     sys.stdout.write(
         json.dumps(
-            {"supported": bool(supported), "cancelled": int(cancelled)},
+            {
+                "supported": bool(supported),
+                "cancelled": int(cancelled),
+                "interrupted": int(interrupted),
+            },
             separators=(",", ":"),
         )
         + "\n"
@@ -1485,82 +1491,165 @@ def main():
             close_conn()
             raise
 
+    def request_with_retry(method, path, limit):
+        reused = conn is not None
+        try:
+            return request(method, path, limit)
+        except (
+            http.client.RemoteDisconnected,
+            http.client.CannotSendRequest,
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+        ):
+            if not reused or time.monotonic() >= deadline:
+                raise
+            return request(method, path, limit)
+
     try:
-        try:
-            status, body = request("GET", "/api/experimental/job", MAX_JOBS_BODY)
-        except Exception:
-            emit(False, 0)
-            return
-        if status != 200:
-            emit(False, 0)
-            return
-        try:
-            payload = json.loads(body.decode("utf-8")) if body else None
-        except Exception:
-            emit(False, 0)
-            return
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            emit(False, 0)
-            return
-
-        job_ids = []
-        seen = set()
-        for item in payload["data"]:
-            if len(job_ids) >= MAX_JOBS:
-                break
-            if not isinstance(item, dict):
-                continue
-            if item.get("status") != "running":
-                continue
-            jid = item.get("id")
-            if (
-                not isinstance(jid, str)
-                or jid in (".", "..")
-                or ID_RE.fullmatch(jid) is None
-                or jid in seen
-            ):
-                continue
-            seen.add(jid)
-            job_ids.append(jid)
-
-        cancelled = 0
-        supported = True
-        for jid in job_ids:
-            if time.monotonic() >= deadline:
-                break
-            path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
-            reused = conn is not None
+        # 1. Best-effort capability-checked interrupt of active foreground sessions
+        #    so in-flight turns stop cleanly before cancelling background jobs.
+        interrupted = 0
+        active_supported = False
+        auth_failed = False
+        if time.monotonic() < deadline:
             try:
-                status, _ = request("POST", path, MAX_CANCEL_BODY)
-            except (
-                http.client.RemoteDisconnected,
-                http.client.CannotSendRequest,
-                BrokenPipeError,
-                ConnectionResetError,
-                ConnectionAbortedError,
-            ):
-                if not reused or time.monotonic() >= deadline:
-                    break
-                try:
-                    status, _ = request("POST", path, MAX_CANCEL_BODY)
-                except Exception:
-                    break
+                act_status, act_body = request(
+                    "GET", "/api/session/active", MAX_JOBS_BODY
+                )
             except Exception:
-                break
-            if status in (405, 501):
-                if cancelled == 0:
-                    supported = False
-                break
-            if status == 404:
-                if cancelled == 0:
-                    supported = False
-                    break
-                continue
-            if status in (401, 403):
-                break
-            if status in (200, 204):
-                cancelled += 1
-        emit(supported, cancelled)
+                act_status, act_body = None, b""
+            if act_status in (401, 403):
+                auth_failed = True
+            elif act_status == 200:
+                try:
+                    act_payload = (
+                        json.loads(act_body.decode("utf-8")) if act_body else None
+                    )
+                except Exception:
+                    act_payload = None
+                if isinstance(act_payload, dict) and isinstance(
+                    act_payload.get("data"), dict
+                ):
+                    active_supported = True
+                    session_ids = []
+                    seen_sids = set()
+                    for sid in act_payload["data"]:
+                        if len(session_ids) >= MAX_SESSIONS:
+                            break
+                        if (
+                            not isinstance(sid, str)
+                            or sid in (".", "..")
+                            or SESSION_ID_RE.fullmatch(sid) is None
+                            or sid in seen_sids
+                        ):
+                            continue
+                        seen_sids.add(sid)
+                        session_ids.append(sid)
+                    seen_any_interrupt = False
+                    for sid in session_ids:
+                        if time.monotonic() >= deadline:
+                            break
+                        path = "/api/session/" + quote(sid, safe="") + "/interrupt"
+                        try:
+                            istatus, ibody = request_with_retry(
+                                "POST", path, MAX_CANCEL_BODY
+                            )
+                        except Exception:
+                            break
+                        if istatus in (405, 501):
+                            if not seen_any_interrupt:
+                                active_supported = False
+                            break
+                        if istatus == 404:
+                            if not seen_any_interrupt:
+                                active_supported = False
+                                break
+                            continue
+                        if istatus in (401, 403):
+                            auth_failed = True
+                            break
+                        if istatus in (200, 204):
+                            seen_any_interrupt = True
+                            did_interrupt = True
+                            if istatus == 200 and ibody:
+                                try:
+                                    ireply = json.loads(ibody.decode("utf-8"))
+                                    if (
+                                        isinstance(ireply, dict)
+                                        and ireply.get("interrupted") is False
+                                    ):
+                                        did_interrupt = False
+                                except Exception:
+                                    pass
+                            if did_interrupt:
+                                interrupted += 1
+
+        # 2. Best-effort capability-checked cancellation of running background jobs.
+        cancelled = 0
+        jobs_supported = False
+        if not auth_failed and time.monotonic() < deadline:
+            try:
+                status, body = request_with_retry(
+                    "GET", "/api/experimental/job", MAX_JOBS_BODY
+                )
+            except Exception:
+                status, body = None, b""
+            if status == 200:
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else None
+                except Exception:
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    jobs_supported = True
+                    job_ids = []
+                    seen = set()
+                    for item in payload["data"]:
+                        if len(job_ids) >= MAX_JOBS:
+                            break
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("status") != "running":
+                            continue
+                        jid = item.get("id")
+                        if (
+                            not isinstance(jid, str)
+                            or jid in (".", "..")
+                            or ID_RE.fullmatch(jid) is None
+                            or jid in seen
+                        ):
+                            continue
+                        seen.add(jid)
+                        job_ids.append(jid)
+
+                    for jid in job_ids:
+                        if time.monotonic() >= deadline:
+                            break
+                        path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
+                        try:
+                            status, _ = request_with_retry(
+                                "POST", path, MAX_CANCEL_BODY
+                            )
+                        except Exception:
+                            break
+                        if status in (405, 501):
+                            if cancelled == 0:
+                                jobs_supported = False
+                            break
+                        if status == 404:
+                            if cancelled == 0:
+                                jobs_supported = False
+                                break
+                            continue
+                        if status in (401, 403):
+                            break
+                        if status in (200, 204):
+                            cancelled += 1
+        emit(
+            jobs_supported or active_supported,
+            cancelled if jobs_supported else 0,
+            interrupted if active_supported else 0,
+        )
     finally:
         close_conn()
 
@@ -1689,13 +1778,17 @@ def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
         parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
         if (
             not isinstance(parsed_reply, dict)
-            or set(parsed_reply) != {"supported", "cancelled"}
+            or set(parsed_reply) != {"supported", "cancelled", "interrupted"}
             or type(parsed_reply["supported"]) is not bool
             or type(parsed_reply["cancelled"]) is not int
+            or type(parsed_reply["interrupted"]) is not int
             or not 0 <= parsed_reply["cancelled"] <= 128
+            or not 0 <= parsed_reply["interrupted"] <= 128
         ):
             return 0
-        return parsed_reply["cancelled"] if parsed_reply["supported"] else 0
+        if not parsed_reply["supported"]:
+            return 0
+        return parsed_reply["cancelled"] + parsed_reply["interrupted"]
     except Exception:
         return 0
 

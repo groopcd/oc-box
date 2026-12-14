@@ -944,9 +944,18 @@ def _run_write(
                             cwd_str, cwd_fd, expected_exe_sig, is_elf, host_binary
                         )
                         child.own_socket(port, peer, deadline)
+                        del_header = exchange.header(
+                            "DELETE",
+                            _SESSION.format(target=quoted),
+                            authenticated=True,
+                            close=False,
+                        )
                         category = "request"
                         mutated = True
-                        del_code, _, _ = exchange.delete(_SESSION.format(target=quoted))
+                        exchange.send(del_header)
+                    del_code, _, _ = exchange.receive(
+                        close=False, allow_empty_status=(200, 204)
+                    )
                     if del_code not in (200, 204, 404):
                         raise DirectArchiveError(
                             "request", mutated=mutated, operation=operation
@@ -1013,6 +1022,9 @@ def _run_write(
 
     if isinstance(error, (KeyboardInterrupt, SystemExit)):
         error.history_destination_cleanup_failed = not clean
+        if mutated:
+            with contextlib.suppress(AttributeError, TypeError):
+                error.mutated = True
         raise error from None
     if error is not None or not clean:
         raise DirectArchiveError(
@@ -1196,6 +1208,7 @@ def archive_session_direct(
     gate=contextlib.nullcontext,
     deadline=None,
     max_bytes=None,
+    before_readback=None,
 ):
     """Archive one session via two sequential, positively retired stdio servers.
 
@@ -1206,6 +1219,8 @@ def archive_session_direct(
     ``GET /api/experimental/session/<archive_id>/export`` readback.
     """
     if type(replace) is not bool:
+        raise DirectArchiveError("binding", operation="archive")
+    if before_readback is not None and not callable(before_readback):
         raise DirectArchiveError("binding", operation="archive")
     exec_path, exe_sig, is_elf, host_binary, fenced, cwd_str, deadline = (
         _validate_common(
@@ -1261,6 +1276,8 @@ def archive_session_direct(
             max(limit, body_len) + headroom,
         )
     try:
+        if before_readback is not None:
+            before_readback()
         return _run_readback(
             exec_path,
             exe_sig,
@@ -1276,6 +1293,10 @@ def archive_session_direct(
         )
     except DirectArchiveError as exc:
         exc.mutated = True
+        raise
+    except BaseException as exc:
+        with contextlib.suppress(AttributeError, TypeError):
+            exc.mutated = True
         raise
 
 
