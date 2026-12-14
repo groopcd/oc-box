@@ -3775,6 +3775,7 @@ def web_session(box, data, connection, args):
                 port_hints=getattr(args, "_web_ssh_port_hints", None),
                 ssh_nonce=getattr(args, "_web_ssh_nonce", None),
                 ssl_mode=getattr(args, "web_ssl", False),
+                ssl_ca_mode=getattr(args, "web_ssl_ca_mode", "ephemeral-ca"),
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc
@@ -3872,10 +3873,27 @@ def web_parser():
         "--ssl",
         action="store_true",
         help=(
-            "serve Studio over HTTPS/WSS using a fresh per-run certificate (uses your opt-in "
-            "local Studio CA for warning-free HTTPS if installed via --ssl-install-ca, otherwise "
-            "transient self-signed HTTPS with an automatic same-tab sibling bounce; compatible "
-            "with --ssh and --ssh-host)"
+            "serve Studio over HTTPS/WSS using a fresh per-run certificate (defaults locally to a "
+            "burn-after-signing ephemeral .localhost session CA auto-trusted in Brave/Chromium/Firefox "
+            "and auto-removed on exit with zero password prompts; warns and falls back to same-tab "
+            "self-signed HTTPS if certutil/NSS DBs are missing; compatible with --ssh and --ssh-host)"
+        ),
+    )
+    ssl_mode_group = result.add_mutually_exclusive_group()
+    ssl_mode_group.add_argument(
+        "--ssl-persistent-ca",
+        action="store_true",
+        help=(
+            "with --ssl (local only): sign using the persistent passphrase-encrypted local Studio CA "
+            "installed via --ssl-install-ca instead of the default ephemeral session CA"
+        ),
+    )
+    ssl_mode_group.add_argument(
+        "--ssl-self-signed",
+        action="store_true",
+        help=(
+            "with --ssl: skip browser NSS trust completely and serve a transient self-signed "
+            "certificate with an automatic same-tab sibling bounce"
         ),
     )
     ssl_ca_group = result.add_mutually_exclusive_group()
@@ -3883,17 +3901,17 @@ def web_parser():
         "--ssl-install-ca",
         action="store_true",
         help=(
-            "host-only one-time setup: create a passphrase-encrypted (PKCS#8 Scrypt+AES-256), "
+            "host-only one-time setup: create a persistent passphrase-encrypted (PKCS#8 Scrypt+AES-256), "
             ".localhost-constrained local Studio CA (1-year validity) and (after typed confirmation) "
-            "trust it in user browser NSS databases so 'oc-box web --ssl' opens with zero warnings"
+            "trust it in user browser NSS databases for use with 'oc-box web --ssl --ssl-persistent-ca'"
         ),
     )
     ssl_ca_group.add_argument(
         "--ssl-remove-ca",
         action="store_true",
         help=(
-            "host-only cleanup: remove the local Studio CA from user browser NSS databases "
-            "and delete ~/.local/share/oc-box/web-tls/studio-ca"
+            "host-only cleanup: remove the persistent local Studio CA (and any orphaned session CAs) "
+            "from user browser NSS databases and delete ~/.local/share/oc-box/web-tls/studio-ca"
         ),
     )
     ssh_group = result.add_mutually_exclusive_group()

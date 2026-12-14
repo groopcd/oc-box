@@ -27,7 +27,7 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--ssl] [--ssh | --ssh-host DEST [--remote-oc-box PATH]] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--ssl [--ssl-persistent-ca | --ssl-self-signed]] [--ssh | --ssh-host DEST [--remote-oc-box PATH]] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box web --ssl-install-ca | --ssl-remove-ca
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
@@ -3190,32 +3190,39 @@ browser. Studio still runs until Ctrl-C or workspace stop.
 
 Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf
 certificate generated via system `openssl` and loaded directly into SNI-isolated
-in-memory `ssl.SSLContext` objects (all temporary leaf files are unlinked before
+in-memory `ssl.SSLContext` objects (all temporary key files are unlinked before
 serving begins). Works identically with both host-linked and `--standalone`
 workspaces because Studio HTTPS always terminates on the host loopback.
 
-- **With an opt-in encrypted local Studio CA (`oc-box web --ssl-install-ca`):**
-  Prompts independently on `/dev/tty` for your Studio CA passphrase (strictly
-  separate from the container vault) and signs each ephemeral per-run leaf
-  certificate via `/proc/self/fd` + pipe FD so Studio opens locally in one tab
-  with **zero browser warnings**.
-- **Without a local CA (or over `--ssh` / `--ssh-host`):** Mints a transient
-  self-signed certificate with zero prompts and uses an automatic **same-tab
-  redirect bounce** (`manager` → `native /oc-box/studio/tls-bounce` `303` →
-  `manager`) so you click through the two browser certificate prompts in one
-  single tab without opening a second tab (with a fallback link if
-  `sessionStorage` is disabled). Extends the initial one-use pairing window to
-  5 minutes.
-- Compatible with local `oc-box web --ssl`, remote `oc-box web --ssh --ssl`,
-  and one-command `oc-box web --ssh-host DEST --ssl` (which refuses any plain
-  `http://` downgrade).
+- **Default local mode (burn-after-signing ephemeral session CA):** Mints an
+  ephemeral `.localhost`-constrained ECDSA P-256 root CA (`nameConstraints =
+  critical,permitted;DNS:.localhost,excluded;IP:...`, 1-day validity), signs the
+  single per-run dual-origin leaf certificate, and **immediately destroys the CA
+  private key before serving or touching browser trust**. Imports only the
+  public CA certificate into verified Brave/Chromium (`~/.pki/nssdb`, Flatpak)
+  and Firefox NSS databases via `certutil` under an `flock`-backed session lease
+  (zero password prompts, zero browser warnings in already-open Brave and
+  Firefox), automatically removes it on exit, and sweeps stale entries from any
+  previously killed sessions without disturbing live concurrent Studio sessions.
+- **Explicit warnings & automatic fallback (never silent):** If `openssl` is
+  missing, fails closed with the exact install command for your Linux
+  distribution. If `certutil` or initialized browser NSS databases are missing
+  locally, prints an explicit warning with your distribution's `certutil`
+  install command and falls back to transient self-signed HTTPS with an
+  automatic **same-tab redirect bounce** (`manager` → `native
+  /oc-box/studio/tls-bounce` `303` → `manager`, 5-minute pairing window).
+- **Over `--ssh` / `--ssh-host`:** Uses transient self-signed HTTPS with
+  automatic same-tab bounce (refusing any plain `http://` downgrade).
 
 ```sh
-# Optional one-time setup for zero-warning local HTTPS (passphrase-encrypted CA):
-oc-box web --ssl-install-ca
-
-# Local HTTPS Studio (warning-free if local CA installed, else automatic same-tab bounce):
+# Local HTTPS Studio (default burn-after-signing ephemeral session CA; 0 prompts, 0 warnings):
 oc-box web --project ~/devel/demo --ssl
+
+# Local HTTPS Studio using your persistent encrypted CA (--ssl-install-ca):
+oc-box web --project ~/devel/demo --ssl --ssl-persistent-ca
+
+# Local HTTPS Studio skipping browser NSS completely (transient self-signed + same-tab bounce):
+oc-box web --project ~/devel/demo --ssl --ssl-self-signed
 
 # Remote SSH-forwarded transient HTTPS Studio in one command:
 oc-box web --ssh-host user@devbox --project /work/demo --ssl
@@ -3224,12 +3231,28 @@ oc-box web --ssh-host user@devbox --project /work/demo --ssl
 oc-box web --ssh --ssl --project ~/devel/demo
 ```
 
+### --ssl-persistent-ca
+
+Web only (requires `--ssl`; mutually exclusive with `--ssl-self-signed`; local
+launches only). Signs the ephemeral per-run leaf certificate using the
+persistent passphrase-encrypted `.localhost`-constrained CA previously created
+with `oc-box web --ssl-install-ca` (prompts independently on `/dev/tty` for the
+Studio CA passphrase, strictly separate from `credentials/vault.json`).
+
+### --ssl-self-signed
+
+Web only (requires `--ssl`; mutually exclusive with `--ssl-persistent-ca`).
+Skips browser NSS trust databases completely and serves a transient self-signed
+certificate with an automatic same-tab redirect bounce (`manager` → `native
+/oc-box/studio/tls-bounce` `303` → `manager`).
+
 ### --ssl-install-ca
 
 Web host-only standalone command (cannot be combined with Studio launch or SSH
-options; never starts, unlocks, or mutates workspaces). Creates a private local
-ECDSA P-256 root CA under `~/.local/share/oc-box/web-tls/studio-ca/` (mode
-`0700`, excluded from container mounts) with:
+options; never starts, unlocks, or mutates workspaces). Creates a persistent
+private local ECDSA P-256 root CA under `~/.local/share/oc-box/web-tls/studio-ca/`
+(mode `0700`, excluded from container mounts) for use with
+`oc-box web --ssl --ssl-persistent-ca`:
 
 - **Critical X.509 `nameConstraints`** (`permitted;DNS:.localhost` and excluded
   IPv4/IPv6 ranges) and 1-year validity, so browsers cryptographically refuse
@@ -3245,7 +3268,8 @@ After explicit typed controlling-TTY confirmation (`TRUST LOCAL CA`), installs
 only the public CA certificate into verified Chromium/Brave/Chrome (including
 Flatpak) and Firefox user NSS trust stores via system `certutil` (with
 post-approval TOCTOU and `pkcs11.txt` checks). If `certutil` is unavailable,
-prints the `ca.pem` path for manual browser import.
+warns with your distribution's install command and prints the `ca.pem` path for
+manual browser import.
 
 ```sh
 oc-box web --ssl-install-ca
@@ -3254,9 +3278,10 @@ oc-box web --ssl-install-ca
 ### --ssl-remove-ca
 
 Web host-only standalone command (mutually exclusive with `--ssl-install-ca`;
-cannot be combined with Studio launch or SSH options). Removes the local Studio
-CA entry from verified user Chromium/Brave/Firefox NSS trust stores via system
-`certutil` and deletes `~/.local/share/oc-box/web-tls/studio-ca/`.
+cannot be combined with Studio launch or SSH options). Removes the persistent
+local Studio CA (and any orphaned ephemeral session CA entries) from verified
+user Chromium/Brave/Firefox NSS trust stores via system `certutil` and deletes
+`~/.local/share/oc-box/web-tls/studio-ca/`.
 
 ```sh
 oc-box web --ssl-remove-ca

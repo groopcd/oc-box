@@ -1958,6 +1958,7 @@ def run_live_studio(
     port_hints=None,
     ssh_nonce=None,
     ssl_mode=False,
+    ssl_ca_mode="ephemeral-ca",
 ):
     """Serve Studio directly against a live attached or owned V2 workspace.
 
@@ -2033,17 +2034,20 @@ def run_live_studio(
             if pair is None:
                 raise AttachedStudioError("Could not reserve Studio loopback origins.")
             tls_contexts = None
-            tls_ca_signed = False
+            tls_bundle = None
             if ssl_mode:
                 if __package__:
                     from . import web_ssl
                 else:
                     import web_ssl
+                effective_ssl_mode = "self-signed" if ssh_mode else ssl_ca_mode
                 try:
-                    tls_bundle = web_ssl.create_studio_tls(
-                        pair.manager.hostname,
-                        pair.native.hostname,
-                        allow_local_ca=(not ssh_mode),
+                    tls_bundle = stack.enter_context(
+                        web_ssl.open_studio_tls(
+                            pair.manager.hostname,
+                            pair.native.hostname,
+                            mode=effective_ssl_mode,
+                        )
                     )
                 except web_ssl.WebSSLError as exc:
                     raise AttachedStudioError(str(exc)) from None
@@ -2051,7 +2055,6 @@ def run_live_studio(
                     ports.Role.MANAGER: tls_bundle.manager_ctx,
                     ports.Role.NATIVE: tls_bundle.native_ctx,
                 }
-                tls_ca_signed = tls_bundle.ca_signed
             transport = pairing.OriginalPairTransport(attached, allocation, pair)
             attached._reviewed_gateway = transport
 
@@ -2076,7 +2079,8 @@ def run_live_studio(
                 **({"tls": tls_contexts} if tls_contexts is not None else {}),
                 **(
                     {"tls_bounce": True}
-                    if ssl_mode and (not tls_ca_signed or ssh_mode)
+                    if ssl_mode
+                    and (tls_bundle is None or not tls_bundle.ca_signed or ssh_mode)
                     else {}
                 ),
             )
@@ -2113,16 +2117,32 @@ def run_live_studio(
             try:
                 ssh_header = ""
                 ssh_guide = ""
-                ssl_note = (
-                    (
-                        "HTTPS enabled using your local oc-box Studio CA (no browser warning expected if trusted).\n"
-                        if tls_ca_signed
-                        else "Transient self-signed HTTPS enabled for this run; accept the browser warning "
-                        "twice in the same tab (run 'oc-box web --ssl-install-ca' once for warning-free local HTTPS).\n"
+                ssl_note = ""
+                if ssl_mode and (not ssh_mode or validated_nonce is None):
+                    warning_line = (
+                        f"{tls_bundle.warning}\n"
+                        if tls_bundle is not None and tls_bundle.warning
+                        else ""
                     )
-                    if ssl_mode and (not ssh_mode or validated_nonce is None)
-                    else ""
-                )
+                    if tls_bundle is not None and tls_bundle.mode == "ephemeral-ca":
+                        ssl_note = (
+                            f"{warning_line}"
+                            f"HTTPS enabled with a burn-after-signing ephemeral session CA "
+                            f"(trusted in {tls_bundle.trusted_store_count} browser NSS database(s); "
+                            f"CA private key destroyed, auto-removed on exit).\n"
+                        )
+                    elif tls_bundle is not None and tls_bundle.mode == "persistent-ca":
+                        ssl_note = (
+                            f"{warning_line}"
+                            "HTTPS enabled using your persistent encrypted oc-box Studio CA "
+                            "(no browser warning expected if trusted).\n"
+                        )
+                    else:
+                        ssl_note = (
+                            f"{warning_line}"
+                            "Transient self-signed HTTPS enabled for this run; accept the browser "
+                            "warning twice in the same tab.\n"
+                        )
                 if ssh_mode:
                     mgr_port = pair.manager.address[1]
                     nat_port = pair.native.address[1]

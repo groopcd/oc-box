@@ -724,11 +724,12 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                 pass
 
         test_ca_pw = "StudioCA-Passphrase-2026!"
-        for label, ssh_mode, use_ca in (
-            ("local-ssl-self-signed", False, False),
-            ("local-ssl-ca-signed", False, True),
-            ("manual-ssh-ssl-self-signed", True, False),
-            ("manual-ssh-ssl-ca-signed", True, True),
+        for label, ssh_mode, ca_mode, use_ca in (
+            ("local-ssl-self-signed", False, "self-signed", False),
+            ("local-ssl-persistent-ca", False, "persistent-ca", True),
+            ("local-ssl-ephemeral-fallback-no-certutil", False, "ephemeral-ca", False),
+            ("manual-ssh-ssl-self-signed", True, "ephemeral-ca", False),
+            ("manual-ssh-ssl-with-ca-present", True, "ephemeral-ca", True),
         ):
             with self.subTest(label=label):
                 written = []
@@ -748,14 +749,18 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                     prompt_mock = (
                         Mock(
                             side_effect=AssertionError(
-                                "ssh_mode must never prompt for remote CA passphrase"
+                                "only local persistent-ca mode may prompt for CA passphrase"
                             )
                         )
-                        if ssh_mode or not use_ca
+                        if ssh_mode or ca_mode != "persistent-ca"
                         else Mock(return_value=test_ca_pw)
                     )
                     with (
                         patch.object(web_ssl.secret_prompt, "read_secret", prompt_mock),
+                        patch.object(
+                            web_ssl, "_is_normal_host_user", return_value=True
+                        ),
+                        patch.object(web_ssl, "_find_certutil", return_value=None),
                         patch.object(
                             web_ssl.box_paths, "web_tls_home", return_value=tls_home
                         ),
@@ -792,15 +797,16 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                             no_open=True,
                             ssh_mode=ssh_mode,
                             ssl_mode=True,
+                            ssl_ca_mode=ca_mode,
                         )
                     self.assertEqual((code, handoff), (0, None))
                     self.assertEqual(len(bind_calls), 1)
                     self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
-                    expect_bounce = (not use_ca) or ssh_mode
+                    expect_bounce = (ca_mode != "persistent-ca") or ssh_mode
                     self.assertEqual(
                         bool(bind_calls[0].get("tls_bounce", False)), expect_bounce
                     )
-                    if use_ca and not ssh_mode:
+                    if ca_mode == "persistent-ca" and not ssh_mode:
                         prompt_mock.assert_called_once()
                     else:
                         prompt_mock.assert_not_called()
@@ -819,12 +825,15 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                         self.assertIn("--ssh-host <remote-host> --workspace", text)
                         self.assertIn("--ssl", text)
                         self.assertIn("twice in the same tab", text)
-                    elif use_ca:
-                        self.assertIn("local oc-box Studio CA", text)
+                    elif ca_mode == "persistent-ca":
+                        self.assertIn("persistent encrypted oc-box Studio CA", text)
+                    elif ca_mode == "ephemeral-ca":
+                        self.assertIn("WARNING: 'certutil' was not found", text)
+                        self.assertIn("twice in the same tab", text)
                     else:
                         self.assertIn("self-signed", text)
                         self.assertIn("twice in the same tab", text)
-                        self.assertIn("--ssl-install-ca", text)
+                        self.assertNotIn("WARNING:", text)
 
     def test_ssh_host_with_ssl_accepts_https_and_refuses_http_downgrade(self):
         def write_fake_ssh(path: Path, scheme="https", unsupported_ssl=False):
@@ -1611,6 +1620,10 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 service.parse_web_args(["--ssl-install-ca", "--ssl-remove-ca"])
+            with self.assertRaises(SystemExit):
+                service.parse_web_args(
+                    ["--ssl", "--ssl-persistent-ca", "--ssl-self-signed"]
+                )
 
         env = dict(os.environ)
         env.pop("OC_BOX_CONTAINER", None)
@@ -1618,6 +1631,7 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
             # Disallowed with launch/SSH flags
             for bad_argv in (
                 ["web", "--ssl-install-ca", "--ssl"],
+                ["web", "--ssl-install-ca", "--ssl-persistent-ca"],
                 ["web", "--ssl-install-ca", "--ssh"],
                 ["web", "--ssl-install-ca", "--project", "/tmp"],
                 ["web", "--ssl-remove-ca", "--port", "8443"],
@@ -1627,6 +1641,28 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                         box.BoxError, "standalone host commands"
                     ):
                         box.main(bad_argv)
+
+            # --ssl-persistent-ca and --ssl-self-signed require --ssl; persistent-ca is local-only
+            for flag in ("--ssl-persistent-ca", "--ssl-self-signed"):
+                with self.subTest(requires_ssl=flag):
+                    with self.assertRaisesRegex(
+                        box.BoxError, "apply only with '--ssl'"
+                    ):
+                        box.main(["web", flag])
+            with self.assertRaisesRegex(box.BoxError, "local 'oc-box web --ssl'"):
+                box.main(["web", "--ssl", "--ssl-persistent-ca", "--ssh"])
+            with self.assertRaisesRegex(box.BoxError, "local 'oc-box web --ssl'"):
+                box.main(
+                    [
+                        "web",
+                        "--ssl",
+                        "--ssl-persistent-ca",
+                        "--ssh-host",
+                        "devbox",
+                        "--project",
+                        "/work",
+                    ]
+                )
 
             # Standalone --ssl-install-ca & --ssl-remove-ca do NOT touch workspaces/Podman
             with tempfile.TemporaryDirectory() as tmp:
@@ -1909,7 +1945,377 @@ assert.equal(r3.getFetched().length, 0);
                     self.assertNotIn("Traceback", proc.stderr)
                     if flag == "--ssl-remove-ca" and os.getuid() != 0:
                         self.assertEqual(proc.returncode, 0, proc.stderr)
-                        self.assertIn("No local Studio CA was installed.", proc.stdout)
+                        self.assertIn(
+                            "No persistent local Studio CA was installed.", proc.stdout
+                        )
+
+    def test_distro_aware_missing_tool_install_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os_rel = Path(tmp) / "os-release"
+            cases = [
+                ("ID=fedora\n", ["openssl"], "sudo dnf install openssl"),
+                ("ID=fedora\n", ["certutil"], "sudo dnf install nss-tools"),
+                (
+                    "ID=fedora\n",
+                    ["openssl", "certutil"],
+                    "sudo dnf install openssl nss-tools",
+                ),
+                (
+                    "ID=ubuntu\n",
+                    ["openssl", "certutil"],
+                    "sudo apt update && sudo apt install openssl libnss3-tools",
+                ),
+                (
+                    "ID=debian\n",
+                    ["certutil"],
+                    "sudo apt update && sudo apt install libnss3-tools",
+                ),
+                (
+                    "ID=opensuse-tumbleweed\n",
+                    ["openssl", "certutil"],
+                    "sudo zypper refresh && sudo zypper install openssl mozilla-nss-tools",
+                ),
+                (
+                    "ID=opensuse-leap\n",
+                    ["certutil"],
+                    "sudo zypper refresh && sudo zypper install mozilla-nss-tools",
+                ),
+                (
+                    "ID=arch\n",
+                    ["openssl", "certutil"],
+                    "sudo pacman -S --needed openssl nss",
+                ),
+                (
+                    "ID=alpine\n",
+                    ["openssl", "certutil"],
+                    "sudo apk add openssl nss-tools",
+                ),
+                (
+                    "ID=void\n",
+                    ["openssl", "certutil"],
+                    "sudo xbps-install -S openssl nss",
+                ),
+                # Derivative distros via ID_LIKE
+                (
+                    'ID=linuxmint\nID_LIKE="ubuntu debian"\n',
+                    ["certutil"],
+                    "sudo apt update && sudo apt install libnss3-tools",
+                ),
+                (
+                    'ID=rocky\nID_LIKE="rhel centos fedora"\n',
+                    ["certutil"],
+                    "sudo dnf install nss-tools",
+                ),
+                (
+                    "ID=endeavouros\nID_LIKE=arch\n",
+                    ["certutil"],
+                    "sudo pacman -S --needed nss",
+                ),
+            ]
+            for content, tools, expected_cmd in cases:
+                with self.subTest(content=content.strip(), tools=tools):
+                    os_rel.write_text(content, encoding="utf-8")
+                    self.assertEqual(
+                        web_ssl.install_command_for_tools(tools, os_release=os_rel),
+                        expected_cmd,
+                    )
+                    self.assertIn(
+                        expected_cmd,
+                        web_ssl.missing_tools_hint(tools, os_release=os_rel),
+                    )
+
+            # Malicious or unknown /etc/os-release never becomes shell syntax
+            os_rel.write_text(
+                'ID="$(touch /tmp/pwn)"\nID_LIKE="unknown"\n', encoding="utf-8"
+            )
+            self.assertIsNone(
+                web_ssl.install_command_for_tools(
+                    ["openssl", "certutil"], os_release=os_rel
+                )
+            )
+            fallback = web_ssl.missing_tools_hint(
+                ["openssl", "certutil"], os_release=os_rel
+            )
+            self.assertNotIn("pwn", fallback)
+            self.assertIn("openssl", fallback)
+            self.assertIn("certutil", fallback)
+
+            # require_openssl with also_check_certutil includes both packages when both missing
+            os_rel.write_text("ID=fedora\n", encoding="utf-8")
+            with (
+                patch.object(web_ssl.shutil, "which", return_value=None),
+                self.assertRaisesRegex(
+                    web_ssl.WebSSLError, r"sudo dnf install openssl nss-tools"
+                ),
+            ):
+                web_ssl.require_openssl(also_check_certutil=True, os_release=os_rel)
+
+    def test_ephemeral_session_ca_burn_after_signing_concurrency_and_crash_sweep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            root = Path(tmp)
+            leases_dir = root / "session-ca-leases"
+            tmp_work = root / "eph-tmp"
+            tmp_work.mkdir(mode=0o700)
+
+            brave_nss = root / "brave-nssdb"
+            firefox_nss = root / "firefox-profile"
+            evil_nss = root / "evil-nssdb"
+            for d in (brave_nss, firefox_nss, evil_nss):
+                d.mkdir(mode=0o700)
+                (d / "cert9.db").write_bytes(b"SQLite format 3\0" + b"\0" * 128)
+                (d / "key4.db").write_bytes(b"SQLite format 3\0" + b"\0" * 128)
+                (d / "cert9.db").chmod(0o600)
+                (d / "key4.db").chmod(0o600)
+            (brave_nss / "pkcs11.txt").write_text(
+                "library=\n"
+                "name=NSS Internal PKCS #11 Module\n"
+                f"parameters=configdir='sql:{brave_nss}' certPrefix='' keyPrefix=''\n"
+                "NSS=Flags=internal,critical\n"
+            )
+            (firefox_nss / "pkcs11.txt").write_text(
+                "library=\nname=NSS Internal PKCS #11 Module\nNSS=Flags=internal,critical\n"
+            )
+            (evil_nss / "pkcs11.txt").write_text("library=/tmp/evil.so\nname=Evil\n")
+            for d in (brave_nss, firefox_nss, evil_nss):
+                (d / "pkcs11.txt").chmod(0o600)
+
+            log_file = root / "certutil.jsonl"
+            pem_dir = root / "captured-pems"
+            pem_dir.mkdir(mode=0o700)
+            fake_certutil = root / "certutil"
+            fake_certutil.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"log = pathlib.Path({str(log_file)!r})\n"
+                f"pem_dir = pathlib.Path({str(pem_dir)!r})\n"
+                f"tmp_work = pathlib.Path({str(tmp_work)!r})\n"
+                "argv = sys.argv[1:]\n"
+                "op = '-A' if '-A' in argv else ('-D' if '-D' in argv else '?')\n"
+                "nick = argv[argv.index('-n') + 1] if '-n' in argv else ''\n"
+                "stdin_data = sys.stdin.read() if op == '-A' else ''\n"
+                "if op == '-A':\n"
+                "    (pem_dir / (nick.replace(' ', '_') + '.pem')).write_text(stdin_data)\n"
+                "rec = {\n"
+                "    'op': op,\n"
+                "    'nick': nick,\n"
+                "    'has_cert': 'BEGIN CERTIFICATE' in stdin_data,\n"
+                "    'has_key': 'PRIVATE KEY' in stdin_data,\n"
+                "    'tmp_empty': list(tmp_work.iterdir()) == [],\n"
+                "}\n"
+                "with log.open('a') as fh:\n"
+                "    fh.write(json.dumps(rec) + '\\n')\n"
+                "raise SystemExit(0)\n"
+            )
+            fake_certutil.chmod(0o755)
+
+            # Pre-seed an orphaned lease file simulating a prior SIGKILL'd session
+            leases_dir.mkdir(mode=0o700)
+            stale_hex = "deadbeefcafebabe"
+            stale_nick = f"oc-box Studio Session CA {stale_hex}"
+            stale_lock = leases_dir / f"oc-box-session-ca-{stale_hex}.lock"
+            stale_lock.write_text(stale_nick + "\n", encoding="ascii")
+            stale_lock.chmod(0o600)
+
+            lbl_a = "1" * 32
+            mgr_a, nat_a = f"manager.{lbl_a}.localhost", f"native.{lbl_a}.localhost"
+            lbl_b = "2" * 32
+            mgr_b, nat_b = f"manager.{lbl_b}.localhost", f"native.{lbl_b}.localhost"
+
+            os_rel = root / "os-release"
+            os_rel.write_text("ID=fedora\n", encoding="utf-8")
+
+            with (
+                patch.object(web_ssl, "_is_normal_host_user", return_value=True),
+                patch.dict(
+                    os.environ,
+                    {"TMPDIR": str(tmp_work), "XDG_RUNTIME_DIR": str(tmp_work)},
+                ),
+            ):
+                # 1. Missing certutil emits explicit warning with distro install command (never silent!)
+                with patch.object(web_ssl, "_find_certutil", return_value=None):
+                    with web_ssl.open_studio_tls(
+                        mgr_a,
+                        nat_a,
+                        mode="ephemeral-ca",
+                        leases_dir=leases_dir,
+                        nss_roots=[brave_nss, firefox_nss],
+                        os_release=os_rel,
+                    ) as fb:
+                        self.assertFalse(fb.ca_signed)
+                        self.assertEqual(fb.mode, "self-signed")
+                        self.assertIsNotNone(fb.warning)
+                        self.assertIn("sudo dnf install nss-tools", fb.warning)
+
+                # 2. Missing NSS DBs emits explicit warning (never silent!)
+                with web_ssl.open_studio_tls(
+                    mgr_a,
+                    nat_a,
+                    mode="ephemeral-ca",
+                    leases_dir=leases_dir,
+                    nss_roots=[root / "nonexistent-nss"],
+                    certutil_bin=str(fake_certutil),
+                    os_release=os_rel,
+                ) as fb2:
+                    self.assertFalse(fb2.ca_signed)
+                    self.assertEqual(fb2.mode, "self-signed")
+                    self.assertIn(
+                        "No initialized Brave/Chromium/Firefox NSS", fb2.warning
+                    )
+
+                # 3. Burn-after-signing ephemeral CA + stale sweep + 2 concurrent sessions!
+                cm_a = web_ssl.open_studio_tls(
+                    mgr_a,
+                    nat_a,
+                    mode="ephemeral-ca",
+                    leases_dir=leases_dir,
+                    nss_roots=[brave_nss, firefox_nss, evil_nss],
+                    certutil_bin=str(fake_certutil),
+                    os_release=os_rel,
+                )
+                bundle_a = cm_a.__enter__()
+                try:
+                    self.assertTrue(bundle_a.ca_signed)
+                    self.assertEqual(bundle_a.mode, "ephemeral-ca")
+                    self.assertEqual(bundle_a.trusted_store_count, 2)
+                    self.assertIsNone(bundle_a.warning)
+                    # Stale crashed lease MUST have been swept on startup!
+                    self.assertFalse(stale_lock.exists())
+
+                    records = [
+                        json.loads(l)
+                        for l in log_file.read_text().splitlines()
+                        if l.strip()
+                    ]
+                    stale_dels = [
+                        r
+                        for r in records
+                        if r["op"] == "-D" and r["nick"] == stale_nick
+                    ]
+                    adds_a = [r for r in records if r["op"] == "-A"]
+                    self.assertEqual(len(stale_dels), 2)
+                    self.assertEqual(len(adds_a), 2)
+                    nick_a = adds_a[0]["nick"]
+                    for rec in adds_a:
+                        self.assertTrue(rec["has_cert"])
+                        self.assertFalse(
+                            rec["has_key"],
+                            "CA private key must never be sent to certutil",
+                        )
+                        self.assertTrue(
+                            rec["tmp_empty"],
+                            "CA private key temp dir must be destroyed BEFORE certutil -A!",
+                        )
+
+                    # Verify leaf cert in bundle_a validates strictly against public CA PEM with Name Constraints!
+                    ca_a_pem = pem_dir / (nick_a.replace(" ", "_") + ".pem")
+                    strict_cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    strict_cli.minimum_version = ssl.TLSVersion.TLSv1_2
+                    strict_cli.verify_mode = ssl.CERT_REQUIRED
+                    strict_cli.check_hostname = True
+                    strict_cli.load_verify_locations(cafile=str(ca_a_pem))
+                    strict_cli.set_alpn_protocols(["http/1.1"])
+                    for srv_ctx, host in (
+                        (bundle_a.manager_ctx, mgr_a),
+                        (bundle_a.native_ctx, nat_a),
+                    ):
+                        c_in, c_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+                        s_in, s_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+                        cli = strict_cli.wrap_bio(c_in, c_out, server_hostname=host)
+                        srv = srv_ctx.wrap_bio(s_in, s_out, server_side=True)
+                        for _ in range(16):
+                            for side in (cli, srv):
+                                try:
+                                    side.do_handshake()
+                                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                                    pass
+                            if d := c_out.read():
+                                s_in.write(d)
+                            if d := s_out.read():
+                                c_in.write(d)
+                        self.assertEqual(srv.selected_alpn_protocol(), "http/1.1")
+                    with self.assertRaises(ssl.SSLError):
+                        _memory_handshake(bundle_a.manager_ctx, nat_a)
+
+                    # Concurrent Session B starts while Session A is active!
+                    with web_ssl.open_studio_tls(
+                        mgr_b,
+                        nat_b,
+                        mode="ephemeral-ca",
+                        leases_dir=leases_dir,
+                        nss_roots=[brave_nss, firefox_nss, evil_nss],
+                        certutil_bin=str(fake_certutil),
+                        os_release=os_rel,
+                    ) as bundle_b:
+                        self.assertTrue(bundle_b.ca_signed)
+                        self.assertEqual(bundle_b.trusted_store_count, 2)
+                        records_ab = [
+                            json.loads(l)
+                            for l in log_file.read_text().splitlines()
+                            if l.strip()
+                        ]
+                        # Session B MUST NOT delete Session A's active CA!
+                        self.assertEqual(
+                            [
+                                r
+                                for r in records_ab
+                                if r["op"] == "-D" and r["nick"] == nick_a
+                            ],
+                            [],
+                        )
+                        nicks_added = {r["nick"] for r in records_ab if r["op"] == "-A"}
+                        self.assertEqual(len(nicks_added), 2)
+                        nick_b = (nicks_added - {nick_a}).pop()
+
+                    # After Session B exits, ONLY Session B is removed; Session A's lease & CA remain active!
+                    records_after_b = [
+                        json.loads(l)
+                        for l in log_file.read_text().splitlines()
+                        if l.strip()
+                    ]
+                    self.assertEqual(
+                        len(
+                            [
+                                r
+                                for r in records_after_b
+                                if r["op"] == "-D" and r["nick"] == nick_b
+                            ]
+                        ),
+                        2,
+                    )
+                    self.assertEqual(
+                        [
+                            r
+                            for r in records_after_b
+                            if r["op"] == "-D" and r["nick"] == nick_a
+                        ],
+                        [],
+                    )
+                finally:
+                    cm_a.__exit__(None, None, None)
+
+                # After Session A exits, Session A is cleanly removed and zero lease files remain!
+                records_final = [
+                    json.loads(l)
+                    for l in log_file.read_text().splitlines()
+                    if l.strip()
+                ]
+                self.assertEqual(
+                    len(
+                        [
+                            r
+                            for r in records_final
+                            if r["op"] == "-D" and r["nick"] == nick_a
+                        ]
+                    ),
+                    2,
+                )
+                remaining_leases = [
+                    p.name
+                    for p in leases_dir.iterdir()
+                    if p.name.startswith("oc-box-session-ca-")
+                ]
+                self.assertEqual(remaining_leases, [])
 
 
 if __name__ == "__main__":

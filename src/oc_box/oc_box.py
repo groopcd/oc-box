@@ -10186,6 +10186,8 @@ def main(argv=None):
         if web.ssl_install_ca or web.ssl_remove_ca:
             disallowed = (
                 web.ssl
+                or web.ssl_persistent_ca
+                or web.ssl_self_signed
                 or web.ssh
                 or web.ssh_host is not None
                 or web.remote_oc_box is not None
@@ -10225,13 +10227,14 @@ def main(argv=None):
                             f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s)."
                         )
                         print(
-                            "Restart your browser if it is already open, then run 'oc-box web --ssl' "
-                            "for warning-free local HTTPS."
+                            "Run 'oc-box web --ssl --ssl-persistent-ca' to use this persistent CA "
+                            "(restart your browser if needed)."
                         )
                     elif not res.certutil_available:
+                        hint = web_ssl.missing_tools_hint(["certutil"])
                         print(
-                            "System 'certutil' (nss-tools / libnss3-tools) was not found, so browser "
-                            "NSS databases were not modified automatically."
+                            "WARNING: System 'certutil' was not found on PATH, so browser NSS "
+                            f"databases were not modified automatically. {hint}"
                         )
                         print(
                             f"Import {res.ca_cert_path} into your browser Authorities settings "
@@ -10239,7 +10242,7 @@ def main(argv=None):
                         )
                     else:
                         print(
-                            "No initialized Chromium/Brave/Firefox NSS databases were found under your home directory."
+                            "WARNING: No initialized Chromium/Brave/Firefox NSS databases were found under your home directory."
                         )
                         print(
                             f"Open your browser once and re-run 'oc-box web --ssl-install-ca', or "
@@ -10248,7 +10251,12 @@ def main(argv=None):
                 else:
                     res = web_ssl.remove_local_ca()
                     if not res.removed_ca:
-                        print("No local Studio CA was installed.")
+                        print("No persistent local Studio CA was installed.")
+                        if not res.certutil_available:
+                            hint = web_ssl.missing_tools_hint(["certutil"])
+                            print(
+                                f"WARNING: System 'certutil' was not found on PATH; could not check browser NSS stores. {hint}"
+                            )
                     else:
                         print("Removed private local Studio CA files.")
                         if res.untrusted_stores:
@@ -10256,13 +10264,22 @@ def main(argv=None):
                                 f"Removed CA trust from {len(res.untrusted_stores)} browser NSS database(s)."
                             )
                         elif not res.certutil_available:
+                            hint = web_ssl.missing_tools_hint(["certutil"])
                             print(
-                                "System 'certutil' was not found; if you imported the CA manually "
-                                "into a browser, remove 'oc-box Studio Local CA' in browser settings."
+                                "WARNING: System 'certutil' was not found on PATH; remove "
+                                f"'oc-box Studio Local CA' manually in browser settings or install certutil ({hint})."
                             )
             except web_ssl.WebSSLError as exc:
                 raise BoxError(str(exc)) from None
             return 0
+        if (web.ssl_persistent_ca or web.ssl_self_signed) and not web.ssl:
+            raise BoxError(
+                "--ssl-persistent-ca and --ssl-self-signed apply only with '--ssl'."
+            )
+        if web.ssl_persistent_ca and (web.ssh or web.ssh_host is not None):
+            raise BoxError(
+                "--ssl-persistent-ca applies only to local 'oc-box web --ssl' launches."
+            )
         if not 0 <= web.port <= 65535:
             raise BoxError("--port must be 0 (automatic) or 1..65535.")
         if web.session is not None and not valid_session_id(web.session):
@@ -10303,6 +10320,13 @@ def main(argv=None):
         args.no_open = web.no_open or web.ssh
         args.web_ssh = web.ssh
         args.web_ssl = web.ssl
+        args.web_ssl_ca_mode = (
+            "self-signed"
+            if (web.ssl_self_signed or web.ssh)
+            else "persistent-ca"
+            if web.ssl_persistent_ca
+            else "ephemeral-ca"
+        )
         args._web_ssh_port_hints = port_hints
         args._web_ssh_nonce = ssh_nonce
         args.web_session = web.session
@@ -10322,7 +10346,9 @@ def main(argv=None):
             else:
                 import web_ssl
             try:
-                web_ssl.require_openssl()
+                web_ssl.require_openssl(
+                    also_check_certutil=(args.web_ssl_ca_mode == "ephemeral-ca")
+                )
             except web_ssl.WebSSLError as error:
                 raise BoxError(str(error)) from None
         workspace_service.preflight_port(web.port)

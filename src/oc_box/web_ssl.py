@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import ssl
 import stat
@@ -24,10 +25,12 @@ import subprocess
 import tempfile
 
 if __package__:
+    from . import dependencies as box_deps
     from . import paths as box_paths
     from . import secret_prompt
     from . import web_local_origins
 else:
+    import dependencies as box_deps
     import paths as box_paths
     import secret_prompt
     import web_local_origins
@@ -53,6 +56,52 @@ _CA_NAME_CONSTRAINTS = (
     "excluded;IP:0.0.0.0/0.0.0.0,"
     "excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0"
 )
+_SESSION_CA_PREFIX = "oc-box Studio Session CA "
+_SESSION_CA_NICK_RE = re.compile(r"^oc-box Studio Session CA [0-9a-f]{16}$")
+_SESSION_CA_FILE_RE = re.compile(r"^oc-box-session-ca-([0-9a-f]{16})\.lock$")
+_DISTRO_SSL_PACKAGES = {
+    "fedora": ("sudo dnf install", {"openssl": "openssl", "certutil": "nss-tools"}),
+    "ubuntu": (
+        "sudo apt update && sudo apt install",
+        {"openssl": "openssl", "certutil": "libnss3-tools"},
+    ),
+    "debian": (
+        "sudo apt update && sudo apt install",
+        {"openssl": "openssl", "certutil": "libnss3-tools"},
+    ),
+    "tumbleweed": (
+        "sudo zypper refresh && sudo zypper install",
+        {"openssl": "openssl", "certutil": "mozilla-nss-tools"},
+    ),
+    "leap": (
+        "sudo zypper refresh && sudo zypper install",
+        {"openssl": "openssl", "certutil": "mozilla-nss-tools"},
+    ),
+    "arch": ("sudo pacman -S --needed", {"openssl": "openssl", "certutil": "nss"}),
+    "alpine": ("sudo apk add", {"openssl": "openssl", "certutil": "nss-tools"}),
+    "void": ("sudo xbps-install -S", {"openssl": "openssl", "certutil": "nss"}),
+}
+_DISTRO_ALIASES = {
+    "rhel": "fedora",
+    "centos": "fedora",
+    "rocky": "fedora",
+    "almalinux": "fedora",
+    "nobara": "fedora",
+    "bazzite": "fedora",
+    "linuxmint": "ubuntu",
+    "pop": "ubuntu",
+    "elementary": "ubuntu",
+    "zorin": "ubuntu",
+    "kali": "debian",
+    "raspbian": "debian",
+    "manjaro": "arch",
+    "endeavouros": "arch",
+    "cachyos": "arch",
+    "garuda": "arch",
+    "suse": "tumbleweed",
+    "opensuse": "tumbleweed",
+    "void": "void",
+}
 
 
 class WebSSLError(RuntimeError):
@@ -61,11 +110,14 @@ class WebSSLError(RuntimeError):
 
 @dataclass(frozen=True)
 class StudioTLSBundle:
-    """Loaded SNI-isolated server contexts and whether a local CA signed the leaf."""
+    """Loaded SNI-isolated server contexts and active Studio TLS mode metadata."""
 
     manager_ctx: ssl.SSLContext
     native_ctx: ssl.SSLContext
     ca_signed: bool
+    mode: str = "self-signed"
+    trusted_store_count: int = 0
+    warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +141,74 @@ class LocalCARemoveResult:
 
 
 def studio_ca_dir():
-    """Return the private host directory storing the opt-in Studio local CA."""
+    """Return the private host directory storing the opt-in persistent Studio CA."""
     return box_paths.web_tls_home() / "studio-ca"
+
+
+def session_ca_leases_dir():
+    """Return the private host directory holding flock leases for active session CAs."""
+    return box_paths.web_tls_home() / "session-ca-leases"
+
+
+def detect_distro_family(os_release=Path("/etc/os-release")):
+    """Map /etc/os-release to a closed package-manager family without shell eval."""
+    exact = box_deps.host_distro(os_release)
+    if exact in _DISTRO_SSL_PACKAGES:
+        return exact
+    try:
+        tokens = []
+        for line in (
+            Path(os_release).read_text(encoding="utf-8", errors="ignore").splitlines()
+        ):
+            if line.startswith(("ID=", "ID_LIKE=")):
+                _, raw = line.split("=", 1)
+                for word in shlex.split(raw):
+                    low = word.lower()
+                    if re.fullmatch(r"[a-z0-9._-]+", low):
+                        tokens.append(low)
+    except (OSError, ValueError):
+        return None
+    for token in tokens:
+        if token in _DISTRO_SSL_PACKAGES:
+            return token
+        mapped = _DISTRO_ALIASES.get(token)
+        if mapped in _DISTRO_SSL_PACKAGES:
+            return mapped
+    return None
+
+
+def install_command_for_tools(tools, *, os_release=Path("/etc/os-release")):
+    """Return an exact distro install command for missing SSL tools, or None if unknown."""
+    ordered = [tool for tool in ("openssl", "certutil") if tool in tools]
+    if not ordered:
+        return None
+    family = detect_distro_family(os_release)
+    if family is None:
+        return None
+    prefix, pkg_map = _DISTRO_SSL_PACKAGES[family]
+    pkgs = []
+    for tool in ordered:
+        pkg = pkg_map.get(tool)
+        if pkg and pkg not in pkgs:
+            pkgs.append(pkg)
+    if not pkgs:
+        return None
+    return f"{prefix} {' '.join(pkgs)}"
+
+
+def missing_tools_hint(tools, *, os_release=Path("/etc/os-release")):
+    """Format a clear, distro-aware installation instruction for missing SSL tools."""
+    cmd = install_command_for_tools(tools, os_release=os_release)
+    if cmd is not None:
+        return f"Install with: {cmd}"
+    parts = []
+    if "openssl" in tools:
+        parts.append("openssl")
+    if "certutil" in tools:
+        parts.append("certutil (nss-tools / libnss3-tools / mozilla-nss-tools / nss)")
+    return (
+        "Install " + " and ".join(parts) + " using your distribution's package manager."
+    )
 
 
 def ensure_not_registered_project(box, directory):
@@ -138,12 +256,21 @@ def ensure_not_registered_project(box, directory):
         ) from None
 
 
-def require_openssl():
-    """Return the system openssl binary path or raise a fixed WebSSLError."""
+def require_openssl(*, also_check_certutil=False, os_release=Path("/etc/os-release")):
+    """Return the system openssl binary path or raise a fixed distro-aware WebSSLError."""
     openssl_bin = shutil.which("openssl", path=_HELPER_PATH)
     if not openssl_bin:
+        missing = ["openssl"]
+        if also_check_certutil and _find_certutil() is None:
+            missing.append("certutil")
+        hint = missing_tools_hint(missing, os_release=os_release)
+        if len(missing) == 2:
+            raise WebSSLError(
+                f"OpenSSL ('openssl') is required for 'oc-box web --ssl' and 'certutil' "
+                f"(for zero-warning ephemeral CA trust) is also missing on system PATH. {hint}"
+            )
         raise WebSSLError(
-            "OpenSSL ('openssl') was not found on system PATH; install openssl to use 'oc-box web --ssl'."
+            f"OpenSSL ('openssl') is required for 'oc-box web --ssl' and was not found on system PATH. {hint}"
         )
     return openssl_bin
 
@@ -742,6 +869,482 @@ def create_studio_tls(
         )
 
 
+def _is_normal_host_user():
+    return (
+        os.environ.get("OC_BOX_CONTAINER") != "1"
+        and os.getuid() == os.geteuid()
+        and os.getuid() != 0
+    )
+
+
+def _mint_ephemeral_ca_and_leaf(openssl_bin, manager_host, native_host):
+    """Mint a burn-after-signing ephemeral CA + leaf, load SSLContexts, destroy all keys.
+
+    The ephemeral CA private key AND leaf private key live only inside a private
+    0700 temp directory (XDG_RUNTIME_DIR tmpfs preferred) for ~50 ms and are
+    unlinked immediately when this function returns — before certutil or serving.
+    Returns ``(manager_ctx, native_ctx, public_ca_pem_bytes, session_hex)``.
+    """
+    session_hex = secrets.token_hex(8)
+    try:
+        tmp_cm = tempfile.TemporaryDirectory(
+            prefix="ocbox-ssl-eph-", dir=_temp_parent_dir()
+        )
+    except OSError:
+        raise WebSSLError(
+            "Could not create a private temporary directory for ephemeral Studio TLS setup."
+        ) from None
+
+    with tmp_cm as tmp:
+        try:
+            os.chmod(tmp, 0o700)
+            root = Path(tmp)
+            ca_cnf = root / "ca.cnf"
+            ca_key = root / "ca-key.pem"
+            ca_cert = root / "ca.pem"
+            leaf_cnf = root / "leaf.cnf"
+            ext_cnf = root / "ext.cnf"
+            leaf_key = root / "leaf-key.pem"
+            leaf_csr = root / "leaf.csr"
+            leaf_cert = root / "leaf.pem"
+
+            _write_private_file(
+                ca_cnf,
+                (
+                    "[req]\n"
+                    "distinguished_name = dn\n"
+                    "x509_extensions = v3_ca\n"
+                    "prompt = no\n"
+                    "\n"
+                    "[dn]\n"
+                    f"CN = {_SESSION_CA_PREFIX}{session_hex}\n"
+                    "\n"
+                    "[v3_ca]\n"
+                    "basicConstraints = critical,CA:TRUE,pathlen:0\n"
+                    "keyUsage = critical,keyCertSign,cRLSign\n"
+                    "subjectKeyIdentifier = hash\n"
+                    f"nameConstraints = {_CA_NAME_CONSTRAINTS}\n"
+                ).encode("ascii"),
+            )
+            _write_private_file(
+                leaf_cnf,
+                (
+                    "[req]\n"
+                    "distinguished_name = dn\n"
+                    "prompt = no\n"
+                    "\n"
+                    "[dn]\n"
+                    f"CN = {manager_host}\n"
+                ).encode("ascii"),
+            )
+            _write_private_file(
+                ext_cnf,
+                (
+                    "basicConstraints = critical,CA:FALSE\n"
+                    "keyUsage = critical,digitalSignature\n"
+                    "extendedKeyUsage = serverAuth\n"
+                    "subjectKeyIdentifier = hash\n"
+                    "authorityKeyIdentifier = keyid,issuer\n"
+                    f"subjectAltName = DNS:{manager_host},DNS:{native_host}\n"
+                ).encode("ascii"),
+            )
+        except OSError:
+            raise WebSSLError(
+                "Could not prepare ephemeral Studio TLS configuration."
+            ) from None
+
+        _run_openssl(
+            [
+                openssl_bin,
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "1",
+                "-config",
+                str(ca_cnf),
+                "-keyout",
+                str(ca_key),
+                "-out",
+                str(ca_cert),
+            ],
+            error_message="Could not generate ephemeral Studio session CA with openssl.",
+        )
+        _run_openssl(
+            [
+                openssl_bin,
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-sha256",
+                "-config",
+                str(leaf_cnf),
+                "-keyout",
+                str(leaf_key),
+                "-out",
+                str(leaf_csr),
+            ],
+            error_message="Could not generate ephemeral Studio leaf key with openssl.",
+        )
+        serial = "0x" + secrets.token_hex(16)
+        _run_openssl(
+            [
+                openssl_bin,
+                "x509",
+                "-req",
+                "-in",
+                str(leaf_csr),
+                "-CA",
+                str(ca_cert),
+                "-CAkey",
+                str(ca_key),
+                "-set_serial",
+                serial,
+                "-days",
+                "1",
+                "-sha256",
+                "-extfile",
+                str(ext_cnf),
+                "-out",
+                str(leaf_cert),
+            ],
+            error_message="Could not sign ephemeral Studio leaf certificate with session CA.",
+        )
+        # Immediately destroy the ephemeral CA private key as soon as the single
+        # leaf cert is signed — before verifying, loading contexts, or certutil.
+        try:
+            os.unlink(ca_key)
+        except OSError:
+            raise WebSSLError(
+                "Could not unlink ephemeral Studio CA private key."
+            ) from None
+
+        _run_openssl(
+            [openssl_bin, "verify", "-CAfile", str(ca_cert), str(leaf_cert)],
+            error_message="Ephemeral Studio leaf certificate failed session CA verification.",
+        )
+        public_ca_pem = ca_cert.read_bytes()
+        manager_ctx = _build_server_context(leaf_cert, leaf_key, manager_host)
+        native_ctx = _build_server_context(leaf_cert, leaf_key, native_host)
+        return manager_ctx, native_ctx, public_ca_pem, session_hex
+
+
+def _certutil_delete_nickname(certutil, nss_dbs, nickname):
+    removed = 0
+    for _nss_path, nss_fd, _expected_ids in nss_dbs:
+        try:
+            res = subprocess.run(
+                [
+                    certutil,
+                    "-D",
+                    "-d",
+                    f"sql:/proc/self/fd/{nss_fd}",
+                    "-h",
+                    "internal",
+                    "-n",
+                    nickname,
+                ],
+                cwd="/",
+                env={"PATH": _HELPER_PATH, "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                umask=0o077,
+                pass_fds=(nss_fd,),
+                timeout=30,
+                check=False,
+            )
+            if res.returncode == 0:
+                removed += 1
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return removed
+
+
+def _sweep_stale_session_cas(leases_fd, certutil, nss_dbs):
+    """Remove public NSS entries for prior crashed/SIGKILL'd sessions only.
+
+    Active concurrent Studio sessions hold an exclusive kernel flock on their
+    lease file; BlockingIOError skips them untouched.
+    """
+    cursor = os.open(".", _DIR_FLAGS, dir_fd=leases_fd)
+    try:
+        with os.scandir(cursor) as entries:
+            names = [entry.name for entry in entries]
+    finally:
+        os.close(cursor)
+
+    for name in names:
+        match = _SESSION_CA_FILE_RE.fullmatch(name)
+        if match is None:
+            continue
+        fd = None
+        try:
+            fd = os.open(
+                name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=leases_fd
+            )
+            info = os.fstat(fd)
+            if not _is_owner_regular(info, limit=256):
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # Live concurrent Studio session — never touch.
+            raw = os.pread(fd, 256, 0).decode("ascii", errors="ignore").strip()
+            expected_nick = f"{_SESSION_CA_PREFIX}{match.group(1)}"
+            nick = raw if _SESSION_CA_NICK_RE.fullmatch(raw) else expected_nick
+            if certutil and nss_dbs:
+                _certutil_delete_nickname(certutil, nss_dbs, nick)
+            try:
+                os.unlink(name, dir_fd=leases_fd)
+            except FileNotFoundError:
+                pass
+        except OSError:
+            continue
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+@contextmanager
+def _nss_op_lock(leases_fd):
+    lock_fd = os.open(
+        ".nss.lock",
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=leases_fd,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+@contextmanager
+def open_studio_tls(
+    manager_host,
+    native_host,
+    *,
+    mode="ephemeral-ca",
+    ca_dir=None,
+    leases_dir=None,
+    nss_roots=None,
+    certutil_bin=None,
+    passphrase_reader=None,
+    os_release=Path("/etc/os-release"),
+):
+    """Context manager yielding StudioTLSBundle and cleaning up any ephemeral session CA on exit.
+
+    Supported ``mode`` values:
+    - ``"ephemeral-ca"`` (Choice A default): burn-after-signing ephemeral .localhost CA
+      temporarily imported into verified Brave/Chromium/Firefox NSS DBs and automatically
+      removed on exit (with flock lease crash-sweep). Never fails silently: warns with
+      distro install commands if certutil/NSS DBs are unavailable and falls back to
+      transient self-signed + same-tab bounce.
+    - ``"persistent-ca"``: uses the passphrase-encrypted .localhost CA from --ssl-install-ca.
+    - ``"self-signed"``: pure transient self-signed cert (zero NSS interaction).
+    """
+    if mode not in ("ephemeral-ca", "persistent-ca", "self-signed"):
+        raise WebSSLError("Unsupported Studio TLS mode.")
+    manager_host, native_host = _validate_hosts(manager_host, native_host)
+
+    if mode == "self-signed":
+        require_openssl(also_check_certutil=False, os_release=os_release)
+        mgr_ctx, nat_ctx = create_transient_studio_tls(manager_host, native_host)
+        yield StudioTLSBundle(
+            manager_ctx=mgr_ctx,
+            native_ctx=nat_ctx,
+            ca_signed=False,
+            mode="self-signed",
+        )
+        return
+
+    if mode == "persistent-ca":
+        openssl_bin = require_openssl(also_check_certutil=False, os_release=os_release)
+        with _open_verified_local_ca(openssl_bin, ca_dir=ca_dir) as verified_ca:
+            if verified_ca is None:
+                raise WebSSLError(
+                    "No persistent local Studio CA is installed; run 'oc-box web --ssl-install-ca' "
+                    "first, or omit '--ssl-persistent-ca' to use the default ephemeral session CA."
+                )
+        bundle = create_studio_tls(
+            manager_host,
+            native_host,
+            allow_local_ca=True,
+            ca_dir=ca_dir,
+            passphrase_reader=passphrase_reader,
+        )
+        yield StudioTLSBundle(
+            manager_ctx=bundle.manager_ctx,
+            native_ctx=bundle.native_ctx,
+            ca_signed=True,
+            mode="persistent-ca",
+        )
+        return
+
+    # mode == "ephemeral-ca" (Choice A default for local 'oc-box web --ssl')
+    openssl_bin = require_openssl(also_check_certutil=True, os_release=os_release)
+
+    def _fallback_self_signed(warning_text):
+        mgr_ctx, nat_ctx = create_transient_studio_tls(manager_host, native_host)
+        return StudioTLSBundle(
+            manager_ctx=mgr_ctx,
+            native_ctx=nat_ctx,
+            ca_signed=False,
+            mode="self-signed",
+            warning=warning_text,
+        )
+
+    if not _is_normal_host_user():
+        yield _fallback_self_signed(
+            "WARNING: Ephemeral session CA NSS trust requires running as a normal host user; "
+            "falling back to transient self-signed HTTPS (expect two browser prompts in the same tab)."
+        )
+        return
+
+    certutil = certutil_bin if certutil_bin is not None else _find_certutil()
+    if not certutil:
+        hint = missing_tools_hint(["certutil"], os_release=os_release)
+        yield _fallback_self_signed(
+            "WARNING: 'certutil' was not found on system PATH; falling back to transient self-signed "
+            "HTTPS (expect two browser certificate prompts in the same tab). "
+            f"For zero-warning HTTPS in Brave/Chromium/Firefox, {hint[0].lower()}{hint[1:]}"
+        )
+        return
+
+    leases_target = (
+        Path(leases_dir) if leases_dir is not None else session_ca_leases_dir()
+    )
+    with ExitStack() as stack:
+        nss_dbs = _open_verified_nss_dbs(stack, nss_roots=nss_roots)
+        if not nss_dbs:
+            yield _fallback_self_signed(
+                "WARNING: No initialized Brave/Chromium/Firefox NSS databases were found under your "
+                "home directory; falling back to transient self-signed HTTPS (open your browser once "
+                "for zero-warning ephemeral CA support)."
+            )
+            return
+
+        try:
+            leases_fd = stack.enter_context(
+                _open_dir(leases_target, create=True, private_leaf=True)
+            )
+        except (OSError, WebSSLError):
+            yield _fallback_self_signed(
+                "WARNING: Could not open private session-CA lease directory; falling back to "
+                "transient self-signed HTTPS."
+            )
+            return
+
+        # Burn-after-signing: CA private key is destroyed inside this call BEFORE
+        # certutil or server startup ever runs!
+        mgr_ctx, nat_ctx, public_ca_pem, session_hex = _mint_ephemeral_ca_and_leaf(
+            openssl_bin, manager_host, native_host
+        )
+        nickname = f"{_SESSION_CA_PREFIX}{session_hex}"
+        lease_name = f"oc-box-session-ca-{session_hex}.lock"
+
+        lease_fd = None
+        added_dbs = []
+        try:
+            with _nss_op_lock(leases_fd):
+                _sweep_stale_session_cas(leases_fd, certutil, nss_dbs)
+                lease_fd = os.open(
+                    lease_name,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=leases_fd,
+                )
+                fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.write(lease_fd, (nickname + "\n").encode("ascii"))
+
+                for nss_path, nss_fd, expected_ids in nss_dbs:
+                    try:
+                        _validate_nss_pkcs11(nss_path, nss_fd)
+                        current_ids = (
+                            _verify_sqlite_file(nss_fd, "cert9.db"),
+                            _verify_sqlite_file(nss_fd, "key4.db"),
+                        )
+                        if current_ids != expected_ids:
+                            continue
+                    except WebSSLError:
+                        continue
+                    with tempfile.TemporaryFile(
+                        dir=f"/proc/self/fd/{leases_fd}"
+                    ) as public:
+                        public.write(public_ca_pem)
+                        public.seek(0)
+                        try:
+                            res = subprocess.run(
+                                [
+                                    certutil,
+                                    "-A",
+                                    "-a",
+                                    "-d",
+                                    f"sql:/proc/self/fd/{nss_fd}",
+                                    "-h",
+                                    "internal",
+                                    "-t",
+                                    "C,,",
+                                    "-n",
+                                    nickname,
+                                ],
+                                cwd="/",
+                                env={"PATH": _HELPER_PATH, "LC_ALL": "C"},
+                                stdin=public,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                umask=0o077,
+                                pass_fds=(nss_fd,),
+                                timeout=30,
+                                check=False,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            continue
+                        if res.returncode == 0:
+                            added_dbs.append((nss_path, nss_fd, expected_ids))
+
+            if not added_dbs:
+                yield _fallback_self_signed(
+                    "WARNING: Could not import ephemeral Studio session CA into browser NSS "
+                    "databases via certutil; falling back to transient self-signed HTTPS."
+                )
+                return
+
+            yield StudioTLSBundle(
+                manager_ctx=mgr_ctx,
+                native_ctx=nat_ctx,
+                ca_signed=True,
+                mode="ephemeral-ca",
+                trusted_store_count=len(added_dbs),
+            )
+        finally:
+            try:
+                if added_dbs:
+                    with _nss_op_lock(leases_fd):
+                        _certutil_delete_nickname(certutil, added_dbs, nickname)
+            finally:
+                if lease_fd is not None:
+                    try:
+                        os.unlink(lease_name, dir_fd=leases_fd)
+                    except OSError:
+                        pass
+                    os.close(lease_fd)
+
+
 def create_transient_studio_tls(manager_host, native_host):
     """Mint one ephemeral self-signed ECDSA P-256 cert and return (manager_ctx, native_ctx)."""
     bundle = create_studio_tls(manager_host, native_host, allow_local_ca=False)
@@ -1111,7 +1714,7 @@ def install_local_ca(
     Studio CA passphrase (strictly separate from the container vault).
     """
     _require_host_user(allow_root=not install_trust)
-    openssl_bin = require_openssl()
+    openssl_bin = require_openssl(also_check_certutil=install_trust)
     target = Path(ca_dir) if ca_dir is not None else studio_ca_dir()
 
     certutil = certutil_bin if certutil_bin is not None else _find_certutil()
@@ -1263,6 +1866,19 @@ def install_local_ca(
         )
 
 
+def _sweep_orphaned_session_leases(certutil, *, nss_roots=None):
+    try:
+        with ExitStack() as sweep_stack:
+            leases_fd = sweep_stack.enter_context(
+                _open_dir(session_ca_leases_dir(), private_leaf=True)
+            )
+            nss_dbs = _open_verified_nss_dbs(sweep_stack, nss_roots=nss_roots)
+            with _nss_op_lock(leases_fd):
+                _sweep_stale_session_cas(leases_fd, certutil, nss_dbs)
+    except (FileNotFoundError, OSError, WebSSLError):
+        pass
+
+
 def remove_local_ca(*, ca_dir=None, nss_roots=None, certutil_bin=None):
     """Remove the local Studio CA from browser NSS trust databases and delete its files."""
     _require_host_user(allow_root=False)
@@ -1277,6 +1893,7 @@ def remove_local_ca(*, ca_dir=None, nss_roots=None, certutil_bin=None):
                     "Local Studio CA directory is not owned by this user."
                 )
         except FileNotFoundError:
+            _sweep_orphaned_session_leases(certutil, nss_roots=nss_roots)
             return LocalCARemoveResult(
                 removed_ca=False,
                 untrusted_stores=(),
@@ -1354,6 +1971,8 @@ def remove_local_ca(*, ca_dir=None, nss_roots=None, certutil_bin=None):
         os.rmdir(target)
     except OSError:
         pass
+
+    _sweep_orphaned_session_leases(certutil, nss_roots=nss_roots)
 
     return LocalCARemoveResult(
         removed_ca=True,

@@ -141,7 +141,7 @@ _oc_box()
         stop) options="$help $selectors $launch_logs" ;;
         repair) options="$help $selectors --private-home" ;;
         terminal) options="$help $selectors $launch_logs --maintenance" ;;
-        web) options="$help $selectors --session --read-only --send-only $launch_logs $preparation --port --no-open --ssl --ssl-install-ca --ssl-remove-ca --ssh --ssh-host --remote-oc-box --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar" ;;
+        web) options="$help $selectors --session --read-only --send-only $launch_logs $preparation --port --no-open --ssl --ssl-persistent-ca --ssl-self-signed --ssl-install-ca --ssl-remove-ca --ssh --ssh-host --remote-oc-box --no-vault --live-history-sync --no-live-history-sync --live-history-sync-sidebar --no-live-history-sync-sidebar" ;;
         tui) options="$help $selectors --read-only --demo" ;;
         share) options="$help $selectors --acknowledge-risk" ;;
         attach)
