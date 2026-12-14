@@ -739,19 +739,61 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_compact_launch_opens_panels_on_widening_and_preserves_wide_folds(
         self,
     ):
+        from oc_box.tui_settings import SettingsPanel
+        from textual.widgets import Switch
+
         app = DashboardApp(TwoWorkspaces(), demo=True, read_only=True)
         with patch.object(app, "_tick"):
             async with app.run_test(size=(80, 24)) as pilot:
                 await self.ready(app, pilot)
                 pressure = app.query_one("#workspace-pressure", BoxedCollapsible)
                 details = app.query_one("#workspace-details", BoxedCollapsible)
+                panel = app.query_one(SettingsPanel)
                 self.assertTrue(pressure.collapsed)
                 self.assertTrue(details.collapsed)
+                self.assertFalse(panel.values["details"])
 
-                # Widening a compact-launched dashboard opens both panels by default.
+                # Resizing within compact mode must not re-collapse manually expanded panels.
+                pressure.collapsed = False
+                details.collapsed = False
+                await pilot.pause()
+                await pilot.resize_terminal(100, 30)
+                await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
+
+                # Reset back to compact collapsed, then widen: compact launch opens both by default
+                # and syncs a clean SettingsPanel.
+                pressure.collapsed = True
+                details.collapsed = True
+                await pilot.pause()
                 await pilot.resize_terminal(140, 44)
                 await pilot.pause()
                 await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
+                self.assertTrue(panel.values["details"])
+                self.assertTrue(panel.query_one("#pref-details", Switch).value)
+
+                # A dirty SettingsPanel draft must not be overwritten by layout transitions.
+                interval_field = panel.query_one("#pref-interval", Input)
+                interval_field.value = "17"
+                await pilot.pause()
+                self.assertTrue(panel.dirty)
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                self.assertEqual(interval_field.value, "17")
+                self.assertTrue(panel.dirty)
+                panel.load_values(app._settings_snapshot())
+                await pilot.pause()
+                self.assertFalse(panel.dirty)
+
+                # Applying an unrelated setting while compact preserves wide-open details on widening.
+                app.apply_settings({**app._settings_snapshot(), "interval": 5})
+                await pilot.pause()
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                self.assertEqual(app._settings_snapshot()["interval"], 5)
                 self.assertFalse(pressure.collapsed)
                 self.assertFalse(details.collapsed)
 
@@ -766,3 +808,20 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertFalse(pressure.collapsed)
                 self.assertTrue(details.collapsed)
+
+                # Explicitly re-enabling details via Reset-to-defaults + Apply while compact
+                # overrides a prior wide fold when widening back.
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                app.action_settings()
+                await pilot.pause()
+                await pilot.click("#preferences-reset")
+                await pilot.pause()
+                self.assertTrue(panel.query_one("#pref-details", Switch).value)
+                await pilot.click("#preferences-apply")
+                await pilot.pause()
+                self.assertFalse(details.collapsed)
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)

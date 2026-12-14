@@ -1689,10 +1689,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._monitoring_settings.update(
             auto_refresh=values["auto_refresh"], interval=values["interval"]
         )
-        self.query_one("#workspace-details", Collapsible).collapsed = not values[
-            "details"
-        ]
-        if self._wide_panel_collapsed is not None:
+        details_box = self.query_one("#workspace-details", Collapsible)
+        previously_expanded = not details_box.collapsed
+        details_box.collapsed = not values["details"]
+        if (
+            self._wide_panel_collapsed is not None
+            and values["details"] != previously_expanded
+        ):
             self._wide_panel_collapsed = (
                 self._wide_panel_collapsed[0],
                 not values["details"],

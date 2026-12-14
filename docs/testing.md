@@ -1208,7 +1208,9 @@ compact resource-strip rendering and short fixed 0–100% CPU/RAM
 histories, not auto-scaled sparklines. Use synthetic readings, including
 workspace CPU above 100% (100% = one core), observed quota normalization, unknown/
 unlimited capacity, unavailable readings and unchanged raw totals/data. Check
-that full details/mounts remain expandable and initially collapsed. Include no
+that Resource pressure and full details/mounts are open by default on wide
+layouts, auto-collapse on compact layouts, and remain toggleable interactively
+and via Settings. Include no
 current workspace: System and monitoring settings must remain usable without
 fabricating workspace readings. Include 80×24, 100×30, 140×44 and wide layouts,
 header/context selection from every section, empty/partial inventories, selected
