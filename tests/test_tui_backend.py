@@ -532,6 +532,234 @@ class DashboardBackendTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual((project / box.MARKER).read_text().strip(), data["id"])
 
+    def test_cross_thread_terminal_and_session_leases_reset_contextvars_cleanly(self):
+        import contextlib
+
+        data = {
+            "id": "a" * 32,
+            "project": "/projects/example",
+            "opencode_version": "2.5.1",
+        }
+        dashboard = backend.DashboardBackend(box)
+        ws = backend.workspace_service
+        expected_vars = ("synthetic-stream", (data["id"], "ctr", {"DEV": "1"}))
+        main_tid = threading.get_ident()
+
+        released = []
+        observed_vars = []
+        concurrent_barrier = [None]
+        deferred_entered = threading.Event()
+        deferred_release = threading.Event()
+
+        @contextlib.contextmanager
+        def fake_attach(_box, _path, _data):
+            stream_token = ws._ATTACH_STREAM.set("synthetic-stream")
+            device_token = ws._DEVICE_LEASE.set((data["id"], "ctr", {"DEV": "1"}))
+            try:
+                yield {
+                    "url": "http://127.0.0.1:43210",
+                    "session": "ses_demo",
+                    "version": "2.5.1",
+                }
+            finally:
+                try:
+                    ws._DEVICE_LEASE.reset(device_token)
+                finally:
+                    ws._ATTACH_STREAM.reset(stream_token)
+                released.append(threading.get_ident())
+
+        def fake_api(_box, _data, _conn, method, target, value=None, **kwargs):
+            if target == "/api/concurrent" and concurrent_barrier[0] is not None:
+                # Force genuine simultaneous execution inside _LeaseHolder.run().
+                concurrent_barrier[0].wait(timeout=5)
+            if target == "/api/deferred":
+                deferred_entered.set()
+                self.assertTrue(deferred_release.wait(timeout=5))
+            observed_vars.append((ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()))
+            if target in ("/api/info", "/api/concurrent", "/api/deferred"):
+                return {"data": {"pid": 1234, "version": "2.5.1"}}
+            return {
+                "data": {
+                    "id": "ses_demo",
+                    "location": {"directory": "/projects/example"},
+                }
+            }
+
+        def fake_client_command(_box, _data, _conn, arguments, **kwargs):
+            observed_vars.append((ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()))
+            return box.ContainerCommand(["podman", "exec", "-it"], {"TERM": "xterm"})
+
+        with (
+            patch.object(dashboard, "selected", return_value=(Path("/reg"), data)),
+            patch.object(ws, "attach", side_effect=fake_attach),
+            patch.object(ws, "api", side_effect=fake_api),
+            patch.object(ws, "client_command", side_effect=fake_client_command),
+            patch.object(box, "container_project", return_value="/projects/example"),
+        ):
+            # 1. Terminal lease: entered on worker thread, closed on main thread.
+            result = {}
+            worker_errors = []
+            worker_ambient = {}
+
+            def open_in_worker():
+                try:
+                    result["handle"] = dashboard.terminal(data["id"])
+                    worker_ambient["terminal"] = (
+                        ws._ATTACH_STREAM.get(),
+                        ws._DEVICE_LEASE.get(),
+                    )
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = threading.Thread(target=open_in_worker)
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertNotEqual(worker.ident, main_tid)
+            self.assertEqual(worker_ambient["terminal"], (None, None))
+            self.assertEqual(observed_vars, [expected_vars, expected_vars])
+            # Closing on the main thread (different Context) must succeed cleanly.
+            result["handle"].close()
+            result["handle"].close()  # idempotent
+            self.assertEqual(released, [main_tid])
+            self.assertEqual(
+                (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()), (None, None)
+            )
+
+            # 2. Session connection lease: entered on worker thread, genuinely overlapping
+            #    concurrent requests inside _LeaseHolder.run(), closed on main thread.
+            observed_vars.clear()
+            released.clear()
+            conn_holder = {}
+
+            def open_sessions_in_worker():
+                try:
+                    conn_holder["conn"] = dashboard.session_connection(data["id"])
+                    worker_ambient["sessions"] = (
+                        ws._ATTACH_STREAM.get(),
+                        ws._DEVICE_LEASE.get(),
+                    )
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker2 = threading.Thread(target=open_sessions_in_worker)
+            worker2.start()
+            worker2.join(timeout=5)
+            self.assertFalse(worker2.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertEqual(worker_ambient["sessions"], (None, None))
+
+            concurrent_barrier[0] = threading.Barrier(2)
+            req_errors = []
+            req_ambient = []
+
+            def concurrent_req():
+                try:
+                    conn_holder["conn"].request("GET", "/api/concurrent")
+                    req_ambient.append(
+                        (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get())
+                    )
+                except BaseException as exc:
+                    req_errors.append(exc)
+
+            t1 = threading.Thread(target=concurrent_req)
+            t2 = threading.Thread(target=concurrent_req)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(req_errors, [])
+            self.assertEqual(req_ambient, [(None, None), (None, None)])
+            # 1 initial /api/info probe + 2 concurrent /api/concurrent requests.
+            self.assertEqual(observed_vars, [expected_vars] * 3)
+            conn_holder["conn"].close()
+            conn_holder["conn"].close()  # idempotent
+            self.assertEqual(released, [main_tid])
+            self.assertEqual(
+                (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()), (None, None)
+            )
+
+            # 3. Deferred cross-thread release: entered on worker A, in-flight request
+            #    paused on worker B (while worker A is still alive so pthread IDs stay distinct),
+            #    close() called on main thread -> worker B releases.
+            observed_vars.clear()
+            released.clear()
+            conn_holder.clear()
+            concurrent_barrier[0] = None
+            worker_a_opened = threading.Event()
+            worker_a_finish = threading.Event()
+
+            def open_sessions_held():
+                try:
+                    conn_holder["conn"] = dashboard.session_connection(data["id"])
+                    worker_a_opened.set()
+                    worker_a_finish.wait(timeout=5)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+                    worker_a_opened.set()
+
+            worker_a = threading.Thread(target=open_sessions_held)
+            worker_a.start()
+            self.assertTrue(worker_a_opened.wait(timeout=5))
+            self.assertEqual(worker_errors, [])
+
+            deferred_errors = []
+
+            def inflight_req():
+                try:
+                    conn_holder["conn"].request("GET", "/api/deferred")
+                except BaseException as exc:
+                    deferred_errors.append(exc)
+
+            worker_b = threading.Thread(target=inflight_req)
+            worker_b.start()
+            self.assertTrue(deferred_entered.wait(timeout=5))
+            conn_holder["conn"].close()
+            self.assertEqual(released, [])  # still held while worker_b is in-flight
+            deferred_release.set()
+            worker_b.join(timeout=5)
+            worker_a_finish.set()
+            worker_a.join(timeout=5)
+            self.assertFalse(worker_a.is_alive())
+            self.assertFalse(worker_b.is_alive())
+            self.assertEqual(deferred_errors, [])
+            self.assertEqual(released, [worker_b.ident])
+            self.assertNotIn(worker_b.ident, (worker_a.ident, main_tid))
+
+        # 4. _LeaseHolder lifecycle guards: failed enter, post-close run, double enter,
+        #    and genuine __exit__ exception propagation.
+        @contextlib.contextmanager
+        def failing_enter():
+            raise RuntimeError("enter failed")
+            yield  # pragma: no cover
+
+        bad_enter = backend._LeaseHolder(failing_enter())
+        with self.assertRaisesRegex(RuntimeError, "enter failed"):
+            bad_enter.enter()
+        bad_enter.close()  # no-op when enter never succeeded
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            bad_enter.run(lambda: None)
+
+        @contextlib.contextmanager
+        def failing_exit():
+            try:
+                yield "ok"
+            finally:
+                raise RuntimeError("real cleanup failure")
+
+        holder = backend._LeaseHolder(failing_exit())
+        self.assertEqual(holder.enter(), "ok")
+        with self.assertRaisesRegex(RuntimeError, "cannot be re-entered"):
+            holder.enter()
+        with self.assertRaisesRegex(RuntimeError, "real cleanup failure"):
+            holder.close()
+        holder.close()  # second close after failed exit is a safe no-op
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            holder.run(lambda: None)
+
 
 if __name__ == "__main__":
     unittest.main()

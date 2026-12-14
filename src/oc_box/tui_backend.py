@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from dataclasses import dataclass, field, replace
 import json
 import os
@@ -18,6 +19,46 @@ else:
     import session_terminal
     import status_report
     import workspace_service
+
+
+class _LeaseHolder:
+    """Bind a cross-thread workspace_service.attach lease to its own Context.
+
+    Dashboard workers enter the lease on a background thread while the UI
+    closes it later on the main thread (or after the final in-flight request).
+    Running __enter__ and __exit__ inside one dedicated contextvars.Context
+    keeps workspace_service's ContextVar resets valid across threads without
+    leaking _ATTACH_STREAM or _DEVICE_LEASE onto ambient worker contexts.
+    """
+
+    def __init__(self, lease):
+        self._lease = lease
+        self._context = contextvars.copy_context()
+        self._lock = threading.Lock()
+        self._entered = False
+        self._closed = False
+
+    def enter(self):
+        with self._lock:
+            if self._entered or self._closed:
+                raise RuntimeError("Lease context cannot be re-entered.")
+            connection = self._context.run(self._lease.__enter__)
+            self._entered = True
+            return connection
+
+    def run(self, func, *args, **kwargs):
+        with self._lock:
+            if not self._entered or self._closed:
+                raise RuntimeError("Lease context is not active.")
+            context = self._context.copy()
+        return context.run(func, *args, **kwargs)
+
+    def close(self):
+        with self._lock:
+            if not self._entered or self._closed:
+                return
+            self._closed = True
+            self._context.run(self._lease.__exit__, None, None, None)
 
 
 class DashboardError(ValueError):
@@ -524,12 +565,17 @@ class DashboardBackend:
             path, data = self.selected(workspace)
             if not str(data.get("opencode_version", "")).startswith("2."):
                 raise DashboardError("Live workspace browsing requires OpenCode V2.")
-            lease = workspace_service.attach(self._queries, path, data)
-            connection = lease.__enter__()
+            lease = _LeaseHolder(workspace_service.attach(self._queries, path, data))
+            connection = lease.enter()
 
             def request(method, target, value=None):
-                return self._workspace_connection_request(
-                    data, connection, method, target, value
+                return lease.run(
+                    self._workspace_connection_request,
+                    data,
+                    connection,
+                    method,
+                    target,
+                    value,
                 )
 
             origin, store = "workspace", workspace
@@ -564,7 +610,7 @@ class DashboardBackend:
                 if ready:
                     released = True
             if ready and lease:
-                lease.__exit__(None, None, None)
+                lease.close()
 
         def close():
             nonlocal closed
@@ -664,17 +710,16 @@ class DashboardBackend:
             raise TerminalAttachmentError("workspace-missing") from None
         if not str(data.get("opencode_version", "")).startswith("2."):
             raise TerminalAttachmentError("unsupported-version")
-        lease = workspace_service.attach(self._queries, path, data)
-        entered = False
+        lease = _LeaseHolder(workspace_service.attach(self._queries, path, data))
         stage = "attach"
         try:
-            connection = lease.__enter__()
-            entered = True
+            connection = lease.enter()
             target = session if session is not None else connection["session"]
             if not self.box.valid_session_id(target):
                 raise TerminalAttachmentError("invalid-session")
             stage = "session"
-            response = workspace_service.api(
+            response = lease.run(
+                workspace_service.api,
                 self.box,
                 data,
                 connection,
@@ -697,7 +742,8 @@ class DashboardBackend:
             ]
             if existing_only:
                 arguments.append(session_terminal.EXISTING_ONLY_ARGUMENT)
-            command = workspace_service.client_command(
+            command = lease.run(
+                workspace_service.client_command,
                 self.box,
                 data,
                 connection,
@@ -707,16 +753,15 @@ class DashboardBackend:
             return TerminalHandle(
                 command,
                 command.environment,
-                lambda: lease.__exit__(None, None, None),
+                lease.close,
                 target,
                 existing_only=existing_only,
             )
         except BaseException as error:
-            if entered:
-                try:
-                    lease.__exit__(None, None, None)
-                except Exception:
-                    pass
+            try:
+                lease.close()
+            except Exception:
+                pass
             if isinstance(error, TerminalAttachmentError) or not isinstance(
                 error, Exception
             ):
