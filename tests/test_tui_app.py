@@ -570,7 +570,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             app.screen.query_one("#pref-interval", Input).value = "17"
             app.screen.query_one("#pref-auto-refresh", Switch).value = False
             app.screen.query_one("#pref-log-follow", Switch).value = False
-            app.screen.query_one("#pref-details", Switch).value = True
+            app.screen.query_one("#pref-details", Switch).value = False
             app.screen.query_one("#pref-log-query", Input).value = "ready"
             app.screen.query_one("#pref-session-filter", Input).value = "example"
             await pilot.click("#preferences-apply")
@@ -580,7 +580,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app._settings_snapshot()["auto_refresh"])
             self.assertFalse(panel.dirty)
             self.assertFalse(app.query_one("#log-follow", Switch).value)
-            self.assertFalse(app.query_one("#workspace-details", Collapsible).collapsed)
+            self.assertTrue(app.query_one("#workspace-details", Collapsible).collapsed)
             self.assertEqual(app.log_query, "ready")
             self.assertEqual(app.query_one("#session-search", Input).value, "example")
             self.assertTrue(app.read_only)
@@ -700,7 +700,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(interval.type, "integer")
             panel.query_one("#pref-session-filter", Input).value = "retained draft"
             panel.query_one("#pref-auto-refresh", Switch).value = False
-            panel.query_one("#pref-details", Switch).value = True
+            panel.query_one("#pref-details", Switch).value = False
             panel.query_one("#pref-log-follow", Switch).value = False
             panel.query_one("#pref-log-query", Input).value = "retained log draft"
             applied = app._settings_snapshot()
@@ -915,7 +915,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 "interval": 59,
                 "auto_refresh": False,
-                "details": True,
+                "details": False,
                 "session_scope": "project",
                 "session_filter": "example",
                 "log_follow": False,
@@ -941,7 +941,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
                     app.screen.query_one("#pref-theme", Select).value,
                     DEFAULT_SETTINGS["theme"],
                 )
-                self.assertFalse(app.screen.query_one("#pref-details", Switch).value)
+                self.assertTrue(app.screen.query_one("#pref-details", Switch).value)
                 self.assertEqual(
                     app.screen.query_one("#pref-session-scope", Select).value, "global"
                 )

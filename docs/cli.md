@@ -1616,9 +1616,10 @@ selected workspace. Short CPU/RAM histories use fixed 0–100% scales, not
 auto-scaled sparklines. Workspace CPU
 numbers retain 100% = one core; the meter uses observed CPU quota when known.
 Unknown/unlimited capacity and unavailable readings are not shown as fake zeros.
-Raw report data and totals are unchanged. Full details/mounts remain in an
-expandable section, initially collapsed. Host readings and monitoring settings
-remain available with no current workspace.
+Raw report data and totals are unchanged. **Resource pressure** and full
+**Workspace details and mounts** appear in collapsible sections that are open by
+default on wide layouts and auto-collapsed on compact layouts. Host readings and
+monitoring settings remain available with no current workspace.
 
 For a selected running workspace, **−** / **+** by the CPU and RAM readings
 stage limit changes in half-core and 1 GiB steps. A bracketed value is the staged
@@ -1647,8 +1648,8 @@ The workspace table uses only supplied project/state/CPU/RAM data and explicit
 private-home scan results. Stopped/unknown readings are not fabricated zeros.
 The top **Workspaces** card summarizes pressure for every running workspace,
 including unavailable observations. The inventory **Monitor** column and
-**Pressure details** cover the same running workspaces. In **Selected
-workspace**, expand **Resource pressure** for live and saved limits, headroom,
+**Pressure details** cover the same running workspaces. **Resource pressure**
+(open by default on wide layouts) shows live and saved limits, headroom,
 peaks, denials, policy ceilings, and the last update outcome. Pausing the
 dashboard does not pause monitoring. Usage at or above 75% of the applicable
 limit is a warning and at or above 90% is critical. Kernel denials, sustained
@@ -1699,7 +1700,7 @@ connection), Logs (follow/source/severity/search),
 and read-only Safety/terminals (CLI-selected mode). **Reset to defaults** fills
 the form with factory dashboard preferences; click Apply to activate them, or
 Revert/Escape to discard the reset. Defaults include one-second automatic refresh,
-the `oc-box-navy` theme, collapsed details, global session scope, followed logs from all
+the `oc-box-navy` theme, expanded details, global session scope, followed logs from all
 loaded sources, and empty search filters. It never resets containers, history,
 favorites, retained logs or the CLI-selected safety mode. Revert/Escape discards edits;
 Apply changes only allowlisted dashboard preferences **for this session**, with

@@ -470,18 +470,56 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 activity_card = app.query_one("#activity-card")
                 activity = app.query_one("#overview-activity", Static)
 
-                # Wide collapsed: flush heights, side-by-side boxed collapsibles,
-                # zero horizontal overflow in Workspaces, activity fills bottom.
+                # Wide default: both Resource pressure and Workspace details start open
+                # side-by-side at matched height, with rounded Selected-workspace borders.
                 self.assertEqual(ws_card.region.height, inspector.region.height)
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
                 self.assertEqual(pressure.region.y, details.region.y)
+                self.assertEqual(pressure.region.height, details.region.height)
                 self.assertGreater(details.region.x, pressure.region.right)
-                self.assertEqual(pressure.region.height, 2)
-                self.assertEqual(details.region.height, 2)
+                self.assertFalse(table.show_horizontal_scrollbar)
+                self.assertLessEqual(
+                    table.virtual_size.width, table.scrollable_content_region.width
+                )
+                self.assertTrue(
+                    app.query_one("#workspace-pressure CollapsibleTitle")
+                    .render()
+                    .plain.startswith("╭─ ▼ Resource pressure ")
+                )
+                self.assertTrue(
+                    app.query_one("#workspace-details CollapsibleTitle")
+                    .render()
+                    .plain.startswith("╭─ ▼ Workspace details and mounts ")
+                )
+
+                # Resizing to 180x55 keeps both default-open side-by-side and fills bottom cleanly.
+                await pilot.resize_terminal(180, 55)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
+                self.assertEqual(pressure.region.y, details.region.y)
+                self.assertEqual(pressure.region.height, details.region.height)
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
                 self.assertFalse(table.show_horizontal_scrollbar)
                 self.assertLessEqual(
                     table.virtual_size.width, table.scrollable_content_region.width
                 )
+
+                # Collapsing both yields 2-row side-by-side headers and grows retained activity.
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                await pilot.pause()
+                pressure.collapsed = True
+                details.collapsed = True
+                await pilot.pause()
+                await pilot.pause()
+                self.assertEqual(pressure.region.y, details.region.y)
+                self.assertGreater(details.region.x, pressure.region.right)
+                self.assertEqual(pressure.region.height, 2)
+                self.assertEqual(details.region.height, 2)
+                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
                 self.assertTrue(
                     app.query_one("#workspace-pressure CollapsibleTitle")
                     .render()
@@ -547,19 +585,14 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(details.region.y, pressure.region.bottom)
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
 
-                # Collapsing both returns to side-by-side and re-expands activity.
-                pressure.collapsed = True
-                details.collapsed = True
-                await pilot.pause()
-                await pilot.pause()
-                self.assertEqual(pressure.region.y, details.region.y)
-                self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
-
-                # Compact sizes adapt without empty bottom space, including when
-                # an open collapsible leaves fewer than 5 rows for Retained activity.
+                # Entering compact mode auto-collapses both panels (matching inspector)
+                # and fills the compact viewport without empty bottom space.
                 await pilot.resize_terminal(90, 28)
                 await pilot.pause()
                 await pilot.pause()
+                self.assertTrue(inspector.collapsed)
+                self.assertTrue(pressure.collapsed)
+                self.assertTrue(details.collapsed)
                 self.assertTrue(activity_card.display)
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
 
@@ -582,11 +615,13 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(activity_card.display)
                 self.assertEqual(details.region.bottom, dashboard.region.bottom)
 
-                # Returning from compact to wide restores side-by-side flush layout.
-                await pilot.resize_terminal(140, 44)
+                # Returning from compact to wide restores the pre-compact open panels.
+                await pilot.resize_terminal(180, 55)
                 await pilot.pause()
                 await pilot.pause()
                 self.assertFalse(inspector.collapsed)
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
                 self.assertEqual(ws_card.region.height, inspector.region.height)
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
 
@@ -624,11 +659,33 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 table = app.query_one("#workspaces", DataTable)
                 ws_card = app.query_one("#workspace-card")
                 inspector = app.query_one("#workspace-inspector", Collapsible)
+                pressure = app.query_one("#workspace-pressure", BoxedCollapsible)
+                details = app.query_one("#workspace-details", BoxedCollapsible)
                 dashboard = app.query_one("#status-dashboard")
                 activity_card = app.query_one("#activity-card")
 
+                # Default open panels keep Workspaces free of horizontal scrollbars across wide thresholds.
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
                 for size in ((118, 38), (120, 40), (130, 40), (140, 44)):
-                    with self.subTest(size=size):
+                    with self.subTest(size=size, panels="open"):
+                        await pilot.resize_terminal(*size)
+                        await pilot.pause()
+                        await pilot.pause()
+                        self.assertFalse(table.show_horizontal_scrollbar)
+                        self.assertLessEqual(
+                            table.virtual_size.width,
+                            table.scrollable_content_region.width,
+                        )
+                        self.assertEqual(ws_card.region.height, inspector.region.height)
+
+                # Collapsed panels also keep Workspaces flush and Activity aligned to dashboard bottom.
+                pressure.collapsed = True
+                details.collapsed = True
+                await pilot.pause()
+                await pilot.pause()
+                for size in ((118, 38), (120, 40), (130, 40), (140, 44)):
+                    with self.subTest(size=size, panels="collapsed"):
                         await pilot.resize_terminal(*size)
                         await pilot.pause()
                         await pilot.pause()
@@ -671,4 +728,41 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 dashboard = app.query_one("#status-dashboard")
                 self.assertEqual(ws_card.region.height, inspector.region.height)
                 self.assertEqual(ws_card.region.height, 7)
+                self.assertFalse(
+                    app.query_one("#workspace-pressure", BoxedCollapsible).collapsed
+                )
+                self.assertFalse(
+                    app.query_one("#workspace-details", BoxedCollapsible).collapsed
+                )
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
+
+    async def test_compact_launch_opens_panels_on_widening_and_preserves_wide_folds(
+        self,
+    ):
+        app = DashboardApp(TwoWorkspaces(), demo=True, read_only=True)
+        with patch.object(app, "_tick"):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await self.ready(app, pilot)
+                pressure = app.query_one("#workspace-pressure", BoxedCollapsible)
+                details = app.query_one("#workspace-details", BoxedCollapsible)
+                self.assertTrue(pressure.collapsed)
+                self.assertTrue(details.collapsed)
+
+                # Widening a compact-launched dashboard opens both panels by default.
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertFalse(details.collapsed)
+
+                # A user's explicit fold in wide mode survives a compact round-trip.
+                details.collapsed = True
+                await pilot.pause()
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                self.assertTrue(pressure.collapsed)
+                self.assertTrue(details.collapsed)
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
+                self.assertFalse(pressure.collapsed)
+                self.assertTrue(details.collapsed)

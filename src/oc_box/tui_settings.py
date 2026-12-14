@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = MappingProxyType(
         "auto_refresh": True,
         "interval": 1,
         "theme": "oc-box-navy",
-        "details": False,
+        "details": True,
         "session_scope": "global",
         "session_filter": "",
         "log_follow": True,

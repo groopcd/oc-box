@@ -612,6 +612,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._workspace_col_widths = None
         self._status_layout_key = None
         self._compact_layout = None
+        self._wide_panel_collapsed = None
         self._catalog_generation = 0
         self.cpu_history = []
         self.ram_history = []
@@ -765,7 +766,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                     )
                         with Horizontal(id="overview-details", classes="-side-by-side"):
                             with BoxedCollapsible(
-                                title="Resource pressure", id="workspace-pressure"
+                                title="Resource pressure",
+                                collapsed=False,
+                                id="workspace-pressure",
                             ):
                                 yield PressureDetails(id="workspace-pressure-report")
                             with BoxedCollapsible(
@@ -1075,9 +1078,25 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def _responsive_layout(self, width, height):
         compact = width < 118 or height < 32
         if compact != self._compact_layout:
+            previous = self._compact_layout
             self._compact_layout = compact
             self.query_one("#body").screen.set_class(compact, "compact")
             self.query_one("#workspace-inspector", Collapsible).collapsed = compact
+            pressure = self.query_one("#workspace-pressure", Collapsible)
+            details = self.query_one("#workspace-details", Collapsible)
+            if compact:
+                if previous is False:
+                    self._wide_panel_collapsed = (pressure.collapsed, details.collapsed)
+                pressure.collapsed = True
+                details.collapsed = True
+            elif previous is True:
+                p_col, d_col = self._wide_panel_collapsed or (False, False)
+                self._wide_panel_collapsed = None
+                pressure.collapsed = p_col
+                details.collapsed = d_col
+            panel = self.query_one(SettingsPanel)
+            if not panel.dirty:
+                panel.load_values(self._settings_snapshot())
         self._sync_status_layout()
 
     def _handle_collapsible_toggle(self, event):
@@ -1673,6 +1692,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self.query_one("#workspace-details", Collapsible).collapsed = not values[
             "details"
         ]
+        if self._wide_panel_collapsed is not None:
+            self._wide_panel_collapsed = (
+                self._wide_panel_collapsed[0],
+                not values["details"],
+            )
         if values["details"]:
             self.query_one("#workspace-inspector", Collapsible).collapsed = False
         self._sync_status_layout()

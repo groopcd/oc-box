@@ -421,7 +421,7 @@ class DashboardSelectionTests(unittest.IsolatedAsyncioTestCase):
                             select.expanded, "drag must not open the selector"
                         )
                     elif control == "collapsible":
-                        self.assertTrue(
+                        self.assertFalse(
                             app.query_one("#workspace-details", Collapsible).collapsed
                         )
                     else:
@@ -445,7 +445,7 @@ class DashboardSelectionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(select.expanded)
                         await pilot.press("escape")
                     else:
-                        self.assertFalse(
+                        self.assertTrue(
                             app.query_one("#workspace-details", Collapsible).collapsed
                         )
                     self.assertEqual(
