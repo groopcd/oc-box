@@ -512,7 +512,7 @@ performing a session action updates the relevant view on demand.
 
 | Connection | Scope and side effects |
 | --- | --- |
-| Host global | The complete paginated native V2 inventory across projects, including children and archived sessions. Explicit Connect uses normal native CLI discovery and **may start the native host service**. |
+| Host global | The complete paginated native V2 inventory across projects, including children and archived sessions. Explicit Connect reuses an existing host OpenCode service when running, or starts an ephemeral local `serve --stdio` server with isolated `XDG_STATE_HOME` that is closed and reaped on Disconnect or dashboard exit. |
 | Host project | Native project sessions plus controller-directory archive associations only where their oc-box provenance can be verified. An archive title alone is not verification. |
 | Existing V2 workspace | The already-running private workspace service, through an explicit client lease. No owning start, vault unlock, or credential refresh; never redirect it to the host service. |
 

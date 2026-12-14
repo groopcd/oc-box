@@ -634,7 +634,7 @@ The separate **Host logging** card can save the private log directory and the op
 
 **Logs** offers sortable columns, optional column visibility, row details and RAW copy of the matching retained snapshot without table formatting. RAW preserves the safely retained representation, not unvalidated or unredacted input. An explicit system journal mirror read uses the bounded same-user reader; it does not enable journald mirroring, merge duplicate private events, or fall back to a different source. Loading external Podman logs remains separately explicit.
 
-The Sessions tab uses manual Connect/refresh. Host global discovery consumes the complete paginated native V2 API across projects, children and archived sessions. Host project views include controller archive associations only where provenance is verified. Explicit host Connect uses normal native CLI discovery and **may start the native host service**, even when session actions are read-only; visiting the tab alone does not. Workspace connections lease only an existing ready private V2 owner, never the host service. The lease is held until Disconnect or dashboard exit and visibly keeps owner shutdown waiting. Favorites live in private UI state, not native pins.
+The Sessions tab uses manual Connect/refresh. Host global discovery consumes the complete paginated native V2 API across projects, children and archived sessions. Host project views include controller archive associations only where provenance is verified. Explicit host Connect reuses an already-running host OpenCode service when @code{service*.json} is present, and otherwise runs an ephemeral local @code{serve --stdio} server with isolated @code{XDG_STATE_HOME} that is closed and reaped on Disconnect or dashboard exit (without leaving a persistent host service running), even when session actions are read-only; visiting the tab alone does not. Workspace connections lease only an existing ready private V2 owner, never the host service. The lease is held until Disconnect or dashboard exit and visibly keeps owner shutdown waiting. Favorites live in private UI state, not native pins.
 
 Disconnect is adjacent to Connect / refresh in the source toolbar. Moving the control does not change loading cancellation, native service ownership or lease release semantics.
 
@@ -1135,7 +1135,7 @@ Terminal-only. Open the restricted maintenance shell instead of a live V2 sessio
 
 @section --read-only
 
-With @code{tui}, disable session changes, terminal attachment/control, backup creation/restore, workspace removal and host logging saves. The dashboard does not delete archive files in any mode. Inspection and refresh remain available. Explicit native host Connect may still start the normal host service; this flag is not an offline/service-free mode. Opening the dashboard itself does not start a workspace or unlock credentials.
+With @code{tui}, disable session changes, terminal attachment/control, backup creation/restore, workspace removal and host logging saves. The dashboard does not delete archive files in any mode. Inspection and refresh remain available. Explicit native host Connect reuses an existing host service or runs a temporary local server closed on Disconnect; this flag is not an offline/service-free mode. Opening the dashboard itself does not start a workspace or unlock credentials.
 
 With @code{web}, open Studio in read-only mode without Send, composer setters, terminals, or browser-initiated manager mutations. Mutually exclusive with @code{--send-only}.
 

@@ -113,8 +113,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   updates, and distinguish verified results from uncertainty. Demo and read-only
   views may preview proposals but never apply them. Do not retry automatically or
   start, stop, or recreate workspaces for a fix. Storage limit edits remain
-  deferred; do not introduce resource-control RPCs. Host session Connect may use
-  normal native host discovery; workspace sources must use an existing private
+  deferred; do not introduce resource-control RPCs. Host session Connect reuses
+  an already-running host OpenCode service when ``service*.json`` is present,
+  and otherwise runs an ephemeral ``serve --stdio`` child with isolated
+  ``XDG_STATE_HOME`` (pointing at the real host ``XDG_DATA_HOME``) that is
+  positively reaped on disconnect/exit without creating real host
+  ``service*.json``; workspace sources must use an existing private
   owner, with explicit visible client leases. To manage the oc-box checkout
   itself, run an isolated non-editable package, not `--with-editable` launcher
   code inside that mount. Preserve APP/state exposure validation; a

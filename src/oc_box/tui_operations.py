@@ -249,6 +249,30 @@ class _OperationBackend(DashboardBackend):
         self._expected_host_pid = None
         self._expected_host_version = None
 
+    def _verify_host_info(self, response, *, expected_pid=None):
+        info = response.get("data", response) if isinstance(response, dict) else {}
+        pid = info.get("pid")
+        if (
+            type(pid) is not int
+            or pid <= 0
+            or (expected_pid is not None and pid != expected_pid)
+            or not str(info.get("version", "")).lstrip("v").startswith("2.")
+        ):
+            fail("native-service-unverified")
+        try:
+            version = opencode_compat.version(info.get("version", ""))
+        except (TypeError, ValueError):
+            fail("native-service-unverified")
+        if self._expected_host_pid is not None and pid != self._expected_host_pid:
+            fail("source-changed")
+        if (
+            self._expected_host_version is not None
+            and version != self._expected_host_version
+        ):
+            fail("source-changed")
+        self._expected_host_pid = pid
+        self._expected_host_version = version
+
     def host_request(self, method, target, value=None):
         if method.upper() == "POST" and target == "/api/experimental/session/import":
             command, body, ident = _session_import(value, "opencode")
@@ -279,27 +303,56 @@ class _OperationBackend(DashboardBackend):
             return None
         response = super().host_request(method, target, value)
         if method.upper() == "GET" and target == "/api/info":
-            info = response.get("data", response) if isinstance(response, dict) else {}
-            pid = info.get("pid")
+            self._verify_host_info(response)
+        return response
+
+    def _ephemeral_host_connection_request(self, service, method, target, value=None):
+        service_pid = getattr(service, "pid", None)
+        if method.upper() == "POST" and target == "/api/experimental/session/import":
+            server_url = getattr(service, "url", None)
             if (
-                type(pid) is not int
-                or pid <= 0
-                or not str(info.get("version", "")).lstrip("v").startswith("2.")
+                type(server_url) is not str
+                or re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", server_url)
+                is None
             ):
                 fail("native-service-unverified")
+            command, body, ident = _session_import(
+                value, service.executable, server=server_url
+            )
+            self._ephemeral_host_connection_request(service, "GET", "/api/info")
+            version = self.box.run(
+                [service.executable, "--version"],
+                env=service.cli_env(include_password=False),
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                private=True,
+                timeout=15,
+            )
             try:
-                version = opencode_compat.version(info.get("version", ""))
+                cli_version = opencode_compat.version(version.stdout)
             except (TypeError, ValueError):
-                fail("native-service-unverified")
-            if self._expected_host_pid is not None and pid != self._expected_host_pid:
-                fail("source-changed")
-            if (
-                self._expected_host_version is not None
-                and version != self._expected_host_version
-            ):
-                fail("source-changed")
-            self._expected_host_pid = pid
-            self._expected_host_version = version
+                fail("native-version-unverified")
+            if cli_version != self._expected_host_version:
+                fail("native-version-mismatch")
+            response = self.box.run(
+                command,
+                input=body,
+                env=service.cli_env(include_password=True),
+                capture=True,
+                private=True,
+                timeout=60,
+            )
+            _import_acknowledged(response, ident)
+            self._ephemeral_host_connection_request(service, "GET", "/api/info")
+            return None
+        response = super()._ephemeral_host_connection_request(
+            service, method, target, value
+        )
+        if method.upper() == "GET" and target == "/api/info":
+            self._verify_host_info(
+                response,
+                expected_pid=service_pid if type(service_pid) is int else None,
+            )
         return response
 
     def _workspace_connection_request(

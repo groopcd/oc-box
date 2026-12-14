@@ -1744,8 +1744,11 @@ to a different source. Loading external Podman logs remains separately explicit.
 The Sessions tab uses manual Connect/refresh. Host global discovery consumes the
 complete paginated native V2 API across projects, children and archived sessions. Host
 project views include controller archive associations only where provenance is
-verified. Explicit host Connect uses normal native CLI discovery and **may start
-the native host service**, even when session actions are read-only; visiting the
+verified. Explicit host Connect reuses an already-running host OpenCode service
+when `service*.json` is present, and otherwise runs an ephemeral local
+`serve --stdio` server with isolated `XDG_STATE_HOME` that is closed and reaped
+on Disconnect or dashboard exit (without leaving a persistent host service
+running), even when session actions are read-only; visiting the
 tab alone does not. Workspace connections lease only an existing ready private
 V2 owner, never the host service. The lease is held until Disconnect or dashboard
 exit and visibly keeps owner shutdown waiting. Favorites live in private UI
@@ -3159,8 +3162,9 @@ the existing maintenance shell.
 With `tui`, disable session changes, terminal attachment/control, backup
 creation/restore, workspace removal and host logging saves. The dashboard
 does not delete archive files in any mode. Inspection
-and refresh remain available. Explicit native host Connect may still start
-the normal host service; this flag is not an offline/service-free mode. Opening
+and refresh remain available. Explicit native host Connect reuses an existing
+host service or runs a temporary local server closed on Disconnect; this flag
+is not an offline/service-free mode. Opening
 the dashboard itself does not start a workspace or unlock credentials.
 
 With `web`, open Studio in read-only mode without Send, composer setters,

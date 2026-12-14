@@ -1943,12 +1943,15 @@ The Sessions tab uses manual Connect/refresh.  Host global discovery
 consumes the complete paginated native V2 API across projects, children
 and archived sessions.  Host project views include controller archive
 associations only where provenance is verified.  Explicit host Connect
-uses normal native CLI discovery and **may start the native host
-service**, even when session actions are read-only; visiting the tab
-alone does not.  Workspace connections lease only an existing ready
-private V2 owner, never the host service.  The lease is held until
-Disconnect or dashboard exit and visibly keeps owner shutdown waiting.
-Favorites live in private UI state, not native pins.
+reuses an already-running host OpenCode service when ‘service*.json’ is
+present, and otherwise runs an ephemeral local ‘serve --stdio’ server
+with isolated ‘XDG_STATE_HOME’ that is closed and reaped on Disconnect
+or dashboard exit (without leaving a persistent host service running),
+even when session actions are read-only; visiting the tab alone does
+not.  Workspace connections lease only an existing ready private V2
+owner, never the host service.  The lease is held until Disconnect or
+dashboard exit and visibly keeps owner shutdown waiting.  Favorites live
+in private UI state, not native pins.
 
 Disconnect is adjacent to Connect / refresh in the source toolbar.
 Moving the control does not change loading cancellation, native service
@@ -3486,10 +3489,10 @@ flag, terminal joins an active V2 session's actual persistent shell PTY;
 With ‘tui’, disable session changes, terminal attachment/control, backup
 creation/restore, workspace removal and host logging saves.  The
 dashboard does not delete archive files in any mode.  Inspection and
-refresh remain available.  Explicit native host Connect may still start
-the normal host service; this flag is not an offline/service-free mode.
-Opening the dashboard itself does not start a workspace or unlock
-credentials.
+refresh remain available.  Explicit native host Connect reuses an
+existing host service or runs a temporary local server closed on
+Disconnect; this flag is not an offline/service-free mode.  Opening the
+dashboard itself does not start a workspace or unlock credentials.
 
 With ‘web’, open Studio in read-only mode without Send, composer
 setters, terminals, or browser-initiated manager mutations.  Mutually
@@ -6643,20 +6646,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6659
 Node: Commands12639
-Node: Options196897
-Node: Lifecycle and persistence288699
-Node: Distribution images291118
-Node: Sessions and recovery296405
-Node: Devices and host permissions303091
-Node: Resource reports305448
-Node: Configuration and environment307788
-Node: Files319169
-Node: Exit status330079
-Node: Examples331487
-Node: Troubleshooting333655
-Node: Installation and manuals346322
-Node: Authors and license356728
-Node: See also357335
+Node: Options197118
+Node: Lifecycle and persistence288967
+Node: Distribution images291386
+Node: Sessions and recovery296673
+Node: Devices and host permissions303359
+Node: Resource reports305716
+Node: Configuration and environment308056
+Node: Files319437
+Node: Exit status330347
+Node: Examples331755
+Node: Troubleshooting333923
+Node: Installation and manuals346590
+Node: Authors and license356996
+Node: See also357603
 
 End Tag Table
 

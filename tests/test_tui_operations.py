@@ -1232,6 +1232,133 @@ class OperationTests(unittest.TestCase):
         )
         self.assertEqual(self.forbidden["run"].call_count, 2)
 
+    def test_ephemeral_host_import_uses_server_flag_isolated_env_and_pins_pid(self):
+        payload = self.import_payload(large=True)
+        info_reply = {"data": {"pid": 77, "version": "2.5.1"}}
+        fake_service = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=77,
+            request=Mock(side_effect=lambda *_a, **_k: dict(info_reply)),
+            cli_env=lambda *, include_password=False: (
+                {
+                    "XDG_STATE_HOME": "/tmp/isolated-state",
+                    "OPENCODE_PASSWORD": "PRIVATE_EPHEMERAL_PW",
+                }
+                if include_password
+                else {"XDG_STATE_HOME": "/tmp/isolated-state"}
+            ),
+        )
+        seen_cmds = []
+
+        def fake_run(command, **kwargs):
+            seen_cmds.append((command, kwargs))
+            self.assertNotIn("PRIVATE_EPHEMERAL_PW", json.dumps(command))
+            if command[1:] == ["--version"]:
+                self.assertNotIn("OPENCODE_PASSWORD", kwargs["env"])
+                return SimpleNamespace(stdout="opencode 2.5.1\n")
+            self.assertEqual(
+                command,
+                [
+                    "/opt/oc-box/runtime/bin/opencode",
+                    "session",
+                    "import",
+                    "/proc/self/fd/0",
+                    "--directory",
+                    str(self.project),
+                    "--server",
+                    "http://127.0.0.1:41234",
+                ],
+            )
+            self.assertEqual(kwargs["env"]["OPENCODE_PASSWORD"], "PRIVATE_EPHEMERAL_PW")
+            self.assertEqual(kwargs["env"]["XDG_STATE_HOME"], "/tmp/isolated-state")
+            self.assertEqual(json.loads(kwargs["input"]), payload)
+            self.assertTrue(kwargs["private"])
+            return SimpleNamespace(stdout="Imported session: ses_restored\n")
+
+        self.forbidden["run"].side_effect = fake_run
+        op_backend = operations._OperationBackend(box)
+        self.assertIsNone(
+            op_backend._ephemeral_host_connection_request(
+                fake_service, "POST", "/api/experimental/session/import", payload
+            )
+        )
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(fake_service.request.call_count, 2)
+        self.assertEqual(op_backend._expected_host_pid, 77)
+
+        # Version mismatch refuses before running import.
+        self.forbidden["run"].side_effect = [SimpleNamespace(stdout="opencode 2.4.0\n")]
+        self.refusal(
+            "native-version-mismatch",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            fake_service,
+            "POST",
+            "/api/experimental/session/import",
+            payload,
+        )
+
+        # Missing/invalid service.url refuses BEFORE invoking session import.
+        for bad_url in (None, "https://127.0.0.1:41234", "http://example.com:41234"):
+            bad_svc = SimpleNamespace(
+                executable="/opt/oc-box/runtime/bin/opencode",
+                url=bad_url,
+                pid=77,
+                request=Mock(),
+                cli_env=fake_service.cli_env,
+            )
+            self.refusal(
+                "native-service-unverified",
+                operations._OperationBackend(box)._ephemeral_host_connection_request,
+                bad_svc,
+                "POST",
+                "/api/experimental/session/import",
+                payload,
+            )
+            bad_svc.request.assert_not_called()
+
+        # Mismatched pid vs service.pid on GET /api/info refuses native-service-unverified.
+        wrong_pid_svc = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=99,
+            request=Mock(return_value={"data": {"pid": 77, "version": "2.5.1"}}),
+            cli_env=fake_service.cli_env,
+        )
+        self.refusal(
+            "native-service-unverified",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            wrong_pid_svc,
+            "GET",
+            "/api/info",
+        )
+
+        # Changed PID on post-import check raises source-changed.
+        pids = iter([77, 78])
+        fake_service_changed = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=None,
+            request=Mock(
+                side_effect=lambda *_a, **_k: {
+                    "data": {"pid": next(pids), "version": "2.5.1"}
+                }
+            ),
+            cli_env=fake_service.cli_env,
+        )
+        self.forbidden["run"].side_effect = [
+            SimpleNamespace(stdout="opencode 2.5.1\n"),
+            SimpleNamespace(stdout="Imported session: ses_restored\n"),
+        ]
+        self.refusal(
+            "source-changed",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            fake_service_changed,
+            "POST",
+            "/api/experimental/session/import",
+            payload,
+        )
+
     def test_cancelled_operation_review_is_not_reusable(self):
         plan = self.plan(workspace=self.ident)
         self.controller.cancel(plan)
