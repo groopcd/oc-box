@@ -213,6 +213,25 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let lastTranscriptKey = "";
   let chatActive = false;
   let chatPollTimer = null;
+  let forceScrollEnd = false;
+  let scrollEndRaf = null;
+
+  function scrollTranscriptToEnd() {
+    if (!liveRail) return;
+    const sid = root.sessionID;
+    const apply = () => {
+      if (!alive() || root.sessionID !== sid) return;
+      transcriptMount.scrollTop = transcriptMount.scrollHeight;
+    };
+    apply();
+    if (typeof requestAnimationFrame === "function") {
+      if (scrollEndRaf !== null) cancelAnimationFrame(scrollEndRaf);
+      scrollEndRaf = requestAnimationFrame(() => {
+        scrollEndRaf = null;
+        apply();
+      });
+    }
+  }
 
   function waitForIdle(timeoutMs = 10000) {
     if (!pending) return Promise.resolve();
@@ -411,9 +430,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         notice.textContent = manual;
         if (liveRail) {
           chatActive = true;
+          forceScrollEnd = true;
           transcript.setActivity?.({
             running: true, phase: "thinking", label: "Queued · waiting for OpenCode…", tools: [], jobs: 0,
           });
+          scrollTranscriptToEnd();
           scheduleChatPoll(500);
         } else {
           try { followOnce(epoch); } catch { stopFollow(); }
@@ -458,6 +479,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         lastTranscriptKey = transcriptKey(root.sessionID, value);
         syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
+        if (first && liveRail) scrollTranscriptToEnd();
       }
     } catch {
       if (current()) {
@@ -485,13 +507,16 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       syncActivity(value);
       const nextKey = transcriptKey(sid, value);
       if (nextKey === lastTranscriptKey) return;
-      const stick = (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
+      const stick = forceScrollEnd ||
+        (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
       const prevTop = transcriptMount.scrollTop;
       const ticket = transcript.beginRefresh() ?? transcript.begin();
       if (ticket !== null && transcript.commit(ticket, value)) {
         lastTranscriptKey = nextKey;
         notice.textContent = "";
-        transcriptMount.scrollTop = stick ? transcriptMount.scrollHeight : prevTop;
+        forceScrollEnd = false;
+        if (stick) scrollTranscriptToEnd();
+        else transcriptMount.scrollTop = prevTop;
         if (refreshSidebar) void refreshSidebar();
       }
     } catch { /* silent retry on next poll tick */ }
@@ -630,6 +655,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   window.addEventListener("pagehide", () => {
     stopObservations();
     stopChatPoll();
+    if (scrollEndRaf !== null) {
+      cancelAnimationFrame(scrollEndRaf);
+      scrollEndRaf = null;
+    }
     controller.abort();
     key = null;
     transcript.clear();
@@ -686,6 +715,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           lastTranscriptKey = transcriptKey(nextID, value);
           syncActivity(value);
           notice.textContent = "";
+          forceScrollEnd = false;
+          scrollTranscriptToEnd();
         }
         if (refreshSidebar) void refreshSidebar();
         if (liveRail) scheduleChatPoll();

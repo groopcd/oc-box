@@ -628,7 +628,12 @@ def run_browser_smoke(
                     has_text="web studio",
                 ).click()
                 page.wait_for_function(
-                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SLOW_THINK_ACK_OK")""",
+                    """() => {
+                      const el = document.getElementById("workspace-studio-transcript");
+                      if (!el || !(el.textContent || "").includes("SLOW_THINK_ACK_OK")) return false;
+                      const overflow = el.scrollHeight - el.clientHeight;
+                      return overflow > 40 && el.scrollTop > 0 && (el.scrollHeight - el.scrollTop - el.clientHeight) <= 4;
+                    }""",
                     timeout=20_000,
                 )
 
