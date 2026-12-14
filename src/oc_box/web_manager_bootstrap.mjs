@@ -617,18 +617,23 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       layoutPicker.setAttribute("aria-label", "Workspace layout");
       const layoutButtons = new Map();
 
-      function applyLayout(mode) {
+      let sessionSidebarApi = null;
+      function applyLayout(mode, rightPane = null) {
         const next = Object.hasOwn(layoutNotes, mode) ? mode : "studio";
+        const pane = rightPane ?? (next === "focus" ? "none" : "inspector");
         mainEl.dataset.layout = next;
-        mainEl.dataset.inspectorHidden = next === "focus" ? "true" : "false";
+        mainEl.dataset.rightPane = pane;
+        mainEl.dataset.inspectorHidden = pane === "none" ? "true" : "false";
         if (next !== "manager") mainEl.dataset.railHidden = "false";
         const [lead, detail] = layoutNotes[next];
         layoutStrong.textContent = lead;
         layoutDesc.textContent = detail;
         for (const [k, btn] of layoutButtons) btn.setAttribute("aria-pressed", String(k === next));
-        toggleInspector.setAttribute("aria-pressed", String(next !== "focus"));
+        toggleInspector.setAttribute("aria-pressed", String(pane === "inspector"));
+        toggleSidebar.setAttribute("aria-pressed", String(pane === "sidebar"));
         toggleRail.setAttribute("aria-pressed", String(mainEl.dataset.railHidden !== "true"));
         rail.hidden = mainEl.dataset.railHidden === "true" || next === "manager";
+        sessionSidebarApi?.setDock(pane === "sidebar" ? "right" : "rail", mainEl, () => applyLayout("focus", "none"));
       }
 
       for (const [key, badge, label] of [
@@ -684,16 +689,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
       const list = document.createElement("div");
       list.className = "studio-rail-list";
-
-      const railNav = document.createElement("nav");
-      railNav.className = "studio-rail-nav";
-      railNav.setAttribute("aria-label", "Workspace manager views");
-      const railNavTitle = document.createElement("p");
-      railNavTitle.className = "studio-rail-section";
-      railNavTitle.textContent = "WORKSPACE MANAGER";
-      const railNavList = document.createElement("div");
-      railNavList.className = "studio-rail-nav-list";
-      railNav.append(railNavTitle, railNavList);
 
       const footer = document.createElement("p");
       footer.className = "studio-rail-footer";
@@ -892,25 +887,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         const syncSelected = () => {
           const selected = navActions.find(a => a.button.getAttribute("aria-selected") === "true");
           if (selected) inspTitle.textContent = selected.label;
-          for (const nb of railNavList.querySelectorAll("button")) {
-            nb.setAttribute("aria-current", String(nb.textContent === selected?.label));
-          }
         };
-        const navItems = navActions.map(({ label, button: panelBtn, activate }) => {
-          const nb = document.createElement("button");
-          nb.type = "button";
-          nb.className = "studio-rail-nav-btn";
-          nb.textContent = label;
-          nb.addEventListener("click", ev => {
-            if (!ev.isTrusted) return;
-            if (mainEl.dataset.layout === "focus") applyLayout("studio");
-            activate();
-            syncSelected();
-          });
+        for (const { button: panelBtn } of navActions) {
           panelBtn.addEventListener("click", () => queueMicrotask(syncSelected));
-          return nb;
-        });
-        railNavList.replaceChildren(...navItems);
+        }
         syncSelected();
       };
 
@@ -955,7 +935,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       }, listenerOptions);
       scheduleRailPoll(4500);
 
-      rail.append(railHead, search, tabBar, list, railNav, footer);
+      rail.append(railHead, search, tabBar, list, footer);
 
       const toggleRail = document.createElement("button");
       toggleRail.type = "button";
@@ -968,6 +948,16 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         mainEl.dataset.railHidden = hidden ? "true" : "false";
         toggleRail.setAttribute("aria-pressed", String(!hidden));
       });
+      const toggleSidebar = document.createElement("button");
+      toggleSidebar.type = "button";
+      toggleSidebar.id = "studio-toggle-sidebar";
+      toggleSidebar.textContent = "Sidebar";
+      toggleSidebar.setAttribute("aria-pressed", "false");
+      toggleSidebar.addEventListener("click", ev => {
+        if (!ev.isTrusted) return;
+        if (mainEl.dataset.rightPane === "sidebar") applyLayout("focus", "none");
+        else applyLayout("studio", "sidebar");
+      });
       const toggleInspector = document.createElement("button");
       toggleInspector.type = "button";
       toggleInspector.id = "studio-toggle-inspector";
@@ -975,7 +965,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       toggleInspector.setAttribute("aria-pressed", "true");
       toggleInspector.addEventListener("click", ev => {
         if (!ev.isTrusted) return;
-        applyLayout(mainEl.dataset.inspectorHidden === "true" ? "studio" : "focus");
+        if (mainEl.dataset.rightPane === "inspector") applyLayout("focus", "none");
+        else applyLayout("studio", "inspector");
       });
 
       mainEl.insertBefore(masthead, mainEl.firstChild);
@@ -986,6 +977,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       mainEl.insertBefore(inspectorHead, tabs);
       chatChoice.insertBefore(convTitle, chatChoice.firstChild);
       chatChoice.insertBefore(toggleRail, viewStatus);
+      chatChoice.insertBefore(toggleSidebar, viewStatus);
       chatChoice.insertBefore(toggleInspector, viewStatus);
       // Drop Original OpenCode switcher UI in live Studio; Chat is the native Studio experience.
       chat.hidden = true;
@@ -995,13 +987,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         handleLivePanel = livePanelsMod.mountLiveStudioPanels({
           document, mainEl, status, alive, runLive, listenerOptions,
         });
-        const sb = livePanelsMod.mountSessionSidebar({
-          document, rail, beforeNode: railNav, alive, runLive,
+        sessionSidebarApi = livePanelsMod.mountSessionSidebar({
+          document, rail, beforeNode: footer, alive, runLive,
         });
-        refreshSidebar = sb.refresh;
+        refreshSidebar = sessionSidebarApi.refresh;
       }
 
-      applyLayout("studio");
+      applyLayout("studio", "inspector");
     }
   }
 

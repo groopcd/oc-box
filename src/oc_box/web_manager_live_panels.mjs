@@ -297,18 +297,35 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     cardEls.set(id, { el: card, body, minBtn, maxBtn });
   }
 
+  function clearCustomSizes() {
+    for (const rec of cardEls.values()) {
+      rec.el.style.width = "";
+      rec.el.style.height = "";
+      rec.el.classList.remove("is-custom-size");
+    }
+  }
+
+  let lastDeckWidth = 0;
+  if (typeof document.defaultView?.ResizeObserver === "function") {
+    new document.defaultView.ResizeObserver(() => {
+      const w = Math.round(deck.clientWidth || 0);
+      if (w <= 0) return;
+      if (lastDeckWidth > 0 && Math.abs(w - lastDeckWidth) >= 16) {
+        clearCustomSizes();
+      }
+      lastDeckWidth = w;
+    }).observe(deck);
+  }
+
   resetCardsBtn.addEventListener("click", ev => {
     if (!ev.isTrusted) return;
     maximizedId = null;
     minimizedSet.clear();
     closedSet.clear();
+    clearCustomSizes();
     for (const [id] of cardSpecs) {
       const rec = cardEls.get(id);
-      if (!rec) continue;
-      rec.el.style.width = "";
-      rec.el.style.height = "";
-      rec.el.classList.remove("is-custom-size");
-      deck.append(rec.el);
+      if (rec) deck.append(rec.el);
     }
     syncCardStates();
   });
@@ -540,13 +557,14 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       for (const [k, v] of [
         ["OS", w.os_label || w.distro || "linux"],
         ["OpenCode", w.opencode_version || "n/a"],
-        ["oc-box", w.oc_box_version || "n/a"],
+        ["oc-box", (w.oc_box_version || "n/a").split("+")[0]],
         ["Uptime", fmtUptime(w.uptime_seconds)],
         ["Project dir", w.project_status || "unknown"],
         ["Restarts / OOM", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`],
       ]) {
         const dt = document.createElement("dt"); dt.textContent = k;
         const dd = document.createElement("dd"); dd.textContent = v;
+        dd.title = k === "oc-box" && w.oc_box_version ? w.oc_box_version : v;
         kv.append(dt, dd);
       }
       const nodes = [badge, kv];
@@ -913,7 +931,14 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
   heading.textContent = "SESSION SIDEBAR";
   const runPill = document.createElement("span");
   runPill.className = "studio-sidebar-state";
-  head.append(heading, runPill);
+  const closeSbBtn = document.createElement("button");
+  closeSbBtn.type = "button";
+  closeSbBtn.className = "studio-sidebar-close";
+  closeSbBtn.textContent = "×";
+  closeSbBtn.title = "Close sidebar";
+  closeSbBtn.setAttribute("aria-label", "Close sidebar");
+  closeSbBtn.hidden = true;
+  head.append(heading, runPill, closeSbBtn);
 
   const body = document.createElement("div");
   body.className = "studio-sidebar-body";
@@ -1116,8 +1141,9 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
   }
 
   let sbTimer = null;
+  let dockedRight = false;
   async function refresh({ wait = false } = {}) {
-    if (!alive() || document.hidden || rail.hidden) return;
+    if (!alive() || document.hidden || (!dockedRight && rail.hidden)) return;
     try {
       const data = await runLive(10, "", { wait });
       if (data && alive()) renderSidebar(data);
@@ -1135,6 +1161,24 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     }, delayMs);
   }
 
+  function setDock(mode, mainEl, onCloseRight = null) {
+    dockedRight = mode === "right";
+    closeSbBtn.hidden = !dockedRight;
+    closeSbBtn.onclick = dockedRight && onCloseRight
+      ? ev => { if (ev.isTrusted) onCloseRight(); }
+      : null;
+    if (dockedRight) {
+      hsplit.hidden = true;
+      sidebar.dataset.dock = "right";
+      mainEl.append(sidebar);
+      void refresh({ wait: false });
+    } else {
+      sidebar.dataset.dock = "rail";
+      hsplit.hidden = false;
+      rail.insertBefore(sidebar, beforeNode);
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && sbTimer !== null) {
       clearTimeout(sbTimer);
@@ -1144,5 +1188,5 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     }
   });
   scheduleSidebar(1200);
-  return Object.freeze({ refresh: () => refresh({ wait: true }) });
+  return Object.freeze({ refresh: () => refresh({ wait: true }), setDock });
 }

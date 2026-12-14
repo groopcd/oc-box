@@ -1101,7 +1101,7 @@ main[data-studio-rail="true"] #studio-chat-choice button {
 .studio-status-deck {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: stretch;
   align-content: flex-start;
   gap: 10px;
   width: 100%;
@@ -1193,10 +1193,19 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   color: var(--workspace-ok);
 }
 
-.studio-sidebar-refresh {
-  padding: 1px 6px;
-  font-size: 12px;
-  line-height: 1.2;
+.studio-sidebar-close {
+  padding: 2px 7px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+#studio-session-sidebar[data-dock="right"] {
+  height: 100%;
+  min-height: 0;
+  max-height: 100%;
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--workspace-panel);
 }
 
 .studio-sidebar-body {
@@ -1356,6 +1365,7 @@ main[data-studio-rail="true"] #studio-chat-choice button {
 
 .studio-dash-card.is-custom-size {
   flex: 0 0 auto;
+  align-self: flex-start;
 }
 
 .studio-dash-card.is-minimized {
@@ -1516,8 +1526,13 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px solid rgba(36, 52, 71, 0.65);
+}
+
+.studio-dash-card[data-card-id="ws-cpu"] .studio-stepper,
+.studio-dash-card[data-card-id="ws-mem"] .studio-stepper {
+  margin-top: auto;
 }
 
 .studio-stepper button {
@@ -1560,7 +1575,9 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   text-align: right;
   font-family: var(--workspace-mono);
   color: var(--workspace-text);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .studio-state-pill {
@@ -1921,6 +1938,31 @@ main[data-studio-rail="true"] #studio-chat-choice button {
 
   main[data-studio-rail="true"] #studio-view-status {
     display: none;
+  }
+
+  /* Right-pane Session Sidebar mode: replaces Inspector cleanly on right column */
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-inspector-head,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-approved-panels,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-approval-check,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-live-status,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-live-settings,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-status,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-settings,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-terminal,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-workspace-actions,
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-session-backup-result {
+    display: none !important;
+  }
+
+  main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-session-sidebar[data-dock="right"] {
+    grid-column: 5;
+    grid-row: 3 / span 5;
+    height: 100%;
+    max-height: 100%;
+  }
+
+  main[data-studio-rail="true"][data-rail-hidden="true"][data-right-pane="sidebar"] #studio-session-sidebar[data-dock="right"] {
+    grid-column: 3;
   }
 
   /* Chat focus: hide Inspector & right divider */
