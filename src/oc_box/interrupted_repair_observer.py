@@ -663,20 +663,38 @@ def _relation_sql(capabilities):
 
 
 def _discovery_sql(capabilities):
+    if capabilities.job_table:
+        job_predicate = (
+            "  AND (\n"
+            "    EXISTS (\n"
+            "      SELECT 1 FROM main.job AS j\n"
+            "      WHERE j.child_session_id = s.id AND j.session_id = p.id AND j.id = s.id\n"
+            "        AND j.kind = 'subagent' AND j.status = 'running'\n"
+            "    )\n"
+            "    OR NOT EXISTS (\n"
+            "      SELECT 1 FROM main.job AS j\n"
+            "      WHERE j.session_id = s.id OR j.child_session_id = s.id OR j.id = s.id\n"
+            "        OR (typeof(j.recovery) = 'text' AND json_valid(j.recovery)\n"
+            "            AND json_extract(j.recovery, '$.childSessionID') = s.id)\n"
+            "    )\n"
+            "  )\n"
+        )
+    else:
+        job_predicate = ""
     return f"""
 SELECT DISTINCT CASE WHEN length(s.id) = 30 THEN s.id END
 {_relation_sql(capabilities)}
-JOIN main.job AS j ON j.child_session_id = s.id AND j.session_id = p.id AND j.id = s.id
 JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = (
   SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id
 )
 WHERE s.directory = ? AND s.id != p.id AND p.parent_id IS NULL
   AND s.time_archived IS NULL AND p.time_archived IS NULL
+  AND s.time_compacting IS NULL
   AND s.revert IS NULL AND p.revert IS NULL
   AND typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64
-  AND j.kind = 'subagent' AND j.status = 'running'
+  AND NOT EXISTS (SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id)
   AND m.type = 'assistant' AND json_type(m.data, '$.time.completed') IS NULL
-ORDER BY 1 LIMIT ?
+{job_predicate}ORDER BY 1 LIMIT ?
 """
 
 
@@ -803,6 +821,8 @@ SELECT CASE WHEN j.kind = 'subagent' AND j.session_id = :parent
       CASE WHEN j.status IN ('running', 'completed', 'error', 'cancelled') THEN j.status END
 FROM main.job AS j
 WHERE j.session_id = :child OR j.child_session_id = :child OR j.id = :child
+   OR (typeof(j.recovery) = 'text' AND json_valid(j.recovery)
+       AND json_extract(j.recovery, '$.childSessionID') = :child)
 LIMIT {_MAX_COUNTS + 1}
 """
 
@@ -831,6 +851,8 @@ def _session_absent(connection, session, capabilities):
         and connection.execute(
             "SELECT 1 FROM main.job"
             " WHERE session_id = :child OR child_session_id = :child OR id = :child"
+            " OR (typeof(recovery) = 'text' AND json_valid(recovery)"
+            " AND json_extract(recovery, '$.childSessionID') = :child)"
             " LIMIT 1",
             {"child": session},
         ).fetchone()
@@ -969,8 +991,6 @@ def _rows(connection, directory, targets, capabilities=None):
                     "target-unavailable",
                 )
         return rows
-    if not capabilities.job_table:
-        return []
     candidates = connection.execute(
         _discovery_sql(capabilities), (directory, _MAX_DISCOVERY + 1)
     ).fetchall()
@@ -981,7 +1001,20 @@ def _rows(connection, directory, targets, capabilities=None):
         row = _row(connection, directory, session, None, capabilities)
         if (
             row is not None
-            and row["job_status"] == "running"
+            and (
+                (
+                    row["job_count"] == 1
+                    and row["job"] is not None
+                    and row["job_status"] == "running"
+                    and row["job_kind"] == "subagent"
+                )
+                or (
+                    row["job_count"] == 0
+                    and row["job"] is None
+                    and row["job_status"] is None
+                    and row["job_kind"] is None
+                )
+            )
             and not any(
                 row[key]
                 for key in (
@@ -1040,17 +1073,18 @@ def _subagent_child_settled_or_missing(connection, child_id):
     return type(completed) is int and 0 <= completed <= _MAX_NATIVE_TIME
 
 
-def _orphan_job_count(connection, capabilities=None):
-    """Count running shell and missing/settled-child subagent job rows read-only."""
+def _orphan_job_breakdown(connection, capabilities=None):
+    """Return (running_shell_count, settled_or_missing_subagent_count) read-only."""
     if capabilities is not None and not capabilities.job_table:
-        return 0
+        return 0, 0
     shell_row = connection.execute(
         "SELECT count(*) FROM ("
         "  SELECT 1 FROM main.job WHERE status = 'running' AND kind = 'shell' LIMIT ?"
         ")",
         (_MAX_COUNTS,),
     ).fetchone()
-    count = shell_row[0] if shell_row and type(shell_row[0]) is int else 0
+    shell_count = shell_row[0] if shell_row and type(shell_row[0]) is int else 0
+    subagent_count = 0
     subagents = connection.execute(
         "SELECT child_session_id, id, "
         "CASE WHEN typeof(recovery) = 'text' AND json_valid(recovery) "
@@ -1068,8 +1102,14 @@ def _orphan_job_count(connection, capabilities=None):
         if mismatch:
             continue
         if _subagent_child_settled_or_missing(connection, child_id):
-            count += 1
-    return count
+            subagent_count += 1
+    return shell_count, subagent_count
+
+
+def _orphan_job_count(connection, capabilities=None):
+    """Count running shell and missing/settled-child subagent job rows read-only."""
+    shell_count, subagent_count = _orphan_job_breakdown(connection, capabilities)
+    return shell_count + subagent_count
 
 
 def _snapshot(sqlite, source, directory, targets, deadline):
@@ -1113,9 +1153,12 @@ def _snapshot(sqlite, source, directory, targets, deadline):
             )
             connection.set_authorizer(_authorizer(sqlite))
             rows = _rows(connection, directory, targets, capabilities)
-            orphan_jobs = (
-                _orphan_job_count(connection, capabilities) if targets is None else 0
-            )
+            if targets is None:
+                orphan_shells, orphan_subagents = _orphan_job_breakdown(
+                    connection, capabilities
+                )
+            else:
+                orphan_shells, orphan_subagents = 0, 0
         finally:
             # Keep the query fence in place through retirement. Python 3.10
             # does not support disabling an authorizer with None.
@@ -1127,7 +1170,7 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         _require(source.sqlite_fds(source.files) == database_fds, "sqlite-descriptors")
     source.sqlite_fds(())
     source.recheck()
-    return rows, orphan_jobs
+    return rows, orphan_shells + orphan_subagents, orphan_shells
 
 
 def _read(sqlite, directory, db, pid, targets, deadline):
@@ -1180,11 +1223,14 @@ def _main():
         import sqlite3
 
         directory, db, pid, targets = _request()
-        rows, orphan_jobs = _read(sqlite3, directory, db, pid, targets, deadline)
+        rows, orphan_jobs, orphan_shells = _read(
+            sqlite3, directory, db, pid, targets, deadline
+        )
         _require(time.monotonic() < deadline, "deadline")
         reply = {"rows": rows}
         if targets is None:
             reply["orphan_job_count"] = orphan_jobs
+            reply["orphan_shell_count"] = orphan_shells
         print(json.dumps(reply, separators=(",", ":")), flush=True)
         return 0
     except _Refusal as error:

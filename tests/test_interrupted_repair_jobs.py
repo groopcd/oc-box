@@ -1493,15 +1493,520 @@ class ObserverOrphanJobCountTests(unittest.TestCase):
             finally:
                 db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
 
-        # 3. repair._rows accepts optional orphan_job_count and rejects invalid types.
+        # 3. repair._rows accepts optional orphan_job_count & orphan_shell_count and rejects invalid types.
         self.assertEqual(repair._rows({"rows": [], "orphan_job_count": 3}), {})
         self.assertEqual(
+            repair._rows({"rows": [], "orphan_job_count": 3, "orphan_shell_count": 1}),
+            {},
+        )
+        self.assertEqual(
             repair._orphan_job_count({"rows": [], "orphan_job_count": 3}), 3
+        )
+        self.assertEqual(
+            repair._orphan_shell_count(
+                {"rows": [], "orphan_job_count": 3, "orphan_shell_count": 1}
+            ),
+            1,
         )
         self.assertEqual(repair._orphan_job_count({"rows": []}), 0)
         for bad in (-1, 10001, "3", True, None):
             with self.subTest(bad=bad), self.assertRaises(repair.Unverified):
                 repair._rows({"rows": [], "orphan_job_count": bad})
+            with self.subTest(bad_shell=bad), self.assertRaises(repair.Unverified):
+                repair._rows(
+                    {"rows": [], "orphan_job_count": 3, "orphan_shell_count": bad}
+                )
+        with self.assertRaises(repair.Unverified):
+            repair._rows({"rows": [], "orphan_job_count": 1, "orphan_shell_count": 2})
+        with self.assertRaises(repair.Unverified):
+            repair._rows({"rows": [], "orphan_shell_count": 1})
+
+    def test_inspect_counts_jobless_unfinished_leaf_subagents_without_double_counting(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, conn = _create_volume_db(tmp)
+            now_ms = 1_750_000_000_000
+            conn.executemany(
+                "INSERT INTO session_v2 (id, project_id, parent_id, directory, agent, time_archived, revert) "
+                "VALUES (?, 'p', ?, '/demo', ?, ?, NULL)",
+                [
+                    ("ses_parent", None, "build", None),
+                    ("ses_job_unfin", "ses_parent", "general", None),
+                    ("ses_rec_only", "ses_parent", "general", None),
+                    ("ses_jobless_1", "ses_parent", "general", None),
+                    ("ses_jobless_2", "ses_parent", "explore", None),
+                    ("ses_malformed_json", "ses_parent", "general", None),
+                    ("ses_scalar_json", "ses_parent", "general", None),
+                    ("ses_archived", "ses_parent", "general", now_ms),
+                    ("ses_nonleaf", "ses_parent", "general", None),
+                    ("ses_grandchild", "ses_nonleaf", "general", None),
+                    ("ses_settled", "ses_parent", "general", None),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, data) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "msg_u0",
+                        "ses_job_unfin",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_ur",
+                        "ses_rec_only",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_u1",
+                        "ses_jobless_1",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_u2",
+                        "ses_jobless_2",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_um",
+                        "ses_malformed_json",
+                        "assistant",
+                        1,
+                        now_ms,
+                        "{not-json",
+                    ),
+                    ("msg_us", "ses_scalar_json", "assistant", 1, now_ms, "123"),
+                    (
+                        "msg_ua",
+                        "ses_archived",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_un",
+                        "ses_nonleaf",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_ug",
+                        "ses_grandchild",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1}}',
+                    ),
+                    (
+                        "msg_s1",
+                        "ses_settled",
+                        "assistant",
+                        1,
+                        now_ms,
+                        '{"time":{"created":1,"completed":2}}',
+                    ),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO job (notification_id, id, session_id, child_session_id, "
+                "kind, title, status, recovery, time_created, time_updated) "
+                "VALUES (?, ?, 'ses_parent', ?, 'subagent', 't', 'running', ?, ?, ?)",
+                [
+                    (
+                        "msg_j1",
+                        "ses_job_unfin",
+                        "ses_job_unfin",
+                        '{"childSessionID":"ses_job_unfin"}',
+                        now_ms,
+                        now_ms,
+                    ),
+                    (
+                        "msg_j2",
+                        "job_rec_only",
+                        None,
+                        '{"childSessionID":"ses_rec_only"}',
+                        now_ms,
+                        now_ms,
+                    ),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            res = _run_worker(
+                {"action": "inspect", "mountpoint": tmp, "directory": "/demo"}
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            reply = json.loads(res.stdout)
+            self.assertTrue(reply["supported"])
+            self.assertEqual(reply["rows"], [])
+            # 2 job-backed (direct + recovery-only, neither double-counted) + 2 jobless quiet leaf = 4.
+            # Malformed/scalar JSON, archived, non-leaf, grandchild, and settled are all excluded safely.
+            self.assertEqual(reply["unfinished_subagents"], 4)
+
+    def test_auto_clear_stopped_orphaned_jobs_clears_only_dead_rows_and_fails_closed(
+        self,
+    ):
+        data = {
+            "id": _WORKSPACE_ID,
+            "project": "/demo",
+            "home": "/home/demo",
+            "home_volume": "home-demo",
+            "opencode_version": "2.5.1",
+            "ready": True,
+        }
+        ws_path = Path("/tmp/ws/workspace.json")
+        binding = jobs.StoppedBinding(_CONTAINER_ID, "/mnt/home", "tok", "/demo")
+        dead_rows = [
+            {
+                "notification_id": "msg_1",
+                "id": "sh_1",
+                "session_id": "ses_parent",
+                "kind": "shell",
+                "state": "stopped",
+            },
+            {
+                "notification_id": "msg_2",
+                "id": "ses_s1",
+                "session_id": "ses_parent",
+                "kind": "subagent",
+                "state": "settled",
+            },
+        ]
+
+        # 1. Clears verified dead rows and reports ok=True, remaining_orphans=0.
+        with (
+            patch.object(jobs, "_auto_clear_host_eligible", return_value=True),
+            patch.object(box, "_stop_guard_binding", return_value=((), None)),
+            patch.object(
+                jobs,
+                "inspect_stopped_jobs",
+                return_value=(
+                    binding,
+                    {"supported": True, "rows": dead_rows, "unfinished_subagents": 2},
+                ),
+            ),
+            patch.object(
+                jobs,
+                "delete_stopped_jobs",
+                return_value={"deleted": [], "deleted_count": 2},
+            ) as mock_del,
+        ):
+            res = jobs.auto_clear_stopped_orphaned_jobs(box, ws_path, data)
+        self.assertEqual(
+            res,
+            {
+                "attempted": True,
+                "cleared": 2,
+                "remaining_orphans": 0,
+                "unfinished_subagents": 2,
+                "ok": True,
+            },
+        )
+        mock_del.assert_called_once()
+
+        # 2. Zero dead rows -> does not call delete_stopped_jobs, reports ok=True.
+        with (
+            patch.object(jobs, "_auto_clear_host_eligible", return_value=True),
+            patch.object(box, "_stop_guard_binding", return_value=((), None)),
+            patch.object(
+                jobs,
+                "inspect_stopped_jobs",
+                return_value=(
+                    binding,
+                    {"supported": True, "rows": [], "unfinished_subagents": 4},
+                ),
+            ),
+            patch.object(jobs, "delete_stopped_jobs") as mock_del,
+        ):
+            res2 = jobs.auto_clear_stopped_orphaned_jobs(box, ws_path, data)
+        self.assertEqual(res2["cleared"], 0)
+        self.assertEqual(res2["remaining_orphans"], 0)
+        self.assertTrue(res2["ok"])
+        mock_del.assert_not_called()
+
+        # 3. Refusal or ineligible host/workspace fails closed and never raises.
+        with (
+            patch.object(jobs, "_auto_clear_host_eligible", return_value=True),
+            patch.object(box, "_stop_guard_binding", return_value=((), None)),
+            patch.object(
+                jobs, "inspect_stopped_jobs", side_effect=jobs.JobsError("busy")
+            ),
+        ):
+            res3 = jobs.auto_clear_stopped_orphaned_jobs(box, ws_path, data)
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["cleared"], 0)
+
+        with patch.object(jobs, "_auto_clear_host_eligible", return_value=False):
+            res4 = jobs.auto_clear_stopped_orphaned_jobs(box, ws_path, data)
+        self.assertFalse(res4["attempted"])
+        self.assertFalse(res4["ok"])
+
+        for bad_data in (
+            {**data, "restore_incomplete": True},
+            {**data, "slot_volume": "slot"},
+            {**data, "opencode_version": "1.2.3"},
+        ):
+            with patch.object(jobs, "_auto_clear_host_eligible", return_value=True):
+                res_bad = jobs.auto_clear_stopped_orphaned_jobs(box, ws_path, bad_data)
+            self.assertFalse(res_bad["attempted"])
+
+        # 4. Real workspace_lock(path) re-entrancy test: lock_held=True MUST succeed while
+        #    holding the real fcntl.flock workspace_lock(ws_path), and fail closed if unlocked!
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            real_ws = Path(tmp) / "workspace.json"
+            real_ws.write_text("{}", encoding="utf-8")
+            os.chmod(real_ws, 0o600)
+            repair.workspace_control.capture(real_ws)
+            with (
+                patch.object(jobs, "_auto_clear_host_eligible", return_value=True),
+                patch.object(box, "_stop_guard_binding", return_value=((), None)),
+                patch.object(jobs, "_verify_stopped_state", return_value=binding),
+                patch.object(
+                    jobs,
+                    "_run_unshare_worker",
+                    side_effect=[
+                        {
+                            "supported": True,
+                            "rows": dead_rows,
+                            "unfinished_subagents": 0,
+                        },
+                        {
+                            "deleted": [
+                                {"notification_id": "msg_1", "id": "sh_1"},
+                                {"notification_id": "msg_2", "id": "ses_s1"},
+                            ],
+                            "deleted_count": 2,
+                        },
+                    ],
+                ),
+            ):
+                # Unlocked with lock_held=True MUST refuse fail-closed (never calls worker!).
+                res_unlocked = jobs.auto_clear_stopped_orphaned_jobs(
+                    box, real_ws, data, lock_held=True
+                )
+                self.assertFalse(res_unlocked["ok"])
+                self.assertEqual(res_unlocked["cleared"], 0)
+
+                # Locked with real box.workspace_lock(real_ws) + lock_held=True MUST succeed!
+                with box.workspace_lock(real_ws):
+                    res_locked = jobs.auto_clear_stopped_orphaned_jobs(
+                        box, real_ws, data, lock_held=True
+                    )
+                self.assertTrue(res_locked["ok"])
+                self.assertEqual(res_locked["cleared"], 2)
+                self.assertEqual(res_locked["remaining_orphans"], 0)
+
+    def test_maybe_auto_clear_stopped_orphaned_jobs_gates_and_reporting(self):
+        data = {
+            "id": _WORKSPACE_ID,
+            "project": "/demo",
+            "home": "/home/demo",
+            "home_volume": "home-demo",
+            "opencode_version": "2.5.1",
+            "ready": True,
+        }
+        ws_path = Path("/tmp/ws/workspace.json")
+
+        def _owner(*, clients=0, returncode=0, cancelled=0):
+            child = type("Child", (), {"returncode": returncode})()
+            return type(
+                "Owner",
+                (),
+                {
+                    "clients": clients,
+                    "child": child,
+                    "_exit_jobs_cancelled": cancelled,
+                },
+            )()
+
+        # Never runs on unsafe reasons, sync --persisted, active safeguard, live clients,
+        # nonzero owner exit, KeyboardInterrupt, bool exit_cancelled, or clean 0-job exit.
+        for label, report, owner, safeguard_val, err in (
+            (
+                "cleanup-unverified",
+                box.history_recovery.Report(
+                    reason="cleanup-unverified", recovery_attempted=True
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "destination-unverified",
+                box.history_recovery.Report(
+                    reason="destination-unverified", recovery_attempted=True
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "schema",
+                box.history_recovery.Report(reason="schema", recovery_attempted=True),
+                None,
+                None,
+                None,
+            ),
+            (
+                "unsupported-version",
+                box.history_recovery.Report(
+                    reason="unsupported-version", recovery_attempted=True
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "cancelled",
+                box.history_recovery.Report(
+                    reason="cancelled", recovery_attempted=True
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "stop-requested",
+                box.history_recovery.Report(
+                    reason="stop-requested", recovery_attempted=True
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "keyboard-interrupt",
+                box.history_recovery.Report(reason="pending"),
+                None,
+                None,
+                KeyboardInterrupt(),
+            ),
+            (
+                "sync-persisted",
+                box.history_recovery.Report(
+                    manual=True, recovery_attempted=True, reason="pending"
+                ),
+                None,
+                None,
+                None,
+            ),
+            (
+                "runtime-safeguard",
+                box.history_recovery.Report(reason="pending"),
+                None,
+                object(),
+                None,
+            ),
+            (
+                "attached-client-still-open",
+                box.history_recovery.Report(reason="pending"),
+                _owner(clients=1, returncode=0, cancelled=1),
+                None,
+                None,
+            ),
+            (
+                "owner-nonzero-returncode",
+                box.history_recovery.Report(reason="pending"),
+                _owner(clients=0, returncode=1, cancelled=1),
+                None,
+                None,
+            ),
+            (
+                "bool-exit-cancelled",
+                box.history_recovery.Report(populated=True),
+                _owner(clients=0, returncode=0, cancelled=True),
+                None,
+                None,
+            ),
+            (
+                "clean-zero-job-exit",
+                box.history_recovery.Report(populated=True),
+                _owner(clients=0, returncode=0, cancelled=0),
+                None,
+                None,
+            ),
+        ):
+            with (
+                self.subTest(label=label),
+                patch.object(
+                    box.runtime_safeguard, "current", return_value=safeguard_val
+                ),
+                patch.object(jobs, "auto_clear_stopped_orphaned_jobs") as mock_auto,
+            ):
+                box._maybe_auto_clear_stopped_orphaned_jobs(
+                    ws_path, data, report, version="2.5.1", owner=owner, error=err
+                )
+            mock_auto.assert_not_called()
+
+        # Runs on recovery/pending/exit-cancelled exits with lock_held=True and records Report fields.
+        for label, report, owner in (
+            ("pending", box.history_recovery.Report(reason="pending"), None),
+            ("recovery", box.history_recovery.Report(recovery_attempted=True), None),
+            (
+                "exit-cancelled",
+                box.history_recovery.Report(populated=True),
+                _owner(clients=0, returncode=0, cancelled=1),
+            ),
+        ):
+            with (
+                self.subTest(label=label),
+                patch.object(box.runtime_safeguard, "current", return_value=None),
+                patch.object(
+                    jobs,
+                    "auto_clear_stopped_orphaned_jobs",
+                    return_value={
+                        "attempted": True,
+                        "cleared": 2,
+                        "remaining_orphans": 0,
+                        "unfinished_subagents": 0,
+                        "ok": True,
+                    },
+                ) as mock_auto,
+            ):
+                box._maybe_auto_clear_stopped_orphaned_jobs(
+                    ws_path, data, report, version="2.5.1", owner=owner
+                )
+            mock_auto.assert_called_once()
+            self.assertTrue(mock_auto.call_args.kwargs.get("lock_held"))
+            self.assertEqual(report.orphaned_jobs_cleared, 2)
+            self.assertTrue(report.orphaned_jobs_checked)
+
+        # Non-pending failure outcomes also surface cleared_note so DB deletions are never silent.
+        report_fail = box.history_recovery.Report(
+            manual=False,
+            recovery_attempted=True,
+            reason="timeout",
+            orphaned_jobs_cleared=1,
+            orphaned_jobs_checked=True,
+        )
+        with (
+            patch.object(box.lifecycle_output, "concise", return_value=True),
+            patch.object(box.lifecycle_output, "record"),
+            patch.object(box.startup_output, "line") as line,
+        ):
+            box._report_history_result(report_fail, recovered=False, error=None)
+        self.assertIn(
+            "Cleared 1 orphaned background job row(s) after shutdown.",
+            line.call_args.args[0],
+        )
 
 
 if __name__ == "__main__":

@@ -122,6 +122,8 @@ class Report:
     pending_sessions: int = 0
     pending_reasons: dict[str, int] | None = None
     review_interrupted: bool = False
+    orphaned_jobs_cleared: int = 0
+    orphaned_jobs_checked: bool = False
     updated_sessions: int = 0
     unchanged_sessions: int = 0
     phase: str | None = None

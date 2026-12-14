@@ -70,6 +70,10 @@ _REQUIRED_SESSION_V2_COLUMNS = {
 _OPTIONAL_SESSION_V2_COLUMNS = {
     "directory": "TEXT",
     "title": "TEXT",
+    "parent_id": "TEXT",
+    "agent": "TEXT",
+    "time_archived": "INTEGER",
+    "revert": "TEXT",
 }
 _REQUIRED_SESSION_MESSAGE_COLUMNS = {
     "session_id": "TEXT",
@@ -319,6 +323,8 @@ def _make_authorizer(sqlite, *, allow_delete_job=False):
         ):
             return sqlite.SQLITE_OK
         if action == sqlite.SQLITE_FUNCTION and arg in (
+            "count",
+            "max",
             "typeof",
             "length",
             "json_valid",
@@ -413,6 +419,14 @@ def _probe_job_schema(connection, *, check_triggers=False):
             session_cols is not None and "directory" in session_cols
         ),
         "has_session_title": (session_cols is not None and "title" in session_cols),
+        "has_session_parent_id": (
+            session_cols is not None and "parent_id" in session_cols
+        ),
+        "has_session_agent": (session_cols is not None and "agent" in session_cols),
+        "has_session_archived": (
+            session_cols is not None and "time_archived" in session_cols
+        ),
+        "has_session_revert": (session_cols is not None and "revert" in session_cols),
         "has_session_message": message_cols is not None,
     }
 
@@ -486,6 +500,62 @@ def _lookup_session_meta(connection, schema, session_id):
     directory = _sanitize_text(row[0], _MAX_DIR_LEN, collapse_ws=False)
     parent_title = _sanitize_text(row[1], _MAX_TITLE_LEN, collapse_ws=True)
     return directory, parent_title
+
+
+def _count_jobless_unfinished_subagents(
+    connection, schema, container_project, *, limit
+):
+    if (
+        limit <= 0
+        or not schema["has_session_v2"]
+        or not schema["has_session_message"]
+        or not schema["has_session_parent_id"]
+    ):
+        return 0
+    where = [
+        "s.id != p.id",
+        "p.parent_id IS NULL",
+        "m.type = 'assistant'",
+        "CASE WHEN typeof(m.data) = 'text' AND json_valid(m.data) "
+        "AND json_type(m.data) = 'object' "
+        "THEN json_type(m.data, '$.time.completed') IS NULL ELSE 0 END",
+        "NOT EXISTS (SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id)",
+    ]
+    params = []
+    if container_project is not None and schema["has_session_directory"]:
+        where.append("s.directory = ? AND p.directory = ?")
+        params.extend((container_project, container_project))
+    if schema["has_session_archived"]:
+        where.append("s.time_archived IS NULL AND p.time_archived IS NULL")
+    if schema["has_session_revert"]:
+        where.append("s.revert IS NULL AND p.revert IS NULL")
+    if schema["has_session_agent"]:
+        where.append("typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64")
+    job_terms = ["j.session_id = s.id", "j.id = s.id"]
+    if schema["has_child_session_id"]:
+        job_terms.append("j.child_session_id = s.id")
+    if schema["has_recovery"]:
+        job_terms.append(
+            "(typeof(j.recovery) = 'text' AND json_valid(j.recovery) "
+            "AND json_extract(j.recovery, '$.childSessionID') = s.id)"
+        )
+    job_match = " OR ".join(job_terms)
+    where.append(f"NOT EXISTS (SELECT 1 FROM main.job AS j WHERE {job_match})")
+    params.append(limit)
+    sql = (
+        "SELECT count(*) FROM ("
+        "  SELECT DISTINCT s.id "
+        "  FROM main.session_v2 AS s "
+        "  JOIN main.session_v2 AS p ON p.id = s.parent_id "
+        "  JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = ("
+        "    SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id"
+        "  ) "
+        f"  WHERE {' AND '.join(where)} "
+        "  LIMIT ?"
+        ")"
+    )
+    row = connection.execute(sql, params).fetchone()
+    return row[0] if row and type(row[0]) is int and row[0] >= 0 else 0
 
 
 def _inspect_db_connection(connection, container_project):
@@ -589,6 +659,11 @@ def _inspect_db_connection(connection, container_project):
             }
         )
         _require(len(candidates) <= _MAX_ROWS, "job-limit")
+
+    jobless_limit = max(0, _MAX_SCAN_ROWS - unfinished_subagents)
+    unfinished_subagents += _count_jobless_unfinished_subagents(
+        connection, schema, container_project, limit=jobless_limit
+    )
 
     return {
         "supported": True,
@@ -1117,7 +1192,25 @@ def _resolve_engine_env(box, engine_env):
     return box.maintenance_host_env()
 
 
-def _lifecycle_lock(box, path, workspace_service):
+@contextlib.contextmanager
+def _verify_held_lifecycle_lock(path, workspace_service):
+    held = workspace_service.LIFECYCLE_LOCK.get()
+    if (
+        not isinstance(held, tuple)
+        or len(held) != 2
+        or held[0] != path
+        or getattr(held[1], "closed", True)
+        or not workspace_service._original_lifecycle_context()
+    ):
+        raise JobsError(
+            "The workspace lifecycle lock was not held for post-stop job cleanup."
+        )
+    yield
+
+
+def _lifecycle_lock(box, path, workspace_service, *, lock_held=False):
+    if lock_held:
+        return _verify_held_lifecycle_lock(path, workspace_service)
     lock_fn = getattr(workspace_service, "lifecycle_lock", None)
     if callable(lock_fn):
         return lock_fn(box, path)
@@ -1273,11 +1366,11 @@ def _verify_stopped_state(
     )
 
 
-def inspect_stopped_jobs(box, path, data, *, engine_env=None):
+def inspect_stopped_jobs(box, path, data, *, engine_env=None, lock_held=False):
     """Run a verified read-only stopped-container job scan under workspace lock."""
     _, workspace_service = _host_imports()
     environment = _resolve_engine_env(box, engine_env)
-    with _lifecycle_lock(box, path, workspace_service):
+    with _lifecycle_lock(box, path, workspace_service, lock_held=lock_held):
         binding = _verify_stopped_state(box, path, data, environment=environment)
         reply = _run_unshare_worker(
             box,
@@ -1301,7 +1394,9 @@ def inspect_stopped_jobs(box, path, data, *, engine_env=None):
     return binding, result
 
 
-def delete_stopped_jobs(box, path, data, binding, selected, *, engine_env=None):
+def delete_stopped_jobs(
+    box, path, data, binding, selected, *, engine_env=None, lock_held=False
+):
     """Delete confirmed dead job rows under exclusive workspace + admission locks."""
     workspace_control, workspace_service = _host_imports()
     environment = _resolve_engine_env(box, engine_env)
@@ -1313,7 +1408,7 @@ def delete_stopped_jobs(box, path, data, binding, selected, *, engine_env=None):
         }
         for row in selected
     ]
-    with _lifecycle_lock(box, path, workspace_service):
+    with _lifecycle_lock(box, path, workspace_service, lock_held=lock_held):
         try:
             with workspace_control.admission(path, timeout=5):
                 rechecked = _verify_stopped_state(
@@ -1555,6 +1650,120 @@ def _review_stopped_jobs(
         print(f"Cleared {reply['deleted_count']} orphaned job row(s).")
         show_table = True
     return not remaining, total_cleared, len(remaining)
+
+
+def _auto_clear_host_eligible():
+    return (
+        sys.platform == "linux"
+        and os.geteuid() != 0
+        and os.environ.get("OC_BOX_CONTAINER") != "1"
+        and not os.path.lexists("/.dockerenv")
+        and not os.path.lexists("/run/.containerenv")
+        and not any(
+            name.startswith(("CONTAINER_", "CONTAINERS_", "PODMAN_", "STORAGE_"))
+            or name == "DOCKER_HOST"
+            for name in os.environ
+        )
+    )
+
+
+def auto_clear_stopped_orphaned_jobs(
+    box, path, data, *, engine_env=None, lock_held=False
+):
+    """Best-effort fail-closed cleanup of verified dead main.job rows after stop.
+
+    Only deletes positively verified dead ``shell`` or ``missing-child`` /
+    ``settled`` ``subagent`` rows in ``main.job`` while the workspace is
+    positively stopped. Never modifies ``session_v2``, ``session_message``,
+    ``session_part``, or any unfinished subagent session, and never raises.
+    """
+    skipped = {
+        "attempted": False,
+        "cleared": 0,
+        "remaining_orphans": None,
+        "unfinished_subagents": None,
+        "ok": False,
+    }
+    if not _auto_clear_host_eligible():
+        return skipped
+    if (
+        not isinstance(data, dict)
+        or data.get("ready") is not True
+        or data.get("restore_incomplete")
+        or data.get("slot_volume")
+        or re.fullmatch(
+            r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+            str(data.get("opencode_version") or ""),
+        )
+        is None
+    ):
+        return skipped
+    try:
+        if box._stop_guard_binding(path, data) != ((), None):
+            return skipped
+        binding, result = inspect_stopped_jobs(
+            box, path, data, engine_env=engine_env, lock_held=lock_held
+        )
+        if not result["supported"]:
+            return {
+                "attempted": True,
+                "cleared": 0,
+                "remaining_orphans": 0,
+                "unfinished_subagents": 0,
+                "ok": True,
+            }
+        rows = result["rows"]
+        unfinished = result["unfinished_subagents"]
+        if not rows:
+            return {
+                "attempted": True,
+                "cleared": 0,
+                "remaining_orphans": 0,
+                "unfinished_subagents": unfinished,
+                "ok": True,
+            }
+        eligible = [
+            row
+            for row in rows
+            if (row["kind"] == "shell" and row["state"] == "stopped")
+            or (
+                row["kind"] == "subagent"
+                and row["state"] in ("missing-child", "settled")
+            )
+        ]
+        if not eligible:
+            return {
+                "attempted": True,
+                "cleared": 0,
+                "remaining_orphans": len(rows),
+                "unfinished_subagents": unfinished,
+                "ok": True,
+            }
+        reply = delete_stopped_jobs(
+            box,
+            path,
+            data,
+            binding,
+            eligible,
+            engine_env=engine_env,
+            lock_held=lock_held,
+        )
+        cleared = reply["deleted_count"]
+        return {
+            "attempted": True,
+            "cleared": cleared,
+            "remaining_orphans": max(0, len(rows) - cleared),
+            "unfinished_subagents": unfinished,
+            "ok": True,
+        }
+    except (JobsError, box.BoxError, OSError, ValueError, subprocess.SubprocessError):
+        return {
+            "attempted": True,
+            "cleared": 0,
+            "remaining_orphans": None,
+            "unfinished_subagents": None,
+            "ok": False,
+        }
 
 
 def guide_stopped(box, path, data, *, engine_env=None, now_ms=None):

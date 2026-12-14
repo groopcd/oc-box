@@ -7568,6 +7568,11 @@ def _report_history_result(report, *, recovered, error):
         and source_refusal in _HISTORY_SOURCE_INSPECT_FIRST
     )
     interruption = " Interrupted work may be incomplete." if report.interrupted else ""
+    cleared_note = (
+        f" Cleared {report.orphaned_jobs_cleared} orphaned background job row(s) after shutdown."
+        if report.orphaned_jobs_cleared > 0
+        else ""
+    )
     if reason == "cleanup-unverified":
         level, outcome = "error", "failure"
         retry = (
@@ -7588,7 +7593,7 @@ def _report_history_result(report, *, recovered, error):
             else "Persisted history synced. Earlier interrupted work may be incomplete."
             if report.manual
             else "Available history synced. Interrupted work may be incomplete."
-        )
+        ) + cleared_note
     elif reason is not None:
         level = "warn" if report.verified or reason == "cancelled" else "error"
         outcome = (
@@ -7626,7 +7631,7 @@ def _report_history_result(report, *, recovered, error):
             )
             message = (
                 f"{status}: the private history source refused ({source_refusal}). "
-                f"Container data retained; standalone export was not retried. {next_step}"
+                f"Container data retained; standalone export was not retried.{cleared_note} {next_step}"
             )
         elif reason == "pending" and report.manual:
             if report.recovery_attempted:
@@ -7655,18 +7660,24 @@ def _report_history_result(report, *, recovered, error):
                 f"Newly verified: {report.updated_sessions}; "
                 f"already checkpointed: {report.unchanged_sessions}; "
                 f"pending: {report.pending_sessions}. "
-                f"Container data and prior archives retained. {pending_guidance}"
+                f"Container data and prior archives retained.{cleared_note} {pending_guidance}"
             )
         elif reason == "pending":
             pending_guidance = (
                 "Sync does not settle unfinished work; resolve it in OpenCode."
             )
             if report.review_interrupted:
-                pending_guidance += (
-                    " To review interrupted runs, reopen this workspace and run "
-                    "'oc-box sync --repair-interrupted' in a second host terminal "
-                    "(or run it while stopped to clear stale job rows)."
-                )
+                if report.orphaned_jobs_checked:
+                    pending_guidance += (
+                        " To review interrupted subagent runs, reopen this workspace and run "
+                        "'oc-box sync --repair-interrupted' in a second host terminal."
+                    )
+                else:
+                    pending_guidance += (
+                        " To review interrupted runs, reopen this workspace and run "
+                        "'oc-box sync --repair-interrupted' in a second host terminal "
+                        "(or run it while stopped to clear stale job rows)."
+                    )
             counts_summary = (
                 f" Pending: {report.pending_sessions}."
                 if report.pending_sessions
@@ -7674,17 +7685,17 @@ def _report_history_result(report, *, recovered, error):
             )
             message = (
                 f"{status}: {detail}.{guidance}{counts_summary} "
-                f"Container data and prior archives retained. {pending_guidance}"
+                f"Container data and prior archives retained.{cleared_note} {pending_guidance}"
             )
         elif report.manual and report.recovery_attempted:
             message = (
                 f"{status}: {detail}.{guidance} "
-                "Container data retained; ordinary startup was not attempted."
+                f"Container data retained; ordinary startup was not attempted.{cleared_note}"
             )
         else:
             message = (
                 f"{status}: {detail}.{guidance} "
-                "Container data retained; retry with 'oc-box sync'."
+                f"Container data retained; retry with 'oc-box sync'.{cleared_note}"
             )
     elif report.populated is not None:
         level, outcome = "info", "success"
@@ -7692,6 +7703,7 @@ def _report_history_result(report, *, recovered, error):
         message = "History synced." if report.populated else "No history to sync."
         if report.populated and report.omitted_interrupted_assistants:
             message += " Native export omitted interrupted assistant messages."
+        message += cleared_note
     else:
         return
     lifecycle_output.record(
@@ -7962,6 +7974,80 @@ def _workspace_mounts_verified(data, info):
         elif norm_dest.startswith(home_prefix):
             return False
     return project_matches == 1 and home_matches == 1
+
+
+_AUTO_CLEAR_SAFE_REASONS = frozenset((None, "pending", "timeout", "sync-failed"))
+
+
+def _maybe_auto_clear_stopped_orphaned_jobs(
+    path, data, report, *, version=None, owner=None, error=None
+):
+    """Best-effort post-stop cleanup of verified dead main.job rows (zero data loss)."""
+    if (
+        report is None
+        or isinstance(error, (KeyboardInterrupt, SystemExit))
+        or report.reason not in _AUTO_CLEAR_SAFE_REASONS
+        or (report.manual and report.recovery_attempted)
+        or runtime_safeguard.current() is not None
+        or not isinstance(data, dict)
+        or data.get("ready") is not True
+        or data.get("restore_incomplete")
+        or data.get("slot_volume")
+    ):
+        return
+    if owner is not None:
+        clients = getattr(owner, "clients", None)
+        owner_child = getattr(owner, "child", None)
+        owner_code = getattr(owner_child, "returncode", None) if owner_child else 0
+        if (
+            type(clients) is not int
+            or clients != 0
+            or type(owner_code) is not int
+            or owner_code != 0
+        ):
+            return
+    effective_version = version or data.get("opencode_version")
+    try:
+        if opencode_compat.major(str(effective_version or "")) != 2:
+            return
+    except ValueError:
+        return
+    exit_cancelled = (
+        getattr(owner, "_exit_jobs_cancelled", 0) if owner is not None else 0
+    )
+    if not (
+        report.recovery_attempted
+        or report.reason == "pending"
+        or report.interrupted
+        or (type(exit_cancelled) is int and exit_cancelled > 0)
+    ):
+        return
+    try:
+        engine_env = None
+        if data.get("devices"):
+            engine_env = runtime_safeguard.client_engine(
+                sys.modules[__name__], path, data
+            )
+        if __package__:
+            from . import interrupted_repair_jobs
+        else:
+            import interrupted_repair_jobs
+        outcome = interrupted_repair_jobs.auto_clear_stopped_orphaned_jobs(
+            sys.modules[__name__],
+            path,
+            data,
+            engine_env=engine_env,
+            lock_held=True,
+        )
+    except (BoxError, OSError, ValueError, subprocess.SubprocessError):
+        return
+    if isinstance(outcome, dict) and outcome.get("ok") is True:
+        cleared = outcome.get("cleared", 0)
+        if type(cleared) is int and cleared > 0:
+            report.orphaned_jobs_cleared = cleared
+        remaining = outcome.get("remaining_orphans")
+        if type(remaining) is int and remaining == 0:
+            report.orphaned_jobs_checked = True
 
 
 def _interrupted_repair_hint_stopped(data, initial_info):
@@ -8488,6 +8574,15 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                             message = "oc-box: Container data retained. Retry with 'oc-box sync'."
                         startup_output.line(message, file=sys.stderr)
                     raise
+                else:
+                    _maybe_auto_clear_stopped_orphaned_jobs(
+                        path,
+                        data,
+                        report,
+                        version=version,
+                        owner=owner,
+                        error=error,
+                    )
             elif cleanup_data is not data:
                 try:
                     with (
@@ -8518,6 +8613,15 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                     ):
                         error = exc
                         raise
+                else:
+                    _maybe_auto_clear_stopped_orphaned_jobs(
+                        path,
+                        data,
+                        report,
+                        version=version,
+                        owner=owner,
+                        error=error,
+                    )
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
             try:
@@ -8855,16 +8959,19 @@ def launch_client(path, data, args, version, exported, owner=None):
                     workspace_service.cancel_background_jobs_on_exit
                     is _DEFAULT_CANCEL_BACKGROUND_JOBS
                 ):
-                    workspace_service.cancel_background_jobs_on_exit(
+                    exit_cancelled = workspace_service.cancel_background_jobs_on_exit(
                         sys.modules[__name__],
                         data,
                         owner.connection,
                         status_out=cancel_status,
                     )
                 else:
-                    workspace_service.cancel_background_jobs_on_exit(
+                    exit_cancelled = workspace_service.cancel_background_jobs_on_exit(
                         sys.modules[__name__], data, owner.connection
                     )
+                owner._exit_jobs_cancelled = int(
+                    cancel_status.get("cancelled", exit_cancelled or 0)
+                )
             allow_fast_fail = (
                 not standalone
                 and getattr(owner, "_history_source", None) is not None

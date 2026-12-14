@@ -338,6 +338,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   acceptance from local native/process fixtures. The focused host recovery gate
   is additional to the retained 42-check history/readiness runner, not a
   relabeling of it.
+- **Interrupted subagent repair and post-shutdown dead-job cleanup (`interrupted_repair*.py`):**
+  Live `oc-box sync --repair-interrupted` discovers both job-backed (`running` `subagent`)
+  and jobless (`job_count == 0`) quiet idle leaf subagent children with unfinished
+  `assistant-tail` messages while continuing to reject mismatched/corrupt job rows and
+  active children/parents; deleting a child transcript remains an explicit, confirmed
+  native API action (`DELETE /api/session/{child}`), never silent during sync or exit.
+  Strictly after a workspace container is positively verified stopped (outside the
+  read-only Reader, never on `sync --persisted`, `cleanup-unverified`, or active
+  runtime-safeguard), owning exits and non-persisted stopped syncs may run best-effort,
+  fail-closed `interrupted_repair_jobs.auto_clear_stopped_orphaned_jobs()` to delete only
+  verified dead `main.job` bookkeeping rows (`shell`, `missing-child`, or already-`settled`
+  `subagent`) without touching `session_v2`, `session_message`, `session_part`, or any
+  unfinished subagent session.
 - **`session_terminal.py` & V1/V2 terminal behavior**: Native persistent V2
   session shell PTY client with authenticated WebSocket framing,
   resize/checkpoint replay, and `Ctrl-]` detach. Reuse the session terminal;

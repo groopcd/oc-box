@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -310,7 +311,11 @@ class GuidedRepairTest(unittest.TestCase):
             db.execute("UPDATE session_v2 SET agent = 'explore' WHERE id = ?", (child,))
             self.assertTrue(repair._candidate(rows(None)[0]))
             db.execute("DELETE FROM job")
-            self.assertFalse(rows(None))
+            # A jobless quiet unfinished leaf child remains discoverable as an eligible candidate.
+            discovered_jobless = rows(None)
+            self.assertEqual(len(discovered_jobless), 1)
+            self.assertTrue(repair._candidate(discovered_jobless[0]))
+            self.assertTrue(repair._no_job(discovered_jobless[0]))
             self.assertTrue(repair._no_job(rows(selection)[0]))
             db.execute(
                 "UPDATE session_message SET data = ? WHERE id = ?",
@@ -324,6 +329,7 @@ class GuidedRepairTest(unittest.TestCase):
                 "UPDATE session_v2 SET time_suspended = NULL, time_idle = 2 WHERE id = ?",
                 (child,),
             )
+            self.assertFalse(rows(None))
             after = rows(selection)[0]
             self.assertEqual(
                 (after["message"], after["tail_message"]), (original, idle)
@@ -1237,6 +1243,342 @@ class GuidedRepairTest(unittest.TestCase):
             finally:
                 box.history_recovery.REPORT.reset(token)
             self.assertTrue(report.review_interrupted)
+
+        # When post-shutdown orphaned job cleanup verified 0 dead jobs remain,
+        # non-manual pending guidance omits the stopped-mode hint and reports cleared rows.
+        for recovered, populated, reason, checked, cleared, expect_stopped_hint in (
+            (False, None, "pending", True, 2, False),
+            (False, None, "pending", True, 0, False),
+            (False, None, "pending", False, 0, True),
+            (True, True, None, True, 1, False),
+            (False, True, None, True, 3, False),
+        ):
+            with self.subTest(
+                recovered=recovered,
+                reason=reason,
+                checked=checked,
+                cleared=cleared,
+            ):
+                report = box.history_recovery.Report(
+                    manual=False,
+                    recovery_attempted=recovered or reason == "pending",
+                    populated=populated,
+                    verified=True,
+                    reason=reason,
+                    pending_sessions=4 if reason == "pending" else 0,
+                    review_interrupted=reason == "pending",
+                    orphaned_jobs_checked=checked,
+                    orphaned_jobs_cleared=cleared,
+                )
+                with (
+                    patch.object(box.lifecycle_output, "concise", return_value=True),
+                    patch.object(box.lifecycle_output, "record"),
+                    patch.object(box.startup_output, "line") as line,
+                ):
+                    box._report_history_result(report, recovered=recovered, error=None)
+                rendered = line.call_args.args[0]
+                if cleared > 0:
+                    self.assertIn(
+                        f"Cleared {cleared} orphaned background job row(s) after shutdown.",
+                        rendered,
+                    )
+                else:
+                    self.assertNotIn("orphaned background job row(s)", rendered)
+                self.assertEqual(
+                    "while stopped to clear stale job rows" in rendered,
+                    expect_stopped_hint,
+                )
+
+    def test_jobless_stalled_leaf_child_guide_skips_interrupt_and_discard_deletes_natively(
+        self,
+    ):
+        jobless = {
+            **candidate(),
+            "job": None,
+            "job_status": None,
+            "job_kind": None,
+            "job_count": 0,
+        }
+        self.assertTrue(repair._candidate(jobless))
+        self.assertTrue(repair._no_job(jobless))
+        # Mismatched single job or multiple jobs remain strictly rejected.
+        self.assertFalse(repair._candidate({**jobless, "job_count": 1}))
+        self.assertFalse(repair._candidate({**candidate(), "job_count": 2}))
+        self.assertFalse(repair._candidate({**candidate(), "job_status": "error"}))
+
+        # Owner.check("reviewed") for a jobless candidate accepts _no_job and rejects newly appearing jobs.
+        owner = repair.Owner.__new__(repair.Owner)
+        owner.recheck = Mock()
+        owner.probe = Mock(return_value=(set(), "verified"))
+        owner.observe = Mock(return_value={jobless["session"]: jobless})
+        owner.check({}, jobless, "reviewed")
+        owner.observe = Mock(return_value={jobless["session"]: candidate()})
+        with self.assertRaises(repair.Unverified):
+            owner.check({}, jobless, "reviewed")
+
+        # _guide_child skips session.interrupt and goes directly to Stage 2 settle.
+        owner = repair.Owner.__new__(repair.Owner)
+        owner.box = box
+        owner.pinned = {"id": "ws-1"}
+        owner.container = "a" * 64
+        owner.environment = {}
+        owner.check = Mock()
+        output = StringIO()
+        with (
+            patch.object(
+                repair,
+                "_prompt",
+                side_effect=[jobless["session"], "check"],
+            ),
+            patch.object(
+                repair.workspace_service,
+                "_device_engine_scope",
+                return_value=contextlib.nullcontext(),
+            ),
+            patch.object(
+                repair.workspace_service,
+                "open_web_session",
+                return_value=contextlib.nullcontext(),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            settled = repair._guide_child(owner, {"url": "http://127.0.0.1:1"}, jobless)
+        self.assertTrue(settled)
+        rendered = output.getvalue()
+        self.assertIn("Saved job: none (already cleared)", rendered)
+        self.assertNotIn("session.interrupt", rendered)
+        self.assertIn("Use the native subagent tool once", rendered)
+        stages = [call.args[2] for call in owner.check.call_args_list]
+        self.assertEqual(stages, ["reviewed", "reviewed", "settled"])
+
+        # _discard_children deletes a jobless leaf child via OpenCode's native API.
+        owner = repair.Owner.__new__(repair.Owner)
+        owner.check = Mock()
+        owner.discard = Mock()
+        discard_out = StringIO()
+        with (
+            patch.object(repair, "_prompt", return_value="discard 1"),
+            contextlib.redirect_stdout(discard_out),
+        ):
+            discarded, confirmed = repair._discard_children(
+                owner, {"url": "http://127.0.0.1:1"}, [jobless]
+            )
+        self.assertTrue(confirmed)
+        self.assertEqual(discarded, [jobless["session"]])
+        owner.discard.assert_called_once()
+        self.assertEqual(
+            [call.args[2] for call in owner.check.call_args_list],
+            ["reviewed", "discarded"],
+        )
+
+    def test_live_guide_reports_active_skipped_candidates_and_excludes_live_shell_from_orphan_hint(
+        self,
+    ):
+        row = {
+            **candidate(),
+            "job": None,
+            "job_status": None,
+            "job_kind": None,
+            "job_count": 0,
+        }
+        data = {
+            "id": "88e91d73d2dd4361bfad1e3cb219f30c",
+            "project": "/demo",
+            "home": "/home/demo",
+            "home_volume": "home-demo",
+            "opencode_version": "2.5.1",
+            "ready": True,
+        }
+        args = SimpleNamespace(project="/demo", workspace=None)
+
+        class FakeOwner:
+            def __init__(self, *_, **__):
+                self.control = None
+                self.orphan_job_count = 0
+                self.orphan_shell_count = None
+
+            def recheck(self):
+                return None
+
+            def probe(self, _conn):
+                return {row["parent"]}, "verified"
+
+            def observe(self):
+                self.orphan_job_count = 1
+                self.orphan_shell_count = 1
+                return {row["session"]: row}
+
+        attached = SimpleNamespace(
+            stream=object(),
+            connection={"url": "http://127.0.0.1:9999", "password": "pw"},
+        )
+        out = StringIO()
+        out.isatty = lambda: True
+        with (
+            patch.object(repair.sys, "platform", "linux"),
+            patch.object(repair.os, "geteuid", return_value=1000),
+            patch.dict(repair.os.environ, {}, clear=True),
+            patch.object(repair.os.path, "lexists", return_value=False),
+            patch.object(repair.sys.stdin, "isatty", return_value=True),
+            patch.object(repair, "_require_foreground"),
+            patch.object(
+                box,
+                "find_workspace",
+                return_value=(Path("/tmp/ws/workspace.json"), data),
+            ),
+            patch.object(box, "_stop_guard_binding", return_value=((), None)),
+            patch.object(
+                box,
+                "_ordinary_workspace_route",
+                return_value=contextlib.nullcontext(lambda: None),
+            ),
+            patch.object(
+                repair.workspace_service, "controller_running", return_value=True
+            ),
+            patch.object(
+                repair.workspace_service,
+                "_attach_control",
+                return_value=contextlib.nullcontext(attached),
+            ),
+            patch.object(repair, "Owner", FakeOwner),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = repair.guide(box, args)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn(
+            "1 skipped because the child or its parent session is currently active",
+            text,
+        )
+        # Running shell row is accurately described as possibly active or stale (not falsely dropped).
+        self.assertIn(
+            "Found 1 running shell job row(s) (may be active in this workspace or stale from an earlier run)",
+            text,
+        )
+        self.assertNotIn("settled or missing-child subagent job row(s)", text)
+
+        # If 2 orphan rows exist (1 shell + 1 settled/missing subagent), report both categories clearly.
+        class FakeOwnerMixed(FakeOwner):
+            def observe(self):
+                self.orphan_job_count = 2
+                self.orphan_shell_count = 1
+                return {}
+
+        out2 = StringIO()
+        out2.isatty = lambda: True
+        with (
+            patch.object(repair.sys, "platform", "linux"),
+            patch.object(repair.os, "geteuid", return_value=1000),
+            patch.dict(repair.os.environ, {}, clear=True),
+            patch.object(repair.os.path, "lexists", return_value=False),
+            patch.object(repair.sys.stdin, "isatty", return_value=True),
+            patch.object(repair, "_require_foreground"),
+            patch.object(
+                box,
+                "find_workspace",
+                return_value=(Path("/tmp/ws/workspace.json"), data),
+            ),
+            patch.object(box, "_stop_guard_binding", return_value=((), None)),
+            patch.object(
+                box,
+                "_ordinary_workspace_route",
+                return_value=contextlib.nullcontext(lambda: None),
+            ),
+            patch.object(
+                repair.workspace_service, "controller_running", return_value=True
+            ),
+            patch.object(
+                repair.workspace_service,
+                "_attach_control",
+                return_value=contextlib.nullcontext(attached),
+            ),
+            patch.object(repair, "Owner", FakeOwnerMixed),
+            contextlib.redirect_stdout(out2),
+        ):
+            rc2 = repair.guide(box, args)
+        self.assertEqual(rc2, 0)
+        text2 = out2.getvalue()
+        self.assertIn("Found 1 settled or missing-child subagent job row(s)", text2)
+        self.assertIn("Found 1 running shell job row(s)", text2)
+
+    def test_observer_rejects_recovery_only_job_reference_and_non_leaf_in_discovery(
+        self,
+    ):
+        parent = "ses_" + "1" * 26
+        rec_child = "ses_" + "2" * 26
+        nonleaf = "ses_" + "3" * 26
+        grandchild = "ses_" + "4" * 26
+        compacting = "ses_" + "5" * 26
+        clean_jobless = "ses_" + "6" * 26
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            for table, cols in _SCHEMA_242.items():
+                defs = ", ".join(
+                    f"{name} {kind}"
+                    + (
+                        " PRIMARY KEY"
+                        if name in ("id", "notification_id")
+                        and not (table == "job" and name == "id")
+                        else ""
+                    )
+                    for kind, names in cols.items()
+                    for name in names.split()
+                )
+                db.execute(f"CREATE TABLE {table} ({defs})")
+            db.executemany(
+                "INSERT INTO session_v2 (id, project_id, workspace_id, parent_id, directory, agent, time_compacting) "
+                "VALUES (?, 'proj', 'ws', ?, '/demo', 'general', ?)",
+                [
+                    (parent, None, None),
+                    (rec_child, parent, None),
+                    (nonleaf, parent, None),
+                    (grandchild, nonleaf, None),
+                    (compacting, parent, 999),
+                    (clean_jobless, parent, None),
+                ],
+            )
+            for idx, sid in enumerate(
+                (rec_child, nonleaf, grandchild, compacting, clean_jobless), 1
+            ):
+                db.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, data) "
+                    "VALUES (?, ?, 'assistant', 1, 10, '{\"time\":{\"created\":10}}')",
+                    (f"msg_{idx:026d}", sid),
+                )
+            # Corrupt/recovery-only job row referencing rec_child ONLY inside recovery.childSessionID!
+            db.execute(
+                "INSERT INTO job (notification_id, id, session_id, child_session_id, kind, status, recovery) "
+                "VALUES (?, 'job_other', ?, NULL, 'subagent', 'running', ?)",
+                (
+                    "msg_" + "9" * 26,
+                    parent,
+                    json.dumps(
+                        {
+                            "kind": "subagent",
+                            "parentSessionID": parent,
+                            "childSessionID": rec_child,
+                            "agent": "General",
+                        }
+                    ),
+                ),
+            )
+            caps = observer._probe_schema(db)
+            db.set_authorizer(observer._authorizer(sqlite3))
+            try:
+                discovered = observer._rows(db, Path("/demo"), None, caps)
+                self.assertEqual([r["session"] for r in discovered], [clean_jobless])
+                # Targeted read on rec_child MUST see job_count == 1 (not jobless!) and _session_absent == False.
+                rec_row = observer._rows(
+                    db,
+                    Path("/demo"),
+                    [{"session": rec_child, "message": "msg_" + "0" * 25 + "1"}],
+                    caps,
+                )[0]
+                self.assertEqual(rec_row["job_count"], 1)
+                self.assertIsNone(rec_row["job"])
+                self.assertFalse(repair._candidate(rec_row))
+                self.assertFalse(observer._session_absent(db, rec_child, caps))
+            finally:
+                db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
 
     def test_probe_is_get_only_and_rejects_an_active_parent(self):
         row = candidate()
