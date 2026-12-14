@@ -1322,6 +1322,205 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
 
 _DEFAULT_API = api
 
+_API_POST_STDIN_MAX_BODY = 38 * 1024 * 1024
+
+_API_POST_STDIN_WORKER = r"""import base64, http.client, json, math, os, sys, time
+from urllib.parse import urlparse
+
+os.environ.clear()
+os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+os.umask(0o077)
+
+MAX_STDIN = 38 * 1024 * 1024
+MAX_REPLY = 48 * 1024 * 1024
+
+
+def emit(ok, dispatched, status=0, data=None):
+    out = {"ok": bool(ok), "dispatched": bool(dispatched), "status": int(status)}
+    if isinstance(data, dict):
+        out["data"] = {
+            k: data.get(k)
+            for k in ("id", "sessionID", "type", "delivery")
+            if k in data
+        }
+    sys.stdout.write(json.dumps(out, separators=(",", ":")))
+    sys.stdout.flush()
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if not raw or len(raw) > MAX_STDIN:
+        emit(False, False)
+        return
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        emit(False, False)
+        return
+    if not isinstance(cfg, dict):
+        emit(False, False)
+        return
+    url = cfg.get("url")
+    password = cfg.get("password")
+    path = cfg.get("path")
+    body = cfg.get("body")
+    timeout = cfg.get("timeout", 45.0)
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or not isinstance(path, str)
+        or not path.startswith("/api/")
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in path)
+        or not isinstance(body, dict)
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        emit(False, False)
+        return
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not isinstance(parsed.port, int)
+        or not 1 <= parsed.port <= 65535
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        emit(False, False)
+        return
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        emit(False, False)
+        return
+    auth = "Basic " + base64.b64encode(("opencode:" + password).encode("utf-8")).decode("ascii")
+    deadline = time.monotonic() + min(float(timeout), 60.0)
+    conn = None
+    dispatched = False
+    try:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            emit(False, False)
+            return
+        conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=min(10.0, left))
+        conn.connect()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            emit(False, False)
+            return
+        if conn.sock is not None:
+            conn.sock.settimeout(left)
+        dispatched = True
+        conn.request(
+            "POST",
+            path,
+            body=encoded,
+            headers={
+                "Authorization": auth,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        chunks = []
+        total = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                emit(False, dispatched, resp.status)
+                return
+            if conn.sock is not None:
+                conn.sock.settimeout(min(10.0, left))
+            chunk = resp.read(min(65536, MAX_REPLY + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_REPLY:
+                emit(False, dispatched, resp.status)
+                return
+            chunks.append(chunk)
+        if resp.status != 200:
+            emit(False, dispatched, resp.status)
+            return
+        parsed_reply = json.loads(b"".join(chunks).decode("utf-8"))
+        admitted = parsed_reply.get("data") if isinstance(parsed_reply, dict) else None
+        emit(isinstance(admitted, dict), dispatched, resp.status, admitted)
+    except Exception:
+        emit(False, dispatched)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+main()
+"""
+
+
+def api_post_stdin(box, data, connection, target, value, *, timeout=60):
+    """POST large JSON payloads over private stdin (never argv or container env)."""
+    url = connection.get("url") if isinstance(connection, dict) else None
+    password = connection.get("password") if isinstance(connection, dict) else None
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or not isinstance(target, str)
+        or not target.startswith("/api/")
+        or not isinstance(value, dict)
+    ):
+        return {"ok": False, "dispatched": False, "status": 0}
+    bounded_timeout = min(max(float(timeout), 5.0), 60.0)
+    worker_timeout = max(2.0, bounded_timeout - 2.0)
+    payload = json.dumps(
+        {
+            "url": url,
+            "password": password,
+            "path": target,
+            "body": value,
+            "timeout": worker_timeout,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > _API_POST_STDIN_MAX_BODY:
+        return {"ok": False, "dispatched": False, "status": 0}
+    cmd = history_worker_command(box, data, connection, _API_POST_STDIN_WORKER)
+    try:
+        result = subprocess.run(
+            list(cmd),
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=cmd.environment,
+            timeout=bounded_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "dispatched": True, "status": 0}
+    except OSError:
+        return {"ok": False, "dispatched": False, "status": 0}
+    if result.returncode != 0 or not result.stdout or len(result.stdout) > MAX_CONTROL:
+        return {"ok": False, "dispatched": True, "status": 0}
+    try:
+        parsed = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"ok": False, "dispatched": True, "status": 0}
+    if not isinstance(parsed, dict):
+        return {"ok": False, "dispatched": True, "status": 0}
+    return parsed
+
+
 _EXIT_JOB_CANCEL_WORKER = r"""import base64, http.client, json, math, os, re, socket, sys, time
 from urllib.parse import quote, urlparse
 

@@ -799,6 +799,115 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 )
                 self.assertEqual(bad_mime["status"], "refused")
 
+    def test_api_post_stdin_delivers_large_payload_without_argv_e2big_or_leaks(self):
+        import base64
+        import http.server
+        import socket
+        import sys
+        import threading
+
+        from oc_box import workspace_service as ws
+
+        received = []
+
+        class EchoPrompt(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                received.append((self.path, self.headers.get("Authorization"), body))
+                reply = json.dumps(
+                    {
+                        "data": {
+                            "id": "msg_large1",
+                            "sessionID": "ses_large1",
+                            "type": "user",
+                            "delivery": "queue",
+                            "payload": body,
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), EchoPrompt)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            seen_argv = []
+
+            def local_exec(_data, args):
+                seen_argv.append(list(args))
+                return box.ContainerCommand(
+                    [sys.executable, *args[1:]], {"PATH": "/usr/bin:/bin"}
+                )
+
+            # 220 KiB raw -> ~293 KiB base64 JSON (>2x Linux 128 KiB MAX_ARG_STRLEN)
+            big_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"Z" * 225_000).decode(
+                "ascii"
+            )
+            payload = {
+                "text": "large screenshot test",
+                "files": [
+                    {
+                        "uri": "data:image/png;base64," + big_b64,
+                        "name": "image.png",
+                        "source": {"type": "inline"},
+                    }
+                ],
+                "delivery": "queue",
+                "resume": True,
+            }
+            conn = {"url": f"http://127.0.0.1:{port}", "password": "secret-pw-value"}
+            with patch.object(box, "exec_command", side_effect=local_exec):
+                res = ws.api_post_stdin(
+                    box,
+                    {"id": "a" * 32, "container": "c"},
+                    conn,
+                    "/api/session/ses_large1/prompt",
+                    payload,
+                )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["dispatched"], res)
+            self.assertEqual(res["data"]["id"], "msg_large1")
+            self.assertEqual(res["data"]["sessionID"], "ses_large1")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][0], "/api/session/ses_large1/prompt")
+            self.assertEqual(
+                len(received[0][2]["files"][0]["uri"]),
+                len("data:image/png;base64,") + len(big_b64),
+            )
+            flat_argv = " ".join(seen_argv[0])
+            self.assertNotIn("secret-pw-value", flat_argv)
+            self.assertNotIn("large screenshot test", flat_argv)
+            self.assertNotIn(big_b64[:64], flat_argv)
+
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                dead_port = s.getsockname()[1]
+            with patch.object(box, "exec_command", side_effect=local_exec):
+                dead = ws.api_post_stdin(
+                    box,
+                    {"id": "a" * 32, "container": "c"},
+                    {
+                        "url": f"http://127.0.0.1:{dead_port}",
+                        "password": "secret-pw-value",
+                    },
+                    "/api/session/ses_large1/prompt",
+                    payload,
+                )
+            self.assertFalse(dead["ok"])
+            self.assertFalse(dead["dispatched"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

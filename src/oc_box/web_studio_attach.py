@@ -1448,8 +1448,8 @@ class AttachedStudioOwner:
             "application/toml",
         }
         mime_token = re.compile(r"text/[a-z0-9.+-]{1,48}")
-        max_file_bytes = 8 * 1024 * 1024
-        max_total_bytes = 10 * 1024 * 1024
+        max_file_bytes = 20 * 1024 * 1024
+        max_total_bytes = 25 * 1024 * 1024
         total_raw = 0
         validated = []
 
@@ -1463,7 +1463,7 @@ class AttachedStudioOwner:
                     "message": f"Unsupported file type: {mime or 'unknown'}.",
                 }
             b64 = item.get("data")
-            if not isinstance(b64, str) or not b64 or len(b64) > 11_500_000:
+            if not isinstance(b64, str) or not b64 or len(b64) > 28_000_000:
                 return {
                     "status": "refused",
                     "message": "Attachment exceeds size limit.",
@@ -1478,13 +1478,13 @@ class AttachedStudioOwner:
             if not 0 < len(raw) <= max_file_bytes:
                 return {
                     "status": "refused",
-                    "message": "Attachment exceeds 8 MiB limit.",
+                    "message": "Attachment exceeds 20 MiB limit.",
                 }
             total_raw += len(raw)
             if total_raw > max_total_bytes:
                 return {
                     "status": "refused",
-                    "message": "Total attachment size exceeds 10 MiB limit.",
+                    "message": "Total attachment size exceeds 25 MiB limit.",
                 }
             raw_name = str(item.get("name") or "attachment")
             safe_name = (
@@ -1521,18 +1521,57 @@ class AttachedStudioOwner:
             "delivery": "queue",
             "resume": True,
         }
-        try:
-            reply = self.api_request("POST", f"/api/session/{session_id}/prompt", body)
-            admitted = reply.get("data") if isinstance(reply, dict) else None
-            if (
-                isinstance(admitted, dict)
-                and admitted.get("sessionID") == session_id
-                and admitted.get("type") == "user"
-                and admitted.get("delivery") == "queue"
-            ):
-                return {"status": "queued"}
-        except Exception:
+        route = f"/api/session/{session_id}/prompt"
+        # Use private-stdin HTTP delivery on real workspaces to avoid Linux
+        # MAX_ARG_STRLEN (128 KiB) E2BIG failures and keep prompt/image bytes
+        # out of argv. Preserve instance/module api mocks used by unit tests.
+        custom_instance_api = "api_request" in getattr(self, "__dict__", {})
+        custom_module_api = workspace_service.api is not workspace_service._DEFAULT_API
+        default_exec = getattr(self.owner.box, "_DEFAULT_EXEC_COMMAND", None)
+        custom_exec = (
+            default_exec is not None
+            and getattr(self.owner.box, "exec_command", None) is not default_exec
+        )
+        if custom_instance_api or (custom_module_api and not custom_exec):
+            try:
+                reply = self.api_request("POST", route, body)
+                admitted = reply.get("data") if isinstance(reply, dict) else None
+                if (
+                    isinstance(admitted, dict)
+                    and admitted.get("sessionID") == session_id
+                    and admitted.get("type") == "user"
+                    and admitted.get("delivery") == "queue"
+                ):
+                    return {"status": "queued"}
+            except Exception:
+                return {"status": "unconfirmed"}
             return {"status": "unconfirmed"}
+
+        if not self._in_original_scope():
+            return {"status": "refused", "message": "Workspace service is unavailable."}
+        res = workspace_service.api_post_stdin(
+            self.owner.box,
+            self.pinned_data(),
+            self._connection,
+            route,
+            body,
+            timeout=60.0,
+        )
+        admitted = res.get("data") if isinstance(res, dict) else None
+        if (
+            isinstance(res, dict)
+            and res.get("ok") is True
+            and isinstance(admitted, dict)
+            and admitted.get("sessionID") == session_id
+            and admitted.get("type") == "user"
+            and admitted.get("delivery") == "queue"
+        ):
+            return {"status": "queued"}
+        if isinstance(res, dict) and res.get("dispatched") is False:
+            return {
+                "status": "refused",
+                "message": "Could not reach native OpenCode to queue attachment.",
+            }
         return {"status": "unconfirmed"}
 
 

@@ -34,6 +34,8 @@ PAGE_SIZE = 24
 MAX_PAGES = 3
 MAX_NATIVE_BYTES = 24 * 1024 * 1024
 MAX_REPLY_BYTES = 8 * 1024 * 1024
+LIVE_MAX_NATIVE_BYTES = 64 * 1024 * 1024
+LIVE_MAX_REPLY_BYTES = 48 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 MAX_TITLE_BYTES = 256
 MAX_TEXT_BYTES = 4096
@@ -493,11 +495,12 @@ def _conversation(
 ):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
-    remaining = MAX_NATIVE_BYTES
+    remaining = LIVE_MAX_NATIVE_BYTES if live_attached else MAX_NATIVE_BYTES
+    reply_cap = LIVE_MAX_REPLY_BYTES if live_attached else MAX_REPLY_BYTES
 
     def fetch(path):
         nonlocal remaining
-        limit = min(MAX_REPLY_BYTES, remaining)
+        limit = min(reply_cap, remaining)
         if limit <= 0:
             _refuse()
         payload = request(path, limit)

@@ -1981,8 +1981,8 @@ const _COMP_MOUNTED = new WeakSet();
 const _COMP_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u;
 const _COMP_MAX_TEXT = 4096;
 const _COMP_MAX_FILES = 4;
-const _COMP_MAX_FILE_BYTES = 8 * 1024 * 1024;
-const _COMP_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const _COMP_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const _COMP_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
 const _COMP_ALLOWED_MIME = new Set([
   "image/png", "image/jpeg", "image/gif", "image/webp",
   "application/pdf", "application/json", "application/xml",
@@ -2190,11 +2190,11 @@ export function createLiveComposerView(mount, readSelection, send) {
           continue;
         }
         if (file.size <= 0 || file.size > _COMP_MAX_FILE_BYTES) {
-          owner.notice = `${file.name || "File"} exceeds the 8 MiB per-file limit.`;
+          owner.notice = `${file.name || "File"} exceeds the 20 MiB per-file limit.`;
           continue;
         }
         if (total + file.size > _COMP_MAX_TOTAL_BYTES) {
-          owner.notice = "Total attachments exceed the 10 MiB per-message limit.";
+          owner.notice = "Total attachments exceed the 25 MiB per-message limit.";
           break;
         }
         const b64 = await _readFileBase64(file);

@@ -497,7 +497,7 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
     """Strict single response for the outstanding fixed request; no pipelining."""
     if (
         type(limit) is not int
-        or not 1 <= limit <= web_studio_conversation.MAX_REPLY_BYTES
+        or not 1 <= limit <= web_studio_conversation.LIVE_MAX_REPLY_BYTES
     ):
         _refuse()
     data = bytearray()

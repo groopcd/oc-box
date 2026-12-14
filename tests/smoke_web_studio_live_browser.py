@@ -204,6 +204,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     {{"TERM": "xterm-256color", "PATH": "/usr/bin:/bin"}},
                 )
 
+            def local_exec_cmd(_d, args):
+                cmd = [sys.executable, *args[1:]] if (args and args[0] == "python3") else list(args)
+                return box.ContainerCommand(cmd, {{"PATH": "/usr/bin:/bin"}})
+
             def fake_sidebar(self, active_session=None):
                 return {{
                     "session_id": active_session or s1,
@@ -226,6 +230,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
                  patch.object(ws, "api", side_effect=local_api), \\
                  patch.object(ws, "client_command", side_effect=local_client_cmd), \\
+                 patch.object(box, "exec_command", side_effect=local_exec_cmd), \\
                  patch.object(duplex_exec, "_command", side_effect=local_duplex_command):
                 attach.run_live_studio(box, ws_path, ws_data, conn, owning=False, no_open=True)
     finally:
@@ -468,11 +473,34 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
-                import base64 as _b64
+                import struct as _struct
+                import zlib as _zlib
 
-                png_bytes = _b64.b64decode(
-                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                # Genuine >200 KiB valid PNG (>128 KiB Linux MAX_ARG_STRLEN &
+                # >100k JS array-spread limit) + 40 KiB text file exercising both
+                # browser concatBytes() HMAC signing and container api_post_stdin().
+                def _png_chunk(tag: bytes, data: bytes) -> bytes:
+                    return (
+                        _struct.pack(">I", len(data))
+                        + tag
+                        + data
+                        + _struct.pack(">I", _zlib.crc32(tag + data) & 0xFFFFFFFF)
+                    )
+
+                raw_scan = b"".join(
+                    b"\x00" + bytes((x * 37 + y * 13) & 0xFF for x in range(256 * 3))
+                    for y in range(280)
                 )
+                png_bytes = (
+                    b"\x89PNG\r\n\x1a\n"
+                    + _png_chunk(
+                        b"IHDR", _struct.pack(">IIBBBBB", 256, 280, 8, 2, 0, 0, 0)
+                    )
+                    + _png_chunk(b"IDAT", _zlib.compress(raw_scan, level=0))
+                    + _png_chunk(b"IEND", b"")
+                )
+                assert len(png_bytes) > 200_000, len(png_bytes)
+                large_txt = (b"attached comparison row 0123456789abcdef\n") * 1024
                 with page.expect_file_chooser() as fc_info:
                     page.locator(
                         "#workspace-studio-composer .studio-attach-btn"
@@ -480,14 +508,14 @@ def run_browser_smoke(
                 fc_info.value.set_files(
                     [
                         {
-                            "name": "sample.png",
+                            "name": "large_shot.png",
                             "mimeType": "image/png",
                             "buffer": png_bytes,
                         },
                         {
                             "name": "notes.txt",
                             "mimeType": "text/plain",
-                            "buffer": b"attached note\n",
+                            "buffer": large_txt,
                         },
                     ]
                 )
@@ -506,7 +534,7 @@ def run_browser_smoke(
                 page.wait_for_function(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript")?.textContent || "";
-                      return tr.includes("ATTACH_SEND_ACK_OK") && tr.includes("sample.png") && tr.includes("notes.txt");
+                      return tr.includes("ATTACH_SEND_ACK_OK") && tr.includes("large_shot.png") && tr.includes("notes.txt");
                     }""",
                     timeout=30_000,
                 )

@@ -38,7 +38,7 @@ DOCUMENT_PATH = b"/oc-box/studio/document"
 CHAT_PATH = b"/oc-box/studio/chat"
 _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
-_CHAT_LIVE_ATTACH_MAX = 14 * 1024 * 1024
+_CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
 MOUNT_CHALLENGE_PATH = b"/oc-box/studio/before-mount/challenge"
 MOUNT_CONFIRM_PATH = b"/oc-box/studio/before-mount/confirm"
@@ -1205,7 +1205,7 @@ def _exchange(
     body = buffer[end + len(_HEAD_END) :]
     del buffer
     if operation is Operation.CHAT and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
-        deadline = max(deadline, monotonic() + 20.0)
+        deadline = max(deadline, monotonic() + 45.0)
     while len(body) < size:
         want = size - len(body)
         body.extend(recv(min(65536, want) if want > 65536 else want + 1))

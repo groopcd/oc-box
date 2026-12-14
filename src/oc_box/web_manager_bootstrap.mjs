@@ -21,8 +21,19 @@ const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-")
 const decode = word => Uint8Array.from(atob(word.replaceAll("-", "+").replaceAll("_", "/") + "="),
   byte => byte.charCodeAt(0));
 const hmac256 = { name: "HMAC", hash: "SHA-256" };
+function concatBytes(...parts) {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
 const sign = async (key, domain, ...parts) => new Uint8Array(await crypto.subtle.sign("HMAC", key,
-  Uint8Array.from([...new TextEncoder().encode(domain), ...parts.flatMap(part => [...part])])));
+  concatBytes(new TextEncoder().encode(domain), ...parts)));
 
 function once(target, name, accept, signal) {
   return new Promise((resolve, reject) => {
@@ -310,13 +321,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     controls();
     try {
       const value = encoder.encode(text);
-      if (value.length > (kind === 11 ? 14 * 1024 * 1024 : 4096)) throw new TypeError();
+      if (value.length > (kind === 11 ? 36 * 1024 * 1024 : 4096)) throw new TypeError();
       const prefix = new Uint8Array(5);
       new DataView(prefix.buffer).setUint32(0, ++ordinal);
       prefix[4] = kind;
       const tag = await sign(key, "oc-box/studio-manager/chat-action/v1\0", prefix, value);
       if (!current()) throw new TypeError();
-      const body = Uint8Array.from([...prefix, ...tag, ...value]);
+      const body = concatBytes(prefix, tag, value);
       const response = await fetch(endpoint, {
         method: "POST", credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
         headers: { "Content-Type": "application/octet-stream" }, signal: (sample?.abort ?? controller).signal, body,
