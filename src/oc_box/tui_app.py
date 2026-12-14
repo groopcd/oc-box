@@ -176,6 +176,10 @@ LIMIT_STEPS = {
 SAVED_LIMITS_UNAVAILABLE = (
     "A verified in-place limit change is unavailable for this workspace."
 )
+_TERMINAL_IDLE_INFO = (
+    "Explicit connection only. A connection may create a native session shell "
+    "and take interactive control. Ctrl-] detaches; the shell remains running."
+)
 
 
 def _matches_workspace_generation(review, item):
@@ -848,8 +852,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         )
                 with TabPane("Terminals", id="terminals"):
                     yield Static(
-                        "Explicit connection only. A connection may create a native session shell "
-                        "and take interactive control. Ctrl-] detaches; the shell remains running.",
+                        _TERMINAL_IDLE_INFO,
                         id="terminal-info",
                         markup=False,
                     )
@@ -864,8 +867,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                             id="terminal-selected",
                             disabled=self.read_only,
                         )
-                        yield Button("Detach", id="terminal-disconnect")
+                        yield Button("Detach", id="terminal-disconnect", disabled=True)
                     self._terminal_widget = NativeTerminal(id="native-terminal")
+                    self._terminal_widget.display = False
                     yield self._terminal_widget
                 with TabPane("Logs", id="logs"):
                     with Horizontal(classes="toolbar", id="log-filter-tools"):
@@ -2406,7 +2410,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         elif action in ("terminal-owner", "terminal-selected"):
             self._confirm_terminal(action == "terminal-selected")
         elif action == "terminal-disconnect":
-            self.query_one(NativeTerminal).disconnect()
+            self._detach_terminal()
 
     def _render_scan_button(self, selector, *, available):
         button = self.query_one(selector, Button)
@@ -3865,12 +3869,50 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         terminal = self.query_one(NativeTerminal)
         terminal.disconnect()
         self._terminal_target = (workspace, handle.session_id)
-        terminal.connect(handle.command, handle.environment, on_close=handle.close)
+        try:
+            terminal.connect(handle.command, handle.environment, on_close=handle.close)
+        except Exception:
+            if terminal.state != "connected":
+                terminal.display = False
+                self.query_one("#terminal-disconnect", Button).disabled = True
+                if terminal.state == "disconnected":
+                    self._terminal_target = None
+            raise
+        terminal.display = True
+        self.query_one("#terminal-disconnect", Button).disabled = False
         self.query_one("#terminal-info", Static).update(
             f"Workspace {workspace} · actual session {handle.session_id} · Ctrl-] detaches"
         )
         self.action_tab("terminals")
         terminal.focus()
+
+    def _detach_terminal(self):
+        terminal = self.query_one(NativeTerminal)
+        was_open = terminal.state == "connected" or terminal.display
+        terminal.disconnect()
+        terminal.blur()
+        terminal.display = False
+        self.query_one("#terminal-disconnect", Button).disabled = True
+        if was_open:
+            self._finish_terminal_detach(terminal.state, terminal.reason)
+
+    def _finish_terminal_detach(self, state, reason):
+        self.query_one("#terminal-owner", Button).focus()
+        if state == "failed":
+            detail = plain(reason) or "Native terminal client closed unexpectedly."
+            if self._terminal_target:
+                workspace, session = self._terminal_target
+                self.query_one("#terminal-info", Static).update(
+                    f"Workspace {workspace} · actual session {session} · failed\n"
+                    f"{detail} · Ctrl-] detaches the client, not the native shell."
+                )
+            self._message(detail)
+        else:
+            self._terminal_target = None
+            self.query_one("#terminal-info", Static).update(_TERMINAL_IDLE_INFO)
+            self._message(
+                "Terminal client detached; the native shell is retained. Ctrl+L searches logs."
+            )
 
     def on_unmount(self):
         workflow = getattr(self, "_embedded_operation", None)
@@ -3890,17 +3932,38 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self._session_connection.close()
 
     def on_native_terminal_detached(self, event):
-        self.query_one("#terminal-owner", Button).focus()
-        self._message(
-            "Terminal client detached; the native shell is retained. Ctrl+L searches logs."
-        )
+        terminal = self.query_one(NativeTerminal)
+        if terminal.state == "connected":
+            return
+        terminal.display = False
+        self.query_one("#terminal-disconnect", Button).disabled = True
+        self._finish_terminal_detach(terminal.state, terminal.reason)
 
     def on_native_terminal_state_changed(self, event):
-        if self._terminal_target:
+        terminal = self.query_one(NativeTerminal)
+        connected = terminal.state == "connected"
+        self.query_one("#terminal-disconnect", Button).disabled = not connected
+        terminal.display = connected
+        if (
+            not connected
+            and terminal.is_attached
+            and terminal in terminal.screen.selections
+        ):
+            terminal.screen.clear_selection()
+        if self._terminal_target and (event.state, event.reason) == (
+            terminal.state,
+            terminal.reason,
+        ):
             workspace, session = self._terminal_target
+            reason = plain(event.reason)
+            detail = (
+                f"{reason} · Ctrl-] detaches the client, not the native shell."
+                if reason
+                else "Ctrl-] detaches the client, not the native shell."
+            )
             self.query_one("#terminal-info", Static).update(
                 f"Workspace {workspace} · actual session {session} · {plain(event.state)}\n"
-                f"{plain(event.reason)} · Ctrl-] detaches the client, not the native shell."
+                f"{detail}"
             )
 
     def check_action(self, action, parameters):

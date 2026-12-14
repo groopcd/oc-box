@@ -406,6 +406,7 @@ async def capture(output, force):
                     "Root, child and archived rows illustrate the actual metadata-only catalog."
                 )
             if key == "terminals":
+                app._terminal_widget.display = True
                 app._terminal_widget.emulator.feed(
                     (
                         "\x1b[36mSYNTHETIC TERMINAL DISPLAY — DISCONNECTED\x1b[0m\r\n"

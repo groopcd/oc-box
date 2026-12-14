@@ -550,6 +550,156 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             widget.disconnect()
             callback.assert_called_once()
 
+    async def test_terminal_detach_button_and_ctrl_bracket_close_tty_pane_cleanly(self):
+        app = DashboardApp(DemoBackend())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self.settle(app, pilot)
+            app.action_tab("terminals")
+            await pilot.pause()
+            widget = app._terminal_widget
+            detach_btn = app.query_one("#terminal-disconnect", Button)
+            info = app.query_one("#terminal-info", Static)
+
+            # Disconnected by default: TTY pane hidden and Detach button disabled.
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+
+            for trigger in ("button", "ctrl+]"):
+                with self.subTest(trigger=trigger):
+                    closed = Mock()
+                    handle = TerminalHandle(
+                        [
+                            sys.executable,
+                            "-u",
+                            "-c",
+                            "import os,time; os.write(1, b'PRIVATE_SHELL_LINE'); time.sleep(20)",
+                        ],
+                        {},
+                        closed,
+                        "ses_demo",
+                    )
+                    app._attach_terminal(handle, "a" * 32)
+                    await pilot.pause()
+                    self.assertTrue(widget.display)
+                    self.assertFalse(detach_btn.disabled)
+                    for _ in range(100):
+                        if "PRIVATE_SHELL_LINE" in widget.emulator.screen.display[0]:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertIn(
+                        "PRIVATE_SHELL_LINE", widget.emulator.screen.display[0]
+                    )
+
+                    if trigger == "button":
+                        await pilot.click("#terminal-disconnect")
+                    else:
+                        widget.focus()
+                        await pilot.press("ctrl+right_square_bracket")
+                    await pilot.pause()
+
+                    closed.assert_called_once_with()
+                    self.assertEqual(widget.state, "disconnected")
+                    self.assertFalse(widget.display)
+                    self.assertTrue(detach_btn.disabled)
+                    self.assertNotIn(
+                        "PRIVATE_SHELL_LINE", "\n".join(widget.emulator.screen.display)
+                    )
+                    self.assertIsNone(app._terminal_target)
+                    self.assertIn("Explicit connection only.", str(info.render()))
+                    self.assertTrue(app.query_one("#terminal-owner", Button).has_focus)
+
+            # Lease release failure on detach closes the TTY pane and shows the exact reason
+            # without claiming disconnected or leaving stale output.
+            for trigger in ("button", "ctrl+]"):
+                with self.subTest(lease_failure=trigger):
+                    failing = Mock(side_effect=RuntimeError("PRIVATE_LEASE_ERR"))
+                    handle = TerminalHandle(
+                        [
+                            sys.executable,
+                            "-u",
+                            "-c",
+                            "import os,time; os.write(1, b'SECRET_OUT'); time.sleep(20)",
+                        ],
+                        {},
+                        failing,
+                        "ses_demo",
+                    )
+                    app._attach_terminal(handle, "a" * 32)
+                    await pilot.pause()
+                    for _ in range(100):
+                        if "SECRET_OUT" in widget.emulator.screen.display[0]:
+                            break
+                        await pilot.pause(0.02)
+                    if trigger == "button":
+                        await pilot.click("#terminal-disconnect")
+                    else:
+                        widget.focus()
+                        await pilot.press("ctrl+right_square_bracket")
+                    await pilot.pause()
+                    self.assertFalse(widget.display)
+                    self.assertTrue(detach_btn.disabled)
+                    self.assertNotIn(
+                        "SECRET_OUT", "\n".join(widget.emulator.screen.display)
+                    )
+                    self.assertIn("failed", str(info.render()))
+                    self.assertIn("Terminal lease release failed.", str(info.render()))
+                    self.assertNotIn("PRIVATE_LEASE_ERR", str(info.render()))
+
+            # Clean client exit hides pane, disables Detach, clears terminal selection,
+            # and omits stray leading separators when reason is empty.
+            exited = Mock()
+            exit_handle = TerminalHandle(
+                [sys.executable, "-u", "-c", "import os; os.write(1, b'BYE')"],
+                {},
+                exited,
+                "ses_exit",
+            )
+            app._attach_terminal(exit_handle, "a" * 32)
+            app.screen.selections = {widget: Selection(Offset(0, 0), Offset(3, 0))}
+            for _ in range(100):
+                if widget.state == "exited" and not widget.display:
+                    break
+                await pilot.pause(0.02)
+            self.assertEqual(widget.state, "exited")
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+            self.assertNotIn(widget, app.screen.selections)
+            info_text = str(info.render())
+            self.assertIn("exited", info_text)
+            self.assertNotIn("\n · ", info_text)
+
+            # Stale queued Detached message must not hide a newly connected terminal.
+            live_close = Mock()
+            live_handle = TerminalHandle(
+                [sys.executable, "-u", "-c", "import time; time.sleep(20)"],
+                {},
+                live_close,
+                "ses_live",
+            )
+            app._attach_terminal(live_handle, "a" * 32)
+            await pilot.pause()
+            app.on_native_terminal_detached(widget.Detached())
+            self.assertTrue(widget.display)
+            self.assertFalse(detach_btn.disabled)
+            await pilot.click("#terminal-disconnect")
+            await pilot.pause()
+            live_close.assert_called_once_with()
+
+            # Failed connect leaves pane hidden and Detach disabled.
+            bad_close = Mock()
+            bad_handle = TerminalHandle(
+                ["/nonexistent/oc-box-terminal-test"],
+                {},
+                bad_close,
+                "ses_bad",
+            )
+            with self.assertRaises(Exception):
+                app._attach_terminal(bad_handle, "a" * 32)
+            await pilot.pause()
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+            bad_close.assert_called_once_with()
+
     async def test_settings_shortcuts_navigate_inline_topics_and_apply_without_backend_actions(
         self,
     ):
@@ -1223,8 +1373,10 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             app.action_tab("terminals")
             await pilot.pause()
             terminal = app._terminal_widget
+            terminal.display = True
             terminal.transport.state = "connected"
             terminal.emulator.feed(b"READY")
+            await pilot.pause()
             terminal.focus()
             app.screen.selections = {terminal: Selection(Offset(0, 0), Offset(5, 0))}
             await pilot.pause()

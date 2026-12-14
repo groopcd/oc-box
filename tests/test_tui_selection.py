@@ -506,6 +506,7 @@ class DashboardSelectionTests(unittest.IsolatedAsyncioTestCase):
             app.action_tab("terminals")
             await pilot.pause()
             terminal = app.query_one("#native-terminal")
+            terminal.display = True
             terminal.emulator.feed("\x1b[37;44mNative 界e\u0301 output\x1b[0m".encode())
             terminal.refresh()
             await pilot.pause()

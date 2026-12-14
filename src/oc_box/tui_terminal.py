@@ -234,6 +234,7 @@ class LocalPTY:
             os.close(fd)
         self._pending.clear()
         self.state = _state
+        self.reason = ""
         if _state == "exited" and self.returncode not in (None, 0):
             self.state, self.reason = (
                 "failed",
@@ -385,6 +386,39 @@ if pyte is not None:
                 del self.savepoints[0]
             super().save_cursor()
 
+        def resize(self, lines=None, columns=None):
+            lines = lines or self.lines
+            columns = columns or self.columns
+            if lines == self.lines and columns == self.columns:
+                return
+            # Snap scrolled-up history back to bottom before mutating geometry.
+            while self.history.position < self.history.size:
+                self.next_page()
+            if lines < self.lines:
+                # Trim unused rows below the cursor first, matching real
+                # terminals instead of discarding top output on shrink.
+                drop_top = max(0, self.cursor.y + 1 - lines)
+                if drop_top:
+                    for y in range(lines):
+                        src = y + drop_top
+                        if src in self.buffer:
+                            self.buffer[y] = self.buffer.pop(src)
+                        else:
+                            self.buffer.pop(y, None)
+                for row in list(self.buffer):
+                    if row >= lines:
+                        self.buffer.pop(row, None)
+                self.cursor.y = max(0, min(lines - 1, self.cursor.y - drop_top))
+            if columns < self.columns:
+                for line in self.buffer.values():
+                    for x in list(line):
+                        if x >= columns:
+                            line.pop(x, None)
+                self.cursor.x = min(self.cursor.x, columns - 1)
+            self.lines, self.columns = lines, columns
+            self.set_margins()
+            self.dirty = set(range(lines))
+
     class TerminalEmulator:
         """Bounded screen model with a separate DEC alternate-screen buffer."""
 
@@ -431,8 +465,12 @@ if pyte is not None:
 
         def reset(self):
             self.main.reset()
+            self.main.savepoints.clear()
             self.alternate.reset()
+            self.alternate.savepoints.clear()
             self.screen = self.main
+            self.filter = ControlFilter()
+            self.stream = pyte.Stream(self)
             self.application_cursor = self.bracketed_paste = False
 
         def report_device_status(self, mode, **kwargs):
@@ -788,6 +826,7 @@ if Widget is not None and pyte is not None:
                 self.transport.connect(
                     command, env, on_close, columns=columns, rows=rows
                 )
+                self.display = True
                 self._attach_io()
             finally:
                 self._notify_state()
@@ -798,7 +837,10 @@ if Widget is not None and pyte is not None:
             self.transport.disconnect()
             if self._poll_timer is not None:
                 self._poll_timer.pause()
+            self.emulator.reset()
             self._invalidate_cache()
+            if self.is_attached and self in self.screen.selections:
+                self.screen.clear_selection()
             self._notify_state()
             self.refresh()
 
@@ -883,6 +925,8 @@ if Widget is not None and pyte is not None:
             self._notify_state()
 
         def on_resize(self, event):
+            if self.content_size.width <= 0 or self.content_size.height <= 0:
+                return
             columns, rows = _size(self.content_size.width, self.content_size.height)
             self.emulator.resize(columns, rows)
             self.transport.resize(columns, rows)

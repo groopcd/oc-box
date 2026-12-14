@@ -371,6 +371,57 @@ class EmulatorTests(unittest.TestCase):
         emulator.feed(b"\x1b[?3h")  # Child cannot resize the pane via DECCOLM.
         self.assertEqual(emulator.screen.columns, 400)
 
+    def test_resize_preserves_top_rows_handles_sparse_margins_savepoints_history_and_width(
+        self,
+    ):
+        # Unused bottom rows are trimmed before dropping top output.
+        emulator = terminal.TerminalEmulator(20, 10)
+        emulator.feed(b"TOP_ROW")
+        emulator.resize(20, 5)
+        self.assertTrue(emulator.screen.display[0].startswith("TOP_ROW"))
+        self.assertEqual(emulator.screen.dirty, set(range(5)))
+
+        # Sparse buffer shrink drops row 0 cleanly even when middle rows are unwritten.
+        sparse = terminal.TerminalEmulator(10, 10)
+        sparse.feed(b"ROW0\x1b[10;1HROW9")
+        sparse.resize(10, 9)
+        self.assertEqual(sparse.screen.display[0].strip(), "")
+        self.assertTrue(sparse.screen.display[8].startswith("ROW9"))
+        self.assertEqual(sparse.screen.cursor.y, 8)
+        self.assertEqual(sparse.screen.dirty, set(range(9)))
+
+        # Active DECSTBM scrolling margins and 16 savepoints stay intact across shrink.
+        margined = terminal.TerminalEmulator(10, 10)
+        for i in range(10):
+            margined.feed(f"L{i}\r\n".encode() if i < 9 else f"L{i}".encode())
+        margined.feed(b"\x1b[3;6r\x1b[10;1H" + b"\x1b7" * 16)
+        self.assertEqual(len(margined.screen.savepoints), 16)
+        margined.resize(10, 5)
+        self.assertEqual(
+            [row.strip() for row in margined.screen.display],
+            ["L5", "L6", "L7", "L8", "L9"],
+        )
+        self.assertEqual(margined.screen.cursor.y, 4)
+        self.assertEqual(len(margined.screen.savepoints), 16)
+        self.assertEqual(margined.screen.dirty, set(range(5)))
+
+        # Width shrink without height shrink clamps cursor.x inside new width.
+        narrow = terminal.TerminalEmulator(20, 5)
+        narrow.feed(b"0123456789abcdefg")
+        narrow.resize(10, 5)
+        self.assertLess(narrow.screen.cursor.x, 10)
+        self.assertEqual(narrow.screen.dirty, set(range(5)))
+
+        # Shrinking while scrolled up in scrollback snaps to bottom cleanly.
+        scrolled = terminal.TerminalEmulator(10, 4, history=20)
+        for i in range(12):
+            scrolled.feed(f"H{i:02d}\r\n".encode())
+        scrolled.screen.prev_page()
+        self.assertLess(scrolled.screen.history.position, scrolled.screen.history.size)
+        scrolled.resize(10, 3)
+        self.assertEqual(scrolled.screen.history.position, scrolled.screen.history.size)
+        self.assertEqual(scrolled.screen.lines, 3)
+
     def test_osc_never_reaches_screen_links_or_output_and_reports_reply_locally(self):
         send = Mock()
         emulator = terminal.TerminalEmulator(20, 3, send=send)
@@ -862,6 +913,47 @@ class NativeTerminalTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
             self.assertEqual(widget.state, "failed")
             self.assertIn("failed", app.states)
+
+    async def test_disconnect_wipes_emulator_scrollback_and_clears_stale_reason(self):
+        app = self.app()
+        callback = Mock(side_effect=RuntimeError("PRIVATE_LEASE_DETAIL"))
+        async with app.run_test(size=(60, 16)) as pilot:
+            widget = app.terminal
+            widget.connect(
+                child(
+                    "import os,time; os.write(1, b'SECRET_LINE\\r\\n' * 30); time.sleep(20)"
+                ),
+                {},
+                callback,
+            )
+            await self.until(
+                pilot, lambda: "SECRET_LINE" in widget.emulator.screen.display[0]
+            )
+            self.assertGreater(len(widget.emulator.main.history.top), 0)
+
+            # First disconnect fails lease release, but still wipes emulator buffer and history.
+            widget.disconnect()
+            await pilot.pause()
+            self.assertEqual(widget.state, "failed")
+            self.assertEqual(widget.reason, "Terminal lease release failed.")
+            self.assertEqual(len(widget.emulator.main.history.top), 0)
+            self.assertNotIn("SECRET_LINE", "\n".join(widget.emulator.screen.display))
+            self.assertNotIn("SECRET_LINE", widget.render_line(0).text)
+
+            # Subsequent clean disconnect clears the stale failure reason instead of mixing states.
+            widget.disconnect()
+            await pilot.pause()
+            self.assertEqual(widget.state, "disconnected")
+            self.assertEqual(widget.reason, "")
+
+            # Zero-sized hidden resize events must not shrink emulator to 1x1.
+            before_size = (widget.emulator.screen.columns, widget.emulator.screen.lines)
+            widget.display = False
+            await pilot.pause()
+            self.assertEqual(
+                (widget.emulator.screen.columns, widget.emulator.screen.lines),
+                before_size,
+            )
 
 
 if __name__ == "__main__":
