@@ -1142,6 +1142,7 @@ def install_local_ca(
                         "Browser NSS database changed after approval; refusing trust update."
                     )
 
+        existed_before = target.exists()
         try:
             dir_fd = stack.enter_context(
                 _open_dir(target, create=True, private_leaf=True)
@@ -1166,16 +1167,24 @@ def install_local_ca(
 
         created = False
         if not names:
-            passphrase_str, passphrase_buf = _prompt_new_ca_passphrase(
-                passphrase_reader=passphrase_reader
-            )
             try:
-                cert_bytes = _generate_studio_ca(
-                    openssl_bin, dir_fd, passphrase_str, passphrase_buf
+                passphrase_str, passphrase_buf = _prompt_new_ca_passphrase(
+                    passphrase_reader=passphrase_reader
                 )
-            finally:
-                _wipe_bytes(passphrase_buf)
-                passphrase_str = ""
+                try:
+                    cert_bytes = _generate_studio_ca(
+                        openssl_bin, dir_fd, passphrase_str, passphrase_buf
+                    )
+                finally:
+                    _wipe_bytes(passphrase_buf)
+                    passphrase_str = ""
+            except BaseException:
+                if not existed_before:
+                    try:
+                        os.rmdir(target)
+                    except OSError:
+                        pass
+                raise
             created = True
         elif names == _CA_FILES:
             with _open_verified_local_ca(openssl_bin, ca_dir=target) as verified:

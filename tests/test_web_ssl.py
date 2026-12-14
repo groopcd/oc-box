@@ -1338,8 +1338,7 @@ class StudioTLSBounceAndLocalCATests(unittest.TestCase):
                         install_trust=False,
                         passphrase_reader=lambda _p: next(mismatch_vals),
                     )
-                self.assertEqual(list(ca_dir.iterdir()), [])
-                ca_dir.rmdir()
+                self.assertFalse(ca_dir.exists())
 
                 # 2. Approved install creates encrypted PKCS#8 CA with critical .localhost Name Constraints
                 res = web_ssl.install_local_ca(
