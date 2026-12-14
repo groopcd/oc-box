@@ -7096,8 +7096,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         is not None
                         and data.get("ready") is True
                         and report is not None
-                        and report.manual
-                        and not report.recovery_attempted
+                        and (not report.manual or not report.recovery_attempted)
                         and runtime_safeguard.current() is None
                     ):
                         report.review_interrupted = True
@@ -7656,6 +7655,25 @@ def _report_history_result(report, *, recovered, error):
                 f"Newly verified: {report.updated_sessions}; "
                 f"already checkpointed: {report.unchanged_sessions}; "
                 f"pending: {report.pending_sessions}. "
+                f"Container data and prior archives retained. {pending_guidance}"
+            )
+        elif reason == "pending":
+            pending_guidance = (
+                "Sync does not settle unfinished work; resolve it in OpenCode."
+            )
+            if report.review_interrupted:
+                pending_guidance += (
+                    " To review interrupted runs, reopen this workspace and run "
+                    "'oc-box sync --repair-interrupted' in a second host terminal "
+                    "(or run it while stopped to clear stale job rows)."
+                )
+            counts_summary = (
+                f" Pending: {report.pending_sessions}."
+                if report.pending_sessions
+                else ""
+            )
+            message = (
+                f"{status}: {detail}.{guidance}{counts_summary} "
                 f"Container data and prior archives retained. {pending_guidance}"
             )
         elif report.manual and report.recovery_attempted:

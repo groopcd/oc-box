@@ -1158,6 +1158,86 @@ class GuidedRepairTest(unittest.TestCase):
                     "sync --repair-interrupted" in line.call_args.args[0], expected
                 )
 
+    def test_non_manual_pending_exit_never_advises_plain_sync_and_surfaces_repair_hint(
+        self,
+    ):
+        for recovery, review_interrupted, expect_repair in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, True),
+            (True, True, True),
+        ):
+            with self.subTest(recovery=recovery, review_interrupted=review_interrupted):
+                report = box.history_recovery.Report(
+                    manual=False,
+                    recovery_attempted=recovery,
+                    verified=True,
+                    reason="pending",
+                    pending_sessions=6,
+                    review_interrupted=review_interrupted,
+                )
+                with (
+                    patch.object(box.lifecycle_output, "concise", return_value=True),
+                    patch.object(box.lifecycle_output, "record"),
+                    patch.object(box.startup_output, "line") as line,
+                ):
+                    box._report_history_result(report, recovered=False, error=None)
+                rendered = line.call_args.args[0]
+                self.assertIn(
+                    "History partially synced: some sessions were still unsettled.",
+                    rendered,
+                )
+                self.assertIn("Pending: 6.", rendered)
+                self.assertIn(
+                    "Sync does not settle unfinished work; resolve it in OpenCode.",
+                    rendered,
+                )
+                self.assertNotIn("retry with 'oc-box sync'", rendered)
+                self.assertEqual(
+                    "oc-box sync --repair-interrupted" in rendered, expect_repair
+                )
+
+        # Verify _sync_sessions also sets review_interrupted on non-manual post-stop recovery!
+        pending_err = box.HistoryPending("unsettled")
+        pending_err.history_pending_reason = "assistant-tail"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_path = Path(tmp) / "workspace.json"
+            data = {
+                "id": "88e91d73d2dd4361bfad1e3cb219f30c",
+                "project": tmp,
+                "home": "/home/demo",
+                "home_volume": "home-demo",
+                "opencode_version": "2.5.1",
+                "ready": True,
+            }
+            report = box.history_recovery.Report(manual=False, recovery_attempted=True)
+            token = box.history_recovery.REPORT.set(report)
+            counts = {
+                "sessions": 0,
+                "exported": 0,
+                "interrupted": 0,
+                "pending": 0,
+                "unchanged": 0,
+                "updated": 0,
+            }
+            try:
+                with (
+                    patch.object(
+                        box,
+                        "refresh_sessions",
+                        return_value={"sessions": ["ses_child_1"], "synced": {}},
+                    ),
+                    patch.object(
+                        box, "export_container_session", side_effect=pending_err
+                    ),
+                    patch.object(box.runtime_safeguard, "current", return_value=None),
+                    self.assertRaises(box.HistoryPending),
+                ):
+                    box._sync_sessions(ws_path, data, 0.0, "post-stop-reader", counts)
+            finally:
+                box.history_recovery.REPORT.reset(token)
+            self.assertTrue(report.review_interrupted)
+
     def test_probe_is_get_only_and_rejects_an_active_parent(self):
         row = candidate()
         settings = {
