@@ -5,9 +5,12 @@ description: Apply WordPress layout defaults (featured cover image and inline Gu
 
 # WordPress and editorial publication
 
-**Mandatory approval gate:** Always present the full preview and obtain explicit
-user approval before publishing or updating any WordPress post, LinkedIn
-article/post, or Buffer release announcement.
+**Mandatory approval gate (unless explicitly pre-authorized):** Always present
+the full preview and obtain explicit user approval before publishing or updating
+any WordPress post, LinkedIn article/post, or Buffer release announcement. If
+the user explicitly authorizes publication up front (for example, *"draft and
+publish when ready"*), proceed without re-asking for the covered channel(s)
+while still applying every layout, portability, and accuracy rule below.
 
 Use this skill when drafting, formatting, or publishing WordPress release or
 editorial articles, or preparing companion LinkedIn posts for oc-box.
@@ -47,7 +50,8 @@ Every WordPress release or editorial article must follow these layout defaults:
 
 - **Release announcements via Buffer:** Follow `docs/release-announcements.md`.
   Devel publication only previews and never auto-posts; show the full preview
-  copy and rendered card and obtain explicit approval before dispatching.
+  copy and rendered card and obtain explicit approval before dispatching (unless
+  explicitly pre-authorized by the user).
 - **Standalone LinkedIn articles / PDF carousels:** Follow
   `docs/linkedin-editorial.md`. Keep editorial workflows separate from release
   tags and Studio publication runs.

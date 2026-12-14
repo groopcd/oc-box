@@ -47,11 +47,17 @@ Every agent working in this repository must always follow these rules:
   independent work that benefits from parallel investigation, testing, or
   independent review. Assign newly unblocked independent tasks promptly while
   avoiding duplicate work and unnecessary guest runs.
-- **Always ask before merging, publishing, or release actions:** Never merge or
-  fast-forward branches (`devel`, `master`, or feature branches), open or merge
-  pull requests, tag releases, publish to GitHub or PyPI, or publish external
-  articles/announcements (WordPress, LinkedIn, Buffer, etc.) without explicitly
-  asking the user and receiving approval first.
+- **Always ask before merging, publishing, or release actions (unless explicitly
+  pre-authorized):** Never merge or fast-forward branches (`devel`, `master`, or
+  feature branches), open or merge pull requests, tag releases, publish to
+  GitHub or PyPI, or publish external articles/announcements (WordPress,
+  LinkedIn, Buffer, etc.) without explicit user approval. **Explicit
+  pre-authorization overrides this gate:** if the user explicitly authorizes
+  gated actions up front (for example, *"work to completion, publish when
+  ready"* or *"merge when verified"*), proceed through those authorized actions
+  without pausing to ask again—while still reporting verbosely after each
+  milestone, passing every verification/safety/credential check, and stopping to
+  ask if a concrete blocker, failure, or unrequested gated action arises.
 
 ### Coordination and delegation hygiene
 
@@ -141,11 +147,15 @@ this AI-assisted project. Do not create a remote or push to a service with
 incompatible policies. Do not store credentials in Git URLs, config, source
 files, or command-line arguments.
 
-**Mandatory ask-before-action gate:** Always ask the user for explicit approval
-before merging or fast-forwarding branches (`devel`, `master`, or feature
-branches), opening or merging pull requests, creating tags, publishing releases
-(GitHub Immutable Releases, PyPI), or publishing external articles/announcements
-(WordPress, LinkedIn, Buffer, etc.).
+**Mandatory ask-before-action gate (unless explicitly pre-authorized):** Always
+ask the user for explicit approval before merging or fast-forwarding branches
+(`devel`, `master`, or feature branches), opening or merging pull requests,
+creating tags, publishing releases (GitHub Immutable Releases, PyPI), or
+publishing external articles/announcements (WordPress, LinkedIn, Buffer, etc.).
+If the user explicitly pre-authorizes specific gated actions in their prompt
+(e.g., *"work to completion, publish when ready"*), honor that authorization for
+the covered actions once all required checks and safety/credential rules pass,
+without stopping to re-ask.
 
 For maintainer push identity (`tools/check_push_identity.py`),
 `PERSONAL_GITHUB_TOKEN` isolation, GitHub Immutable Releases (draft → upload all
