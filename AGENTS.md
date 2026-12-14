@@ -3,42 +3,72 @@
 Run development commands from the repository root. Keep public documentation
 portable: use example project paths and synthetic session IDs, not local data.
 
-Keep command and tool output concise to avoid unnecessary context compaction:
-redirect verbose test, build, or scanner logs to files and print only summaries
-and failures; filter process listings to short fields rather than dumping wide
-inline command lines; and prefer targeted reads/greps over reading whole large
-files.
+Keep **raw command and tool output** bounded to avoid unnecessary context
+compaction (redirect verbose test, build, or scanner logs to files and inspect
+summaries and failures; filter process listings to short fields; prefer targeted
+reads/greps over dumping whole large files). This applies only to raw log volume,
+never to user-facing explanations, which must always be thorough and verbose.
 
-## Delegation
+## Operating rules and workflow
 
-Use subagents proactively for substantial, independent investigations, bounded
-testing, and independent reviews; no repeated user request is needed. Handle
-small or tightly coupled tasks directly when delegation would add more overhead
-than value. Keep one primary agent responsible for scope, integration, reviewing
-subagent results, and final verification.
+Every agent working in this repository must always follow these rules:
 
-For substantial work, split the job into numbered phases with a milestone, an
-owner, and completion criteria for each. Appoint one coordinating agent to track
-assignments and dependencies across phases. Use as many agents, parallel tasks,
-and authorized disposable VMs as the work requires. Assign newly unblocked
-independent tasks promptly so useful work continues while other tasks run.
-Avoid duplicate work and unnecessary guest runs.
+- **Explain and assess before executing:** Never execute development changes
+  without explaining your plan first. Whenever the user presents a report, bug
+  report, question, test failure, observation, or problem statement, **always
+  deliver a structured assessment before doing any development or modifying
+  files**. Cover what was inspected, root-cause or impact analysis,
+  options/trade-offs/risks, open questions, and a proposed phased plan. Wait for
+  user direction before editing code unless the user explicitly instructed
+  immediate implementation.
+- **Always plan in phases and milestones:** Break every piece of work into
+  numbered **phases** with an explicit **milestone**, owner/delegate, and
+  completion criteria before starting execution.
+- **Always track phases and milestones in the sidebar todo:** Add all phases and
+  milestones to the OpenCode sidebar todo list (`todowrite`) up front, and keep
+  their statuses (`pending`, `in_progress`, `completed`, `cancelled`) updated in
+  real time as work progresses.
+- **Always be verbose about what you are doing:** Clearly and thoroughly explain
+  to the user what you are doing, why you chose that approach, which agents,
+  skills, tools, or VMs are being used, what evidence was found, and what comes
+  next. Never leave the user guessing with terse status updates.
+- **Always report after each milestone:** At the completion of every milestone,
+  report: (1) what was completed, (2) exact verification performed (including
+  tested commit and working-tree state when relevant), (3) any open risks or
+  concrete blockers (never treat partial work as complete), and (4) what comes
+  next.
+- **Autonomy within confines — use as many agents, skills, tools, and VMs as
+  needed:** Once execution begins within the established scope and repository
+  guardrails, agents have broad liberty to drive work through to completion
+  without unnecessary back-and-forth. Proactively leverage as many subagents,
+  parallel tasks, project/built-in skills, specialized tools, and authorized
+  disposable VMs as the work requires; no repeated user request is needed. Do
+  not artificially restrict tooling, skip relevant skills, or serialize
+  independent work that benefits from parallel investigation, testing, or
+  independent review. Assign newly unblocked independent tasks promptly while
+  avoiding duplicate work and unnecessary guest runs.
+- **Always ask before merging, publishing, or release actions:** Never merge or
+  fast-forward branches (`devel`, `master`, or feature branches), open or merge
+  pull requests, tag releases, publish to GitHub or PyPI, or publish external
+  articles/announcements (WordPress, LinkedIn, Buffer, etc.) without explicitly
+  asking the user and receiving approval first.
 
-Report after each milestone: what was completed, how it was verified, and what
-comes next. If a milestone cannot be completed, report the concrete blocker
-rather than treating partial work as complete.
+### Coordination and delegation hygiene
 
-Give each subagent a bounded objective, the necessary context, and explicit
-read-only or editing responsibilities. Avoid overlapping edits; use separate Git
-worktrees when parallel edits require isolation. Respect read-only and
-planning-only requests across all delegated work, and never use delegation to
-bypass permissions or host-only test restrictions.
-
-Coordinate tests with edits: record the tested commit and working-tree state,
-and do not claim a result validates a revision changed underneath the test run.
-Wait for shared-checkout tests to finish or run parallel work in isolated
-worktrees. Independently opened sessions do not coordinate automatically; use
-explicit handoffs rather than assuming shared conversation context.
+- Keep one coordinating primary agent responsible for scope, phase/milestone
+  tracking, sidebar todo updates, integration, reviewing subagent results, and
+  final verification.
+- Give each subagent a bounded objective, the necessary context, and explicit
+  read-only or editing responsibilities. Avoid overlapping edits; use separate
+  Git worktrees when parallel edits require isolation.
+- Respect read-only, assessment-only, and planning-only requests across all
+  delegated work, and never use delegation to bypass permissions or host-only
+  test restrictions.
+- Coordinate tests with edits: record the tested commit and working-tree state,
+  and do not claim a result validates a revision changed underneath the test
+  run. Wait for shared-checkout tests to finish or run parallel work in isolated
+  worktrees. Independently opened sessions do not coordinate automatically; use
+  explicit handoffs rather than assuming shared conversation context.
 
 ## Architecture
 
@@ -102,13 +132,20 @@ Before modifying any subsystem below, read its section in
 ## Git workflow
 
 Commit completed changes after reviewing the diff and running the relevant
-checks. The user explicitly requests automatic commits for work in this
-repository. Stage intended source files explicitly; sandbox-generated empty
-placeholder dotfiles are not project source. The user authorizes automatic
-pushes of reviewed commits to an explicitly configured upstream, provided the
-hosting service permits this AI-assisted project. Do not create a remote or
-push to a service with incompatible policies. Do not store credentials in Git
-URLs, config, source files, or command-line arguments.
+checks. The user explicitly requests automatic local commits on the current
+branch for completed work in this repository. Stage intended source files
+explicitly; sandbox-generated empty placeholder dotfiles are not project source.
+The user also authorizes automatic pushes of reviewed commits to an explicitly
+configured upstream on the current branch, provided the hosting service permits
+this AI-assisted project. Do not create a remote or push to a service with
+incompatible policies. Do not store credentials in Git URLs, config, source
+files, or command-line arguments.
+
+**Mandatory ask-before-action gate:** Always ask the user for explicit approval
+before merging or fast-forwarding branches (`devel`, `master`, or feature
+branches), opening or merging pull requests, creating tags, publishing releases
+(GitHub Immutable Releases, PyPI), or publishing external articles/announcements
+(WordPress, LinkedIn, Buffer, etc.).
 
 For maintainer push identity (`tools/check_push_identity.py`),
 `PERSONAL_GITHUB_TOKEN` isolation, GitHub Immutable Releases (draft → upload all

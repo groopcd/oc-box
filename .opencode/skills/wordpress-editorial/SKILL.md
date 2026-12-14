@@ -5,6 +5,10 @@ description: Apply WordPress layout defaults (featured cover image and inline Gu
 
 # WordPress and editorial publication
 
+**Mandatory approval gate:** Always present the full preview and obtain explicit
+user approval before publishing or updating any WordPress post, LinkedIn
+article/post, or Buffer release announcement.
+
 Use this skill when drafting, formatting, or publishing WordPress release or
 editorial articles, or preparing companion LinkedIn posts for oc-box.
 

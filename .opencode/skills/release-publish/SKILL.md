@@ -5,6 +5,13 @@ description: Prepare, tag, build, and publish oc-box stable or development relea
 
 # Release and publication workflow
 
+**Mandatory approval gate:** Always ask the user and receive explicit approval
+before merging or fast-forwarding `devel`/`master`, tagging, creating or
+publishing GitHub releases, or publishing to PyPI. (Automatic pushes of reviewed
+commits on an active working branch to an explicitly configured upstream remain
+authorized per `AGENTS.md`, but release branch promotion, tags, and publication
+always require explicit confirmation.)
+
 Use this skill when pushing maintainer releases, tagging `devel` or `master`,
 running `.github/workflows/publish.yml` or `tools/studio_release.py`, or
 verifying published GitHub/PyPI artifacts. Read
