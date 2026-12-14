@@ -521,17 +521,20 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             self.assertEqual(kwargs["port_hints"], (42000, 42001))
             self.assertEqual(kwargs["ssh_nonce"], nonce)
 
-    def test_run_live_studio_ssh_mode_prints_both_ports_with_nonce_and_skips_browser(
+    def test_run_live_studio_ssh_mode_manual_guide_orchestrated_compact_and_reserve_ttl(
         self,
     ):
         nonce = "e" * 32
-        written = []
+        bind_calls = []
 
         class FakeTerminal:
             interactive = True
 
+            def __init__(self, sink):
+                self._sink = sink
+
             def write(self, text, **_kw):
-                written.append(text)
+                self._sink.append(text)
 
             def line(self, **_kw):
                 return b"\n"
@@ -549,7 +552,7 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
         class FakeState:
             def __init__(self):
                 self.coordinator = FakeCoordinator()
-                self._expires = monotonic() + 30
+                self._expires = monotonic() + 300
                 self._reads = SimpleNamespace(expect_attached_review=lambda: None)
 
             def take_invitation(self):
@@ -568,7 +571,8 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             def __init__(self, _owner, _alloc, _pair):
                 pass
 
-            def bind(self, **_kwargs):
+            def bind(self, **kwargs):
+                bind_calls.append(kwargs)
                 return FakeState()
 
         class FakeAttached:
@@ -582,61 +586,196 @@ class RemoteSSHModeOutputTests(unittest.TestCase):
             def close(self):
                 pass
 
-        hints = web_ssh.choose_local_port_hints(0)
-        self.assertIsNotNone(hints)
-        with (
-            patch.object(web_studio_attach, "AttachedStudioOwner", FakeAttached),
-            patch.object(
-                web_studio_attach.pairing, "OriginalPairTransport", FakeTransport
-            ),
-            patch.object(web_studio_attach.owners, "_foreground", return_value=True),
-            patch.object(
-                web_studio_attach.studio_init_offer,
-                "terminal",
-                return_value=contextlib.nullcontext(FakeTerminal()),
-            ),
-            patch.object(
-                web_studio_attach,
-                "open_browser_link",
-                side_effect=AssertionError("ssh_mode must imply no_open"),
-            ),
+        for label, owning, ssh_nonce in (
+            ("orchestrated", False, nonce),
+            ("manual-attached", False, None),
+            ("manual-owning", True, None),
         ):
-            code, handoff = web_studio_attach.run_live_studio(
-                SimpleNamespace(),
-                Path("/work/w1"),
-                {"id": "a" * 32},
-                {"url": "http://127.0.0.1:1"},
-                owning=False,
-                no_open=False,
-                ssh_mode=True,
-                port_hints=hints,
-                ssh_nonce=nonce,
+            with self.subTest(label=label):
+                written = []
+                bind_calls.clear()
+                hints = web_ssh.choose_local_port_hints(0)
+                self.assertIsNotNone(hints)
+                with (
+                    patch.object(
+                        web_studio_attach, "AttachedStudioOwner", FakeAttached
+                    ),
+                    patch.object(
+                        web_studio_attach.pairing,
+                        "OriginalPairTransport",
+                        FakeTransport,
+                    ),
+                    patch.object(
+                        web_studio_attach.owners, "_foreground", return_value=True
+                    ),
+                    patch.object(
+                        web_studio_attach.studio_init_offer,
+                        "terminal",
+                        return_value=contextlib.nullcontext(FakeTerminal(written)),
+                    ),
+                    patch.object(
+                        web_studio_attach,
+                        "open_browser_link",
+                        side_effect=AssertionError("ssh_mode must imply no_open"),
+                    ),
+                ):
+                    code, handoff = web_studio_attach.run_live_studio(
+                        SimpleNamespace(),
+                        Path("/work/w1"),
+                        {"id": "a" * 32},
+                        {"url": "http://127.0.0.1:1"},
+                        owning=owning,
+                        no_open=False,
+                        ssh_mode=True,
+                        port_hints=hints,
+                        ssh_nonce=ssh_nonce,
+                    )
+                self.assertEqual((code, handoff), (0, None))
+                self.assertEqual(len(bind_calls), 1)
+                self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
+                text = "".join(written)
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                ports_idx = next(
+                    i
+                    for i, line in enumerate(lines)
+                    if web_ssh._SSH_PORTS_LINE.fullmatch(line)
+                )
+                ports_match = web_ssh._SSH_PORTS_LINE.fullmatch(lines[ports_idx])
+                mgr_port = int(ports_match.group(1))
+                nat_port = int(ports_match.group(2))
+                self.assertEqual(ports_match.group(3), ssh_nonce)
+                self.assertNotEqual(mgr_port, nat_port)
+                # Studio URL must immediately follow SSH ports for --ssh-host framing.
+                url_match = web_ssh._STUDIO_URL_LINE.fullmatch(lines[ports_idx + 1])
+                self.assertIsNotNone(url_match, text)
+                self.assertEqual(int(url_match.group(2)), mgr_port)
+                if ssh_nonce is not None:
+                    self.assertNotIn("To open Studio from your local machine:", text)
+                else:
+                    self.assertIn("To open Studio from your local machine:", text)
+                    self.assertIn(
+                        f"ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
+                        f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>",
+                        text,
+                    )
+                    self.assertIn("Within 5 minutes", text)
+                    self.assertIn("Chromium", text)
+                    self.assertIn(
+                        f"oc-box web --ssh-host <remote-host> --workspace {'a' * 32}",
+                        text,
+                    )
+                    if owning:
+                        self.assertIn(
+                            "Disconnecting an owning Studio syncs history and stops the container cleanly.",
+                            text,
+                        )
+                    else:
+                        self.assertIn(
+                            "Disconnecting an attached Studio leaves the running workspace untouched.",
+                            text,
+                        )
+
+    def test_original_pair_transport_reserve_ttl_bounds_and_attached_only_gate(self):
+        from oc_box import web_manager_native_pair as pairing
+
+        alloc = reservations.DualReservations()
+        try:
+            pair = alloc.take()
+            self.assertIsNotNone(pair)
+            owner = SimpleNamespace(
+                identity=SimpleNamespace(generation=1),
+                owner=SimpleNamespace(_guest_proof=None),
             )
-        self.assertEqual((code, handoff), (0, None))
-        text = "".join(written)
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        ports_matches = [
-            web_ssh._SSH_PORTS_LINE.fullmatch(line)
-            for line in lines
-            if web_ssh._SSH_PORTS_LINE.fullmatch(line)
-        ]
-        self.assertEqual(len(ports_matches), 1, text)
-        mgr_port = int(ports_matches[0].group(1))
-        nat_port = int(ports_matches[0].group(2))
-        self.assertEqual(ports_matches[0].group(3), nonce)
-        self.assertNotEqual(mgr_port, nat_port)
-        self.assertIn(
-            f"ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
-            f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>",
-            text,
-        )
-        url_matches = [
-            web_ssh._STUDIO_URL_LINE.fullmatch(line)
-            for line in lines
-            if web_ssh._STUDIO_URL_LINE.fullmatch(line)
-        ]
-        self.assertEqual(len(url_matches), 1, text)
-        self.assertEqual(int(url_matches[0].group(2)), mgr_port)
+            owner.owner._guest_proof = owner
+
+            with (
+                patch.object(pairing.owners, "_is_attached", return_value=True),
+                patch.object(pairing.owners, "_foreground", return_value=True),
+            ):
+                transport = pairing.OriginalPairTransport(owner, alloc, pair)
+                for bad_ttl in (0, -1, 301, True, "300"):
+                    with self.subTest(bad_ttl=bad_ttl):
+                        with self.assertRaises(pairing.native.NativePairError):
+                            transport.bind(reserve_ttl=bad_ttl)
+
+            # Non-attached (non-live) owners must refuse reserve_ttl
+            with (
+                patch.object(pairing.owners, "_is_attached", return_value=False),
+                patch.object(pairing.owners, "_foreground", return_value=True),
+            ):
+                transport_non_live = pairing.OriginalPairTransport.__new__(
+                    pairing.OriginalPairTransport
+                )
+                transport_non_live._owner = owner
+                transport_non_live._allocation = alloc
+                transport_non_live._pair = pair
+                transport_non_live._binding = False
+                with self.assertRaises(pairing.native.NativePairError):
+                    transport_non_live.bind(reserve_ttl=300)
+
+            # Valid attached reserve_ttl=300 extends ReservedNative.expires_at to ~300s
+            with (
+                patch.object(pairing.owners, "_is_attached", return_value=True),
+                patch.object(pairing.owners, "_foreground", return_value=True),
+            ):
+                transport_ok = pairing.OriginalPairTransport(owner, alloc, pair)
+                transport_ok._binding = True
+                transport_ok._reserve_ttl = 300
+                fake_identity = pairing.guest.GuestOwnerIdentity(
+                    "a" * 32,
+                    "gen1",
+                    "c" * 64,
+                    "2026-12-14T00:00:00Z",
+                    "http://127.0.0.1:41234",
+                    1234,
+                    "2.5.1",
+                )
+                fake_listening = reservations._ListeningPair(pair, fake_identity)
+                pair_body = json.dumps({"code": "A" * 22, "expires_in": 300}).encode()
+                pair_reply = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(pair_body)}\r\n\r\n".encode()
+                    + pair_body
+                )
+                before = monotonic()
+                with (
+                    patch.object(
+                        pairing,
+                        "_auth",
+                        return_value=("b" * 32, "Basic dGVzdDp0ZXN0"),
+                    ),
+                    patch.object(transport_ok, "_required_auth"),
+                    patch.object(pairing, "_identity"),
+                    patch.object(
+                        transport_ok,
+                        "_exchange",
+                        side_effect=[b"", b"", pair_reply],
+                    ),
+                    patch.object(
+                        transport_ok,
+                        "_relay_scope",
+                        return_value=SimpleNamespace(identity=fake_identity),
+                    ),
+                    patch.object(
+                        alloc,
+                        "listening_current",
+                        return_value=fake_listening,
+                    ),
+                    patch.object(
+                        owner,
+                        "current",
+                        create=True,
+                        return_value=fake_identity,
+                    ),
+                ):
+                    reserved = transport_ok._reserve(
+                        fake_listening,
+                        deadline=before + 10,
+                    )
+                self.assertGreater(reserved.expires_at, before + 250)
+                self.assertLessEqual(reserved.expires_at, monotonic() + 301)
+        finally:
+            alloc.close()
 
 
 class LocalSSHOrchestratorTests(unittest.TestCase):
@@ -753,14 +892,19 @@ class LocalSSHOrchestratorTests(unittest.TestCase):
             web = service.parse_web_args(
                 ["--ssh-host", "devbox", "--project", "/work/demo", "--no-open"]
             )
+            out = io.StringIO()
             with (
                 patch.dict(os.environ, {"FAKE_SSH_LOG": str(log_file)}),
                 patch.object(web_ssh.shutil, "which", return_value=str(fake_ssh)),
-                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stdout(out),
             ):
                 rc = web_ssh.run_ssh_web(box, web, open_browser=opened.append)
             self.assertEqual(rc, 0)
             self.assertEqual(opened, [])
+            self.assertIn(
+                "Open the Studio URL above (including #...) in Chromium or Brave on this machine.",
+                out.getvalue(),
+            )
 
     def test_forward_failure_tears_down_boundedly_even_if_remote_ignores_sigint(self):
         with tempfile.TemporaryDirectory() as tmp:

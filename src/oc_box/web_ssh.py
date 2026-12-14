@@ -689,6 +689,11 @@ def run_ssh_web(box, web, *, open_browser=None):
                 scan_done = True
                 if not getattr(web, "no_open", False):
                     browser_opener(url_match.group(1))
+                else:
+                    _emit_stdout(
+                        stdout_fd,
+                        b"\r\noc-box: Open the Studio URL above (including #...) in Chromium or Brave on this machine.\r\n",
+                    )
                 return
             url_lines_left -= 1
             if url_lines_left <= 0:

@@ -2237,6 +2237,7 @@ def run_live_studio(
                 auto_panels=full_mode,
                 single_lifetime_terminal=False,
                 grant_seconds=LIVE_GRANT_SECONDS,
+                **({"reserve_ttl": 300} if ssh_mode else {}),
             )
             coordinator = state.coordinator
             if full_mode:
@@ -2269,23 +2270,44 @@ def run_live_studio(
                 else "Press Ctrl-C to disconnect.\n"
             )
             try:
-                ssh_notice = ""
+                ssh_header = ""
+                ssh_guide = ""
                 if ssh_mode:
                     mgr_port = pair.manager.address[1]
                     nat_port = pair.native.address[1]
                     ref_suffix = (
                         f" ref={validated_nonce}" if validated_nonce is not None else ""
                     )
-                    ssh_notice = (
+                    ssh_header = (
                         f"SSH ports: manager={mgr_port} native={nat_port}{ref_suffix}\n"
-                        "Forward from your local machine:\n"
-                        f"  ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
-                        f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"
                     )
+                    if validated_nonce is None:
+                        disconnect_effect = (
+                            "Disconnecting an owning Studio syncs history and stops the container cleanly."
+                            if owning
+                            else "Disconnecting an attached Studio leaves the running workspace untouched."
+                        )
+                        ssh_guide = (
+                            "\nTo open Studio from your local machine:\n"
+                            "  1. Run this tunnel in a local terminal (replace <remote-host> with user@host\n"
+                            "     or an ~/.ssh/config alias; ssh -N stays silent with no prompt — leave it open):\n"
+                            f"       ssh -N -L 127.0.0.1:{mgr_port}:127.0.0.1:{mgr_port} "
+                            f"-L 127.0.0.1:{nat_port}:127.0.0.1:{nat_port} <remote-host>\n"
+                            "  2. Within 5 minutes, paste the full URL above (including #...) into Chromium\n"
+                            "     or Brave on that local machine.\n"
+                            "  3. When finished, press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).\n"
+                            f"     {disconnect_effect}\n"
+                            "\n"
+                            "Tip: If oc-box is installed on your local machine (no Podman or OpenCode needed there),\n"
+                            "run one command locally instead for automatic forwarding and browser launch:\n"
+                            f"  oc-box web --ssh-host <remote-host> --workspace {attached.data['id']}\n"
+                            "\n"
+                        )
                 terminal.write(
                     f"oc-box Studio ({mode_desc}, workspace {attached.data['id']}, session {session_desc}):\n"
-                    f"{ssh_notice}"
+                    f"{ssh_header}"
                     f"{url}\n"
+                    f"{ssh_guide}"
                     f"{disconnect_hint}",
                     deadline=monotonic() + 5,
                 )

@@ -646,6 +646,7 @@ class OriginalPairTransport:
         self._native_turn_verified = False
         self._stock_cookie_digest = None
         self._asset_cookie_digest = None
+        self._reserve_ttl = 30
 
     @property
     def mint_retired(self):
@@ -752,6 +753,7 @@ class OriginalPairTransport:
         auto_panels=False,
         single_lifetime_terminal=True,
         grant_seconds=None,
+        reserve_ttl=None,
     ):
         """Bind one unstarted possession instance with the fixed producers.
 
@@ -807,6 +809,14 @@ class OriginalPairTransport:
             or (auto_panels and not attached)
             or (not single_lifetime_terminal and not attached)
             or (grant_seconds is not None and not attached)
+            or (
+                reserve_ttl is not None
+                and (
+                    not attached
+                    or type(reserve_ttl) is not int
+                    or not 1 <= reserve_ttl <= 300
+                )
+            )
             or (manager_terminal and not (workspace_only or attached))
             or (workspace_only and not send_only_chat)
             or (
@@ -911,6 +921,7 @@ class OriginalPairTransport:
         chat_handler = self._run_chat if chat else None
         if read_only_chat:
             chat_handler = self._read_chat
+        self._reserve_ttl = reserve_ttl if reserve_ttl is not None else 30
         self._state = possession.bind_possession(
             self._owner,
             self._allocation,
@@ -1044,7 +1055,8 @@ class OriginalPairTransport:
             or monotonic() >= deadline
         ):
             native._refuse()
-        return possession.ReservedNative(listening, value["code"], monotonic() + 30)
+        ttl = min(self._reserve_ttl, value["expires_in"])
+        return possession.ReservedNative(listening, value["code"], monotonic() + ttl)
 
     def _redeem(self, attempt, *, deadline, current):
         state = self._state

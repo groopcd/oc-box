@@ -436,9 +436,11 @@ Because Studio binds two loopback origins on \fB127.0.0.1\fR (\fBmanager\fR and 
 .PP
    ``\fBsh    # On the remote host:    oc\-box web \-\-ssh \-\-project ~/\:devel/\:demo    \fR\fB\fR
 .PP
-   This implies \fB\-\-no\-open\fR and prints the exact two\-port command to run from    your local machine before opening the printed Studio URL (complete the    forward and initial page load within Studio's 30\-second pairing window):
+   This implies \fB\-\-no\-open\fR, extends the initial one\-use pairing window to 5    minutes, and prints step\-by\-step local instructions with the exact two\-port    \fBssh \-N \-L\fR command and Studio URL:
 .PP
-   ``\fBtext    SSH ports: manager=41234 native=41235    Forward from your local machine:      ssh \-N \-L 127.0.0.1:41234:127.0.0.1:41234 \-L 127.0.0.1:41235:127.0.0.1:41235 <remote\-host>    \fR\fB\fR
+   ```text    SSH ports: manager=41234 native=41235    http://manager.<32\-hex>.localhost:41234/studio#<one\-use\-token>
+.PP
+   To open Studio from your local machine:      1. Run this tunnel in a local terminal (replace <remote\-host> with user@host         or an ~/.ssh/config alias; ssh \-N stays silent with no prompt — leave it open):           ssh \-N \-L 127.0.0.1:41234:127.0.0.1:41234 \-L 127.0.0.1:41235:127.0.0.1:41235 <remote\-host>      2. Within 5 minutes, paste the full URL above (including #...) into Chromium         or Brave on that local machine.      3. When finished, press Enter or Ctrl\-C here (and Ctrl\-C on the local ssh tunnel).    ```
 .PP
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI clients before final history sync and container stop. Closing one attached client does not stop the others. \fBoc\-box stop\fR from another host terminal stops the whole workspace and disconnects all clients. Run normal \fBoc\-box start \-\-project PATH\fR to join a running web\-owned session with the full TUI. Additional clients accept selectors (and start's \fB\-\-resume\fR) only; change model/session/configuration when no owner is active. The owning foreground command is needed for web access; closing the browser tab alone does not close Studio or terminate the owner.
 .PP
@@ -1115,7 +1117,7 @@ Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a f
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
 .SS \-\-ssh
 .PP
-Web only (mutually exclusive with \fB\-\-ssh\-host\fR). Run on a remote host inside an SSH session to prepare Studio for SSH port forwarding: implies \fB\-\-no\-open\fR, keeps both Studio origins bound strictly to \fB127.0.0.1\fR, and prints both bound browser loopback ports (\fBmanager\fR and \fBnative\fR) with a ready\-to\-copy two\-port \fBssh \-N \-L\fR command while keeping the internal container service port private. When forwarding manually from a second local terminal, start the \fBssh \-N \-L\fR tunnel and open the printed URL within Studio's 30\-second initial pairing window.
+Web only (mutually exclusive with \fB\-\-ssh\-host\fR). Run on a remote host inside an SSH session to prepare Studio for SSH port forwarding: implies \fB\-\-no\-open\fR, keeps both Studio origins bound strictly to \fB127.0.0.1\fR, extends the initial one\-use pairing window to 5 minutes, and prints step\-by\-step instructions with both bound browser loopback ports (\fBmanager\fR and \fBnative\fR), a ready\-to\-copy two\-port \fBssh \-N \-L\fR command, the one\-use Studio URL, and a one\-command \fB\-\-ssh\-host\fR tip while keeping the internal container service port private.
 .PP
 .nf
 .fam C

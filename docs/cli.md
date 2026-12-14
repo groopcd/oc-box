@@ -1181,14 +1181,21 @@ Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
    oc-box web --ssh --project ~/devel/demo
    ```
 
-   This implies `--no-open` and prints the exact two-port command to run from
-   your local machine before opening the printed Studio URL (complete the
-   forward and initial page load within Studio's 30-second pairing window):
+   This implies `--no-open`, extends the initial one-use pairing window to 5
+   minutes, and prints step-by-step local instructions with the exact two-port
+   `ssh -N -L` command and Studio URL:
 
    ```text
    SSH ports: manager=41234 native=41235
-   Forward from your local machine:
-     ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>
+   http://manager.<32-hex>.localhost:41234/studio#<one-use-token>
+
+   To open Studio from your local machine:
+     1. Run this tunnel in a local terminal (replace <remote-host> with user@host
+        or an ~/.ssh/config alias; ssh -N stays silent with no prompt — leave it open):
+          ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>
+     2. Within 5 minutes, paste the full URL above (including #...) into Chromium
+        or Brave on that local machine.
+     3. When finished, press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).
    ```
 
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI
@@ -3181,12 +3188,11 @@ browser. Studio still runs until Ctrl-C or workspace stop.
 
 Web only (mutually exclusive with `--ssh-host`). Run on a remote host inside an
 SSH session to prepare Studio for SSH port forwarding: implies `--no-open`,
-keeps both Studio origins bound strictly to `127.0.0.1`, and prints both bound
-browser loopback ports (`manager` and `native`) with a ready-to-copy two-port
-`ssh -N -L` command while keeping the internal container service port private.
-When forwarding manually from a second local terminal, start the `ssh -N -L`
-tunnel and open the printed URL within Studio's 30-second initial pairing
-window.
+keeps both Studio origins bound strictly to `127.0.0.1`, extends the initial
+one-use pairing window to 5 minutes, and prints step-by-step instructions with
+both bound browser loopback ports (`manager` and `native`), a ready-to-copy
+two-port `ssh -N -L` command, the one-use Studio URL, and a one-command
+`--ssh-host` tip while keeping the internal container service port private.
 
 ```sh
 # On the remote host:
