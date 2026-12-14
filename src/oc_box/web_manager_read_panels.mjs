@@ -37,13 +37,13 @@ const logTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const words = text => new Set(text.trim().split(/\s+/u));
 const activityEvents = words(`command.started command.finished command.failed tui.started tui.finished
   session.archived session.unarchived session.deleted session.favorited lifecycle.stage lifecycle.notice
-  history.wait history.pass history.recovery history.result`);
+  history.cancel history.wait history.pass history.recovery history.result`);
 const preparationEvents = words("preparation.started preparation.finished");
 const preparationCommands = words("start reset sync web runtime-check");
 const preparationStages = words(`container-image baseline-packages baseline-tools native-cli-install
   plugin-dependencies native-preflight native-preflight-stage native-preflight-probe native-preflight-cleanup`);
 const stages = words(`backend version workspace container credentials configuration bootstrap dependencies service
-  session client history-wait history-sync history-recovery standalone private-endpoint post-stop-reader
+  session client history-cancel history-wait history-sync history-recovery standalone private-endpoint post-stop-reader
   foreground-query background-query poll-delay shutdown`);
 const logCategories = {
   command: words(`start stop sync reset repair terminal web upgrade secrets credentials backup backup-info

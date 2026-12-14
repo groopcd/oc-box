@@ -831,6 +831,9 @@ def _db_session_hashes(db_path, deadline, directory=None):
         pack_Q = struct.Struct("<Q").pack
         sid_re = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
 
+        class _TextBytes(bytes):
+            __slots__ = ()
+
         def _hash_row(row):
             h = hashlib.sha256()
             h.update(pack_I(len(row)))
@@ -838,6 +841,10 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 t = type(val)
                 if val is None:
                     h.update(b"N")
+                elif t is _TextBytes:
+                    h.update(b"T")
+                    h.update(pack_Q(len(val)))
+                    h.update(val)
                 elif t is int:
                     h.update(b"I")
                     h.update(pack_q(val))
@@ -856,6 +863,39 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 else:
                     raise ValueError("type")
             return h.digest()
+
+        def _has_leading_sid_index(tbl_name):
+            esc_tbl = tbl_name.replace("'", "''")
+            try:
+                idxs = conn.execute(f"PRAGMA main.index_list('{esc_tbl}')").fetchall()
+            except sqlite3.OperationalError:
+                if deadline_hit or time.monotonic() > scan_deadline:
+                    raise
+                return False
+            for idx_row in idxs:
+                # index_list: (seq, name, unique, origin, partial)
+                if len(idx_row) < 5 or idx_row[4] != 0 or not isinstance(idx_row[1], str):
+                    continue
+                esc_idx = idx_row[1].replace("'", "''")
+                try:
+                    # index_xinfo: (seqno, cid, name, desc, coll, key)
+                    icols = conn.execute(
+                        f"PRAGMA main.index_xinfo('{esc_idx}')"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    if deadline_hit or time.monotonic() > scan_deadline:
+                        raise
+                    continue
+                if (
+                    icols
+                    and len(icols[0]) >= 6
+                    and icols[0][0] == 0
+                    and icols[0][2] == "session_id"
+                    and icols[0][4] == "BINARY"
+                    and icols[0][5] == 1
+                ):
+                    return True
+            return False
 
         ineligible = set()
 
@@ -910,39 +950,85 @@ def _db_session_hashes(db_path, deadline, directory=None):
         blob_ref_hashes = {}
         blob_v2_hashes = {}
         msg_to_sid = {}
+        msg_tbl = ddls["session_message"][0]
+        part_tbl = ddls["session_part"][0]
+        use_scoped_scan = (
+            directory is not None
+            and bool(session_rows)
+            and len(session_rows) < len(all_sids)
+            and _has_leading_sid_index(msg_tbl)
+            and _has_leading_sid_index(part_tbl)
+        )
+        ws_msg_counts = {}
+        ws_part_counts = {}
+
+        def _as_str(val):
+            t = type(val)
+            if t is str:
+                return val
+            if t is _TextBytes:
+                return val.decode("utf-8", errors="strict")
+            return None
+
         if directory is None or session_rows:
-            # Sequential full-table scan 2: session_message (no ORDER BY).
-            cur = conn.execute(f'SELECT * FROM main."{ddls["session_message"][0]}"')
-            m_cols = [d[0] for d in (cur.description or ())]
-            if m_cols != table_cols["session_message"]:
-                return _unavail("schema-invalid")
-            m_id_idx = m_cols.index("id")
-            m_sid_idx = m_cols.index("session_id")
-            m_seq_idx = m_cols.index("seq")
-            for row in cur:
-                mid = row[m_id_idx]
-                msid = row[m_sid_idx]
-                mseq = row[m_seq_idx]
-                if msid not in all_sids and (
-                    not isinstance(msid, str) or sid_re.fullmatch(msid) is None
+            if use_scoped_scan:
+                # Metadata-only validation across all messages (skips overflow data pages).
+                for mid, msid, mseq in conn.execute(
+                    f'SELECT "id", "session_id", "seq" FROM main."{msg_tbl}"'
                 ):
-                    return _unavail("data-invalid")
-                if not isinstance(mid, str) or not mid:
-                    if directory is None or msid in session_rows:
+                    if msid not in all_sids and (
+                        not isinstance(msid, str) or sid_re.fullmatch(msid) is None
+                    ):
+                        return _unavail("data-invalid")
+                    if not isinstance(mid, str) or not mid:
+                        if msid in session_rows:
+                            ineligible.add(msid)
+                        continue
+                    if mid in msg_to_sid:
+                        return _unavail("data-invalid")
+                    msg_to_sid[mid] = msid
+                    if msid not in session_rows:
+                        continue
+                    if type(mseq) is not int:
                         ineligible.add(msid)
-                    continue
-                if mid in msg_to_sid:
-                    return _unavail("data-invalid")
-                msg_to_sid[mid] = msid
-                if msid not in session_rows:
-                    if directory is None and type(mseq) is not int:
+                        continue
+                    if msid not in ineligible:
+                        ws_msg_counts[msid] = ws_msg_counts.get(msid, 0) + 1
+            else:
+                # Sequential full-table scan 2: session_message (no ORDER BY).
+                cur = conn.execute(f'SELECT * FROM main."{msg_tbl}"')
+                m_cols = [d[0] for d in (cur.description or ())]
+                if m_cols != table_cols["session_message"]:
+                    return _unavail("schema-invalid")
+                m_id_idx = m_cols.index("id")
+                m_sid_idx = m_cols.index("session_id")
+                m_seq_idx = m_cols.index("seq")
+                for row in cur:
+                    mid = row[m_id_idx]
+                    msid = row[m_sid_idx]
+                    mseq = row[m_seq_idx]
+                    if msid not in all_sids and (
+                        not isinstance(msid, str) or sid_re.fullmatch(msid) is None
+                    ):
+                        return _unavail("data-invalid")
+                    if not isinstance(mid, str) or not mid:
+                        if directory is None or msid in session_rows:
+                            ineligible.add(msid)
+                        continue
+                    if mid in msg_to_sid:
+                        return _unavail("data-invalid")
+                    msg_to_sid[mid] = msid
+                    if msid not in session_rows:
+                        if directory is None and type(mseq) is not int:
+                            ineligible.add(msid)
+                        continue
+                    if type(mseq) is not int:
                         ineligible.add(msid)
-                    continue
-                if type(mseq) is not int:
-                    ineligible.add(msid)
-                    continue
-                if msid not in ineligible:
-                    msg_hashes.setdefault(msid, []).append((mseq, mid, _hash_row(row)))
+                        continue
+                    if msid not in ineligible:
+                        msg_hashes.setdefault(msid, []).append(
+                            (mseq, mid, _hash_row(row))
+                        )
 
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
@@ -1024,30 +1110,18 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 return _unavail("deadline")
 
         if directory is None or session_rows:
-            # Scan 3: session_part (parallel rowid-partitioned when large, else single-threaded).
-            part_tbl = ddls["session_part"][0]
-
-            def _scan_part_cursor(pcur, skip_ineligible):
-                p_cols = [d[0] for d in (pcur.description or ())]
-                if p_cols != table_cols["session_part"]:
-                    return "schema-invalid", None, None
-                p_mid_idx = p_cols.index("message_id")
-                p_sid_idx = p_cols.index("session_id")
-                p_ord_idx = p_cols.index("ordinal")
-                local_parts = {}
-                local_inelig = set()
-                for row in pcur:
-                    pmid = row[p_mid_idx]
-                    psid = row[p_sid_idx]
-                    pord = row[p_ord_idx]
+            if use_scoped_scan:
+                # Covering-index validation across all parts (0 bytes of data read).
+                for pmid, psid, pord in conn.execute(
+                    f'SELECT "message_id", "session_id", "ordinal" FROM main."{part_tbl}"'
+                ):
                     if psid not in all_sids and (
                         not isinstance(psid, str) or sid_re.fullmatch(psid) is None
                     ):
-                        return "data-invalid", None, None
+                        return _unavail("data-invalid")
                     expected_sid = msg_to_sid.get(pmid) if isinstance(pmid, str) else None
                     if (
-                        directory is not None
-                        and psid not in session_rows
+                        psid not in session_rows
                         and (expected_sid is None or expected_sid not in session_rows)
                     ):
                         continue
@@ -1058,181 +1132,452 @@ def _db_session_hashes(db_path, deadline, directory=None):
                         or expected_sid is None
                         or psid != expected_sid
                     ):
-                        if directory is None or psid in session_rows:
-                            local_inelig.add(psid)
-                        if expected_sid is not None and (
-                            directory is None or expected_sid in session_rows
-                        ):
-                            local_inelig.add(expected_sid)
+                        if psid in session_rows:
+                            ineligible.add(psid)
+                        if expected_sid is not None and expected_sid in session_rows:
+                            ineligible.add(expected_sid)
                         continue
-                    if (
-                        psid in session_rows
-                        and psid not in skip_ineligible
-                        and psid not in local_inelig
-                    ):
-                        local_parts.setdefault(psid, []).append(
-                            (pmid, pord, _hash_row(row))
-                        )
-                return None, local_parts, local_inelig
+                    if psid in session_rows and psid not in ineligible:
+                        ws_part_counts[psid] = ws_part_counts.get(psid, 0) + 1
 
-            has_user_rowid = any(
-                col.lower() == "_rowid_" for col in table_cols["session_part"]
-            )
-            n_workers = min(4, max(1, os.cpu_count() or 2))
-            rowid_bounds = None
-            if PART_PARALLEL_ENABLED and not has_user_rowid and n_workers > 1:
-                try:
-                    bounds = conn.execute(
-                        f'SELECT MIN(_rowid_), MAX(_rowid_) FROM main."{part_tbl}"'
-                    ).fetchone()
-                except sqlite3.OperationalError:
-                    if deadline_hit or time.monotonic() > scan_deadline:
-                        return _unavail("deadline")
-                    bounds = None
-                if (
-                    bounds is not None
-                    and type(bounds[0]) is int
-                    and type(bounds[1]) is int
-                    and bounds[1] - bounds[0] >= PART_PARALLEL_MIN_SPAN
-                ):
-                    rowid_bounds = (bounds[0], bounds[1])
-
-            if rowid_bounds is not None:
-                import concurrent.futures
-                import threading
-
-                min_id, max_id = rowid_bounds
-                span = max_id - min_id + 1
-                eff_workers = min(n_workers, span)
-                step, rem = divmod(span, eff_workers)
-                ranges = []
-                cur_lo = min_id
-                for idx in range(eff_workers):
-                    width = step + (1 if idx < rem else 0)
-                    cur_hi = cur_lo + width - 1
-                    ranges.append((cur_lo, cur_hi))
-                    cur_lo = cur_hi + 1
-
-                abort_scan = threading.Event()
-                initial_inelig = frozenset(ineligible)
-
-                def _scan_part_range(lo, hi):
-                    if abort_scan.is_set():
-                        return "aborted", None, None
-                    if time.monotonic() > scan_deadline:
-                        abort_scan.set()
-                        return "deadline", None, None
-                    wconn = None
-                    w_in_tx = False
-                    w_deadline_hit = False
-                    try:
-                        w_busy_ms = min(
-                            5000,
-                            max(
-                                100,
-                                int(max(0.0, scan_deadline - time.monotonic()) * 1000),
-                            ),
-                        )
-                        wconn = sqlite3.connect(
-                            uri,
-                            uri=True,
-                            timeout=w_busy_ms / 1000.0,
-                            isolation_level=None,
-                        )
-
-                        def _w_progress():
-                            nonlocal w_deadline_hit
-                            if abort_scan.is_set():
-                                return 1
-                            if time.monotonic() > scan_deadline:
-                                w_deadline_hit = True
-                                abort_scan.set()
-                                return 1
-                            return 0
-
-                        wconn.set_progress_handler(_w_progress, 10000)
-                        wconn.execute("PRAGMA trusted_schema=OFF")
-                        wconn.execute("PRAGMA query_only=ON")
-                        wconn.execute(f"PRAGMA busy_timeout={w_busy_ms}")
-                        wconn.execute("BEGIN")
-                        w_in_tx = True
-                        wcur = wconn.execute(
-                            f'SELECT * FROM main."{part_tbl}" '
-                            "WHERE _rowid_ >= ? AND _rowid_ <= ?",
-                            (lo, hi),
-                        )
-                        err_reason, l_parts, l_inelig = _scan_part_cursor(
-                            wcur, initial_inelig
-                        )
-                        if err_reason is not None:
-                            abort_scan.set()
-                            return err_reason, None, None
-                        return None, l_parts, l_inelig
-                    except sqlite3.Error:
-                        if w_deadline_hit or time.monotonic() > scan_deadline:
-                            abort_scan.set()
-                            return "deadline", None, None
-                        if abort_scan.is_set():
-                            return "aborted", None, None
-                        abort_scan.set()
-                        return "sqlite-error", None, None
-                    except ValueError:
-                        abort_scan.set()
-                        return "data-invalid", None, None
-                    except OSError:
-                        abort_scan.set()
-                        return "io-error", None, None
-                    except Exception:
-                        abort_scan.set()
-                        return "io-error", None, None
-                    finally:
-                        if wconn is not None:
-                            if w_in_tx:
-                                try:
-                                    wconn.execute("ROLLBACK")
-                                except Exception:
-                                    pass
-                            try:
-                                wconn.close()
-                            except Exception:
-                                pass
-
-                worker_results = []
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=len(ranges)
-                ) as pool:
-                    futs = [pool.submit(_scan_part_range, lo, hi) for lo, hi in ranges]
-                    for fut in futs:
-                        worker_results.append(fut.result())
-
-                first_err = None
-                for err_reason, _lp, _li in worker_results:
-                    if err_reason is not None:
-                        if first_err is None or first_err == "aborted":
-                            first_err = err_reason
-                if first_err is not None:
-                    return _unavail("io-error" if first_err == "aborted" else first_err)
                 if time.monotonic() > scan_deadline:
                     return _unavail("deadline")
-                for _err, _lp, l_inelig in worker_results:
+
+                # Balanced workspace-scoped _TextBytes scan of eligible sessions only.
+                target_sids = sorted(
+                    (sid for sid in session_rows if sid not in ineligible),
+                    key=lambda sid: (
+                        ws_msg_counts.get(sid, 0) + ws_part_counts.get(sid, 0)
+                    ),
+                    reverse=True,
+                )
+                if target_sids:
+                    n_workers = (
+                        min(4, max(1, os.cpu_count() or 2), len(target_sids))
+                        if len(target_sids) >= 8
+                        else 1
+                    )
+                    buckets = [[[], 0] for _ in range(n_workers)]
+                    for sid in target_sids:
+                        slot = min(buckets, key=lambda b: b[1])
+                        slot[0].append(sid)
+                        slot[1] += (
+                            ws_msg_counts.get(sid, 0) + ws_part_counts.get(sid, 0) + 1
+                        )
+                    sid_groups = [b[0] for b in buckets if b[0]]
+
+                    import concurrent.futures
+                    import threading
+
+                    abort_scan = threading.Event()
+                    m_exp_cols = table_cols["session_message"]
+                    m_id_idx = m_exp_cols.index("id")
+                    m_sid_idx = m_exp_cols.index("session_id")
+                    m_seq_idx = m_exp_cols.index("seq")
+                    p_exp_cols = table_cols["session_part"]
+                    p_mid_idx = p_exp_cols.index("message_id")
+                    p_sid_idx = p_exp_cols.index("session_id")
+                    p_ord_idx = p_exp_cols.index("ordinal")
+
+                    def _scan_scoped_bucket(sids):
+                        if abort_scan.is_set():
+                            return "aborted", None, None
+                        if time.monotonic() > scan_deadline:
+                            abort_scan.set()
+                            return "deadline", None, None
+                        wconn = None
+                        w_in_tx = False
+                        w_deadline_hit = False
+                        l_msgs = {}
+                        l_parts = {}
+                        try:
+                            w_busy_ms = min(
+                                5000,
+                                max(
+                                    100,
+                                    int(max(0.0, scan_deadline - time.monotonic()) * 1000),
+                                ),
+                            )
+                            wconn = sqlite3.connect(
+                                uri,
+                                uri=True,
+                                timeout=w_busy_ms / 1000.0,
+                                isolation_level=None,
+                            )
+                            wconn.text_factory = _TextBytes
+
+                            def _w_progress():
+                                nonlocal w_deadline_hit
+                                if abort_scan.is_set():
+                                    return 1
+                                if time.monotonic() > scan_deadline:
+                                    w_deadline_hit = True
+                                    abort_scan.set()
+                                    return 1
+                                return 0
+
+                            wconn.set_progress_handler(_w_progress, 10000)
+                            wconn.execute("PRAGMA trusted_schema=OFF")
+                            wconn.execute("PRAGMA query_only=ON")
+                            wconn.execute(f"PRAGMA busy_timeout={w_busy_ms}")
+                            wconn.execute("BEGIN")
+                            w_in_tx = True
+                            for off in range(0, len(sids), 200):
+                                if abort_scan.is_set():
+                                    return "aborted", None, None
+                                if time.monotonic() > scan_deadline:
+                                    abort_scan.set()
+                                    return "deadline", None, None
+                                batch = sids[off : off + 200]
+                                batch_set = frozenset(batch)
+                                ph = ",".join("?" * len(batch))
+                                mcur = wconn.execute(
+                                    f'SELECT * FROM main."{msg_tbl}" '
+                                    f'WHERE "session_id" COLLATE BINARY IN ({ph})',
+                                    batch,
+                                )
+                                if [d[0] for d in (mcur.description or ())] != m_exp_cols:
+                                    abort_scan.set()
+                                    return "schema-invalid", None, None
+                                for row in mcur:
+                                    mid = _as_str(row[m_id_idx])
+                                    msid = _as_str(row[m_sid_idx])
+                                    mseq = row[m_seq_idx]
+                                    if (
+                                        not isinstance(mid, str)
+                                        or not mid
+                                        or not isinstance(msid, str)
+                                        or msid not in batch_set
+                                        or type(mseq) is not int
+                                        or msg_to_sid.get(mid) != msid
+                                    ):
+                                        abort_scan.set()
+                                        return "pre-mid-mismatch", None, None
+                                    l_msgs.setdefault(msid, []).append(
+                                        (mseq, mid, _hash_row(row))
+                                    )
+                                pcur = wconn.execute(
+                                    f'SELECT * FROM main."{part_tbl}" '
+                                    f'WHERE "session_id" COLLATE BINARY IN ({ph})',
+                                    batch,
+                                )
+                                if [d[0] for d in (pcur.description or ())] != p_exp_cols:
+                                    abort_scan.set()
+                                    return "schema-invalid", None, None
+                                for row in pcur:
+                                    pmid = _as_str(row[p_mid_idx])
+                                    psid = _as_str(row[p_sid_idx])
+                                    pord = row[p_ord_idx]
+                                    if (
+                                        not isinstance(pmid, str)
+                                        or not pmid
+                                        or not isinstance(psid, str)
+                                        or psid not in batch_set
+                                        or type(pord) is not int
+                                        or msg_to_sid.get(pmid) != psid
+                                    ):
+                                        abort_scan.set()
+                                        return "pre-mid-mismatch", None, None
+                                    l_parts.setdefault(psid, []).append(
+                                        (pmid, pord, _hash_row(row))
+                                    )
+                            return None, l_msgs, l_parts
+                        except sqlite3.Error:
+                            if w_deadline_hit or time.monotonic() > scan_deadline:
+                                abort_scan.set()
+                                return "deadline", None, None
+                            if abort_scan.is_set():
+                                return "aborted", None, None
+                            abort_scan.set()
+                            return "sqlite-error", None, None
+                        except (UnicodeDecodeError, ValueError):
+                            abort_scan.set()
+                            return "data-invalid", None, None
+                        except OSError:
+                            abort_scan.set()
+                            return "io-error", None, None
+                        except Exception:
+                            abort_scan.set()
+                            return "io-error", None, None
+                        finally:
+                            if wconn is not None:
+                                if w_in_tx:
+                                    try:
+                                        wconn.execute("ROLLBACK")
+                                    except Exception:
+                                        pass
+                                try:
+                                    wconn.close()
+                                except Exception:
+                                    pass
+
+                    if len(sid_groups) == 1:
+                        worker_results = [_scan_scoped_bucket(sid_groups[0])]
+                    else:
+                        worker_results = []
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=len(sid_groups)
+                        ) as pool:
+                            futs = [
+                                pool.submit(_scan_scoped_bucket, grp)
+                                for grp in sid_groups
+                            ]
+                            try:
+                                for fut in futs:
+                                    worker_results.append(fut.result())
+                            except BaseException:
+                                abort_scan.set()
+                                raise
+
+                    first_err = None
+                    for err_reason, _lm, _lp in worker_results:
+                        if err_reason is not None:
+                            if first_err is None or first_err == "aborted":
+                                first_err = err_reason
+                    if first_err is not None:
+                        return _unavail(
+                            "io-error" if first_err == "aborted" else first_err
+                        )
+                    if time.monotonic() > scan_deadline:
+                        return _unavail("deadline")
+                    for _err, l_msgs, l_parts in worker_results:
+                        if l_msgs:
+                            for msid, items in l_msgs.items():
+                                msg_hashes.setdefault(msid, []).extend(items)
+                        if l_parts:
+                            for psid, items in l_parts.items():
+                                part_hashes.setdefault(psid, []).extend(items)
+                    for sid in target_sids:
+                        if (
+                            len(msg_hashes.get(sid, ())) != ws_msg_counts.get(sid, 0)
+                            or len(part_hashes.get(sid, ())) != ws_part_counts.get(sid, 0)
+                        ):
+                            return _unavail("pre-mid-mismatch")
+            else:
+                # Scan 3: session_part (parallel rowid-partitioned when large, else single-threaded).
+                def _scan_part_cursor(pcur, skip_ineligible):
+                    p_cols = [d[0] for d in (pcur.description or ())]
+                    if p_cols != table_cols["session_part"]:
+                        return "schema-invalid", None, None
+                    p_mid_idx = p_cols.index("message_id")
+                    p_sid_idx = p_cols.index("session_id")
+                    p_ord_idx = p_cols.index("ordinal")
+                    local_parts = {}
+                    local_inelig = set()
+                    for row in pcur:
+                        pmid = _as_str(row[p_mid_idx])
+                        psid = _as_str(row[p_sid_idx])
+                        pord = row[p_ord_idx]
+                        if psid not in all_sids and (
+                            not isinstance(psid, str) or sid_re.fullmatch(psid) is None
+                        ):
+                            return "data-invalid", None, None
+                        expected_sid = (
+                            msg_to_sid.get(pmid) if isinstance(pmid, str) else None
+                        )
+                        if (
+                            directory is not None
+                            and psid not in session_rows
+                            and (
+                                expected_sid is None
+                                or expected_sid not in session_rows
+                            )
+                        ):
+                            continue
+                        if (
+                            not isinstance(pmid, str)
+                            or not pmid
+                            or type(pord) is not int
+                            or expected_sid is None
+                            or psid != expected_sid
+                        ):
+                            if directory is None or psid in session_rows:
+                                local_inelig.add(psid)
+                            if expected_sid is not None and (
+                                directory is None or expected_sid in session_rows
+                            ):
+                                local_inelig.add(expected_sid)
+                            continue
+                        if (
+                            psid in session_rows
+                            and psid not in skip_ineligible
+                            and psid not in local_inelig
+                        ):
+                            local_parts.setdefault(psid, []).append(
+                                (pmid, pord, _hash_row(row))
+                            )
+                    return None, local_parts, local_inelig
+
+                has_user_rowid = any(
+                    col.lower() == "_rowid_" for col in table_cols["session_part"]
+                )
+                n_workers = min(4, max(1, os.cpu_count() or 2))
+                rowid_bounds = None
+                if PART_PARALLEL_ENABLED and not has_user_rowid and n_workers > 1:
+                    try:
+                        bounds = conn.execute(
+                            f'SELECT MIN(_rowid_), MAX(_rowid_) FROM main."{part_tbl}"'
+                        ).fetchone()
+                    except sqlite3.OperationalError:
+                        if deadline_hit or time.monotonic() > scan_deadline:
+                            return _unavail("deadline")
+                        bounds = None
+                    if (
+                        bounds is not None
+                        and type(bounds[0]) is int
+                        and type(bounds[1]) is int
+                        and bounds[1] - bounds[0] >= PART_PARALLEL_MIN_SPAN
+                    ):
+                        rowid_bounds = (bounds[0], bounds[1])
+
+                if rowid_bounds is not None:
+                    import concurrent.futures
+                    import threading
+
+                    min_id, max_id = rowid_bounds
+                    span = max_id - min_id + 1
+                    eff_workers = min(n_workers, span)
+                    step, rem = divmod(span, eff_workers)
+                    ranges = []
+                    cur_lo = min_id
+                    for idx in range(eff_workers):
+                        width = step + (1 if idx < rem else 0)
+                        cur_hi = cur_lo + width - 1
+                        ranges.append((cur_lo, cur_hi))
+                        cur_lo = cur_hi + 1
+
+                    abort_scan = threading.Event()
+                    initial_inelig = frozenset(ineligible)
+
+                    def _scan_part_range(lo, hi):
+                        if abort_scan.is_set():
+                            return "aborted", None, None
+                        if time.monotonic() > scan_deadline:
+                            abort_scan.set()
+                            return "deadline", None, None
+                        wconn = None
+                        w_in_tx = False
+                        w_deadline_hit = False
+                        try:
+                            w_busy_ms = min(
+                                5000,
+                                max(
+                                    100,
+                                    int(
+                                        max(0.0, scan_deadline - time.monotonic())
+                                        * 1000
+                                    ),
+                                ),
+                            )
+                            wconn = sqlite3.connect(
+                                uri,
+                                uri=True,
+                                timeout=w_busy_ms / 1000.0,
+                                isolation_level=None,
+                            )
+                            wconn.text_factory = _TextBytes
+
+                            def _w_progress():
+                                nonlocal w_deadline_hit
+                                if abort_scan.is_set():
+                                    return 1
+                                if time.monotonic() > scan_deadline:
+                                    w_deadline_hit = True
+                                    abort_scan.set()
+                                    return 1
+                                return 0
+
+                            wconn.set_progress_handler(_w_progress, 10000)
+                            wconn.execute("PRAGMA trusted_schema=OFF")
+                            wconn.execute("PRAGMA query_only=ON")
+                            wconn.execute(f"PRAGMA busy_timeout={w_busy_ms}")
+                            wconn.execute("BEGIN")
+                            w_in_tx = True
+                            wcur = wconn.execute(
+                                f'SELECT * FROM main."{part_tbl}" '
+                                "WHERE _rowid_ >= ? AND _rowid_ <= ?",
+                                (lo, hi),
+                            )
+                            err_reason, l_parts, l_inelig = _scan_part_cursor(
+                                wcur, initial_inelig
+                            )
+                            if err_reason is not None:
+                                abort_scan.set()
+                                return err_reason, None, None
+                            return None, l_parts, l_inelig
+                        except sqlite3.Error:
+                            if w_deadline_hit or time.monotonic() > scan_deadline:
+                                abort_scan.set()
+                                return "deadline", None, None
+                            if abort_scan.is_set():
+                                return "aborted", None, None
+                            abort_scan.set()
+                            return "sqlite-error", None, None
+                        except (UnicodeDecodeError, ValueError):
+                            abort_scan.set()
+                            return "data-invalid", None, None
+                        except OSError:
+                            abort_scan.set()
+                            return "io-error", None, None
+                        except Exception:
+                            abort_scan.set()
+                            return "io-error", None, None
+                        finally:
+                            if wconn is not None:
+                                if w_in_tx:
+                                    try:
+                                        wconn.execute("ROLLBACK")
+                                    except Exception:
+                                        pass
+                                try:
+                                    wconn.close()
+                                except Exception:
+                                    pass
+
+                    worker_results = []
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=len(ranges)
+                    ) as pool:
+                        futs = [
+                            pool.submit(_scan_part_range, lo, hi) for lo, hi in ranges
+                        ]
+                        try:
+                            for fut in futs:
+                                worker_results.append(fut.result())
+                        except BaseException:
+                            abort_scan.set()
+                            raise
+
+                    first_err = None
+                    for err_reason, _lp, _li in worker_results:
+                        if err_reason is not None:
+                            if first_err is None or first_err == "aborted":
+                                first_err = err_reason
+                    if first_err is not None:
+                        return _unavail(
+                            "io-error" if first_err == "aborted" else first_err
+                        )
+                    if time.monotonic() > scan_deadline:
+                        return _unavail("deadline")
+                    for _err, _lp, l_inelig in worker_results:
+                        if l_inelig:
+                            ineligible.update(l_inelig)
+                    for _err, l_parts, _li in worker_results:
+                        if l_parts:
+                            for psid, items in l_parts.items():
+                                if psid not in ineligible:
+                                    part_hashes.setdefault(psid, []).extend(items)
+                else:
+                    cur = conn.execute(f'SELECT * FROM main."{part_tbl}"')
+                    err_reason, l_parts, l_inelig = _scan_part_cursor(cur, ineligible)
+                    if err_reason is not None:
+                        return _unavail(err_reason)
                     if l_inelig:
                         ineligible.update(l_inelig)
-                for _err, l_parts, _li in worker_results:
                     if l_parts:
                         for psid, items in l_parts.items():
                             if psid not in ineligible:
                                 part_hashes.setdefault(psid, []).extend(items)
-            else:
-                cur = conn.execute(f'SELECT * FROM main."{part_tbl}"')
-                err_reason, l_parts, l_inelig = _scan_part_cursor(cur, ineligible)
-                if err_reason is not None:
-                    return _unavail(err_reason)
-                if l_inelig:
-                    ineligible.update(l_inelig)
-                if l_parts:
-                    for psid, items in l_parts.items():
-                        if psid not in ineligible:
-                            part_hashes.setdefault(psid, []).extend(items)
 
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
@@ -2985,6 +3330,7 @@ class LiveExportWorker:
         self._child = None
         self._pidfd = None
         clean = False
+        interruption = None
         try:
             alive_before = (
                 (not _readable(pidfd)) if pidfd is not None else (p.poll() is None)
@@ -3056,14 +3402,30 @@ class LiveExportWorker:
                         clean = False
         except OSError:
             clean = False
+        except BaseException as exc:
+            clean = False
+            interruption = exc
+            with contextlib.suppress(BaseException):
+                os.killpg(p.pid, signal.SIGKILL)
+            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                with contextlib.suppress(BaseException):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            with contextlib.suppress(BaseException):
+                _exact_wait(p, pidfd, time.monotonic() + _KILL_GRACE)
         finally:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(BaseException):
                 p.stdin.close()
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(BaseException):
                 p.stdout.close()
             if pidfd is not None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(BaseException):
                     os.close(pidfd)
+        if interruption is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                interruption.history_source_cleanup_failed = True
+            if isinstance(interruption, SystemExit) and interruption.code in (None, 0):
+                interruption.code = 1
+            raise interruption
         if not clean:
             raise LiveWorkerError("cleanup", history_source_cleanup_failed=True)
 
@@ -4559,6 +4921,7 @@ def probe_activity_worker(
     interval=0.2,
     engine_env=None,
     worker_factory=None,
+    after_exit_cancel=False,
 ):
     """Run ``wait_history``'s 2 quiet pairs via 1 lightweight loopback worker.
 
@@ -4813,6 +5176,9 @@ def probe_activity_worker(
             fail("activity-api-failed")
 
         quiet = 0
+        last_static_sig = None
+        static_pairs = 0
+        static_since = None
         while True:
             budget = remaining()
             phase = "foreground-query"
@@ -4930,6 +5296,35 @@ def probe_activity_worker(
             quiet = quiet + 1 if not active and not jobs else 0
             if quiet == 2:
                 return
+            if after_exit_cancel and (active or jobs):
+                sig = (
+                    frozenset(active.keys()),
+                    frozenset((job["id"], job["kind"], job["status"]) for job in jobs),
+                )
+                if sig == last_static_sig:
+                    static_pairs += 1
+                else:
+                    last_static_sig = sig
+                    static_pairs = 1
+                    static_since = last_complete
+                static_elapsed = last_complete - static_since
+                if (
+                    not active
+                    and job_pairs >= 10
+                    and static_pairs >= 10
+                    and static_elapsed >= 2.0
+                ) or (
+                    active
+                    and foreground_pairs >= 15
+                    and static_pairs >= 15
+                    and static_elapsed >= 3.0
+                ):
+                    phase = "poll-delay"
+                    fail("activity-timeout")
+            elif after_exit_cancel:
+                last_static_sig = None
+                static_pairs = 0
+                static_since = None
             phase = "poll-delay"
             time.sleep(min(interval, remaining()))
     except BaseException as exc:

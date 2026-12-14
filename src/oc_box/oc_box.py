@@ -89,6 +89,8 @@ else:
 
 PACKAGE = Path(__file__).resolve().parent
 APP = paths.source_root(PACKAGE)
+_DEFAULT_WAIT_HISTORY = workspace_service.wait_history
+_DEFAULT_CANCEL_BACKGROUND_JOBS = workspace_service.cancel_background_jobs_on_exit
 LABEL = "io.oc-box.workspace"
 MARKER = ".oc-box-id"
 CONTAINER_OPENCODE = "/opt/oc-box/runtime/bin/opencode"
@@ -4260,12 +4262,6 @@ def run_v2_history(data, action, **settings):
         if result.returncode:
             failed(result, "The sealed guarded history request was refused.")
         return result
-    stream = history_reader.EXPORTS.get()
-    if stream is not None:
-        result = stream.run(data, action, settings)
-        if result.returncode:
-            failed(result, "OpenCode 2.x history export helper failed.")
-        return result
     live = workspace_service.live_connection()
     endpoint = (
         {key: live[key] for key in ("url", "password")}
@@ -4273,6 +4269,59 @@ def run_v2_history(data, action, **settings):
         else None
     )
     reader = history_reader.current()
+    worker = _LIVE_EXPORT_WORKER.get()
+    recovery_worker = (
+        worker is not None
+        and reader is not None
+        and action in ("sessions", "export")
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=None
+        )
+    )
+    if recovery_worker:
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        rem = float(reader.remaining())
+        if rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        try:
+            run_kwargs = {
+                "session": settings.get("session"),
+                "wire": action == "export",
+                "timeout": min(180.0, rem),
+            }
+            if action == "export" and settings.get("if_not_match") is not None:
+                run_kwargs["if_not_match"] = settings["if_not_match"]
+            result = worker.run(action, **run_kwargs)
+        except live_history_sync.LiveWorkerError as exc:
+            if not exc.history_source_cleanup_failed and float(reader.remaining()) <= 0:
+                raise history_recovery.RecoveryError("deadline") from None
+            text = (
+                opencode_v2_io.HISTORY_TRANSPORT
+                if exc.category == "transport"
+                else "OpenCode 2.x history worker timed out."
+                if exc.category == "timeout"
+                else "OpenCode 2.x history worker failed."
+            )
+            error = BoxError(text)
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
+            if exc.history_source_cleanup_failed:
+                error.history_source_cleanup_failed = True
+            raise error from None
+        if float(reader.remaining()) <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        if result.returncode:
+            failed(result, "OpenCode 2.x history export helper failed.")
+        return result
+    stream = history_reader.EXPORTS.get()
+    if stream is not None:
+        result = stream.run(data, action, settings)
+        if result.returncode:
+            failed(result, "OpenCode 2.x history export helper failed.")
+        return result
     source_is_live = bool(endpoint) and reader is None
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
@@ -4682,10 +4731,22 @@ def _eligible_export_digest(
     verified_archives=None,
     verified_archive_keys=None,
 ):
+    reader = history_reader.current()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    live = workspace_service.live_connection()
+    recovery_ok = (
+        reader is not None
+        and _LIVE_EXPORT_WORKER.get() is not None
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=guarded_purge
+        )
+    )
     if (
-        history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
-        or history_recovery.FENCE.get() is not None
+        (
+            not recovery_ok
+            and (reader is not None or history_recovery.FENCE.get() is not None)
+        )
+        or guarded_purge is not None
         or runtime_safeguard.current() is not None
         or (not allow_background and _LIVE_EXPORT_WORKER.get() is None)
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
@@ -4825,6 +4886,7 @@ def _recovery_reader_eligible(data, reader, live, *, audited=False, guarded_purg
         and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
         and not audited
         and guarded_purge is None
+        and _GUARDED_PURGE_HISTORY.get() is None
         and runtime_safeguard.current() is None
         and _QUIET_SYNC_BINDING.get() is None
         and workspace_service.quiet_history_source() is None
@@ -4844,6 +4906,7 @@ def _recovery_reader_eligible(data, reader, live, *, audited=False, guarded_purg
         and reader.data.get("id") == ws_id
         and reader.data.get("container") == container_id
         and reader.data.get("home") == data.get("home")
+        and container_project(reader.data) == container_project(data)
         and reader.data.get("opencode_version") == data.get("opencode_version")
         and isinstance(getattr(reader, "connection", None), dict)
         and isinstance(live, dict)
@@ -5658,16 +5721,25 @@ def _archive_host_session_direct(
 
 @contextlib.contextmanager
 def _live_export_pass(data):
-    """Hold one pass-local persistent container worker for live V2 sync_sessions."""
+    """Hold one pass-local persistent container worker for live/recovery V2 sync_sessions."""
     live = workspace_service.live_connection()
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
-    if (
+    reader = history_reader.current()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    recovery_live = (
+        reader is not None
+        and run is _DEFAULT_RUN
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=guarded_purge
+        )
+    )
+    if not recovery_live and (
         live is None
         or live.get("workspace") != data.get("id")
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
-        or history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
+        or reader is not None
+        or guarded_purge is not None
         or runtime_safeguard.current() is not None
         or history_recovery.FENCE.get() is not None
         or run is not _DEFAULT_RUN
@@ -5675,19 +5747,21 @@ def _live_export_pass(data):
         yield
         return
     ordinary_live = (
-        workspace_service.live_worker_eligible(live)
+        not recovery_live
+        and workspace_service.live_worker_eligible(live)
         and binding is None
         and quiet_source is None
     )
     quiet_live = (
-        binding is not None
+        not recovery_live
+        and binding is not None
         and quiet_source is not None
         and quiet_source.exact
         and binding.start_verified
         and data.get("container") == binding.container
         and isinstance(quiet_source.child, _SUBPROCESS_POPEN)
     )
-    if not ordinary_live and not quiet_live:
+    if not ordinary_live and not quiet_live and not recovery_live:
         yield
         return
     if __package__:
@@ -5695,7 +5769,34 @@ def _live_export_pass(data):
     else:
         import live_history_sync
 
-    if quiet_live:
+    if recovery_live:
+        rem = float(reader.remaining())
+        if rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        command = reader.command(
+            [
+                "python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                live_history_sync.WORKER_SCRIPT,
+            ]
+        )
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            data=data,
+            command=list(command),
+            command_env=command.environment,
+            version=data.get("opencode_version"),
+            worker_timeout=min(live_history_sync._MAX_WORKER_TIMEOUT, rem + 5.0),
+            action_timeout=min(180.0, rem),
+            startup_timeout=min(45.0, rem),
+            gate=history_recovery.admit,
+            spawn_options=getattr(command, "engine_spawn_options", None),
+        )
+    elif quiet_live:
         command = quiet_source.worker_command(data, live_history_sync.WORKER_SCRIPT)
         worker = live_history_sync.LiveExportWorker(
             {key: live[key] for key in ("url", "password")},
@@ -5720,6 +5821,12 @@ def _live_export_pass(data):
         try:
             worker.start()
         except live_history_sync.LiveWorkerError as exc:
+            if (
+                recovery_live
+                and not exc.history_source_cleanup_failed
+                and float(reader.remaining()) <= 0
+            ):
+                raise history_recovery.RecoveryError("deadline") from None
             error = BoxError(
                 opencode_v2_io.HISTORY_TRANSPORT
                 if exc.category == "transport"
@@ -5740,15 +5847,30 @@ def _live_export_pass(data):
         _LIVE_EXPORT_WORKER.reset(token)
         try:
             worker.close()
-        except live_history_sync.LiveWorkerError:
-            if caught is not None:
-                caught.history_source_cleanup_failed = True
+        except BaseException as cleanup:
+            if isinstance(cleanup, live_history_sync.LiveWorkerError):
+                if caught is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        caught.history_source_cleanup_failed = True
+                    if isinstance(caught, SystemExit) and caught.code in (None, 0):
+                        caught.code = 1
+                else:
+                    cleanup_err = BoxError(
+                        "OpenCode 2.x history worker cleanup could not be verified."
+                    )
+                    cleanup_err.history_source_cleanup_failed = True
+                    raise cleanup_err from None
             else:
-                cleanup_err = BoxError(
-                    "OpenCode 2.x history worker cleanup could not be verified."
-                )
-                cleanup_err.history_source_cleanup_failed = True
-                raise cleanup_err from None
+                if caught is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        caught.history_source_cleanup_failed = True
+                    if isinstance(caught, SystemExit) and caught.code in (None, 0):
+                        caught.code = 1
+                with contextlib.suppress(AttributeError, TypeError):
+                    cleanup.history_source_cleanup_failed = True
+                if isinstance(cleanup, SystemExit) and cleanup.code in (None, 0):
+                    cleanup.code = 1
+                raise
 
 
 def _verify_host_projection(path, archived, imported, *, guarded_purge=False):
@@ -6126,7 +6248,7 @@ def _select_quit_fastpath(
     if ordinary_db_hash or quiet_sync_db_hash:
         return "db-hashes", True, True
     if recovery_db_hash:
-        return "db-hashes", False, True
+        return "db-hashes", worker is not None, True
     if use_digest:
         return "export-digests", True, False
     return "full", False, False
@@ -6467,7 +6589,14 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         if float(reader.remaining()) <= 0:
                             raise history_recovery.RecoveryError("deadline")
                         return result
-                    except live_history_sync.LiveWorkerError:
+                    except live_history_sync.LiveWorkerError as exc:
+                        if exc.history_source_cleanup_failed:
+                            error = BoxError(
+                                "OpenCode 2.x history worker cleanup could not be verified."
+                            )
+                            error.history_source_cleanup_failed = True
+                            active_exc = error
+                            raise error from None
                         if float(reader.remaining()) <= 0:
                             err = history_recovery.RecoveryError("deadline")
                             active_exc = err
@@ -6490,6 +6619,41 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                                     )
                                     error.history_source_cleanup_failed = True
                                     raise error from None
+                reader = history_reader.current()
+                if worker is not None and reader is not None:
+                    if not _recovery_reader_eligible(
+                        data, reader, live, audited=audited, guarded_purge=guarded_purge
+                    ):
+                        return None
+                    rem = float(reader.remaining())
+                    if rem <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    try:
+                        raw_snapshot = worker.db_session_hashes(timeout=min(60.0, rem))
+                    except live_history_sync.LiveWorkerError as exc:
+                        if (
+                            not exc.history_source_cleanup_failed
+                            and float(reader.remaining()) <= 0
+                        ):
+                            raise history_recovery.RecoveryError("deadline") from None
+                        text = (
+                            opencode_v2_io.HISTORY_TRANSPORT
+                            if exc.category == "transport"
+                            else "OpenCode 2.x history worker timed out."
+                            if exc.category == "timeout"
+                            else "OpenCode 2.x history worker failed."
+                        )
+                        error = BoxError(text)
+                        if exc.category in ("timeout", "transport"):
+                            error.history_source_read_failed = True
+                        if exc.history_source_cleanup_failed:
+                            error.history_source_cleanup_failed = True
+                        raise error from None
+                    if float(reader.remaining()) <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    if getattr(worker, "_failed", False) is True:
+                        raise BoxError("OpenCode 2.x history worker failed.")
+                    return raw_snapshot
                 for attempt in range(2):
                     try:
                         raw_snapshot = worker.db_session_hashes(timeout=60.0)
@@ -8417,6 +8581,7 @@ def launch_client(path, data, args, version, exported, owner=None):
             )
         if owner:
             owner_child = getattr(owner, "child", None)
+            cancel_status = {}
             if (
                 getattr(owner, "closing", False) is True
                 and type(getattr(owner, "clients", None)) is int
@@ -8424,14 +8589,34 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
-                workspace_service.cancel_background_jobs_on_exit(
-                    sys.modules[__name__], data, owner.connection
-                )
+                if (
+                    workspace_service.cancel_background_jobs_on_exit
+                    is _DEFAULT_CANCEL_BACKGROUND_JOBS
+                ):
+                    workspace_service.cancel_background_jobs_on_exit(
+                        sys.modules[__name__],
+                        data,
+                        owner.connection,
+                        status_out=cancel_status,
+                    )
+                else:
+                    workspace_service.cancel_background_jobs_on_exit(
+                        sys.modules[__name__], data, owner.connection
+                    )
+            allow_fast_fail = (
+                not standalone
+                and getattr(owner, "_history_source", None) is not None
+                and cancel_status.get("supported") is True
+                and workspace_service.wait_history is _DEFAULT_WAIT_HISTORY
+            )
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"
             ):
                 workspace_service.wait_history(
-                    sys.modules[__name__], data, owner.connection
+                    sys.modules[__name__],
+                    data,
+                    owner.connection,
+                    **({"after_exit_cancel": True} if allow_fast_fail else {}),
                 )
             source_ready = True
         if standalone:

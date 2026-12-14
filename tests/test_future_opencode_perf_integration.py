@@ -955,6 +955,380 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                 history_recovery.FENCE.reset(t_fence)
                 workspace_service.CONNECTION.reset(t_live)
 
+    def test_db_session_hashes_scoped_textbytes_matches_unscoped_bit_for_bit_and_rejects_orphans(
+        self,
+    ):
+        import sqlite3
+        from oc_box import live_history_sync
+
+        ns = {}
+        exec(compile(live_history_sync.WORKER_SCRIPT, "<worker>", "exec"), ns)
+        fn = ns["_db_session_hashes"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test-v2.db"
+            con = sqlite3.connect(str(db))
+            con.executescript(
+                """
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, cost REAL, blob_col BLOB);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, data TEXT);
+                CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message (session_id, seq);
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT, raw BLOB);
+                CREATE INDEX session_part_session_message_idx ON session_part (session_id, message_id, ordinal);
+                CREATE TABLE session_inbox (session_id TEXT);
+                """
+            )
+            # 12 sessions in /proj-a + 6 sessions in /proj-b (triggers balanced 4-thread scoped path!)
+            for i in range(12):
+                sid = f"ses_proj_a_{i:03d}"
+                con.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)",
+                    (
+                        sid,
+                        "/proj-a",
+                        f"Títle café 🚀 {i}",
+                        float(i) * 0.25,
+                        b"\x00\xffraw" + bytes([i]),
+                    ),
+                )
+                for m in range(3):
+                    mid = f"msg_a_{i:03d}_{m}"
+                    con.execute(
+                        "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                        (mid, sid, m, f"message 日本語 {i}-{m}" * 20),
+                    )
+                    for p in range(2):
+                        con.execute(
+                            "INSERT INTO session_part VALUES (?, ?, ?, ?, ?)",
+                            (
+                                mid,
+                                sid,
+                                p,
+                                f"part naïve αβγ {i}-{m}-{p}" * 30,
+                                b"\xde\xad" if p else None,
+                            ),
+                        )
+            for i in range(6):
+                sid = f"ses_proj_b_{i:03d}"
+                con.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)",
+                    (sid, "/proj-b", f"Other {i}", 0.0, None),
+                )
+                mid = f"msg_b_{i:03d}_0"
+                con.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+                    (mid, sid, 0, "other dir data" * 100),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?)",
+                    (mid, sid, 0, "other part data" * 100, b"\x01"),
+                )
+            con.execute("INSERT INTO session_inbox VALUES ('ses_proj_a_000')")
+            con.commit()
+            con.close()
+
+            dl = time.monotonic() + 30.0
+            unscoped = fn(str(db), dl, directory=None)
+            scoped = fn(str(db), dl, directory="/proj-a")
+            self.assertTrue(unscoped["available"])
+            self.assertTrue(scoped["available"])
+            self.assertEqual(scoped["schema_sha256"], unscoped["schema_sha256"])
+            self.assertIn("ses_proj_a_000", scoped["ineligible"])
+            for i in range(1, 12):
+                sid = f"ses_proj_a_{i:03d}"
+                self.assertEqual(
+                    scoped["hashes"][sid],
+                    unscoped["hashes"][sid],
+                    f"Digest mismatch for {sid}",
+                )
+            # Cross-session orphan part (psid in /proj-b pointing at msg in /proj-a)
+            # MUST still mark /proj-a session ineligible via covering-index validation!
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "INSERT INTO session_part VALUES ('msg_a_002_0', 'ses_proj_b_000', 9, 'orphan', NULL)"
+            )
+            con.commit()
+            con.close()
+            scoped_orphan = fn(str(db), time.monotonic() + 30.0, directory="/proj-a")
+            self.assertTrue(scoped_orphan["available"])
+            self.assertIn("ses_proj_a_002", scoped_orphan["ineligible"])
+            self.assertNotIn("ses_proj_a_002", scoped_orphan["hashes"])
+
+            # Bug 3 regression: COLLATE NOCASE column/index with case-colliding session IDs
+            # MUST still match unscoped bit-for-bit without duplicating rows!
+            db_nc = Path(tmp) / "nocase-v2.db"
+            con = sqlite3.connect(str(db_nc))
+            con.executescript(
+                """
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT COLLATE NOCASE, seq INTEGER, data TEXT);
+                CREATE INDEX session_message_sid_nc_idx ON session_message (session_id COLLATE NOCASE, seq);
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT COLLATE NOCASE, ordinal INTEGER, data TEXT);
+                CREATE INDEX session_part_sid_nc_idx ON session_part (session_id COLLATE NOCASE, message_id, ordinal);
+                """
+            )
+            for sid, dname in (
+                ("ses_CaseDup", "/proj-a"),
+                ("ses_casedup", "/proj-a"),
+                ("ses_Other", "/proj-b"),
+            ):
+                con.execute("INSERT INTO session_v2 VALUES (?, ?)", (sid, dname))
+                con.execute(
+                    "INSERT INTO session_message VALUES (?, ?, 0, ?)",
+                    ("msg_" + sid, sid, "body-" + sid),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES (?, ?, 0, ?)",
+                    ("msg_" + sid, sid, "part-" + sid),
+                )
+            con.commit()
+            con.close()
+            nc_unscoped = fn(str(db_nc), time.monotonic() + 30.0, directory=None)
+            nc_scoped = fn(str(db_nc), time.monotonic() + 30.0, directory="/proj-a")
+            self.assertTrue(nc_unscoped["available"] and nc_scoped["available"])
+            self.assertEqual(
+                nc_scoped["hashes"]["ses_CaseDup"], nc_unscoped["hashes"]["ses_CaseDup"]
+            )
+            self.assertEqual(
+                nc_scoped["hashes"]["ses_casedup"], nc_unscoped["hashes"]["ses_casedup"]
+            )
+
+    def test_post_stop_reader_live_export_pass_reuses_one_worker_and_if_not_match(self):
+        import subprocess
+        from types import SimpleNamespace
+        from oc_box import (
+            history_reader,
+            history_recovery,
+            live_history_sync,
+            workspace_service,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            archives = ws_dir / "history"
+            archives.mkdir(parents=True)
+            (ws_dir / "controller").mkdir()
+            ws_path = ws_dir / "workspace.json"
+            ws_path.write_text("{}")
+
+            ws_id = "e" * 32
+            data = {
+                "id": ws_id,
+                "project": "/proj",
+                "home": "/home/test",
+                "container": "f" * 64,
+                "opencode_version": "2.5.1",
+            }
+            live = {
+                "workspace": ws_id,
+                "url": "http://127.0.0.1:41236",
+                "password": "pw",
+            }
+
+            class _AliveChild(subprocess.Popen):
+                def __init__(self):
+                    pass
+
+                def poll(self):
+                    return None
+
+            reader = history_reader.Reader(
+                box, data, remaining=lambda: 120.0, audited_host=None
+            )
+            reader.child = _AliveChild()
+            reader.connection = {"url": live["url"], "password": live["password"]}
+
+            inbox_sid = "ses_inbox_unchanged_01"
+            aid = box.archive_id(ws_id, inbox_sid, "ses_")
+            target = archives / (aid + ".json")
+            arch_bytes = json.dumps(
+                {
+                    "info": {
+                        "id": aid,
+                        "title": "Inbox",
+                        "location": {"directory": "/proj"},
+                        "time": {"created": 1, "updated": 10},
+                    },
+                    "messages": [],
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            target.write_bytes(arch_bytes)
+            checkpoint = hashlib.sha256(arch_bytes).hexdigest()
+            exp_sha = "7" * 64
+            state = {
+                "sessions": [inbox_sid],
+                "synced": {inbox_sid: checkpoint},
+                "host_sessions": {inbox_sid: aid},
+                "export_digests": {
+                    inbox_sid: box._export_digest_entry(
+                        data, inbox_sid, aid, checkpoint, exp_sha, target
+                    )
+                },
+                "db_hashes": {},
+            }
+            box.atomic_json(box.session_file(ws_path), state)
+
+            events = []
+
+            class _OnePersistentRecoveryWorker:
+                def __init__(self, *args, **kwargs):
+                    events.append(("init", kwargs.get("gate")))
+
+                def start(self):
+                    events.append(("start", None))
+
+                def db_session_hashes(self, *, timeout=60.0):
+                    events.append(("db_hashes", None))
+                    # inbox_sid is ineligible for db_hashes (e.g. session_inbox row!)
+                    return {
+                        "ok": True,
+                        "available": True,
+                        "schema_sha256": "3" * 64,
+                        "hashes": {},
+                        "ineligible": [inbox_sid],
+                    }
+
+                def run(self, action, **kwargs):
+                    events.append(("run", action, kwargs.get("if_not_match")))
+                    if action == "sessions":
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(
+                                [
+                                    {
+                                        "id": inbox_sid,
+                                        "title": "Inbox",
+                                        "location": {"directory": "/proj"},
+                                        "time": {"created": 1, "updated": 10},
+                                    }
+                                ]
+                            ),
+                            stderr="",
+                        )
+                    if action == "export":
+                        self.assert_inm = kwargs.get("if_not_match")
+                        res = SimpleNamespace(
+                            returncode=0,
+                            stdout="",
+                            stderr="",
+                            export_unchanged=True,
+                            export_sha256=exp_sha,
+                            export_interrupted=False,
+                        )
+                        return res
+                    raise AssertionError(action)
+
+                def close(self):
+                    events.append(("close", None))
+
+            real_source = history_recovery.Source(
+                container_id=data["container"], stop_token="tok_p", mount_signature=()
+            )
+            t_live = workspace_service.CONNECTION.set(live)
+            t_fence = history_recovery.FENCE.set((ws_path, real_source))
+            t_reader = history_reader.CURRENT.set(reader)
+            try:
+                with patch.object(
+                    live_history_sync, "LiveExportWorker", _OnePersistentRecoveryWorker
+                ):
+                    with box._live_export_pass(data):
+                        counts = {
+                            "sessions": 0,
+                            "exported": 0,
+                            "unchanged": 0,
+                            "updated": 0,
+                            "pending": 0,
+                            "interrupted": 0,
+                        }
+                        box._sync_sessions(
+                            ws_path, data, time.monotonic(), "post-stop-reader", counts
+                        )
+                # Exactly ONE persistent LiveExportWorker handled sessions + db_hashes + if_not_match export!
+                self.assertEqual(
+                    [e for e in events if e[0] == "init"],
+                    [("init", history_recovery.admit)],
+                )
+                self.assertIn(("run", "sessions", None), events)
+                self.assertIn(("db_hashes", None), events)
+                self.assertIn(("run", "export", exp_sha), events)
+                self.assertEqual(events[-1], ("close", None))
+                self.assertEqual(counts["unchanged"], 1)
+                self.assertEqual(counts["updated"], 0)
+
+                # Bug 2 & Bug 5 regressions:
+                # 1) cleanup_failed on LiveWorkerError MUST NOT be masked by reader.remaining() raising deadline!
+                # 2) SystemExit(0) + cleanup failure in _live_export_pass MUST normalize exit code to 1!
+                def _expired_remaining():
+                    raise history_recovery.RecoveryError("deadline")
+
+                class _FailStartCleanupWorker:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def start(self):
+                        raise live_history_sync.LiveWorkerError(
+                            "cleanup", history_source_cleanup_failed=True
+                        )
+
+                    def close(self):
+                        pass
+
+                reader.remaining = lambda: 10.0
+                calls_rem = [0]
+
+                def _rem_then_expire():
+                    calls_rem[0] += 1
+                    if calls_rem[0] >= 2:
+                        raise history_recovery.RecoveryError("deadline")
+                    return 10.0
+
+                reader.remaining = _rem_then_expire
+                with (
+                    patch.object(
+                        live_history_sync, "LiveExportWorker", _FailStartCleanupWorker
+                    ),
+                    self.assertRaises(box.BoxError) as c_exc,
+                ):
+                    with box._live_export_pass(data):
+                        pass
+                self.assertTrue(
+                    getattr(c_exc.exception, "history_source_cleanup_failed", False)
+                )
+
+                class _FailCloseWorker:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def start(self):
+                        pass
+
+                    def close(self):
+                        raise live_history_sync.LiveWorkerError(
+                            "cleanup", history_source_cleanup_failed=True
+                        )
+
+                reader.remaining = lambda: 120.0
+                with (
+                    patch.object(
+                        live_history_sync, "LiveExportWorker", _FailCloseWorker
+                    ),
+                    self.assertRaises(SystemExit) as sysexit_exc,
+                ):
+                    with box._live_export_pass(data):
+                        raise SystemExit(0)
+                self.assertEqual(sysexit_exc.exception.code, 1)
+                self.assertTrue(
+                    getattr(
+                        sysexit_exc.exception, "history_source_cleanup_failed", False
+                    )
+                )
+            finally:
+                history_reader.CURRENT.reset(t_reader)
+                history_recovery.FENCE.reset(t_fence)
+                workspace_service.CONNECTION.reset(t_live)
+
 
 if __name__ == "__main__":
     unittest.main()

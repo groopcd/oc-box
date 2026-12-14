@@ -85,6 +85,7 @@ EVENTS = frozenset(
         "lifecycle.stage",
         "lifecycle.notice",
         *PREPARATION_EVENTS,
+        "history.cancel",
         "history.wait",
         "history.pass",
         "history.recovery",
@@ -132,6 +133,7 @@ STAGES = frozenset(
         "service",
         "session",
         "client",
+        "history-cancel",
         "history-wait",
         "history-sync",
         "history-recovery",
@@ -595,6 +597,7 @@ def event_level(record) -> str:
         return "error"
     if event in (
         "lifecycle.stage",
+        "history.cancel",
         "history.wait",
         "history.pass",
         *PREPARATION_EVENTS,

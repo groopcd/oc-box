@@ -688,6 +688,237 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                 )
             self.assertEqual(stopped, 1)
 
+    def test_second_pass_interrupts_parent_woken_by_job_cancel_and_records_journal(
+        self,
+    ):
+        from oc_box import activity_log, lifecycle_output
+
+        jobs = [
+            {
+                "id": "job_sub_wake_1",
+                "sessionID": "ses_parent_wake_1",
+                "kind": "subagent",
+                "status": "running",
+            }
+        ]
+        # Before job cancel, only ses_child_1 is active; once job cancel POST runs,
+        # ses_parent_wake_1 wakes up in /api/session/active!
+        cancelled_flag = [False]
+        with _MockJobServer(
+            active_body=json.dumps(
+                {"data": {"ses_child_1": {"type": "running"}}}
+            ).encode("utf-8"),
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+        ) as srv:
+            orig_do_get = srv.server.RequestHandlerClass.do_GET
+            orig_do_post = srv.server.RequestHandlerClass.do_POST
+
+            def _dynamic_get(handler_self):
+                if handler_self.path == "/api/session/active" and cancelled_flag[0]:
+                    body = json.dumps(
+                        {
+                            "data": {
+                                "ses_child_1": {"type": "running"},
+                                "ses_parent_wake_1": {"type": "running"},
+                            }
+                        }
+                    ).encode("utf-8")
+                    srv.requests.append(("GET", handler_self.path, None))
+                    handler_self.send_response(200)
+                    handler_self.send_header("Content-Type", "application/json")
+                    handler_self.send_header("Content-Length", str(len(body)))
+                    handler_self.end_headers()
+                    handler_self.wfile.write(body)
+                    return
+                orig_do_get(handler_self)
+
+            def _track_cancel(handler_self):
+                if handler_self.path.endswith("/cancel"):
+                    cancelled_flag[0] = True
+                orig_do_post(handler_self)
+
+            with tempfile.TemporaryDirectory() as tmp_root:
+                root = Path(tmp_root)
+                with (
+                    patch.object(
+                        srv.server.RequestHandlerClass, "do_GET", _dynamic_get
+                    ),
+                    patch.object(
+                        srv.server.RequestHandlerClass, "do_POST", _track_cancel
+                    ),
+                    patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ),
+                    lifecycle_output.invocation("start", root, verbose=False),
+                ):
+                    lifecycle_output.bind_workspace(self.data["id"])
+                    stopped = service.cancel_background_jobs_on_exit(
+                        box, self.data, srv.connection(), timeout=6.0
+                    )
+                # 1 child interrupt (Pass 1) + 1 job cancel + 1 woken parent interrupt (Pass 2) = 3!
+                # And ses_child_1 MUST NOT be double-interrupted in Pass 2!
+                self.assertEqual(stopped, 3)
+                int_posts = [
+                    p
+                    for m, p, *_ in srv.requests
+                    if m == "POST" and p.endswith("/interrupt")
+                ]
+                self.assertEqual(
+                    int_posts,
+                    [
+                        "/api/session/ses_child_1/interrupt",
+                        "/api/session/ses_parent_wake_1/interrupt",
+                    ],
+                )
+                events = [
+                    ev
+                    for ev in activity_log.read_events(root)
+                    if ev.get("event") == "history.cancel"
+                ]
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["stage"], "history-cancel")
+                self.assertEqual(events[0]["outcome"], "success")
+                self.assertEqual(
+                    events[0]["metrics"], {"jobs_cancelled": 1, "interrupted": 2}
+                )
+
+    def test_wait_history_after_exit_cancel_fast_fails_on_static_retained_jobs_and_foreground(
+        self,
+    ):
+        from oc_box import live_history_sync
+
+        retained_jobs = [
+            {
+                "id": "job_retained_1",
+                "sessionID": "ses_retained_1",
+                "kind": "subagent",
+                "status": "running",
+            }
+        ]
+
+        class _StaticWorker:
+            def __init__(self, active_data, jobs_data):
+                self._active = active_data
+                self._jobs = jobs_data
+                self.calls = 0
+
+            def start(self):
+                pass
+
+            def activity(self, *, timeout=60.0):
+                self.calls += 1
+                return {
+                    "active": {"data": self._active},
+                    "jobs": {"data": self._jobs},
+                    "foreground_s": 0.001,
+                    "background_s": 0.001,
+                }
+
+            def close(self):
+                pass
+
+        # 1. Retained subagent jobs with foreground=0 and after_exit_cancel=True
+        #    MUST fail fast in ~2s instead of waiting 30s, keeping recovery_eligible=True!
+        w_jobs = _StaticWorker({}, retained_jobs)
+        t0 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout) as exc_jobs:
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_jobs,
+                after_exit_cancel=True,
+            )
+        elapsed_jobs = time.monotonic() - t0
+        self.assertGreaterEqual(w_jobs.calls, 10)
+        self.assertLess(elapsed_jobs, 5.0)
+        self.assertTrue(exc_jobs.exception.recovery_eligible)
+        self.assertFalse(exc_jobs.exception.interrupted_foreground)
+
+        # 2. Stubborn active foreground + retained jobs with after_exit_cancel=True
+        #    MUST fail fast in ~3s with recovery_eligible=True and interrupted_foreground=True!
+        w_fg = _StaticWorker({"ses_stuck_1": {"type": "running"}}, retained_jobs)
+        t1 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout) as exc_fg:
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_fg,
+                after_exit_cancel=True,
+            )
+        elapsed_fg = time.monotonic() - t1
+        self.assertGreaterEqual(w_fg.calls, 15)
+        self.assertLess(elapsed_fg, 6.0)
+        self.assertTrue(exc_fg.exception.recovery_eligible)
+        self.assertTrue(exc_fg.exception.interrupted_foreground)
+
+        # 3. Default after_exit_cancel=False MUST NOT fast-fail early!
+        w_default = _StaticWorker({}, retained_jobs)
+        t2 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout):
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=2.6,
+                interval=0.2,
+                worker_factory=lambda: w_default,
+                after_exit_cancel=False,
+            )
+        self.assertGreaterEqual(time.monotonic() - t2, 2.5)
+
+        # 4. Bug 4 regression: a quiet pair resets static_since/static_pairs so
+        #    a reappearing job does NOT immediately trigger fast-fail!
+        class _QuietResetWorker:
+            def __init__(self):
+                self.calls = 0
+
+            def start(self):
+                pass
+
+            def activity(self, *, timeout=60.0):
+                self.calls += 1
+                if self.calls == 9:
+                    # Single quiet pair right before 10th poll -> MUST reset static clock!
+                    return {
+                        "active": {"data": {}},
+                        "jobs": {"data": []},
+                        "foreground_s": 0.001,
+                        "background_s": 0.001,
+                    }
+                return {
+                    "active": {"data": {}},
+                    "jobs": {"data": retained_jobs},
+                    "foreground_s": 0.001,
+                    "background_s": 0.001,
+                }
+
+            def close(self):
+                pass
+
+        w_reset = _QuietResetWorker()
+        t3 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout):
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_reset,
+                after_exit_cancel=True,
+            )
+        # Must run >= 9 (pre-quiet) + 10 (post-quiet) = 19 polls and >= 3.4s!
+        self.assertGreaterEqual(w_reset.calls, 19)
+        self.assertGreaterEqual(time.monotonic() - t3, 3.3)
+
 
 class ExitJobCancelGuardAndWiringTests(unittest.TestCase):
     def setUp(self):

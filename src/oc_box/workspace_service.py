@@ -1711,78 +1711,99 @@ def main():
         interrupted = 0
         active_supported = False
         auth_failed = False
-        if time.monotonic() < deadline:
+        seen_any_interrupt = False
+        attempted_sids = set()
+
+        def interrupt_active_sessions(*, skip_attempted=False):
+            nonlocal interrupted, active_supported, auth_failed, seen_any_interrupt
+            if (
+                auth_failed
+                or time.monotonic() >= deadline
+                or len(attempted_sids) >= MAX_SESSIONS
+            ):
+                return
             try:
-                act_status, act_body = request(
+                act_status, act_body = request_with_retry(
                     "GET", "/api/session/active", MAX_JOBS_BODY
                 )
             except Exception:
                 act_status, act_body = None, b""
             if act_status in (401, 403):
                 auth_failed = True
-            elif act_status == 200:
+                return
+            if act_status != 200:
+                return
+            try:
+                act_payload = (
+                    json.loads(act_body.decode("utf-8")) if act_body else None
+                )
+            except Exception:
+                act_payload = None
+            if not (
+                isinstance(act_payload, dict)
+                and isinstance(act_payload.get("data"), dict)
+            ):
+                return
+            active_supported = True
+            session_ids = []
+            seen_sids = set()
+            remaining_cap = MAX_SESSIONS - len(attempted_sids)
+            for sid in act_payload["data"]:
+                if len(session_ids) >= remaining_cap:
+                    break
+                if (
+                    not isinstance(sid, str)
+                    or sid in (".", "..")
+                    or SESSION_ID_RE.fullmatch(sid) is None
+                    or sid in seen_sids
+                    or (skip_attempted and sid in attempted_sids)
+                ):
+                    continue
+                seen_sids.add(sid)
+                session_ids.append(sid)
+            for sid in session_ids:
+                if (
+                    time.monotonic() >= deadline
+                    or len(attempted_sids) >= MAX_SESSIONS
+                ):
+                    break
+                attempted_sids.add(sid)
+                path = "/api/session/" + quote(sid, safe="") + "/interrupt"
                 try:
-                    act_payload = (
-                        json.loads(act_body.decode("utf-8")) if act_body else None
+                    istatus, ibody = request_with_retry(
+                        "POST", path, MAX_CANCEL_BODY
                     )
                 except Exception:
-                    act_payload = None
-                if isinstance(act_payload, dict) and isinstance(
-                    act_payload.get("data"), dict
-                ):
-                    active_supported = True
-                    session_ids = []
-                    seen_sids = set()
-                    for sid in act_payload["data"]:
-                        if len(session_ids) >= MAX_SESSIONS:
-                            break
-                        if (
-                            not isinstance(sid, str)
-                            or sid in (".", "..")
-                            or SESSION_ID_RE.fullmatch(sid) is None
-                            or sid in seen_sids
-                        ):
-                            continue
-                        seen_sids.add(sid)
-                        session_ids.append(sid)
-                    seen_any_interrupt = False
-                    for sid in session_ids:
-                        if time.monotonic() >= deadline:
-                            break
-                        path = "/api/session/" + quote(sid, safe="") + "/interrupt"
+                    break
+                if istatus in (405, 501):
+                    if not seen_any_interrupt:
+                        active_supported = False
+                    break
+                if istatus == 404:
+                    if not seen_any_interrupt:
+                        active_supported = False
+                        break
+                    continue
+                if istatus in (401, 403):
+                    auth_failed = True
+                    break
+                if istatus in (200, 204):
+                    seen_any_interrupt = True
+                    did_interrupt = True
+                    if istatus == 200 and ibody:
                         try:
-                            istatus, ibody = request_with_retry(
-                                "POST", path, MAX_CANCEL_BODY
-                            )
+                            ireply = json.loads(ibody.decode("utf-8"))
+                            if (
+                                isinstance(ireply, dict)
+                                and ireply.get("interrupted") is False
+                            ):
+                                did_interrupt = False
                         except Exception:
-                            break
-                        if istatus in (405, 501):
-                            if not seen_any_interrupt:
-                                active_supported = False
-                            break
-                        if istatus == 404:
-                            if not seen_any_interrupt:
-                                active_supported = False
-                                break
-                            continue
-                        if istatus in (401, 403):
-                            auth_failed = True
-                            break
-                        if istatus in (200, 204):
-                            seen_any_interrupt = True
-                            did_interrupt = True
-                            if istatus == 200 and ibody:
-                                try:
-                                    ireply = json.loads(ibody.decode("utf-8"))
-                                    if (
-                                        isinstance(ireply, dict)
-                                        and ireply.get("interrupted") is False
-                                    ):
-                                        did_interrupt = False
-                                except Exception:
-                                    pass
-                            if did_interrupt:
-                                interrupted += 1
+                            pass
+                    if did_interrupt:
+                        interrupted += 1
+
+        interrupt_active_sessions()
 
         # 2. Best-effort capability-checked cancellation of running background jobs.
         cancelled = 0
@@ -1794,7 +1815,9 @@ def main():
                 )
             except Exception:
                 status, body = None, b""
-            if status == 200:
+            if status in (401, 403):
+                auth_failed = True
+            elif status == 200:
                 try:
                     payload = json.loads(body.decode("utf-8")) if body else None
                 except Exception:
@@ -1841,9 +1864,25 @@ def main():
                                 break
                             continue
                         if status in (401, 403):
+                            auth_failed = True
                             break
                         if status in (200, 204):
                             cancelled += 1
+
+        # 3. Bounded second-pass foreground interrupt if Step 2 cancelled any
+        #    background jobs: catches newly-woken parent sessions without re-posting
+        #    to sessions already interrupted in Step 1.
+        if (
+            cancelled > 0
+            and active_supported
+            and not auth_failed
+            and len(attempted_sids) < MAX_SESSIONS
+        ):
+            left = deadline - time.monotonic()
+            if left > 0.35:
+                time.sleep(min(0.15, left * 0.25))
+                interrupt_active_sessions(skip_attempted=True)
+
         emit(
             jobs_supported or active_supported,
             cancelled if jobs_supported else 0,
@@ -1858,7 +1897,9 @@ if __name__ == "__main__":
 """
 
 
-def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
+def cancel_background_jobs_on_exit(
+    box, data, connection, *, timeout=8.0, status_out=None
+):
     """Best-effort capability-checked cancellation of live V2 background jobs on exit.
 
     Only called by the owning shutdown path after all attached clients have
@@ -1959,22 +2000,53 @@ def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
         ).encode("utf-8")
         if len(payload) > MAX_CONTROL:
             return 0
-        result = subprocess.run(
-            command,
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            timeout=bounded_timeout,
-            check=False,
-        )
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                command,
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=bounded_timeout,
+                check=False,
+            )
+        except Exception:
+            duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
+            with contextlib.suppress(Exception):
+                lifecycle_output.record(
+                    "history.cancel",
+                    level="debug",
+                    stage="history-cancel",
+                    outcome="failure",
+                    duration_ms=duration_ms,
+                )
+            return 0
+        duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
         if (
             result.returncode != 0
             or not result.stdout
             or len(result.stdout) > MAX_CONTROL
         ):
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
             return 0
-        parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        try:
+            parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        except Exception:
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
+            return 0
         if (
             not isinstance(parsed_reply, dict)
             or set(parsed_reply) != {"supported", "cancelled", "interrupted"}
@@ -1984,7 +2056,29 @@ def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
             or not 0 <= parsed_reply["cancelled"] <= 128
             or not 0 <= parsed_reply["interrupted"] <= 128
         ):
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
             return 0
+        if isinstance(status_out, dict):
+            status_out["supported"] = parsed_reply["supported"]
+            status_out["cancelled"] = parsed_reply["cancelled"]
+            status_out["interrupted"] = parsed_reply["interrupted"]
+        lifecycle_output.record(
+            "history.cancel",
+            level="debug",
+            stage="history-cancel",
+            outcome="success" if parsed_reply["supported"] else "unavailable",
+            duration_ms=duration_ms,
+            metrics={
+                "jobs_cancelled": parsed_reply["cancelled"],
+                "interrupted": parsed_reply["interrupted"],
+            },
+        )
         if not parsed_reply["supported"]:
             return 0
         return parsed_reply["cancelled"] + parsed_reply["interrupted"]
@@ -2006,7 +2100,9 @@ def confirm_guarded_owner(box, data, connection, expected, deadline):
         )
 
 
-def wait_history(box, data, connection, *, timeout=30, interval=0.2):
+def wait_history(
+    box, data, connection, *, timeout=30, interval=0.2, after_exit_cancel=False
+):
     """Boundedly wait for this private server's drains and job notices to settle.
 
     Native active sessions cover foreground drains, not background tools. The
@@ -2038,7 +2134,12 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         else:
             import live_history_sync
         live_history_sync.probe_activity_worker(
-            box, data, connection, timeout=timeout, interval=interval
+            box,
+            data,
+            connection,
+            timeout=timeout,
+            interval=interval,
+            **({"after_exit_cancel": True} if after_exit_cancel else {}),
         )
         return
 
@@ -2303,6 +2404,9 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         return value
 
     quiet = 0
+    last_static_sig = None
+    static_pairs = 0
+    static_since = None
     while True:
         active = request("/api/session/active")
         if active is None:
@@ -2355,6 +2459,35 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         quiet = quiet + 1 if not active and not jobs else 0
         if quiet == 2:
             return
+        if after_exit_cancel and (active or jobs):
+            sig = (
+                frozenset(active.keys()),
+                frozenset((job["id"], job["kind"], job["status"]) for job in jobs),
+            )
+            if sig == last_static_sig:
+                static_pairs += 1
+            else:
+                last_static_sig = sig
+                static_pairs = 1
+                static_since = last_complete
+            static_elapsed = last_complete - static_since
+            if (
+                not active
+                and job_pairs >= 10
+                and static_pairs >= 10
+                and static_elapsed >= 2.0
+            ) or (
+                active
+                and foreground_pairs >= 15
+                and static_pairs >= 15
+                and static_elapsed >= 3.0
+            ):
+                phase = "poll-delay"
+                fail("activity-timeout")
+        elif after_exit_cancel:
+            last_static_sig = None
+            static_pairs = 0
+            static_since = None
         phase = "poll-delay"
         time.sleep(min(interval, remaining()))
 
