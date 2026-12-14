@@ -4849,6 +4849,112 @@ def _db_hash_entry(
     }
 
 
+def _db_hashes_commitment(db_hashes, inventory_sids, ineligible):
+    """Cryptographically commit to all non-ineligible db_hashes entries."""
+    h = hashlib.sha256(b"oc-box-db-hashes-v1\0")
+    for sid in sorted(inventory_sids):
+        if sid in ineligible:
+            continue
+        entry = db_hashes.get(sid)
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"sha256", "ctx", "size"}
+            or not _valid_sha256(entry.get("sha256"))
+            or not _valid_sha256(entry.get("ctx"))
+            or type(entry.get("size")) is not int
+            or entry["size"] <= 0
+        ):
+            return None
+        h.update(sid.encode("utf-8"))
+        h.update(b"\0")
+        h.update(entry["sha256"].encode("ascii"))
+        h.update(b"\0")
+        h.update(entry["ctx"].encode("ascii"))
+        h.update(b"\0")
+        h.update(str(entry["size"]).encode("ascii"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _db_snapshot_stamp_context(
+    data,
+    disk_state_sha256,
+    schema_sha256,
+    inventory_sids_sha256,
+    ineligible_sorted,
+    db_hashes_sha256,
+):
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "v": 2,
+                "workspace_id": data.get("id"),
+                "project": data.get("project"),
+                "container_project": container_project(data),
+                "opencode_version": data.get("opencode_version"),
+                "disk_state_sha256": disk_state_sha256,
+                "schema_sha256": schema_sha256,
+                "inventory_sids_sha256": inventory_sids_sha256,
+                "ineligible": ineligible_sorted,
+                "db_hashes_sha256": db_hashes_sha256,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _inventory_sids_sha256(sids):
+    return hashlib.sha256(
+        json.dumps(sorted(sids), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _eligible_db_snapshot_stamp(data, state, inventory_sids):
+    """Return validated whole-DB disk-state stamp when safe to short-circuit a zero-write DB."""
+    if not inventory_sids or any(not valid_session_id(sid) for sid in inventory_sids):
+        return None
+    stamp = state.get("db_snapshot_stamp")
+    db_hashes = state.get("db_hashes")
+    if (
+        not isinstance(stamp, dict)
+        or set(stamp) != {"disk_state_sha256", "schema_sha256", "ctx", "ineligible"}
+        or not _valid_sha256(stamp.get("disk_state_sha256"))
+        or not _valid_sha256(stamp.get("schema_sha256"))
+        or not _valid_sha256(stamp.get("ctx"))
+        or not isinstance(stamp.get("ineligible"), list)
+        or not isinstance(db_hashes, dict)
+    ):
+        return None
+    inv_set = set(inventory_sids)
+    inelig = set()
+    for sid in stamp["ineligible"]:
+        if not valid_session_id(sid) or sid not in inv_set:
+            return None
+        inelig.add(sid)
+    inelig_sorted = sorted(inelig)
+    if stamp["ineligible"] != inelig_sorted:
+        return None
+    hashes_commit = _db_hashes_commitment(db_hashes, inventory_sids, inelig)
+    if hashes_commit is None:
+        return None
+    expected_ctx = _db_snapshot_stamp_context(
+        data,
+        stamp["disk_state_sha256"],
+        stamp["schema_sha256"],
+        _inventory_sids_sha256(inventory_sids),
+        inelig_sorted,
+        hashes_commit,
+    )
+    if stamp["ctx"] != expected_ctx:
+        return None
+    return {
+        "disk_state_sha256": stamp["disk_state_sha256"],
+        "schema_sha256": stamp["schema_sha256"],
+        "ineligible": frozenset(inelig),
+    }
+
+
 def _db_hash_candidate(state, ident, archives, inventory_by_sid):
     checkpoint = state.get("synced", {}).get(ident)
     host_id = state.get("host_sessions", {}).get(ident)
@@ -5545,7 +5651,10 @@ def _archive_host_session_direct(
     if target is not None:
         try:
             target_size = Path(target).stat().st_size
-            if target_size > direct_cap:
+            # Private archive JSON uses indent=2 (~1.3x compact wire JSON); allow
+            # up to 1.5x before pre-rejecting and let _encode_import_body enforce
+            # the exact compact direct_archive_limit() pre-mutation.
+            if target_size > int(direct_cap * 1.5):
                 return False
         except OSError:
             target_size = None
@@ -6497,6 +6606,18 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                             ),
                             None,
                         )
+            eligible_stamp = (
+                _eligible_db_snapshot_stamp(
+                    data, state, list(state.get("sessions", []))
+                )
+                if not audited and guarded_purge is None
+                else None
+            )
+            disk_state_hint = (
+                eligible_stamp["disk_state_sha256"]
+                if eligible_stamp is not None
+                else None
+            )
             db_phase = time.monotonic()
             if report is not None:
                 report.phase = "source export"
@@ -6506,11 +6627,42 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     isinstance(raw_snapshot, dict)
                     and raw_snapshot.get("ok") is True
                     and raw_snapshot.get("available") is True
+                    and raw_snapshot.get("disk_unchanged") is True
+                    and eligible_stamp is not None
+                    and raw_snapshot.get("disk_state_sha256")
+                    == eligible_stamp["disk_state_sha256"]
+                ):
+                    inelig = eligible_stamp["ineligible"]
+                    db_hashes_map = state.get("db_hashes") or {}
+                    rebuilt = {
+                        sid: db_hashes_map[sid]["sha256"]
+                        for sid in state.get("sessions", [])
+                        if sid not in inelig
+                        and isinstance(db_hashes_map.get(sid), dict)
+                        and _valid_sha256(db_hashes_map[sid].get("sha256"))
+                    }
+                    return (
+                        {
+                            "ok": True,
+                            "available": True,
+                            "schema_sha256": eligible_stamp["schema_sha256"],
+                            "hashes": rebuilt,
+                            "ineligible": inelig,
+                            "disk_state_sha256": eligible_stamp["disk_state_sha256"],
+                        },
+                        inelig,
+                        None,
+                    )
+                if (
+                    isinstance(raw_snapshot, dict)
+                    and raw_snapshot.get("ok") is True
+                    and raw_snapshot.get("available") is True
                     and _valid_sha256(raw_snapshot.get("schema_sha256"))
                     and isinstance(raw_snapshot.get("hashes"), dict)
                     and isinstance(raw_snapshot.get("ineligible"), list)
                 ):
                     inelig = frozenset(raw_snapshot["ineligible"])
+                    disk_sha = raw_snapshot.get("disk_state_sha256")
                     return (
                         {
                             "ok": True,
@@ -6518,6 +6670,11 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                             "schema_sha256": raw_snapshot["schema_sha256"],
                             "hashes": raw_snapshot["hashes"],
                             "ineligible": inelig,
+                            **(
+                                {"disk_state_sha256": disk_sha}
+                                if _valid_sha256(disk_sha)
+                                else {}
+                            ),
                         },
                         inelig,
                         None,
@@ -6543,6 +6700,26 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     from . import live_history_sync
                 else:
                     import live_history_sync
+
+                def _invoke_db_hashes(target_worker, *, timeout):
+                    if (
+                        disk_state_hint is not None
+                        and isinstance(
+                            target_worker, live_history_sync.LiveExportWorker
+                        )
+                        and getattr(
+                            getattr(target_worker, "db_session_hashes", None),
+                            "__func__",
+                            None,
+                        )
+                        is live_history_sync.LiveExportWorker.db_session_hashes
+                    ):
+                        return target_worker.db_session_hashes(
+                            timeout=timeout,
+                            if_unchanged_disk_state=disk_state_hint,
+                        )
+                    return target_worker.db_session_hashes(timeout=timeout)
+
                 if worker is None:
                     reader = history_reader.current()
                     if not _recovery_reader_eligible(
@@ -6585,7 +6762,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         )
                         if left <= 0:
                             raise history_recovery.RecoveryError("deadline")
-                        result = reader_worker.db_session_hashes(timeout=left)
+                        result = _invoke_db_hashes(reader_worker, timeout=left)
                         if float(reader.remaining()) <= 0:
                             raise history_recovery.RecoveryError("deadline")
                         return result
@@ -6629,7 +6806,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     if rem <= 0:
                         raise history_recovery.RecoveryError("deadline")
                     try:
-                        raw_snapshot = worker.db_session_hashes(timeout=min(60.0, rem))
+                        raw_snapshot = _invoke_db_hashes(worker, timeout=min(60.0, rem))
                     except live_history_sync.LiveWorkerError as exc:
                         if (
                             not exc.history_source_cleanup_failed
@@ -6656,7 +6833,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     return raw_snapshot
                 for attempt in range(2):
                     try:
-                        raw_snapshot = worker.db_session_hashes(timeout=60.0)
+                        raw_snapshot = _invoke_db_hashes(worker, timeout=60.0)
                     except live_history_sync.LiveWorkerError as exc:
                         text = (
                             opencode_v2_io.HISTORY_TRANSPORT
@@ -7167,6 +7344,17 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                 )
             elif isinstance(state.get("db_hashes"), dict):
                 state["db_hashes"].pop(ident, None)
+            if (
+                audited
+                or guarded_purge is not None
+                or db_snapshot is None
+                or (
+                    isinstance(state.get("db_snapshot_stamp"), dict)
+                    and state["db_snapshot_stamp"].get("disk_state_sha256")
+                    != db_snapshot.get("disk_state_sha256")
+                )
+            ):
+                state.pop("db_snapshot_stamp", None)
             with history_recovery.admit() if audited else contextlib.nullcontext():
                 atomic_json(session_file(path), state)
             digests_seeded = False
@@ -7174,6 +7362,62 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                 guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["updated"] += 1
             destination_seconds += time.monotonic() - phase
+        if (
+            not audited
+            and guarded_purge is None
+            and not pending
+            and db_snapshot is not None
+            and _valid_sha256(db_snapshot.get("disk_state_sha256"))
+            and state.get("sessions")
+        ):
+            cur_sids = list(state.get("sessions", []))
+            db_h_map = state.get("db_hashes")
+            stamp_inelig = sorted(
+                (
+                    db_ineligible
+                    | {
+                        sid
+                        for sid in cur_sids
+                        if not isinstance(db_h_map, dict)
+                        or not isinstance(db_h_map.get(sid), dict)
+                        or set(db_h_map[sid]) != {"sha256", "ctx", "size"}
+                        or not _valid_sha256(db_h_map[sid].get("sha256"))
+                        or not _valid_sha256(db_h_map[sid].get("ctx"))
+                        or type(db_h_map[sid].get("size")) is not int
+                        or db_h_map[sid]["size"] <= 0
+                    }
+                )
+                & set(cur_sids)
+            )
+            hashes_commit = (
+                _db_hashes_commitment(db_h_map, cur_sids, set(stamp_inelig))
+                if isinstance(db_h_map, dict)
+                else None
+            )
+            if hashes_commit is not None:
+                new_stamp = {
+                    "disk_state_sha256": db_snapshot["disk_state_sha256"],
+                    "schema_sha256": db_snapshot["schema_sha256"],
+                    "ctx": _db_snapshot_stamp_context(
+                        data,
+                        db_snapshot["disk_state_sha256"],
+                        db_snapshot["schema_sha256"],
+                        _inventory_sids_sha256(cur_sids),
+                        stamp_inelig,
+                        hashes_commit,
+                    ),
+                    "ineligible": stamp_inelig,
+                }
+                if state.get("db_snapshot_stamp") != new_stamp:
+                    state["db_snapshot_stamp"] = new_stamp
+                    digests_seeded = True
+            elif "db_snapshot_stamp" in state:
+                state.pop("db_snapshot_stamp", None)
+                digests_seeded = True
+        elif "db_snapshot_stamp" in state:
+            state.pop("db_snapshot_stamp", None)
+            if not audited and guarded_purge is None:
+                digests_seeded = True
         if digests_seeded and not audited and guarded_purge is None:
             with (
                 history_recovery.admit()

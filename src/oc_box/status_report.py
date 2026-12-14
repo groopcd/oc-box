@@ -1,5 +1,6 @@
 """Read-only host-side resource reporting for oc-box workspaces."""
 
+import contextlib
 from datetime import datetime, timezone
 import json
 import math
@@ -277,6 +278,10 @@ def collect_workspace(
         "host_archive_id": state.get("host_sessions", {}).get(state.get("last")),
         "notes": notes,
     }
+    if not report["standalone"] and include_storage and scan_storage:
+        hist_archives = inspect_history_archives(Path(path).parent)
+        if hist_archives is not None:
+            report["history_archives"] = hist_archives
     project = Path(data["project"])
     if report["restore_incomplete"]:
         notes.append(
@@ -1000,6 +1005,166 @@ def format_db_bloat_lines(report):
     return lines
 
 
+_HISTORY_ARCHIVE_KEYS = (
+    "archive_count",
+    "total_bytes",
+    "largest_bytes",
+    "large_count",
+)
+_HISTORY_ARCHIVE_KEY_SET = frozenset(_HISTORY_ARCHIVE_KEYS)
+_HISTORY_ARCHIVE_LARGE_BYTES = 64 * 1024 * 1024
+_HISTORY_ARCHIVE_NOTABLE_TOTAL_BYTES = 1024 * 1024 * 1024
+_HISTORY_ARCHIVE_MAX_FILES = 50000
+
+
+def _validate_history_archives_report(data):
+    if type(data) is not dict or set(data) != _HISTORY_ARCHIVE_KEY_SET:
+        return None
+    validated = {}
+    for key in _HISTORY_ARCHIVE_KEYS:
+        value = data[key]
+        if type(value) is not int or value < 0 or value > _MAX_DB_BLOAT_INT:
+            return None
+        validated[key] = value
+    count = validated["archive_count"]
+    total = validated["total_bytes"]
+    largest = validated["largest_bytes"]
+    large = validated["large_count"]
+    if count < 1:
+        return None
+    if large > count or largest > total:
+        return None
+    if (large > 0) != (largest >= _HISTORY_ARCHIVE_LARGE_BYTES):
+        return None
+    if total < large * _HISTORY_ARCHIVE_LARGE_BYTES:
+        return None
+    if total > largest * count:
+        return None
+    return validated
+
+
+def _open_dir_no_follow(abs_dir):
+    if (
+        not isinstance(abs_dir, str)
+        or not abs_dir.startswith("/")
+        or abs_dir.startswith("//")
+        or "\x00" in abs_dir
+        or os.path.normpath(abs_dir) != abs_dir
+        or abs_dir == "/"
+    ):
+        return None
+    parts = [seg for seg in abs_dir.split("/") if seg]
+    if not parts or any(seg in (".", "..") for seg in parts):
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    cur_fd = os.open("/", flags)
+    try:
+        for seg in parts:
+            nxt = os.open(seg, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(cur_fd)
+        return None
+
+
+def inspect_history_archives(workspace_dir):
+    """Read-only, bounded size summary of private workspace history/*.json archives."""
+    try:
+        raw_ws = os.fspath(workspace_dir)
+    except TypeError:
+        return None
+    if (
+        not isinstance(raw_ws, str)
+        or not raw_ws
+        or "\x00" in raw_ws
+        or raw_ws.startswith("//")
+    ):
+        return None
+    abs_history = os.path.normpath(os.path.join(os.path.abspath(raw_ws), "history"))
+    uid = os.geteuid()
+    dir_fd = None
+    try:
+        dir_fd = _open_dir_no_follow(abs_history)
+        if dir_fd is None:
+            return None
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid:
+            return None
+        archive_count = 0
+        total_bytes = 0
+        largest_bytes = 0
+        large_count = 0
+        with os.scandir(dir_fd) as entries:
+            for idx, entry in enumerate(entries, 1):
+                if idx > _HISTORY_ARCHIVE_MAX_FILES:
+                    # Fail closed rather than reporting silently truncated totals.
+                    return None
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != uid
+                    or st.st_nlink != 1
+                    or st.st_size < 0
+                ):
+                    continue
+                size = int(st.st_size)
+                archive_count += 1
+                total_bytes += size
+                if size > largest_bytes:
+                    largest_bytes = size
+                if size >= _HISTORY_ARCHIVE_LARGE_BYTES:
+                    large_count += 1
+        if archive_count == 0:
+            return None
+        return _validate_history_archives_report(
+            {
+                "archive_count": archive_count,
+                "total_bytes": total_bytes,
+                "largest_bytes": largest_bytes,
+                "large_count": large_count,
+            }
+        )
+    except (OSError, ValueError):
+        return None
+    finally:
+        if dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+
+def format_history_archive_lines(report):
+    """Format privacy-safe size hygiene guidance when archives are notably large."""
+    validated = _validate_history_archives_report(report)
+    if validated is None:
+        return []
+    count = validated["archive_count"]
+    total = validated["total_bytes"]
+    largest = validated["largest_bytes"]
+    large = validated["large_count"]
+    if (
+        largest < _HISTORY_ARCHIVE_LARGE_BYTES
+        and total < _HISTORY_ARCHIVE_NOTABLE_TOTAL_BYTES
+    ):
+        return []
+    file_label = "file" if count == 1 else "files"
+    summary = f"History archives: {count} {file_label} ({byte_size(total)} total)"
+    if large > 0:
+        sess_label = "session" if large == 1 else "sessions"
+        summary += (
+            f"; {large} large {sess_label} >= 64 MiB (largest {byte_size(largest)} — "
+            "large single sessions slow exit sync; starting fresh sessions keeps exits fast)"
+        )
+    return [summary]
+
+
 def print_table(headers, rows):
     values = [headers, *rows]
     widths = [max(len(row[column]) for row in values) for column in range(len(headers))]
@@ -1148,6 +1313,8 @@ def print_report(report):
         if item["health"]:
             print(f"  Health: {item['health']}")
         for line in format_db_bloat_lines(item.get("db_bloat")):
+            print("  " + line)
+        for line in format_history_archive_lines(item.get("history_archives")):
             print("  " + line)
         for note in item["notes"]:
             print("  Note: " + note)

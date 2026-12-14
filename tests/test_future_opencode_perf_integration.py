@@ -1329,6 +1329,305 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                 history_recovery.FENCE.reset(t_fence)
                 workspace_service.CONNECTION.reset(t_live)
 
+    def test_db_session_hashes_whole_db_disk_state_short_circuit_and_write_invalidation(
+        self,
+    ):
+        import sqlite3
+        from oc_box import live_history_sync
+
+        ns = {}
+        exec(compile(live_history_sync.WORKER_SCRIPT, "<worker>", "exec"), ns)
+        fn = ns["_db_session_hashes"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "disk-fp.db"
+            con = sqlite3.connect(str(db))
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(
+                """
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, data TEXT);
+                CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message (session_id, seq);
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT);
+                CREATE INDEX session_part_session_message_idx ON session_part (session_id, message_id, ordinal);
+                """
+            )
+            con.execute("INSERT INTO session_v2 VALUES ('ses_fp_001', '/proj', 'A')")
+            con.execute(
+                "INSERT INTO session_message VALUES ('m1', 'ses_fp_001', 0, 'hello')"
+            )
+            con.execute(
+                "INSERT INTO session_part VALUES ('m1', 'ses_fp_001', 0, 'part')"
+            )
+            con.commit()
+            try:
+                # 1. Full scan emits valid 64-hex disk_state_sha256.
+                full = fn(str(db), time.monotonic() + 20.0, directory="/proj")
+                self.assertTrue(full["available"])
+                disk_sha = full.get("disk_state_sha256")
+                self.assertIsInstance(disk_sha, str)
+                self.assertEqual(len(disk_sha), 64)
+
+                # 2. Zero writes -> passing if_unchanged_disk_state short-circuits cleanly!
+                short = fn(
+                    str(db),
+                    time.monotonic() + 20.0,
+                    directory="/proj",
+                    if_unchanged_disk_state=disk_sha,
+                )
+                self.assertEqual(
+                    short,
+                    {
+                        "ok": True,
+                        "available": True,
+                        "disk_unchanged": True,
+                        "disk_state_sha256": disk_sha,
+                    },
+                )
+
+                # 3. Single byte write to SQLite MUST invalidate disk_state_sha256 and force full re-hash!
+                con.execute(
+                    "UPDATE session_part SET data = 'part2' WHERE message_id = 'm1'"
+                )
+                con.commit()
+                after = fn(
+                    str(db),
+                    time.monotonic() + 20.0,
+                    directory="/proj",
+                    if_unchanged_disk_state=disk_sha,
+                )
+                self.assertTrue(after["available"])
+                self.assertNotIn("disk_unchanged", after)
+                self.assertNotEqual(after["disk_state_sha256"], disk_sha)
+                self.assertNotEqual(
+                    after["hashes"]["ses_fp_001"], full["hashes"]["ses_fp_001"]
+                )
+
+                # 4. Presence of on-disk blobs/ directory disables disk_state_sha256 short-circuit!
+                (Path(tmp) / "blobs").mkdir()
+                with_blobs = fn(
+                    str(db),
+                    time.monotonic() + 20.0,
+                    directory="/proj",
+                    if_unchanged_disk_state=after["disk_state_sha256"],
+                )
+                self.assertTrue(with_blobs["available"])
+                self.assertNotIn("disk_unchanged", with_blobs)
+                self.assertNotIn("disk_state_sha256", with_blobs)
+            finally:
+                con.close()
+
+    def test_direct_archive_allows_indent2_target_up_to_1_5x_direct_cap_and_retained_job_not_forced(
+        self,
+    ):
+        from oc_box import host_archive_service, live_history_sync
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            (ws_dir / "history").mkdir(parents=True)
+            (ws_dir / "controller").mkdir(parents=True)
+            ws_path = ws_dir / "workspace.json"
+            ws_path.write_text("{}")
+            data = {
+                "id": "a" * 32,
+                "project": "/proj",
+                "home": "/home/test",
+                "container": "b" * 64,
+                "opencode_version": "2.5.1",
+            }
+            aid = box.archive_id("a" * 32, "ses_big_indent", "ses_")
+            archived = {
+                "info": {
+                    "id": aid,
+                    "title": "Big",
+                    "location": {"directory": str(ws_dir / "controller")},
+                    "time": {"created": 1, "updated": 2, "idle": 2},
+                },
+                "messages": [],
+            }
+            target = ws_dir / "history" / (aid + ".json")
+            target.write_bytes(b" " * (120 * 1024))
+            called = []
+
+            def fake_direct(*args, **kwargs):
+                called.append(True)
+                return archived
+
+            fake_direct.__module__ = host_archive_service.__name__
+            with (
+                patch.object(box, "state_root", return_value=root),
+                patch.object(box, "host_command", return_value=["/usr/bin/true"]),
+                patch.object(box, "private_host_env", return_value={"HOME": str(root)}),
+                patch.object(
+                    host_archive_service,
+                    "direct_archive_limit",
+                    return_value=100 * 1024,
+                ),
+                patch.object(
+                    host_archive_service, "archive_session_direct", fake_direct
+                ),
+            ):
+                ok = box._archive_host_session_direct(
+                    ws_path, data, archived, replace=False, target=target
+                )
+            self.assertTrue(ok)
+            self.assertEqual(called, [True])
+
+            target.write_bytes(b" " * (160 * 1024))
+            called.clear()
+            with (
+                patch.object(box, "state_root", return_value=root),
+                patch.object(box, "host_command", return_value=["/usr/bin/true"]),
+                patch.object(box, "private_host_env", return_value={"HOME": str(root)}),
+                patch.object(
+                    host_archive_service,
+                    "direct_archive_limit",
+                    return_value=100 * 1024,
+                ),
+                patch.object(
+                    host_archive_service, "archive_session_direct", fake_direct
+                ),
+            ):
+                ok2 = box._archive_host_session_direct(
+                    ws_path, data, archived, replace=False, target=target
+                )
+            self.assertFalse(ok2)
+            self.assertEqual(called, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "ws"
+            ws_dir.mkdir()
+            ws_path = ws_dir / "workspace.json"
+            ws_path.write_text("{}")
+            data = {
+                "id": "a" * 32,
+                "project": "/proj",
+                "home": "/home/test",
+                "container": "b" * 64,
+                "opencode_version": "2.5.1",
+            }
+            box.atomic_json(
+                box.session_file(ws_path),
+                {
+                    "sessions": ["ses_retained_parent"],
+                    "synced": {"ses_retained_parent": "1" * 64},
+                    "host_sessions": {"ses_retained_parent": "ses_h1"},
+                },
+            )
+
+            class _StubWorker:
+                def start(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                def activity(self, *, timeout=10.0):
+                    return {
+                        "active": {"data": {}},
+                        "jobs": {
+                            "data": [
+                                {
+                                    "id": "job_stale_1",
+                                    "sessionID": "ses_retained_parent",
+                                    "kind": "subagent",
+                                    "status": "running",
+                                }
+                            ]
+                        },
+                    }
+
+                def sessions(self, *, timeout=15.0):
+                    return [
+                        {"id": "ses_retained_parent", "time": {"updated": 100}},
+                        {"id": "ses_candidate_other", "time": {"updated": 200}},
+                    ]
+
+                def export_checked(
+                    self, sid, *, wire=False, if_not_match=None, timeout=30.0
+                ):
+                    return None, "2" * 64, True, False
+
+            box.atomic_json(
+                box.session_file(ws_path),
+                {
+                    "sessions": ["ses_retained_parent", "ses_candidate_other"],
+                    "synced": {
+                        "ses_retained_parent": "1" * 64,
+                        "ses_candidate_other": "2" * 64,
+                    },
+                    "host_sessions": {
+                        "ses_retained_parent": "ses_h1",
+                        "ses_candidate_other": "ses_h2",
+                    },
+                },
+            )
+            sync = live_history_sync.LiveBackgroundSync(
+                box,
+                ws_path,
+                data,
+                {
+                    "url": "http://127.0.0.1:41234",
+                    "password": "pw",
+                    "workspace": "a" * 32,
+                },
+                cooldown_polls=1,
+                worker_factory=lambda _ev: _StubWorker(),
+            )
+            # Candidate ses_candidate_other executes inner busy_now check; static
+            # retained-job parent MUST still stay absent from touched_sessions()!
+            with patch.object(box, "_eligible_export_digest", return_value="2" * 64):
+                sync._cycle()
+            self.assertNotIn("ses_retained_parent", sync.touched_sessions())
+
+        # 3. Finding #2 regression: _eligible_db_snapshot_stamp cryptographically binds
+        #    disk_state_sha256, ineligible, and full db_hashes entries (rejecting tampering
+        #    or partial migration).
+        sids = ["ses_stamp_a", "ses_stamp_b"]
+        db_hashes = {
+            "ses_stamp_a": {"sha256": "a" * 64, "ctx": "b" * 64, "size": 123},
+        }
+        inelig = ["ses_stamp_b"]
+        disk_sha = "d" * 64
+        schema_sha = "e" * 64
+        commit = box._db_hashes_commitment(db_hashes, sids, set(inelig))
+        self.assertIsNotNone(commit)
+        valid_stamp = {
+            "disk_state_sha256": disk_sha,
+            "schema_sha256": schema_sha,
+            "ctx": box._db_snapshot_stamp_context(
+                data,
+                disk_sha,
+                schema_sha,
+                box._inventory_sids_sha256(sids),
+                inelig,
+                commit,
+            ),
+            "ineligible": inelig,
+        }
+        good_state = {"db_hashes": db_hashes, "db_snapshot_stamp": valid_stamp}
+        self.assertIsNotNone(box._eligible_db_snapshot_stamp(data, good_state, sids))
+        # Tampering with db_hashes[sid]["sha256"], disk_state_sha256, or partial entry rejects!
+        tampered_h = {
+            "db_hashes": {
+                "ses_stamp_a": {"sha256": "f" * 64, "ctx": "b" * 64, "size": 123}
+            },
+            "db_snapshot_stamp": valid_stamp,
+        }
+        self.assertIsNone(box._eligible_db_snapshot_stamp(data, tampered_h, sids))
+        partial_h = {
+            "db_hashes": {"ses_stamp_a": {"sha256": "a" * 64}},
+            "db_snapshot_stamp": valid_stamp,
+        }
+        self.assertIsNone(box._eligible_db_snapshot_stamp(data, partial_h, sids))
+        tampered_disk = {
+            "db_hashes": db_hashes,
+            "db_snapshot_stamp": {**valid_stamp, "disk_state_sha256": "9" * 64},
+        }
+        self.assertIsNone(box._eligible_db_snapshot_stamp(data, tampered_disk, sids))
+        self.assertIsNone(box._eligible_db_snapshot_stamp(data, good_state, [123]))
+
 
 if __name__ == "__main__":
     unittest.main()

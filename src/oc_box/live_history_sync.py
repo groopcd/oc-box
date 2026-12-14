@@ -438,9 +438,18 @@ def _checked_export(
     return json.dumps(exported, separators=(",", ":")).encode("utf-8"), export_sha256, bool(omitted)
 
 
-def _db_session_hashes(db_path, deadline, directory=None):
+def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_state=None):
     def _unavail(reason):
         return {"ok": True, "available": False, "reason": reason}
+
+    if (
+        if_unchanged_disk_state is not None
+        and (
+            not isinstance(if_unchanged_disk_state, str)
+            or re.fullmatch(r"[0-9a-f]{64}", if_unchanged_disk_state) is None
+        )
+    ):
+        return _unavail("data-invalid")
 
     if (
         not isinstance(db_path, str)
@@ -542,22 +551,26 @@ def _db_session_hashes(db_path, deadline, directory=None):
                     pass
 
     def _read_shm_header(shm_path, shm_stat):
-        if not shm_stat[0] or shm_stat[6] < 32:
+        if not shm_stat[0] or shm_stat[6] == 0:
             return b"", None
+        if shm_stat[6] < 96:
+            return None, "io-error"
         sfd = None
         try:
             sfd = os.open(shm_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             if _stat_tuple(os.fstat(sfd))[:7] != shm_stat[:7]:
                 return None, "changed"
-            hdr = os.pread(sfd, 32, 0)
-            if len(hdr) != 32:
+            hdr = os.pread(sfd, 96, 0)
+            if len(hdr) != 96:
                 return None, "io-error"
-            hdr2 = os.pread(sfd, 32, 0)
+            hdr2 = os.pread(sfd, 96, 0)
             if hdr2 != hdr:
+                return None, "changed"
+            if hdr[:48] != hdr[48:96]:
                 return None, "changed"
             if _stat_tuple(os.fstat(sfd))[:7] != shm_stat[:7]:
                 return None, "changed"
-            return hdr, None
+            return hdr[:48], None
         except OSError:
             return None, "io-error"
         finally:
@@ -595,7 +608,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
         # Opening or querying a WAL DB read-only can bump st_ctime_ns on -wal and
         # st_mtime_ns/st_ctime_ns on -shm when SQLite updates a reader's read-mark
         # slot. Require exact equality on db_path (all 9 fields), change counter,
-        # WAL header, 32-byte -shm WAL-index header (iVersion..nPage), -journal
+        # WAL header, 48-byte -shm WAL-index header (copy 1 == copy 2), -journal
         # absence, -wal[:8] (including size and mtime_ns), and -shm[:7]
         # (identity/mode/size).
         if (
@@ -636,6 +649,58 @@ def _db_session_hashes(db_path, deadline, directory=None):
             return _unavail(err)
         if pre_state[0] != pre_db:
             return _unavail("pre-mid-mismatch")
+
+        def _disk_state_digest(state_tuple, blobs_present):
+            if blobs_present:
+                return None
+            db_s, wal_s, shm_s, _jrn_s, chg_b, wal_h, shm_h = state_tuple
+            # Bind exact stable disk identity + change counters + WAL/SHM headers.
+            # Exclude shm mtime_ns/ctime_ns and wal ctime_ns (read-only WAL opens
+            # update reader read-mark slots without mutating DB content).
+            fp = hashlib.sha256(b"oc-box-db-disk-v1\0")
+            fp.update(db_path.encode("utf-8"))
+            fp.update(b"\0")
+            fp.update((directory or "").encode("utf-8"))
+            fp.update(b"\0")
+            fp.update(repr(db_s).encode("ascii"))
+            fp.update(b"\0")
+            fp.update(repr(wal_s[:8] if wal_s[0] else (False,)).encode("ascii"))
+            fp.update(b"\0")
+            fp.update(repr(shm_s[:7] if shm_s[0] else (False,)).encode("ascii"))
+            fp.update(b"\0")
+            fp.update(repr(chg_b).encode("ascii"))
+            fp.update(b"\0")
+            fp.update(repr(wal_h).encode("ascii"))
+            fp.update(b"\0")
+            fp.update(repr(shm_h).encode("ascii"))
+            return fp.hexdigest()
+
+        blobs_dir_pre = os.path.join(os.path.dirname(db_path), "blobs")
+        blobs_pre_exists = os.path.lexists(blobs_dir_pre)
+        pre_disk_sha = _disk_state_digest(pre_state, blobs_pre_exists)
+        if (
+            if_unchanged_disk_state is not None
+            and pre_disk_sha is not None
+            and pre_disk_sha == if_unchanged_disk_state
+        ):
+            recheck_state, err = _capture_disk_state(
+                fd, change_reason="mid-post-mismatch"
+            )
+            if err is not None:
+                return _unavail(err)
+            blobs_recheck = os.path.lexists(blobs_dir_pre)
+            if (
+                not blobs_recheck
+                and _pre_mid_compatible(pre_state, recheck_state)
+                and recheck_state[6] == pre_state[6]
+                and _disk_state_digest(recheck_state, False) == pre_disk_sha
+            ):
+                return {
+                    "ok": True,
+                    "available": True,
+                    "disk_unchanged": True,
+                    "disk_state_sha256": pre_disk_sha,
+                }
 
         busy_ms = min(
             5000, max(100, int(max(0.0, scan_deadline - time.monotonic()) * 1000))
@@ -1750,6 +1815,14 @@ def _db_session_hashes(db_path, deadline, directory=None):
             return _unavail(err)
         if not _pre_mid_compatible(mid_state, post_state) or post_state[6] != mid_state[6]:
             return _unavail("mid-post-mismatch")
+        blobs_post_exists = os.path.lexists(blobs_dir_pre)
+        post_disk_sha = (
+            _disk_state_digest(post_state, blobs_post_exists)
+            if not blobs_pre_exists and not blobs_post_exists
+            else None
+        )
+        if post_disk_sha != pre_disk_sha:
+            post_disk_sha = None
 
         hashes = {}
         for sid, s_digest in session_rows.items():
@@ -1798,7 +1871,7 @@ def _db_session_hashes(db_path, deadline, directory=None):
                     final.update(digest)
             hashes[sid] = final.hexdigest()
 
-        return {
+        out = {
             "ok": True,
             "available": True,
             "schema_sha256": schema_sha256,
@@ -1809,6 +1882,9 @@ def _db_session_hashes(db_path, deadline, directory=None):
                 else sorted(ineligible)
             ),
         }
+        if post_disk_sha is not None:
+            out["disk_state_sha256"] = post_disk_sha
+        return out
     except sqlite3.Error:
         if deadline_hit or (scan_deadline is not None and time.monotonic() > scan_deadline):
             return _unavail("deadline")
@@ -2247,6 +2323,7 @@ def main():
                     allowed.add("status")
                 if action == "db_session_hashes":
                     allowed.add("directory")
+                    allowed.add("if_unchanged_disk_state")
                 if not set(msg) <= allowed:
                     raise FixedError(WORKER)
                 req_timeout = msg.get("timeout", MAX_ACTION)
@@ -2286,7 +2363,18 @@ def main():
                             raise FixedError(WORKER)
                     else:
                         req_dir = directory
-                    val = _db_session_hashes(db_path, act_deadline, directory=req_dir)
+                    req_disk_sha = msg.get("if_unchanged_disk_state")
+                    if req_disk_sha is not None and (
+                        not isinstance(req_disk_sha, str)
+                        or re.fullmatch(r"[0-9a-f]{64}", req_disk_sha) is None
+                    ):
+                        raise FixedError(WORKER)
+                    val = _db_session_hashes(
+                        db_path,
+                        act_deadline,
+                        directory=req_dir,
+                        if_unchanged_disk_state=req_disk_sha,
+                    )
                     body = json.dumps(val, separators=(",", ":")).encode("utf-8")
                     header = {"id": seq, "size": len(body)}
                 elif action == "sessions":
@@ -2909,6 +2997,7 @@ class LiveExportWorker:
         if_not_match=None,
         directory=_UNSET,
         timeout=None,
+        if_unchanged_disk_state=None,
     ):
         """Send one framed action and return a ``CompletedProcess``-compatible result.
 
@@ -2943,6 +3032,13 @@ class LiveExportWorker:
                 raise LiveWorkerError("binding")
             if directory is not None:
                 _validate_directory(directory)
+        if if_unchanged_disk_state is not None:
+            if (
+                action != "db_session_hashes"
+                or not isinstance(if_unchanged_disk_state, str)
+                or _SHA256_HEX_RE.fullmatch(if_unchanged_disk_state) is None
+            ):
+                raise LiveWorkerError("binding")
         if type(wire) is not bool:
             raise LiveWorkerError("binding")
 
@@ -2973,6 +3069,8 @@ class LiveExportWorker:
             packet["if_not_match"] = if_not_match
         if directory is not _UNSET:
             packet["directory"] = directory
+        if if_unchanged_disk_state is not None:
+            packet["if_unchanged_disk_state"] = if_unchanged_disk_state
         payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
         if len(payload) > MAX_CONTROL:
             self._failed = True
@@ -3197,9 +3295,16 @@ class LiveExportWorker:
             raise LiveWorkerError("protocol")
         return data
 
-    def db_session_hashes(self, timeout=60.0, *, directory=_UNSET):
+    def db_session_hashes(
+        self, timeout=60.0, *, directory=_UNSET, if_unchanged_disk_state=None
+    ):
         """Compute read-only cryptographic per-session SQLite row hashes."""
-        result = self.run("db_session_hashes", timeout=timeout, directory=directory)
+        result = self.run(
+            "db_session_hashes",
+            timeout=timeout,
+            directory=directory,
+            if_unchanged_disk_state=if_unchanged_disk_state,
+        )
         if result.returncode != 0:
             self._raise_for_completed(result)
         try:
@@ -3224,12 +3329,41 @@ class LiveExportWorker:
                 self._failed = True
                 raise LiveWorkerError("protocol")
             return {"ok": True, "available": False, "reason": reason}
+        if data.get("disk_unchanged") is True:
+            disk_sha = data.get("disk_state_sha256")
+            if (
+                set(data) != {"ok", "available", "disk_unchanged", "disk_state_sha256"}
+                or if_unchanged_disk_state is None
+                or not isinstance(disk_sha, str)
+                or disk_sha != if_unchanged_disk_state
+                or _SHA256_HEX_RE.fullmatch(disk_sha) is None
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            return data
+        allowed_keys = {
+            "ok",
+            "available",
+            "schema_sha256",
+            "hashes",
+            "ineligible",
+            "disk_state_sha256",
+        }
+        required_keys = {"ok", "available", "schema_sha256", "hashes", "ineligible"}
+        disk_sha = data.get("disk_state_sha256")
         if (
-            set(data) != {"ok", "available", "schema_sha256", "hashes", "ineligible"}
+            not (required_keys <= set(data) <= allowed_keys)
             or not isinstance(data["schema_sha256"], str)
             or _SHA256_HEX_RE.fullmatch(data["schema_sha256"]) is None
             or not isinstance(data["hashes"], dict)
             or not isinstance(data["ineligible"], list)
+            or (
+                "disk_state_sha256" in data
+                and (
+                    not isinstance(disk_sha, str)
+                    or _SHA256_HEX_RE.fullmatch(disk_sha) is None
+                )
+            )
         ):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -3687,6 +3821,7 @@ class LiveBackgroundSync:
         self._stopped = False
 
         self._seen = {}  # sid -> (updated_ts, consecutive_count)
+        self._busy_updated = {}  # sid -> last observed updated_ts while excluded
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
         self._db_seed_attempted = False
         self._failed_watermarks = {}  # sid -> (updated_ts, fail_count, retry_after)
@@ -4217,9 +4352,10 @@ class LiveBackgroundSync:
         worker = self._ensure_worker()
         active, jobs = self._poll_activity(worker)
         sessions = worker.sessions(timeout=15.0)
+        active_excluded = busy_session_trees(sessions, active, [])
         excluded = busy_session_trees(sessions, active, jobs)
-        if excluded:
-            self._mark_touched(*excluded)
+        if active_excluded:
+            self._mark_touched(*active_excluded)
         present = set()
         busy_sids = set()
         synced_sids = set()
@@ -4258,12 +4394,22 @@ class LiveBackgroundSync:
             current_digest = synced_map.get(sid)
             if sid in excluded:
                 busy_sids.add(sid)
-                self._seen.pop(sid, None)
+                prev_seen = self._seen.pop(sid, None)
+                prev_busy = self._busy_updated.get(sid)
+                if prev_seen is not None and prev_busy is None:
+                    prev_busy = prev_seen[0]
+                self._busy_updated[sid] = updated
                 self._clean_watermarks.pop(sid, None)
                 self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
-                self._mark_touched(sid)
+                if (
+                    sid in active_excluded
+                    or current_digest is None
+                    or (prev_busy is not None and prev_busy != updated)
+                ):
+                    self._mark_touched(sid)
                 continue
+            self._busy_updated.pop(sid, None)
             if type(updated) not in (int, float):
                 self._seen.pop(sid, None)
                 if current_digest is not None and sid not in self._dirty_sids:
@@ -4328,6 +4474,9 @@ class LiveBackgroundSync:
         for stale in list(self._dirty_sids):
             if stale not in present:
                 self._dirty_sids.discard(stale)
+        for stale in list(self._busy_updated):
+            if stale not in present:
+                self._busy_updated.pop(stale, None)
 
         if self._initial_present is None:
             self._initial_present = set(present)
@@ -4389,9 +4538,11 @@ class LiveBackgroundSync:
             active_now, jobs_now = self._poll_activity(worker)
             if active_now:
                 write_budget = min(write_budget, 1)
+            active_now_excluded = busy_session_trees(sessions, active_now, [])
             busy_now = busy_session_trees(sessions, active_now, jobs_now)
-            if busy_now:
-                self._mark_touched(*busy_now)
+            newly_busy = active_now_excluded | (busy_now - excluded)
+            if newly_busy:
+                self._mark_touched(*newly_busy)
             if sid in busy_now:
                 with self._lock:
                     self._skipped_busy += 1
@@ -4584,7 +4735,9 @@ class LiveBackgroundSync:
                     target_size = target.stat().st_size
                 except OSError:
                     target_size = None
-                use_cli_fallback = target_size is not None and target_size > direct_cap
+                use_cli_fallback = target_size is not None and target_size > int(
+                    direct_cap * 1.5
+                )
                 direct_fn = host_archive_service.archive_session_direct
                 use_dict_fastpath = (
                     not use_cli_fallback
@@ -4773,6 +4926,7 @@ class LiveBackgroundSync:
                     latest_state["export_digests"].pop(sid, None)
                 if isinstance(latest_state.get("db_hashes"), dict):
                     latest_state["db_hashes"].pop(sid, None)
+                latest_state.pop("db_snapshot_stamp", None)
                 try:
                     self._box.atomic_json(
                         self._box.session_file(self._path), latest_state
