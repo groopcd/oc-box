@@ -128,3 +128,37 @@ test("createLiveTranscriptView accepts unclipped >4 KiB assistant messages and k
   assert.equal(articles[1].findAll(n => n.localName === "li").length, 320);
   assert.equal(articles[1].findAll(n => n.className.includes("transcript-clipped")).length, 0);
 });
+
+test("createLiveTranscriptView renders and updates persistent thinking/tool activity bar without breaking transcript", () => {
+  const doc = fakeDocument();
+  const container = doc.createElement("div");
+  const mount = doc.createElement("div");
+  mount.id = "workspace-studio-transcript";
+  mount.parentNode = container;
+  container.insertBefore = (node) => { container.children.push(node); node.parentNode = container; };
+  container.append(mount);
+  const view = createLiveTranscriptView(mount, () => ({ sessionID: "ses_act1", generation: 1 }));
+  const ticket = view.begin();
+  const ok = view.commit(ticket, {
+    sessionID: "ses_act1",
+    title: "Active Chat",
+    hasEarlier: false,
+    messages: [{ id: "msg_1", role: "user", text: "Run checks", truncated: false }],
+    activity: {
+      running: true,
+      phase: "tool",
+      label: "Running shell…",
+      tools: ["shell"],
+      jobs: 2,
+    },
+  });
+  assert.equal(ok, true);
+  const bar = container.children.find(n => n.id === "studio-thinking-bar");
+  assert.ok(bar);
+  assert.equal(bar.hidden, false);
+  assert.ok(bar.textContent.includes("Running shell"));
+  assert.ok(bar.textContent.includes("2 tasks"));
+
+  view.setActivity(null);
+  assert.equal(bar.hidden, true);
+});

@@ -700,6 +700,102 @@ class ConversationTests(unittest.TestCase):
             [{"name": "shot.png", "mime": "image/png"}],
         )
 
+    def test_live_attached_reports_thinking_tool_and_job_activity_while_reviewed_omits_it(
+        self,
+    ):
+        base = Fixture()
+        base.info["version"] = "2.5.1"
+        a_tool = assistant(
+            [
+                {"type": "reasoning", "text": "planning"},
+                {
+                    "type": "tool",
+                    "id": "t1",
+                    "name": "shell",
+                    "state": {"status": "running", "input": {}},
+                },
+            ],
+            ident="msg_a_tool",
+        )
+        base.pages = {None: page([a_tool])}
+
+        def req_with_state(active_data, jobs_data):
+            def _req(target, limit):
+                if target == "/api/session/active":
+                    return encode({"data": active_data})
+                if target.startswith("/api/experimental/job"):
+                    return encode({"data": jobs_data})
+                return base.request(target, limit)
+
+            return _req
+
+        # 1. Active running tool -> phase="tool", tools=["shell"]
+        res_tool = studio._conversation(
+            req_with_state({ID: {"type": "running"}}, []),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_tool["activity"]["phase"], "tool")
+        self.assertEqual(res_tool["activity"]["tools"], ["shell"])
+        self.assertTrue(res_tool["activity"]["running"])
+
+        # 2. Running without tools (reasoning only) -> phase="thinking"
+        base.pages = {
+            None: page(
+                [
+                    assistant(
+                        [{"type": "reasoning", "text": "thinking"}], ident="msg_a_th"
+                    )
+                ]
+            )
+        }
+        res_think = studio._conversation(
+            req_with_state(
+                {ID: {"type": "running"}}, [{"id": "j1", "status": "running"}]
+            ),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_think["activity"]["phase"], "thinking")
+        self.assertEqual(res_think["activity"]["jobs"], 1)
+
+        # 3. Idle session with 2 running background jobs -> phase="jobs"
+        res_jobs = studio._conversation(
+            req_with_state(
+                {},
+                [{"id": "j1", "status": "running"}, {"id": "j2", "status": "running"}],
+            ),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_jobs["activity"]["phase"], "jobs")
+        self.assertEqual(res_jobs["activity"]["jobs"], 2)
+        self.assertIn("2 background tasks", res_jobs["activity"]["label"])
+
+        # 4. Completely idle -> no "activity" field
+        res_idle = studio._conversation(
+            req_with_state({}, []),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertNotIn("activity", res_idle)
+
 
 if __name__ == "__main__":
     unittest.main()

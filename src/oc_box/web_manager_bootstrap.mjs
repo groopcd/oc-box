@@ -217,6 +217,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let prioritySend = false;
   let pendingWaiters = [];
   let lastTranscriptKey = "";
+  let chatActive = false;
   let chatPollTimer = null;
 
   function waitForIdle(timeoutMs = 10000) {
@@ -310,7 +311,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     }
   }
 
-  async function action(kind, text = "", sample = null) {
+  async function action(kind, text = "", sample = null, onProgress = null) {
     const fromOriginal = sample !== null && sample === originalCheck;
     const current = () => sample === null ? (kind >= 5 ? alive() : active())
       : fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
@@ -328,35 +329,43 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const tag = await sign(key, "oc-box/studio-manager/chat-action/v1\0", prefix, value);
       if (!current()) throw new TypeError();
       const body = concatBytes(prefix, tag, value);
-      const response = await fetch(endpoint, {
-        method: "POST", credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
-        headers: { "Content-Type": "application/octet-stream" }, signal: (sample?.abort ?? controller).signal, body,
-      });
-      if (!current() || response.type !== "basic" || response.status !== 200 || response.redirected ||
-          response.url !== endpoint || response.headers.get("cache-control") !== "no-store" ||
-          response.headers.get("content-type") !== "application/json" || response.headers.has("content-encoding") ||
-          !response.body) throw new TypeError();
-      const sizeText = response.headers.get("content-length");
-      const size = Number(sizeText);
-      if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-          size > ((kind === 1 || kind >= 4) ? 512 * 1024 : 64)) throw new TypeError();
-      const buffer = new Uint8Array(size);
-      const reader = response.body.getReader();
-      let n = 0, ended = false;
-      try {
-        for (;;) {
-          const chunk = await reader.read();
-          if (!current()) throw new TypeError();
-          if (chunk.done) { ended = true; break; }
-          if (!chunk.value.byteLength || chunk.value.byteLength > size - n) throw new TypeError();
-          buffer.set(chunk.value, n);
-          n += chunk.value.byteLength;
+      let buffer;
+      if (kind === 11 && onProgress && livePanelsMod?.postBinaryWithProgress) {
+        buffer = await livePanelsMod.postBinaryWithProgress(
+          endpoint, body, (sample?.abort ?? controller).signal, onProgress, 512 * 1024,
+        );
+        if (!current()) throw new TypeError();
+      } else {
+        const response = await fetch(endpoint, {
+          method: "POST", credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
+          headers: { "Content-Type": "application/octet-stream" }, signal: (sample?.abort ?? controller).signal, body,
+        });
+        if (!current() || response.type !== "basic" || response.status !== 200 || response.redirected ||
+            response.url !== endpoint || response.headers.get("cache-control") !== "no-store" ||
+            response.headers.get("content-type") !== "application/json" || response.headers.has("content-encoding") ||
+            !response.body) throw new TypeError();
+        const sizeText = response.headers.get("content-length");
+        const size = Number(sizeText);
+        if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
+            size > ((kind === 1 || kind >= 4) ? 512 * 1024 : 64)) throw new TypeError();
+        buffer = new Uint8Array(size);
+        const reader = response.body.getReader();
+        let n = 0, ended = false;
+        try {
+          for (;;) {
+            const chunk = await reader.read();
+            if (!current()) throw new TypeError();
+            if (chunk.done) { ended = true; break; }
+            if (!chunk.value.byteLength || chunk.value.byteLength > size - n) throw new TypeError();
+            buffer.set(chunk.value, n);
+            n += chunk.value.byteLength;
+          }
+        } finally {
+          if (!ended) void reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
-      } finally {
-        if (!ended) void reader.cancel().catch(() => {});
-        reader.releaseLock();
+        if (n !== size || !current()) throw new TypeError();
       }
-      if (n !== size || !current()) throw new TypeError();
       const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: kind === 2 || sample !== null }).decode(buffer);
       const result = JSON.parse(raw);
       // Only accept the original route's compact receipt for starting a read.
@@ -377,7 +386,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection)
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composerMount = document.getElementById("workspace-studio-composer");
-  const composerSend = async ({ sessionID, generation, text, files = [] }) => {
+  const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
     if (liveRail) prioritySend = true;
     try {
       if (liveRail) {
@@ -391,7 +400,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       stopFollow();
       const epoch = viewEpoch;
       const result = (liveRail && Array.isArray(files) && files.length > 0)
-        ? await action(11, JSON.stringify({ text, files }))
+        ? await action(11, JSON.stringify({ text, files }), null, onProgress)
         : await action(2, text);
       const code = result?.status;
       if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
@@ -401,7 +410,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       if (code === "queued" && active()) {
         notice.textContent = manual;
         if (liveRail) {
-          scheduleChatPoll(650);
+          chatActive = true;
+          transcript.setActivity?.({
+            running: true, phase: "thinking", label: "Queued · waiting for OpenCode…", tools: [], jobs: 0,
+          });
+          scheduleChatPoll(500);
         } else {
           // A display-side failure cannot change the verified Send receipt.
           try { followOnce(epoch); } catch { stopFollow(); }
@@ -416,6 +429,18 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     : (liveRail && livePanelsMod?.createLiveComposerView)
       ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend)
       : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
+
+  function transcriptKey(sid, value) {
+    if (!value || typeof value !== "object") return sid + "\0";
+    const { activity: _ignore, ...rest } = value;
+    return sid + "\0" + JSON.stringify(rest);
+  }
+
+  function syncActivity(value) {
+    const act = value?.activity ?? null;
+    chatActive = Boolean(act?.running || (act?.jobs > 0));
+    transcript.setActivity?.(act);
+  }
 
   async function load(first, sample = null) {
     const current = () => sample === null ? active() : currentFollow(sample);
@@ -432,7 +457,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !transcript.commit(ticket, snapshot)) throw new TypeError();
         notice.textContent = turnNotices[turnStatus];
       } else if (transcript.commit(ticket, value)) {
-        lastTranscriptKey = root.sessionID + "\0" + JSON.stringify(value);
+        lastTranscriptKey = transcriptKey(root.sessionID, value);
+        syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
       }
     } catch {
@@ -458,7 +484,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     try {
       const value = await action(1);
       if (!active() || root.sessionID !== sid) return;
-      const nextKey = sid + "\0" + JSON.stringify(value);
+      syncActivity(value);
+      const nextKey = transcriptKey(sid, value);
       if (nextKey === lastTranscriptKey) return;
       const stick = (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
       const prevTop = transcriptMount.scrollTop;
@@ -472,14 +499,15 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     } catch { /* silent retry on next poll tick */ }
   }
 
-  function scheduleChatPoll(delayMs = 2500) {
+  function scheduleChatPoll(delayMs = null) {
     stopChatPoll();
     if (!liveRail || !alive() || document.hidden) return;
+    const wait = delayMs ?? (chatActive ? 1000 : 2500);
     chatPollTimer = setTimeout(async () => {
       chatPollTimer = null;
       await pollLiveTranscript();
-      if (liveRail && alive() && !document.hidden) scheduleChatPoll(2500);
-    }, delayMs);
+      if (liveRail && alive() && !document.hidden) scheduleChatPoll();
+    }, wait);
   }
 
   function show(original) {
@@ -649,11 +677,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const value = await action(4, nextID);
       if (!alive()) return;
       if (transcript.commit(ticket, value)) {
-        lastTranscriptKey = nextID + "\0" + JSON.stringify(value);
+        lastTranscriptKey = transcriptKey(nextID, value);
+        syncActivity(value);
         notice.textContent = "";
       }
       if (refreshSidebar) void refreshSidebar();
-      if (liveRail) scheduleChatPoll(2500);
+      if (liveRail) scheduleChatPoll();
     } catch {
       if (alive()) {
         root = prev;

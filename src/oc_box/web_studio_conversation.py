@@ -527,12 +527,58 @@ def _conversation(
         ident if raw_title is None else raw_title, MAX_TITLE_BYTES, hidden
     )
     rows, seen, cursors = [], set(), set()
+    active_tools = []
+    has_live_reasoning = False
+    has_live_text = False
+    saw_newest_turn = False
     cursor = None
-    for _ in range(MAX_PAGES):
+    for page_idx in range(MAX_PAGES):
         query = {"limit": PAGE_SIZE}
         query.update({"order": "desc"} if cursor is None else {"cursor": cursor})
         items, cursor = _page(fetch(messages + "?" + urlencode(query)), PAGE_SIZE)
         for raw in items:
+            if (
+                live_attached
+                and page_idx == 0
+                and not saw_newest_turn
+                and isinstance(raw, dict)
+            ):
+                rkind = raw.get("type")
+                if rkind == "idle":
+                    saw_newest_turn = True
+                elif rkind == "assistant":
+                    saw_newest_turn = True
+                    parts = raw.get("content")
+                    if isinstance(parts, list):
+                        for part in parts[:MAX_PARTS]:
+                            if not isinstance(part, dict):
+                                continue
+                            pkind = part.get("type")
+                            if pkind == "tool":
+                                st = part.get("state")
+                                if isinstance(st, dict) and st.get("status") in (
+                                    "streaming",
+                                    "running",
+                                ):
+                                    tname = part.get("name")
+                                    if isinstance(tname, str) and tname.strip():
+                                        clean_name, _ = _plain(
+                                            tname.strip(), 48, hidden
+                                        )
+                                        if (
+                                            clean_name
+                                            and clean_name not in active_tools
+                                            and len(active_tools) < 4
+                                        ):
+                                            active_tools.append(clean_name)
+                            elif pkind == "reasoning":
+                                has_live_reasoning = True
+                            elif (
+                                pkind == "text"
+                                and isinstance(part.get("text"), str)
+                                and part["text"].strip()
+                            ):
+                                has_live_text = True
             row = (
                 _project_live_message(raw, seen, hidden)
                 if live_attached
@@ -572,6 +618,60 @@ def _conversation(
         "hasEarlier": has_earlier,
     }
     if live_attached:
+        # Best-effort live activity signal strictly AFTER required snapshot checks
+        # so an unavailable optional endpoint never aborts transcript reads.
+        running = False
+        active_state_type = ""
+        running_jobs = 0
+        try:
+            raw_active = _data(fetch("/api/session/active"))
+            if isinstance(raw_active, dict) and ident in raw_active:
+                running = True
+                entry = raw_active.get(ident)
+                if isinstance(entry, dict) and isinstance(entry.get("type"), str):
+                    active_state_type = entry["type"].strip().lower()
+        except Exception:
+            pass
+        try:
+            raw_jobs = _data(
+                fetch("/api/experimental/job?" + urlencode({"sessionID": ident}))
+            )
+            if isinstance(raw_jobs, list):
+                running_jobs = sum(
+                    1
+                    for j in raw_jobs[:64]
+                    if isinstance(j, dict) and j.get("status") == "running"
+                )
+        except Exception:
+            pass
+        if not running:
+            active_tools = []
+        if running or active_tools or running_jobs > 0:
+            if active_tools:
+                phase = "tool"
+                shown = ", ".join(active_tools[:2])
+                more = f" (+{len(active_tools) - 2})" if len(active_tools) > 2 else ""
+                label = f"Running {shown}{more}…"
+            elif active_state_type == "retry":
+                phase = "retrying"
+                label = "Retrying request…"
+            elif running and (has_live_reasoning or not has_live_text):
+                phase = "thinking"
+                label = "Thinking…"
+            elif running:
+                phase = "responding"
+                label = "Responding…"
+            else:
+                phase = "jobs"
+                noun = "task" if running_jobs == 1 else "tasks"
+                label = f"{running_jobs} background {noun} running…"
+            result["activity"] = {
+                "running": running,
+                "phase": phase,
+                "label": label,
+                "tools": active_tools,
+                "jobs": running_jobs,
+            }
         while (
             len(
                 json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(

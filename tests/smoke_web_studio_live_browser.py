@@ -90,7 +90,10 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             "",
         )
         u_str = str(last_user)
-        if "ENTER_SEND_PROBE" in u_str:
+        if "SLOW_THINK_PROBE" in u_str:
+            time.sleep(2.2)
+            reply = "SLOW_THINK_ACK_OK"
+        elif "ENTER_SEND_PROBE" in u_str:
             reply = "ENTER_SEND_ACK_OK"
         elif "BUTTON_SEND_PROBE" in u_str:
             reply = "BUTTON_SEND_ACK_OK"
@@ -535,6 +538,33 @@ def run_browser_smoke(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript")?.textContent || "";
                       return tr.includes("ATTACH_SEND_ACK_OK") && tr.includes("large_shot.png") && tr.includes("notes.txt");
+                    }""",
+                    timeout=30_000,
+                )
+                # Upload progress bar must exist and reset to hidden after upload settles
+                assert page.evaluate(
+                    """() => {
+                      const bar = document.querySelector("#workspace-studio-composer .studio-upload-bar");
+                      return bar !== null && bar.hidden === true;
+                    }"""
+                )
+
+                # 4c. Delayed LLM turn: verify live Thinking indicator appears while working and hides once idle!
+                editor.click()
+                editor.type("SLOW_THINK_PROBE")
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => {
+                      const bar = document.getElementById("studio-thinking-bar");
+                      return bar !== null && bar.hidden === false && (bar.textContent || "").length > 0;
+                    }""",
+                    timeout=10_000,
+                )
+                page.wait_for_function(
+                    """() => {
+                      const tr = document.getElementById("workspace-studio-transcript")?.textContent || "";
+                      const bar = document.getElementById("studio-thinking-bar");
+                      return tr.includes("SLOW_THINK_ACK_OK") && bar !== null && bar.hidden === true;
                     }""",
                     timeout=30_000,
                 )

@@ -1775,8 +1775,33 @@ function _liveText(value, limit, multiline = false, allowEmpty = false) {
       _LIVE_ENCODER.encode(value).byteLength > limit) throw new TypeError();
 }
 
+const _LIVE_PHASES = new Set(["thinking", "tool", "responding", "retrying", "jobs"]);
+
+function _checkedActivity(raw) {
+  if (raw == null) return null;
+  const act = _liveFields(raw, ["running", "phase", "label", "tools", "jobs"]);
+  if (typeof act.running !== "boolean" || typeof act.phase !== "string" || !_LIVE_PHASES.has(act.phase) ||
+      !Array.isArray(act.tools) || act.tools.length > 4 ||
+      !Number.isSafeInteger(act.jobs) || act.jobs < 0 || act.jobs > 64) {
+    throw new TypeError();
+  }
+  _liveText(act.label, 128, false, false);
+  const tools = act.tools.map(t => {
+    _liveText(t, 48, false, false);
+    return t;
+  });
+  return { running: act.running, phase: act.phase, label: act.label, tools, jobs: act.jobs };
+}
+
 function _checkedLiveProjection(value, expectedID) {
-  const checked = _liveFields(value, ["sessionID", "title", "hasEarlier", "messages"]);
+  if (!value || typeof value !== "object") throw new TypeError();
+  const hasActivity = Object.hasOwn(value, "activity");
+  const checked = _liveFields(
+    value,
+    hasActivity
+      ? ["sessionID", "title", "hasEarlier", "messages", "activity"]
+      : ["sessionID", "title", "hasEarlier", "messages"],
+  );
   const { sessionID, title, hasEarlier, messages } = checked;
   if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
       !Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype) {
@@ -1817,6 +1842,7 @@ function _checkedLiveProjection(value, expectedID) {
     seen.add(row.id);
     checked.messages.push(row);
   }
+  checked.activity = hasActivity ? _checkedActivity(checked.activity) : null;
   if (_LIVE_ENCODER.encode(JSON.stringify(checked)).byteLength > _LIVE_MAX_OUTPUT) throw new TypeError();
   return checked;
 }
@@ -1904,6 +1930,58 @@ export function createLiveTranscriptView(mount, readSelection) {
   const document = mount.ownerDocument;
   let pending = null;
   let shown = null;
+  let lastActivityKey = "";
+
+  // Persistent flicker-free Thinking / Working indicator positioned directly
+  // below #workspace-studio-transcript (above the composer) when attached to DOM.
+  const thinkingBar = _liveEl(document, "div", "studio-thinking-bar");
+  thinkingBar.id = "studio-thinking-bar";
+  thinkingBar.setAttribute("role", "status");
+  thinkingBar.setAttribute("aria-live", "polite");
+  thinkingBar.hidden = true;
+  const wave = _liveEl(document, "span", "studio-thinking-wave");
+  wave.setAttribute("aria-hidden", "true");
+  wave.append(_liveEl(document, "span"), _liveEl(document, "span"), _liveEl(document, "span"));
+  const thinkLabel = _liveEl(document, "span", "studio-thinking-label");
+  const thinkChips = _liveEl(document, "span", "studio-thinking-chips");
+  thinkingBar.append(wave, thinkLabel, thinkChips);
+  if (typeof mount.parentNode?.insertBefore === "function") {
+    mount.parentNode.insertBefore(thinkingBar, mount.nextSibling ?? null);
+  }
+
+  function setActivity(rawActivity) {
+    let act = null;
+    if (rawActivity) {
+      try { act = _checkedActivity(rawActivity); }
+      catch { act = null; }
+    }
+    const key = act ? JSON.stringify(act) : "";
+    if (key === lastActivityKey) return;
+    lastActivityKey = key;
+    if (!act) {
+      thinkingBar.hidden = true;
+      delete thinkingBar.dataset?.phase;
+      thinkLabel.textContent = "";
+      thinkChips.replaceChildren();
+      return;
+    }
+    if (thinkingBar.dataset) thinkingBar.dataset.phase = act.phase;
+    thinkLabel.textContent = act.label;
+    const chips = [];
+    for (const tool of act.tools) {
+      chips.push(_liveEl(document, "span", "studio-thinking-chip", tool));
+    }
+    if (act.jobs > 0) {
+      chips.push(_liveEl(
+        document,
+        "span",
+        "studio-thinking-chip is-job",
+        `${act.jobs} ${act.jobs === 1 ? "task" : "tasks"}`,
+      ));
+    }
+    thinkChips.replaceChildren(...chips);
+    thinkingBar.hidden = false;
+  }
 
   function current() {
     try {
@@ -1916,6 +1994,7 @@ export function createLiveTranscriptView(mount, readSelection) {
 
   function clear() {
     pending = shown = null;
+    setActivity(null);
     mount.replaceChildren();
   }
 
@@ -1966,10 +2045,64 @@ export function createLiveTranscriptView(mount, readSelection) {
     if (content === null) return false;
     shown = checked === null ? null : ticket;
     mount.replaceChildren(content);
+    setActivity(checked?.activity ?? null);
     return checked !== null;
   }
 
-  return Object.freeze({ begin, beginRefresh, commit, clear });
+  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity });
+}
+
+export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new TypeError("Aborted")); return; }
+    const xhr = new XMLHttpRequest();
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      try { xhr.abort(); } catch { /* ignore */ }
+      reject(new TypeError("Aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    xhr.open("POST", url, true);
+    xhr.withCredentials = false;
+    xhr.responseType = "arraybuffer";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.addEventListener("progress", ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        try { onProgress?.({ stage: "upload", loaded: ev.loaded, total: ev.total }); } catch { /* ignore */ }
+      }
+    });
+    xhr.upload.addEventListener("load", () => {
+      try { onProgress?.({ stage: "queue", loaded: body.byteLength, total: body.byteLength }); } catch { /* ignore */ }
+    });
+    xhr.addEventListener("load", () => {
+      cleanup();
+      try {
+        if (xhr.status !== 200 || xhr.responseURL !== url ||
+            xhr.getResponseHeader("cache-control") !== "no-store" ||
+            xhr.getResponseHeader("content-type") !== "application/json" ||
+            xhr.getResponseHeader("content-encoding") !== null) {
+          throw new TypeError();
+        }
+        const sizeText = xhr.getResponseHeader("content-length");
+        const size = Number(sizeText);
+        if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 || size > maxReplyBytes) {
+          throw new TypeError();
+        }
+        const bytes = new Uint8Array(xhr.response);
+        if (bytes.byteLength !== size) throw new TypeError();
+        resolve(bytes);
+      } catch {
+        reject(new TypeError("Invalid upload response."));
+      }
+    });
+    xhr.addEventListener("error", () => { cleanup(); reject(new TypeError("Upload network error.")); });
+    xhr.addEventListener("abort", () => { cleanup(); reject(new TypeError("Upload aborted.")); });
+    try { onProgress?.({ stage: "upload", loaded: 0, total: body.byteLength }); } catch { /* ignore */ }
+    xhr.send(body);
+  });
 }
 
 // =========================================================================
@@ -2023,9 +2156,14 @@ function _compSvg(document, pathD) {
   return svg;
 }
 
-function _readFileBase64(file) {
+function _readFileBase64(file, onProgress = null) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
+    reader.onprogress = ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        try { onProgress?.(ev.loaded, ev.total); } catch { /* ignore */ }
+      }
+    };
     reader.onload = () => {
       const url = typeof reader.result === "string" ? reader.result : "";
       const comma = url.indexOf(",");
@@ -2051,6 +2189,19 @@ export function createLiveComposerView(mount, readSelection, send) {
   const tray = document.createElement("div");
   tray.className = "studio-attach-tray";
   tray.hidden = true;
+  const uploadBar = document.createElement("div");
+  uploadBar.className = "studio-upload-bar";
+  uploadBar.setAttribute("role", "status");
+  uploadBar.setAttribute("aria-live", "polite");
+  uploadBar.hidden = true;
+  const uploadMeta = document.createElement("div");
+  uploadMeta.className = "studio-upload-meta";
+  const uploadTrack = document.createElement("div");
+  uploadTrack.className = "studio-upload-track";
+  const uploadFill = document.createElement("div");
+  uploadFill.className = "studio-upload-fill";
+  uploadTrack.append(uploadFill);
+  uploadBar.append(uploadMeta, uploadTrack);
   const foot = document.createElement("div");
   foot.className = "compose-foot studio-compose-foot";
   const fileInput = document.createElement("input");
@@ -2085,6 +2236,30 @@ export function createLiveComposerView(mount, readSelection, send) {
   let pending = null;
   let composing = false;
   let staging = false;
+
+  function setUploadProgress(info) {
+    if (!info) {
+      uploadBar.hidden = true;
+      uploadMeta.textContent = "";
+      uploadFill.classList.remove("is-indeterminate");
+      uploadFill.style.width = "0%";
+      return;
+    }
+    uploadBar.hidden = false;
+    if (info.stage === "queue") {
+      uploadMeta.textContent = info.label || "Queueing attachment in OpenCode…";
+      uploadFill.classList.add("is-indeterminate");
+      uploadFill.style.width = "40%";
+      return;
+    }
+    uploadFill.classList.remove("is-indeterminate");
+    const total = Math.max(1, Number(info.total) || 1);
+    const loaded = Math.min(total, Math.max(0, Number(info.loaded) || 0));
+    const pct = Math.min(100, Math.round((loaded / total) * 100));
+    uploadFill.style.width = `${pct}%`;
+    uploadMeta.textContent = info.label ||
+      `${info.stage === "read" ? "Reading" : "Uploading"} ${_formatBytesShort(loaded)} / ${_formatBytesShort(total)} (${pct}%)`;
+  }
 
   function sameSel(a, b) {
     return a !== null && b !== null && a.sessionID === b.sessionID && a.generation === b.generation;
@@ -2197,7 +2372,17 @@ export function createLiveComposerView(mount, readSelection, send) {
           owner.notice = "Total attachments exceed the 25 MiB per-message limit.";
           break;
         }
-        const b64 = await _readFileBase64(file);
+        const b64 = await _readFileBase64(file, (loaded, tot) => {
+          if (draft === owner) {
+            const pct = Math.min(100, Math.round((loaded / Math.max(1, tot)) * 100));
+            setUploadProgress({
+              stage: "read",
+              loaded,
+              total: tot,
+              label: `Reading ${file.name || "file"}… (${pct}%)`,
+            });
+          }
+        });
         if (draft !== owner || !stillCurrent(owner)) return;
         const name = (file.name || (mime.startsWith("image/") ? `pasted.${mime.split("/")[1]}` : "attachment"))
           .replace(/[\\/]/gu, "_").slice(0, 120);
@@ -2210,6 +2395,7 @@ export function createLiveComposerView(mount, readSelection, send) {
       if (draft === owner) owner.notice = "Could not read one or more selected files.";
     } finally {
       staging = false;
+      setUploadProgress(null);
       render();
     }
   }
@@ -2221,14 +2407,23 @@ export function createLiveComposerView(mount, readSelection, send) {
     const revision = owner.revision;
     const text = owner.text;
     const files = owner.files.map(({ name, mime, data }) => ({ name, mime, data }));
-    const action = Object.freeze({ ...owner.selection, text, files });
+    const hasFiles = files.length > 0;
+    const onProgress = hasFiles
+      ? info => { if (pending === owner) setUploadProgress(info); }
+      : null;
+    const action = Object.freeze({ ...owner.selection, text, files, onProgress });
     pending = owner;
     owner.notice = "";
+    if (hasFiles) {
+      const totalRaw = owner.files.reduce((acc, f) => acc + f.size, 0);
+      setUploadProgress({ stage: "upload", loaded: 0, total: Math.max(1, totalRaw) });
+    }
     render();
     let result;
     try { result = await send(action); }
     catch { result = "unconfirmed"; }
     pending = null;
+    setUploadProgress(null);
     const visible = draft;
     if (visible !== null && !stillCurrent(visible)) return;
     if (visible === owner) {
@@ -2311,7 +2506,8 @@ export function createLiveComposerView(mount, readSelection, send) {
         void stageFiles(files);
       }
     });
-    compose.replaceChildren(tray, editor, foot);
+    compose.replaceChildren(tray, uploadBar, editor, foot);
+    setUploadProgress(null);
     render();
   }
 
