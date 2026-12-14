@@ -277,14 +277,9 @@ class WorkspaceProposals:
                     return
                 operation = Operation.SESSION_BACKUP
             else:
-                codes = (
-                    _CODES
-                    if getattr(self._actions, "_live_execution", False)
-                    else _RESIDENT_CODES
-                )
-                if word[0] not in codes or any(word[1:]) or parts:
+                if word[0] not in _RESIDENT_CODES or any(word[1:]) or parts:
                     return
-                operation = codes[word[0]]
+                operation = _RESIDENT_CODES[word[0]]
             audience = (
                 actions._ArchiveResultAudience(self._actions._scope, token, operation)
                 if operation in actions._WRITERS
@@ -369,9 +364,7 @@ class WorkspaceProposals:
                 return
             if not proposal.ready:
                 return
-            if proposal.operation in actions._WRITERS and not getattr(
-                self._actions, "_live_execution", False
-            ):
+            if proposal.operation in actions._WRITERS:
                 if receiver is not None and receiver.waiting(proposal.audience):
                     return  # Keep the owner while this short proof can still settle.
                 if receiver is None or not receiver.proof_current(
@@ -409,17 +402,11 @@ class WorkspaceProposals:
                     and status.audience is proposal.audience
                 ):
                     handoff, result = status, b"a"
-                elif (
-                    getattr(self._actions, "_live_execution", False)
-                    and type(status).__name__ == "PendingOwnedBackup"
-                ):
-                    handoff, result = status, b"a"
                 elif type(status) is Status:
                     result = _RESULTS.get(status.state, b"u")
                     if (
                         result == b"s"
                         and proposal.operation is not Operation.WORKSPACE_INSPECT
-                        and not getattr(self._actions, "_live_execution", False)
                     ):
                         result = b"u"
         except Exception:

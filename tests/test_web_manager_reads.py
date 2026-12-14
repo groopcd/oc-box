@@ -293,3 +293,37 @@ class ManagerReadTests(unittest.TestCase):
             ):
                 collector(self.expected, scan_storage=False)
             record.assert_not_called()
+
+    def test_read_panels_js_activity_log_vocabulary_matches_python(self):
+        import re
+        from oc_box import activity_log as al
+
+        js = (
+            Path(__file__).resolve().parent.parent
+            / "src"
+            / "oc_box"
+            / "web_manager_read_panels.mjs"
+        ).read_text(encoding="utf-8")
+
+        def js_words(name):
+            m = re.search(
+                rf"const {name} = words\(`([^`]+)`\)|const {name} = words\(\"([^\"]+)\"\)",
+                js,
+            )
+            self.assertIsNotNone(m, f"Missing JS words set {name}")
+            return set((m.group(1) or m.group(2)).strip().split())
+
+        def js_cat(key):
+            m = re.search(rf"{key}: words\((?:`([^`]+)`|\"([^\"]+)\")\)", js)
+            self.assertIsNotNone(m, f"Missing JS category {key}")
+            return set((m.group(1) or m.group(2)).strip().split())
+
+        self.assertEqual(js_words("activityEvents"), al.EVENTS - al.PREPARATION_EVENTS)
+        self.assertEqual(js_words("preparationEvents"), al.PREPARATION_EVENTS)
+        self.assertEqual(js_words("preparationCommands"), set(al.PREPARATION_COMMANDS))
+        self.assertEqual(js_words("preparationStages"), set(al.PREPARATION_TASKS))
+        self.assertEqual(js_words("stages"), al.STAGES - set(al.PREPARATION_TASKS))
+        self.assertEqual(js_cat("command"), al.COMMANDS)
+        self.assertEqual(js_cat("outcome"), al.OUTCOMES)
+        self.assertEqual(js_cat("reason"), al.REASONS)
+        self.assertEqual(js_words("logMetrics"), al.METRICS)

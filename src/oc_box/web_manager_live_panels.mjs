@@ -2617,7 +2617,7 @@ export function createLiveComposerView(mount, readSelection, send) {
 const _STUDIO_LAYOUT_NOTES = Object.freeze({
   studio: ["Studio.", "Sessions, chat and workspace context. Drag the dividers, or focus one and use the arrow keys."],
   focus: ["Chat focus.", "Full-width conversation without the workspace inspector."],
-  manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Backup/Restore, Terminals, and Settings."],
+  manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Terminals, and Settings."],
 });
 
 export function mountLiveStudioShell({

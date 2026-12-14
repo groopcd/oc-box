@@ -34,10 +34,8 @@ from urllib.parse import quote, urlparse
 
 if __package__:
     from . import (
-        backups,
         native_tabs,
         opencode_compat,
-        session_backups,
         session_terminal,
         studio_init_offer,
         tui_operations,
@@ -74,10 +72,8 @@ if __package__:
     from .web_manager_operations import Operation, State, Status
     from .web_manager_stock_session import valid_session
 else:
-    import backups
     import native_tabs
     import opencode_compat
-    import session_backups
     import session_terminal
     import studio_init_offer
     import tui_operations
@@ -145,16 +141,6 @@ _LIVE_CAPABILITIES = frozenset(
 
 class AttachedStudioError(ValueError):
     """Fixed-category live Studio error without leaking credentials."""
-
-
-@dataclass(frozen=True, slots=True)
-class PendingOwnedBackup:
-    """Approved stopped-only workspace backup deferred until owner shutdown."""
-
-    output: str
-    portable: bool
-    workspace_id: str
-    project: str
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1894,340 +1880,6 @@ class AttachedTerminalBroker:
                 pass
 
 
-def _prompt_host_line(terminal, prompt, *, deadline, held):
-    if not getattr(terminal, "interactive", True):
-        return None
-    terminal.discard_typeahead()
-    terminal.write(prompt, deadline=min(deadline, monotonic() + 5))
-    chunks = []
-    total = 0
-    while monotonic() < deadline and held():
-        try:
-            raw = terminal.line(
-                deadline=deadline,
-                cancelled=lambda: not held() or monotonic() >= deadline,
-            )
-        except EOFError:
-            return None
-        if raw is None:
-            return None
-        chunks.append(raw)
-        total += len(raw)
-        # foreground._Terminal.line() reads up to 32 bytes per call from a
-        # canonical TTY; keep reading until the line terminator arrives.
-        if raw.endswith((b"\n", b"\r")) or len(raw) != 32 or total >= 4096:
-            break
-    if not chunks:
-        return None
-    data = b"".join(chunks)
-    if total >= 4096 and not data.endswith((b"\n", b"\r")):
-        return None
-    try:
-        return data.decode("utf-8").rstrip("\r\n")
-    except UnicodeDecodeError:
-        return None
-
-
-class AttachedWorkspaceActions:
-    """Live Backup/Restore & Archive actions with honest stopped-only boundaries."""
-
-    _live_execution = True
-
-    def __init__(self, owner, grant, *, on_owned_backup=None):
-        self._owner = owner
-        self._grant = grant
-        self._on_owned_backup = on_owned_backup
-        self._scope = operations.Scope(
-            owner.data["id"], secrets.token_hex(16), owner.identity.generation
-        )
-        self._approved = frozenset(
-            {
-                Operation.WORKSPACE_BACKUP,
-                Operation.WORKSPACE_INSPECT,
-                Operation.WORKSPACE_RESTORE,
-                Operation.WORKSPACE_PURGE,
-                Operation.SESSION_BACKUP,
-                Operation.SESSION_INSPECT,
-                Operation.SESSION_RESTORE,
-            }
-        )
-
-    def request(self, grant, operation):
-        if (
-            grant is not self._grant
-            or operation not in self._approved
-            or not self._owner._in_original_scope()
-        ):
-            return None
-        return SimpleNamespace(operation=operation, scope=self._scope)
-
-    def _status(self, state):
-        return Status(state, None)
-
-    def review_local(
-        self,
-        terminal,
-        receipt,
-        *,
-        until,
-        archive_audience=None,
-        session_choice=None,
-    ):
-        op = receipt.operation
-        held = self._owner._in_original_scope
-        box = self._owner.owner.box
-        wid = self._owner.data["id"]
-        project = self._owner.data["project"]
-
-        if op is Operation.WORKSPACE_PURGE:
-            terminal.write(
-                "\nWorkspace removal requires a stopped workspace. "
-                "Stop the workspace first and run 'oc-box purge'.\n",
-                deadline=min(until, monotonic() + 3),
-            )
-            return self._status(State.REFUSED)
-
-        if op is Operation.WORKSPACE_BACKUP:
-            if not self._owner.owning:
-                terminal.write(
-                    "\nWorkspace backup requires a stopped workspace. "
-                    "Studio is currently attached to a running workspace owner; "
-                    "stop the owner first, then run 'oc-box backup' or launch 'oc-box web' as owner.\n",
-                    deadline=min(until, monotonic() + 3),
-                )
-                return self._status(State.REFUSED)
-            if not getattr(terminal, "interactive", True):
-                return self._status(State.REFUSED)
-            path = _prompt_host_line(
-                terminal,
-                f"\nWorkspace backup for {wid} ({project!a})\n"
-                "Approving will disconnect Studio, sync host history, stop the container, "
-                "and back up the verified stopped workspace.\n"
-                "Absolute archive path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            mode = _prompt_host_line(
-                terminal,
-                "Type FULL or PORTABLE for the new backup: ",
-                deadline=until,
-                held=held,
-            )
-            if mode not in ("FULL", "PORTABLE"):
-                return self._status(State.REFUSED)
-            confirm = _prompt_host_line(
-                terminal,
-                "Type APPROVE ARCHIVE HANDOFF and press Enter: ",
-                deadline=until,
-                held=held,
-            )
-            if confirm != "APPROVE ARCHIVE HANDOFF":
-                return self._status(State.REFUSED)
-            handoff = PendingOwnedBackup(
-                output=path,
-                portable=(mode == "PORTABLE"),
-                workspace_id=wid,
-                project=project,
-            )
-            if self._on_owned_backup is not None:
-                self._on_owned_backup(handoff)
-            return handoff
-
-        if not getattr(terminal, "interactive", True):
-            terminal.write(
-                "\nHost controlling terminal required to enter archive paths or passphrases.\n",
-                deadline=min(until, monotonic() + 3),
-            )
-            return self._status(State.REFUSED)
-
-        if op is Operation.WORKSPACE_INSPECT:
-            path = _prompt_host_line(
-                terminal,
-                "\nInspect encrypted workspace archive\n"
-                "Absolute archive path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            args = SimpleNamespace(
-                archive=path,
-                identity=[],
-                table=True,
-            )
-            try:
-                backups.inspect_backup(box, args)
-                return self._status(State.COMPLETED)
-            except Exception:
-                terminal.write(
-                    "\nWorkspace archive inspection failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-
-        if op is Operation.WORKSPACE_RESTORE:
-            path = _prompt_host_line(
-                terminal,
-                "\nRestore workspace archive to a new project directory\n"
-                "Absolute archive path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            destination = _prompt_host_line(
-                terminal,
-                "Absolute NEW project path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not destination or not destination.startswith("/"):
-                return self._status(State.REFUSED)
-            confirm = _prompt_host_line(
-                terminal,
-                "Type RESTORE and press Enter to approve restoring into this new path: ",
-                deadline=until,
-                held=held,
-            )
-            if confirm != "RESTORE":
-                return self._status(State.REFUSED)
-            args = SimpleNamespace(
-                archive=path,
-                project=destination,
-                identity=[],
-                host=False,
-                include_opencode=False,
-                host_only=False,
-                force_replace_host=False,
-            )
-            try:
-                backups.restore_backup(box, args, reviewed_restore=True)
-                terminal.write(
-                    f"\nRestored workspace into {destination!a}.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.COMPLETED)
-            except Exception:
-                terminal.write(
-                    "\nWorkspace restore failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-
-        if op is Operation.SESSION_BACKUP:
-            session_id = getattr(session_choice, "session_id", None)
-            if not isinstance(session_id, str) or not valid_session(session_id):
-                return self._status(State.REFUSED)
-            path = _prompt_host_line(
-                terminal,
-                f"\nSession backup for {session_id} in workspace {wid}\n"
-                "Absolute, new .ocsession output on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            confirm = _prompt_host_line(
-                terminal,
-                "Type APPROVE SESSION BACKUP and press Enter: ",
-                deadline=until,
-                held=held,
-            )
-            if confirm != "APPROVE SESSION BACKUP":
-                return self._status(State.REFUSED)
-            try:
-                catalog = self._owner.session_catalog()
-                session_backups.backup(catalog, session_id, Path(path))
-                terminal.write(
-                    f"\nEncrypted session backup written to {path!a}.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.COMPLETED)
-            except Exception:
-                terminal.write(
-                    "\nSession backup failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-
-        if op is Operation.SESSION_INSPECT:
-            path = _prompt_host_line(
-                terminal,
-                "\nInspect encrypted .ocsession backup\n"
-                "Absolute .ocsession path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            try:
-                info = session_backups.inspect(Path(path))
-                terminal.write(
-                    "\n" + json.dumps(info, indent=2, sort_keys=True) + "\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.COMPLETED)
-            except Exception:
-                terminal.write(
-                    "\nSession archive inspection failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-
-        if op is Operation.SESSION_RESTORE:
-            path = _prompt_host_line(
-                terminal,
-                f"\nRestore .ocsession into running workspace {wid} (fresh session IDs, cleared privileges)\n"
-                "Absolute .ocsession path on this host (Enter to decline): ",
-                deadline=until,
-                held=held,
-            )
-            if not path or not path.startswith("/"):
-                return self._status(State.REFUSED)
-            try:
-                catalog = self._owner.session_catalog()
-                plan = session_backups.prepare_restore(
-                    catalog, Path(path), self._owner.workdir
-                )
-            except Exception:
-                terminal.write(
-                    "\nSession restore preflight failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-            try:
-                terminal.write(
-                    "\n" + json.dumps(plan.review, indent=2, sort_keys=True) + "\n",
-                    deadline=monotonic() + 3,
-                )
-                confirm = _prompt_host_line(
-                    terminal,
-                    "Type RESTORE and press Enter to import these sessions with fresh IDs: ",
-                    deadline=until,
-                    held=held,
-                )
-                if confirm != "RESTORE":
-                    return self._status(State.REFUSED)
-                session_backups.restore(catalog, plan)
-                terminal.write(
-                    "\nSession backup imported into the running workspace with fresh IDs.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.COMPLETED)
-            except Exception:
-                terminal.write(
-                    "\nSession restore failed or was cancelled.\n",
-                    deadline=monotonic() + 3,
-                )
-                return self._status(State.REFUSED)
-            finally:
-                plan.close()
-
-        return self._status(State.REFUSED)
-
-
 def _auto_arm_settings(state, grant):
     """Arm Settings proposals immediately for default live Studio."""
     if not state._reads._observe_grant(
@@ -2245,29 +1897,15 @@ def _wait_interactive(
     expires_at,
     settings_broker,
     session_actions,
-    session_backup,
-    workspace_actions_prop,
-    pending_backup_event,
 ):
     """Service live Studio proposal reviews until Enter, Ctrl-C, or owner loss."""
 
     def held():
-        return (
-            owners._foreground(owner)
-            and coordinator._live()
-            and not pending_backup_event.is_set()
-        )
+        return owners._foreground(owner) and coordinator._live()
 
     def service_all():
-        if workspace_actions_prop is not None:
-            result = workspace_actions_prop.service(terminal, held=held)
-            if isinstance(result, PendingOwnedBackup):
-                pending_backup_event.set()
-                return result
         if session_actions is not None:
             session_actions.service(terminal, held=held)
-        if session_backup is not None:
-            session_backup.service(terminal, held=held)
         return None
 
     if not getattr(terminal, "interactive", True):
@@ -2369,13 +2007,6 @@ def run_live_studio(
     transport = None
     state = None
     terminal_broker = None
-    pending_backup = None
-    pending_backup_event = Event()
-
-    def record_owned_backup(handoff):
-        nonlocal pending_backup
-        pending_backup = handoff
-        pending_backup_event.set()
 
     with ExitStack() as stack:
         tty = stack.enter_context(studio_init_offer.terminal())
@@ -2604,21 +2235,9 @@ def run_live_studio(
 
                 settings_broker = None
                 session_actions = None
-                session_backup_prop = None
-                workspace_actions_prop = None
 
                 if full_mode:
                     session_actions = state._reads.arm_session_actions(grant)
-                    live_actions = AttachedWorkspaceActions(
-                        attached, grant, on_owned_backup=record_owned_backup
-                    )
-                    workspace_actions_prop = (
-                        state._reads.arm_attached_workspace_actions(grant, live_actions)
-                    )
-                    if session_actions is not None:
-                        session_backup_prop = state._reads.arm_attached_session_backup(
-                            grant, live_actions
-                        )
                     if has_session:
                         terminal_broker = AttachedTerminalBroker(
                             attached, transport, state._reads, grant, selected_root
@@ -2634,11 +2253,8 @@ def run_live_studio(
                     expires_at=grant.expires_at,
                     settings_broker=settings_broker,
                     session_actions=session_actions,
-                    session_backup=session_backup_prop,
-                    workspace_actions_prop=workspace_actions_prop,
-                    pending_backup_event=pending_backup_event,
                 )
-                return 0, pending_backup
+                return 0, None
             except (EOFError, OSError, TimeoutError, termios.error):
                 return 0, None
         except KeyboardInterrupt:

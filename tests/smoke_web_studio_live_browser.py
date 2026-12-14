@@ -202,6 +202,25 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             ws_data.update(ready=True, opencode_version=version, container_project=str(proj))
             box.atomic_json(ws_path, ws_data)
             wc.capture(ws_path)
+            import oc_box.activity_log as _al
+            _al.record_event(
+                "history.pass",
+                workspace=ws_data["id"],
+                outcome="success",
+                stage="history-sync",
+                duration_ms=34,
+                metrics={{
+                    "sessions": 2,
+                    "inventory_ms": 12,
+                    "db_hash_ms": 4,
+                    "archive_check_ms": 2,
+                    "export_ms": 8,
+                    "archive_ms": 5,
+                    "destination_ms": 3,
+                    "db_fastpath_hits": 1,
+                }},
+                root=state,
+            )
             conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": s1}}
 
             def local_api(_b, _d, c, m, p, v=None):
@@ -614,6 +633,12 @@ def run_browser_smoke(
                     """() => document.querySelectorAll("#studio-live-status .studio-dash-card").length >= 6""",
                     timeout=15_000,
                 )
+                # Verify Backup/Restore tab is removed in live Studio
+                tab_labels = page.evaluate(
+                    """() => [...document.querySelectorAll("#studio-approved-panels button")].map(b => b.textContent.trim())"""
+                )
+                assert all("Backup" not in t for t in tab_labels), tab_labels
+
                 # Verify Settings loads cleanly on first click (never starved by pollers)
                 page.locator(
                     "#studio-approved-panels button", has_text="Settings"
@@ -622,13 +647,13 @@ def run_browser_smoke(
                     """() => document.querySelectorAll("#studio-live-settings .studio-settings-card").length >= 4""",
                     timeout=15_000,
                 )
-                # Verify Logs refresh, Storage refresh + Measure usage, and Logs refresh AGAIN (grant stays alive!)
+                # Verify Logs refresh renders real history.pass phase metrics (inventory_ms, db_fastpath_hits)
                 page.locator("#studio-approved-panels button", has_text="Logs").click()
                 page.locator("#studio-status button", has_text="Refresh logs").click()
                 page.wait_for_function(
                     """() => {
                       const t = document.getElementById("studio-status")?.textContent || "";
-                      return !t.includes("Workspace snapshot could not be verified.") && !t.includes("Reading workspace snapshot");
+                      return t.includes("history.pass") && t.includes("inventory_ms=12") && t.includes("db_fastpath_hits=1");
                     }""",
                     timeout=20_000,
                 )

@@ -420,49 +420,6 @@ class _DocumentReads:
             self._workspace_review_pending = False
             return True
 
-    def arm_attached_workspace_actions(self, grant, reviewed):
-        """Arm live attached/owned workspace actions (with honest stopped-only gates)."""
-        if not owners._is_attached(self._owner) or not owners._foreground(self._owner):
-            return None
-        if __package__:
-            from .web_manager_workspace_proposals import WorkspaceProposals
-        else:
-            from web_manager_workspace_proposals import WorkspaceProposals
-        with self._lock:
-            if (
-                not self._live()
-                or grant is not self._grant
-                or Capability.STORAGE not in grant.capabilities
-                or self._workspace_proposals is not None
-            ):
-                return None
-            self._workspace_proposals = WorkspaceProposals(
-                self, grant, self._key, reviewed, receiver=None
-            )
-            return self._workspace_proposals
-
-    def arm_attached_session_backup(self, grant, reviewed):
-        """Arm live session-backup proposals against the attached workspace."""
-        if not owners._is_attached(self._owner) or not owners._foreground(self._owner):
-            return None
-        if __package__:
-            from .web_manager_workspace_proposals import WorkspaceProposals
-        else:
-            from web_manager_workspace_proposals import WorkspaceProposals
-        with self._lock:
-            sessions = self._session_proposals
-            if (
-                not self._live()
-                or grant is not self._grant
-                or sessions is None
-                or self._session_backup_proposals is not None
-            ):
-                return None
-            self._session_backup_proposals = WorkspaceProposals(
-                self, grant, self._key, reviewed, receiver=None, sessions=sessions
-            )
-            return self._session_backup_proposals
-
     def dispatch_workspace_action(self, request):
         proposals = (
             self._session_backup_proposals

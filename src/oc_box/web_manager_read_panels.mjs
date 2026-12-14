@@ -55,7 +55,8 @@ const logCategories = {
     client-failed source-unavailable stop-requested video-state machine-state blob-state host-service-state
     build-plugin-failed stage-image scratch-creation`),
 };
-const logMetrics = words(`sessions exported unchanged updated pending interrupted foreground jobs_running
+const logMetrics = words(`sessions exported unchanged updated pending interrupted inventory_ms db_hash_ms
+  archive_check_ms export_ms archive_ms destination_ms db_fastpath_hits foreground jobs_running
   jobs_completed jobs_error jobs_cancelled shell subagent image video codemode complete_pairs foreground_queries
   background_queries foreground_total_ms foreground_max_ms background_total_ms background_max_ms remaining_ms
   last_complete_age_ms opencode_major opencode_minor opencode_patch`);

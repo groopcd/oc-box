@@ -427,20 +427,13 @@ def main():
                         )
                         require(grant is not None, "Auto-approval returned None.")
                         session_actions = state_obj._reads.arm_session_actions(grant)
-                        live_actions = attach.AttachedWorkspaceActions(attached, grant)
-                        state_obj._reads.arm_attached_workspace_actions(
-                            grant, live_actions
-                        )
-                        state_obj._reads.arm_attached_session_backup(
-                            grant, live_actions
-                        )
                         settings_broker = attach._auto_arm_settings(state_obj, grant)
                         require(
                             session_actions is not None and settings_broker is not None,
                             "Failed to arm full Studio brokers.",
                         )
 
-                        # 4. Signed approval discovery reports all capabilities + workspaceActions
+                        # 4. Signed approval discovery reports capabilities without Backup/Restore workspaceActions
                         st, _, ac_raw = http_req(
                             mgr_host,
                             mgr_port,
@@ -469,7 +462,7 @@ def main():
                         require(st == 200, f"approval -> {st}")
                         approved_json = json.loads(approval_body.decode("ascii"))
                         require(
-                            approved_json.get("workspaceActions") is True
+                            "workspaceActions" not in approved_json
                             and set(approved_json["capabilities"])
                             == {
                                 "logs",
@@ -546,7 +539,7 @@ def main():
                             and "archiveReview" in sess_json
                             and "treeReview" in sess_json
                             and "deleteReview" in sess_json
-                            and "sessionBackupReview" in sess_json,
+                            and "sessionBackupReview" not in sess_json,
                             f"Sessions payload missing expected reviews: {sess_json}",
                         )
 
@@ -606,26 +599,11 @@ def main():
                         finally:
                             terminal_broker.close()
 
-                        # 8. Stopped-only Workspace Backup & Purge refuse honestly while attached
-                        silent = attach._SilentTerminal()
-                        for op in (
-                            operations.Operation.WORKSPACE_BACKUP,
-                            operations.Operation.WORKSPACE_PURGE,
-                        ):
-                            rec = live_actions.request(grant, op)
-                            res = live_actions.review_local(
-                                silent, rec, until=time.monotonic() + 10
-                            )
-                            require(
-                                res.state is operations.State.REFUSED,
-                                f"Expected stopped-only refusal for {op}, got {res}",
-                            )
-
                         print(
                             f"PASS native {version}: live attached Studio enrollment, "
-                            "auto-panels, Settings availability, paginated Sessions "
-                            "(archive/tree/delete/backup reviews), live Chat read, and "
-                            "honest stopped-only backup/purge refusals."
+                            "auto-panels (without Backup/Restore), Settings availability, "
+                            "paginated Sessions (archive/tree/delete reviews), live Chat read, "
+                            "and terminal challenge."
                         )
                     finally:
                         state_obj.close()

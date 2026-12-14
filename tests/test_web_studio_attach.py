@@ -146,43 +146,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             # Active connection session missing -> falls back to latest non-archived root.
             self.assertEqual(owner.resolve_session(None), "ses_fresh_root")
 
-    def test_stopped_only_mutations_refused_honestly_while_attached(self):
-        attached_owner = self._make_owner(owning=False)
-        grant = SimpleNamespace(expires_at=monotonic() + 60)
-        actions = attach.AttachedWorkspaceActions(attached_owner, grant)
-        tty, output = _fake_terminal()
-
-        for op in (Operation.WORKSPACE_BACKUP, Operation.WORKSPACE_PURGE):
-            with self.subTest(operation=op):
-                receipt = actions.request(grant, op)
-                self.assertIsNotNone(receipt)
-                status = actions.review_local(tty, receipt, until=monotonic() + 30)
-                self.assertIs(status.state, State.REFUSED)
-        joined = "".join(output)
-        self.assertIn("stopped workspace", joined)
-        self.assertIn("oc-box purge", joined)
-
-    def test_owned_workspace_backup_approves_deferred_post_stop_handoff(self):
-        owned = self._make_owner(owning=True)
-        grant = SimpleNamespace(expires_at=monotonic() + 60)
-        recorded = []
-        actions = attach.AttachedWorkspaceActions(
-            owned, grant, on_owned_backup=recorded.append
-        )
-        tty, _ = _fake_terminal(
-            [
-                b"/tmp/test-backup.ocbox\n",
-                b"PORTABLE\n",
-                b"APPROVE ARCHIVE HANDOFF\n",
-            ]
-        )
-        receipt = actions.request(grant, Operation.WORKSPACE_BACKUP)
-        handoff = actions.review_local(tty, receipt, until=monotonic() + 30)
-        self.assertIsInstance(handoff, attach.PendingOwnedBackup)
-        self.assertEqual(handoff.output, "/tmp/test-backup.ocbox")
-        self.assertTrue(handoff.portable)
-        self.assertEqual(handoff.workspace_id, self.data["id"])
-        self.assertEqual(recorded, [handoff])
+    def test_live_studio_omits_backup_restore_brokers(self):
+        self.assertFalse(hasattr(attach, "AttachedWorkspaceActions"))
+        self.assertFalse(hasattr(attach, "PendingOwnedBackup"))
 
     def test_dual_reservations_supports_explicit_manager_port(self):
         with socket.socket() as probe:
@@ -228,17 +194,6 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertIsNotNone(loaded.chat_composer)
         finally:
             allocation.close()
-
-    def test_prompt_host_line_reads_paths_longer_than_32_bytes(self):
-        long_path = "/home/example/backups/workspace-2026-12-13-archive-final.ocbox"
-        raw = (long_path + "\n").encode("utf-8")
-        chunks = [raw[i : i + 32] for i in range(0, len(raw), 32)]
-        self.assertGreater(len(chunks), 1)
-        tty, _ = _fake_terminal(chunks)
-        result = attach._prompt_host_line(
-            tty, "Path: ", deadline=monotonic() + 5, held=lambda: True
-        )
-        self.assertEqual(result, long_path)
 
     def test_run_live_studio_real_controlling_pty_enter_and_eof(self):
         import fcntl
