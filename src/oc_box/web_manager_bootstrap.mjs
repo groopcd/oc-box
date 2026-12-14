@@ -342,7 +342,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     }
   }
 
-  const transcript = modules[0].createStudioTranscriptView(transcriptMount, selection);
+  const transcript = (liveRail && livePanelsMod?.createLiveTranscriptView)
+    ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection)
+    : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composer = readOnly ? null : modules[1].createStudioComposerView(
     document.getElementById("workspace-studio-composer"), selection,
     async ({ sessionID, generation, text }) => {

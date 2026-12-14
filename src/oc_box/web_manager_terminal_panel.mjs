@@ -556,7 +556,7 @@ export function createManagerTerminalPanel(mount, {
       ruler.setAttribute("aria-hidden", "true");
       Object.assign(ruler.style, {
         visibility: "hidden", position: "absolute", top: "0", left: "0", whiteSpace: "pre",
-        fontFamily: "monospace", fontSize: "0.875rem", lineHeight: "1.25",
+        fontFamily: "var(--workspace-mono, monospace)", fontSize: "0.875rem", lineHeight: "1.25",
         fontVariantLigatures: "none", pointerEvents: "none",
       });
       dock.append(ruler);
@@ -574,22 +574,25 @@ export function createManagerTerminalPanel(mount, {
       });
       inputSurface.addEventListener("focusin", () => dock.classList.add("is-terminal-focused"));
       inputSurface.addEventListener("focusout", () => dock.classList.remove("is-terminal-focused"));
-      if (reattachMode) {
-        Object.assign(screenMount.style, { minWidth: "0", width: "100%", overflow: "hidden" });
-      }
+      Object.assign(screenMount.style, { minWidth: "0", width: "100%", height: "100%", overflow: "hidden" });
       const win = document.defaultView;
       const runFit = () => {
         panel.fitTimer = null;
         if (active !== panel || dock.hidden || mount.hidden) return;
         const ready = resizeReady(panel);
         if (ready === null) return;
+        const line = screenMount.querySelector?.(".workspace-manager-terminal-line");
+        const lRect = line?.getBoundingClientRect?.();
         const rRect = ruler.getBoundingClientRect();
-        const cw = rRect.width / 16;
-        const ch = rRect.height;
+        const cw = (lRect && lRect.width > 0 && ready.columns > 0) ? lRect.width / ready.columns : rRect.width / 16;
+        const ch = (lRect && lRect.height > 0) ? lRect.height : rRect.height;
         if (!Number.isFinite(cw) || cw < 1 || !Number.isFinite(ch) || ch < 1) return;
+        const cs = win?.getComputedStyle?.(dock);
+        const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 16;
+        const padY = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 16;
         const paneCap = mount.clientWidth > 60 ? mount.clientWidth - 36 : dock.clientWidth;
-        const availW = Math.max(cw * 20, Math.min(dock.clientWidth, paneCap) - 18);
-        const availH = Math.max(ch * 4, dock.clientHeight - 18);
+        const availW = Math.max(cw * 20, Math.min(dock.clientWidth, paneCap) - padX - 2);
+        const availH = Math.max(ch * 4, dock.clientHeight - padY - 2);
         const nextCols = boundSize(Math.floor(availW / cw), maxColumns);
         const nextRows = boundSize(Math.floor(availH / ch), maxRows);
         if (nextCols !== ready.columns || nextRows !== ready.rows) {
@@ -601,6 +604,7 @@ export function createManagerTerminalPanel(mount, {
         if (panel.fitTimer !== null) win.clearTimeout(panel.fitTimer);
         panel.fitTimer = win.setTimeout(runFit, delay);
       };
+      exact.addEventListener("toggle", () => panel.scheduleFit?.(30));
       if (typeof win?.ResizeObserver === "function") {
         panel.observer = new win.ResizeObserver(() => panel.scheduleFit(120));
         panel.observer.observe(dock);
@@ -618,11 +622,17 @@ export function createManagerTerminalPanel(mount, {
     size.append(columnField, rowField, panel.resize);
     exact.append(element(document, "summary", "", "Set exact size"), size);
     dock.append(screenMount, grip, preview);
-    root.append(element(document, "h3", "", "Existing session terminal"), element(document, "p", "",
+    const intro = element(document, "p", "",
       "This requests control of the host-selected existing session terminal. Approve on the host. " +
       (singleLifetime ? "This workspace run permits one attachment, with no detach or reconnect. " : "") +
-      "Do not enter passwords or other secrets here."), toolbar, status, actionStatus, windowNotice,
-    inputSurface, dock, hint, exact);
+      "Do not enter passwords or other secrets here.");
+    if (reattachMode) {
+      root.append(element(document, "h3", "", "Existing session terminal"), intro,
+        toolbar, exact, status, actionStatus, windowNotice, inputSurface, dock, hint);
+    } else {
+      root.append(element(document, "h3", "", "Existing session terminal"), intro,
+        toolbar, status, actionStatus, windowNotice, inputSurface, dock, hint, exact);
+    }
     return panel;
   }
 

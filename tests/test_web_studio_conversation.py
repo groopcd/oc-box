@@ -638,6 +638,44 @@ class ConversationTests(unittest.TestCase):
             [m["id"] for m in result["messages"]], ["msg_u_live", "msg_a_live"]
         )
 
+    def test_live_attached_lifts_per_message_clipping_while_reviewed_stays_4k(self):
+        long_text = "### Heading\n" + ("Line with `code` and **bold** text.\n" * 350)
+        self.assertGreater(len(long_text.encode("utf-8")), 10_000)
+
+        live_fixture = Fixture()
+        live_fixture.info["version"] = "2.5.1"
+        a_live = assistant([{"type": "text", "text": long_text}], ident="msg_a_big")
+        live_fixture.pages = {None: page([a_live])}
+        live_res = studio._conversation(
+            live_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(len(live_res["messages"]), 1)
+        self.assertFalse(live_res["messages"][0]["truncated"])
+        self.assertEqual(live_res["messages"][0]["text"], long_text)
+
+        rev_fixture = Fixture()
+        a_rev = assistant([{"type": "text", "text": long_text}], ident="msg_a_rev")
+        rev_fixture.pages = {None: page([a_rev])}
+        rev_res = studio._conversation(
+            rev_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            live_attached=False,
+        )
+        self.assertEqual(len(rev_res["messages"]), 1)
+        self.assertTrue(rev_res["messages"][0]["truncated"])
+        self.assertLessEqual(
+            len(rev_res["messages"][0]["text"].encode("utf-8")), studio.MAX_TEXT_BYTES
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

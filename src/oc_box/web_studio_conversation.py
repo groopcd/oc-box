@@ -37,6 +37,7 @@ MAX_REPLY_BYTES = 8 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 MAX_TITLE_BYTES = 256
 MAX_TEXT_BYTES = 4096
+LIVE_MAX_TEXT_BYTES = 128 * 1024
 MAX_PARTS = 512
 WORKER_TIMEOUT = 12
 HOST_TIMEOUT = 14
@@ -449,7 +450,7 @@ def _project_live_message(raw, seen, hidden):
         text = "\n\n".join(text_parts)
     else:
         return None
-    text, clipped = _plain(text, MAX_TEXT_BYTES, hidden, multiline=True)
+    text, clipped = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
     if any(secret in ident for secret in hidden):
         _refuse()
     if not text.strip():
