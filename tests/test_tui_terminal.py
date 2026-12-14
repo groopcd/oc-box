@@ -267,6 +267,27 @@ class ControlFilterTests(unittest.TestCase):
         self.assertEqual(value.feed(b"\x1b(B\x1b#8"), "\x1b(B\x1b#8")
         self.assertEqual(value.feed("\x9b2J".encode()), "\x1b[2J")
 
+    def test_fast_path_matches_byte_by_byte_on_mixed_chunks_and_controls(self):
+        payload = (
+            b"plain ascii line\r\n"
+            + "中e\u0301\x1b[32mgreen\x1b[0m\x00\x07\x7f".encode()
+            + b"\x1b]52;c;PRIVATE_CLIP\a"
+            + b"\x1bPPRIVATE_DCS\x1b\\"
+            + b"\x1b["
+            + b"1;" * 80
+            + b"m"
+            + b"\x1b(Btail\x1b[1;5H"
+        )
+        chunked = terminal.ControlFilter().feed(payload)
+        byte_filter = terminal.ControlFilter()
+        byte_by_byte = "".join(byte_filter.feed(bytes([b])) for b in payload)
+        self.assertEqual(chunked, byte_by_byte)
+        self.assertNotIn("PRIVATE", chunked)
+        self.assertIn(
+            "plain ascii line\r\n中e\u0301\x1b[32mgreen\x1b[0m\x1b(Btail\x1b[1;5H",
+            chunked,
+        )
+
 
 class KeyTests(unittest.TestCase):
     def test_terminal_key_matrix(self):
@@ -620,6 +641,227 @@ class NativeTerminalTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertNotIn("PRIVATE", notify.call_args.args[0])
             callback.assert_called_once()
+
+    async def test_run_length_merging_and_dirty_row_cache_stay_accurate_across_updates(
+        self,
+    ):
+        from textual.geometry import Region
+
+        app = self.app()
+        async with app.run_test(size=(60, 16)) as pilot:
+            widget = app.terminal
+            widget.focus()
+            await pilot.pause()
+            widget.emulator.feed(
+                "\x1b[32muser@host\x1b[0m:\x1b[34m~/proj\x1b[0m$ 中e\u0301 ok\r\nrow1".encode()
+            )
+            row0 = widget._selection_line(0)
+            row1 = widget._selection_line(1)
+            self.assertTrue(row0.text.startswith("user@host:~/proj$ 中é ok"))
+            self.assertEqual(row0.cell_length, widget.content_size.width)
+            self.assertLess(len(list(row0)), 10)
+            # Untouched row hits the Strip cache directly.
+            self.assertIs(widget._selection_line(0), row0)
+            self.assertIs(widget._selection_line(1), row1)
+
+            # Direct emulator.feed on row 1 invalidates only row 1 and preserves row 0 cache.
+            widget.emulator.feed(b"!")
+            with patch.object(widget, "refresh", wraps=widget.refresh) as refresh:
+                widget._refresh_dirty()
+                refresh.assert_called_once_with(
+                    Region(0, 1, widget.content_size.width, 1)
+                )
+            self.assertIs(widget._selection_line(0), row0)
+            row1_updated = widget._selection_line(1)
+            self.assertIsNot(row1_updated, row1)
+            self.assertTrue(row1_updated.text.startswith("row1!"))
+
+            # Pure cursor movement without cell draw invalidates old and new cursor rows.
+            widget.emulator.feed(b"\x1b[A")
+            with patch.object(widget, "refresh", wraps=widget.refresh) as refresh:
+                widget._refresh_dirty()
+                self.assertEqual(refresh.call_count, 1)
+                self.assertEqual(
+                    set(refresh.call_args.args),
+                    {
+                        Region(0, 0, widget.content_size.width, 1),
+                        Region(0, 1, widget.content_size.width, 1),
+                    },
+                )
+            self.assertIsNot(widget._selection_line(0), row0)
+            self.assertTrue(
+                any(
+                    seg.style and seg.style.reverse for seg in widget._selection_line(0)
+                )
+            )
+
+            # Alternate screen switch and return invalidate cleanly.
+            widget.emulator.feed(b"\x1b[?1049halt-line")
+            self.assertTrue(widget._selection_line(0).text.startswith("alt-line"))
+            widget.emulator.feed(b"\x1b[?1049l")
+            self.assertTrue(
+                widget._selection_line(0).text.startswith("user@host:~/proj$ 中é ok")
+            )
+
+            # Blur removes the reverse cursor highlight cleanly.
+            app.query_one("#other").focus()
+            await pilot.pause()
+            self.assertFalse(
+                any(
+                    seg.style and seg.style.reverse for seg in widget._selection_line(0)
+                )
+            )
+
+            # Combining mark at column 0 of row y > 0 modifies row y - 1 and must
+            # invalidate row y - 1 in _row_cache and partial repaints.
+            widget.emulator = terminal.TerminalEmulator(5, 4)
+            widget._invalidate_cache()
+            widget.emulator.feed(b"abcde\r\n")
+            prev_row0 = widget._selection_line(0)
+            self.assertTrue(prev_row0.text.startswith("abcde"))
+            widget.emulator.feed("\u0301".encode())
+            with patch.object(widget, "refresh", wraps=widget.refresh) as refresh:
+                widget._refresh_dirty()
+                self.assertIn(
+                    Region(0, 0, widget.content_size.width, 1),
+                    refresh.call_args.args,
+                )
+            updated_row0 = widget._selection_line(0)
+            self.assertIsNot(updated_row0, prev_row0)
+            self.assertTrue(updated_row0.text.startswith("abcdé"))
+
+    async def test_event_driven_io_removes_watchers_before_closing_fd_and_falls_back(
+        self,
+    ):
+        import asyncio
+
+        app = self.app()
+        async with app.run_test(size=(60, 16)) as pilot:
+            widget = app.terminal
+            loop = asyncio.get_running_loop()
+            echo = child(
+                "import os\nos.write(1, b'READY')\nwhile True:\n"
+                " d = os.read(0, 64)\n if not d: break\n os.write(1, d)\n"
+            )
+            widget.connect(echo, {})
+            widget.focus()
+            fd = widget.transport.fd
+            self.assertIsNotNone(fd)
+            self.assertEqual(widget._watched_read_fd, fd)
+            await self.until(
+                pilot, lambda: "READY" in widget.emulator.screen.display[0]
+            )
+
+            # Pause fallback timer: output still arrives via asyncio add_reader.
+            widget._poll_timer.pause()
+            widget._send_input(b"fast")
+            await self.until(
+                pilot, lambda: "READYfast" in widget.emulator.screen.display[0]
+            )
+
+            # Partial/blocking write attaches writer watcher and removes it once flushed.
+            real_write = os.write
+            blocked = [True]
+
+            def write_once_blocked(target_fd, data):
+                if target_fd == fd and blocked[0]:
+                    blocked[0] = False
+                    raise BlockingIOError
+                return real_write(target_fd, data)
+
+            with patch.object(terminal.os, "write", side_effect=write_once_blocked):
+                self.assertTrue(widget._send_input(b"Z"))
+                self.assertEqual(widget._watched_write_fd, fd)
+            await self.until(
+                pilot,
+                lambda: (
+                    "READYfastZ" in widget.emulator.screen.display[0]
+                    and widget._watched_write_fd is None
+                ),
+            )
+
+            # Transport-initiated close (with both reader and writer watched) must run
+            # remove_reader and remove_writer strictly before os.close(fd) via _before_close_fd.
+            events_order = []
+            orig_remove_reader = loop.remove_reader
+            orig_remove_writer = loop.remove_writer
+            orig_close = os.close
+
+            def track_remove_reader(target_fd):
+                if target_fd == fd:
+                    events_order.append("remove_reader")
+                return orig_remove_reader(target_fd)
+
+            def track_remove_writer(target_fd):
+                if target_fd == fd:
+                    events_order.append("remove_writer")
+                return orig_remove_writer(target_fd)
+
+            def track_close(target_fd):
+                if target_fd == fd:
+                    events_order.append("os.close")
+                return orig_close(target_fd)
+
+            with patch.object(terminal.os, "write", side_effect=BlockingIOError):
+                self.assertTrue(widget._send_input(b"Q"))
+                self.assertEqual(widget._watched_write_fd, fd)
+            with (
+                patch.object(loop, "remove_reader", side_effect=track_remove_reader),
+                patch.object(loop, "remove_writer", side_effect=track_remove_writer),
+                patch.object(terminal.os, "close", side_effect=track_close),
+            ):
+                widget.transport.disconnect()
+            self.assertEqual(events_order[-1], "os.close")
+            self.assertEqual(set(events_order[:-1]), {"remove_reader", "remove_writer"})
+            self.assertIsNone(widget._watched_read_fd)
+            self.assertIsNone(widget._watched_write_fd)
+            self.assertIsNone(widget._io_loop)
+
+            # Graceful fallback when loop.add_reader is unsupported, and restore on reconnect.
+            with patch.object(loop, "add_reader", side_effect=NotImplementedError):
+                widget.connect(child("import os; os.write(1, b'FALLBACK')"), {})
+                self.assertIsNone(widget._watched_read_fd)
+                self.assertTrue(widget._poll_timer_fallback)
+                await self.until(
+                    pilot, lambda: "FALLBACK" in widget.emulator.screen.display[0]
+                )
+                await self.until(pilot, lambda: widget.transport.fd is None)
+            self.assertIsNone(widget._watched_read_fd)
+            self.assertIsNone(widget._io_loop)
+
+            widget.connect(echo, {})
+            self.assertEqual(widget._watched_read_fd, widget.transport.fd)
+            self.assertFalse(widget._poll_timer_fallback)
+            widget.disconnect()
+
+    async def test_write_and_resize_failures_emit_state_changed_without_polling(self):
+        app = self.app()
+        async with app.run_test(size=(60, 16)) as pilot:
+            widget = app.terminal
+            echo = child("import os,time; os.write(1,b'READY'); time.sleep(20)")
+            widget.connect(echo, {})
+            widget.focus()
+            await self.until(
+                pilot, lambda: "READY" in widget.emulator.screen.display[0]
+            )
+            app.states.clear()
+            with patch.object(terminal.os, "write", side_effect=BrokenPipeError):
+                await pilot.press("a")
+                await pilot.pause()
+            self.assertEqual(widget.state, "failed")
+            self.assertIn("failed", app.states)
+
+            # Resize OSError also notifies StateChanged immediately.
+            widget.connect(echo, {})
+            await self.until(
+                pilot, lambda: "READY" in widget.emulator.screen.display[0]
+            )
+            app.states.clear()
+            with patch.object(terminal.fcntl, "ioctl", side_effect=OSError):
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+            self.assertEqual(widget.state, "failed")
+            self.assertIn("failed", app.states)
 
 
 if __name__ == "__main__":
