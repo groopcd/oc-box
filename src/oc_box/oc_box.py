@@ -10188,13 +10188,12 @@ def main(argv=None):
                     "cannot be combined with Studio launch or SSH options."
                 )
             if __package__:
-                from . import web_ssl, web_tls_cli
+                from . import web_ssl
             else:
                 import web_ssl
-                import web_tls_cli
             try:
                 if web.ssl_install_ca:
-                    web_tls_cli._ensure_not_registered_project(
+                    web_ssl.ensure_not_registered_project(
                         sys.modules[__name__], web_ssl.studio_ca_dir().parent
                     )
                     res = web_ssl.install_local_ca()

@@ -1802,6 +1802,116 @@ assert.equal(r3.getFetched().length, 0);
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_flat_github_install_runs_ssl_ca_commands_and_checks_project_overlap(self):
+        import ast
+        import shutil
+        import subprocess
+        from oc_box import installation
+
+        src_dir = Path(__file__).resolve().parents[1] / "src" / "oc_box"
+        runtime = set(installation.RUNTIME_FILES)
+
+        # 1. AST audit: every relative module imported by web_ssl / web_ssh / web_studio_attach
+        # must be present in installation.RUNTIME_FILES (flat GitHub release layout).
+        for mod in ("web_ssl.py", "web_ssh.py", "web_studio_attach.py"):
+            tree = ast.parse((src_dir / mod).read_text("utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    names = (
+                        [node.module]
+                        if node.module
+                        else [alias.name for alias in node.names]
+                    )
+                    for name in names:
+                        if name:
+                            self.assertIn(
+                                f"{name}.py",
+                                runtime,
+                                f"{mod} imports unshipped module {name}.py",
+                            )
+
+        # 2. Direct unit tests for web_ssl.ensure_not_registered_project
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tls_dir = root / "web-tls"
+            tls_dir.mkdir()
+            other_proj = root / "other-project"
+            other_proj.mkdir()
+
+            safe_box = SimpleNamespace(
+                workspace_paths=lambda: [root / "ws1.json"],
+                read_json=lambda _p: {"project": str(other_proj)},
+                inspect_owned=lambda _r: None,
+            )
+            web_ssl.ensure_not_registered_project(safe_box, tls_dir)
+
+            overlap_box = SimpleNamespace(
+                workspace_paths=lambda: [root / "ws1.json"],
+                read_json=lambda _p: {"project": str(root)},
+                inspect_owned=lambda _r: None,
+            )
+            with self.assertRaisesRegex(
+                web_ssl.WebSSLError, "overlaps the private web TLS"
+            ):
+                web_ssl.ensure_not_registered_project(overlap_box, tls_dir)
+
+            bind_box = SimpleNamespace(
+                workspace_paths=lambda: [root / "ws1.json"],
+                read_json=lambda _p: {
+                    "project": str(other_proj),
+                    "podman_args": ["-v", f"{tls_dir}:/mnt"],
+                },
+                inspect_owned=lambda _r: {
+                    "Mounts": [{"Type": "bind", "Source": str(tls_dir)}]
+                },
+            )
+            with self.assertRaisesRegex(web_ssl.WebSSLError, "bind overlaps"):
+                web_ssl.ensure_not_registered_project(bind_box, tls_dir)
+
+        # 3. Real isolated flat-install subprocess check (ONLY RUNTIME_FILES copied; no src/)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flat_dir = root / "release"
+            flat_dir.mkdir()
+            fake_home = root / "home"
+            fake_home.mkdir(mode=0o700)
+            for name in installation.RUNTIME_FILES:
+                shutil.copy2(src_dir / name, flat_dir / name)
+            self.assertFalse((flat_dir / "web_tls_cli.py").exists())
+
+            clean_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(fake_home),
+                "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+                "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                "LANG": "C.UTF-8",
+            }
+            for flag in ("--ssl-install-ca", "--ssl-remove-ca"):
+                with self.subTest(flat_flag=flag):
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-E",
+                            "-B",
+                            str(flat_dir / "oc_box.py"),
+                            "web",
+                            flag,
+                        ],
+                        cwd=str(fake_home),
+                        env=clean_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    self.assertNotIn("ModuleNotFoundError", proc.stderr)
+                    self.assertNotIn("web_tls_cli", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    if flag == "--ssl-remove-ca" and os.getuid() != 0:
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        self.assertIn("No local Studio CA was installed.", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

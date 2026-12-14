@@ -93,6 +93,51 @@ def studio_ca_dir():
     return box_paths.web_tls_home() / "studio-ca"
 
 
+def ensure_not_registered_project(box, directory):
+    """Refuse CA setup inside a registered workspace project or bind mount."""
+    try:
+        target = Path(directory).resolve()
+        for path in box.workspace_paths():
+            record = box.read_json(path)
+            project = Path(record["project"])
+            if not project.is_absolute():
+                raise ValueError
+            project = project.resolve()
+            if target.is_relative_to(project) or project.is_relative_to(target):
+                raise WebSSLError(
+                    "A registered project overlaps the private web TLS directory."
+                )
+            if not record.get("podman_args"):
+                continue
+            container = box.inspect_owned(record)
+            if container is None:
+                continue
+            mounts = container.get("Mounts")
+            if not isinstance(mounts, list):
+                raise TypeError
+            for mount in mounts:
+                if not isinstance(mount, dict) or not isinstance(
+                    mount.get("Type"), str
+                ):
+                    raise TypeError
+                if mount["Type"] != "bind":
+                    continue
+                source = Path(mount["Source"])
+                if not source.is_absolute():
+                    raise ValueError
+                source = source.resolve()
+                if target.is_relative_to(source) or source.is_relative_to(target):
+                    raise WebSSLError(
+                        "A registered workspace bind overlaps the private web TLS directory."
+                    )
+    except WebSSLError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        raise WebSSLError(
+            "Cannot verify registered projects for safe TLS setup."
+        ) from None
+
+
 def require_openssl():
     """Return the system openssl binary path or raise a fixed WebSSLError."""
     openssl_bin = shutil.which("openssl", path=_HELPER_PATH)
