@@ -686,6 +686,32 @@ The native web script checks the new shell bootstrap, single iframe, authenticat
 assets/catalog/selection endpoints and explicit selection against both pinned
 native versions, retaining cross-directory/archive and unchanged-history checks.
 
+### Live Studio dual-browser regression (Chromium and Firefox)
+
+`tests/smoke_web_studio_live_browser.py` exercises live 3-pane Studio end-to-end
+against an unmodified OpenCode 2.x server (without optional `pyte`, exercising
+the stdlib terminal emulator) in real headless **Chromium** and **Firefox**:
+
+```sh
+uv run --no-project --with playwright python -B tests/smoke_web_studio_live_browser.py \
+  --opencode /path/to/opencode --browser chromium
+uv run --no-project --with playwright python -B tests/smoke_web_studio_live_browser.py \
+  --opencode /path/to/opencode --browser firefox
+```
+
+Each engine verifies pure-DOM assistant Markdown rendering and XSS blocking
+(`javascript:` links and raw `<script>` tags remain inert), unclipped >9 KiB
+live messages alongside literal user prompts, fluid full-width Chat focus
+reflow (>1000px), live Chat auto-refresh without a manual Refresh button,
+symmetric Status card row heights, the right-pane `Sidebar` ↔ `Inspector` swap
+without duplicate sidebars, zero-scroll attached Terminal viewport fitting with
+`Set exact size` directly below the action toolbar and dynamic PTY row resize
+across `1600×900` and `1440×900` viewports, and zero uncaught page errors. The
+`studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
+`chromium` and `firefox` in parallel on CI pushes, pull requests, and release
+pipelines. This fixture replaces the outer Podman exec boundary with local
+processes and does not replace external-host rootless-Podman acceptance.
+
 ### Reviewed 5573965 candidate evidence
 
 The following is a review of retained evidence for clean
