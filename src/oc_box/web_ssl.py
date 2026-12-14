@@ -15,7 +15,6 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
-import pwd
 import re
 import secrets
 import shutil
@@ -794,8 +793,11 @@ def _candidate_nss_dirs(nss_roots=None):
     if nss_roots is not None:
         return [Path(p) for p in nss_roots]
     try:
-        home = _abs_path(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, WebSSLError):
+        home = _abs_path(Path.home())
+        with _open_dir(home) as user_home:
+            if os.fstat(user_home).st_uid != os.getuid():
+                return []
+    except (OSError, RuntimeError, WebSSLError):
         return []
     candidates = [
         home / ".pki/nssdb",

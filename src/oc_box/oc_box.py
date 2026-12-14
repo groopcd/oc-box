@@ -9961,10 +9961,8 @@ def main(argv=None):
                     )
                     if res.trusted_stores:
                         print(
-                            f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s):"
+                            f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s)."
                         )
-                        for store in res.trusted_stores:
-                            print(f"  - {store}")
                         print(
                             "Restart your browser if it is already open, then run 'oc-box web --ssl' "
                             "for warning-free local HTTPS."
@@ -9994,10 +9992,8 @@ def main(argv=None):
                         print("Removed private local Studio CA files.")
                         if res.untrusted_stores:
                             print(
-                                f"Removed CA trust from {len(res.untrusted_stores)} browser NSS database(s):"
+                                f"Removed CA trust from {len(res.untrusted_stores)} browser NSS database(s)."
                             )
-                            for store in res.untrusted_stores:
-                                print(f"  - {store}")
                         elif not res.certutil_available:
                             print(
                                 "System 'certutil' was not found; if you imported the CA manually "
