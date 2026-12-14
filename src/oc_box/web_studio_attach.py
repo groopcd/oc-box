@@ -2125,11 +2125,12 @@ def run_live_studio(
                         else ""
                     )
                     if tls_bundle is not None and tls_bundle.mode == "ephemeral-ca":
+                        nss_count = int(tls_bundle.nss_database_count)
                         ssl_note = (
-                            f"{warning_line}"
-                            f"HTTPS enabled with a burn-after-signing ephemeral session CA "
-                            f"(trusted in {tls_bundle.trusted_store_count} browser NSS database(s); "
-                            f"CA private key destroyed, auto-removed on exit).\n"
+                            warning_line
+                            + "HTTPS enabled with a burn-after-signing ephemeral session CA "
+                            + f"(active in {nss_count:d} browser NSS database(s); "
+                            + "burned after signing, auto-removed on exit).\n"
                         )
                     elif tls_bundle is not None and tls_bundle.mode == "persistent-ca":
                         ssl_note = (

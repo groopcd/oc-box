@@ -116,7 +116,7 @@ class StudioTLSBundle:
     native_ctx: ssl.SSLContext
     ca_signed: bool
     mode: str = "self-signed"
-    trusted_store_count: int = 0
+    nss_database_count: int = 0
     warning: str | None = None
 
 
@@ -1329,7 +1329,7 @@ def open_studio_tls(
                 native_ctx=nat_ctx,
                 ca_signed=True,
                 mode="ephemeral-ca",
-                trusted_store_count=len(added_dbs),
+                nss_database_count=len(added_dbs),
             )
         finally:
             try:

@@ -2177,7 +2177,7 @@ assert.equal(r3.getFetched().length, 0);
                 try:
                     self.assertTrue(bundle_a.ca_signed)
                     self.assertEqual(bundle_a.mode, "ephemeral-ca")
-                    self.assertEqual(bundle_a.trusted_store_count, 2)
+                    self.assertEqual(bundle_a.nss_database_count, 2)
                     self.assertIsNone(bundle_a.warning)
                     # Stale crashed lease MUST have been swept on startup!
                     self.assertFalse(stale_lock.exists())
@@ -2248,7 +2248,7 @@ assert.equal(r3.getFetched().length, 0);
                         os_release=os_rel,
                     ) as bundle_b:
                         self.assertTrue(bundle_b.ca_signed)
-                        self.assertEqual(bundle_b.trusted_store_count, 2)
+                        self.assertEqual(bundle_b.nss_database_count, 2)
                         records_ab = [
                             json.loads(l)
                             for l in log_file.read_text().splitlines()
