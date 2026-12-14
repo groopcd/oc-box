@@ -756,6 +756,7 @@ class OriginalPairTransport:
         grant_seconds=None,
         reserve_ttl=None,
         tls=None,
+        tls_bounce=False,
     ):
         """Bind one unstarted possession instance with the fixed producers.
 
@@ -838,6 +839,8 @@ class OriginalPairTransport:
                     or self._pair.manager.scheme != "http"
                 )
             )
+            or type(tls_bounce) is not bool
+            or (tls_bounce and tls is None)
             or (manager_terminal and not (workspace_only or attached))
             or (workspace_only and not send_only_chat)
             or (
@@ -983,6 +986,7 @@ class OriginalPairTransport:
             **({"_grant_seconds": grant_seconds} if grant_seconds is not None else {}),
             **({"_live_operations": True} if attached and manager_settings else {}),
             **({"_tls": tls} if tls is not None else {}),
+            **({"_tls_bounce": True} if tls_bounce else {}),
             **(
                 {"_resident": self._resident_lease}
                 if self._resident_lease is not None

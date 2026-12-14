@@ -65,6 +65,7 @@ oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
 oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--ssl] [--ssh | --ssh-host DEST [--remote-oc-box PATH]] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web --ssl-install-ca | --ssl-remove-ca
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
 oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -1152,10 +1153,15 @@ Web only. Print the one-use Studio browser link instead of invoking the host bro
 
 @section --ssl
 
-Web only. Serve Studio over HTTPS/WSS using an automatic, transient per-run self-signed ECDSA P-256 TLS certificate generated via system @code{openssl} and loaded directly into SNI-isolated in-memory @code{ssl.SSLContext} objects (all temporary key/certificate files are unlinked before serving begins). Extends the initial one-use pairing window to 5 minutes so you have time to accept the browser's self-signed certificate warning (and, if prompted in Studio, open the one-click sibling-origin certificate link and return to Studio). Compatible with local @code{oc-box web --ssl}, remote @code{oc-box web --ssh --ssl}, and one-command @code{oc-box web --ssh-host DEST --ssl} (which refuses any plain @code{http://} downgrade).
+Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf certificate generated via system @code{openssl} and loaded directly into SNI-isolated in-memory @code{ssl.SSLContext} objects (all temporary leaf files are unlinked before serving begins).
+
+- **With an opt-in local Studio CA (@code{oc-box web --ssl-install-ca}):** Automatically   signs each ephemeral per-run leaf certificate with your private local CA so   Studio opens locally in one tab with **zero browser warnings**. - **Without a local CA (or over @code{--ssh} / @code{--ssh-host}):** Mints a transient   self-signed certificate and uses an automatic **same-tab redirect bounce**   (@code{manager} → @code{native /oc-box/studio/tls-bounce} @code{303} → @code{manager}) so you   simply click through the two browser certificate prompts in one single tab   without opening a second tab (with a fallback link if @code{sessionStorage} is   disabled). Extends the initial one-use pairing window to 5 minutes. - Compatible with local @code{oc-box web --ssl}, remote @code{oc-box web --ssh --ssl},   and one-command @code{oc-box web --ssh-host DEST --ssl} (which refuses any plain   @code{http://} downgrade).
 
 @example
-# Local transient HTTPS Studio:
+# Optional one-time setup for zero-warning local HTTPS:
+oc-box web --ssl-install-ca
+
+# Local HTTPS Studio (warning-free if local CA installed, else automatic same-tab bounce):
 oc-box web --project ~/devel/demo --ssl
 
 # Remote SSH-forwarded transient HTTPS Studio in one command:
@@ -1163,6 +1169,22 @@ oc-box web --ssh-host user@@devbox --project /work/demo --ssl
 
 # Inside an existing remote SSH session:
 oc-box web --ssh --ssl --project ~/devel/demo
+@end example
+
+@section --ssl-install-ca
+
+Web host-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P-256 root CA under @code{~/.local/share/oc-box/web-tls/studio-ca/} (mode @code{0700}, excluded from container mounts) and, after explicit typed controlling-TTY confirmation (@code{TRUST LOCAL CA}), installs only the public CA certificate into verified Chromium/Brave (@code{~/.pki/nssdb}) and Firefox user NSS trust stores via system @code{certutil}. If @code{certutil} is unavailable, prints the @code{ca.pem} path for manual browser import.
+
+@example
+oc-box web --ssl-install-ca
+@end example
+
+@section --ssl-remove-ca
+
+Web host-only standalone command (mutually exclusive with @code{--ssl-install-ca}; cannot be combined with Studio launch or SSH options). Removes the local Studio CA entry from verified user Chromium/Brave/Firefox NSS trust stores via system @code{certutil} and deletes @code{~/.local/share/oc-box/web-tls/studio-ca/}.
+
+@example
+oc-box web --ssl-remove-ca
 @end example
 
 @section --ssh

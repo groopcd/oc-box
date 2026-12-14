@@ -54,7 +54,7 @@ _HTML = (
     b'<link rel="stylesheet" href="/oc-box/studio/web_studio_transcript.css">\n'
     b'<link rel="stylesheet" href="/oc-box/studio/web_studio_composer.css">\n'
     b"<main><h1>Studio manager</h1>:mode:\n"
-    b'<p id="studio-launch" role="status">Starting the Studio launch.</p>\n'
+    b'<p id="studio-launch" role="status":tls-bounce:>Starting the Studio launch.</p>\n'
     b':chat:<div id="studio-frame" data-native-origin=":native:"></div>\n'
     b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>\n'
     b'<nav id="studio-approved-panels" aria-label="Approved workspace panels" hidden></nav>\n'
@@ -134,6 +134,7 @@ def load(
     auto_panels=False,
     single_lifetime_terminal=True,
     live_operations=False,
+    tls_bounce=False,
 ):
     """Read only fixed trusted installation assets, before accepting requests.
 
@@ -156,6 +157,7 @@ def load(
         or type(auto_panels) is not bool
         or type(single_lifetime_terminal) is not bool
         or type(live_operations) is not bool
+        or type(tls_bounce) is not bool
         or (terminal and not (workspace_only or auto_panels))
         or (read_only_chat and send_only_chat)
         or ((read_only_chat or send_only_chat) and not chat)
@@ -165,6 +167,7 @@ def load(
         or left is None
         or right is None
         or left[1] != right[1]
+        or (tls_bounce and left[1] != b"https")
         or left[2] != b"manager"
         or right[2] != b"native"
         or left[3] != right[3]
@@ -298,6 +301,7 @@ def load(
         reply(
             _HTML.replace(b":native:", native)
             .replace(b":mode:", mode_label)
+            .replace(b":tls-bounce:", b' data-tls-bounce="true"' if tls_bounce else b"")
             .replace(b":chat:", chat_html)
             .replace(
                 b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>',

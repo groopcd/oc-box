@@ -1077,13 +1077,19 @@ def _exchange(
     if end + len(_HEAD_END) > _HEAD_LIMIT:
         raise IngressError()
     head = bytes(buffer[:end])
+    first_line = head.partition(b"\r\n")[0]
     if (
         site.role is ports.Role.NATIVE
         and site.scheme == "https"
-        and head.partition(b"\r\n")[0] == b"GET /oc-box/studio/tls-ready HTTP/1.1"
+        and first_line
+        in (
+            b"GET /oc-box/studio/tls-ready HTTP/1.1",
+            b"GET /oc-box/studio/tls-bounce HTTP/1.1",
+        )
     ):
-        # Static zero-cookie helper so users can accept the sibling self-signed
-        # HTTPS certificate in a top-level browser tab before iframe enrollment.
+        # Static zero-cookie helpers so users can accept the sibling self-signed
+        # HTTPS certificate in a top-level navigation (same-tab 303 bounce or
+        # standalone fallback page) before cross-origin iframe enrollment.
         if end + len(_HEAD_END) != len(buffer):
             raise IngressError()
         req_lines = head.split(b"\r\n")[1:]
@@ -1113,24 +1119,44 @@ def _exchange(
             "eof",
         ):
             raise IngressError()
-        body = (
-            b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
-            b"<title>oc-box Studio TLS</title></head><body>"
-            b"<p>oc-box Studio sibling TLS certificate accepted. "
-            b"Close this tab and return to the Studio tab.</p>"
-            b"</body></html>"
-        )
-        reply_bytes = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/html; charset=utf-8\r\n"
-            b"X-Content-Type-Options: nosniff\r\n"
-            b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
-            b"Referrer-Policy: no-referrer\r\n"
-            b"Cache-Control: no-store\r\n"
-            b"Connection: close\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-            + body
-        )
+        if first_line == b"GET /oc-box/studio/tls-bounce HTTP/1.1":
+            manager_site = listening.prelisten.manager
+            if (
+                manager_site.role is not ports.Role.MANAGER
+                or manager_site.scheme != "https"
+                or not manager_site.origin.startswith("https://manager.")
+            ):
+                raise IngressError()
+            location = (manager_site.origin + "/studio").encode("ascii")
+            reply_bytes = (
+                b"HTTP/1.1 303 See Other\r\n"
+                b"Location: " + location + b"\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
+                b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+                b"Referrer-Policy: no-referrer\r\n"
+                b"Cache-Control: no-store\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+        else:
+            body = (
+                b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                b"<title>oc-box Studio TLS</title></head><body>"
+                b"<p>oc-box Studio sibling TLS certificate accepted. "
+                b"Close this tab and return to the Studio tab.</p>"
+                b"</body></html>"
+            )
+            reply_bytes = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/html; charset=utf-8\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
+                b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+                b"Referrer-Policy: no-referrer\r\n"
+                b"Cache-Control: no-store\r\n"
+                b"Connection: close\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
         remaining = deadline - monotonic()
         if remaining > 0 and live():
             stream.settimeout(min(2.0, remaining))

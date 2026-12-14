@@ -3871,7 +3871,30 @@ def web_parser():
     result.add_argument(
         "--ssl",
         action="store_true",
-        help="serve Studio over HTTPS using an automatic transient per-run self-signed TLS certificate (compatible with --ssh and --ssh-host; expect a browser warning)",
+        help=(
+            "serve Studio over HTTPS/WSS using a fresh per-run certificate (uses your opt-in "
+            "local Studio CA for warning-free HTTPS if installed via --ssl-install-ca, otherwise "
+            "transient self-signed HTTPS with an automatic same-tab sibling bounce; compatible "
+            "with --ssh and --ssh-host)"
+        ),
+    )
+    ssl_ca_group = result.add_mutually_exclusive_group()
+    ssl_ca_group.add_argument(
+        "--ssl-install-ca",
+        action="store_true",
+        help=(
+            "host-only one-time setup: create a private local Studio CA and (after typed "
+            "confirmation) trust it in user browser NSS databases so 'oc-box web --ssl' opens "
+            "with zero browser warnings"
+        ),
+    )
+    ssl_ca_group.add_argument(
+        "--ssl-remove-ca",
+        action="store_true",
+        help=(
+            "host-only cleanup: remove the local Studio CA from user browser NSS databases "
+            "and delete ~/.local/share/oc-box/web-tls/studio-ca"
+        ),
     )
     ssh_group = result.add_mutually_exclusive_group()
     ssh_group.add_argument(

@@ -750,8 +750,40 @@ async function enroll() {
       left[0] !== origin || left[1] !== right[1] || left[2] !== right[2] || location.pathname !== "/studio" ||
       location.search || navigator.serviceWorker?.controller) throw new TypeError();
   const isHttps = left[1] === "https";
+  const tlsInviteKey = "oc-box-studio-tls-invite";
+  const tlsBouncedKey = "oc-box-studio-tls-bounced";
   let invitation = location.hash.slice(1);
   history.replaceState(null, "", endpoint);
+  if (isHttps && launch.dataset.tlsBounce === "true") {
+    if (word32.exec(invitation)?.[0] === invitation) {
+      try {
+        if (sessionStorage.getItem(tlsBouncedKey) !== origin) {
+          sessionStorage.setItem(tlsInviteKey, invitation);
+          sessionStorage.setItem(tlsBouncedKey, origin);
+          launch.textContent = "Accept the transient sibling certificate in this tab to continue…";
+          location.replace(`${nativeOrigin}/oc-box/studio/tls-bounce`);
+          return;
+        }
+        sessionStorage.removeItem(tlsInviteKey);
+        sessionStorage.removeItem(tlsBouncedKey);
+      } catch {
+        // Fall through to normal enrollment + /oc-box/studio/tls-ready fallback.
+      }
+    } else if (!invitation) {
+      try {
+        if (sessionStorage.getItem(tlsBouncedKey) === origin) {
+          const stored = sessionStorage.getItem(tlsInviteKey);
+          sessionStorage.removeItem(tlsInviteKey);
+          sessionStorage.removeItem(tlsBouncedKey);
+          if (typeof stored === "string" && word32.exec(stored)?.[0] === stored) {
+            invitation = stored;
+          }
+        }
+      } catch {
+        // Fall through to missing-invitation message.
+      }
+    }
+  }
   if (word32.exec(invitation)?.[0] !== invitation) {
     launch.textContent = "Open the complete one-use Studio link printed in the launcher terminal.";
     return;

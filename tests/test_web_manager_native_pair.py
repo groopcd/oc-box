@@ -1067,7 +1067,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             ),
         )
 
-    def read_reply(self, site, raw, *, limit=65536):
+    def read_reply(self, site, raw, *, limit=ingress.page._READ_PANELS_LIMIT + 4096):
         with socket.create_connection(site.address, timeout=5) as peer:
             peer.sendall(raw)
             with peer.makefile("rb") as stream:

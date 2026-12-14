@@ -1,14 +1,21 @@
-"""Transient per-run self-signed TLS contexts for 'oc-box web --ssl'.
+"""Transient per-run TLS contexts and opt-in local Studio CA for 'oc-box web --ssl'.
 
-Stdlib-only: invokes system 'openssl' to mint an ephemeral ECDSA P-256
-self-signed certificate covering both Studio loopback origins for a single
-invocation, loads it into hardened SNI-isolated ssl.SSLContext objects, and
-immediately removes all temporary files before serving begins.
+Stdlib-only: invokes system 'openssl' to mint ephemeral ECDSA P-256 leaf
+certificates covering both Studio loopback origins for a single invocation,
+either signed by an opt-in verified local Studio CA (zero browser warnings) or
+self-signed (automatic same-tab browser bounce). All temporary leaf files live
+in a private 0700 directory and are unlinked immediately before serving begins.
 """
 
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
 import os
 from pathlib import Path
+import pwd
 import re
+import secrets
 import shutil
 import ssl
 import stat
@@ -16,18 +23,63 @@ import subprocess
 import tempfile
 
 if __package__:
+    from . import paths as box_paths
     from . import web_local_origins
 else:
+    import paths as box_paths
     import web_local_origins
 
 
 _HELPER_PATH = "/usr/local/bin:/usr/bin:/bin"
 _MANAGER_HOST = re.compile(r"^manager\.([0-9a-f]{32})\.localhost$")
 _NATIVE_HOST = re.compile(r"^native\.([0-9a-f]{32})\.localhost$")
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+_CA_CERT_NAME = "ca.pem"
+_CA_KEY_NAME = "ca-key.pem"
+_CA_RECORD_NAME = ".studio-ca-v1"
+_CA_FILES = frozenset((_CA_CERT_NAME, _CA_KEY_NAME, _CA_RECORD_NAME))
+_CERT_LIMIT = 96 * 1024
+_KEY_LIMIT = 32 * 1024
+_NSS_REQUIRED = frozenset(("cert9.db", "key4.db", "pkcs11.txt"))
 
 
 class WebSSLError(RuntimeError):
-    """Fixed user-facing error for transient self-signed Studio TLS setup."""
+    """Fixed user-facing error for Studio TLS setup and local CA management."""
+
+
+@dataclass(frozen=True)
+class StudioTLSBundle:
+    """Loaded SNI-isolated server contexts and whether a local CA signed the leaf."""
+
+    manager_ctx: ssl.SSLContext
+    native_ctx: ssl.SSLContext
+    ca_signed: bool
+
+
+@dataclass(frozen=True)
+class LocalCAInstallResult:
+    """Result summary from opt-in 'oc-box web --ssl-install-ca'."""
+
+    ca_cert_path: Path
+    created: bool
+    trusted_stores: tuple[Path, ...]
+    certutil_available: bool
+    nss_found: int
+
+
+@dataclass(frozen=True)
+class LocalCARemoveResult:
+    """Result summary from 'oc-box web --ssl-remove-ca'."""
+
+    removed_ca: bool
+    untrusted_stores: tuple[Path, ...]
+    certutil_available: bool
+
+
+def studio_ca_dir():
+    """Return the private host directory storing the opt-in Studio local CA."""
+    return box_paths.web_tls_home() / "studio-ca"
 
 
 def require_openssl():
@@ -68,6 +120,243 @@ def _temp_parent_dir():
     return None
 
 
+def _abs_path(value):
+    raw = os.fspath(value)
+    path = Path(raw)
+    if (
+        path.anchor != "/"
+        or not 2 <= len(path.parts) <= 64
+        or ".." in path.parts
+        or "\0" in raw
+        or len(os.fsencode(raw)) > 4096
+    ):
+        raise WebSSLError("Unsafe local TLS directory path.")
+    return path
+
+
+def _check_dir_stat(info, *, root_only=False, private=False):
+    uid = os.getuid()
+    mode = stat.S_IMODE(info.st_mode)
+    trusted_owner = info.st_uid == 0 if root_only else info.st_uid in (0, uid)
+    sticky = not root_only and info.st_uid == 0 and bool(mode & stat.S_ISVTX)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or not trusted_owner
+        or (mode & 0o022 and not sticky)
+        or (private and (info.st_uid != uid or mode != 0o700))
+    ):
+        raise WebSSLError(
+            "Local Studio TLS directory has unsafe ownership or permissions."
+        )
+    return info
+
+
+@contextmanager
+def _open_dir(path, *, create=False, root_only=False, private_leaf=False):
+    target = _abs_path(path)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = target.parts[1:]
+    current = os.open("/", ancestor if parts else _DIR_FLAGS)
+    try:
+        _check_dir_stat(os.fstat(current), root_only=root_only)
+        for idx, part in enumerate(parts, 2):
+            is_leaf = idx == len(target.parts)
+            flags = _DIR_FLAGS if is_leaf else ancestor
+            try:
+                child = os.open(part, flags, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=current)
+            os.close(current)
+            current = child
+            _check_dir_stat(
+                os.fstat(current),
+                root_only=root_only,
+                private=(private_leaf and is_leaf),
+            )
+        yield current
+    finally:
+        os.close(current)
+
+
+def _is_owner_regular(info, *, limit=None, strict_mode=True):
+    mode = stat.S_IMODE(info.st_mode)
+    mode_ok = (mode in (0o400, 0o600)) if strict_mode else not (mode & 0o022)
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and info.st_nlink == 1
+        and mode_ok
+        and (limit is None or 0 < info.st_size <= limit)
+    )
+
+
+def _open_and_read_owner_file(dir_fd, name, limit, *, strict_mode=True):
+    fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not _is_owner_regular(info, limit=limit, strict_mode=strict_mode):
+            raise WebSSLError("Local Studio TLS file has unsafe permissions or type.")
+        data = os.pread(fd, limit + 1, 0)
+        after = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if (
+            not os.path.samestat(info, after)
+            or info.st_ctime_ns != after.st_ctime_ns
+            or len(data) != info.st_size
+        ):
+            raise WebSSLError("Local Studio TLS file changed unexpectedly during read.")
+        return fd, data
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _ca_provenance(cert_bytes, key_bytes):
+    return (
+        hashlib.sha256(cert_bytes).hexdigest().encode("ascii")
+        + b"\n"
+        + hashlib.sha256(key_bytes).hexdigest().encode("ascii")
+        + b"\n"
+    )
+
+
+def _ca_nickname(cert_bytes):
+    return "oc-box Studio Local CA " + hashlib.sha256(cert_bytes).hexdigest()[:16]
+
+
+def _no_password():
+    raise ValueError
+
+
+def _verify_ca_pair_fds(cert_fd, key_fd):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(
+            certfile=f"/proc/self/fd/{cert_fd}",
+            keyfile=f"/proc/self/fd/{key_fd}",
+            password=_no_password,
+        )
+    except (OSError, ssl.SSLError, ValueError):
+        raise WebSSLError(
+            "Local Studio CA certificate and private key failed verification."
+        ) from None
+
+
+@contextmanager
+def _open_verified_local_ca(ca_dir=None):
+    """Yield (cert_fd, key_fd, cert_bytes) for a verified private local CA, or None."""
+    target = Path(ca_dir) if ca_dir is not None else studio_ca_dir()
+    with ExitStack() as stack:
+        try:
+            dir_fd = stack.enter_context(_open_dir(target, private_leaf=True))
+        except FileNotFoundError:
+            dir_fd = None
+        if dir_fd is not None:
+            cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
+            try:
+                with os.scandir(cursor) as entries:
+                    names = {entry.name for entry in entries}
+            finally:
+                os.close(cursor)
+            if names != _CA_FILES:
+                raise WebSSLError(
+                    "Local Studio CA directory has incomplete or unrecognized state; "
+                    "run 'oc-box web --ssl-remove-ca' and re-run 'oc-box web --ssl-install-ca'."
+                )
+            try:
+                cert_fd, cert_bytes = _open_and_read_owner_file(
+                    dir_fd, _CA_CERT_NAME, _CERT_LIMIT
+                )
+                stack.callback(os.close, cert_fd)
+                key_fd, key_bytes = _open_and_read_owner_file(
+                    dir_fd, _CA_KEY_NAME, _KEY_LIMIT
+                )
+                stack.callback(os.close, key_fd)
+                rec_fd, rec_bytes = _open_and_read_owner_file(
+                    dir_fd, _CA_RECORD_NAME, 256
+                )
+                os.close(rec_fd)
+            except OSError:
+                raise WebSSLError(
+                    "Could not read local Studio CA files; verify permissions or run 'oc-box web --ssl-remove-ca'."
+                ) from None
+            if rec_bytes != _ca_provenance(cert_bytes, key_bytes):
+                raise WebSSLError(
+                    "Local Studio CA provenance check failed; run 'oc-box web --ssl-remove-ca' to reset."
+                )
+            _verify_ca_pair_fds(cert_fd, key_fd)
+            yield cert_fd, key_fd, cert_bytes
+            return
+
+        # Optional read-only fallback: reuse an existing verified mkcert CA from
+        # 'oc-box web tls setup localhost' if the user already created one.
+        if ca_dir is not None:
+            yield None
+            return
+        legacy_root = box_paths.web_tls_home() / "localhost"
+        try:
+            legacy_fd = stack.enter_context(_open_dir(legacy_root, private_leaf=True))
+            legacy_ca_fd = stack.enter_context(
+                _open_dir(legacy_root / "ca", private_leaf=True)
+            )
+        except (FileNotFoundError, WebSSLError, OSError):
+            yield None
+            return
+        try:
+            rec_fd, rec_bytes = _open_and_read_owner_file(
+                legacy_fd, ".generated-v1", 4 * 65
+            )
+            os.close(rec_fd)
+            cert_fd, cert_bytes = _open_and_read_owner_file(
+                legacy_ca_fd, "rootCA.pem", _CERT_LIMIT
+            )
+            stack.callback(os.close, cert_fd)
+            key_fd, key_bytes = _open_and_read_owner_file(
+                legacy_ca_fd, "rootCA-key.pem", _KEY_LIMIT
+            )
+            stack.callback(os.close, key_fd)
+            rec_lines = rec_bytes.splitlines()
+            if (
+                len(rec_lines) != 4
+                or rec_lines[2]
+                != hashlib.sha256(cert_bytes).hexdigest().encode("ascii")
+                or rec_lines[3] != hashlib.sha256(key_bytes).hexdigest().encode("ascii")
+            ):
+                yield None
+                return
+            _verify_ca_pair_fds(cert_fd, key_fd)
+        except (OSError, WebSSLError):
+            yield None
+            return
+        yield cert_fd, key_fd, cert_bytes
+
+
+def _write_private_file(path, data):
+    fd = os.open(
+        str(path),
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        handle.write(data)
+
+
 def _build_server_context(cert_path, key_path, hostname):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -84,22 +373,36 @@ def _build_server_context(cert_path, key_path, hostname):
         context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     except (OSError, ssl.SSLError):
         raise WebSSLError(
-            "Could not load the transient self-signed TLS certificate into Python ssl."
+            "Could not load the Studio TLS certificate into Python ssl."
         ) from None
     web_local_origins._isolate_sni(context, hostname)
     return context
 
 
-def create_transient_studio_tls(manager_host, native_host):
-    """Mint one ephemeral self-signed ECDSA P-256 cert and return (manager_ctx, native_ctx).
+def _run_openssl(args, *, pass_fds=(), error_message):
+    try:
+        result = subprocess.run(
+            args,
+            cwd="/",
+            env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            umask=0o077,
+            pass_fds=pass_fds,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise WebSSLError(error_message) from None
+    if result.returncode != 0:
+        raise WebSSLError(error_message)
 
-    All temporary key/cert files live inside a private 0700 directory (preferring
-    a verified 0700 XDG_RUNTIME_DIR tmpfs) and are unlinked immediately before
-    this function returns.
-    """
-    manager_host, native_host = _validate_hosts(manager_host, native_host)
-    openssl_bin = require_openssl()
 
+def _mint_self_signed(openssl_bin, root, manager_host, native_host):
+    cnf_path = root / "openssl.cnf"
+    key_path = root / "key.pem"
+    cert_path = root / "cert.pem"
     config_text = (
         "[req]\n"
         "distinguished_name = dn\n"
@@ -115,6 +418,142 @@ def create_transient_studio_tls(manager_host, native_host):
         "extendedKeyUsage = serverAuth\n"
         f"subjectAltName = DNS:{manager_host},DNS:{native_host}\n"
     )
+    try:
+        _write_private_file(cnf_path, config_text.encode("ascii"))
+    except OSError:
+        raise WebSSLError("Could not prepare transient TLS configuration.") from None
+
+    _run_openssl(
+        [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "1",
+            "-config",
+            str(cnf_path),
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+        ],
+        error_message="Could not generate a transient self-signed TLS certificate with openssl.",
+    )
+    if not cert_path.is_file() or not key_path.is_file():
+        raise WebSSLError(
+            "Could not generate a transient self-signed TLS certificate with openssl."
+        )
+    return cert_path, key_path
+
+
+def _mint_ca_signed(
+    openssl_bin, root, manager_host, native_host, ca_cert_fd, ca_key_fd
+):
+    csr_cnf = root / "leaf.cnf"
+    ext_cnf = root / "ext.cnf"
+    csr_path = root / "leaf.csr"
+    key_path = root / "key.pem"
+    cert_path = root / "cert.pem"
+
+    csr_text = (
+        f"[req]\ndistinguished_name = dn\nprompt = no\n\n[dn]\nCN = {manager_host}\n"
+    )
+    ext_text = (
+        "basicConstraints = critical,CA:FALSE\n"
+        "keyUsage = critical,digitalSignature\n"
+        "extendedKeyUsage = serverAuth\n"
+        "subjectKeyIdentifier = hash\n"
+        "authorityKeyIdentifier = keyid,issuer\n"
+        f"subjectAltName = DNS:{manager_host},DNS:{native_host}\n"
+    )
+    try:
+        _write_private_file(csr_cnf, csr_text.encode("ascii"))
+        _write_private_file(ext_cnf, ext_text.encode("ascii"))
+    except OSError:
+        raise WebSSLError("Could not prepare Studio leaf TLS configuration.") from None
+
+    _run_openssl(
+        [
+            openssl_bin,
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-sha256",
+            "-config",
+            str(csr_cnf),
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(csr_path),
+        ],
+        error_message="Could not generate a Studio leaf TLS key and CSR with openssl.",
+    )
+    os.lseek(ca_cert_fd, 0, os.SEEK_SET)
+    os.lseek(ca_key_fd, 0, os.SEEK_SET)
+    serial = "0x" + secrets.token_hex(16)
+    _run_openssl(
+        [
+            openssl_bin,
+            "x509",
+            "-req",
+            "-in",
+            str(csr_path),
+            "-CA",
+            f"/proc/self/fd/{ca_cert_fd}",
+            "-CAkey",
+            f"/proc/self/fd/{ca_key_fd}",
+            "-set_serial",
+            serial,
+            "-days",
+            "1",
+            "-sha256",
+            "-extfile",
+            str(ext_cnf),
+            "-out",
+            str(cert_path),
+        ],
+        pass_fds=(ca_cert_fd, ca_key_fd),
+        error_message="Could not sign the ephemeral Studio TLS certificate with the local CA.",
+    )
+    os.lseek(ca_cert_fd, 0, os.SEEK_SET)
+    _run_openssl(
+        [
+            openssl_bin,
+            "verify",
+            "-CAfile",
+            f"/proc/self/fd/{ca_cert_fd}",
+            str(cert_path),
+        ],
+        pass_fds=(ca_cert_fd,),
+        error_message="Signed Studio TLS certificate failed local CA verification.",
+    )
+    if not cert_path.is_file() or not key_path.is_file():
+        raise WebSSLError(
+            "Could not sign the ephemeral Studio TLS certificate with the local CA."
+        )
+    return cert_path, key_path
+
+
+def create_studio_tls(manager_host, native_host, *, allow_local_ca=True, ca_dir=None):
+    """Mint one ephemeral ECDSA P-256 leaf cert and return StudioTLSBundle.
+
+    When ``allow_local_ca`` is True and a verified private local CA exists,
+    signs the ephemeral leaf cert with that CA (``ca_signed=True``) without
+    copying the CA private key to temporary storage. Otherwise mints a fresh
+    transient self-signed certificate (``ca_signed=False``).
+    """
+    manager_host, native_host = _validate_hosts(manager_host, native_host)
+    openssl_bin = require_openssl()
 
     try:
         tmp_cm = tempfile.TemporaryDirectory(
@@ -128,64 +567,510 @@ def create_transient_studio_tls(manager_host, native_host):
     with tmp_cm as tmp:
         try:
             os.chmod(tmp, 0o700)
-            root = Path(tmp)
-            cnf_path = root / "openssl.cnf"
-            key_path = root / "key.pem"
-            cert_path = root / "cert.pem"
-
-            fd = os.open(str(cnf_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                handle = os.fdopen(fd, "wb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with handle:
-                handle.write(config_text.encode("ascii"))
         except OSError:
             raise WebSSLError(
                 "Could not prepare transient TLS configuration."
             ) from None
-
-        try:
-            result = subprocess.run(
-                [
-                    openssl_bin,
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-sha256",
-                    "-days",
-                    "1",
-                    "-config",
-                    str(cnf_path),
-                    "-keyout",
-                    str(key_path),
-                    "-out",
-                    str(cert_path),
-                ],
-                cwd="/",
-                env={"PATH": _HELPER_PATH, "LANG": "C.UTF-8"},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                umask=0o077,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            raise WebSSLError(
-                "Could not generate a transient self-signed TLS certificate with openssl."
-            ) from None
-
-        if result.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
-            raise WebSSLError(
-                "Could not generate a transient self-signed TLS certificate with openssl."
+        root = Path(tmp)
+        ca_signed = False
+        if allow_local_ca:
+            with _open_verified_local_ca(ca_dir=ca_dir) as verified_ca:
+                if verified_ca is not None:
+                    ca_cert_fd, ca_key_fd, _ = verified_ca
+                    cert_path, key_path = _mint_ca_signed(
+                        openssl_bin,
+                        root,
+                        manager_host,
+                        native_host,
+                        ca_cert_fd,
+                        ca_key_fd,
+                    )
+                    ca_signed = True
+                else:
+                    cert_path, key_path = _mint_self_signed(
+                        openssl_bin, root, manager_host, native_host
+                    )
+        else:
+            cert_path, key_path = _mint_self_signed(
+                openssl_bin, root, manager_host, native_host
             )
 
         manager_ctx = _build_server_context(cert_path, key_path, manager_host)
         native_ctx = _build_server_context(cert_path, key_path, native_host)
-        return manager_ctx, native_ctx
+        return StudioTLSBundle(
+            manager_ctx=manager_ctx,
+            native_ctx=native_ctx,
+            ca_signed=ca_signed,
+        )
+
+
+def create_transient_studio_tls(manager_host, native_host):
+    """Mint one ephemeral self-signed ECDSA P-256 cert and return (manager_ctx, native_ctx)."""
+    bundle = create_studio_tls(manager_host, native_host, allow_local_ca=False)
+    return bundle.manager_ctx, bundle.native_ctx
+
+
+def _require_host_user(*, allow_root=False):
+    if (
+        os.environ.get("OC_BOX_CONTAINER") == "1"
+        or os.getuid() != os.geteuid()
+        or (not allow_root and os.getuid() == 0)
+    ):
+        raise WebSSLError(
+            "Local Studio CA management must run as the normal host user outside containers."
+        )
+
+
+def _find_certutil():
+    found = shutil.which("certutil", path=_HELPER_PATH)
+    if not found:
+        return None
+    try:
+        allowed = tuple(Path(part) for part in _HELPER_PATH.split(":"))
+        raw = Path(found)
+        if raw.name != "certutil" or raw.parent not in allowed:
+            return None
+        parent = (
+            raw.parent.resolve(strict=True)
+            if raw.parent == Path("/bin")
+            else raw.parent
+        )
+        if parent not in allowed:
+            return None
+        with _open_dir(parent, root_only=True) as directory:
+            info = os.stat("certutil", dir_fd=directory, follow_symlinks=False)
+            if (
+                info.st_uid != 0
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o7022
+                or not (info.st_mode & stat.S_IXOTH)
+            ):
+                return None
+        return str(parent / "certutil")
+    except (OSError, ValueError, RuntimeError, WebSSLError):
+        return None
+
+
+def _validate_nss_pkcs11(path, dir_fd):
+    """Refuse external PKCS#11 modules or redirected configdir before invoking certutil."""
+    fd, data = _open_and_read_owner_file(dir_fd, "pkcs11.txt", 16384, strict_mode=False)
+    os.close(fd)
+    target = os.fsencode(path)
+    if any(bad in target for bad in (b"'", b"\\", b"\n", b"\r")):
+        raise WebSSLError("Unsafe browser NSS database path.")
+    lines = [line.strip() for line in data.splitlines() if line.strip()]
+    if not lines:
+        raise WebSSLError("Invalid browser NSS pkcs11.txt configuration.")
+    saw_internal = False
+    for line in lines:
+        low = line.lower()
+        if low.startswith(b"library="):
+            if low != b"library=":
+                raise WebSSLError(
+                    "Browser NSS database references an external PKCS#11 module; refusing automated modification."
+                )
+            saw_internal = True
+        elif b"configdir=" in low:
+            allowed_cfg = (
+                b"configdir='" + target + b"'",
+                b"configdir='sql:" + target + b"'",
+            )
+            if not any(item in line for item in allowed_cfg):
+                raise WebSSLError(
+                    "Browser NSS pkcs11.txt redirects configdir outside the profile directory."
+                )
+    if not saw_internal:
+        raise WebSSLError("Browser NSS pkcs11.txt lacks an internal PKCS#11 entry.")
+
+
+def _verify_sqlite_file(dir_fd, name):
+    fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not _is_owner_regular(info, strict_mode=False) or info.st_size < 100:
+            raise WebSSLError("Invalid browser NSS SQLite database file.")
+        if os.pread(fd, 16, 0) != b"SQLite format 3\0":
+            raise WebSSLError("Invalid browser NSS SQLite header.")
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
+def _candidate_nss_dirs(nss_roots=None):
+    if nss_roots is not None:
+        return [Path(p) for p in nss_roots]
+    try:
+        home = _abs_path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, WebSSLError):
+        return []
+    candidates = [
+        home / ".pki/nssdb",
+        home / ".local/share/pki/nssdb",
+        home / ".var/app/org.chromium.Chromium/.pki/nssdb",
+        home / ".var/app/com.brave.Browser/.pki/nssdb",
+        home / ".var/app/com.google.Chrome/.pki/nssdb",
+    ]
+    firefox_roots = (
+        home / ".mozilla/firefox",
+        home / ".var/app/org.mozilla.firefox/.mozilla/firefox",
+        home / "snap/firefox/common/.mozilla/firefox",
+    )
+    for base in firefox_roots:
+        try:
+            with _open_dir(base) as base_fd:
+                cursor = os.open(".", _DIR_FLAGS, dir_fd=base_fd)
+                try:
+                    with os.scandir(cursor) as entries:
+                        for entry in sorted(entries, key=lambda e: e.name):
+                            if entry.is_dir(follow_symlinks=False):
+                                candidates.append(base / entry.name)
+                finally:
+                    os.close(cursor)
+        except (FileNotFoundError, OSError, WebSSLError):
+            continue
+    return candidates
+
+
+def _open_verified_nss_dbs(stack, nss_roots=None):
+    verified = []
+    seen_ids = set()
+    for path in _candidate_nss_dirs(nss_roots=nss_roots):
+        try:
+            dir_fd = stack.enter_context(_open_dir(path))
+            _check_dir_stat(os.fstat(dir_fd))
+            info = os.fstat(dir_fd)
+            if info.st_uid != os.getuid() or (stat.S_IMODE(info.st_mode) & 0o022):
+                continue
+            cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
+            try:
+                with os.scandir(cursor) as entries:
+                    names = {entry.name for entry in entries}
+            finally:
+                os.close(cursor)
+            if not _NSS_REQUIRED <= names:
+                continue
+            _validate_nss_pkcs11(path, dir_fd)
+            c_id = _verify_sqlite_file(dir_fd, "cert9.db")
+            k_id = _verify_sqlite_file(dir_fd, "key4.db")
+            key = (info.st_dev, info.st_ino, c_id, k_id)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            verified.append((path, dir_fd, (c_id, k_id)))
+        except (FileNotFoundError, OSError, WebSSLError):
+            continue
+    return verified
+
+
+def _approve_tty_trust():
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            os.write(
+                fd,
+                b"Trusting the local oc-box Studio CA lets host browsers accept oc-box Studio HTTPS\n"
+                b"certificates without warnings. This modifies your user browser NSS trust stores.\n"
+                b"Never share the CA private key (~/.local/share/oc-box/web-tls/studio-ca/ca-key.pem).\n"
+                b"Type TRUST LOCAL CA to continue: ",
+            )
+            return os.read(fd, 128) in (b"TRUST LOCAL CA\n", b"TRUST LOCAL CA\r\n")
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _generate_studio_ca(openssl_bin, dir_fd, ca_path):
+    """Create ca.pem, ca-key.pem, and .studio-ca-v1 inside a locked 0700 dir."""
+    tag = secrets.token_hex(4)
+    ca_cnf_text = (
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "\n"
+        "[dn]\n"
+        f"CN = oc-box Studio Local CA ({tag})\n"
+        "\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical,CA:TRUE,pathlen:0\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n"
+    )
+    with tempfile.TemporaryDirectory(
+        prefix=".ca-stage-", dir=f"/proc/self/fd/{dir_fd}"
+    ) as tmp:
+        os.chmod(tmp, 0o700)
+        stage = Path(tmp)
+        cnf_path = stage / "ca.cnf"
+        key_path = stage / _CA_KEY_NAME
+        cert_path = stage / _CA_CERT_NAME
+        rec_path = stage / _CA_RECORD_NAME
+        _write_private_file(cnf_path, ca_cnf_text.encode("ascii"))
+        _run_openssl(
+            [
+                openssl_bin,
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "3650",
+                "-config",
+                str(cnf_path),
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(cert_path),
+            ],
+            pass_fds=(dir_fd,),
+            error_message="Could not generate the local Studio CA certificate with openssl.",
+        )
+        os.chmod(cert_path, 0o600)
+        os.chmod(key_path, 0o600)
+        cert_bytes = cert_path.read_bytes()
+        key_bytes = key_path.read_bytes()
+        _write_private_file(rec_path, _ca_provenance(cert_bytes, key_bytes))
+        with (
+            open(cert_path, "rb") as c_h,
+            open(key_path, "rb") as k_h,
+        ):
+            _verify_ca_pair_fds(c_h.fileno(), k_h.fileno())
+        os.unlink(cnf_path)
+        stage_dir_fd = os.open(stage.name, _DIR_FLAGS, dir_fd=dir_fd)
+        try:
+            for name in (_CA_CERT_NAME, _CA_KEY_NAME, _CA_RECORD_NAME):
+                os.replace(name, name, src_dir_fd=stage_dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            os.close(stage_dir_fd)
+    return cert_bytes
+
+
+def install_local_ca(
+    *,
+    ca_dir=None,
+    install_trust=True,
+    approve=None,
+    nss_roots=None,
+    certutil_bin=None,
+):
+    """Create (or reuse) the private local Studio CA and optionally install NSS trust.
+
+    When ``install_trust`` is True, requires explicit typed approval on /dev/tty
+    (or an injected ``approve`` callable returning True) before touching any
+    browser NSS database.
+    """
+    _require_host_user(allow_root=not install_trust)
+    openssl_bin = require_openssl()
+    target = Path(ca_dir) if ca_dir is not None else studio_ca_dir()
+
+    certutil = certutil_bin if certutil_bin is not None else _find_certutil()
+    with ExitStack() as stack:
+        nss_dbs = (
+            _open_verified_nss_dbs(stack, nss_roots=nss_roots) if install_trust else []
+        )
+        if install_trust and certutil and nss_dbs:
+            check_approve = approve if approve is not None else _approve_tty_trust
+            try:
+                approved = check_approve() is True
+            except (OSError, UnicodeError):
+                approved = False
+            if not approved:
+                raise WebSSLError(
+                    "Local Studio CA browser trust approval was not given; nothing was modified."
+                )
+
+        try:
+            dir_fd = stack.enter_context(
+                _open_dir(target, create=True, private_leaf=True)
+            )
+        except OSError:
+            raise WebSSLError(
+                "Could not open or create the private local Studio CA directory."
+            ) from None
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise WebSSLError(
+                "Another local Studio CA operation is currently in progress."
+            ) from None
+
+        cursor = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
+        try:
+            with os.scandir(cursor) as entries:
+                names = {entry.name for entry in entries}
+        finally:
+            os.close(cursor)
+
+        created = False
+        if not names:
+            cert_bytes = _generate_studio_ca(openssl_bin, dir_fd, target)
+            created = True
+        elif names == _CA_FILES:
+            with _open_verified_local_ca(ca_dir=target) as verified:
+                if verified is None:
+                    raise WebSSLError("Could not verify existing local Studio CA.")
+                _, _, cert_bytes = verified
+        else:
+            raise WebSSLError(
+                "Local Studio CA directory has unrecognized state; run 'oc-box web --ssl-remove-ca' first."
+            )
+
+        trusted = []
+        if install_trust and certutil and nss_dbs:
+            nickname = _ca_nickname(cert_bytes)
+            for nss_path, nss_fd, expected_ids in nss_dbs:
+                # Re-verify pkcs11.txt and SQLite DB identities after interactive
+                # approval to close any TOCTOU window before invoking certutil.
+                _validate_nss_pkcs11(nss_path, nss_fd)
+                current_ids = (
+                    _verify_sqlite_file(nss_fd, "cert9.db"),
+                    _verify_sqlite_file(nss_fd, "key4.db"),
+                )
+                if current_ids != expected_ids:
+                    raise WebSSLError(
+                        "Browser NSS database changed after approval; refusing trust update."
+                    )
+                with tempfile.TemporaryFile(dir=f"/proc/self/fd/{dir_fd}") as public:
+                    public.write(cert_bytes)
+                    public.seek(0)
+                    try:
+                        res = subprocess.run(
+                            [
+                                certutil,
+                                "-A",
+                                "-a",
+                                "-d",
+                                f"sql:/proc/self/fd/{nss_fd}",
+                                "-h",
+                                "internal",
+                                "-t",
+                                "C,,",
+                                "-n",
+                                nickname,
+                            ],
+                            cwd="/",
+                            env={"PATH": _HELPER_PATH, "LC_ALL": "C"},
+                            stdin=public,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            umask=0o077,
+                            pass_fds=(nss_fd,),
+                            timeout=30,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        raise WebSSLError(
+                            "Could not install the local Studio CA into browser NSS trust."
+                        ) from None
+                    if res.returncode != 0:
+                        raise WebSSLError(
+                            "Browser NSS trust installation failed; inspect your browser certificates."
+                        )
+                trusted.append(nss_path)
+
+        return LocalCAInstallResult(
+            ca_cert_path=target / _CA_CERT_NAME,
+            created=created,
+            trusted_stores=tuple(trusted),
+            certutil_available=bool(certutil),
+            nss_found=len(nss_dbs),
+        )
+
+
+def remove_local_ca(*, ca_dir=None, nss_roots=None, certutil_bin=None):
+    """Remove the local Studio CA from browser NSS trust databases and delete its files."""
+    _require_host_user(allow_root=False)
+    target = Path(ca_dir) if ca_dir is not None else studio_ca_dir()
+    certutil = certutil_bin if certutil_bin is not None else _find_certutil()
+
+    with ExitStack() as stack:
+        try:
+            dir_fd = stack.enter_context(_open_dir(target, private_leaf=False))
+            if os.fstat(dir_fd).st_uid != os.getuid():
+                raise WebSSLError(
+                    "Local Studio CA directory is not owned by this user."
+                )
+        except FileNotFoundError:
+            return LocalCARemoveResult(
+                removed_ca=False,
+                untrusted_stores=(),
+                certutil_available=bool(certutil),
+            )
+        except OSError:
+            raise WebSSLError(
+                "Could not open local Studio CA directory for removal."
+            ) from None
+
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise WebSSLError(
+                "Another local Studio CA operation is currently in progress."
+            ) from None
+
+        nickname = None
+        try:
+            cert_fd, cert_bytes = _open_and_read_owner_file(
+                dir_fd, _CA_CERT_NAME, _CERT_LIMIT, strict_mode=False
+            )
+            os.close(cert_fd)
+            nickname = _ca_nickname(cert_bytes)
+        except (FileNotFoundError, OSError, WebSSLError):
+            nickname = None
+
+        untrusted = []
+        if certutil and nickname:
+            nss_dbs = _open_verified_nss_dbs(stack, nss_roots=nss_roots)
+            for nss_path, nss_fd, _expected_ids in nss_dbs:
+                try:
+                    res = subprocess.run(
+                        [
+                            certutil,
+                            "-D",
+                            "-d",
+                            f"sql:/proc/self/fd/{nss_fd}",
+                            "-h",
+                            "internal",
+                            "-n",
+                            nickname,
+                        ],
+                        cwd="/",
+                        env={"PATH": _HELPER_PATH, "LC_ALL": "C"},
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        umask=0o077,
+                        pass_fds=(nss_fd,),
+                        timeout=30,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        untrusted.append(nss_path)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        for name in (_CA_KEY_NAME, _CA_CERT_NAME, _CA_RECORD_NAME):
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise WebSSLError(
+                    "Could not delete all files inside the local Studio CA directory."
+                ) from None
+
+    try:
+        os.rmdir(target)
+    except OSError:
+        pass
+
+    return LocalCARemoveResult(
+        removed_ca=True,
+        untrusted_stores=tuple(untrusted),
+        certutil_available=bool(certutil),
+    )

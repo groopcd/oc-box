@@ -1943,6 +1943,7 @@ def bind_possession(
     _grant_seconds=None,
     _live_operations=False,
     _tls=None,
+    _tls_bounce=False,
 ):
     """Build the unstarted host state without a serving entrypoint.
 
@@ -2009,6 +2010,8 @@ def bind_possession(
         or type(_auto_panels) is not bool
         or type(_single_lifetime_terminal) is not bool
         or type(_live_operations) is not bool
+        or type(_tls_bounce) is not bool
+        or (_tls_bounce and _tls is None)
         or (_auto_panels and not attached)
         or (not _single_lifetime_terminal and not attached)
         or (_live_operations and not attached)
@@ -2128,6 +2131,7 @@ def bind_possession(
                     else {}
                 ),
                 **({"live_operations": True} if _live_operations else {}),
+                **({"tls_bounce": True} if _tls_bounce else {}),
             )
             if _manager_page
             else None

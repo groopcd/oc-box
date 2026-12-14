@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 from time import monotonic
@@ -722,61 +723,89 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
             def close(self):
                 pass
 
-        for label, ssh_mode in (("local-ssl", False), ("manual-ssh-ssl", True)):
+        for label, ssh_mode, use_ca in (
+            ("local-ssl-self-signed", False, False),
+            ("local-ssl-ca-signed", False, True),
+            ("manual-ssh-ssl-self-signed", True, False),
+            ("manual-ssh-ssl-ca-signed", True, True),
+        ):
             with self.subTest(label=label):
                 written = []
                 bind_calls.clear()
-                with (
-                    patch.object(
-                        web_studio_attach, "AttachedStudioOwner", FakeAttached
-                    ),
-                    patch.object(
-                        web_studio_attach.pairing,
-                        "OriginalPairTransport",
-                        FakeTransport,
-                    ),
-                    patch.object(
-                        web_studio_attach.owners, "_foreground", return_value=True
-                    ),
-                    patch.object(
-                        web_studio_attach.studio_init_offer,
-                        "terminal",
-                        return_value=contextlib.nullcontext(FakeTerminal(written)),
-                    ),
-                    patch.object(
-                        web_studio_attach,
-                        "open_browser_link",
-                        side_effect=AssertionError("no_open should prevent browser"),
-                    ),
-                ):
-                    code, handoff = web_studio_attach.run_live_studio(
-                        SimpleNamespace(),
-                        Path("/work/w1"),
-                        {"id": "a" * 32},
-                        {"url": "http://127.0.0.1:1"},
-                        owning=False,
-                        no_open=True,
-                        ssh_mode=ssh_mode,
-                        ssl_mode=True,
+                with tempfile.TemporaryDirectory() as tls_tmp:
+                    tls_home = Path(tls_tmp) / "web-tls"
+                    ca_dir = tls_home / "studio-ca"
+                    if use_ca:
+                        env = dict(os.environ)
+                        env.pop("OC_BOX_CONTAINER", None)
+                        with patch.dict(os.environ, env, clear=True):
+                            web_ssl.install_local_ca(ca_dir=ca_dir, install_trust=False)
+                    with (
+                        patch.object(
+                            web_ssl.box_paths, "web_tls_home", return_value=tls_home
+                        ),
+                        patch.object(
+                            web_studio_attach, "AttachedStudioOwner", FakeAttached
+                        ),
+                        patch.object(
+                            web_studio_attach.pairing,
+                            "OriginalPairTransport",
+                            FakeTransport,
+                        ),
+                        patch.object(
+                            web_studio_attach.owners, "_foreground", return_value=True
+                        ),
+                        patch.object(
+                            web_studio_attach.studio_init_offer,
+                            "terminal",
+                            return_value=contextlib.nullcontext(FakeTerminal(written)),
+                        ),
+                        patch.object(
+                            web_studio_attach,
+                            "open_browser_link",
+                            side_effect=AssertionError(
+                                "no_open should prevent browser"
+                            ),
+                        ),
+                    ):
+                        code, handoff = web_studio_attach.run_live_studio(
+                            SimpleNamespace(),
+                            Path("/work/w1"),
+                            {"id": "a" * 32},
+                            {"url": "http://127.0.0.1:1"},
+                            owning=False,
+                            no_open=True,
+                            ssh_mode=ssh_mode,
+                            ssl_mode=True,
+                        )
+                    self.assertEqual((code, handoff), (0, None))
+                    self.assertEqual(len(bind_calls), 1)
+                    self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
+                    expect_bounce = (not use_ca) or ssh_mode
+                    self.assertEqual(
+                        bool(bind_calls[0].get("tls_bounce", False)), expect_bounce
                     )
-                self.assertEqual((code, handoff), (0, None))
-                self.assertEqual(len(bind_calls), 1)
-                self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
-                tls_arg = bind_calls[0].get("tls")
-                self.assertIsInstance(tls_arg, dict)
-                self.assertEqual(
-                    set(tls_arg.keys()),
-                    {reservations.Role.MANAGER, reservations.Role.NATIVE},
-                )
-                self.assertTrue(
-                    all(isinstance(ctx, ssl.SSLContext) for ctx in tls_arg.values())
-                )
-                text = "".join(written)
-                self.assertIn("https://manager.", text)
-                self.assertIn("self-signed", text)
-                if ssh_mode:
-                    self.assertIn("--ssh-host <remote-host> --workspace", text)
-                    self.assertIn("--ssl", text)
+                    tls_arg = bind_calls[0].get("tls")
+                    self.assertIsInstance(tls_arg, dict)
+                    self.assertEqual(
+                        set(tls_arg.keys()),
+                        {reservations.Role.MANAGER, reservations.Role.NATIVE},
+                    )
+                    self.assertTrue(
+                        all(isinstance(ctx, ssl.SSLContext) for ctx in tls_arg.values())
+                    )
+                    text = "".join(written)
+                    self.assertIn("https://manager.", text)
+                    if ssh_mode:
+                        self.assertIn("--ssh-host <remote-host> --workspace", text)
+                        self.assertIn("--ssl", text)
+                        self.assertIn("twice in the same tab", text)
+                    elif use_ca:
+                        self.assertIn("local oc-box Studio CA", text)
+                    else:
+                        self.assertIn("self-signed", text)
+                        self.assertIn("twice in the same tab", text)
+                        self.assertIn("--ssl-install-ca", text)
 
     def test_ssh_host_with_ssl_accepts_https_and_refuses_http_downgrade(self):
         def write_fake_ssh(path: Path, scheme="https", unsupported_ssl=False):
@@ -1004,6 +1033,580 @@ assert.throws(() => mod.createManagerTerminalTransport(
   {{ location: {{ origin: `ftp://manager.${{hex}}.localhost:41234` }} }},
   {{ sign: async () => new Uint8Array(32), current: () => true }}
 ), TypeError);
+"""
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class StudioTLSBounceAndLocalCATests(unittest.TestCase):
+    def test_live_https_tls_bounce_303_and_refusal_matrix(self):
+        # 1. page.load sets data-tls-bounce on HTTPS and refuses it on plain HTTP
+        alloc_http = reservations.DualReservations(scheme="http")
+        try:
+            pair_http = alloc_http.take()
+            with self.assertRaises(ValueError):
+                page.load(pair_http, tls_bounce=True)
+        finally:
+            alloc_http.close()
+
+        alloc = reservations.DualReservations(scheme="https")
+        coordinator = None
+        try:
+            pair = alloc.take()
+            loaded_bounce = page.load(pair, tls_bounce=True)
+            self.assertIn(b'data-tls-bounce="true"', loaded_bounce.html)
+            loaded_plain = page.load(pair, tls_bounce=False)
+            self.assertNotIn(b"data-tls-bounce", loaded_plain.html)
+
+            mgr_ctx, nat_ctx = web_ssl.create_transient_studio_tls(
+                pair.manager.hostname, pair.native.hostname
+            )
+            scope = object()
+            listening = alloc.activate(
+                pair, expected_scope=scope, recheck=lambda _p, *, deadline: scope
+            )
+            coordinator = acceptors.PairedAcceptors(
+                alloc,
+                listening,
+                observe=lambda _l, *, deadline: scope,
+                native=lambda site, use: ingress._exchange(
+                    coordinator, site, use, lambda _l, **_kw: None, lambda _r: None
+                ),
+                manager=lambda site, use: ingress._exchange(
+                    coordinator, site, use, lambda _l, **_kw: None, lambda _r: None
+                ),
+                tls={
+                    reservations.Role.MANAGER: mgr_ctx,
+                    reservations.Role.NATIVE: nat_ctx,
+                },
+            )
+            self.assertTrue(coordinator.start())
+            cli_ctx = _client_ssl_context()
+
+            # Valid GET /oc-box/studio/tls-bounce returns exact pinned 303 to manager /studio
+            with socket.create_connection(pair.native.address, timeout=2.0) as raw:
+                with cli_ctx.wrap_socket(
+                    raw, server_hostname=pair.native.hostname
+                ) as tls_sock:
+                    tls_sock.sendall(
+                        (
+                            "GET /oc-box/studio/tls-bounce HTTP/1.1\r\n"
+                            f"Host: {pair.native.authority}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    chunks = []
+                    while True:
+                        part = tls_sock.recv(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    resp = b"".join(chunks)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 303 See Other\r\n"))
+            self.assertIn(
+                f"Location: {pair.manager.origin}/studio\r\n".encode("ascii"), resp
+            )
+            self.assertIn(b"X-Content-Type-Options: nosniff\r\n", resp)
+            self.assertIn(b"Referrer-Policy: no-referrer\r\n", resp)
+            self.assertIn(b"Cache-Control: no-store\r\n", resp)
+            self.assertIn(b"Content-Length: 0\r\n", resp)
+            self.assertTrue(resp.endswith(b"\r\n\r\n"))
+
+            # Refusal matrix: query string (no open redirect), cookies, POST, wrong host, manager role
+            bad_requests = [
+                (
+                    "query-string",
+                    f"GET /oc-box/studio/tls-bounce?next=https://evil.example HTTP/1.1\r\nHost: {pair.native.authority}\r\n\r\n",
+                ),
+                (
+                    "cookie",
+                    f"GET /oc-box/studio/tls-bounce HTTP/1.1\r\nHost: {pair.native.authority}\r\nCookie: a=1\r\n\r\n",
+                ),
+                (
+                    "post",
+                    f"POST /oc-box/studio/tls-bounce HTTP/1.1\r\nHost: {pair.native.authority}\r\nContent-Length: 0\r\n\r\n",
+                ),
+                (
+                    "wrong-host",
+                    f"GET /oc-box/studio/tls-bounce HTTP/1.1\r\nHost: {pair.manager.authority}\r\n\r\n",
+                ),
+                (
+                    "surplus-body",
+                    f"GET /oc-box/studio/tls-bounce HTTP/1.1\r\nHost: {pair.native.authority}\r\n\r\nEXTRA",
+                ),
+            ]
+            for label, raw_req in bad_requests:
+                with self.subTest(bounce_refusal=label):
+                    with socket.create_connection(
+                        pair.native.address, timeout=2.0
+                    ) as raw:
+                        with cli_ctx.wrap_socket(
+                            raw, server_hostname=pair.native.hostname
+                        ) as tls_sock:
+                            tls_sock.sendall(raw_req.encode("ascii"))
+                            self.assertEqual(tls_sock.recv(4096), b"")
+
+            # Manager role MUST refuse /oc-box/studio/tls-bounce
+            with socket.create_connection(pair.manager.address, timeout=2.0) as raw:
+                with cli_ctx.wrap_socket(
+                    raw, server_hostname=pair.manager.hostname
+                ) as tls_sock:
+                    tls_sock.sendall(
+                        (
+                            "GET /oc-box/studio/tls-bounce HTTP/1.1\r\n"
+                            f"Host: {pair.manager.authority}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    self.assertEqual(tls_sock.recv(4096), b"")
+        finally:
+            if coordinator is not None:
+                coordinator.drain_review(timeout=5.0)
+            else:
+                alloc.close()
+
+        # Plain HTTP native listener MUST refuse /oc-box/studio/tls-bounce
+        alloc_http = reservations.DualReservations(scheme="http")
+        coordinator = None
+        try:
+            pair_http = alloc_http.take()
+            scope = object()
+            listening = alloc_http.activate(
+                pair_http, expected_scope=scope, recheck=lambda _p, *, deadline: scope
+            )
+            coordinator = acceptors.PairedAcceptors(
+                alloc_http,
+                listening,
+                observe=lambda _l, *, deadline: scope,
+                native=lambda site, use: ingress._exchange(
+                    coordinator, site, use, lambda _l, **_kw: None, lambda _r: None
+                ),
+                manager=None,
+            )
+            self.assertTrue(coordinator.start())
+            with socket.create_connection(pair_http.native.address, timeout=2.0) as raw:
+                raw.sendall(
+                    (
+                        "GET /oc-box/studio/tls-bounce HTTP/1.1\r\n"
+                        f"Host: {pair_http.native.authority}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                self.assertEqual(raw.recv(4096), b"")
+        finally:
+            if coordinator is not None:
+                coordinator.drain_review(timeout=5.0)
+            else:
+                alloc_http.close()
+
+    def test_local_studio_ca_install_leaf_signing_nss_trust_and_remove(self):
+        env = dict(os.environ)
+        env.pop("OC_BOX_CONTAINER", None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            root = Path(tmp)
+            ca_dir = root / "studio-ca"
+
+            # Fake Chromium + Firefox NSS DBs + one malicious external PKCS#11 DB
+            chromium_nss = root / "chromium-nssdb"
+            firefox_nss = root / "firefox-profile"
+            evil_nss = root / "evil-nssdb"
+            for d in (chromium_nss, firefox_nss, evil_nss):
+                d.mkdir(mode=0o700)
+                (d / "cert9.db").write_bytes(b"SQLite format 3\0" + b"\0" * 128)
+                (d / "key4.db").write_bytes(b"SQLite format 3\0" + b"\0" * 128)
+                (d / "cert9.db").chmod(0o600)
+                (d / "key4.db").chmod(0o600)
+            (chromium_nss / "pkcs11.txt").write_text(
+                "library=\n"
+                "name=NSS Internal PKCS #11 Module\n"
+                f"parameters=configdir='sql:{chromium_nss}' certPrefix='' keyPrefix=''\n"
+                "NSS=Flags=internal,critical\n"
+            )
+            (firefox_nss / "pkcs11.txt").write_text(
+                "library=\n"
+                "name=NSS Internal PKCS #11 Module\n"
+                "NSS=Flags=internal,critical\n"
+            )
+            (evil_nss / "pkcs11.txt").write_text(
+                "library=/tmp/evil.so\nname=Evil Module\n"
+            )
+            for d in (chromium_nss, firefox_nss, evil_nss):
+                (d / "pkcs11.txt").chmod(0o600)
+
+            log_file = root / "certutil.log"
+            fake_certutil = root / "certutil"
+            fake_certutil.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"log = {str(log_file)!r}\n"
+                "stdin_data = sys.stdin.read()\n"
+                "rec = {'argv': sys.argv[1:], 'has_cert': 'BEGIN CERTIFICATE' in stdin_data, 'has_key': 'PRIVATE KEY' in stdin_data}\n"
+                "with open(log, 'a') as fh:\n"
+                "    fh.write(json.dumps(rec) + '\\n')\n"
+                "raise SystemExit(0)\n"
+            )
+            fake_certutil.chmod(0o755)
+
+            # Explicitly verify host-only / non-root guard
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(web_ssl.os, "getuid", return_value=0),
+                patch.object(web_ssl.os, "geteuid", return_value=0),
+            ):
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "normal host user"):
+                    web_ssl._require_host_user(allow_root=False)
+            with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "outside containers"):
+                    web_ssl._require_host_user(allow_root=True)
+
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(web_ssl, "_require_host_user"),
+            ):
+                # 1. Refused approval leaves CA uncreated and certutil uncalled
+                with self.assertRaisesRegex(
+                    web_ssl.WebSSLError, "approval was not given"
+                ):
+                    web_ssl.install_local_ca(
+                        ca_dir=ca_dir,
+                        install_trust=True,
+                        approve=lambda: False,
+                        nss_roots=[chromium_nss, firefox_nss, evil_nss],
+                        certutil_bin=str(fake_certutil),
+                    )
+                self.assertFalse(ca_dir.exists())
+                self.assertFalse(log_file.exists())
+
+                # 1b. Swapping cert9.db or injecting pkcs11 module during approve() fails closed!
+                def tamper_during_approve():
+                    (chromium_nss / "pkcs11.txt").write_text(
+                        "library=/tmp/evil.so\nname=Evil\n"
+                    )
+                    return True
+
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "external PKCS#11"):
+                    web_ssl.install_local_ca(
+                        ca_dir=ca_dir,
+                        install_trust=True,
+                        approve=tamper_during_approve,
+                        nss_roots=[chromium_nss],
+                        certutil_bin=str(fake_certutil),
+                    )
+                self.assertFalse(log_file.exists())
+                # Restore valid pkcs11.txt and remove CA created during aborted trust step
+                (chromium_nss / "pkcs11.txt").write_text(
+                    "library=\n"
+                    "name=NSS Internal PKCS #11 Module\n"
+                    f"parameters=configdir='sql:{chromium_nss}' certPrefix='' keyPrefix=''\n"
+                    "NSS=Flags=internal,critical\n"
+                )
+                (chromium_nss / "pkcs11.txt").chmod(0o600)
+                web_ssl.remove_local_ca(
+                    ca_dir=ca_dir, nss_roots=[], certutil_bin=str(fake_certutil)
+                )
+
+                # 2. Approved install creates CA + trusts Chromium & Firefox, skips evil_nss
+                res = web_ssl.install_local_ca(
+                    ca_dir=ca_dir,
+                    install_trust=True,
+                    approve=lambda: True,
+                    nss_roots=[chromium_nss, firefox_nss, evil_nss],
+                    certutil_bin=str(fake_certutil),
+                )
+                self.assertTrue(res.created)
+                self.assertEqual(res.ca_cert_path, ca_dir / "ca.pem")
+                self.assertEqual(set(res.trusted_stores), {chromium_nss, firefox_nss})
+                self.assertNotIn(evil_nss, res.trusted_stores)
+                self.assertEqual(stat.S_IMODE(ca_dir.stat().st_mode), 0o700)
+                self.assertEqual(
+                    stat.S_IMODE((ca_dir / "ca-key.pem").stat().st_mode), 0o600
+                )
+
+                entries = [
+                    json.loads(line)
+                    for line in log_file.read_text().splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(entries), 2)
+                for entry in entries:
+                    self.assertIn("-A", entry["argv"])
+                    self.assertIn("C,,", entry["argv"])
+                    self.assertTrue(entry["has_cert"])
+                    self.assertFalse(
+                        entry["has_key"],
+                        "CA private key must never be piped to certutil",
+                    )
+
+                # 3. create_studio_tls signs ephemeral leaf verified strictly against ca.pem!
+                lbl = "d" * 32
+                mgr_host = f"manager.{lbl}.localhost"
+                nat_host = f"native.{lbl}.localhost"
+                tmp_leaf = root / "leaf-tmp"
+                tmp_leaf.mkdir(mode=0o700)
+                with patch.dict(
+                    os.environ,
+                    {"TMPDIR": str(tmp_leaf), "XDG_RUNTIME_DIR": str(tmp_leaf)},
+                ):
+                    bundle = web_ssl.create_studio_tls(
+                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                    )
+                self.assertTrue(bundle.ca_signed)
+                self.assertEqual(list(tmp_leaf.iterdir()), [])
+
+                strict_cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                strict_cli.minimum_version = ssl.TLSVersion.TLSv1_2
+                strict_cli.verify_mode = ssl.CERT_REQUIRED
+                strict_cli.check_hostname = True
+                strict_cli.load_verify_locations(cafile=str(ca_dir / "ca.pem"))
+                strict_cli.set_alpn_protocols(["http/1.1"])
+
+                for srv_ctx, host in (
+                    (bundle.manager_ctx, mgr_host),
+                    (bundle.native_ctx, nat_host),
+                ):
+                    c_in, c_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+                    s_in, s_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+                    cli = strict_cli.wrap_bio(c_in, c_out, server_hostname=host)
+                    srv = srv_ctx.wrap_bio(s_in, s_out, server_side=True)
+                    for _ in range(16):
+                        for side in (cli, srv):
+                            try:
+                                side.do_handshake()
+                            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                                pass
+                        if d := c_out.read():
+                            s_in.write(d)
+                        if d := s_out.read():
+                            c_in.write(d)
+                    self.assertEqual(srv.selected_alpn_protocol(), "http/1.1")
+
+                # Cross-role SNI MUST still fail even when CA-signed!
+                with self.assertRaises(ssl.SSLError):
+                    _memory_handshake(bundle.manager_ctx, nat_host)
+
+                # 4. Tampered provenance / unsafe permissions MUST fail closed on create_studio_tls
+                saved_rec = (ca_dir / ".studio-ca-v1").read_bytes()
+                (ca_dir / ".studio-ca-v1").write_bytes(
+                    b"0" * 64 + b"\n" + b"0" * 64 + b"\n"
+                )
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "provenance"):
+                    web_ssl.create_studio_tls(
+                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                    )
+                (ca_dir / ".studio-ca-v1").write_bytes(saved_rec)
+
+                ca_dir.chmod(0o755)
+                with self.assertRaisesRegex(web_ssl.WebSSLError, "permissions"):
+                    web_ssl.create_studio_tls(
+                        mgr_host, nat_host, allow_local_ca=True, ca_dir=ca_dir
+                    )
+
+                # 5. remove_local_ca recovers 0755 dir, untrusts both NSS DBs, and deletes CA files
+                log_file.write_text("")
+                rem = web_ssl.remove_local_ca(
+                    ca_dir=ca_dir,
+                    nss_roots=[chromium_nss, firefox_nss, evil_nss],
+                    certutil_bin=str(fake_certutil),
+                )
+                self.assertTrue(rem.removed_ca)
+                self.assertEqual(set(rem.untrusted_stores), {chromium_nss, firefox_nss})
+                self.assertFalse(ca_dir.exists())
+                del_entries = [
+                    json.loads(line)
+                    for line in log_file.read_text().splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(del_entries), 2)
+                for entry in del_entries:
+                    self.assertIn("-D", entry["argv"])
+
+    def test_ssl_ca_cli_flags_and_container_guards(self):
+        # Mutually exclusive at parser level
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                service.parse_web_args(["--ssl-install-ca", "--ssl-remove-ca"])
+
+        env = dict(os.environ)
+        env.pop("OC_BOX_CONTAINER", None)
+        with patch.dict(os.environ, env, clear=True):
+            # Disallowed with launch/SSH flags
+            for bad_argv in (
+                ["web", "--ssl-install-ca", "--ssl"],
+                ["web", "--ssl-install-ca", "--ssh"],
+                ["web", "--ssl-install-ca", "--project", "/tmp"],
+                ["web", "--ssl-remove-ca", "--port", "8443"],
+            ):
+                with self.subTest(bad_argv=bad_argv):
+                    with self.assertRaisesRegex(
+                        box.BoxError, "standalone host commands"
+                    ):
+                        box.main(bad_argv)
+
+            # Standalone --ssl-install-ca & --ssl-remove-ca do NOT touch workspaces/Podman
+            with tempfile.TemporaryDirectory() as tmp:
+                ca_dir = Path(tmp) / "studio-ca"
+                out = io.StringIO()
+                with (
+                    patch.object(web_ssl, "studio_ca_dir", return_value=ca_dir),
+                    patch.object(
+                        web_ssl,
+                        "install_local_ca",
+                        return_value=web_ssl.LocalCAInstallResult(
+                            ca_cert_path=ca_dir / "ca.pem",
+                            created=True,
+                            trusted_stores=(Path("/home/user/.pki/nssdb"),),
+                            certutil_available=True,
+                            nss_found=1,
+                        ),
+                    ) as mock_install,
+                    patch.object(box, "workspace_paths", return_value=[]),
+                    contextlib.redirect_stdout(out),
+                ):
+                    rc = box.main(["web", "--ssl-install-ca"])
+                self.assertEqual(rc, 0)
+                mock_install.assert_called_once()
+                self.assertIn("Created private local Studio CA", out.getvalue())
+
+                out2 = io.StringIO()
+                with (
+                    patch.object(
+                        web_ssl,
+                        "remove_local_ca",
+                        return_value=web_ssl.LocalCARemoveResult(
+                            removed_ca=True,
+                            untrusted_stores=(Path("/home/user/.pki/nssdb"),),
+                            certutil_available=True,
+                        ),
+                    ) as mock_remove,
+                    contextlib.redirect_stdout(out2),
+                ):
+                    rc2 = box.main(["web", "--ssl-remove-ca"])
+                self.assertEqual(rc2, 0)
+                mock_remove.assert_called_once()
+                self.assertIn("Removed private local Studio CA", out2.getvalue())
+
+        # Refused inside container
+        with patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}):
+            with self.assertRaisesRegex(box.BoxError, "host terminal"):
+                box.main(["web", "--ssl-install-ca"])
+
+    def test_js_bootstrap_same_tab_tls_bounce_and_scrub(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not available")
+        boot_path = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "oc_box"
+            / "web_manager_bootstrap.mjs"
+        )
+        script = f"""
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+const hex = "e".repeat(32);
+const mgrOrigin = `https://manager.${{hex}}.localhost:41234`;
+const natOrigin = `https://native.${{hex}}.localhost:41235`;
+const invite = "A".repeat(42) + "A";
+const store = new Map();
+const sessionStorageMock = {{
+  getItem: k => store.has(k) ? store.get(k) : null,
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+}};
+
+function setupEnv(hashValue, tlsBounce) {{
+  let replaced = null;
+  let historyUrl = null;
+  let fetched = [];
+  const makeEl = (extra = {{}}) => ({{
+    hidden: true,
+    isConnected: true,
+    dataset: {{}},
+    textContent: "",
+    hasChildNodes: () => false,
+    ...extra,
+  }});
+  const elements = {{
+    "studio-launch": makeEl({{ hidden: false, dataset: tlsBounce ? {{ tlsBounce: "true" }} : {{}} }}),
+    "studio-status": makeEl(),
+    "studio-frame": makeEl({{ hidden: false, dataset: {{ nativeOrigin: natOrigin }} }}),
+    "studio-approval-check": makeEl(),
+    "studio-approved-panels": makeEl(),
+    "studio-settings": null,
+    "studio-workspace-actions": null,
+    "studio-terminal": null,
+    "studio-chat-choice": null,
+  }};
+  globalThis.document = {{
+    getElementById: id => elements[id] ?? null,
+    createElement: () => makeEl(),
+  }};
+  globalThis.isSecureContext = true;
+  globalThis.sessionStorage = sessionStorageMock;
+  globalThis.location = {{
+    origin: mgrOrigin,
+    pathname: "/studio",
+    search: "",
+    hash: hashValue,
+    href: `${{mgrOrigin}}/studio${{hashValue}}`,
+    replace: url => {{ replaced = url; }},
+  }};
+  globalThis.history = {{
+    replaceState: (_s, _t, url) => {{
+      historyUrl = url;
+      globalThis.location.href = url;
+      globalThis.location.hash = "";
+    }},
+  }};
+  globalThis.window = globalThis;
+  globalThis.window.top = globalThis;
+  globalThis.window.addEventListener = () => {{}};
+  globalThis.window.removeEventListener = () => {{}};
+  globalThis.fetch = async (url, init) => {{
+    fetched.push({{ url, body: init?.body }});
+    throw new Error("stop-after-enroll-post");
+  }};
+  return {{ getReplaced: () => replaced, getHistoryUrl: () => historyUrl, getFetched: () => fetched }};
+}}
+
+const baseHref = pathToFileURL({str(boot_path)!r}).href;
+
+// 1. First arrival with #invite + data-tls-bounce=true saves to sessionStorage and bounces same tab
+const r1 = setupEnv("#" + invite, true);
+await import(baseHref + "?step=1");
+await new Promise(r => setTimeout(r, 30));
+assert.equal(r1.getHistoryUrl(), `${{mgrOrigin}}/studio`);
+assert.equal(r1.getReplaced(), `${{natOrigin}}/oc-box/studio/tls-bounce`);
+assert.equal(r1.getFetched().length, 0, "must not spend invitation before bounce");
+assert.equal(store.get("oc-box-studio-tls-invite"), invite);
+assert.equal(store.get("oc-box-studio-tls-bounced"), mgrOrigin);
+
+// 2. Return arrival after 303 (no #hash) pops & scrubs sessionStorage immediately and posts invite!
+const r2 = setupEnv("", true);
+await import(baseHref + "?step=2");
+await new Promise(r => setTimeout(r, 40));
+assert.equal(r2.getReplaced(), null, "must not bounce a second time");
+assert.equal(store.has("oc-box-studio-tls-invite"), false, "invite must be scrubbed from sessionStorage");
+assert.equal(store.has("oc-box-studio-tls-bounced"), false, "bounce flag must be scrubbed");
+assert.equal(r2.getFetched().length, 1);
+assert.equal(r2.getFetched()[0].url, `${{mgrOrigin}}/studio`);
+assert.ok(String(r2.getFetched()[0].body).startsWith(`invite=${{invite}}&key=`));
+
+// 3. Reloading afterwards with empty hash does NOT loop!
+const r3 = setupEnv("", true);
+await import(baseHref + "?step=3");
+await new Promise(r => setTimeout(r, 30));
+assert.equal(r3.getReplaced(), null);
+assert.equal(r3.getFetched().length, 0);
 """
         res = subprocess.run(
             [node, "--input-type=module", "-e", script],

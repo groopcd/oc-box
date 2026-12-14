@@ -2402,21 +2402,23 @@ def run_live_studio(
             if pair is None:
                 raise AttachedStudioError("Could not reserve Studio loopback origins.")
             tls_contexts = None
+            tls_ca_signed = False
             if ssl_mode:
                 if __package__:
                     from . import web_ssl
                 else:
                     import web_ssl
                 try:
-                    mgr_ctx, nat_ctx = web_ssl.create_transient_studio_tls(
+                    tls_bundle = web_ssl.create_studio_tls(
                         pair.manager.hostname, pair.native.hostname
                     )
                 except web_ssl.WebSSLError as exc:
                     raise AttachedStudioError(str(exc)) from None
                 tls_contexts = {
-                    ports.Role.MANAGER: mgr_ctx,
-                    ports.Role.NATIVE: nat_ctx,
+                    ports.Role.MANAGER: tls_bundle.manager_ctx,
+                    ports.Role.NATIVE: tls_bundle.native_ctx,
                 }
+                tls_ca_signed = tls_bundle.ca_signed
             transport = pairing.OriginalPairTransport(attached, allocation, pair)
             attached._reviewed_gateway = transport
 
@@ -2439,6 +2441,11 @@ def run_live_studio(
                 grant_seconds=LIVE_GRANT_SECONDS,
                 **({"reserve_ttl": 300} if (ssh_mode or ssl_mode) else {}),
                 **({"tls": tls_contexts} if tls_contexts is not None else {}),
+                **(
+                    {"tls_bounce": True}
+                    if ssl_mode and (not tls_ca_signed or ssh_mode)
+                    else {}
+                ),
             )
             coordinator = state.coordinator
             if full_mode:
@@ -2474,8 +2481,12 @@ def run_live_studio(
                 ssh_header = ""
                 ssh_guide = ""
                 ssl_note = (
-                    "Transient self-signed HTTPS enabled for this run; accept the browser warning "
-                    "(and the sibling origin prompt if shown).\n"
+                    (
+                        "HTTPS enabled using your local oc-box Studio CA (no browser warning expected if trusted).\n"
+                        if tls_ca_signed
+                        else "Transient self-signed HTTPS enabled for this run; accept the browser warning "
+                        "twice in the same tab (run 'oc-box web --ssl-install-ca' once for warning-free local HTTPS).\n"
+                    )
                     if ssl_mode and (not ssh_mode or validated_nonce is None)
                     else ""
                 )
@@ -2501,7 +2512,7 @@ def run_live_studio(
                         )
                         ssl_flag = " --ssl" if ssl_mode else ""
                         ssl_step = (
-                            "     Accept the transient self-signed certificate warning (and sibling prompt if shown).\n"
+                            "     Accept the transient self-signed certificate warning twice in the same tab.\n"
                             if ssl_mode
                             else ""
                         )

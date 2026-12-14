@@ -9921,6 +9921,88 @@ def main(argv=None):
             raise BoxError(
                 "Run 'oc-box web' from a host terminal; host workspace services are not exposed inside containers."
             )
+        if web.ssl_install_ca or web.ssl_remove_ca:
+            disallowed = (
+                web.ssl
+                or web.ssh
+                or web.ssh_host is not None
+                or web.remote_oc_box is not None
+                or web.project is not None
+                or web.workspace is not None
+                or web.session is not None
+                or web.port != 0
+                or web.no_open
+                or web.read_only
+                or web.send_only
+                or web.no_vault
+                or web.live_history_sync is not None
+                or web.live_history_sync_sidebar is not None
+            )
+            if disallowed:
+                raise BoxError(
+                    "--ssl-install-ca and --ssl-remove-ca are standalone host commands and "
+                    "cannot be combined with Studio launch or SSH options."
+                )
+            if __package__:
+                from . import web_ssl, web_tls_cli
+            else:
+                import web_ssl
+                import web_tls_cli
+            try:
+                if web.ssl_install_ca:
+                    web_tls_cli._ensure_not_registered_project(
+                        sys.modules[__name__], web_ssl.studio_ca_dir().parent
+                    )
+                    res = web_ssl.install_local_ca()
+                    verb = "Created" if res.created else "Verified existing"
+                    print(f"{verb} private local Studio CA: {res.ca_cert_path}")
+                    if res.trusted_stores:
+                        print(
+                            f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s):"
+                        )
+                        for store in res.trusted_stores:
+                            print(f"  - {store}")
+                        print(
+                            "Restart your browser if it is already open, then run 'oc-box web --ssl' "
+                            "for warning-free local HTTPS."
+                        )
+                    elif not res.certutil_available:
+                        print(
+                            "System 'certutil' (nss-tools / libnss3-tools) was not found, so browser "
+                            "NSS databases were not modified automatically."
+                        )
+                        print(
+                            f"Import {res.ca_cert_path} into your browser Authorities settings "
+                            "(or install certutil and re-run 'oc-box web --ssl-install-ca')."
+                        )
+                    else:
+                        print(
+                            "No initialized Chromium/Brave/Firefox NSS databases were found under your home directory."
+                        )
+                        print(
+                            f"Open your browser once and re-run 'oc-box web --ssl-install-ca', or "
+                            f"import {res.ca_cert_path} into your browser Authorities settings."
+                        )
+                else:
+                    res = web_ssl.remove_local_ca()
+                    if not res.removed_ca:
+                        print("No local Studio CA was installed.")
+                    else:
+                        print("Removed private local Studio CA files.")
+                        if res.untrusted_stores:
+                            print(
+                                f"Removed CA trust from {len(res.untrusted_stores)} browser NSS database(s):"
+                            )
+                            for store in res.untrusted_stores:
+                                print(f"  - {store}")
+                        elif not res.certutil_available:
+                            print(
+                                "System 'certutil' was not found; if you imported the CA manually "
+                                "into a browser, remove 'oc-box Studio Local CA' in browser settings."
+                            )
+            except web_ssl.WebSSLError as exc:
+                raise BoxError(str(exc)) from None
+            return 0
         if not 0 <= web.port <= 65535:
             raise BoxError("--port must be 0 (automatic) or 1..65535.")
         if web.session is not None and not valid_session_id(web.session):

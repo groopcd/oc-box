@@ -29,6 +29,7 @@ oc\-box runtime\-check VERSION
 oc\-box completion bash
 oc\-box addon [NAME [on|off]] [\-\-project PATH | \-\-workspace ID]
 oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-read\-only | \-\-send\-only] [\-\-port N] [\-\-no\-open] [\-\-ssl] [\-\-ssh | \-\-ssh\-host DEST [\-\-remote\-oc\-box PATH]] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box web \-\-ssl\-install\-ca | \-\-ssl\-remove\-ca
 oc\-box \-\-status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box logs [\-\-log\-dir PATH] [\-\-project PATH | \-\-workspace ID] [\-\-level LEVEL | \-\-verbose[=LEVEL]] [\-\-limit N] [\-\-tail [\-\-details]] [\-f | \-\-follow] [\-\-json | \-\-table]
@@ -1140,11 +1141,16 @@ Web only. Select the host\-loopback Studio manager port: 0 (default) chooses a f
 Web only. Print the one\-use Studio browser link instead of invoking the host browser. Studio still runs until Ctrl\-C or workspace stop.
 .SS \-\-ssl
 .PP
-Web only. Serve Studio over HTTPS/WSS using an automatic, transient per\-run self\-signed ECDSA P\-256 TLS certificate generated via system \fBopenssl\fR and loaded directly into SNI\-isolated in\-memory \fBssl.SSLContext\fR objects (all temporary key/certificate files are unlinked before serving begins). Extends the initial one\-use pairing window to 5 minutes so you have time to accept the browser's self\-signed certificate warning (and, if prompted in Studio, open the one\-click sibling\-origin certificate link and return to Studio). Compatible with local \fBoc\-box web \-\-ssl\fR, remote \fBoc\-box web \-\-ssh \-\-ssl\fR, and one\-command \fBoc\-box web \-\-ssh\-host DEST \-\-ssl\fR (which refuses any plain \fBhttp:/\:/\:\fR downgrade).
+Web only. Serve Studio over HTTPS/WSS using a fresh per\-run ECDSA P\-256 leaf certificate generated via system \fBopenssl\fR and loaded directly into SNI\-isolated in\-memory \fBssl.SSLContext\fR objects (all temporary leaf files are unlinked before serving begins).
+.PP
+\- **With an opt\-in local Studio CA (\fBoc\-box web \-\-ssl\-install\-ca\fR):** Automatically   signs each ephemeral per\-run leaf certificate with your private local CA so   Studio opens locally in one tab with **zero browser warnings**. \- **Without a local CA (or over \fB\-\-ssh\fR / \fB\-\-ssh\-host\fR):** Mints a transient   self\-signed certificate and uses an automatic **same\-tab redirect bounce**   (\fBmanager\fR → \fBnative /\:oc\-box/\:studio/\:tls\-bounce\fR \fB303\fR → \fBmanager\fR) so you   simply click through the two browser certificate prompts in one single tab   without opening a second tab (with a fallback link if \fBsessionStorage\fR is   disabled). Extends the initial one\-use pairing window to 5 minutes. \- Compatible with local \fBoc\-box web \-\-ssl\fR, remote \fBoc\-box web \-\-ssh \-\-ssl\fR,   and one\-command \fBoc\-box web \-\-ssh\-host DEST \-\-ssl\fR (which refuses any plain   \fBhttp:/\:/\:\fR downgrade).
 .PP
 .nf
 .fam C
-# Local transient HTTPS Studio:
+# Optional one\-time setup for zero\-warning local HTTPS:
+oc\-box web \-\-ssl\-install\-ca
+
+# Local HTTPS Studio (warning\-free if local CA installed, else automatic same\-tab bounce):
 oc\-box web \-\-project ~/devel/demo \-\-ssl
 
 # Remote SSH\-forwarded transient HTTPS Studio in one command:
@@ -1152,6 +1158,24 @@ oc\-box web \-\-ssh\-host user@devbox \-\-project /work/demo \-\-ssl
 
 # Inside an existing remote SSH session:
 oc\-box web \-\-ssh \-\-ssl \-\-project ~/devel/demo
+.fam T
+.fi
+.SS \-\-ssl\-install\-ca
+.PP
+Web host\-only standalone command (cannot be combined with Studio launch or SSH options; never starts, unlocks, or mutates workspaces). Creates a private local ECDSA P\-256 root CA under \fB~/\:.local/\:share/\:oc\-box/\:web\-tls/\:studio\-ca/\:\fR (mode \fB0700\fR, excluded from container mounts) and, after explicit typed controlling\-TTY confirmation (\fBTRUST LOCAL CA\fR), installs only the public CA certificate into verified Chromium/Brave (\fB~/\:.pki/\:nssdb\fR) and Firefox user NSS trust stores via system \fBcertutil\fR\&. If \fBcertutil\fR is unavailable, prints the \fBca.pem\fR path for manual browser import.
+.PP
+.nf
+.fam C
+oc\-box web \-\-ssl\-install\-ca
+.fam T
+.fi
+.SS \-\-ssl\-remove\-ca
+.PP
+Web host\-only standalone command (mutually exclusive with \fB\-\-ssl\-install\-ca\fR; cannot be combined with Studio launch or SSH options). Removes the local Studio CA entry from verified user Chromium/Brave/Firefox NSS trust stores via system \fBcertutil\fR and deletes \fB~/\:.local/\:share/\:oc\-box/\:web\-tls/\:studio\-ca/\:\fR\&.
+.PP
+.nf
+.fam C
+oc\-box web \-\-ssl\-remove\-ca
 .fam T
 .fi
 .SS \-\-ssh
