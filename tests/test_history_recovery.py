@@ -910,9 +910,15 @@ for line in sys.stdin:
                         box, "loading_stage", return_value=contextlib.nullcontext()
                     ),
                     patch.object(box, "start_container", return_value=self.info),
-                    # The optional monitor inspects by name; this harness verifies
+                    # The optional monitor and post-stop orphaned-job sweep inspect
+                    # workspace resources outside recovery; this harness verifies
                     # recovery's exact-ID operations.
                     patch.object(resource_monitor, "start", return_value=None),
+                    patch.object(
+                        box,
+                        "_maybe_auto_clear_stopped_orphaned_jobs",
+                        return_value=None,
+                    ),
                     patch.object(box, "prepare_runtime"),
                     patch.object(box, "check_private_output"),
                     patch.object(
