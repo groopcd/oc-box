@@ -827,6 +827,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
       const list = document.createElement("div");
       list.className = "studio-rail-list";
+      if (livePanelsMod?.makeSkeleton) list.append(livePanelsMod.makeSkeleton(document, 5, "rail"));
 
       const footer = document.createElement("p");
       footer.className = "studio-rail-footer";
@@ -1203,28 +1204,31 @@ async function enroll() {
     const readOnly = chatChoice?.dataset.readOnly === "true";
     const sendOnly = chatChoice?.dataset.sendOnly === "true";
     const approvalRequired = readOnly || sendOnly;
-    let chatModules, chatKey;
+    let chatKey;
+    const autoPanels = approval.dataset.autoPanels === "true";
     const session = chatChoice?.dataset.session;
     if (chatChoice) {
       const chat = document.getElementById("studio-open-chat");
       const stock = document.getElementById("studio-open-stock");
       if (!chat || !stock || /^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session) throw new TypeError();
-      const modules = [import("./web_studio_transcript.mjs")];
-      if (!readOnly) modules.push(import("./web_studio_composer.mjs"));
-      chatModules = await Promise.all(modules);
-      current();
     }
-    // The Settings asset is never admitted after the invitation is spent.
-    const settings = settingsMount ? await import("./web_manager_settings_panel.mjs") : null;
-    if (settings) current();
-    const autoPanels = approval.dataset.autoPanels === "true";
-    const livePanelsMod = autoPanels ? await import("./web_manager_live_panels.mjs") : null;
-    if (livePanelsMod) current();
-    const terminal = terminalMount ? await import("./web_manager_terminal_panel.mjs") : null;
-    if (terminal) {
-      current();
-      if ((!sendOnly && !autoPanels) || readOnly || !settingsMount || !chatChoice) throw new TypeError();
+    if (autoPanels && launch) launch.textContent = "Loading Studio modules…";
+    const [chatModules, settings, livePanelsMod, terminal] = await Promise.all([
+      chatChoice
+        ? Promise.all([
+            import("./web_studio_transcript.mjs"),
+            ...(readOnly ? [] : [import("./web_studio_composer.mjs")]),
+          ])
+        : null,
+      settingsMount ? import("./web_manager_settings_panel.mjs") : null,
+      autoPanels ? import("./web_manager_live_panels.mjs") : null,
+      terminalMount ? import("./web_manager_terminal_panel.mjs") : null,
+    ]);
+    current();
+    if (terminal && ((!sendOnly && !autoPanels) || readOnly || !settingsMount || !chatChoice)) {
+      throw new TypeError();
     }
+    if (autoPanels && launch) launch.textContent = "Pairing secure workspace…";
     const seed = crypto.getRandomValues(new Uint8Array(32));
     let key, body;
     try {

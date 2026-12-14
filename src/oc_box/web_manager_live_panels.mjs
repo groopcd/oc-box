@@ -5,6 +5,39 @@ const svgNS = "http://www.w3.org/2000/svg";
 const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
 const GIB = 1024 ** 3;
 
+export function makeSkeleton(document, count = 4, variant = "lines") {
+  const wrap = document.createElement("div");
+  wrap.className = `studio-skel studio-skel-${variant}`;
+  wrap.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < count; i += 1) {
+    const item = document.createElement("div");
+    item.className = variant === "cards" ? "studio-skel-card" : "studio-skel-row";
+    if (variant === "chat") {
+      const a = document.createElement("div");
+      a.className = "studio-skel-line is-short";
+      const b = document.createElement("div");
+      b.className = "studio-skel-line";
+      const c = document.createElement("div");
+      c.className = "studio-skel-line is-med";
+      item.append(a, b, c);
+    } else if (variant === "cards") {
+      const h = document.createElement("div");
+      h.className = "studio-skel-line is-short";
+      const b = document.createElement("div");
+      b.className = "studio-skel-line";
+      const c = document.createElement("div");
+      c.className = "studio-skel-line is-med";
+      item.append(h, b, c);
+    } else {
+      const line = document.createElement("div");
+      line.className = i % 2 === 0 ? "studio-skel-line" : "studio-skel-line is-med";
+      item.append(line);
+    }
+    wrap.append(item);
+  }
+  return wrap;
+}
+
 function fmtBytes(v) {
   if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "n/a";
   if (v < 1024) return `${Math.round(v)} B`;
@@ -193,7 +226,7 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     head.append(grip, titleEl, ctrls);
     const body = document.createElement("div");
     body.className = "studio-dash-body";
-    body.textContent = "Loading…";
+    body.append(makeSkeleton(document, 2, "sidebar"));
     const resizer = document.createElement("span");
     resizer.className = "studio-card-resizer";
     resizer.setAttribute("aria-hidden", "true");
@@ -942,7 +975,7 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
 
   const body = document.createElement("div");
   body.className = "studio-sidebar-body";
-  body.textContent = "Loading session context…";
+  body.append(makeSkeleton(document, 4, "sidebar"));
   sidebar.append(head, body);
 
   rail.insertBefore(hsplit, beforeNode);
@@ -2007,7 +2040,9 @@ export function createLiveTranscriptView(mount, readSelection) {
   function begin() {
     clear();
     const selection = current();
-    return selection === null ? null : start(selection, false);
+    if (selection === null) return null;
+    mount.replaceChildren(makeSkeleton(document, 3, "chat"));
+    return start(selection, false);
   }
 
   function beginRefresh() {
