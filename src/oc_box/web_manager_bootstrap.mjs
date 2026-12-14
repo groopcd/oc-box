@@ -199,8 +199,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const originalFrameURL = `${nativeOrigin}/oc-box/studio/original-frame`;
   const encoder = new TextEncoder();
   const checking = "Checking the original transcript once. Queueing does not confirm execution.";
-  const manual = "Queueing does not confirm execution or a reply. Use Refresh transcript to check again.";
+  const manual = liveRail
+    ? "Message queued; transcript updates automatically."
+    : "Queueing does not confirm execution or a reply. Use Refresh transcript to check again.";
   let ordinal = 0, pending = null, opening = false, attempted = false;
+  let lastTranscriptKey = "";
+  let chatPollTimer = null;
   let stockFrame = null, stockMounted = false, stockWindow = null;
   let originalCheck = null;
   let follow = null, viewEpoch = {};
@@ -351,8 +355,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           !["queued", "refused", "unconfirmed"].includes(result.status)) throw new TypeError();
       if (result.status === "queued" && active()) {
         notice.textContent = manual;
-        // A display-side failure cannot change the verified Send receipt.
-        try { followOnce(epoch); } catch { stopFollow(); }
+        if (liveRail) {
+          scheduleChatPoll(750);
+        } else {
+          // A display-side failure cannot change the verified Send receipt.
+          try { followOnce(epoch); } catch { stopFollow(); }
+        }
       }
       return result.status;
     }, { retainUncertainty: true });
@@ -372,6 +380,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !transcript.commit(ticket, snapshot)) throw new TypeError();
         notice.textContent = turnNotices[turnStatus];
       } else if (transcript.commit(ticket, value)) {
+        lastTranscriptKey = root.sessionID + "\0" + JSON.stringify(value);
         notice.textContent = sample === null ? "" : manual;
       }
     } catch {
@@ -381,6 +390,44 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           "The automatic transcript check could not be verified. Use Refresh transcript.";
       }
     }
+  }
+
+  function stopChatPoll() {
+    if (chatPollTimer !== null) {
+      clearTimeout(chatPollTimer);
+      chatPollTimer = null;
+    }
+  }
+
+  async function pollLiveTranscript() {
+    if (!liveRail || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (document.querySelector("main")?.dataset?.layout === "manager") return;
+    const sid = root.sessionID;
+    try {
+      const value = await action(1);
+      if (!active() || root.sessionID !== sid) return;
+      const nextKey = sid + "\0" + JSON.stringify(value);
+      if (nextKey === lastTranscriptKey) return;
+      const stick = (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
+      const prevTop = transcriptMount.scrollTop;
+      const ticket = transcript.beginRefresh() ?? transcript.begin();
+      if (ticket !== null && transcript.commit(ticket, value)) {
+        lastTranscriptKey = nextKey;
+        notice.textContent = "";
+        transcriptMount.scrollTop = stick ? transcriptMount.scrollHeight : prevTop;
+        if (refreshSidebar) void refreshSidebar();
+      }
+    } catch { /* silent retry on next poll tick */ }
+  }
+
+  function scheduleChatPoll(delayMs = 2500) {
+    stopChatPoll();
+    if (!liveRail || !alive() || document.hidden) return;
+    chatPollTimer = setTimeout(async () => {
+      chatPollTimer = null;
+      await pollLiveTranscript();
+      if (liveRail && alive() && !document.hidden) scheduleChatPoll(2500);
+    }, delayMs);
   }
 
   function show(original) {
@@ -491,7 +538,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   window.addEventListener("popstate", stopObservations, listenerOptions);
   window.addEventListener("hashchange", stopObservations, listenerOptions);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopFollow();
+    if (document.hidden) {
+      stopFollow();
+      stopChatPoll();
+    } else if (liveRail && alive()) {
+      scheduleChatPoll(350);
+    }
     if (sendOnly) {
       stopOriginalCheck();
       controls();
@@ -499,6 +551,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }, listenerOptions);
   window.addEventListener("pagehide", () => {
     stopObservations();
+    stopChatPoll();
     controller.abort();
     key = null;
     transcript.clear();
@@ -543,8 +596,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     try {
       const value = await action(4, nextID);
       if (!alive()) return;
-      if (transcript.commit(ticket, value)) notice.textContent = "";
+      if (transcript.commit(ticket, value)) {
+        lastTranscriptKey = nextID + "\0" + JSON.stringify(value);
+        notice.textContent = "";
+      }
       if (refreshSidebar) void refreshSidebar();
+      if (liveRail) scheduleChatPoll(2500);
     } catch {
       if (alive()) {
         root = prev;
@@ -979,9 +1036,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       chatChoice.insertBefore(toggleRail, viewStatus);
       chatChoice.insertBefore(toggleSidebar, viewStatus);
       chatChoice.insertBefore(toggleInspector, viewStatus);
-      // Drop Original OpenCode switcher UI in live Studio; Chat is the native Studio experience.
+      // Drop Original OpenCode switcher UI and manual Refresh transcript button in live Studio.
       chat.hidden = true;
       stock.hidden = true;
+      refresh.hidden = true;
 
       if (livePanelsMod) {
         handleLivePanel = livePanelsMod.mountLiveStudioPanels({
@@ -1004,7 +1062,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   controls();
   composer?.refresh();
   void load(true).finally(() => {
-    if (refreshRail) void refreshRail({ wait: true }).finally(() => { if (refreshSidebar) void refreshSidebar(); });
+    if (refreshRail) void refreshRail({ wait: true }).finally(() => {
+      if (refreshSidebar) void refreshSidebar();
+      if (liveRail) scheduleChatPoll(2500);
+    });
   });
   return Object.freeze({
     openSession: switchSession,
