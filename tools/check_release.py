@@ -119,19 +119,22 @@ def source_identity(text):
                     values[target.id] = ast.literal_eval(node.value)
     series = values.get("VERSION_SERIES")
     channel = values.get("RELEASE_CHANNEL")
+    baseline = values.get("VERSION_BASE_COMMIT_COUNT")
     if (
         not isinstance(series, str)
         or not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", series)
         or not isinstance(channel, str)
         or channel not in CHANNEL_BRANCHES
-        or type(values.get("VERSION_BASE_COMMIT_COUNT")) is not int
-        or values["VERSION_BASE_COMMIT_COUNT"] != 29
+        or type(baseline) is not int
+        or baseline < 29
     ):
         raise ValueError("Invalid tracked source release identity")
     major, minor = map(int, series.split("."))
+    if (major, minor) < (2, 0) and baseline != 29:
+        raise ValueError("Invalid tracked source release identity")
     if (major, minor) >= (1, 8) and channel != ("devel" if minor % 2 else "stable"):
         raise ValueError("New release series require an even stable or odd devel minor")
-    return series, channel, values["VERSION_BASE_COMMIT_COUNT"]
+    return series, channel, baseline
 
 
 def validate(root, *, publish=False, tag=None, release=None, allow_draft=False):

@@ -56,10 +56,11 @@ verifying published GitHub/PyPI artifacts. Read
   - Stable finals use an **even** minor (`1.8`, `2.0`, `2.2`) on `master`.
   - Development prereleases use an **odd** minor (`1.9`, `2.1`, `2.3`) on
     `devel`.
-  - Development identity is `1.9.N.dev0+gHASH`, where `N` is the full Git
-    commit count minus the 1.0.0 baseline (`29`). Never reset the patch count or
-    rewrite historical embedded identities. Parity does not retroactively
-    reclassify previously published versions.
+  - Current series are `2.0.N+gHASH` (stable `master`, starting at `v2.0.0`) and
+    `2.1.N.dev0+gHASH` (development `devel`, starting at `v2.1.0.dev0`), where
+    `N = commit_count - VERSION_BASE_COMMIT_COUNT` (earlier `1.x` series keep
+    baseline `29`; never rewrite historical embedded identities). Parity does
+    not retroactively reclassify previously published versions.
   - Keep the absolute `commit_count` for old updater compatibility and require
     full Git history.
   - Fast-forward tested development releases into `devel`, never `master`.
@@ -68,8 +69,10 @@ verifying published GitHub/PyPI artifacts. Read
   - The installer embeds the source identity in its private `build-info.json`.
   - Original project code and documentation are GPL-3.0-or-later; retain
     `LICENSE` and `NOTICE` in every distribution and installation.
-  - PyPI publishes the public version (e.g., `1.9.N.dev0`); retain the full
-    `+gHASH` identity inside package resources.
+  - PyPI publishes the public version (e.g., `2.0.0` or `2.1.N.dev0`); retain the
+    full `+gHASH` identity inside package resources. Starting at `2.0` / `2.1`,
+    `web`, `vault`, and `tui` are installed by default while keeping lazy CLI
+    imports and backwards-compatible `[vault]`/`[tui]` extras.
   - Python-package installations upgrade through `pipx`/`uv`/`pip`, never the
     GitHub self-updater. Preserve the curl/GitHub update path in parallel.
 - **Channel semantics:**

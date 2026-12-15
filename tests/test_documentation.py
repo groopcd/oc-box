@@ -236,7 +236,7 @@ class DocumentationTests(unittest.TestCase):
             ):
                 from oc_box.install import main as install_main
 
-                self.assertEqual(install_main([]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
             expected = {
                 home / ".local/share/man/man1/oc-box.1": APP / "docs/oc-box.1",
                 home / ".local/share/info/oc-box.info": APP / "docs/oc-box.info",
@@ -269,8 +269,8 @@ class DocumentationTests(unittest.TestCase):
             ):
                 from oc_box.install import main as install_main
 
-                self.assertEqual(install_main([]), 0)
-                self.assertEqual(install_main([]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
             index = (home / ".local/share/info/dir").read_text()
             self.assertEqual(index.count("* oc-box:"), 1)
             self.assertIn("(oc-box)", index)

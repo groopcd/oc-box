@@ -5,8 +5,9 @@ set -eu
 main() {
     channel=
     selected_channel=
-    with_vault=false
-    with_tui=false
+    with_vault=true
+    with_tui=true
+    explicit_tui=false
     for argument in "$@"; do
         case "$argument" in
             --stable|--devel)
@@ -18,9 +19,11 @@ main() {
                 channel=${argument#--}
                 ;;
             --with-vault) with_vault=true ;;
-            --with-tui) with_tui=true ;;
+            --no-vault) with_vault=false ;;
+            --with-tui) with_tui=true; explicit_tui=true ;;
+            --no-tui) with_tui=false; explicit_tui=false ;;
             *)
-                printf '%s\n' 'Usage: sh install.sh [--stable|--devel] [--with-vault] [--with-tui (if supported by the selected release)]' >&2
+                printf '%s\n' 'Usage: sh install.sh [--stable|--devel] [--with-vault|--no-vault] [--with-tui|--no-tui]' >&2
                 exit 2
                 ;;
         esac
@@ -351,14 +354,15 @@ PY
     public_git -C "$work/source" checkout --quiet --detach "$commit"
     # Features belong to the verified release, not its update channel.
     # Inspect parser literals without importing or executing installer code.
-    installer_proof=$(
+    installer_caps=$(
         env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
-            python3 -I - "$work/source" "$with_tui" <<'PY'
+            python3 -I - "$work/source" "$with_tui" "$explicit_tui" "$with_vault" <<'PY'
 import ast
 from pathlib import Path
 import sys
 
 source = Path(sys.argv[1])
+with_tui, explicit_tui, with_vault = sys.argv[2], sys.argv[3], sys.argv[4]
 implementation = source / "src/oc_box/install.py"
 if not implementation.exists():
     implementation = source / "install.py"
@@ -371,20 +375,37 @@ options = {
     for node in ast.walk(tree)
     if isinstance(node, ast.Constant) and isinstance(node.value, str)
 }
-if sys.argv[2] == "true" and "--with-tui" not in options:
+if explicit_tui == "true" and "--with-tui" not in options:
     sys.exit(
         "The selected release installer does not support --with-tui; "
         "nothing was installed."
     )
-print("commit" if "--verified-release-commit" in options else "legacy")
+proof = "commit" if "--verified-release-commit" in options else "legacy"
+if with_vault == "true":
+    vault_flag = "--with-vault"
+elif "--no-vault" in options:
+    vault_flag = "--no-vault"
+else:
+    vault_flag = "none"
+if with_tui == "true" and "--with-tui" in options:
+    tui_flag = "--with-tui"
+elif with_tui == "false" and "--no-tui" in options:
+    tui_flag = "--no-tui"
+else:
+    tui_flag = "none"
+print(proof, vault_flag, tui_flag)
 PY
     )
+    set -- $installer_caps
+    installer_proof=$1
+    vault_flag=$2
+    tui_flag=$3
     set -- "--$channel" --release-version "$version"
     if [ "$installer_proof" = commit ]; then
         set -- "$@" --verified-release-commit "$commit"
     fi
-    if [ "$with_vault" = true ]; then set -- "$@" --with-vault; fi
-    if [ "$with_tui" = true ]; then set -- "$@" --with-tui; fi
+    if [ "$vault_flag" != none ]; then set -- "$@" "$vault_flag"; fi
+    if [ "$tui_flag" != none ]; then set -- "$@" "$tui_flag"; fi
     set -- python3 -B "$work/source/install.py" "$@"
     if [ "$installer_proof" = commit ]; then
         # Fresh-install validation needs the actual state selectors. Older

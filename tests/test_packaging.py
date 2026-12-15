@@ -456,6 +456,9 @@ class PackagingTests(unittest.TestCase):
                             f"oc_box-{version}.dist-info/METADATA",
                             f"Name: oc-box\nVersion: {version}\nRequires-Python: >=3.10\n"
                             "License-Expression: GPL-3.0-or-later\n"
+                            "Requires-Dist: cryptography>=44\n"
+                            "Requires-Dist: textual<9,>=8.2.8\n"
+                            "Requires-Dist: pyte<0.9,>=0.8.2\n"
                             'Requires-Dist: cryptography>=44; extra == "vault"\n'
                             'Requires-Dist: textual<9,>=8.2.8; extra == "tui"\n'
                             'Requires-Dist: pyte<0.9,>=0.8.2; extra == "tui"\n',

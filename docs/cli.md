@@ -1497,14 +1497,17 @@ exemption. Recovery evidence and release-validation requirements are documented 
 `--no-vault` is accepted only when web becomes a new V2 owner; an attached web
 client rejects it and never changes the owner's credential snapshot.
 
-### tui — experimental workspace manager
+### tui — workspace manager dashboard
 
-Open the optional Textual workspace dashboard, separate from the native OpenCode
-conversation TUI launched by `start`. It is available on stable `1.8` and
-development `1.9`; older stable `1.6` has no dashboard. Check
-`oc-box tui --help` for your installed build. It requires optional dashboard dependencies, a regular
-unprivileged Linux host user, and real TTY input/output. Normal CLI commands
-retain their stdlib-only baseline.
+Open the Textual workspace dashboard, separate from the native OpenCode
+conversation TUI launched by `start`. Starting with stable `2.0` and
+development `2.1`, dashboard (`tui`) and `vault` dependencies are installed by
+default across GitHub (`install.sh` / `install.py`) and PyPI (`pipx` / `uv` /
+`pip`) installations; earlier `1.8`/`1.9` releases required explicit opt-in and
+older `1.6` has no dashboard. Check `oc-box tui --help` for your installed
+build. It requires a regular unprivileged Linux host user and real TTY
+input/output. Ordinary CLI commands keep imports lazy and stdlib-only until
+needed.
 
 For an existing installation with a launcher release supporting upgrade extras,
 request the dependencies through the verified existing owner:
@@ -2453,11 +2456,12 @@ Channel selection alone does not request new extras, and optional defaults are
 unchanged. These flags do not change workspace credential policy, initialize or
 unlock a vault, launch the dashboard or start a workspace.
 
-Requests are additive: omitted extras are not removed. Only extras supported
-by the target are installed, but inherited requests remain saved for later
-supporting releases. Older stable 1.6 has no dashboard; stable 1.8 and devel 1.9
-support it. Explicitly requesting an unavailable extra, such
-as `--stable --tui` against that target, refuses rather than ignoring it.
+Requests are additive: omitted extras are not removed. Starting with stable
+`2.0` and development `2.1`, `web`, `vault`, and `tui` are installed by default
+(with `--vault` and `--tui` retained as backwards-compatible flags). Older
+stable `1.6` has no dashboard; `1.8`, `1.9`, `2.0`, and `2.1` support it.
+Explicitly requesting an unavailable extra, such as `--stable --tui` against an
+older unsupported target, refuses rather than ignoring it.
 
 The same selected release can gain extras even when no newer release is
 available. Repeating a satisfied request is a no-op. `--check` validates requested
@@ -2656,10 +2660,12 @@ registration or selection. Values are entered only in masked prompts; do not
 put secret values in OpenCode or oc-box JSON. Configuration can reference their
 names using the published V2 shapes under Configuration and environment.
 
-For GitHub/source installations, `python3 install.py --with-vault` stages the
-optional crypto wheels privately in that release (using a temporary venv), not
-in system/user-site Python. The curl bootstrap accepts `sh -s -- --with-vault`
-when piped to a shell. Future GitHub upgrades preserve that opt-in. The source
+For GitHub/source installations, `install.sh` and `python3 install.py` install
+`vault` (`cryptography`) and `tui` (`textual`, `pyte`) privately in that
+immutable release by default (using a temporary venv), not in system/user-site
+Python; pass `--no-vault` or `--no-tui` to opt out, or `--with-vault` /
+`--with-tui` for explicit backwards compatibility. Future GitHub upgrades keep
+`vault` and `tui` installed by default. The source
 can also use a host Python with a distro-provided cryptography package. A
 missing dependency yields guidance, not a fallback to weak/custom encryption.
 No desktop keyring, external password manager, cloud service, or daemon is used.
@@ -3585,27 +3591,27 @@ workspace is required. Use alone, without lifecycle selectors/options.
 ### --version
 
 Print oc-box's commit-derived version and exit without Podman. Stable releases
-use `1.8.N+gHASH`; development builds use `1.9.N.dev0+gHASH`. N is the
-full-history commit count minus 29 (the original 1.0.0
-baseline). Each later commit advances N; shallow history cannot supply a release
-identity. Tracked uncommitted changes add `.dirty`. Untracked files do not. Installed
-copies retain their installation-time identity in `build-info.json`; reinstall
-to update it. This is separate from the host OpenCode version matched inside
+use `2.0.N+gHASH` (even minor on `master`); development builds use
+`2.1.N.dev0+gHASH` (odd minor on `devel`). N is the full-history commit count
+minus `VERSION_BASE_COMMIT_COUNT` (reset cleanly at the `2.0.0` / `2.1.0.dev0`
+launch commits; earlier `1.x` series used baseline `29`). Each later commit
+advances N; shallow history cannot supply a release identity. Tracked
+uncommitted changes add `.dirty`. Untracked files do not. Installed copies
+retain their installation-time identity in `build-info.json`; reinstall to
+update it. This is separate from the host OpenCode version matched inside
 containers. Use alone, for example: `oc-box --version`.
 
-The OpenCode V2-compatible 1.5 series, 1.6 refactoring series and 1.7 manager/sharing
-series retain the same commit-derived patch count; a first published patch is
-not required to be zero. Installed older copies keep their original
-0.1/1.0/1.5/1.6/1.7 identity.
-PyPI distribution metadata uses `1.8.N` for stable releases and `1.9.N.dev0`
+Earlier `0.1`/`1.0`/`1.5`/`1.6`/`1.7`/`1.8`/`1.9` installations retain their
+original embedded identity until upgraded.
+PyPI distribution metadata uses `2.0.N` for stable releases and `2.1.N.dev0`
 for development releases, because public PyPI versions
 cannot contain the local `+gHASH` suffix. Its packaged build-info still includes
 the full source identity displayed by this command, so the exact Git commit is
 retained even in a wheel/source distribution installed without Git.
-Existing 0.1/1.0 installations retain their original embedded identity until
-upgraded through their usual channel. The absolute commit count remains in
-metadata for upgrade ordering; no workspace reset or database migration is
-required for the version-series transition.
+Existing `1.x` installations retain their original embedded identity until
+upgraded through their usual channel. The full monotonic Git `commit_count`
+remains in metadata for upgrade ordering; no workspace reset or database
+migration is required for the `2.0`/`2.1` transition.
 
 ### --distro NAME
 
@@ -5961,16 +5967,14 @@ curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/
 sh install-oc-box.sh
 ```
 
-For a reviewed installer containing the experimental dashboard, enable its
-optional dependencies with `sh install.sh --devel --with-tui`, or
-`sh install.sh --devel --with-vault --with-tui` to include vault support. Use
-the actual downloaded filename (`install-oc-box.sh` above). A piped bootstrap
-accepts `sh -s -- --devel --with-tui` or
-`sh -s -- --devel --with-vault --with-tui`. Dependencies are installed privately
-in the immutable release; no system/user-site pip is used.
-GitHub updates retain these opt-ins while existing launchers remain pinned to
-their earlier release. Python-package installations instead use their extras
-and owning package manager.
+Starting with stable `2.0` and development `2.1`, `install.sh` and `install.py`
+install `web`, `vault`, and `tui` by default privately in the immutable release
+(no system/user-site pip is used). Pass `--devel` for the `2.1.x` development
+channel, or `--no-vault` / `--no-tui` to opt out (`--with-vault` and
+`--with-tui` remain accepted as backwards-compatible flags). Use the actual
+downloaded filename (`install-oc-box.sh` above); a piped bootstrap accepts
+`sh -s -- --devel` or `sh -s -- --no-tui`. Python-package installations
+(`pipx` / `uv tool` / `pip`) also install `web`, `vault`, and `tui` by default.
 
 These are first-install/bootstrap options, not a requirement to rerun curl when
 enabling extras later. On a launcher release supporting upgrade extras, use

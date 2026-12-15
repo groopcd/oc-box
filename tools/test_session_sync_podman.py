@@ -378,7 +378,7 @@ def source_snapshot(source, expected):
     except (SyntaxError, ValueError):
         raise Refusal("clean-source-required") from None
     legacy = {"1.6", "1.7"}
-    channel_series = {"1.8": "stable", "1.9": "devel"}
+    channel_series = {"1.8": "stable", "1.9": "devel", "2.0": "stable", "2.1": "devel"}
     names = {"VERSION_SERIES", "VERSION_BASE_COMMIT_COUNT"}
     channel_name = "RELEASE_CHANNEL"
     declarations = {
@@ -401,6 +401,8 @@ def source_snapshot(source, expected):
             declarations.get(channel_name) == channel_series[series],
             "clean-source-required",
         )
+    baseline = declarations.get("VERSION_BASE_COMMIT_COUNT")
+    major_minor = tuple(map(int, series.split(".")))
     require(
         names <= declarations.keys()
         and all(
@@ -413,15 +415,17 @@ def source_snapshot(source, expected):
             == 1
             for name in names
         )
-        and type(declarations["VERSION_BASE_COMMIT_COUNT"]) is int
-        and declarations["VERSION_BASE_COMMIT_COUNT"] == 29,
+        and type(baseline) is int
+        and baseline >= 29
+        and (major_minor >= (2, 0) or baseline == 29)
+        and count >= baseline,
         "clean-source-required",
     )
     suffix = ".dev0" if channel_series.get(series) == "devel" else ""
     return {
         "commit": expected,
         "commit_count": count,
-        "version": f"{series}.{count - 29}{suffix}+g{expected[:7]}",
+        "version": f"{series}.{count - baseline}{suffix}+g{expected[:7]}",
         "dirty": False,
         "sha256": hashes,
     }
@@ -594,7 +598,22 @@ def result(
         identity["version"]
         in (
             f"{series}.{identity['commit_count'] - 29}{suffix}+g{identity['commit'][:7]}"
-            for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0"))
+            for series, suffix in (
+                ("1.6", ""),
+                ("1.7", ""),
+                ("1.8", ""),
+                ("1.9", ".dev0"),
+            )
+        )
+        or (
+            isinstance(identity["version"], str)
+            and bool(
+                re.fullmatch(
+                    r"(?:2\.0\.(?:0|[1-9]\d*)|2\.1\.(?:0|[1-9]\d*)\.dev0)\+g"
+                    + re.escape(identity["commit"][:7]),
+                    identity["version"],
+                )
+            )
         ),
         "report-schema",
     )
@@ -2239,7 +2258,8 @@ def recovery_result(
     pair_key = "cancelled_pairs" if legacy else "running_pairs"
     observations = {} if observations is None else observations
     require(
-        isinstance(observations, dict) and set(observations)
+        isinstance(observations, dict)
+        and set(observations)
         <= {
             "cancelled_pairs",
             "restarts",
@@ -2251,7 +2271,8 @@ def recovery_result(
             "explicit_stop_exit_code",
             "recovery_calls",
             "snapshot_completed",
-        } | (set() if legacy else {"running_pairs", "native_client_exit"})
+        }
+        | (set() if legacy else {"running_pairs", "native_client_exit"})
         and all(
             value is None or type(value) is int and -255 <= value < 10000
             for value in observations.values()
@@ -3246,7 +3267,8 @@ class RecoveryHarness(Harness):
         }
         if self.recovery_stage == "held_running":
             observations.update(
-                running_pairs=self.running_pairs, native_client_exit=self.native_client_exit
+                running_pairs=self.running_pairs,
+                native_client_exit=self.native_client_exit,
             )
         return observations
 
@@ -3339,7 +3361,9 @@ def main(argv=None):
         require(file_hash(__file__) == runner_digest, "source-changed")
         f = loaded.fixture
         f.host_guard()
-        require(getattr(f, "NATIVE_VERSIONS", None) == NATIVE_VERSIONS, "source-changed")
+        require(
+            getattr(f, "NATIVE_VERSIONS", None) == NATIVE_VERSIONS, "source-changed"
+        )
         require(args.distro in loaded.box.DISTROS, "invalid-options")
         binary = loaded.interactive.native_binary(args.opencode_v2)
         require(not binary.is_relative_to(loaded.source), "placement")

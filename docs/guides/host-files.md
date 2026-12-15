@@ -8,10 +8,10 @@
 Choose between temporary live read access, native TUI image/PDF importing, a
 per-image confirmation broker, or a direct image message.
 
-**Prerequisites:** a supporting release, such as stable `1.8` or development
-`1.9`, and a running/ready V2 workspace as specified below. An older stable
-`1.6` installation does not gain these features by changing installation
-methods. Native version, terminal, and consent limits still apply.
+**Prerequisites:** a supporting release (`2.0` stable, `2.1` development, or
+earlier `1.8`/`1.9`), and a running/ready V2 workspace as specified below. An
+older stable `1.6` installation does not gain these features by changing
+installation methods. Native version, terminal, and consent limits still apply.
 See [installation](../installation.md) and [channels](../update-channels.md).
 
 **Contents:** [live host reads](#share-a-file-or-folder-for-live-reads),

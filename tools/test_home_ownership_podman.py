@@ -264,10 +264,27 @@ def validate_purpose(root, current):
         and re.fullmatch(r"[0-9a-f]{40}", original["commit"]) is not None
         and type(original["commit_count"]) is int
         and original["commit_count"] > 29
-        and original["version"]
-        in (
-            f"{series}.{original['commit_count'] - 29}{suffix}+g{original['commit'][:7]}"
-            for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0"))
+        and (
+            original["version"]
+            in (
+                f"{series}.{original['commit_count'] - 29}{suffix}+g{original['commit'][:7]}"
+                for series, suffix in (
+                    ("1.6", ""),
+                    ("1.7", ""),
+                    ("1.8", ""),
+                    ("1.9", ".dev0"),
+                )
+            )
+            or (
+                isinstance(original["version"], str)
+                and bool(
+                    re.fullmatch(
+                        r"(?:2\.0\.(?:0|[1-9]\d*)|2\.1\.(?:0|[1-9]\d*)\.dev0)\+g"
+                        + re.escape(original["commit"][:7]),
+                        original["version"],
+                    )
+                )
+            )
         )
         and source["audited_sha256"] == current["audited_sha256"],
         "source-compatibility",

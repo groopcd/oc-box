@@ -129,8 +129,9 @@ The earlier exact `5573965` candidate has 37 reviewed scripted external-host
 sharing checks with native 2.2.6, including nested mounts and enforcing SELinux
 with source labels unchanged. That scope is not a security certification or
 acceptance of every later source/native version. That earlier experimental
-publication was not a stable manager pass. Current stable and development
-evidence is recorded separately in the [1.8/1.9 release guide](docs/releases/1.8-1.9.md#validation-scope).
+publication was not a stable manager pass. Current stable and development evidence is recorded separately in the
+[2.0/2.1 release guide](docs/releases/2.0-2.1.md#validation-scope) and the
+earlier [1.8/1.9 release guide](docs/releases/1.8-1.9.md#validation-scope).
 See the [earlier source-qualified evidence](docs/testing.md#reviewed-5573965-candidate-evidence)
 and [historical limitations](docs/releases/1.7.md#known-acceptance-limitations).
 

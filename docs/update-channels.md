@@ -26,22 +26,26 @@ PyPI both remain supported.
 
 | Channel | Publication branch | GitHub publication | PyPI version |
 | --- | --- | --- | --- |
-| `stable` (default) | `master` | Final Release, for example `v1.8.N` | `1.8.N` |
-| `devel` (explicit opt-in) | `devel` | Prerelease, for example `v1.9.N.dev0` | `1.9.N.dev0`, in the same `oc-box` project |
+| `stable` (default) | `master` | Final Release, for example `v2.0.N` | `2.0.N` |
+| `devel` (explicit opt-in) | `devel` | Prerelease, for example `v2.1.N.dev0` | `2.1.N.dev0`, in the same `oc-box` project |
 
 Starting with 1.8, **even minor numbers** are stable (`1.8`, `2.0`, `2.2`) and
 **odd minor numbers** are development (`1.9`, `2.1`, `2.3`). Stable uses final
-versions such as `1.8.N`; development uses prereleases such as `1.9.N.dev0`.
-Historical releases and tags keep their original identities. The patch number
-continues to derive from the same Git commit-count baseline across minor changes.
-Unpublished branch commits are not channel updates. Both distributions retain the
-full source hash and absolute commit count, even though PyPI versions cannot
-contain `+gHASH`.
+versions such as `2.0.0`, `2.0.1`, ...; development uses prereleases such as
+`2.1.0.dev0`, `2.1.1.dev0`, ... Historical releases and tags keep their original
+identities. Starting at `2.0.0` / `2.1.0.dev0`, `VERSION_BASE_COMMIT_COUNT`
+starts cleanly at patch `0` for the new series while preserving the full
+monotonic Git `commit_count` in embedded metadata for seamless upgrades from
+`1.x`. Unpublished branch commits are not channel updates. Both distributions
+retain the full source hash and absolute commit count, even though PyPI versions
+cannot contain `+gHASH`.
 
-**The initial `1.8` and `1.9` releases share the optional seven-tab manager,
-temporary sharing, and the browser workspace layout.** Older stable `1.6`
-does not include these features. See [the release guide](releases/1.8-1.9.md)
-for the feature and validation boundaries. The native OpenCode **2.3.0**
+**Stable `2.0` and development `2.1` start from the same codebase and install
+`web`, `vault`, and `tui` by default** across both GitHub and PyPI
+installations (including the live 3-pane browser Studio, `--ssl`, `--ssh` /
+`--ssh-host`, and `create --standalone`). See [the 2.0/2.1 release guide](releases/2.0-2.1.md)
+(and the historical [1.8/1.9 record](releases/1.8-1.9.md)) for feature and
+validation boundaries. The native OpenCode **2.3.0**
 persisted-history recovery extension and later guarded **stable 2.3.x**
 compatibility amendment have focused native/offline coverage, not new integrated
 external-host or dashboard acceptance. The shell/subagent storage profile still

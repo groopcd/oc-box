@@ -273,10 +273,22 @@ def check_archives(directory):
         assert metadata["Requires-Python"] == ">=3.10"
         assert metadata["License-Expression"] == "GPL-3.0-or-later"
         requirements = metadata.get_all("Requires-Dist") or []
-        assert len(requirements) == 3, requirements
+        core_reqs = [r for r in requirements if "extra ==" not in r]
+        extra_reqs = [r for r in requirements if "extra ==" in r]
+        assert len(core_reqs) == 3, requirements
+        assert any(r.startswith("cryptography>=44") for r in core_reqs), requirements
+        for dependency, lower, upper in (
+            ("textual", ">=8.2.8", "<9"),
+            ("pyte", ">=0.8.2", "<0.9"),
+        ):
+            assert any(
+                r.startswith(dependency) and lower in r and upper in r
+                for r in core_reqs
+            ), requirements
+        assert len(extra_reqs) == 3, requirements
         assert any(
             r.startswith("cryptography>=44") and 'extra == "vault"' in r
-            for r in requirements
+            for r in extra_reqs
         ), requirements
         for dependency, lower, upper in (
             ("textual", ">=8.2.8", "<9"),
@@ -287,9 +299,8 @@ def check_archives(directory):
                 and lower in r
                 and upper in r
                 and 'extra == "tui"' in r
-                for r in requirements
+                for r in extra_reqs
             ), requirements
-        assert all("extra ==" in r for r in requirements), requirements
         for name in (
             "oc_box.py",
             "dependencies.py",

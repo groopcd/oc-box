@@ -106,7 +106,13 @@ class SourceLayoutTests(unittest.TestCase):
                 ):
                     env[key] = value
             result = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "install.py")],
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "install.py"),
+                    "--no-vault",
+                    "--no-tui",
+                ],
                 env=env,
                 cwd=home,
                 capture_output=True,
