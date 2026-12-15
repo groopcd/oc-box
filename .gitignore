@@ -25,3 +25,9 @@ vault.json
 *.ocbox
 backup-age-key.txt
 identity.txt
+website/node_modules/
+website/dist/
+website/.astro/
+website/src/content/docs/docs/
+website/public/assets/
+website/public/oc-box-mark.*

@@ -38,7 +38,11 @@ one-use pairing link; keep its foreground command open. The owner waits for
 attached clients before final sync/stop. `Ctrl-]` detaches from the session shell,
 preserving it for reattachment; `exit` closes that shell. `terminal --maintenance`
 retains the restricted shell.
-See the [V2 client guide](../opencode-2.md#concurrent-web-terminal-and-full-tui-clients).
+See the [Live 3-Pane Web Studio tour](../web-studio.md) (screenshots of every
+Studio tab), the [Textual TUI dashboard guide](../tui.md), and the
+[V2 client guide](../opencode-2.md#concurrent-web-terminal-and-full-tui-clients).
+
+![Unmodified OpenCode 2.5.1 TUI inside oc-box showing all 7 oc-box features Active, live History sync 13/13 (100%), and inline timestamps with synthetic orbit-web data](../assets/readme-opencode-tui.png)
 
 Plain host `opencode --standalone` is not an oc-box flag: it uses normal host
 environment/auth and does not access the oc-box vault. oc-box continues to own a
