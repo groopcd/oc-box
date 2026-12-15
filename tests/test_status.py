@@ -506,6 +506,218 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(status.byte_size(None), "n/a")
         self.assertEqual(status.duration(90060), "1d 1h")
 
+    def test_container_cpu_sampler_computes_live_interval_delta_and_falls_back_cleanly(
+        self,
+    ):
+        sampler = status.ContainerCpuSampler(max_entries=2)
+        cid = self.info["Id"]
+        started1 = "2026-11-05T11:00:00Z"
+        started2 = "2026-11-05T12:30:00Z"
+
+        def fresh_pressure(used_mcpu, *, container=cid, started=started1, age=0.5):
+            return {
+                "version": 1,
+                "container": container,
+                "started_at": started,
+                "observed_at": status.time.time() - age,
+                "resources": {"cpu": {"used": used_mcpu, "limit": 8000}},
+            }
+
+        # Sequence of Podman ContainerStats samples where --no-stream's lifetime-average
+        # CPU stays pinned near ~106.x% while actual interval CPUNano burns 4 cores,
+        # gets a rapid <250ms poll (baseline preserved!), goes idle, hits an NTP
+        # backward step, hits a >60s stale gap, and restarts.
+        stats_seq = iter(
+            [
+                # Poll 1: cold baseline (no pressure -> falls back to sample["CPU"])
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.4,
+                    "CPUNano": 10_000_000_000,
+                    "SystemNano": 1_000_000_000_000,
+                },
+                # Poll 2: rapid +10ms poll (< 250ms) -> rejected, baseline preserved!
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.5,
+                    "CPUNano": 10_040_000_000,
+                    "SystemNano": 1_000_010_000_000,
+                },
+                # Poll 3: +8 CPU-seconds over +2 wall-seconds from Poll 1 baseline = 400.0%
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.7,
+                    "CPUNano": 18_000_000_000,
+                    "SystemNano": 1_002_000_000_000,
+                },
+                # Poll 4: truly idle (+0 CPU-seconds over +2 wall-seconds) = 0.0%
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.5,
+                    "CPUNano": 18_000_000_000,
+                    "SystemNano": 1_004_000_000_000,
+                },
+                # Poll 5: NTP wall-clock step backward -> reject negative delta, use fresh pressure
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.5,
+                    "CPUNano": 20_000_000_000,
+                    "SystemNano": 1_003_000_000_000,
+                },
+                # Poll 6: +2 CPU-seconds over +1 wall-second from updated Poll 5 baseline = 200.0%
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.6,
+                    "CPUNano": 22_000_000_000,
+                    "SystemNano": 1_004_000_000_000,
+                },
+                # Poll 7: >60s gap (tab switch / forward clock jump) -> reject stale delta, use fresh pressure
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.6,
+                    "CPUNano": 42_000_000_000,
+                    "SystemNano": 1_124_000_000_000,
+                },
+                # Poll 8: container restarted (new StartedAt, reset CPUNano) -> fresh pressure
+                {
+                    "ContainerID": cid,
+                    "CPU": 12.0,
+                    "CPUNano": 500_000_000,
+                    "SystemNano": 1_126_000_000_000,
+                },
+                # Poll 9: one-shot collect_reports without cpu_sampler -> fresh pressure
+                {
+                    "ContainerID": cid,
+                    "CPU": 106.4,
+                    "CPUNano": 50_000_000_000,
+                    "SystemNano": 1_130_000_000_000,
+                },
+            ]
+        )
+        pressures = iter(
+            [
+                None,
+                fresh_pressure(4100),
+                None,
+                None,
+                fresh_pressure(6588),
+                None,
+                fresh_pressure(5120),
+                fresh_pressure(3250, started=started2),
+                fresh_pressure(6588, started=started2),
+            ]
+        )
+
+        def dyn_podman(*args, **kwargs):
+            if args[:2] == ("container", "inspect"):
+                return subprocess.CompletedProcess(args, 0, json.dumps([self.info]), "")
+            if args[:2] == ("volume", "inspect"):
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps([self.volume]), ""
+                )
+            if args[0] == "stats":
+                row = {
+                    "MemUsage": 300 * 1024**2,
+                    "MemLimit": 8 * 1024**3,
+                    "MemPerc": 3.66,
+                    "PIDs": 8,
+                    "BlockInput": 1024,
+                    "BlockOutput": 2048,
+                    **next(stats_seq),
+                }
+                return subprocess.CompletedProcess(args, 0, json.dumps(row) + "\n", "")
+            self.fail(f"Unexpected podman call: {args}")
+
+        expected_metric_keys = {
+            "cpu_percent",
+            "memory_bytes",
+            "memory_limit_bytes",
+            "memory_percent",
+            "pids",
+            "block_read_bytes",
+            "block_write_bytes",
+        }
+
+        def run_poll(*, use_sampler=True):
+            with (
+                patch.object(status, "directory_bytes", return_value=(4096, None)),
+                patch.object(
+                    status.resource_monitor, "read_status", return_value=next(pressures)
+                ),
+            ):
+                rep = status.collect_reports(
+                    [(self.path, self.data)],
+                    podman=dyn_podman,
+                    session_state=box.session_state,
+                    cpu_sampler=sampler if use_sampler else None,
+                )
+            metrics = rep["workspaces"][0]["metrics"]
+            self.assertEqual(set(metrics), expected_metric_keys)
+            return metrics["cpu_percent"]
+
+        self.info["State"]["StartedAt"] = started1
+        self.assertAlmostEqual(run_poll(), 106.4)
+        self.assertAlmostEqual(run_poll(), 410.0)
+        self.assertAlmostEqual(run_poll(), 400.0)
+        self.assertAlmostEqual(run_poll(), 0.0)
+        self.assertAlmostEqual(run_poll(), 658.8)
+        self.assertAlmostEqual(run_poll(), 200.0)
+        self.assertAlmostEqual(run_poll(), 512.0)
+
+        # Container restarted -> new StartedAt must drop old generation key cleanly.
+        self.info["State"]["StartedAt"] = started2
+        self.assertAlmostEqual(run_poll(), 325.0)
+        self.assertEqual(list(sampler._previous), [(cid, started2)])
+
+        # One-shot collect_reports (e.g., oc-box status) with fresh pressure uses live CPU.
+        self.assertAlmostEqual(run_poll(use_sampler=False), 658.8)
+
+        # Stale, wrong-container, wrong-started-at, or malformed pressure is rejected.
+        self.assertAlmostEqual(
+            sampler.observe(
+                cid,
+                started2,
+                {"CPU": 15.5, "CPUNano": True, "SystemNano": 1234},
+                pressure=fresh_pressure(7000, started=started2, age=30.0),
+            ),
+            15.5,
+        )
+        self.assertAlmostEqual(
+            sampler.observe(
+                cid,
+                started2,
+                {"CPU": 16.5, "CPUNano": 1.5, "SystemNano": 0},
+                pressure=fresh_pressure(7000, container="f" * 64, started=started2),
+            ),
+            16.5,
+        )
+        self.assertAlmostEqual(
+            sampler.observe(
+                cid,
+                started2,
+                {"CPU": 17.5, "CPUNano": -1, "SystemNano": (1 << 64)},
+                pressure=fresh_pressure(7000, started=started1),
+            ),
+            17.5,
+        )
+        # Negative cpu_delta resets cleanly without returning negative CPU%.
+        self.assertAlmostEqual(
+            sampler.observe(
+                cid,
+                started2,
+                {"CPU": 18.5, "CPUNano": 100, "SystemNano": 1_127_000_000_000},
+            ),
+            18.5,
+        )
+        self.assertIsNone(sampler.observe(cid, started2, None))
+        sampler.observe(
+            "a" * 64, started2, {"CPU": 1.0, "CPUNano": 1, "SystemNano": 10}
+        )
+        sampler.observe(
+            "b" * 64, started2, {"CPU": 1.0, "CPUNano": 1, "SystemNano": 10}
+        )
+        self.assertLessEqual(len(sampler._previous), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

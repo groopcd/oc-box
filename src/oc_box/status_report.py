@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
 import urllib.parse
 
@@ -23,6 +24,117 @@ else:
     import resource_monitor
 
 LABEL = "io.oc-box.workspace"
+_MAX_UINT64 = (1 << 64) - 1
+_MAX_CPU_CORES = 65536
+_MAX_CPU_MILLI = _MAX_CPU_CORES * 1000
+_MAX_CPU_PERCENT = float(_MAX_CPU_CORES * 100)
+_MIN_CPU_INTERVAL_NS = 250_000_000
+_MAX_CPU_INTERVAL_NS = 60_000_000_000
+
+
+def _exact_uint64(value):
+    return type(value) is int and 0 <= value <= _MAX_UINT64
+
+
+def _pressure_cpu_percent(pressure, *, container_id=None, started_at=None, now=None):
+    """Extract live interval CPU% (100% = 1 core) from a fresh, bound pressure sample."""
+    if not isinstance(pressure, dict):
+        return None
+    if type(pressure.get("version")) is not int or pressure["version"] != 1:
+        return None
+    if container_id is not None and pressure.get("container") != container_id:
+        return None
+    if started_at is not None and pressure.get("started_at") != started_at:
+        return None
+    observed_at = pressure.get("observed_at")
+    if type(observed_at) not in (int, float) or not math.isfinite(observed_at):
+        return None
+    current_time = time.time() if now is None else now
+    age = current_time - observed_at
+    if not -1 <= age <= resource_monitor._FRESH:
+        return None
+    resources = pressure.get("resources")
+    if not isinstance(resources, dict):
+        return None
+    cpu = resources.get("cpu")
+    if not isinstance(cpu, dict):
+        return None
+    used = cpu.get("used")
+    if type(used) is int and 0 <= used <= _MAX_CPU_MILLI:
+        return used / 10.0
+    return None
+
+
+class ContainerCpuSampler:
+    """Compute live interval container CPU% from Podman ContainerStats counters.
+
+    ``podman stats --no-stream`` has no prior sample, so its ``CPU`` field reports
+    lifetime average CPU since container start rather than current usage. Tracking
+    ``(CPUNano, SystemNano)`` per ``(container_id, started_at)`` across polls gives
+    true interval CPU% (100% = 1 core) with zero extra Podman calls or blocking.
+    """
+
+    def __init__(self, *, max_entries=256):
+        self._lock = threading.Lock()
+        self._previous = {}
+        self._max_entries = max(1, int(max_entries))
+
+    def observe(self, container_id, started_at, sample, *, pressure=None, now=None):
+        """Return live interval CPU% (100% = 1 core), falling back cleanly."""
+        if not isinstance(sample, dict):
+            return _pressure_cpu_percent(
+                pressure, container_id=container_id, started_at=started_at, now=now
+            )
+        cpu_nano = sample.get("CPUNano")
+        sys_nano = sample.get("SystemNano")
+        if (
+            isinstance(container_id, str)
+            and container_id
+            and isinstance(started_at, str)
+            and started_at
+            and _exact_uint64(cpu_nano)
+            and _exact_uint64(sys_nano)
+            and sys_nano > 0
+        ):
+            key = (container_id, started_at)
+            previous = None
+            with self._lock:
+                previous = self._previous.get(key)
+                # Drop stale generations for a restarted container ID.
+                stale = [
+                    existing
+                    for existing in self._previous
+                    if existing[0] == container_id and existing != key
+                ]
+                for existing in stale:
+                    self._previous.pop(existing, None)
+                preserve_baseline = (
+                    previous is not None
+                    and 0 <= (sys_nano - previous[1]) < _MIN_CPU_INTERVAL_NS
+                    and cpu_nano >= previous[0]
+                )
+                if not preserve_baseline:
+                    self._previous.pop(key, None)
+                    self._previous[key] = (cpu_nano, sys_nano)
+                    while len(self._previous) > self._max_entries:
+                        self._previous.pop(next(iter(self._previous)))
+            if previous is not None:
+                prev_cpu, prev_sys = previous
+                cpu_delta = cpu_nano - prev_cpu
+                sys_delta = sys_nano - prev_sys
+                if (
+                    _MIN_CPU_INTERVAL_NS <= sys_delta <= _MAX_CPU_INTERVAL_NS
+                    and cpu_delta >= 0
+                ):
+                    pct = (cpu_delta / sys_delta) * 100.0
+                    if math.isfinite(pct) and 0.0 <= pct <= _MAX_CPU_PERCENT:
+                        return pct
+        live_pressure = _pressure_cpu_percent(
+            pressure, container_id=container_id, started_at=started_at, now=now
+        )
+        if live_pressure is not None:
+            return live_pressure
+        return number(sample.get("CPU"))
 
 
 def byte_size(value):
@@ -470,6 +582,7 @@ def collect_reports(
     include_filesystems=True,
     measure_directory=None,
     sample_metrics=True,
+    cpu_sampler=None,
 ):
     now = datetime.now(timezone.utc)
     reports = [
@@ -531,17 +644,37 @@ def collect_reports(
                         "Live metrics unavailable; container may have stopped during sampling."
                     )
                     continue
-                item["metrics"] = {
-                    key: number(sample.get(field))
-                    for key, field in (
-                        ("cpu_percent", "CPU"),
-                        ("memory_bytes", "MemUsage"),
-                        ("memory_limit_bytes", "MemLimit"),
-                        ("memory_percent", "MemPerc"),
-                        ("pids", "PIDs"),
-                        ("block_read_bytes", "BlockInput"),
-                        ("block_write_bytes", "BlockOutput"),
+                if cpu_sampler is not None:
+                    cpu_percent = cpu_sampler.observe(
+                        item["container_id"],
+                        item.get("started_at"),
+                        sample,
+                        pressure=item.get("pressure"),
                     )
+                else:
+                    live_pressure = _pressure_cpu_percent(
+                        item.get("pressure"),
+                        container_id=item["container_id"],
+                        started_at=item.get("started_at"),
+                    )
+                    cpu_percent = (
+                        live_pressure
+                        if live_pressure is not None
+                        else number(sample.get("CPU"))
+                    )
+                item["metrics"] = {
+                    "cpu_percent": cpu_percent,
+                    **{
+                        key: number(sample.get(field))
+                        for key, field in (
+                            ("memory_bytes", "MemUsage"),
+                            ("memory_limit_bytes", "MemLimit"),
+                            ("memory_percent", "MemPerc"),
+                            ("pids", "PIDs"),
+                            ("block_read_bytes", "BlockInput"),
+                            ("block_write_bytes", "BlockOutput"),
+                        )
+                    },
                 }
         except (RuntimeError, ValueError, KeyError, TypeError) as exc:
             for item in running:

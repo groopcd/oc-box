@@ -529,6 +529,35 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                         )
                     return SimpleNamespace(returncode=1, stdout="", stderr="")
 
+                stats_rows = iter(
+                    [
+                        {
+                            "ContainerID": "b" * 64,
+                            "CPU": 42.5,
+                            "CPUNano": 10_000_000_000,
+                            "SystemNano": 1_000_000_000_000,
+                            "MemUsage": 2 * 1024**3,
+                            "MemLimit": 8 * 1024**3,
+                            "MemPerc": 25.0,
+                            "PIDs": 77,
+                            "BlockInput": 1234567,
+                            "BlockOutput": 7654321,
+                        },
+                        {
+                            "ContainerID": "b" * 64,
+                            "CPU": 42.7,
+                            "CPUNano": 18_000_000_000,
+                            "SystemNano": 1_002_000_000_000,
+                            "MemUsage": 2 * 1024**3,
+                            "MemLimit": 8 * 1024**3,
+                            "MemPerc": 25.0,
+                            "PIDs": 81,
+                            "BlockInput": 1234567,
+                            "BlockOutput": 7654321,
+                        },
+                    ]
+                )
+
                 with patch.object(box, "podman", side_effect=fake_podman):
                     snap = fake.live_status_snapshot()
                 self.assertIn("host", snap)
@@ -546,6 +575,28 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                     snap["workspace"]["effective_limits"]["memory_bytes"], 8 * 1024**3
                 )
                 self.assertEqual(snap["workspace"]["effective_limits"]["pids"], 4096)
+
+                # Second poll uses stateful (CPUNano, SystemNano) interval delta (400.0%)
+                # rather than Podman --no-stream lifetime average (42.7%).
+                def fake_podman_delta(*args, **kwargs):
+                    if args[:1] == ("stats",):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(next(stats_rows)) + "\n",
+                            stderr="",
+                        )
+                    return fake_podman(*args, **kwargs)
+
+                fake._cpu_sampler = None
+                with patch.object(box, "podman", side_effect=fake_podman_delta):
+                    snap_a = fake.live_status_snapshot()
+                    snap_b = fake.live_status_snapshot()
+                self.assertAlmostEqual(
+                    snap_a["workspace"]["metrics"]["cpu_percent"], 42.5
+                )
+                self.assertAlmostEqual(
+                    snap_b["workspace"]["metrics"]["cpu_percent"], 400.0
+                )
 
                 settings = fake.live_settings_read()
                 self.assertIn("preferences", settings)

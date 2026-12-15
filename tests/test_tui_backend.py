@@ -1082,6 +1082,105 @@ class EphemeralHostServiceTests(unittest.TestCase):
                 (oc_state / "service.json").write_text("{}", encoding="utf-8")
                 self.assertIsNone(dash._open_ephemeral_host_service(host_env))
 
+    def test_dashboard_backend_collect_computes_live_container_cpu_across_polls(self):
+        with tempfile.TemporaryDirectory(prefix="oc-tui-cpu-") as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            project.mkdir()
+            with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root / "state")}):
+                path, data = box.create_workspace(project, "tumbleweed")
+                cid = "d" * 64
+                info = {
+                    "Id": cid,
+                    "Config": {"Labels": {box.LABEL: data["id"]}},
+                    "State": {
+                        "Running": True,
+                        "Status": "running",
+                        "StartedAt": "2026-12-15T16:11:45Z",
+                        "ExitCode": 0,
+                        "OOMKilled": False,
+                    },
+                    "HostConfig": {
+                        "Memory": 24 * 1024**3,
+                        "NanoCpus": 8_000_000_000,
+                        "PidsLimit": 4096,
+                    },
+                    "Driver": "overlay",
+                    "Created": "2026-12-15T16:11:40Z",
+                    "RestartCount": 0,
+                }
+                samples = iter(
+                    [
+                        {
+                            "ContainerID": cid,
+                            "CPU": 106.4,
+                            "CPUNano": 14_000_000_000_000,
+                            "SystemNano": 1_797_360_000_000_000_000,
+                            "MemUsage": 4 * 1024**3,
+                            "MemLimit": 24 * 1024**3,
+                            "MemPerc": 16.7,
+                            "PIDs": 180,
+                            "BlockInput": 0,
+                            "BlockOutput": 0,
+                        },
+                        {
+                            "ContainerID": cid,
+                            "CPU": 106.7,
+                            "CPUNano": 14_008_000_000_000,
+                            "SystemNano": 1_797_360_002_000_000_000,
+                            "MemUsage": 4 * 1024**3,
+                            "MemLimit": 24 * 1024**3,
+                            "MemPerc": 16.7,
+                            "PIDs": 184,
+                            "BlockInput": 0,
+                            "BlockOutput": 0,
+                        },
+                    ]
+                )
+
+                def fake_podman(*args, **kwargs):
+                    if args[:2] == ("container", "inspect"):
+                        return subprocess.CompletedProcess(
+                            args, 0, json.dumps([info]), ""
+                        )
+                    if args[:2] == ("volume", "inspect"):
+                        return subprocess.CompletedProcess(
+                            args,
+                            0,
+                            json.dumps(
+                                [
+                                    {
+                                        "Labels": {box.LABEL: data["id"]},
+                                        "Mountpoint": str(root / "home"),
+                                    }
+                                ]
+                            ),
+                            "",
+                        )
+                    if args[:1] == ("stats",):
+                        return subprocess.CompletedProcess(
+                            args, 0, json.dumps(next(samples)) + "\n", ""
+                        )
+                    raise AssertionError(f"Unexpected podman call: {args}")
+
+                dash = backend.DashboardBackend(box)
+                with (
+                    patch.object(box, "podman", side_effect=fake_podman),
+                    patch.object(
+                        backend.status_report.resource_monitor,
+                        "read_status",
+                        return_value=None,
+                    ),
+                ):
+                    r1 = dash.collect(scan_storage=False)
+                    r2 = dash.collect(scan_storage=False)
+                self.assertAlmostEqual(
+                    r1["workspaces"][0]["metrics"]["cpu_percent"], 106.4
+                )
+                self.assertAlmostEqual(
+                    r2["workspaces"][0]["metrics"]["cpu_percent"], 400.0
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
