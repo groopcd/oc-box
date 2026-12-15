@@ -24,6 +24,9 @@ jobs:
     if: github.repository == 'groopcd/oc-box'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -32,6 +35,8 @@ jobs:
         with:
           python-version: '3.13'
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+        with:
+          enablement: true
       - name: Install MkDocs Material
         run: python -m pip install --upgrade "mkdocs>=1.6,<2" "mkdocs-material>=9.6,<10"
       - name: Stage single-source documentation and build site
