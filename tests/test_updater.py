@@ -588,41 +588,56 @@ class UpdateTests(unittest.TestCase):
             shutil.copyfile(APP / "install.py", remote / "install.py")
             shutil.copyfile(APP / "pyproject.toml", remote / "pyproject.toml")
         version_file = installation.source_file(remote, "version_info.py")
-        version_file.write_text(
-            version_file.read_text()
-            .replace("VERSION_BASE_COMMIT_COUNT = 29", "VERSION_BASE_COMMIT_COUNT = 1")
-            .replace('RELEASE_CHANNEL = "devel"', 'RELEASE_CHANNEL = "stable"')
+        import re as _re
+
+        version_text = version_file.read_text()
+        version_text = _re.sub(
+            r"^VERSION_BASE_COMMIT_COUNT = \d+$",
+            "VERSION_BASE_COMMIT_COUNT = 1",
+            version_text,
+            flags=_re.M,
         )
-        if add_vault:
-            wheels = self.root / "offline-wheels"
-            wheels.mkdir()
-            dist = "cryptography-44.0.0.dist-info"
+        version_text = _re.sub(
+            r'^RELEASE_CHANNEL = "[^"]+"$',
+            'RELEASE_CHANNEL = "stable"',
+            version_text,
+            flags=_re.M,
+        )
+        version_file.write_text(version_text)
+        wheels = self.root / "offline-wheels"
+        wheels.mkdir()
+        for pkg, ver in (
+            ("cryptography", "44.0.0"),
+            ("textual", "8.2.8"),
+            ("pyte", "0.8.2"),
+        ):
+            dist = f"{pkg}-{ver}.dist-info"
             files = {
-                "cryptography/__init__.py": "SYNTHETIC_OPTIONAL_DEPENDENCY = True\n",
+                f"{pkg}/__init__.py": "SYNTHETIC_OPTIONAL_DEPENDENCY = True\n",
                 dist
-                + "/METADATA": "Metadata-Version: 2.3\nName: cryptography\nVersion: 44.0.0\n",
+                + "/METADATA": f"Metadata-Version: 2.3\nName: {pkg}\nVersion: {ver}\n",
                 dist
                 + "/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
             }
             files[dist + "/RECORD"] = "".join(name + ",,\n" for name in files)
             with zipfile.ZipFile(
-                wheels / "cryptography-44.0.0-py3-none-any.whl", "w"
+                wheels / f"{pkg}-{ver}-py3-none-any.whl", "w"
             ) as archive:
                 for name, value in files.items():
                     archive.writestr(name, value)
-            # Change only this fixture source's dependency transport. The real
-            # downloaded installer, venv/pip staging and activation still run.
-            installer = installation.source_file(remote, "installation.py")
-            source = installer.read_text()
-            self.assertIn('"https://pypi.org/simple"', source)
-            installer.write_text(
-                source.replace(
-                    '"--index-url",\n                "https://pypi.org/simple",',
-                    '"--no-index",\n                "--find-links",\n                '
-                    + repr(str(wheels))
-                    + ",",
-                )
+        # Change only this fixture source's dependency transport. The real
+        # downloaded installer, venv/pip staging and activation still run.
+        installer = installation.source_file(remote, "installation.py")
+        source = installer.read_text()
+        self.assertIn('"https://pypi.org/simple"', source)
+        installer.write_text(
+            source.replace(
+                '"--index-url",\n                "https://pypi.org/simple",',
+                '"--no-index",\n                "--find-links",\n                '
+                + repr(str(wheels))
+                + ",",
             )
+        )
         shutil.copytree(APP / "docs", remote / "docs")
         shutil.copytree(APP / "completions", remote / "completions")
         env = {
@@ -720,6 +735,35 @@ class UpdateTests(unittest.TestCase):
         )
         self.assertEqual(output.stdout.strip(), "oc-box " + build["version"])
         if add_vault:
+            # Default 2.0+ upgrade installs both vault and TUI runtimes automatically.
+            self.assertTrue((second / "vault-support.json").is_file())
+            self.assertTrue((second / "tui-support.json").is_file())
+            self.assertIn(
+                "SYNTHETIC_OPTIONAL_DEPENDENCY",
+                (second / "vault-deps/cryptography/__init__.py").read_text(),
+            )
+            self.assertIn(
+                "SYNTHETIC_OPTIONAL_DEPENDENCY",
+                (second / "tui-deps/textual/__init__.py").read_text(),
+            )
+            # Starting from an opted-out minimal install, same-release upgrade --vault
+            # still stages a fresh immutable release without mutating the previous one.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(remote / "install.py"),
+                    "--no-vault",
+                    "--no-tui",
+                ],
+                env={**os.environ, "HOME": str(self.home)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            minimal = (target / "current").resolve()
+            self.assertFalse((minimal / "vault-support.json").exists())
             wrapper = (self.home / ".local/bin/oc-box").read_bytes()
             with (
                 patch.object(active, "git", side_effect=transport),
@@ -729,18 +773,17 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(
                     (self.home / ".local/bin/oc-box").read_bytes(), wrapper
                 )
-                self.assertEqual((target / "current").resolve(), second)
+                self.assertEqual((target / "current").resolve(), minimal)
                 added = active.upgrade(APP, with_vault=True)
-                self.assertNotEqual(added, second)
+                self.assertNotEqual(added, minimal)
                 self.assertEqual(get_version_info(added)["commit"], expected)
                 self.assertTrue((added / "vault-support.json").is_file())
                 self.assertIn(
                     "SYNTHETIC_OPTIONAL_DEPENDENCY",
                     (added / "vault-deps/cryptography/__init__.py").read_text(),
                 )
-                self.assertFalse((second / "vault-support.json").exists())
-                self.assertTrue(second.is_dir())
-                self.assertFalse(first.exists())
+                self.assertFalse((minimal / "vault-support.json").exists())
+                self.assertTrue(minimal.is_dir())
                 enabled_wrapper = (self.home / ".local/bin/oc-box").read_bytes()
                 self.assertIsNone(active.upgrade(APP, with_vault=True))
                 self.assertEqual(

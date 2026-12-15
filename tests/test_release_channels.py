@@ -254,6 +254,46 @@ class ReleaseChannelTests(unittest.TestCase):
             (devel["commit_count"], devel["release_channel"]), (31, "devel")
         )
 
+    def test_2_0_and_2_1_series_support_patch_zero_baseline(self):
+        # 1.x series still require the original 29 baseline.
+        with self.assertRaises(ValueError):
+            check_release.source_identity(
+                'VERSION_SERIES = "1.8"\n'
+                'RELEASE_CHANNEL = "stable"\n'
+                "VERSION_BASE_COMMIT_COUNT = 30\n"
+            )
+        # 2.0 stable and 2.1 devel support a >=29 series baseline so v2.0.0 and v2.1.0.dev0 work.
+        self.source.write_text(
+            'VERSION_SERIES = "2.0"\n'
+            'RELEASE_CHANNEL = "stable"\n'
+            "VERSION_BASE_COMMIT_COUNT = 30\n"
+        )
+        self.git("add", check_release.SOURCE)
+        self.git("commit", "-m", "Start 2.0.0 stable")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        tag, release = self.release(channel="stable")
+        self.assertEqual(tag, "v2.0.0")
+        v20 = check_release.validate(self.root, publish=True, tag=tag, release=release)
+        self.assertEqual(
+            (v20["distribution_version"], v20["commit_count"]), ("2.0.0", 30)
+        )
+
+        self.git("checkout", "-b", "devel-21")
+        self.source.write_text(
+            'VERSION_SERIES = "2.1"\n'
+            'RELEASE_CHANNEL = "devel"\n'
+            "VERSION_BASE_COMMIT_COUNT = 31\n"
+        )
+        self.git("add", check_release.SOURCE)
+        self.git("commit", "-m", "Start 2.1.0.dev0 devel")
+        self.git("update-ref", "refs/remotes/origin/devel", "HEAD")
+        tag, release = self.release(channel="devel")
+        self.assertEqual(tag, "v2.1.0.dev0")
+        v21 = check_release.validate(self.root, publish=True, tag=tag, release=release)
+        self.assertEqual(
+            (v21["distribution_version"], v21["commit_count"]), ("2.1.0.dev0", 31)
+        )
+
     def test_publishing_existing_release_is_not_implied_by_a_publish_flag(self):
         for release in (None, {}, [], {"draft": False}):
             with self.subTest(release=release):
@@ -1029,13 +1069,15 @@ class BuildBackendChannelTests(unittest.TestCase):
         # Exercise the actual backend and runtime version reader, stubbing only
         # the external setuptools boundary so the unit suite stays stdlib-only.
         original_source = (APP / check_release.SOURCE).read_text()
-        series, tracked_channel, _ = check_release.source_identity(original_source)
+        series, tracked_channel, baseline = check_release.source_identity(
+            original_source
+        )
         cases = (
             ("stable", "stable", {}, True),
             ("devel", "devel", {}, True),
             ("stable", "devel", {}, False),
             ("devel", "stable", {}, False),
-            ("stable", "stable", {"commit_count": 53}, False),
+            ("stable", "stable", {"commit_count": baseline + 24}, False),
             ("devel", "devel", {"version": f"{series}.23.dev1+gabcdef0"}, False),
             ("devel", "devel", {"release_channel": None}, False),
         )
@@ -1088,7 +1130,7 @@ runpy.run_path('src/_oc_box_build.py', run_name='__main__')
                 build = {
                     "version": public + "+gabcdef0",
                     "commit": "abcdef0" * 5 + "abcde",
-                    "commit_count": 52,
+                    "commit_count": baseline + 23,
                     "dirty": False,
                     "release_channel": metadata_channel,
                     **changes,

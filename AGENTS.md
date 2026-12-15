@@ -103,8 +103,10 @@ Every agent working in this repository must always follow these rules:
 
 ### Cross-cutting guardrails
 
-- **Stdlib-only CLI:** Keep ordinary CLI imports stdlib-only; vault
-  `cryptography` and Textual TUI dependencies remain optional and lazy.
+- **Stdlib-only lazy CLI:** Keep ordinary CLI imports stdlib-only and load
+  `cryptography`, `textual`, and `pyte` lazily on demand (`web`, `vault`, and
+  `tui` are installed by default from `2.0` / `2.1` onward, with `--no-vault` /
+  `--no-tui` opt-outs for GitHub/source installs).
 - **Secret and log hygiene:** Never put vault values, passphrases, auth tokens,
   raw errors, argv, env, stdout/stderr, prompts, transcripts, or clipboard data
   into argv, logs, project files, registry metadata, plaintext temp files, or
@@ -159,8 +161,8 @@ without stopping to re-ask.
 
 For maintainer push identity (`tools/check_push_identity.py`),
 `PERSONAL_GITHUB_TOKEN` isolation, GitHub Immutable Releases (draft → upload all
-assets → publish), 1.8/1.9 version parity, and PyPI Trusted Publishing, load the
-`release-publish` skill.
+assets → publish), `2.0`/`2.1` (even/odd) version parity, and PyPI Trusted
+Publishing, load the `release-publish` skill.
 
 ## Checks and documentation
 

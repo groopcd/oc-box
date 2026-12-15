@@ -8,12 +8,13 @@
 Open another view of a running V2 workspace, or inspect workspaces using the
 optional experimental dashboard without starting them.
 
-**Prerequisites:** a configured [installation](../installation.md). Shared V2
-web/session-shell clients are available in stable `1.6.94`; the initial `1.8`
-and `1.9` lines also include the Textual dashboard, mirrored web tabs and browser
-attachment adapter. Use a published release and native version that support the
-feature you need. The dashboard also needs the independent `tui` extra.
-An installation method is not a [release channel](../update-channels.md).
+**Prerequisites:** a configured [installation](../installation.md). Starting
+with stable `2.0` and development `2.1`, **`web`, `vault`, and `tui` are
+installed by default** across GitHub and PyPI installations, including the live
+3-pane browser Studio (`--ssl`, `--ssh`, `--ssh-host`) and the Textual
+dashboard. Earlier `1.8`/`1.9` releases required opting into `tui`, and older
+`1.6` had no dashboard. An installation method is not a
+[release channel](../update-channels.md).
 
 **Contents:** [shared native clients](#open-a-shared-web-or-session-shell-client),
 [web tabs and attachments](#choose-a-web-session-and-add-browser-files),

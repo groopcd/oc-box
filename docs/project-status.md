@@ -13,20 +13,22 @@ as oc-box 1.6/1.7 below identify launcher releases, not the OpenCode major.
 | Question | Read |
 | --- | --- |
 | Which release/channel should I install? | [Update channels](update-channels.md) |
-| What changed for stable and development users? | [Stable 1.8 / development 1.9 release guide](releases/1.8-1.9.md) |
-| Which dashboard observations are current or historical? | [Current validation scope](releases/1.8-1.9.md#validation-scope) · [Earlier manager record](releases/tui-v1.md) |
+| What changed for stable and development users? | [Stable 2.0 / development 2.1 release guide](releases/2.0-2.1.md) · [Earlier 1.8/1.9 guide](releases/1.8-1.9.md) |
+| Which dashboard observations are current or historical? | [2.0/2.1 validation scope](releases/2.0-2.1.md#validation-scope) · [1.8/1.9 validation scope](releases/1.8-1.9.md#validation-scope) · [Earlier manager record](releases/tui-v1.md) |
 | Which source/native version passed a test? | [Testing evidence](testing.md) |
 | How do I reproduce checks safely? | [Contributing](../CONTRIBUTING.md) and [test strategy](testing.md) |
 
 ## Current release boundaries
 
-The 1.7 development series introduced the optional card dashboard, native TUI
-image/PDF imports, shared web tabs and optional browser attachments, live
-host-file tools and guarded exit-history recovery. The initial 1.8 stable
-and 1.9 development releases share those features and the opt-in browser
-workspace layout. The [release guide](releases/1.8-1.9.md) distinguishes new
-stable features from changes to the earlier devel line. Stable remains the
-default channel. Changes on branch HEAD do not update a published package.
+Stable `2.0.0` (`master`) and development `2.1.x` (`devel`) start from the same
+codebase and install **`web`, `vault`, and `tui` by default** across GitHub and
+PyPI installations, shipping the live 3-pane browser Studio (`oc-box web`, with
+`--ssl`, `--ssh`, and `--ssh-host`), `oc-box create --standalone`, live resource
+pressure monitoring in `oc-box tui`, and fast cryptographic `db_hashes` history
+sync. See [the 2.0/2.1 release guide](releases/2.0-2.1.md) for current scope and
+[the 1.8/1.9 guide](releases/1.8-1.9.md) for earlier stable promotion records.
+Stable remains the default channel. Changes on branch HEAD do not update a
+published package.
 
 Experimental publication does **not** complete unfinished validation. In the
 retained 1.7 manager observations, full restore returned zero but its later
@@ -87,8 +89,10 @@ Runtime code lives in `src/oc_box/`; tests/tools/docs remain in their convention
 top-level directories. Root installer/build entrypoints remain for compatibility.
 See [source development](../CONTRIBUTING.md#source-layout) for commands.
 
-Current development source uses `1.9.N.dev0+gHASH`; stable `1.8.N+gHASH`
-has no `.dev0`. These series retain the original 1.0.0 baseline: N is
-the full-history commit count minus 29. Installed copies retain their original
-source identity until upgraded or reinstalled. A new series number alone does
-not require a workspace reset or history migration.
+Current development source uses `2.1.N.dev0+gHASH`; stable `2.0.N+gHASH`
+has no `.dev0`. Starting at `2.0.0` / `2.1.0.dev0`, `VERSION_BASE_COMMIT_COUNT`
+starts cleanly at patch `0` for the new series while preserving the full
+monotonic Git `commit_count` in metadata so existing `1.x` installations upgrade
+seamlessly. Installed copies retain their original source identity until
+upgraded or reinstalled. A new series number alone does not require a workspace
+reset or history migration.
