@@ -2,7 +2,7 @@
 
 [![Stable release](https://img.shields.io/github/v/release/groopcd/oc-box?label=stable)](https://github.com/groopcd/oc-box/releases/latest)
 [![Development pre-release](https://img.shields.io/github/v/release/groopcd/oc-box?include_prereleases&sort=date&filter=*.dev0&label=devel)](https://github.com/groopcd/oc-box/releases?q=prerelease%3Atrue)
-[![Documentation Hub](https://img.shields.io/badge/docs-hub-0ea5e9)](https://groopcd.github.io/oc-box/)
+[![Documentation Hub](https://img.shields.io/badge/docs-oc--box.org-0ea5e9)](https://oc-box.org/)
 
 **Persistent rootless Podman development environments for unmodified OpenCode.**
 
