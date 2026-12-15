@@ -47,6 +47,19 @@ Every agent working in this repository must always follow these rules:
   independent work that benefits from parallel investigation, testing, or
   independent review. Assign newly unblocked independent tasks promptly while
   avoiding duplicate work and unnecessary guest runs.
+- **Mandatory pre-publication security audit:** Every publication — GitHub
+  Immutable Release, PyPI package upload, `oc-box.org` / GitHub Pages
+  deployment, or external article/announcement — must pass an explicit
+  pre-publication security audit on the exact candidate before publishing. Cover
+  (1) automated static and dependency scans (CodeQL Python/JS/Actions,
+  `pip-audit --gate` for releases, `npm ci --ignore-scripts` +
+  `npm audit --audit-level=moderate` for website builds), (2) a focused diff
+  review of code, workflows, permissions, token boundaries, secret/log hygiene,
+  and fail-closed safety since the last publication, and (3) artifact/content
+  hygiene (no leaked secrets, tokens, private paths, raw errors, or unintended
+  bundled files). A failed, skipped, stale, or incomplete audit blocks
+  publication; explicit pre-authorization to publish never waives the security
+  audit.
 - **Always ask before merging, publishing, or release actions (unless explicitly
   pre-authorized):** Never merge or fast-forward branches (`devel`, `master`, or
   feature branches), open or merge pull requests, tag releases, publish to

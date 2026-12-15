@@ -451,6 +451,16 @@ update errors for both hosted runners and the Ubuntu distro container; see
 
 ### Release gate and publication checklist
 
+**Mandatory pre-publication security audit:** Every publication (GitHub
+Immutable Release, PyPI package upload, `oc-box.org` / GitHub Pages site
+deployment, or external announcement) must pass a security audit on the exact
+candidate before publishing — covering automated static/dependency gates
+([release security](docs/release-security.md), CodeQL, `pip-audit --gate`, and
+`npm ci --ignore-scripts` + `npm audit --audit-level=moderate` for website
+builds), a focused diff review of code/workflows/permissions/secret hygiene,
+and artifact/content inspection. A failed, skipped, stale, or incomplete audit
+blocks publication.
+
 Optional LinkedIn feature announcements are configured separately through
 [Buffer](docs/release-announcements.md). They are disabled by default and run
 only after successful package publication, never as publication approval or a
