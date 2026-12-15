@@ -367,6 +367,7 @@ def _activate_browser(box, url):
             ],
             input=url,
             text=True,
+            cwd="/",
             env=env,
             check=False,
             timeout=15,

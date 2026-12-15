@@ -1,5 +1,6 @@
 """Unserved bootstrap and document possession, not sign-in or a grant."""
 
+import codecs
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
@@ -351,11 +352,16 @@ class _Possession:
         send_only_chat,
         *,
         grant_seconds=None,
+        auto_panels=False,
+        live_operations=False,
     ):
         self._owner, self._allocation = owner, allocation
-        self._chat_enabled = chat
-        self._read_only_chat = read_only_chat
-        self._chat_requires_read_grant = read_only_chat or send_only_chat
+        self._chat_enabled = bool(chat)
+        self._read_only_chat = bool(read_only_chat)
+        self._send_only_chat = bool(send_only_chat)
+        self._auto_panels_enabled = bool(auto_panels)
+        self._live_ops_enabled = bool(live_operations)
+        self._chat_requires_read_grant = self._read_only_chat or self._send_only_chat
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
         self._chat_sequence = 0
         self._chat_send_blocked = False
@@ -425,7 +431,7 @@ class _Possession:
             self._document_deadline
         ) = None
         self._read_key = None
-        self._settings_enabled = manager_settings
+        self._settings_enabled = bool(manager_settings)
         self._settings_key = self._settings_proposals = None
         self._reads = (
             document_reads._DocumentReads(
@@ -1036,69 +1042,128 @@ class _Possession:
         )
         return self._native_return
 
+    def _chat_large_admissible(self, ordinal, kind, size):
+        if (
+            kind != 11
+            or not ingress._CHAT_HEADER
+            < size
+            <= ingress._CHAT_HEADER + ingress._CHAT_LIVE_ATTACH_MAX
+            or self._read_only_chat
+            or self._send_only_chat
+            or not self._auto_panels_enabled
+            or not owners._is_attached(self._owner)
+        ):
+            return False
+        with self._lock:
+            grant = self._chat
+            return (
+                self._live()
+                and type(grant) is _ChatAdmission
+                and self._pairing_current()
+                and self._chat_reads_current()
+                and self._chat_active is None
+                and not self._chat_send_blocked
+                and ordinal > self._chat_sequence
+            )
+
     def _dispatch_chat(self, request, relay):
         exchange, data = request._exchange, request._chat
         if (
             request.role is not ports.Role.MANAGER
             or getattr(self.coordinator._active, "exchange", None) is not exchange
-            or type(data) is not bytes
+            or type(data) not in (bytes, memoryview)
             or len(data) < ingress._CHAT_HEADER
             or not exchange.current(request)
         ):
             return
-        prefix, tag, body = data[:5], data[5:37], data[37:]
-        ordinal = int.from_bytes(prefix[:4], "big")
-        kind = prefix[4]
-        live_switch = kind == 4 and owners._is_attached(self._owner)
-        live_rail = kind == 5 and owners._is_attached(self._owner)
-        live_read_op = kind in (6, 8, 10) and owners._is_attached(self._owner)
-        live_write_op = kind in (7, 9) and owners._is_attached(self._owner)
-        live_send_attach = kind == 11 and owners._is_attached(self._owner)
-        max_body = (
-            ingress._CHAT_LIVE_ATTACH_MAX
-            if live_send_attach
-            else ingress._CHAT_TEXT_MAX
-        )
-        if len(body) > max_body:
-            return
-        if (
-            (kind in (1, 3, 5, 6, 8, 10) and body)
-            or (kind in (2, 4, 7, 9, 11) and not body)
-            or (
-                kind not in (1, 2, 3)
-                and not live_switch
-                and not live_rail
-                and not live_read_op
-                and not live_write_op
-                and not live_send_attach
-            )
-            or (self._read_only_chat and kind in (2, 11))
-        ):
-            return
+        view = memoryview(data)
+        body_view = None
         try:
-            text = body.decode("utf-8") if kind in (2, 4, 7, 9, 11) else None
-        except UnicodeError:
-            return
-        if live_switch and not valid_session(text):
-            return
-        deadline = min(exchange.deadline, self._expires)
+            prefix = bytes(view[:5])
+            tag = bytes(view[5:37])
+            body_view = view[37:]
+            ordinal = int.from_bytes(prefix[:4], "big")
+            kind = prefix[4]
+            if self._read_only_chat and kind not in (1, 3):
+                return
+            if self._send_only_chat and kind not in (1, 2, 3):
+                return
+            attached_full = (
+                owners._is_attached(self._owner)
+                and not self._read_only_chat
+                and not self._send_only_chat
+            )
+            live_panels = attached_full and self._auto_panels_enabled
+            live_switch = kind == 4 and live_panels
+            live_rail = kind == 5 and live_panels
+            live_read_op = kind in (6, 8, 10) and live_panels
+            live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
+            live_send_attach = kind == 11 and live_panels
+            max_body = (
+                ingress._CHAT_LIVE_ATTACH_MAX
+                if live_send_attach
+                else ingress._CHAT_TEXT_MAX
+            )
+            if len(body_view) > max_body:
+                return
+            if (
+                (kind in (1, 3, 5, 6, 8, 10) and len(body_view) != 0)
+                or (kind in (2, 4, 7, 9, 11) and len(body_view) == 0)
+                or (
+                    kind not in (1, 2, 3)
+                    and not live_switch
+                    and not live_rail
+                    and not live_read_op
+                    and not live_write_op
+                    and not live_send_attach
+                )
+            ):
+                return
+            deadline = min(exchange.deadline, self._expires)
+            with self._lock:
+                grant = self._chat
+                if (
+                    not self._live()
+                    or type(grant) is not _ChatAdmission
+                    or not self._pairing_current()
+                    or not self._chat_reads_current()
+                    or self._chat_active is not None
+                    or ordinal <= self._chat_sequence
+                ):
+                    return
+                grant_key = grant.key
+            mac = hmac.new(grant_key, _CHAT_ACTION, "sha256")
+            mac.update(prefix)
+            mac.update(body_view)
+            if not _matches(mac.digest(), tag):
+                return
+            if kind in (2, 4, 7, 9, 11):
+                try:
+                    text = codecs.decode(body_view, "utf-8")
+                except UnicodeError:
+                    return
+            else:
+                text = None
+            if live_switch and not valid_session(text):
+                return
+        finally:
+            if body_view is not None:
+                body_view.release()
+            view.release()
+        is_send = kind in (2, 11)
         with self._lock:
-            grant = self._chat
             if (
                 not self._live()
-                or type(grant) is not _ChatAdmission
+                or self._chat is not grant
                 or not self._pairing_current()
                 or not self._chat_reads_current()
                 or self._chat_active is not None
                 or ordinal <= self._chat_sequence
-                or not _matches(
-                    hmac.digest(grant.key, _CHAT_ACTION + prefix + body, "sha256"), tag
-                )
             ):
                 return
             self._chat_sequence = ordinal  # Never replay a spent action.
             send, choices = self._send_gate, self._composer_gate
-            blocked = kind == 2 and (
+            blocked = is_send and (
                 self._chat_send_blocked
                 or (send is not None and (send.active is not None or send.unconfirmed))
                 or (
@@ -1121,7 +1186,10 @@ class _Possession:
                 rail=live_rail,
                 live_action=(
                     (kind, text)
-                    if (live_read_op or live_write_op or live_send_attach)
+                    if (
+                        not blocked
+                        and (live_read_op or live_write_op or live_send_attach)
+                    )
                     else None
                 ),
             )
@@ -1148,13 +1216,13 @@ class _Possession:
             with self._lock:
                 return exact()
 
-        accounted = kind != 2 or blocked
+        accounted = not is_send or blocked
         try:
             if not current():
                 accounted = True  # No native work attempted.
                 return
             if blocked:
-                value = "refused"  # This new action did not reach native.
+                value = "refused" if kind == 2 else {"status": "refused"}
             elif kind == 3:
                 with self._lock:
                     value = {"mounted": self._stock_entry is not None}
@@ -1167,6 +1235,16 @@ class _Possession:
                     if value == "unconfirmed":
                         self._chat_send_blocked = True
                 value = {"status": value}
+            elif kind == 11:
+                if type(value) is not dict or value.get("status") not in (
+                    "queued",
+                    "refused",
+                    "unconfirmed",
+                ):
+                    return
+                if value.get("status") == "unconfirmed":
+                    with self._lock:
+                        self._chat_send_blocked = True
             if type(value) is not dict or not current():
                 return
             reply = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode(
@@ -1184,7 +1262,13 @@ class _Possession:
                     self._chat_active = None
 
     def _chat_write_active(self):
-        return self._chat_active is not None and self._chat_active.text is not None
+        return self._chat_active is not None and (
+            self._chat_active.text is not None
+            or (
+                self._chat_active.live_action is not None
+                and self._chat_active.live_action[0] == 11
+            )
+        )
 
     def _apply_document(self, request):
         # Called only by the exact worker and while holding the state lock.
@@ -2023,10 +2107,13 @@ def bind_possession(
             (_read_only_chat or _send_only_chat)
             and (
                 _chat is None
+                or _auto_panels
+                or _live_operations
                 or not _manager_workspace_reads
                 or _stock_send is not _send_only_chat
                 or _stock_composer
                 or (not attached and _manager_settings is not _workspace_only)
+                or (attached and _manager_settings)
             )
         )
         or (
@@ -2154,6 +2241,17 @@ def bind_possession(
         _manager_page=fixed_page,
         _manager_settings=_manager_settings,
         _stock_session=_stock_session is not None,
+        **({"_read_only_chat": True} if _read_only_chat else {}),
+        **({"_send_only_chat": True} if _send_only_chat else {}),
+        **(
+            {
+                "_chat_admit": lambda ordinal, kind, size: state._chat_large_admissible(
+                    ordinal, kind, size
+                )
+            }
+            if _chat is not None
+            else {}
+        ),
         **(
             {"_terminal_broker": lambda: state._terminal_broker}
             if _manager_terminal
@@ -2201,6 +2299,8 @@ def bind_possession(
             _read_only_chat,
             _send_only_chat,
             grant_seconds=_grant_seconds,
+            auto_panels=_auto_panels,
+            live_operations=_live_operations,
         )
         return state
     except BaseException as error:

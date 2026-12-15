@@ -108,7 +108,8 @@ def local_pair_exec(project, lease):
                 "--env",
                 "OPENCODE_PASSWORD",
             ]
-            and command[marker + 1 : marker + 5] == ["python3", "-I", "-S", "-c"]
+            and command[marker + 1 : marker + 6]
+            == ["/usr/bin/python3", "-I", "-S", "-B", "-c"]
             and command[-3] == lease.identity.endpoint
             and all(lease.native_password not in arg for arg in command)
             and "OPENCODE_CONFIG_CONTENT" not in options["env"]

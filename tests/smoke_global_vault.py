@@ -495,10 +495,10 @@ def main(binary, expected_version="2.2.6"):
                 # Disable external model-catalog fetch in that private process.
                 arguments = list(command[start + 1 :])
                 require(
-                    arguments[:2] == ["python3", "-c"],
+                    arguments[:5] == ["/usr/bin/python3", "-I", "-S", "-B", "-c"],
                     "production V2 env bridge missing",
                 )
-                arguments[3] += ",OPENCODE_DISABLE_MODELS_FETCH"
+                arguments[6] += ",OPENCODE_DISABLE_MODELS_FETCH"
                 trampoline = "import os,sys; os.chdir(os.environ['PWD']); os.execvpe(sys.argv[1],sys.argv[1:],os.environ)"
                 return box.ContainerCommand(
                     [sys.executable, "-B", "-c", trampoline, *arguments], environment

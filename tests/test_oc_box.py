@@ -417,7 +417,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def fake(command, **kwargs):
             calls.append(command)
-            exporting = "python3" in command and "ses_source" in command
+            exporting = "/usr/bin/python3" in command and "ses_source" in command
             return subprocess.CompletedProcess(
                 command, 0, json.dumps(source) if exporting else "", ""
             )

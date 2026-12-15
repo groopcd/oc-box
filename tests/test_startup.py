@@ -598,6 +598,10 @@ class StartupOutputTests(unittest.TestCase):
                     installer,
                     mock.call(
                         "exec",
+                        "--workdir",
+                        "/",
+                        "--env",
+                        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
                         data["container"],
                         "/bin/sh",
                         "-c",
@@ -608,7 +612,20 @@ class StartupOutputTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     bootstrap.args,
-                    ("exec", "-i", data["container"], "python3", "-")
+                    (
+                        "exec",
+                        "--workdir",
+                        "/",
+                        "--env",
+                        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                        "-i",
+                        data["container"],
+                        "/usr/bin/python3",
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-",
+                    )
                     + (() if verbose else ("--quiet-ready",)),
                 )
                 self.assertEqual(

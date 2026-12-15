@@ -408,23 +408,25 @@ def optional_crypto_runtime(release):
     Resolve dependencies through a throwaway venv, then copy their wheels into
     this release's private directory. No project/user/system site installation.
     """
-    environment = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(release),
-        "LANG": "C.UTF-8",
-        "PYTHONNOUSERSITE": "1",
-        "PIP_REQUIRE_VIRTUALENV": "1",
-        "PIP_CONFIG_FILE": "/dev/null",
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-    }
     with tempfile.TemporaryDirectory(prefix="oc-box-crypto-build-") as temporary:
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(temporary),
+            "LANG": "C.UTF-8",
+            "PYTHONNOUSERSITE": "1",
+            "PIP_REQUIRE_VIRTUALENV": "1",
+            "PIP_CONFIG_FILE": "/dev/null",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        }
         tools = Path(temporary) / "venv"
         venv.EnvBuilder(with_pip=True).create(tools)
         result = subprocess.run(
             [
                 str(tools / "bin/python"),
+                "-I",
                 "-m",
                 "pip",
+                "--isolated",
                 "install",
                 "--index-url",
                 "https://pypi.org/simple",
@@ -434,6 +436,7 @@ def optional_crypto_runtime(release):
                 str(release / "vault-deps"),
                 "cryptography>=44",
             ],
+            cwd=temporary,
             env=environment,
             capture_output=True,
             text=True,
@@ -447,23 +450,25 @@ def optional_crypto_runtime(release):
 
 def optional_tui_runtime(release):
     """Explicit optional feature; never install into host Python site packages."""
-    environment = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(release),
-        "LANG": "C.UTF-8",
-        "PYTHONNOUSERSITE": "1",
-        "PIP_REQUIRE_VIRTUALENV": "1",
-        "PIP_CONFIG_FILE": "/dev/null",
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-    }
     with tempfile.TemporaryDirectory(prefix="oc-box-tui-build-") as temporary:
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(temporary),
+            "LANG": "C.UTF-8",
+            "PYTHONNOUSERSITE": "1",
+            "PIP_REQUIRE_VIRTUALENV": "1",
+            "PIP_CONFIG_FILE": "/dev/null",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        }
         tools = Path(temporary) / "venv"
         venv.EnvBuilder(with_pip=True).create(tools)
         result = subprocess.run(
             [
                 str(tools / "bin/python"),
+                "-I",
                 "-m",
                 "pip",
+                "--isolated",
                 "install",
                 "--index-url",
                 "https://pypi.org/simple",
@@ -474,6 +479,7 @@ def optional_tui_runtime(release):
                 "textual>=8.2.8,<9",
                 "pyte>=0.8.2,<0.9",
             ],
+            cwd=temporary,
             env=environment,
             capture_output=True,
             text=True,

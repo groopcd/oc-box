@@ -959,7 +959,14 @@ def stopped_source(box, path, data, version, *, guarded=None):
             f"Persisted history preflight refused ({error.reason}). "
             "No workspace was started; preserve the container and private home."
         ) from None
-    except (box.BoxError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+    except (
+        box.BoxError,
+        OSError,
+        ValueError,
+        KeyError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
         raise box.BoxError(
             "Persisted history could not verify the existing stopped container and "
             "control state. No workspace was started; preserve the container and private home."
@@ -1060,7 +1067,14 @@ def _recover(
                         or host["security"]["rootless"] is not True
                     ):
                         raise ValueError
-                except (box.BoxError, OSError, ValueError, KeyError, TypeError):
+                except (
+                    box.BoxError,
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    RecursionError,
+                ):
                     raise RecoveryError("engine-unverified") from None
             source = replace(source, strict_resources=True, engine_env=engine_env)
             if final_stop is not None:
@@ -1190,7 +1204,13 @@ def _recover(
                 _unchanged(path, source)
             _unchanged(path, source)
             saved = True
-    except (box.BoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (
+        box.BoxError,
+        OSError,
+        ValueError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ) as exc:
         reader_reason = getattr(exc, "history_reader_category", None)
         if isinstance(reader_reason, str) and reader_reason in COMPATIBILITY_REFUSALS:
             compatibility_reason = reader_reason
@@ -1228,7 +1248,13 @@ def _recover(
                     _stop(box, path, data, source)
                 if final_stop is not None:
                     final_stop.stopped = True
-            except (box.BoxError, OSError, ValueError, subprocess.SubprocessError):
+            except (
+                box.BoxError,
+                OSError,
+                ValueError,
+                RecursionError,
+                subprocess.SubprocessError,
+            ):
                 saved, category = False, "cleanup-unverified"
                 if report is not None:
                     report.reason = "cleanup-unverified"

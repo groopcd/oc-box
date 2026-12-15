@@ -85,6 +85,11 @@ MAX_OSC72 = 8192
 # This bounded accumulator cannot overflow; do not emulate integer wrapping or
 # mistake arbitrarily long leading-zero strings for its numeric selector 72.
 _OSC_SELECTOR_DIGITS = 5
+# VT500 osc_string state ignores these C0/DEL bytes without terminating or
+# flushing an OSC selector (excludes BEL 0x07, CAN 0x18, SUB 0x1A, ESC 0x1B).
+_OSC_IGNORED_C0 = frozenset(
+    (*range(0x00, 0x07), *range(0x08, 0x18), 0x19, *range(0x1C, 0x20), _DEL)
+)
 
 
 class _Units:
@@ -1042,18 +1047,223 @@ class _KittyBoundary:
             self.length = 0
 
 
+class Osc52Filter:
+    """Strip C0, raw C1, and UTF-8 C1 OSC 52 clipboard sequences from PTY output.
+
+    Preserves all non-OSC-52 sequences byte-exact (SGR, OSC 0/2/8 hyperlinks,
+    Kitty graphics APC, keyboard CSI, DCS/PM/SOS, and UTF-8 text whose
+    continuation bytes happen to equal 0x9c or 0x9d). Uses O(1) memory even for
+    arbitrarily large or unterminated OSC 52 payloads and prevents numeric
+    header-join / ESC-splice bypasses across chunk boundaries.
+    """
+
+    _MAX_LEADING_ZEROS = 1024
+
+    def __init__(self):
+        self._units = _Units()
+        self._state = "text"
+        self._held = bytearray()
+        self._zeros = 0
+        self._sig = bytearray()
+        self._osc52_esc = False
+        # Track whether the immediately preceding emitted bytes ended in an
+        # unclosed ESC or an incomplete OSC numeric selector (e.g. "\x1b]5").
+        self._prev_kind = "text"
+        self._closed = False
+
+    def _emit_text(self, raw, output):
+        if raw:
+            output.extend(raw)
+            self._prev_kind = "text"
+
+    def _emit_st_if_needed(self, output):
+        if self._prev_kind == "esc":
+            output.extend(b"\\")
+            self._prev_kind = "text"
+        elif self._prev_kind == "osc_digits":
+            output.extend(b"\x1b\\")
+            self._prev_kind = "text"
+
+    def _enter_header(self, intro):
+        self._state = "header"
+        self._held[:] = intro
+        self._zeros = 0
+        self._sig.clear()
+
+    def _enter_osc52(self):
+        self._state = "osc52"
+        self._held.clear()
+        self._zeros = 0
+        self._sig.clear()
+        self._osc52_esc = False
+
+    def _flush_header_bytes(self):
+        return bytes(self._held) + (b"0" * self._zeros) + bytes(self._sig)
+
+    def _consume_osc52(self, code, raw, output):
+        if code is None:
+            # Never let a malformed UTF-8 trailing 0x9c prematurely end discard.
+            self._osc52_esc = False
+            return
+        escaped_st = self._osc52_esc and code == ord("\\")
+        if code == _BEL or code == _ST or escaped_st:
+            self._emit_st_if_needed(output)
+            self._state = "text"
+            self._osc52_esc = False
+        else:
+            self._osc52_esc = code == _ESC
+
+    def _consume_unit(self, code, raw, output):
+        if self._state == "osc52":
+            self._consume_osc52(code, raw, output)
+            return
+        if code is None:
+            from_osc = False
+            if self._state == "header":
+                if self._sig == b"52":
+                    self._enter_osc52()
+                    return
+                output.extend(self._flush_header_bytes())
+                self._held.clear()
+                self._zeros = 0
+                self._sig.clear()
+                self._state = "text"
+                self._prev_kind = "osc_digits"
+                from_osc = True
+            elif self._state == "escape":
+                output.extend(self._held)
+                self._held.clear()
+                self._state = "text"
+                self._prev_kind = "esc"
+            if len(raw) > 1 and raw.endswith(b"\x9d"):
+                # Malformed UTF-8 ending in raw 0x9d may introduce C1 OSC 52.
+                self._emit_text(raw[:-1], output)
+                if from_osc:
+                    self._prev_kind = "osc_digits"
+                self._enter_header(raw[-1:])
+            else:
+                self._emit_text(raw, output)
+                if from_osc:
+                    self._prev_kind = "osc_digits"
+            return
+
+        if self._state == "header":
+            if code in _OSC_IGNORED_C0:
+                if self._sig == b"52":
+                    self._enter_osc52()
+                return
+            if ord("0") <= code <= ord("9"):
+                if not self._sig and code == ord("0"):
+                    self._zeros += 1
+                    if self._zeros > self._MAX_LEADING_ZEROS:
+                        self._enter_osc52()
+                        return
+                else:
+                    self._sig.append(code)
+                total_digits = self._zeros + len(self._sig)
+                # Kitty reads at most 5 selector digits (e.g. "000520;" -> 52).
+                if total_digits == _OSC_SELECTOR_DIGITS and self._sig == b"52":
+                    self._enter_osc52()
+                    return
+                if len(self._sig) <= 2:
+                    return
+                # Three or more significant digits (e.g. 520) cannot be 52.
+                output.extend(self._flush_header_bytes())
+                self._held.clear()
+                self._zeros = 0
+                self._sig.clear()
+                self._state = "text"
+                self._prev_kind = "text"
+                return
+            if self._sig == b"52":
+                self._enter_osc52()
+                self._consume_osc52(code, raw, output)
+                return
+            output.extend(self._flush_header_bytes())
+            self._held.clear()
+            self._zeros = 0
+            self._sig.clear()
+            self._state = "text"
+            self._prev_kind = "osc_digits"
+            self._consume_unit(code, raw, output)
+            return
+
+        if self._state == "escape":
+            if code in _OSC_IGNORED_C0:
+                return
+            if code == ord("]"):
+                intro = bytes(self._held) + raw
+                self._held.clear()
+                self._enter_header(intro)
+                return
+            output.extend(self._held)
+            self._held.clear()
+            self._state = "text"
+            self._prev_kind = "esc"
+            self._consume_unit(code, raw, output)
+            return
+
+        if code == _ESC:
+            self._held[:] = raw
+            self._state = "escape"
+        elif code == _OSC:
+            self._enter_header(raw)
+        else:
+            self._emit_text(raw, output)
+
+    def feed(self, content):
+        if self._closed:
+            raise ValueError("terminal framing stream is finished")
+        output = bytearray()
+        for code, raw in self._units.feed(content):
+            self._consume_unit(code, raw, output)
+        return bytes(output)
+
+    def finish(self):
+        if self._closed:
+            return b""
+        self._closed = True
+        pending = self._units.finish()
+        output = bytearray()
+        if self._state == "osc52" or (self._state == "header" and self._sig == b"52"):
+            self._emit_st_if_needed(output)
+        elif self._state == "header":
+            output.extend(self._flush_header_bytes())
+            output.extend(pending)
+        else:
+            output.extend(self._held)
+            output.extend(pending)
+        self._held.clear()
+        self._zeros = 0
+        self._sig.clear()
+        self._state = "text"
+        return bytes(output)
+
+    def safe_to_draw(self):
+        return (
+            not self._closed
+            and self._state == "text"
+            and not self._held
+            and not self._units.pending
+        )
+
+    def safe_to_inject(self):
+        return self.safe_to_draw()
+
+
 class OutputFilter:
-    """Kitty-only conservative C0 OSC72 wire reservation, never a C1 union.
+    """Kitty-only conservative C0 OSC72 wire reservation plus OSC 52 stripping.
 
     Every literal ESC ] numeric-72 header is reserved, even inside another
     string. Kitty's five-digit selector/optional separator rules apply. Valid
     graphics base64 and keyboard CSI contain no such literal private pattern;
-    all other bytes pass unchanged. C1-only output is ordinary target text.
+    all other non-OSC-52 bytes pass unchanged. Both C0 and C1 (raw 0x9d and
+    UTF-8 0xc2 0x9d) OSC 52 clipboard sequences are stripped in constant memory.
 
-    A blocked span becomes SPACE + C0 ST, not empty output: the space prevents
-    numeric-header joins and ST closes known C0 string contexts. Injection
-    readiness monitors the actual emitted stream, including that replacement.
-    No input parser, callback, generic C1 filter, or renderer is involved.
+    A blocked OSC 72 span becomes SPACE + C0 ST, not empty output: the space
+    prevents numeric-header joins and ST closes known C0 string contexts.
+    Injection readiness monitors the actual emitted stream, including that
+    replacement. No input parser, callback, or renderer is involved.
 
     Headers hold at most seven bytes. Private bodies are streamed to discard.
     Raw emitted control spans are capped at MAX_OUTPUT_CONTROL, with a 256-byte
@@ -1067,19 +1277,50 @@ class OutputFilter:
     def __init__(self):
         self._boundary = _KittyBoundary()
         self._units = self._boundary.units
+        self._osc52_units = _Units()
         self._held = bytearray()
         self._state = "text"
-        self._number = 0
-        self._digits = 0
+        self._zeros = 0
+        self._sig = bytearray()
         self._private_length = 0
         self._private_escape = False
+        self._osc52_escape = False
+        self._c1_header_open = False
+        self._utf8_need = 0
         self._closed = False
         self._failed = False
+
+    def _clear_header(self):
+        self._held.clear()
+        self._zeros = 0
+        self._sig.clear()
+
+    def _flush_header_bytes(self):
+        return bytes(self._held) + (b"0" * self._zeros) + bytes(self._sig)
+
+    def _enter_private(self, length):
+        self._state = "private"
+        self._private_length = length
+        self._private_escape = False
+        self._clear_header()
+
+    def _enter_osc52(self):
+        self._state = "osc52"
+        self._osc52_escape = False
+        self._osc52_units.finish()
+        self._clear_header()
 
     def _emit(self, content, output):
         for value in content:
             self._boundary.consume(value)
             output.append(value)
+
+    def _emit_osc52_guard(self, output):
+        if self._boundary.state == "escape":
+            self._emit(b"\\", output)
+        elif self._boundary.state != "text" or self._c1_header_open:
+            self._emit(b"\x1b\\", output)
+        self._c1_header_open = False
 
     def _discard(self, value, output):
         self._private_length += 1
@@ -1087,41 +1328,150 @@ class OutputFilter:
             raise ReservationError("host-drop private output limit exceeded")
         if value == _BEL or (self._private_escape and value == ord("\\")):
             self._emit(_OUTPUT_NEUTRAL, output)
+            self._c1_header_open = False
             self._state = "text"
         else:
             self._private_escape = value == _ESC
 
+    def _discard_osc52(self, value, output):
+        for code, _ in self._osc52_units.feed(bytes((value,))):
+            if code is None:
+                self._osc52_escape = False
+                continue
+            escaped_st = self._osc52_escape and code == ord("\\")
+            if code == _BEL or code == _ST or escaped_st:
+                self._emit_osc52_guard(output)
+                self._osc52_escape = False
+                self._osc52_units.finish()
+                self._state = "text"
+                return
+            self._osc52_escape = code == _ESC
+
+    def _is_valid_utf8_continuation(self, value):
+        return (
+            bool(self._units.pending)
+            and not self._units.invalid
+            and self._units.low <= value <= self._units.high
+        )
+
     def _consume(self, value, output):
         if self._state == "private":
             self._discard(value, output)
-        elif self._state == "header":
+        elif self._state == "osc52":
+            self._discard_osc52(value, output)
+        elif self._state in ("header", "c1_header"):
+            is_c1 = self._state == "c1_header"
+            total_digits = self._zeros + len(self._sig)
+            if value in _OSC_IGNORED_C0:
+                if (
+                    not is_c1
+                    and self._sig == b"72"
+                    and total_digits <= _OSC_SELECTOR_DIGITS
+                ):
+                    self._enter_private(len(self._held) + total_digits)
+                    self._discard(value, output)
+                elif self._sig == b"52":
+                    self._enter_osc52()
+                return
             if ord("0") <= value <= ord("9"):
-                self._held.append(value)
-                self._digits += 1
-                self._number = self._number * 10 + value - ord("0")
-                if self._digits < _OSC_SELECTOR_DIGITS:
+                if not self._sig and value == ord("0"):
+                    self._zeros += 1
+                    if is_c1:
+                        if self._zeros > Osc52Filter._MAX_LEADING_ZEROS:
+                            self._enter_osc52()
+                            return
+                    elif (
+                        self._boundary.length + len(self._held) + self._zeros
+                        > MAX_OUTPUT_CONTROL
+                    ):
+                        raise ReservationError(
+                            "host-drop output control limit exceeded"
+                        )
+                else:
+                    self._sig.append(value)
+                    if (
+                        not is_c1
+                        and self._boundary.length
+                        + len(self._held)
+                        + self._zeros
+                        + len(self._sig)
+                        > MAX_OUTPUT_CONTROL
+                    ):
+                        raise ReservationError(
+                            "host-drop output control limit exceeded"
+                        )
+                total_digits = self._zeros + len(self._sig)
+                if (
+                    not is_c1
+                    and total_digits == _OSC_SELECTOR_DIGITS
+                    and self._sig == b"72"
+                ):
+                    self._enter_private(len(self._held) + total_digits)
                     return
-                extra = None
-            else:
-                extra = value
-            if self._number == 72:
-                self._state = "private"
-                self._private_length = len(self._held)
-                self._private_escape = False
-                self._held.clear()
-                if extra is not None:
-                    self._discard(extra, output)
-            else:
-                self._emit(self._held, output)
-                self._held.clear()
+                if total_digits == _OSC_SELECTOR_DIGITS and self._sig == b"52":
+                    self._enter_osc52()
+                    return
+                if len(self._sig) <= 2:
+                    return
+                self._emit(self._flush_header_bytes(), output)
+                self._clear_header()
+                self._c1_header_open = is_c1
                 self._state = "text"
-                if extra is not None:
-                    self._consume(extra, output)
+                return
+            if (
+                not is_c1
+                and self._sig == b"72"
+                and total_digits <= _OSC_SELECTOR_DIGITS
+            ):
+                self._enter_private(len(self._held) + total_digits)
+                self._discard(value, output)
+            elif self._sig == b"52":
+                self._enter_osc52()
+                self._discard_osc52(value, output)
+            else:
+                self._emit(self._flush_header_bytes(), output)
+                self._clear_header()
+                self._c1_header_open = is_c1
+                self._state = "text"
+                self._consume(value, output)
         elif self._state == "escape":
             if value == ord("]"):
                 self._held.append(value)
                 self._state = "header"
-                self._number = self._digits = 0
+                self._zeros = 0
+                self._sig.clear()
+            else:
+                self._emit(self._held, output)
+                self._held.clear()
+                self._state = "text"
+                self._consume(value, output)
+        elif self._state == "utf8_9d":
+            if 0x80 <= value <= 0xBF:
+                self._held.append(value)
+                self._utf8_need -= 1
+                if self._utf8_need == 0:
+                    self._emit(self._held, output)
+                    self._held.clear()
+                    self._state = "text"
+            elif self._held and self._held[-1] == _OSC:
+                if len(self._held) > 1:
+                    self._emit(self._held[:-1], output)
+                self._held[:] = b"\x9d"
+                self._state = "c1_header"
+                self._zeros = 0
+                self._sig.clear()
+                self._consume(value, output)
+            else:
+                self._emit(self._held, output)
+                self._held.clear()
+                self._state = "text"
+                self._consume(value, output)
+        elif self._state == "c2":
+            if value == _OSC:
+                self._held.append(value)
+                self._state = "c1_header"
+                self._zeros = 0
+                self._sig.clear()
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1130,7 +1480,24 @@ class OutputFilter:
         elif value == _ESC:
             self._held.append(value)
             self._state = "escape"
+        elif value == 0xC2 and not self._is_valid_utf8_continuation(value):
+            self._held.append(value)
+            self._state = "c2"
+        elif value == _OSC:
+            if not self._is_valid_utf8_continuation(value):
+                self._held.append(value)
+                self._state = "c1_header"
+                self._zeros = 0
+                self._sig.clear()
+            elif self._units.remaining > 1:
+                self._held.append(value)
+                self._utf8_need = self._units.remaining - 1
+                self._state = "utf8_9d"
+            else:
+                self._c1_header_open = False
+                self._emit(bytes((value,)), output)
         else:
+            self._c1_header_open = False
             self._emit(bytes((value,)), output)
 
     def _check_open(self):
@@ -1157,16 +1524,26 @@ class OutputFilter:
             return b""
         output = bytearray()
         try:
+            total_digits = self._zeros + len(self._sig)
             if self._state == "private" or (
-                self._state == "header" and self._number == 72
+                self._state == "header"
+                and self._sig == b"72"
+                and total_digits <= _OSC_SELECTOR_DIGITS
             ):
                 self._emit(_OUTPUT_NEUTRAL, output)
+            elif self._state == "osc52" or (
+                self._state in ("header", "c1_header") and self._sig == b"52"
+            ):
+                self._emit_osc52_guard(output)
+            elif self._state in ("header", "c1_header"):
+                self._emit(self._flush_header_bytes(), output)
             else:
                 self._emit(self._held, output)
         except ReservationError:
             self._failed = True
             raise
-        self._held.clear()
+        self._clear_header()
+        self._osc52_units.finish()
         self._closed = True
         return bytes(output)
 

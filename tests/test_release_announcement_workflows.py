@@ -315,9 +315,9 @@ class AnnouncementWorkflowTests(unittest.TestCase):
     def test_candidate_release_metadata_extractor_detects_skip_markers_case_insensitively(
         self,
     ):
-        candidate_job = job(self.publisher, "candidate")
+        publication_job = job(self.publisher, "publication_status")
         script = textwrap.dedent(
-            candidate_job.split("PUBLISHED=\"$published\" python - <<'PY'\n", 1)[
+            publication_job.split("PUBLISHED=\"$published\" python - <<'PY'\n", 1)[
                 1
             ].split("\n          PY", 1)[0]
         )
@@ -504,42 +504,50 @@ class AnnouncementWorkflowTests(unittest.TestCase):
         self.assertRegex(call, r"action:\n(?:[^\n]*\n)*?        default: announce")
         for mode in ("", "preview", "channels", "announce", "reconcile", "invalid"):
             for enabled in ("true", "false"):
-                context = {
-                    "github.repository": "groopcd/oc-box",
-                    "inputs.action": mode,
-                    "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
-                }
-                with self.subTest(mode=mode, enabled=enabled):
-                    self.assertEqual(
-                        bool(
-                            evaluate(
-                                condition(job(self.linkedin, "announcement")), context
-                            )
-                        ),
-                        mode in ("announce", "reconcile") and enabled == "true",
-                    )
-                    self.assertEqual(
-                        bool(
-                            evaluate(condition(job(self.linkedin, "inspect")), context)
-                        ),
-                        mode in ("preview", "channels"),
-                    )
+                for ref in ("refs/heads/master", "refs/heads/devel"):
+                    context = {
+                        "github.repository": "groopcd/oc-box",
+                        "github.event_name": "workflow_dispatch",
+                        "github.ref": ref,
+                        "inputs.action": mode,
+                        "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
+                    }
+                    with self.subTest(mode=mode, enabled=enabled, ref=ref):
+                        self.assertEqual(
+                            bool(
+                                evaluate(
+                                    condition(job(self.linkedin, "announcement")),
+                                    context,
+                                )
+                            ),
+                            mode in ("announce", "reconcile") and enabled == "true",
+                        )
+                        self.assertEqual(
+                            bool(
+                                evaluate(
+                                    condition(job(self.linkedin, "inspect")), context
+                                )
+                            ),
+                            mode == "preview",
+                        )
+                        self.assertEqual(
+                            bool(
+                                evaluate(
+                                    condition(job(self.linkedin, "channels")), context
+                                )
+                            ),
+                            mode == "channels" and ref == "refs/heads/master",
+                        )
         self.assertNotIn("inputs.action ||", self.linkedin)
 
     def test_actual_preflight_scripts_reject_bad_action_or_tag(self):
         for name, modes in (
-            ("inspect", ("channels", "preview")),
+            ("channels", ("channels",)),
+            ("inspect", ("preview",)),
             ("announcement", ("announce", "reconcile")),
         ):
             source = job(self.linkedin, name)
-            if name == "announcement":
-                script = inline_python(source)
-            else:
-                script = textwrap.dedent(
-                    source.split("python - <<'PY'\n", 1)[1].split("\n          PY", 1)[
-                        0
-                    ]
-                )
+            script = inline_python(source)
             for mode in (*modes, "", "invalid"):
                 for tag in ("v1.7.250.dev0", "", "v1.7.250.dev0;false", "main"):
                     environment = {

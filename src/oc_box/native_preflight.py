@@ -624,7 +624,7 @@ def payload_digest(package, version):
         if checksum.digest() != integrity:
             raise ValueError()
         archive.seek(0)
-        with gzip.GzipFile(fileobj=archive) as unpacked:
+        with gzip.GzipFile(fileobj=archive, mode="rb") as unpacked:
             return platform_payload(unpacked, package, version)
 
 

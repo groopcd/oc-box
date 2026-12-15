@@ -851,11 +851,13 @@ class OriginalPairTransport:
                         self._owner.identity.version
                     )
                     or read_only_chat
+                    or auto_panels
                     or not chat
                     or not stock_send
                     or not manager_workspace_reads
                     or stock_composer
                     or (not attached and manager_settings is not workspace_only)
+                    or (attached and manager_settings)
                     or (archive_result is not None and not workspace_only)
                 )
             )
@@ -863,6 +865,7 @@ class OriginalPairTransport:
                 read_only_chat
                 and (
                     not chat
+                    or auto_panels
                     or not manager_workspace_reads
                     or stock_send
                     or stock_composer
@@ -2026,7 +2029,21 @@ class OriginalPairTransport:
 
         ident, profile = scope.identity, proof.profile
         is_attached = owners._is_attached(self._owner)
-        if is_attached and attempt.rail:
+        live_allowed = (
+            is_attached
+            and not getattr(state, "_read_only_chat", False)
+            and not getattr(state, "_send_only_chat", False)
+        )
+        live_panels_allowed = live_allowed and getattr(
+            state, "_auto_panels_enabled", False
+        )
+        live_settings_allowed = live_allowed and getattr(
+            state, "_settings_enabled", False
+        )
+        if attempt.rail:
+            if not live_panels_allowed:
+                workers.complete(use, activity, confirmed=True)
+                return None
             active_sid = getattr(self, "_active_chat_session", profile.session)
             try:
                 checked()
@@ -2037,38 +2054,42 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
-        if is_attached and attempt.live_action is not None:
+        if attempt.live_action is not None:
             action_kind, action_text = attempt.live_action
+            send_dispatched = False
             try:
                 checked()
-                if action_kind == 6:
+                if action_kind == 6 and live_panels_allowed:
                     result = self._owner.live_status_snapshot()
-                elif action_kind == 7:
+                elif action_kind == 7 and live_settings_allowed:
                     import json as _json
 
                     result = self._owner.apply_live_limits(_json.loads(action_text))
-                elif action_kind == 8:
+                elif action_kind == 8 and live_panels_allowed:
                     result = self._owner.live_settings_read()
-                elif action_kind == 9:
+                elif action_kind == 9 and live_settings_allowed:
                     import json as _json
 
                     result = self._owner.live_settings_write(_json.loads(action_text))
-                elif action_kind == 10:
+                elif action_kind == 10 and live_panels_allowed:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
                     result = self._owner.live_session_sidebar(active_session=active_sid)
-                elif action_kind == 11:
+                elif action_kind == 11 and live_panels_allowed:
                     import json as _json
 
                     active_sid = getattr(self, "_active_chat_session", profile.session)
-                    result = self._owner.live_send_with_files(
-                        active_sid, _json.loads(action_text)
-                    )
+                    payload = _json.loads(action_text)
+                    checked()
+                    send_dispatched = True
+                    result = self._owner.live_send_with_files(active_sid, payload)
+                    if isinstance(result, dict) and result.get("status") == "refused":
+                        send_dispatched = False
                 else:
                     result = None
                 checked()
             except Exception:
                 result = (
-                    {"status": "refused"}
+                    {"status": "unconfirmed" if send_dispatched else "refused"}
                     if action_kind == 11
                     else {"ok": False, "message": "Live workspace action failed."}
                     if action_kind in (7, 9)
@@ -2077,9 +2098,12 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
+        if attempt.select_session is not None and not live_panels_allowed:
+            workers.complete(use, activity, confirmed=True)
+            return None
         target_session = (
             attempt.select_session
-            if (is_attached and attempt.select_session is not None)
+            if (live_panels_allowed and attempt.select_session is not None)
             else getattr(self, "_active_chat_session", profile.session)
             if is_attached
             else profile.session
@@ -2148,7 +2172,10 @@ class OriginalPairTransport:
                     self._active_chat_session = target_session
                     broker = getattr(self._state, "_terminal_broker", None)
                     if broker is not None:
-                        broker._session_id = target_session
+                        if hasattr(broker, "set_session"):
+                            broker.set_session(target_session)
+                        else:
+                            broker._session_id = target_session
                 if result is not None and self._native_send_review is not None:
                     evidence = self._observe_native_turn(
                         scope,

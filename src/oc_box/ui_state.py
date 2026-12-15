@@ -460,7 +460,14 @@ def read_snapshot(box, data, connection, *, timeout=4):
         return answer
     except StateError as error:
         return Snapshot("invalid", reason=str(error))
-    except (box.BoxError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (
+        box.BoxError,
+        OSError,
+        ValueError,
+        TypeError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
         return Snapshot("missing", reason="transport")
 
 

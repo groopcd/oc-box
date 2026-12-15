@@ -132,10 +132,14 @@ class FileOpenFormatsTests(unittest.TestCase):
 
     def test_text_and_markdown_unchanged_including_newlines_and_unicode(self):
         data = "# Café & 日本語\r\n\t*item*\n<ordinary text>\r".encode()
-        for kind in ("txt", "md"):
-            with self.subTest(kind=kind):
-                self.assertEqual(formats.prepare(kind, bytearray(data)), data)
-                self.assertEqual(formats.prepare(kind, b""), b"")
+        self.assertEqual(formats.prepare("txt", bytearray(data)), data)
+        self.assertEqual(formats.prepare("txt", b""), b"")
+        # Markdown escapes raw '<' so HTML-capable viewers cannot interpret raw tags.
+        self.assertEqual(
+            formats.prepare("md", bytearray(data)),
+            "# Café & 日本語\r\n\t*item*\n&lt;ordinary text>\r".encode(),
+        )
+        self.assertEqual(formats.prepare("md", b""), b"")
 
     def test_encoding_controls_and_input_bounds(self):
         for kind in ("txt", "md", "html"):

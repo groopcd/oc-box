@@ -262,6 +262,7 @@ def native(box, data, connection, session, *, prompt=None, broker=False):
         OSError,
         ValueError,
         UnicodeError,
+        RecursionError,
         subprocess.SubprocessError,
     ):
         pass
@@ -524,7 +525,7 @@ def serve(box, data, connection, session, broker):
     except KeyboardInterrupt:
         if not protocol.enabled:
             raise AttachmentError(BROKER_UNVERIFIED) from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise AttachmentError(
             BROKER_DISCONNECTED if protocol.enabled else BROKER_UNVERIFIED
         ) from None
@@ -720,6 +721,7 @@ def cli(box, arguments):
         ValueError,
         UnicodeError,
         EOFError,
+        RecursionError,
         subprocess.SubprocessError,
     ):
         raise box.BoxError(

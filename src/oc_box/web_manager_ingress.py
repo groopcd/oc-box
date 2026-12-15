@@ -6,6 +6,7 @@ from enum import Enum
 import re
 import socket
 import ssl
+from threading import Lock
 from time import monotonic
 from types import MappingProxyType
 from typing import Callable
@@ -41,6 +42,11 @@ _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
 _CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
+_LARGE_CHAT_READ_SECONDS = 15.0
+_LARGE_CHAT_STALL_SECONDS = 3.0
+_LARGE_CHAT_GRACE_SECONDS = 2.0
+_LARGE_CHAT_MIN_RATE = 256 * 1024  # 256 KiB/s minimum loopback throughput
+_DEFAULT_LARGE_CHAT_LOCK = Lock()
 MOUNT_CHALLENGE_PATH = b"/oc-box/studio/before-mount/challenge"
 MOUNT_CONFIRM_PATH = b"/oc-box/studio/before-mount/confirm"
 READ_CHALLENGE_PREFIX = b"/oc-box/studio/read/challenge/"
@@ -416,7 +422,7 @@ class Request:
     stock_path: bytes | None = None
     _stock_prompt: stock_send.Prompt | None = None
     _stock_choice: composer.Choice | None = None
-    _chat: bytes | None = None
+    _chat: bytes | memoryview | None = None
 
 
 class IngressError(ValueError):
@@ -672,15 +678,12 @@ def _head(
         and start == b"POST " + CHAT_PATH + b" HTTP/1.1"
     ):
         length = fields.get(b"content-length", b"")
-        max_chat_body = (
-            _CHAT_LIVE_ATTACH_MAX
-            if (live_attach_chat and not read_only_chat)
-            else _CHAT_TEXT_MAX
+        allow_large_chat = (
+            live_attach_chat and not read_only_chat and not send_only_chat
         )
+        max_chat_body = _CHAT_LIVE_ATTACH_MAX if allow_large_chat else _CHAT_TEXT_MAX
         length_pattern = (
-            rb"[1-9][0-9]{0,7}"
-            if (live_attach_chat and not read_only_chat)
-            else rb"[1-9][0-9]{0,3}"
+            rb"[1-9][0-9]{0,7}" if allow_large_chat else rb"[1-9][0-9]{0,3}"
         )
         if (
             origin != expected
@@ -977,6 +980,35 @@ def _form(body, names):
     return tuple(result)
 
 
+def _validate_chat_prefix(
+    kind,
+    size,
+    *,
+    read_only_chat,
+    send_only_chat,
+    manager_settings,
+    live_attach_chat,
+):
+    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+        raise IngressError()
+    if read_only_chat and kind not in (1, 3):
+        raise IngressError()
+    if send_only_chat and kind not in (1, 2, 3):
+        raise IngressError()
+    if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
+        raise IngressError()
+    if kind in (4, 5, 6, 8, 10, 11) and (
+        not live_attach_chat or read_only_chat or send_only_chat
+    ):
+        raise IngressError()
+    if kind in (1, 3, 5, 6, 8, 10) and size != _CHAT_HEADER:
+        raise IngressError()
+    if kind in (2, 4, 7, 9, 11) and size <= _CHAT_HEADER:
+        raise IngressError()
+    if kind != 11 and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+        raise IngressError()
+
+
 def _exchange(
     coordinator,
     site,
@@ -990,6 +1022,10 @@ def _exchange(
     manager_page=None,
     stock_session=False,
     terminal_broker=None,
+    read_only_chat=False,
+    send_only_chat=False,
+    chat_admit=None,
+    large_chat_lock=None,
 ):
     deadline = monotonic() + (
         _STOCK_REQUEST_SECONDS
@@ -1203,7 +1239,15 @@ def _exchange(
         ):
             raise IngressError()
         selected = selected_snapshot.selected_session
-    read_only_chat = manager_page is not None and manager_page.read_only_chat
+    read_only_chat = bool(
+        read_only_chat or (manager_page is not None and manager_page.read_only_chat)
+    )
+    send_only_chat = bool(
+        send_only_chat or (manager_page is not None and manager_page.send_only_chat)
+    )
+    live_attach_chat = bool(
+        manager_page is not None and manager_page.live_panels is not None
+    )
     operation, phases, names, size, origin, cookie, query, stock_path = _head(
         head,
         site,
@@ -1216,9 +1260,8 @@ def _exchange(
         and selected_snapshot.stock_composer,
         chat=manager_page is not None and manager_page.chat_transcript is not None,
         read_only_chat=read_only_chat,
-        send_only_chat=manager_page is not None and manager_page.send_only_chat,
-        live_attach_chat=manager_page is not None
-        and manager_page.live_panels is not None,
+        send_only_chat=send_only_chat,
+        live_attach_chat=live_attach_chat,
         workspace_only=manager_page is not None and manager_page.workspace_only,
         terminal_enabled=terminal_enabled,
         deferred_mount=(
@@ -1308,447 +1351,513 @@ def _exchange(
         raise IngressError()
     body = buffer[end + len(_HEAD_END) :]
     del buffer
-    if operation is Operation.CHAT and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
-        deadline = max(deadline, monotonic() + 45.0)
-    while len(body) < size:
-        want = size - len(body)
-        body.extend(recv(min(65536, want) if want > 65536 else want + 1))
-    if len(body) != size or not no_surplus():
-        raise IngressError()
-    if read_only_chat and operation is Operation.CHAT and body[4] not in (1, 3):
-        raise IngressError()
-    if (
-        operation is Operation.CHAT
-        and body[4] != 11
-        and size > _CHAT_HEADER + _CHAT_TEXT_MAX
-    ):
-        raise IngressError()
-    prompt = None
-    choice = None
-    if operation is Operation.STOCK_SEND:
+    acquired_large_chat = False
+    chat_lock = (
+        large_chat_lock if large_chat_lock is not None else _DEFAULT_LARGE_CHAT_LOCK
+    )
+    chat_view = None
+    request = None
+    chat_payload = None
+    try:
         try:
-            prompt = stock_send.parse(bytes(body))
-        except native.NativePairError:
-            raise IngressError() from None
-    if operation is Operation.STOCK_CHOICE:
-        try:
-            choice = composer.choice(bytes(body), composer.kind_at(stock_path))
-        except native.NativePairError:
-            raise IngressError() from None
-
-    def current():
-        if (
-            not live()
-            or not _same_stock_phase(snapshot, phase(), operation)
-            or not live()
-        ):
-            return False
-        if not coordinator._scope_current(deadline=deadline):
-            coordinator.fence()
-            return False
-        return (
-            _same_stock_phase(snapshot, phase(), operation) and no_surplus() and live()
-        )
-
-    if operation is Operation.TERMINAL_CHALLENGE:
-        broker = terminal_broker()
-        if broker is not None and current():
-            nonce = broker.challenge(use, proof=bytes(body), deadline=deadline)
-            if type(nonce) is bytes and len(nonce) == 32 and current():
-                remaining = deadline - monotonic()
-                if remaining > 0:
-                    stream.settimeout(remaining)
-                    stream.sendall(
-                        page.reply(
-                            base64.urlsafe_b64encode(nonce).rstrip(b"="), b"text/plain"
+            if len(body) > size:
+                raise IngressError()
+            if operation is Operation.CHAT:
+                # Validate the 5-byte prefix (4-byte ordinal + 1-byte kind) BEFORE
+                # extending timeouts or allocating/reading large attachment bodies.
+                while len(body) < 5:
+                    body.extend(recv(5 - len(body)))
+                ordinal = int.from_bytes(body[:4], "big")
+                kind = body[4]
+                _validate_chat_prefix(
+                    kind,
+                    size,
+                    read_only_chat=read_only_chat,
+                    send_only_chat=send_only_chat,
+                    manager_settings=manager_settings,
+                    live_attach_chat=live_attach_chat,
+                )
+                if size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+                    if (
+                        chat_admit is not None
+                        and chat_admit(ordinal, kind, size) is not True
+                    ):
+                        raise IngressError()
+                    if not chat_lock.acquire(blocking=False):
+                        raise IngressError()
+                    acquired_large_chat = True
+                    read_started = monotonic()
+                    read_deadline = read_started + _LARGE_CHAT_READ_SECONDS
+                    while len(body) < size:
+                        now = monotonic()
+                        if now >= read_deadline or not coordinator._worker_current(
+                            site, use
+                        ):
+                            raise IngressError()
+                        elapsed = now - read_started
+                        if (
+                            elapsed >= _LARGE_CHAT_GRACE_SECONDS
+                            and len(body) < elapsed * _LARGE_CHAT_MIN_RATE
+                        ):
+                            raise IngressError()
+                        want = size - len(body)
+                        stream.settimeout(
+                            min(_LARGE_CHAT_STALL_SECONDS, read_deadline - now)
                         )
-                    )
-        return
+                        chunk = stream.recv(min(65536, want) if want > 65536 else want + 1)
+                        if not chunk:
+                            raise IngressError()
+                        body.extend(chunk)
+                    if len(body) != size or not no_surplus():
+                        raise IngressError()
+                    deadline = max(deadline, monotonic() + 45.0)
+                else:
+                    while len(body) < size:
+                        want = size - len(body)
+                        body.extend(recv(min(65536, want) if want > 65536 else want + 1))
+                    if len(body) != size or not no_surplus():
+                        raise IngressError()
+            else:
+                while len(body) < size:
+                    want = size - len(body)
+                    body.extend(recv(min(65536, want) if want > 65536 else want + 1))
+                if len(body) != size or not no_surplus():
+                    raise IngressError()
+        except BaseException:
+            body.clear()
+            raise
+        prompt = None
+        choice = None
+        if operation is Operation.STOCK_SEND:
+            try:
+                prompt = stock_send.parse(bytes(body))
+            except native.NativePairError:
+                raise IngressError() from None
+        if operation is Operation.STOCK_CHOICE:
+            try:
+                choice = composer.choice(bytes(body), composer.kind_at(stock_path))
+            except native.NativePairError:
+                raise IngressError() from None
 
-    def local(candidate):
-        return candidate is not None and candidate is request and live()
-
-    def current_after_phase(candidate, effect_deadline):
-        if not local(candidate) or monotonic() >= effect_deadline:
-            return False
-        if not coordinator._scope_current(deadline=min(deadline, effect_deadline)):
-            coordinator.fence()
-            return False
-        return local(candidate) and no_surplus() and monotonic() < effect_deadline
-
-    def write(candidate, raw, effect_deadline):
-        nonlocal written
-        if written or not local(candidate) or not no_surplus():
-            return False
-        remaining = min(deadline, effect_deadline) - monotonic()
-        if remaining <= 0:
-            return False
-        written = True
-        stream.settimeout(remaining)
-        stream.sendall(raw)
-        return local(candidate) and monotonic() < effect_deadline
-
-    def write_pair_reply(candidate, raw, effect_deadline):
-        # Only the possession component uses this seam, with a checked native
-        # response. The worker registry remains the sole closer.
-        return (
-            pair_reply is True
-            and operation is Operation.REDEEM
-            and type(raw) is bytes
-            and 0 < len(raw) <= _HEAD_LIMIT
-            and write(candidate, raw, effect_deadline)
-        )
-
-    def write_mount_reply(candidate, nonce, effect_deadline):
-        if pair_reply is not True or snapshot.before_mount is not True:
-            return False
-        close = b"Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-        if (
-            operation is Operation.MOUNT_CHALLENGE
-            and type(nonce) is bytes
-            and len(nonce) == 32
-        ):
-            raw = (
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
-            )
-            raw += close + base64.urlsafe_b64encode(nonce).rstrip(b"=")
-        elif operation is Operation.MOUNT_CONFIRM and nonce is None:
-            raw = b"HTTP/1.1 204 No Content\r\n" + close
-        else:
-            return False
-        return write(candidate, raw, effect_deadline)
-
-    def write_stock_reply(candidate, raw, effect_deadline):
-        version = snapshot.stock_version
-        body_limit = (
-            (_stock_asset_spec(stock_path, selected, version=version)[0] + 4096)
-            if operation is Operation.STOCK_ASSET
-            else STOCK_STARTUP_READS[stock_path]
-            if operation is Operation.STOCK_READ
-            else selected.reads[stock_path].max_body
-            if operation is Operation.STOCK_SESSION
-            else stock_send.MAX_REPLY
-            if operation is Operation.STOCK_SEND
-            else composer.LIMITS[composer.kind_at(stock_path)]
-            if operation is Operation.STOCK_COMPOSER
-            else composer.MAX_REPLY
-            if operation is Operation.STOCK_CHOICE
-            else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-            if operation in (Operation.STOCK_MOUNT, Operation.ORIGINAL_MOUNT)
-            else native._MAX_BODY
-        )
-        return (
-            snapshot.stock_mount is True
-            and operation in _STOCK_OPERATIONS
-            and type(raw) is bytes
-            and 0 < len(raw) <= native._MAX_HEAD + 4 + body_limit
-            and write(candidate, raw, effect_deadline)
-        )
-
-    def event_alive(candidate, effect_deadline):
-        if (
-            pair_reply is not True
-            or operation is not Operation.STOCK_EVENTS
-            or snapshot.stock_events is not True
-            or candidate is None
-            or candidate is not request
-            or monotonic() >= effect_deadline
-            or not coordinator._worker_current(site, use)
-        ):
-            return False
-        # A receive-only stream has no next request. EOF also stops it,
-        # even while the native service is quiet.
-        try:
-            return _probe_stream() == "idle"
-        except OSError:
-            return False
-
-    def event_current(candidate, effect_deadline):
-        if not event_alive(candidate, effect_deadline):
-            return False
-        if not coordinator._scope_current(deadline=effect_deadline):
-            coordinator.fence()
-            return False
-        return event_alive(candidate, effect_deadline)
-
-    def write_event(candidate, raw, effect_deadline):
-        nonlocal written
-        if (
-            not written
-            and monotonic() >= deadline
-            or type(raw) is not bytes
-            or not 0 < len(raw) <= _HEAD_LIMIT + 32768
-            or not event_alive(candidate, effect_deadline)
-        ):
-            return False
-        remaining = effect_deadline - monotonic()
-        if remaining <= 0:
-            return False
-        # Retain this frame's OGD credit until the complete bounded write.
-        stream.settimeout(min(1.0, remaining))
-        stream.sendall(raw)
-        written = True
-        return event_alive(candidate, effect_deadline)
-
-    def write_read_nonce(candidate, nonce, effect_deadline):
-        if (
-            manager_reads is not True
-            or operation not in (Operation.READ_CHALLENGE, Operation.APPROVAL_CHALLENGE)
-            or snapshot.phase is not Phase.MANAGER_READS
-            or type(nonce) is not bytes
-            or len(nonce) != 32
-        ):
-            return False
-        raw = (
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
-            b"Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-            + base64.urlsafe_b64encode(nonce).rstrip(b"=")
-        )
-        return write(candidate, raw, effect_deadline)
-
-    def write_read_result(candidate, approved_query, body, effect_deadline):
-        if operation is Operation.APPROVAL_PROOF and query is None:
-            limit = _APPROVAL_LIMIT
-        elif operation is Operation.READ_PROOF and query is not None:
-            limit = _READ_RESULT_LIMITS.get(query.kind, 0)
-        else:
-            return False
-        if (
-            manager_reads is not True
-            or site.role is not ports.Role.MANAGER
-            or snapshot.phase is not Phase.MANAGER_READS
-            or query is not approved_query
-            or type(body) is not bytes
-            or not 0 < len(body) <= limit
-        ):
-            return False
-        raw = (
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            b"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
-            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode(
-                "ascii"
-            )
-            + body
-        )
-        return write(candidate, raw, effect_deadline)
-
-    def write_settings(candidate, value, effect_deadline):
-        if (
-            manager_settings is not True
-            or site.role is not ports.Role.MANAGER
-            or snapshot.phase is not Phase.MANAGER_READS
-            or operation not in _SETTINGS_OPERATIONS
-        ):
-            return False
-        if operation is Operation.SETTINGS_CONTINUE:
-            if value is not None:
-                return False
-            raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        elif operation is Operation.SETTINGS_STATUS:
+        def current():
             if (
-                type(value) is not _SettingsStatusReply
-                or type(value.result) is not SettingsResult
-                or type(value.tag) is not bytes
-                or len(value.tag) != 32
+                not live()
+                or not _same_stock_phase(snapshot, phase(), operation)
+                or not live()
             ):
                 return False
-            raw = page.reply(
-                value.result.value + base64.urlsafe_b64encode(value.tag).rstrip(b"="),
-                b"text/plain",
+            if not coordinator._scope_current(deadline=deadline):
+                coordinator.fence()
+                return False
+            return (
+                _same_stock_phase(snapshot, phase(), operation) and no_surplus() and live()
             )
-        elif type(value) is bytes and len(value) == 32:
-            raw = page.reply(
-                base64.urlsafe_b64encode(value).rstrip(b"="), b"text/plain"
+
+        if operation is Operation.TERMINAL_CHALLENGE:
+            broker = terminal_broker()
+            if broker is not None and current():
+                nonce = broker.challenge(use, proof=bytes(body), deadline=deadline)
+                if type(nonce) is bytes and len(nonce) == 32 and current():
+                    remaining = deadline - monotonic()
+                    if remaining > 0:
+                        stream.settimeout(remaining)
+                        stream.sendall(
+                            page.reply(
+                                base64.urlsafe_b64encode(nonce).rstrip(b"="), b"text/plain"
+                            )
+                        )
+            return
+
+        def local(candidate):
+            return candidate is not None and candidate is request and live()
+
+        def current_after_phase(candidate, effect_deadline):
+            if not local(candidate) or monotonic() >= effect_deadline:
+                return False
+            if not coordinator._scope_current(deadline=min(deadline, effect_deadline)):
+                coordinator.fence()
+                return False
+            return local(candidate) and no_surplus() and monotonic() < effect_deadline
+
+        def write(candidate, raw, effect_deadline):
+            nonlocal written
+            if written or not local(candidate) or not no_surplus():
+                return False
+            remaining = min(deadline, effect_deadline) - monotonic()
+            if remaining <= 0:
+                return False
+            written = True
+            stream.settimeout(remaining)
+            stream.sendall(raw)
+            return local(candidate) and monotonic() < effect_deadline
+
+        def write_pair_reply(candidate, raw, effect_deadline):
+            # Only the possession component uses this seam, with a checked native
+            # response. The worker registry remains the sole closer.
+            return (
+                pair_reply is True
+                and operation is Operation.REDEEM
+                and type(raw) is bytes
+                and 0 < len(raw) <= _HEAD_LIMIT
+                and write(candidate, raw, effect_deadline)
             )
-        else:
-            return False
-        return write(candidate, raw, effect_deadline)
 
-    def write_chat(candidate, body, effect_deadline):
-        return (
-            operation is Operation.CHAT
-            and site.role is ports.Role.MANAGER
-            and type(body) is bytes
-            and 0 < len(body) <= _CHAT_REPLY_MAX
-            and write(candidate, page.reply(body, b"application/json"), effect_deadline)
-        )
-
-    def write_review_action(candidate, body, effect_deadline, propose, status, codes):
-        if (
-            site.role is not ports.Role.MANAGER
-            or snapshot.phase is not Phase.MANAGER_READS
-        ):
-            return False
-        if operation is propose and body is None:
-            raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        elif (
-            operation is status
-            and type(body) is bytes
-            and len(body) == 44
-            and body[:1] in codes
-            and _WORD.fullmatch(body[1:]) is not None
-        ):
-            raw = page.reply(body, b"text/plain")
-        else:
-            return False
-        return write(candidate, raw, effect_deadline)
-
-    def write_session_action(candidate, body, effect_deadline):
-        return write_review_action(
-            candidate,
-            body,
-            effect_deadline,
-            Operation.SESSION_ACTION_PROPOSE,
-            Operation.SESSION_ACTION_STATUS,
-            b"pnsu",
-        )
-
-    def tree_alive(candidate, effect_deadline):
-        # Only the original request worker may observe this receive-only peer.
-        # Both EOF and any surplus input end the proposal. The five-second
-        # framing/phase budget is unchanged for every request.
-        if (
-            operation is not Operation.SESSION_TREE_INSPECT
-            or site.role is not ports.Role.MANAGER
-            or snapshot.phase is not Phase.MANAGER_READS
-            or candidate is None
-            or candidate is not request
-            or monotonic() >= min(effect_deadline, deadline + _TREE_REVIEW_SECONDS)
-            or not coordinator._worker_current(site, use)
-        ):
-            return False
-        try:
-            return _probe_stream() == "idle"
-        except OSError:
-            return False
-
-    def write_tree_result(candidate, body, effect_deadline):
-        nonlocal written
-        if (
-            written
-            or type(body) is not bytes
-            or len(body) != 44
-            or body[:1] not in (b"s", b"n")
-            or _WORD.fullmatch(body[1:]) is None
-            or not tree_alive(candidate, effect_deadline)
-        ):
-            return False
-        remaining = min(effect_deadline, deadline + _TREE_REVIEW_SECONDS) - monotonic()
-        if remaining <= 0:
-            return False
-        written = True
-        stream.settimeout(min(1.0, remaining))
-        stream.sendall(page.reply(body, b"text/plain"))
-        return tree_alive(candidate, effect_deadline)
-
-    def write_workspace_action(candidate, body, effect_deadline):
-        actions = (
-            _SESSION_BACKUP_ACTIONS
-            if operation in _SESSION_BACKUP_ACTIONS
-            else (Operation.WORKSPACE_ACTION_PROPOSE, Operation.WORKSPACE_ACTION_STATUS)
-        )
-        return write_review_action(
-            candidate, body, effect_deadline, *actions, b"prhnsua"
-        )
-
-    def write_bootstrap(candidate, word, effect_deadline):
-        if type(manager_page) is not page._Page:
-            return False
-        fixed_word = type(word) is bytes and len(word) == 32
-        if site.role is ports.Role.NATIVE:
-            if operation is Operation.NATIVE_DOCUMENT and fixed_word:
-                raw = manager_page.frame(word)
-            elif operation is Operation.NATIVE_BOOTSTRAP and word is None:
-                raw = manager_page.frame_script
-            elif operation is Operation.ORIGINAL_DOCUMENT and fixed_word:
-                raw = manager_page.original(word)
-            elif operation is Operation.ORIGINAL_BOOTSTRAP and word is None:
-                raw = manager_page.frame_script
+        def write_mount_reply(candidate, nonce, effect_deadline):
+            if pair_reply is not True or snapshot.before_mount is not True:
+                return False
+            close = b"Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            if (
+                operation is Operation.MOUNT_CHALLENGE
+                and type(nonce) is bytes
+                and len(nonce) == 32
+            ):
+                raw = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
+                )
+                raw += close + base64.urlsafe_b64encode(nonce).rstrip(b"=")
+            elif operation is Operation.MOUNT_CONFIRM and nonce is None:
+                raw = b"HTTP/1.1 204 No Content\r\n" + close
             else:
                 return False
-        elif site.role is not ports.Role.MANAGER:
-            return False
-        elif operation in (
-            Operation.ENROLL,
-            Operation.PIN,
-            Operation.DOCUMENT_CHALLENGE,
-        ):
-            if not fixed_word:
-                return False
-            raw = page.reply(base64.urlsafe_b64encode(word).rstrip(b"="), b"text/plain")
-        elif word is not None:
-            return False
-        elif operation is Operation.DOCUMENT_PROOF:
-            raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        elif operation is Operation.MANAGER_DOCUMENT:
-            raw = manager_page.html
-        elif operation is Operation.MANAGER_BOOTSTRAP:
-            raw = manager_page.bootstrap
-        elif operation is Operation.MANAGER_PANELS:
-            raw = manager_page.panels
-        elif operation is Operation.MANAGER_LOGS_COPY:
-            raw = manager_page.logs_copy
-        elif operation is Operation.MANAGER_SESSION_PANEL:
-            raw = manager_page.session_panel
-        elif operation is Operation.MANAGER_WORKSPACE_ACTION_PANEL:
-            raw = manager_page.workspace_action_panel
-        elif operation is Operation.MANAGER_SETTINGS_PANEL:
-            raw = manager_page.settings_panel
-        elif operation is Operation.CHAT_TRANSCRIPT:
-            raw = manager_page.chat_transcript
-        elif operation is Operation.CHAT_COMPOSER:
-            raw = manager_page.chat_composer
-        elif operation is Operation.MANAGER_STUDIO_STYLE:
-            raw = manager_page.studio_style
-        elif operation is Operation.MANAGER_LIVE_PANELS:
-            raw = manager_page.live_panels
-        elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
-            raw = manager_page.chat_transcript_style
-        elif operation is Operation.CHAT_COMPOSER_STYLE:
-            raw = manager_page.chat_composer_style
-        elif operation is Operation.MANAGER_TERMINAL_ASSET:
-            raw = manager_page.terminal_assets.get(stock_path)
-        else:
-            return False
-        return type(raw) is bytes and write(candidate, raw, effect_deadline)
+            return write(candidate, raw, effect_deadline)
 
-    exchange = _RequestExchange(
-        snapshot,
-        object(),
-        deadline,
-        local,
-        lambda candidate: local(candidate) and current(),
-        current_after_phase,
-        write_pair_reply,
-        write_mount_reply,
-        write_stock_reply,
-        event_alive,
-        event_current,
-        write_event,
-        write_read_nonce,
-        write_read_result,
-        write_bootstrap,
-        write_settings,
-        write_chat,
-        write_session_action,
-        write_workspace_action,
-        tree_alive,
-        write_tree_result,
-    )
-    request = Request(
-        operation,
-        site.role,
-        origin.decode("ascii") if origin is not None else None,
-        _form(body, names),
-        exchange,
-        cookie,
-        query,
-        stock_path,
-        prompt,
-        choice,
-        bytes(body) if operation is Operation.CHAT else None,
-    )
-    try:
+        def write_stock_reply(candidate, raw, effect_deadline):
+            version = snapshot.stock_version
+            body_limit = (
+                (_stock_asset_spec(stock_path, selected, version=version)[0] + 4096)
+                if operation is Operation.STOCK_ASSET
+                else STOCK_STARTUP_READS[stock_path]
+                if operation is Operation.STOCK_READ
+                else selected.reads[stock_path].max_body
+                if operation is Operation.STOCK_SESSION
+                else stock_send.MAX_REPLY
+                if operation is Operation.STOCK_SEND
+                else composer.LIMITS[composer.kind_at(stock_path)]
+                if operation is Operation.STOCK_COMPOSER
+                else composer.MAX_REPLY
+                if operation is Operation.STOCK_CHOICE
+                else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
+                if operation in (Operation.STOCK_MOUNT, Operation.ORIGINAL_MOUNT)
+                else native._MAX_BODY
+            )
+            return (
+                snapshot.stock_mount is True
+                and operation in _STOCK_OPERATIONS
+                and type(raw) is bytes
+                and 0 < len(raw) <= native._MAX_HEAD + 4 + body_limit
+                and write(candidate, raw, effect_deadline)
+            )
+
+        def event_alive(candidate, effect_deadline):
+            if (
+                pair_reply is not True
+                or operation is not Operation.STOCK_EVENTS
+                or snapshot.stock_events is not True
+                or candidate is None
+                or candidate is not request
+                or monotonic() >= effect_deadline
+                or not coordinator._worker_current(site, use)
+            ):
+                return False
+            # A receive-only stream has no next request. EOF also stops it,
+            # even while the native service is quiet.
+            try:
+                return _probe_stream() == "idle"
+            except OSError:
+                return False
+
+        def event_current(candidate, effect_deadline):
+            if not event_alive(candidate, effect_deadline):
+                return False
+            if not coordinator._scope_current(deadline=effect_deadline):
+                coordinator.fence()
+                return False
+            return event_alive(candidate, effect_deadline)
+
+        def write_event(candidate, raw, effect_deadline):
+            nonlocal written
+            if (
+                not written
+                and monotonic() >= deadline
+                or type(raw) is not bytes
+                or not 0 < len(raw) <= _HEAD_LIMIT + 32768
+                or not event_alive(candidate, effect_deadline)
+            ):
+                return False
+            remaining = effect_deadline - monotonic()
+            if remaining <= 0:
+                return False
+            # Retain this frame's OGD credit until the complete bounded write.
+            stream.settimeout(min(1.0, remaining))
+            stream.sendall(raw)
+            written = True
+            return event_alive(candidate, effect_deadline)
+
+        def write_read_nonce(candidate, nonce, effect_deadline):
+            if (
+                manager_reads is not True
+                or operation not in (Operation.READ_CHALLENGE, Operation.APPROVAL_CHALLENGE)
+                or snapshot.phase is not Phase.MANAGER_READS
+                or type(nonce) is not bytes
+                or len(nonce) != 32
+            ):
+                return False
+            raw = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
+                b"Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+                + base64.urlsafe_b64encode(nonce).rstrip(b"=")
+            )
+            return write(candidate, raw, effect_deadline)
+
+        def write_read_result(candidate, approved_query, body, effect_deadline):
+            if operation is Operation.APPROVAL_PROOF and query is None:
+                limit = _APPROVAL_LIMIT
+            elif operation is Operation.READ_PROOF and query is not None:
+                limit = _READ_RESULT_LIMITS.get(query.kind, 0)
+            else:
+                return False
+            if (
+                manager_reads is not True
+                or site.role is not ports.Role.MANAGER
+                or snapshot.phase is not Phase.MANAGER_READS
+                or query is not approved_query
+                or type(body) is not bytes
+                or not 0 < len(body) <= limit
+            ):
+                return False
+            raw = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                )
+                + body
+            )
+            return write(candidate, raw, effect_deadline)
+
+        def write_settings(candidate, value, effect_deadline):
+            if (
+                manager_settings is not True
+                or site.role is not ports.Role.MANAGER
+                or snapshot.phase is not Phase.MANAGER_READS
+                or operation not in _SETTINGS_OPERATIONS
+            ):
+                return False
+            if operation is Operation.SETTINGS_CONTINUE:
+                if value is not None:
+                    return False
+                raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            elif operation is Operation.SETTINGS_STATUS:
+                if (
+                    type(value) is not _SettingsStatusReply
+                    or type(value.result) is not SettingsResult
+                    or type(value.tag) is not bytes
+                    or len(value.tag) != 32
+                ):
+                    return False
+                raw = page.reply(
+                    value.result.value + base64.urlsafe_b64encode(value.tag).rstrip(b"="),
+                    b"text/plain",
+                )
+            elif type(value) is bytes and len(value) == 32:
+                raw = page.reply(
+                    base64.urlsafe_b64encode(value).rstrip(b"="), b"text/plain"
+                )
+            else:
+                return False
+            return write(candidate, raw, effect_deadline)
+
+        def write_chat(candidate, body, effect_deadline):
+            return (
+                operation is Operation.CHAT
+                and site.role is ports.Role.MANAGER
+                and type(body) is bytes
+                and 0 < len(body) <= _CHAT_REPLY_MAX
+                and write(candidate, page.reply(body, b"application/json"), effect_deadline)
+            )
+
+        def write_review_action(candidate, body, effect_deadline, propose, status, codes):
+            if (
+                site.role is not ports.Role.MANAGER
+                or snapshot.phase is not Phase.MANAGER_READS
+            ):
+                return False
+            if operation is propose and body is None:
+                raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            elif (
+                operation is status
+                and type(body) is bytes
+                and len(body) == 44
+                and body[:1] in codes
+                and _WORD.fullmatch(body[1:]) is not None
+            ):
+                raw = page.reply(body, b"text/plain")
+            else:
+                return False
+            return write(candidate, raw, effect_deadline)
+
+        def write_session_action(candidate, body, effect_deadline):
+            return write_review_action(
+                candidate,
+                body,
+                effect_deadline,
+                Operation.SESSION_ACTION_PROPOSE,
+                Operation.SESSION_ACTION_STATUS,
+                b"pnsu",
+            )
+
+        def tree_alive(candidate, effect_deadline):
+            # Only the original request worker may observe this receive-only peer.
+            # Both EOF and any surplus input end the proposal. The five-second
+            # framing/phase budget is unchanged for every request.
+            if (
+                operation is not Operation.SESSION_TREE_INSPECT
+                or site.role is not ports.Role.MANAGER
+                or snapshot.phase is not Phase.MANAGER_READS
+                or candidate is None
+                or candidate is not request
+                or monotonic() >= min(effect_deadline, deadline + _TREE_REVIEW_SECONDS)
+                or not coordinator._worker_current(site, use)
+            ):
+                return False
+            try:
+                return _probe_stream() == "idle"
+            except OSError:
+                return False
+
+        def write_tree_result(candidate, body, effect_deadline):
+            nonlocal written
+            if (
+                written
+                or type(body) is not bytes
+                or len(body) != 44
+                or body[:1] not in (b"s", b"n")
+                or _WORD.fullmatch(body[1:]) is None
+                or not tree_alive(candidate, effect_deadline)
+            ):
+                return False
+            remaining = min(effect_deadline, deadline + _TREE_REVIEW_SECONDS) - monotonic()
+            if remaining <= 0:
+                return False
+            written = True
+            stream.settimeout(min(1.0, remaining))
+            stream.sendall(page.reply(body, b"text/plain"))
+            return tree_alive(candidate, effect_deadline)
+
+        def write_workspace_action(candidate, body, effect_deadline):
+            actions = (
+                _SESSION_BACKUP_ACTIONS
+                if operation in _SESSION_BACKUP_ACTIONS
+                else (Operation.WORKSPACE_ACTION_PROPOSE, Operation.WORKSPACE_ACTION_STATUS)
+            )
+            return write_review_action(
+                candidate, body, effect_deadline, *actions, b"prhnsua"
+            )
+
+        def write_bootstrap(candidate, word, effect_deadline):
+            if type(manager_page) is not page._Page:
+                return False
+            fixed_word = type(word) is bytes and len(word) == 32
+            if site.role is ports.Role.NATIVE:
+                if operation is Operation.NATIVE_DOCUMENT and fixed_word:
+                    raw = manager_page.frame(word)
+                elif operation is Operation.NATIVE_BOOTSTRAP and word is None:
+                    raw = manager_page.frame_script
+                elif operation is Operation.ORIGINAL_DOCUMENT and fixed_word:
+                    raw = manager_page.original(word)
+                elif operation is Operation.ORIGINAL_BOOTSTRAP and word is None:
+                    raw = manager_page.frame_script
+                else:
+                    return False
+            elif site.role is not ports.Role.MANAGER:
+                return False
+            elif operation in (
+                Operation.ENROLL,
+                Operation.PIN,
+                Operation.DOCUMENT_CHALLENGE,
+            ):
+                if not fixed_word:
+                    return False
+                raw = page.reply(base64.urlsafe_b64encode(word).rstrip(b"="), b"text/plain")
+            elif word is not None:
+                return False
+            elif operation is Operation.DOCUMENT_PROOF:
+                raw = b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            elif operation is Operation.MANAGER_DOCUMENT:
+                raw = manager_page.html
+            elif operation is Operation.MANAGER_BOOTSTRAP:
+                raw = manager_page.bootstrap
+            elif operation is Operation.MANAGER_PANELS:
+                raw = manager_page.panels
+            elif operation is Operation.MANAGER_LOGS_COPY:
+                raw = manager_page.logs_copy
+            elif operation is Operation.MANAGER_SESSION_PANEL:
+                raw = manager_page.session_panel
+            elif operation is Operation.MANAGER_WORKSPACE_ACTION_PANEL:
+                raw = manager_page.workspace_action_panel
+            elif operation is Operation.MANAGER_SETTINGS_PANEL:
+                raw = manager_page.settings_panel
+            elif operation is Operation.CHAT_TRANSCRIPT:
+                raw = manager_page.chat_transcript
+            elif operation is Operation.CHAT_COMPOSER:
+                raw = manager_page.chat_composer
+            elif operation is Operation.MANAGER_STUDIO_STYLE:
+                raw = manager_page.studio_style
+            elif operation is Operation.MANAGER_LIVE_PANELS:
+                raw = manager_page.live_panels
+            elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
+                raw = manager_page.chat_transcript_style
+            elif operation is Operation.CHAT_COMPOSER_STYLE:
+                raw = manager_page.chat_composer_style
+            elif operation is Operation.MANAGER_TERMINAL_ASSET:
+                raw = manager_page.terminal_assets.get(stock_path)
+            else:
+                return False
+            return type(raw) is bytes and write(candidate, raw, effect_deadline)
+
+        exchange = _RequestExchange(
+            snapshot,
+            object(),
+            deadline,
+            local,
+            lambda candidate: local(candidate) and current(),
+            current_after_phase,
+            write_pair_reply,
+            write_mount_reply,
+            write_stock_reply,
+            event_alive,
+            event_current,
+            write_event,
+            write_read_nonce,
+            write_read_result,
+            write_bootstrap,
+            write_settings,
+            write_chat,
+            write_session_action,
+            write_workspace_action,
+            tree_alive,
+            write_tree_result,
+        )
+        chat_payload = None
+        if operation is Operation.CHAT:
+            if acquired_large_chat:
+                chat_view = memoryview(body).toreadonly()
+                chat_payload = chat_view
+            else:
+                chat_payload = bytes(body)
+        request = Request(
+            operation,
+            site.role,
+            origin.decode("ascii") if origin is not None else None,
+            _form(body, names),
+            exchange,
+            cookie,
+            query,
+            stock_path,
+            prompt,
+            choice,
+            chat_payload,
+        )
         if current():
             coordinator._active.exchange = exchange
             try:
@@ -1757,6 +1866,14 @@ def _exchange(
                 del coordinator._active.exchange
     finally:
         request = None  # Break the request/exchange reference cycle.
+        chat_payload = None
+        if chat_view is not None:
+            chat_view.release()
+        if acquired_large_chat:
+            try:
+                body.clear()
+            finally:
+                chat_lock.release()
     # No default response, raw fallback, or second request.
 
 
@@ -1777,6 +1894,9 @@ def bind_ingress(
     _resident=None,
     _terminal_broker=None,
     _tls=None,
+    _read_only_chat=False,
+    _send_only_chat=False,
+    _chat_admit=None,
 ):
     """Bind role handlers to the original owner/worker, without starting them.
 
@@ -1788,9 +1908,11 @@ def bind_ingress(
     """
     if not callable(observe_phase) or any(
         handler is not None and not callable(handler)
-        for handler in (manager, native, _terminal_broker)
+        for handler in (manager, native, _terminal_broker, _chat_admit)
     ):
         raise IngressError()
+
+    large_chat_lock = Lock()
 
     def route(handler):
         if handler is None:
@@ -1809,6 +1931,16 @@ def bind_ingress(
                     options["stock_session"] = True
                 if _terminal_broker is not None:
                     options["terminal_broker"] = _terminal_broker
+                if _read_only_chat is True:
+                    options["read_only_chat"] = True
+                if _send_only_chat is True:
+                    options["send_only_chat"] = True
+                if _chat_admit is not None:
+                    options["chat_admit"] = _chat_admit
+                if (
+                    _manager_page is not None and _manager_page.live_panels is not None
+                ) or _chat_admit is not None:
+                    options["large_chat_lock"] = large_chat_lock
                 _exchange(coordinator, site, use, observe_phase, handler, **options)
             except (OSError, IngressError):
                 pass  # Close uniformly; never log wire bytes or callback diagnostics.

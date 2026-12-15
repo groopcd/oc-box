@@ -243,20 +243,21 @@ class _ConnectorRegistration:
             "podman",
             "exec",
             "-i",
+            "--workdir",
+            "/",
             container_id,
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
-            "python3",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
             "-c",
             workspace_service.PROXY,
             str(port),
         ]:
             _refuse()
-        # Use the same worker but do not load modules from the project
-        # (Podman's configured workdir) or Python site hooks on this path.
-        command[3:3] = ["--workdir", "/"]
-        command[-3:-3] = ["-I", "-S", "-B"]
         child = _WorkspaceChild()
         peer, stdio = socket.socketpair()
         with stdio:

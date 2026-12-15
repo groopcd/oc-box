@@ -254,7 +254,8 @@ def exercise(binary, root):
         marker = command.index(data["container"])
         require(
             command[:3] == ["podman", "exec", "-i"]
-            and command[marker + 1 : marker + 5] == ["python3", "-I", "-S", "-c"],
+            and command[marker + 1 : marker + 6]
+            == ["/usr/bin/python3", "-I", "-S", "-B", "-c"],
             "Native tab fixture lost its production client environment bridge.",
         )
         return original_run(

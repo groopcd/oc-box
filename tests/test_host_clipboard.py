@@ -45,6 +45,7 @@ class HostClipboardTests(unittest.TestCase):
             patch.object(
                 host_clipboard.shutil, "which", return_value="/usr/bin/wl-paste"
             ),
+            patch.object(host_clipboard, "_trusted_exec", return_value=True),
             patch.object(host_clipboard.subprocess, "Popen") as start,
         ):
             reader = host_clipboard.preflight()
@@ -58,6 +59,7 @@ class HostClipboardTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
             patch.object(host_clipboard.shutil, "which", return_value="/usr/bin/xclip"),
+            patch.object(host_clipboard, "_trusted_exec", return_value=True),
         ):
             self.assertEqual(
                 host_clipboard.preflight().command,
@@ -79,7 +81,9 @@ class HostClipboardTests(unittest.TestCase):
             self.assertIn("'wl-paste'", str(error.exception))
             self.assertIn("'wl-clipboard'", str(error.exception))
             self.assertIn("on the host, not inside oc-box", str(error.exception))
-            which.assert_called_once_with("wl-paste")  # Never read X11 as fallback.
+            which.assert_called_once_with(
+                "wl-paste", path=host_clipboard._TRUSTED_PATH
+            )  # Never read X11 as fallback.
         with (
             patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
             patch.object(host_clipboard.shutil, "which", return_value=None),
@@ -148,6 +152,7 @@ class HostClipboardTests(unittest.TestCase):
                 patch.object(
                     host_clipboard.shutil, "which", return_value="/usr/bin/" + helper
                 ),
+                patch.object(host_clipboard, "_trusted_exec", return_value=True),
             ):
                 reader = host_clipboard.preflight()
             for offered, payload, mime in examples:

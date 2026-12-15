@@ -628,6 +628,8 @@ def archive(root, purpose, action):
         "podman",
         "unshare",
         sys.executable,
+        "-I",
+        "-B",
         str(box.PACKAGE / "backup_archive.py"),
         action,
         str(path),

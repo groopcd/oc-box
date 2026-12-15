@@ -379,7 +379,7 @@ class Transfer:
             raise DropError("transfer-response")
         try:
             result = json.loads(line)
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             raise DropError("transfer-response") from None
         if not isinstance(result, dict):
             raise DropError("transfer-response")
@@ -431,7 +431,13 @@ class Transfer:
             if self._line(time.monotonic() + 10) != {"ok": True, "root": self.root}:
                 raise DropError("transfer-start")
             return self
-        except (DropError, OSError, ValueError, subprocess.SubprocessError):
+        except (
+            DropError,
+            OSError,
+            ValueError,
+            RecursionError,
+            subprocess.SubprocessError,
+        ):
             self.failed = True
             self.close()
             raise TransferStartError(cleanup_verified=self.cleanup_verified) from None
@@ -469,7 +475,13 @@ class Transfer:
             self.files += len(images)
             self.total += total
             return " ".join(shlex.quote(path) for path in paths).encode("utf-8")
-        except (DropError, OSError, ValueError, subprocess.SubprocessError):
+        except (
+            DropError,
+            OSError,
+            ValueError,
+            RecursionError,
+            subprocess.SubprocessError,
+        ):
             self.failed = True
             self.close()
             raise DropError("temporary-import-failed") from None
@@ -487,7 +499,13 @@ class Transfer:
                 self.cleanup_verified = response == {"ok": True, "closed": True}
             else:
                 self.cleanup_verified = False
-        except (DropError, OSError, ValueError, subprocess.SubprocessError):
+        except (
+            DropError,
+            OSError,
+            ValueError,
+            RecursionError,
+            subprocess.SubprocessError,
+        ):
             self.cleanup_verified = False
         finally:
             try:
@@ -560,6 +578,7 @@ class Relay:
             if self.profile == "kitty" and self.paths_enabled
             else None
         )
+        self._osc52 = host_drop_input.Osc52Filter()
         self.input = host_drop_input.PasteInput(
             self.paste,
             on_osc72=self.control if self.output is not None else None,
@@ -694,8 +713,10 @@ class Relay:
         self.pending.extend(data)
 
     def safe_to_inject(self):
-        """Respect the Kitty boundary when this client owns one."""
-        return self.output is None or self.output.safe_to_inject()
+        """Respect output framing boundaries before injecting private replies."""
+        return (
+            self.output is None or self.output.safe_to_inject()
+        ) and self._osc52.safe_to_inject()
 
     def pending_output(self):
         if self.output is None:
@@ -738,25 +759,26 @@ class Relay:
         return self.input.feed(data)
 
     def output_bytes(self, data):
-        if self.output is None:
-            return data
-        try:
-            return self.output.feed(data)
-        except host_drop_input.ReservationError:
-            raise DropError(
-                "Terminal output exceeded the supported file-drop framing limits."
-            ) from None
+        if self.output is not None:
+            try:
+                data = self.output.feed(data)
+            except host_drop_input.ReservationError:
+                raise DropError(
+                    "Terminal output exceeded the supported file-drop framing limits."
+                ) from None
+        return self._osc52.feed(data)
 
     def finish_input(self):
         return self.input.finish()
 
     def finish_output(self):
         try:
-            return self.output.finish() if self.output is not None else b""
+            trailing = self.output.finish() if self.output is not None else b""
         except host_drop_input.ReservationError:
             raise DropError(
                 "Terminal output exceeded the supported file-drop framing limits."
             ) from None
+        return self._osc52.feed(trailing) + self._osc52.finish()
 
     def stop(self):
         # Called only after the native client has exited. Do not send queued

@@ -69,7 +69,8 @@ class ConfigArchiveTraversalTests(unittest.TestCase):
             return (
                 path
                 for path in source.rglob("*")
-                if not {".git", "node_modules"}.intersection(
+                if not path.is_symlink()
+                and not {".git", "node_modules"}.intersection(
                     path.relative_to(source).parts
                 )
             )
@@ -110,11 +111,8 @@ class ConfigArchiveTraversalTests(unittest.TestCase):
                     self.assertIn("plugins/native.js", names)
                     self.assertNotIn("linked-dir/never-reached.md", names)
                     self.assertNotIn("dangling.md", names)
+                    self.assertNotIn("linked.md", names)
                     self.assertNotIn("service-private.json", names)
-                    self.assertEqual(archive.getmember("linked.md").mode, 0o751)
-                    self.assertEqual(
-                        archive.extractfile("linked.md").read(), b"file link target"
-                    )
                     config = json.load(archive.extractfile("opencode.jsonc"))
                     if release == "1.19.5":
                         self.assertIn("custom/legacy.ts", names)
@@ -160,12 +158,12 @@ class ConfigArchiveTraversalTests(unittest.TestCase):
                         ) as archive:
                             self.assertNotIn("retained/file.md", archive.getnames())
 
-        read_bytes = Path.read_bytes
+        real_open = os.open
 
-        def read(path):
-            if path == visible:
+        def open_file(path, flags, *args, **kwargs):
+            if Path(path).name == visible.name and kwargs.get("dir_fd") is not None:
                 raise PermissionError(errno.EACCES, "fixture")
-            return read_bytes(path)
+            return real_open(path, flags, *args, **kwargs)
 
-        with patch.object(Path, "read_bytes", read), self.assertRaises(PermissionError):
+        with patch.object(os, "open", open_file), self.assertRaises(PermissionError):
             self.archive("1.19.5")

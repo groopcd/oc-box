@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -80,7 +81,8 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.image_tags = set()
         self.running = False
         self.base_image = "b" * 64
-        self.snapshot_image = "c" * 64
+        self.synthetic_image_config = b'{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}'
+        self.snapshot_image = hashlib.sha256(self.synthetic_image_config).hexdigest()
         self.identity = self.root / "backup-identity.txt"
         private, self.recipient = crypto.generate_identity()
         self.identity.write_bytes(private)
@@ -234,21 +236,44 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def encrypt(self, producer, recipient, path, **kwargs):
         if producer[:2] == ["podman", "save"]:
-            producer = [
-                sys.executable,
-                "-c",
-                "import sys; sys.stdout.buffer.write(b'synthetic-image-layer')",
-            ]
+            emit = (
+                "import hashlib, io, json, sys, tarfile\n"
+                f"cfg = {self.synthetic_image_config!r}\n"
+                "cfg_hex = hashlib.sha256(cfg).hexdigest()\n"
+                "layer = io.BytesIO()\n"
+                "with tarfile.open(fileobj=layer, mode='w') as lt:\n"
+                "    ti = tarfile.TarInfo('synthetic-layer.txt')\n"
+                "    ti.size = 5\n"
+                "    lt.addfile(ti, io.BytesIO(b'layer'))\n"
+                "layer_bytes = layer.getvalue()\n"
+                "layer_hex = hashlib.sha256(layer_bytes).hexdigest()\n"
+                "manifest = json.dumps({'schemaVersion': 2, 'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', 'digest': 'sha256:' + cfg_hex, 'size': len(cfg)}, 'layers': [{'mediaType': 'application/vnd.oci.image.layer.v1.tar', 'digest': 'sha256:' + layer_hex, 'size': len(layer_bytes)}]}).encode()\n"
+                "m_hex = hashlib.sha256(manifest).hexdigest()\n"
+                "index = json.dumps({'schemaVersion': 2, 'manifests': [{'mediaType': 'application/vnd.oci.image.manifest.v1+json', 'digest': 'sha256:' + m_hex, 'size': len(manifest), 'annotations': {'org.opencontainers.image.ref.name': 'localhost/oc-box-backup-synthetic'}}]}).encode()\n"
+                'layout = b\'{"imageLayoutVersion":"1.0.0"}\'\n'
+                "with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as out:\n"
+                "    for name, body in (('oci-layout', layout), ('blobs/sha256/' + cfg_hex, cfg), ('blobs/sha256/' + layer_hex, layer_bytes), ('blobs/sha256/' + m_hex, manifest), ('index.json', index)):\n"
+                "        info = tarfile.TarInfo(name)\n"
+                "        info.size = len(body)\n"
+                "        out.addfile(info, io.BytesIO(body))\n"
+            )
+            producer = [sys.executable, "-c", emit]
         return self.real_encrypt_stream(producer, recipient, path, **kwargs)
 
-    def decrypt(self, path, private, consumer):
+    def decrypt(self, path, private, consumer, **kwargs):
         if consumer[:2] == ["podman", "load"]:
-            consumer = [
-                sys.executable,
-                "-c",
-                "import sys; assert sys.stdin.buffer.read()==b'synthetic-image-layer'",
-            ]
-        return self.real_decrypt_stream(path, private, consumer)
+            verify = (
+                "import io, json, sys, tarfile\n"
+                "raw = sys.stdin.buffer.read()\n"
+                "with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:\n"
+                "    names = archive.getnames()\n"
+                "    assert 'oci-layout' in names and 'index.json' in names\n"
+                "    index = json.loads(archive.extractfile('index.json').read())\n"
+                "    assert len(index['manifests']) == 1\n"
+                "    assert 'annotations' not in index['manifests'][0]\n"
+            )
+            consumer = [sys.executable, "-c", verify]
+        return self.real_decrypt_stream(path, private, consumer, **kwargs)
 
     def create_container(self, path, data, **kwargs):
         self.assertNotIn("PERSONAL_GITHUB_TOKEN", kwargs["environment"])

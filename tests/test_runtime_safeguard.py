@@ -2431,7 +2431,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         # Refused on a brand-new workspace when host OpenCode is V1 (before create_workspace!).
         with (
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "state_root", return_value=self.root / "state"),
             patch.object(box, "find_workspace", return_value=(None, None)),
             patch.object(box, "detect_opencode_release", return_value="1.19.5"),
             patch.object(box, "create_workspace") as create_ws,
@@ -2443,7 +2443,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         # Refused on a brand-new workspace when host_default() resolves to Alpine.
         with (
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "state_root", return_value=self.root / "state"),
             patch.object(box, "find_workspace", return_value=(None, None)),
             patch.object(box, "detect_opencode_release", return_value=OLD),
             patch.object(box, "host_default", return_value="alpine"),
@@ -2650,7 +2650,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
 
         with (
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "state_root", return_value=self.root / "state"),
             patch.object(box, "find_workspace", side_effect=fake_find_workspace),
             patch.object(box, "detect_opencode_release", return_value=OLD),
             patch.object(box, "check_private_output"),
@@ -2822,7 +2822,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         fresh_proj.mkdir()
         with (
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "state_root", return_value=self.root / "state"),
             patch.object(box, "find_workspace", return_value=(None, None)),
             patch.object(box, "detect_opencode_release", return_value=OLD),
             patch.object(box, "check_private_output"),

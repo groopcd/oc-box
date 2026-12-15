@@ -256,9 +256,42 @@ def ensure_not_registered_project(box, directory):
         ) from None
 
 
+def _find_system_helper(name):
+    """Locate a root-owned, non-writable system helper binary under _HELPER_PATH."""
+    if name not in ("openssl", "certutil"):
+        return None
+    found = shutil.which(name, path=_HELPER_PATH)
+    if not found:
+        return None
+    try:
+        allowed = tuple(Path(part) for part in _HELPER_PATH.split(":"))
+        raw = Path(found)
+        if raw.name != name or raw.parent not in allowed:
+            return None
+        parent = (
+            raw.parent.resolve(strict=True)
+            if raw.parent == Path("/bin")
+            else raw.parent
+        )
+        if parent not in allowed:
+            return None
+        with _open_dir(parent, root_only=True) as directory:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                info.st_uid != 0
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o7022
+                or not (info.st_mode & stat.S_IXOTH)
+            ):
+                return None
+        return str(parent / name)
+    except (OSError, ValueError, RuntimeError, WebSSLError):
+        return None
+
+
 def require_openssl(*, also_check_certutil=False, os_release=Path("/etc/os-release")):
     """Return the system openssl binary path or raise a fixed distro-aware WebSSLError."""
-    openssl_bin = shutil.which("openssl", path=_HELPER_PATH)
+    openssl_bin = _find_system_helper("openssl")
     if not openssl_bin:
         missing = ["openssl"]
         if also_check_certutil and _find_certutil() is None:
@@ -800,18 +833,22 @@ def create_studio_tls(
     native_host,
     *,
     allow_local_ca=True,
+    require_local_ca=False,
     ca_dir=None,
     passphrase_reader=None,
+    _verified_ca=None,
+    _openssl_bin=None,
 ):
     """Mint one ephemeral ECDSA P-256 leaf cert and return StudioTLSBundle.
 
     When ``allow_local_ca`` is True and a verified encrypted local Studio CA
     exists, prompts independently for the Studio CA passphrase on /dev/tty and
     signs the ephemeral leaf cert via /proc/self/fd + pipe FD (never writing a
-    plaintext CA key to disk). Otherwise mints a transient self-signed cert.
+    plaintext CA key to disk). Otherwise mints a transient self-signed cert
+    unless ``require_local_ca`` is True (in which case missing CA fails closed).
     """
     manager_host, native_host = _validate_hosts(manager_host, native_host)
-    openssl_bin = require_openssl()
+    openssl_bin = _openssl_bin if _openssl_bin is not None else require_openssl()
 
     try:
         tmp_cm = tempfile.TemporaryDirectory(
@@ -831,7 +868,23 @@ def create_studio_tls(
             ) from None
         root = Path(tmp)
         ca_signed = False
-        if allow_local_ca:
+        if _verified_ca is not None:
+            ca_cert_fd, ca_key_fd, _ = _verified_ca
+            passphrase_buf = _prompt_ca_unlock(passphrase_reader=passphrase_reader)
+            try:
+                cert_path, key_path = _mint_ca_signed(
+                    openssl_bin,
+                    root,
+                    manager_host,
+                    native_host,
+                    ca_cert_fd,
+                    ca_key_fd,
+                    passphrase_buf,
+                )
+            finally:
+                _wipe_bytes(passphrase_buf)
+            ca_signed = True
+        elif allow_local_ca or require_local_ca:
             with _open_verified_local_ca(openssl_bin, ca_dir=ca_dir) as verified_ca:
                 if verified_ca is not None:
                     ca_cert_fd, ca_key_fd, _ = verified_ca
@@ -851,6 +904,11 @@ def create_studio_tls(
                     finally:
                         _wipe_bytes(passphrase_buf)
                     ca_signed = True
+                elif require_local_ca:
+                    raise WebSSLError(
+                        "No persistent local Studio CA is installed; run 'oc-box web --ssl-install-ca' "
+                        "first, or omit '--ssl-persistent-ca' to use the default ephemeral session CA."
+                    )
                 else:
                     cert_path, key_path = _mint_self_signed(
                         openssl_bin, root, manager_host, native_host
@@ -1180,13 +1238,20 @@ def open_studio_tls(
                     "No persistent local Studio CA is installed; run 'oc-box web --ssl-install-ca' "
                     "first, or omit '--ssl-persistent-ca' to use the default ephemeral session CA."
                 )
-        bundle = create_studio_tls(
-            manager_host,
-            native_host,
-            allow_local_ca=True,
-            ca_dir=ca_dir,
-            passphrase_reader=passphrase_reader,
-        )
+            bundle = create_studio_tls(
+                manager_host,
+                native_host,
+                allow_local_ca=True,
+                require_local_ca=True,
+                ca_dir=ca_dir,
+                passphrase_reader=passphrase_reader,
+                _verified_ca=verified_ca,
+                _openssl_bin=openssl_bin,
+            )
+        if not bundle.ca_signed:
+            raise WebSSLError(
+                "Studio TLS leaf certificate was not signed by the persistent local CA."
+            )
         yield StudioTLSBundle(
             manager_ctx=bundle.manager_ctx,
             native_ctx=bundle.native_ctx,
@@ -1363,33 +1428,157 @@ def _require_host_user(*, allow_root=False):
 
 
 def _find_certutil():
-    found = shutil.which("certutil", path=_HELPER_PATH)
-    if not found:
-        return None
-    try:
-        allowed = tuple(Path(part) for part in _HELPER_PATH.split(":"))
-        raw = Path(found)
-        if raw.name != "certutil" or raw.parent not in allowed:
-            return None
-        parent = (
-            raw.parent.resolve(strict=True)
-            if raw.parent == Path("/bin")
-            else raw.parent
+    return _find_system_helper("certutil")
+
+
+_NSS_PARAM_KEYS = frozenset(
+    (
+        b"configdir",
+        b"certprefix",
+        b"keyprefix",
+        b"secmod",
+        b"flags",
+        b"updatedir",
+        b"updatecertprefix",
+        b"updatekeyprefix",
+        b"updateid",
+        b"updatetokendescription",
+        b"tokendescription",
+        b"certdescription",
+        b"keydescription",
+        b"slotdescription",
+        b"manufacturerid",
+        b"librarydescription",
+    )
+)
+_NSS_NAME_VALUE = re.compile(rb"^[A-Za-z0-9 #._()/-]{1,128}$")
+_NSS_LIBRARY_EMBEDDED = re.compile(rb"(?i)(?:^|[^a-z0-9_])library\s*=")
+_NSS_PARAM_KEY = re.compile(rb"^[A-Za-z][A-Za-z0-9_]{0,47}$")
+_NSS_PARAM_UNQUOTED = re.compile(rb"^[A-Za-z0-9_,.-]{0,128}$")
+_NSS_FLAGS_VALUE = re.compile(rb"^[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*$")
+_NSS_SLOT_PARAMS = re.compile(rb"^\([A-Za-z0-9_={}, \[\]-]{1,1024}\)$")
+_NSS_SAFE_PREFIX = re.compile(rb"^[A-Za-z0-9_.-]{0,64}$")
+
+
+def _parse_nss_parameters(raw):
+    """Strictly parse NSS internal-module parameters= into {key_lower: unquoted_value}."""
+    tokens = {}
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx] == 0x20:
+            idx += 1
+        if idx >= length:
+            break
+        eq = raw.find(b"=", idx)
+        if eq <= idx:
+            raise WebSSLError("Invalid browser NSS pkcs11.txt parameters syntax.")
+        key_raw = raw[idx:eq]
+        if _NSS_PARAM_KEY.fullmatch(key_raw) is None:
+            raise WebSSLError("Invalid browser NSS pkcs11.txt parameter key.")
+        key = key_raw.lower()
+        if key == b"library":
+            raise WebSSLError(
+                "Browser NSS database references an external PKCS#11 module; refusing automated modification."
+            )
+        if key not in _NSS_PARAM_KEYS or key in tokens:
+            raise WebSSLError(
+                "Browser NSS pkcs11.txt contains an unrecognized or duplicate parameter."
+            )
+        val_start = eq + 1
+        if val_start < length and raw[val_start] in (0x27, 0x22):
+            quote = raw[val_start]
+            val_end = raw.find(bytes((quote,)), val_start + 1)
+            if val_end < 0:
+                raise WebSSLError("Unterminated quote in browser NSS pkcs11.txt.")
+            value = raw[val_start + 1 : val_end]
+            if b"\\" in value or b"'" in value or b'"' in value:
+                raise WebSSLError(
+                    "Unsafe quote or escape character in browser NSS pkcs11.txt."
+                )
+            idx = val_end + 1
+            if idx < length and raw[idx] != 0x20:
+                raise WebSSLError("Malformed token boundary in browser NSS pkcs11.txt.")
+        else:
+            space = raw.find(b" ", val_start)
+            val_end = length if space < 0 else space
+            value = raw[val_start:val_end]
+            if _NSS_PARAM_UNQUOTED.fullmatch(value) is None:
+                raise WebSSLError(
+                    "Unsafe unquoted parameter value in browser NSS pkcs11.txt."
+                )
+            idx = val_end
+        tokens[key] = value
+    if not tokens:
+        raise WebSSLError("Empty parameters line in browser NSS pkcs11.txt.")
+    return tokens
+
+
+def _validate_nss_flags_line(raw):
+    """Strictly validate NSS= stanza value (must declare internal, no unknown keys)."""
+    if b"'" in raw or b'"' in raw or b"\\" in raw:
+        raise WebSSLError("Unsafe quote or escape in browser NSS pkcs11.txt NSS= line.")
+    seen = set()
+    has_internal = False
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx] == 0x20:
+            idx += 1
+        if idx >= length:
+            break
+        eq = raw.find(b"=", idx)
+        if eq <= idx:
+            raise WebSSLError("Invalid browser NSS pkcs11.txt NSS= line.")
+        key = raw[idx:eq].lower()
+        if key == b"library":
+            raise WebSSLError(
+                "Browser NSS database references an external PKCS#11 module; refusing automated modification."
+            )
+        if key in seen:
+            raise WebSSLError("Duplicate key in browser NSS pkcs11.txt NSS= line.")
+        seen.add(key)
+        val_start = eq + 1
+        if key == b"slotparams":
+            if val_start >= length or raw[val_start] != ord("("):
+                raise WebSSLError("Invalid slotParams in browser NSS pkcs11.txt.")
+            depth = 0
+            pos = val_start
+            while pos < length:
+                ch = raw[pos]
+                if ch == ord("("):
+                    depth += 1
+                elif ch == ord(")"):
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                pos += 1
+            if depth != 0 or (pos < length and raw[pos] != 0x20):
+                raise WebSSLError("Unbalanced slotParams in browser NSS pkcs11.txt.")
+            val = raw[val_start:pos]
+            if _NSS_SLOT_PARAMS.fullmatch(val) is None:
+                raise WebSSLError("Invalid slotParams value in browser NSS pkcs11.txt.")
+            idx = pos
+        elif key in (b"flags", b"trustorder", b"cipherorder"):
+            space = raw.find(b" ", val_start)
+            val_end = length if space < 0 else space
+            val = raw[val_start:val_end]
+            if key == b"flags":
+                if _NSS_FLAGS_VALUE.fullmatch(val) is None:
+                    raise WebSSLError("Invalid Flags in browser NSS pkcs11.txt.")
+                if b"internal" in {part.lower() for part in val.split(b",")}:
+                    has_internal = True
+            else:
+                if not val or len(val) > 5 or not val.isdigit():
+                    raise WebSSLError("Invalid order value in browser NSS pkcs11.txt.")
+            idx = val_end
+        else:
+            raise WebSSLError("Unrecognized key in browser NSS pkcs11.txt NSS= line.")
+    if not has_internal:
+        raise WebSSLError(
+            "Browser NSS pkcs11.txt lacks an internal PKCS#11 Flags entry."
         )
-        if parent not in allowed:
-            return None
-        with _open_dir(parent, root_only=True) as directory:
-            info = os.stat("certutil", dir_fd=directory, follow_symlinks=False)
-            if (
-                info.st_uid != 0
-                or not stat.S_ISREG(info.st_mode)
-                or info.st_mode & 0o7022
-                or not (info.st_mode & stat.S_IXOTH)
-            ):
-                return None
-        return str(parent / "certutil")
-    except (OSError, ValueError, RuntimeError, WebSSLError):
-        return None
 
 
 def _validate_nss_pkcs11(path, dir_fd):
@@ -1397,31 +1586,91 @@ def _validate_nss_pkcs11(path, dir_fd):
     fd, data = _open_and_read_owner_file(dir_fd, "pkcs11.txt", 16384, strict_mode=False)
     os.close(fd)
     target = os.fsencode(path)
-    if any(bad in target for bad in (b"'", b"\\", b"\n", b"\r")):
+    if any(byte < 0x20 or byte == 0x7F or byte in b"'\"\\" for byte in target):
         raise WebSSLError("Unsafe browser NSS database path.")
-    lines = [line.strip() for line in data.splitlines() if line.strip()]
+    normalized = data.replace(b"\r\n", b"\n")
+    if any((byte < 0x20 and byte != 0x0A) or byte == 0x7F for byte in normalized):
+        raise WebSSLError("Control characters in browser NSS pkcs11.txt.")
+    lines = [line.strip(b" ") for line in normalized.split(b"\n") if line.strip(b" ")]
     if not lines:
         raise WebSSLError("Invalid browser NSS pkcs11.txt configuration.")
-    saw_internal = False
+
+    stanza = {}
     for line in lines:
         low = line.lower()
-        if low.startswith(b"library="):
-            if low != b"library=":
-                raise WebSSLError(
-                    "Browser NSS database references an external PKCS#11 module; refusing automated modification."
-                )
-            saw_internal = True
-        elif b"configdir=" in low:
-            allowed_cfg = (
-                b"configdir='" + target + b"'",
-                b"configdir='sql:" + target + b"'",
+        if (
+            b"library=" in low or _NSS_LIBRARY_EMBEDDED.search(line) is not None
+        ) and low != b"library=":
+            raise WebSSLError(
+                "Browser NSS database references an external PKCS#11 module; refusing automated modification."
             )
-            if not any(item in line for item in allowed_cfg):
+        key_raw, sep, value = line.partition(b"=")
+        if not sep or not key_raw or any(ch == 0x20 for ch in key_raw):
+            raise WebSSLError("Invalid browser NSS pkcs11.txt line.")
+        key = key_raw.lower()
+        if key not in (b"library", b"name", b"parameters", b"nss"):
+            raise WebSSLError("Unrecognized key in browser NSS pkcs11.txt.")
+        if key in stanza:
+            if key == b"library":
                 raise WebSSLError(
-                    "Browser NSS pkcs11.txt redirects configdir outside the profile directory."
+                    "Browser NSS database contains multiple PKCS#11 stanzas; refusing automated modification."
                 )
-    if not saw_internal:
+            raise WebSSLError("Duplicate stanza key in browser NSS pkcs11.txt.")
+        stanza[key] = value
+
+    if b"library" not in stanza or stanza[b"library"] != b"":
         raise WebSSLError("Browser NSS pkcs11.txt lacks an internal PKCS#11 entry.")
+    if b"name" not in stanza or b"nss" not in stanza:
+        raise WebSSLError(
+            "Incomplete internal PKCS#11 stanza in browser NSS pkcs11.txt."
+        )
+
+    name_val = stanza[b"name"]
+    if (
+        len(name_val) >= 2
+        and name_val[0] == name_val[-1]
+        and name_val[0] in (0x27, 0x22)
+    ):
+        name_val = name_val[1:-1]
+    if _NSS_NAME_VALUE.fullmatch(name_val) is None:
+        raise WebSSLError("Invalid module name in browser NSS pkcs11.txt.")
+
+    _validate_nss_flags_line(stanza[b"nss"])
+
+    if b"parameters" in stanza:
+        params = _parse_nss_parameters(stanza[b"parameters"])
+        if b"configdir" not in params:
+            raise WebSSLError("Browser NSS pkcs11.txt parameters line lacks configdir.")
+        if params[b"configdir"] not in (target, b"sql:" + target):
+            raise WebSSLError(
+                "Browser NSS pkcs11.txt redirects configdir outside the profile directory."
+            )
+        if b"updatedir" in params and params[b"updatedir"] != b"":
+            raise WebSSLError(
+                "Browser NSS pkcs11.txt sets a non-empty updatedir; refusing automated modification."
+            )
+        if b"secmod" in params and params[b"secmod"] not in (b"", b"secmod.db"):
+            raise WebSSLError(
+                "Browser NSS pkcs11.txt redirects secmod outside the profile directory."
+            )
+        for prefix_key in (
+            b"certprefix",
+            b"keyprefix",
+            b"updatecertprefix",
+            b"updatekeyprefix",
+        ):
+            if prefix_key in params and (
+                b".." in params[prefix_key]
+                or _NSS_SAFE_PREFIX.fullmatch(params[prefix_key]) is None
+            ):
+                raise WebSSLError(
+                    "Browser NSS pkcs11.txt contains an unsafe database prefix."
+                )
+        if b"flags" in params and params[b"flags"] != b"":
+            if _NSS_FLAGS_VALUE.fullmatch(params[b"flags"]) is None:
+                raise WebSSLError(
+                    "Browser NSS pkcs11.txt contains invalid parameter flags."
+                )
 
 
 def _verify_sqlite_file(dir_fd, name):

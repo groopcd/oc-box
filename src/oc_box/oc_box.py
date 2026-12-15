@@ -6,7 +6,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 from contextvars import ContextVar
+import csv
+import errno
 import fcntl
+import glob
 import gzip
 import hashlib
 import http.client
@@ -174,7 +177,25 @@ _QUIT_FORCE_REIMPORT_SESSIONS = ContextVar(
 _QUIT_FORCE_ALL = object()
 _LIVE_EXPORT_WORKER = ContextVar("oc_box_live_export_worker", default=None)
 _GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
+_STANDALONE_RUNTIME_DIGEST = ContextVar(
+    "oc_box_standalone_runtime_digest", default=None
+)
+_STANDALONE_RUNTIME_CONTAINER = ContextVar(
+    "oc_box_standalone_runtime_container", default=None
+)
+_EXEC_WORKDIR = ContextVar("oc_box_exec_workdir", default=None)
 _RESET_CONTAINER = ContextVar("oc_box_reset_container", default=(None, None))
+
+
+@contextlib.contextmanager
+def _exec_workdir(path):
+    token = _EXEC_WORKDIR.set(path)
+    try:
+        yield
+    finally:
+        _EXEC_WORKDIR.reset(token)
+
+
 _RESET_CONTAINER_MISSING = (
     "The existing workspace container is missing. To rebuild it explicitly, "
     "use 'oc-box reset --recreate'."
@@ -1785,9 +1806,72 @@ def missing_marker_error(project, matches):
     )
 
 
+_PROTECTED_SYSTEM_ROOTS = (
+    Path("/etc"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/run"),
+)
+
+
+def _xdg_absolute_dir(env_name):
+    raw = os.environ.get(env_name, "")
+    if not raw:
+        return None
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else None
+
+
+def _protected_host_roots():
+    home = Path.home()
+    roots = [
+        state_root(),
+        APP,
+        home / ".local/share/oc-box",
+        home / ".config/oc-box",
+        home / ".config/opencode",
+        home / ".local/share/opencode",
+        home / ".local/state/opencode",
+        vault.vault_path().parent,
+        home / ".local/share/containers",
+        home / ".ssh",
+        home / ".gnupg",
+    ]
+    xdg_data = _xdg_absolute_dir("XDG_DATA_HOME")
+    if xdg_data is not None:
+        roots.extend(
+            (
+                xdg_data / "oc-box",
+                xdg_data / "opencode",
+                xdg_data / "containers",
+            )
+        )
+    xdg_config = _xdg_absolute_dir("XDG_CONFIG_HOME")
+    if xdg_config is not None:
+        roots.extend(
+            (
+                xdg_config / "oc-box",
+                xdg_config / "opencode",
+            )
+        )
+    xdg_state = _xdg_absolute_dir("XDG_STATE_HOME")
+    if xdg_state is not None:
+        roots.append(xdg_state / "opencode")
+    xdg_runtime = _xdg_absolute_dir("XDG_RUNTIME_DIR")
+    if xdg_runtime is not None:
+        roots.append(xdg_runtime / f"oc-box-live-{os.getuid()}")
+    return tuple(roots)
+
+
 def validate_project(path):
     project = Path(path).expanduser().resolve(strict=True)
-    protected = {Path("/"), Path("/home"), Path.home().resolve(), state_root()}
+    protected = {
+        Path("/"),
+        Path("/home"),
+        Path.home().resolve(),
+        state_root().resolve(),
+    }
     if not project.is_dir() or project in protected:
         raise BoxError(
             "Choose a dedicated project directory, not /, /home, your home, or oc-box state."
@@ -1796,24 +1880,95 @@ def validate_project(path):
         from .paths import web_tls_home
     else:
         from paths import web_tls_home
-    web_tls = web_tls_home().resolve()
-    if web_tls.is_relative_to(project) or project.is_relative_to(web_tls):
-        raise BoxError("Project would expose private host web TLS files.")
-    for private in (
-        state_root(),
-        APP,
-        Path.home() / ".config/opencode",
-        Path.home() / ".local/share/opencode",
-        vault.vault_path().parent,
-    ):
-        if private.resolve().is_relative_to(project):
-            raise BoxError(
-                f"Project would expose trusted application/state files: {private}"
-            )
+    web_tls = web_tls_home()
+    for resolved in {Path(os.path.abspath(web_tls)), web_tls.resolve()}:
+        if resolved.is_relative_to(project) or project.is_relative_to(resolved):
+            raise BoxError("Project would expose private host web TLS files.")
+    for system_root in _PROTECTED_SYSTEM_ROOTS:
+        for resolved in {system_root, system_root.resolve()}:
+            if resolved.is_relative_to(project) or project.is_relative_to(resolved):
+                raise BoxError(
+                    f"Project would expose protected host system directory: {system_root}"
+                )
+    for private in _protected_host_roots():
+        for resolved in {Path(os.path.abspath(private)), private.resolve()}:
+            if resolved.is_relative_to(project) or project.is_relative_to(resolved):
+                raise BoxError(
+                    f"Project would expose trusted application/state files: {private}"
+                )
     # Podman volume syntax uses ':' and ',' as separators.
     if any(char in str(project) for char in (":", ",", "\n", "\r")):
         raise BoxError("Project path must not contain colons, commas, or line breaks.")
     return project
+
+
+_MARKER_MAX_BYTES = 64
+
+
+def read_workspace_marker(project):
+    """Read project/.oc-box-id via a pinned dir_fd with O_NOFOLLOW and bounded size."""
+    project_path = Path(project)
+    marker = project_path / MARKER
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        dir_fd = os.open(project_path, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None
+        if exc.errno == errno.ELOOP or (
+            exc.errno == errno.ENOTDIR and project_path.is_symlink()
+        ):
+            raise BoxError(
+                f"Workspace directory must not be a symlink: {project_path}"
+            ) from None
+        raise BoxError(
+            f"Cannot safely open workspace directory: {project_path}"
+        ) from None
+    fd = None
+    try:
+        try:
+            fd = os.open(
+                MARKER,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno == errno.ELOOP:
+                raise BoxError(
+                    f"Workspace marker must be a regular file, not a symlink: {marker}"
+                ) from None
+            if exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+                raise BoxError(
+                    f"Workspace marker must be a regular file: {marker}"
+                ) from None
+            raise BoxError(f"Cannot read workspace marker: {marker}") from None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BoxError(f"Workspace marker must be a regular file: {marker}")
+        if st.st_nlink != 1:
+            raise BoxError(
+                f"Workspace marker must be a single-link regular file: {marker}"
+            )
+        if st.st_size > _MARKER_MAX_BYTES:
+            raise BoxError(f"Invalid workspace marker: {marker}")
+        chunks = bytearray()
+        while len(chunks) <= _MARKER_MAX_BYTES:
+            chunk = os.read(fd, _MARKER_MAX_BYTES + 1 - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > _MARKER_MAX_BYTES:
+            raise BoxError(f"Invalid workspace marker: {marker}")
+        try:
+            return chunks.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise BoxError(f"Invalid workspace marker: {marker}") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
 
 
 class _InvalidWorkspaceRegistration(BoxError):
@@ -1841,20 +1996,14 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
         return path, _read_workspace_selection(path)
     project = Path(project or Path.cwd()).resolve()
     marker = project / MARKER
-    if marker.is_symlink():
-        raise BoxError(
-            f"Workspace marker must be a regular file, not a symlink: {marker}"
-        )
-    if not marker.exists():
+    ident = read_workspace_marker(project)
+    if ident is None:
         matches = registered_projects(project)
         if matches:
             if allow_identity_change and len(matches) == 1:
                 return matches[0]
             raise missing_marker_error(project, matches)
         return None, None
-    if not marker.is_file():
-        raise BoxError(f"Workspace marker must be a regular file: {marker}")
-    ident = marker.read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{32}", ident):
         raise BoxError(f"Invalid workspace marker: {marker}")
     path = state_root() / "workspaces" / ident / "workspace.json"
@@ -2036,13 +2185,215 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
     return info
 
 
+_PODMAN_ARG_BOOLEAN_ALLOWLIST = frozenset(
+    {
+        "--read-only",
+        "--read-only-tmpfs",
+        "--no-hosts",
+        "--no-healthcheck",
+        "--http-proxy",
+        "--oom-kill-disable",
+        "--privileged",
+        "--tty",
+        "--interactive",
+    }
+)
+
+
+def _looks_like_host_path(source):
+    return source.startswith(("/", ".", "~")) or "/" in source
+
+
+def _validate_podman_bind_source(raw_source):
+    if not raw_source or any(char in raw_source for char in ("\x00", "\r", "\n")):
+        raise BoxError("Invalid host mount source in --podman-arg.")
+    try:
+        expanded = Path(raw_source).expanduser()
+        candidates = {Path(os.path.abspath(expanded)), expanded.resolve()}
+        if raw_source == "~" or raw_source.startswith("~/"):
+            home_expanded = (
+                Path.home() if raw_source == "~" else Path.home() / raw_source[2:]
+            )
+            candidates.add(Path(os.path.abspath(home_expanded)))
+            candidates.add(home_expanded.resolve())
+    except (OSError, RuntimeError):
+        raise BoxError(
+            "Cannot safely resolve host mount source in --podman-arg."
+        ) from None
+    if __package__:
+        from .paths import web_tls_home
+    else:
+        from paths import web_tls_home
+    xdg_runtime = _xdg_absolute_dir("XDG_RUNTIME_DIR")
+    protected_roots = (
+        web_tls_home(),
+        *_PROTECTED_SYSTEM_ROOTS,
+        *((xdg_runtime,) if xdg_runtime is not None else ()),
+        *_protected_host_roots(),
+    )
+    for candidate in candidates:
+        for private in protected_roots:
+            try:
+                resolved_roots = {Path(os.path.abspath(private)), private.resolve()}
+            except (OSError, RuntimeError):
+                raise BoxError(
+                    "Cannot safely verify protected host roots for --podman-arg."
+                ) from None
+            for resolved in resolved_roots:
+                if resolved.is_relative_to(candidate) or candidate.is_relative_to(
+                    resolved
+                ):
+                    raise BoxError(
+                        f"--podman-arg mount source would expose protected host path: {private}"
+                    )
+
+
+def _validate_podman_volume_name(source):
+    if source.strip().lower().startswith("oc-box-"):
+        raise BoxError(
+            "oc-box-managed named volumes cannot be mounted through --podman-arg."
+        )
+
+
+def _validate_podman_glob_source(pattern):
+    if not pattern or any(char in pattern for char in ("\x00", "\r", "\n")):
+        raise BoxError("Invalid host mount source in --podman-arg.")
+    expanded = os.path.expanduser(pattern)
+    parts = Path(expanded).parts
+    if ".." in parts or ".." in pattern.split("/"):
+        raise BoxError(
+            "Parent directory traversal ('..') is not allowed in --podman-arg glob mount source."
+        )
+    # Check both the static parent prefix before any glob wildcard and any existing matches.
+    prefix_parts = []
+    for part in parts:
+        if any(meta in part for meta in ("*", "?", "[")):
+            break
+        prefix_parts.append(part)
+    if prefix_parts:
+        _validate_podman_bind_source(str(Path(*prefix_parts)))
+    else:
+        _validate_podman_bind_source(expanded)
+    for match in glob.glob(expanded):
+        _validate_podman_bind_source(match)
+
+
+def _validate_podman_overlay_options(option_str):
+    for item in option_str.split(","):
+        key, sep, val = item.partition("=")
+        if not sep:
+            continue
+        key_lower = key.strip().lower()
+        if key_lower in ("upperdir", "workdir"):
+            if not val:
+                raise BoxError(f"Invalid {key_lower} path in --podman-arg.")
+            _validate_podman_bind_source(val)
+        elif key_lower == "lowerdir":
+            if not val:
+                raise BoxError("Invalid lowerdir path in --podman-arg.")
+            for part in val.split(":"):
+                if not part:
+                    raise BoxError("Invalid lowerdir path in --podman-arg.")
+                _validate_podman_bind_source(part)
+
+
+def _validate_podman_volume_arg(spec):
+    if not spec:
+        raise BoxError(
+            "--podman-arg=--volume requires a non-empty volume specification."
+        )
+    parts = spec.split(":")
+    if len(parts) < 2:
+        # Anonymous container-only volume path (e.g. --volume=/cache).
+        return
+    source = parts[0]
+    if not source:
+        raise BoxError("Invalid --volume specification in --podman-arg.")
+    if _looks_like_host_path(source):
+        _validate_podman_bind_source(source)
+    else:
+        _validate_podman_volume_name(source)
+    if len(parts) >= 3:
+        _validate_podman_overlay_options(":".join(parts[2:]))
+
+
+def _validate_podman_mount_arg(spec):
+    if not spec:
+        raise BoxError("--podman-arg=--mount requires a non-empty mount specification.")
+    try:
+        rows = list(csv.reader([spec], strict=True))
+    except csv.Error:
+        raise BoxError("Invalid --mount CSV specification in --podman-arg.") from None
+    if len(rows) != 1 or not rows[0]:
+        raise BoxError("Invalid --mount specification in --podman-arg.")
+    mount_type = ""
+    sources = []
+    device_sources = []
+    overlay_options = []
+    for field in rows[0]:
+        if not field:
+            continue
+        if '"' in field:
+            raise BoxError("Mid-field quotes are not allowed in --podman-arg=--mount.")
+        key, sep, val = field.partition("=")
+        key_lower = key.strip().lower()
+        if key_lower == "type":
+            if not sep or not val:
+                raise BoxError("Invalid --mount type in --podman-arg.")
+            mount_type = val.strip().lower()
+        elif key_lower in ("src", "source"):
+            if not sep or not val:
+                raise BoxError("Invalid --mount source in --podman-arg.")
+            sources.append(val)
+        elif key_lower in ("upperdir", "workdir", "lowerdir"):
+            if not sep or not val:
+                raise BoxError(f"Invalid --mount {key_lower} in --podman-arg.")
+            overlay_options.append(f"{key_lower}={val}")
+        elif key_lower == "volume-opt" and sep:
+            opt_key, opt_sep, opt_val = val.partition("=")
+            opt_key_lower = opt_key.strip().lower()
+            if opt_sep and opt_key_lower == "device" and opt_val:
+                device_sources.append(opt_val)
+            elif opt_sep and opt_key_lower == "o" and opt_val:
+                overlay_options.append(opt_val)
+    if mount_type == "secret":
+        raise BoxError(
+            "--mount type=secret is managed by oc-box and cannot be passed through --podman-arg."
+        )
+    if len(sources) > 1:
+        raise BoxError(
+            "Duplicate source fields are not allowed in --podman-arg=--mount."
+        )
+    if mount_type in ("bind", "glob"):
+        if not sources:
+            raise BoxError(
+                f"--podman-arg=--mount type={mount_type} requires an explicit source."
+            )
+        if mount_type == "glob":
+            _validate_podman_glob_source(sources[0])
+        else:
+            _validate_podman_bind_source(sources[0])
+    elif sources:
+        if _looks_like_host_path(sources[0]):
+            _validate_podman_bind_source(sources[0])
+        else:
+            _validate_podman_volume_name(sources[0])
+    for dev_src in device_sources:
+        if _looks_like_host_path(dev_src):
+            _validate_podman_bind_source(dev_src)
+        else:
+            _validate_podman_volume_name(dev_src)
+    for opt_val in overlay_options:
+        _validate_podman_overlay_options(opt_val)
+
+
 def validate_podman_arg(value, *, legacy_swap=False, legacy_cpu=False):
     """One literal long-option token, never a shell command or image/command."""
     if not re.fullmatch(r"--[a-z][a-z0-9-]*(?:=[^\x00\r\n]*)?", value):
         raise BoxError(
             "Each --podman-arg must be one long option, e.g. --podman-arg=--group-add=keep-groups. Include option values with '='."
         )
-    name = value.split("=", 1)[0]
+    name, has_eq, option_value = value.partition("=")
     protected = {
         "--name",
         "--label",
@@ -2056,11 +2407,27 @@ def validate_podman_arg(value, *, legacy_swap=False, legacy_cpu=False):
         "--rootfs",
         "--pod",
         "--pod-id-file",
+        "--env-host",
+        "--env-file",
+        "--volumes-from",
+        "--secret",
+        "--hosts-file",
+        "--chrootdirs",
+        "--device-cgroup-rule",
+        "--init",
+        "--init-path",
+        "--cgroup-conf",
+        "--conmon-pidfile",
+        "--pidfile",
+        "--unsetenv",
+        "--unsetenv-all",
+        "--hooks-dir",
     }
     dedicated = {
         "--cpus": "--cpus",
         "--memory": "--memory",
         "--pids-limit": "--pids-limit",
+        "--device": "--device",
     }
     if not legacy_swap:
         dedicated["--memory-swap"] = "--swap"
@@ -2074,6 +2441,14 @@ def validate_podman_arg(value, *, legacy_swap=False, legacy_cpu=False):
         raise BoxError(
             f"Use oc-box's {dedicated[name]} option instead of --podman-arg={value}."
         )
+    if not has_eq and name not in _PODMAN_ARG_BOOLEAN_ALLOWLIST:
+        raise BoxError(
+            f"--podman-arg={value} must include '=' with an explicit value (only allowlisted boolean flags may omit '=')."
+        )
+    if name == "--volume":
+        _validate_podman_volume_arg(option_value)
+    elif name == "--mount":
+        _validate_podman_mount_arg(option_value)
 
 
 def validate_device(value):
@@ -2218,16 +2593,22 @@ def create_container(path, data, *, environment=None, slot_volume=None):
                 "--runtime-slots cannot be used with custom Podman arguments."
             )
 
+    verified_standalone = is_standalone(data) and data.get("verify_runtime") is True
+    effective_env = (
+        environment
+        if environment is not None
+        else (maintenance_host_env() if verified_standalone else None)
+    )
+    force_local = verified_standalone or (
+        effective_slot is not None and environment is not None
+    )
+
     def create_podman(*args, **kwargs):
         return podman(
-            *(
-                ("--remote=false",)
-                if effective_slot is not None and environment is not None
-                else ()
-            ),
+            *(("--remote=false",) if force_local else ()),
             *args,
             **kwargs,
-            **({"env": environment} if environment is not None else {}),
+            **({"env": effective_env} if effective_env is not None else {}),
         )
 
     project = validate_project(data["project"])
@@ -2272,7 +2653,7 @@ def create_container(path, data, *, environment=None, slot_volume=None):
     if effective_slot is not None:
         try:
             created_slot = runtime_slot.create_slot_volume(
-                sys.modules[__name__], data, engine_env=environment
+                sys.modules[__name__], data, engine_env=effective_env
             )
         except runtime_slot.SlotError as exc:
             raise BoxError(str(exc)) from None
@@ -2390,7 +2771,13 @@ def start_container(path, data):
         raise BoxError(
             "Project directory identity changed; refusing to reuse the environment."
         )
-    check_resource_controllers(data)
+    verified_standalone = is_standalone(data) and data.get("verify_runtime") is True
+    local_prefix = ("--remote=false",) if verified_standalone else ()
+    local_env = maintenance_host_env() if verified_standalone else None
+    local_env_kw = {"env": local_env} if local_env is not None else {}
+    check_resource_controllers(
+        data, **({"engine_env": local_env} if local_env is not None else {})
+    )
     binding = _QUIET_SYNC_BINDING.get()
     if binding is not None:
         info = _inspect_sync_container(data, binding.container)
@@ -2401,7 +2788,10 @@ def start_container(path, data):
         ):
             raise BoxError("The original stopped history source changed before start.")
     else:
-        info = inspect_owned(data)
+        info = inspect_owned(
+            data,
+            **({"env": local_env, "local_only": True} if verified_standalone else {}),
+        )
     _, reset_container = _RESET_CONTAINER.get()
     if info is None:
         if reset_container is not None:
@@ -2411,8 +2801,15 @@ def start_container(path, data):
                 "Previous container is missing; recreating its OS environment.",
                 flush=True,
             )
-        create_container(path, data)
-        info = inspect_owned(data)
+        create_container(
+            path,
+            data,
+            **({"environment": local_env} if verified_standalone else {}),
+        )
+        info = inspect_owned(
+            data,
+            **({"env": local_env, "local_only": True} if verified_standalone else {}),
+        )
     if reset_container is not None and info.get("Id") != reset_container:
         raise BoxError(
             "The existing workspace container changed before startup; use 'oc-box reset --plan' to review."
@@ -2426,18 +2823,39 @@ def start_container(path, data):
         raise BoxError("Container workspace mount does not match the host registry.")
     if binding is not None:
         binding.start_requested = True
-        podman("start", binding.container, capture=True, private=True, timeout=20)
+        podman(
+            *local_prefix,
+            "start",
+            binding.container,
+            capture=True,
+            private=True,
+            timeout=20,
+            **local_env_kw,
+        )
         _verify_quiet_sync_source(data, binding)
         binding.start_verified = True
     elif not info["State"]["Running"]:
-        podman("start", reset_container or data["container"], capture=True)
+        podman(
+            *local_prefix,
+            "start",
+            reset_container or data["container"],
+            capture=True,
+            **local_env_kw,
+        )
     if not data.get("ready"):
         try:
             install_baseline(data)
         except BaseException:
             with _live_limit_transition_gate(data):
                 podman(
-                    "stop", "--time", "5", data["container"], capture=True, check=False
+                    *local_prefix,
+                    "stop",
+                    "--time",
+                    "5",
+                    data["container"],
+                    capture=True,
+                    check=False,
+                    **local_env_kw,
                 )
             raise
         data["ready"] = True
@@ -2445,6 +2863,7 @@ def start_container(path, data):
     # A bind mount can exist while SELinux denies its contents. Detect that
     # before OpenCode imports a conversation into an unusable workspace.
     access = podman(
+        *local_prefix,
         "exec",
         data["container"],
         "/bin/sh",
@@ -2455,6 +2874,7 @@ def start_container(path, data):
         capture=True,
         check=False,
         timeout=30,
+        **local_env_kw,
     )
     if access.returncode:
         raise BoxError(
@@ -2466,9 +2886,23 @@ def start_container(path, data):
 
 
 def install_baseline(data, *, guarded=None):
+    verified_standalone = (
+        not guarded and is_standalone(data) and data.get("verify_runtime") is True
+    )
+
     def command(*args, **kwargs):
         if not guarded:
-            return podman(*args, **kwargs)
+            return podman(
+                *(("--remote=false",) if verified_standalone else ()),
+                "exec",
+                "--workdir",
+                "/",
+                "--env",
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                *args[1:],
+                **kwargs,
+                **({"env": maintenance_host_env()} if verified_standalone else {}),
+            )
         pinned = guarded.engine_env
         invocation = ContainerCommand(
             [
@@ -2506,7 +2940,7 @@ def install_baseline(data, *, guarded=None):
             "exec",
             "-i",
             ident,
-            *(runtime_safeguard.SYSTEM_HELPER if guarded else ("python3",)),
+            *runtime_safeguard.SYSTEM_HELPER,
             "-",
             *(
                 ["--quiet-ready"]
@@ -2563,6 +2997,11 @@ def stop_container(data, *, env=None, local_only=False, timeout=None):
         reset_name, reset_container = _RESET_CONTAINER.get()
         if data["container"] == reset_name:
             data = {**data, "container": reset_container}
+        elif is_standalone(data) and data.get("verify_runtime") is True:
+            local_only = True
+            if env is None:
+                env = maintenance_host_env()
+            data = {**data, "container": _verified_standalone_container(data)}
     options = {"env": env} if env is not None else {}
     if timeout is not None:
         options["timeout"] = timeout
@@ -2617,6 +3056,8 @@ def host_cli_env(path):
         {
             "OPENCODE_PURE": "1",
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
             "OPENCODE_TEST_HOME": str(path.parent / "empty-home"),
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
@@ -2754,9 +3195,30 @@ def detect_opencode_release(*, isolated=False):
         return runtime_safeguard.read_version(
             sys.modules[__name__], "opencode", path=os.environ.get("PATH", os.defpath)
         )
-    return opencode_compat.version(
-        run(["opencode", "--version"], capture=True, timeout=15).stdout
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(("OPENCODE_", "OC_BOX_")):
+            env.pop(key)
+    env.update(
+        {
+            "OPENCODE_PURE": "1",
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        }
     )
+    with tempfile.TemporaryDirectory(prefix="oc-box-version-") as probe_dir:
+        return opencode_compat.version(
+            run(
+                ["opencode", "--version"],
+                capture=True,
+                timeout=15,
+                cwd=probe_dir,
+                env=env,
+            ).stdout
+        )
 
 
 def private_host_env(path, data):
@@ -3093,7 +3555,12 @@ def maintenance_terminal(path, data):
             flush=True,
         )
         command = maintenance_command(data)
-        return relay(command, env=command.environment, show_loading=False)
+        return relay(
+            command,
+            env=command.environment,
+            show_loading=False,
+            **getattr(command, "engine_spawn_options", {}),
+        )
     finally:
         if not was_running:
             with loading_stage("Stopping maintenance container", stage="shutdown"):
@@ -3140,7 +3607,28 @@ def check_guarded_exec_environment(data, engine_env):
         _check_bound_exec_environment(container_env(data), engine_env)
 
 
-def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
+def _verified_standalone_digest(data):
+    if not (is_standalone(data) and data.get("verify_runtime") is True):
+        return None
+    scoped = _STANDALONE_RUNTIME_DIGEST.get()
+    if isinstance(scoped, str) and re.fullmatch(r"[0-9a-f]{64}", scoped):
+        return scoped
+    digest = data.get("runtime_digest")
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+        return digest
+    return None
+
+
+def _verified_standalone_container(data, container_id=None):
+    candidate = container_id or _STANDALONE_RUNTIME_CONTAINER.get()
+    if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{64}", candidate):
+        return candidate
+    return data["container"]
+
+
+def exec_command(
+    data, command, *, interactive=False, isolated_owner_env=None, workdir=None
+):
     forwarded = container_env(data)
     live = workspace_service.live_connection()
     if live and live["workspace"] == data["id"]:
@@ -3149,6 +3637,13 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
     binding = _QUIET_SYNC_BINDING.get()
     guarded = runtime_safeguard.current()
     pinned = guarded.engine_env if guarded is not None else None
+    verified_standalone = (
+        guarded is None
+        and not isolated_owner
+        and binding is None
+        and is_standalone(data)
+        and data.get("verify_runtime") is True
+    )
     if binding is not None and (interactive or data["container"] != binding.container):
         raise BoxError("Invalid execution target for the bound history source.")
     if isolated_owner and (
@@ -3164,20 +3659,30 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         else isolated_owner_env.copy()
         if isolated_owner
         else maintenance_host_env()
-        if binding is not None
+        if binding is not None or verified_standalone
         else os.environ.copy()
     )
     result = ContainerCommand(
-        ["podman", *(("--remote=false",) if pinned is not None else ()), "exec", "-i"],
+        [
+            "podman",
+            *(("--remote=false",) if pinned is not None or verified_standalone else ()),
+            "exec",
+            "-i",
+        ],
         environment,
     )
     if interactive and sys.stdin.isatty() and sys.stdout.isatty():
         result.extend(["-t", "--detach-keys="])
-    result.extend(["--workdir", container_project(data)])
+    target_workdir = (
+        workdir
+        if workdir is not None
+        else _EXEC_WORKDIR.get() or container_project(data)
+    )
+    result.extend(["--workdir", target_workdir])
     # Keep container HOME/XDG/config settings from changing the host Podman
     # process's storage/config discovery. Only these non-secret settings belong
     # in argv; credentials/custom forwarded values use inherited environment.
-    if binding is not None or pinned is not None:
+    if binding is not None or pinned is not None or verified_standalone:
         _check_bound_exec_environment(
             forwarded, environment, history_source=binding is not None
         )
@@ -3204,6 +3709,7 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         command = (
             container_cli(data, command[1:]) if "--version" not in command else command
         )
+    command = runtime_safeguard.private_python(command)
     if guarded:
         command = runtime_safeguard.bound_command(
             command,
@@ -3216,19 +3722,31 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         )
         if guarded.launching:
             result.guarded_spawn = True
+    elif verified_standalone and CONTAINER_OPENCODE in command:
+        standalone_digest = _verified_standalone_digest(data)
+        if standalone_digest is None:
+            raise BoxError(
+                "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to launch."
+            )
+        command = runtime_safeguard.bound_command(
+            command,
+            standalone_digest,
+            layout=runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+        )
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
         # Clear image/create-time environment first. Public variable NAMES are
         # argv; values arrive only via Podman's inherited --env NAME mechanism.
         bridge = "import os,sys; keys=sys.argv[1].split(','); env={k:os.environ[k] for k in keys if k in os.environ}; os.execvpe(sys.argv[2],sys.argv[2:],env)"
-        interpreter = (
-            list(runtime_safeguard.SYSTEM_HELPER)
-            if guarded or isolated_owner
-            else ["python3"]
-        )
+        interpreter = list(runtime_safeguard.SYSTEM_HELPER)
         command = [*interpreter, "-c", bridge, ",".join([*forwarded, "PATH"]), *command]
-    result.extend(
-        [guarded.record.container if guarded else data["container"], *command]
+    target_container = (
+        guarded.record.container
+        if guarded
+        else _verified_standalone_container(data)
+        if verified_standalone
+        else data["container"]
     )
+    result.extend([target_container, *command])
     return result
 
 
@@ -3371,10 +3889,16 @@ def _config_archive_paths(source):
             ):
                 raise
             continue
-        # The archive filter will follow links to files, as before.
-        yield from (
-            directory / entry.name for entry in entries if entry.name not in excluded
-        )
+        # Never follow symlinks when scanning host configuration directories.
+        for entry in entries:
+            if entry.name in excluded:
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+            except OSError:
+                continue
+            yield directory / entry.name
         directories = []
         for entry in entries:
             skip = entry.name in excluded
@@ -3398,6 +3922,87 @@ def _config_archive_paths(source):
         available.extend(reversed(directories))
 
 
+def _is_standalone_seed_secret_file(relative):
+    """Exclude host auth/credential/env files when seeding standalone config."""
+    parts = [part.lower() for part in relative.parts]
+    if any(part in ("secrets", "auth", "tokens", "credentials") for part in parts):
+        return True
+    name = relative.name.lower()
+    return (
+        name
+        in (
+            "auth.json",
+            "mcp-auth.json",
+            "credentials.json",
+            ".env",
+            ".npmrc",
+            ".netrc",
+        )
+        or name.startswith(".env.")
+        or name.endswith((".pem", ".key"))
+        or ("auth" in name and name.endswith(".json"))
+        or ("credential" in name and name.endswith(".json"))
+        or "token" in name
+        or "secret" in name
+        or ("account" in name and name.endswith(".json"))
+    )
+
+
+def _read_config_file_nofollow(source_resolved, relative):
+    """Open and read a regular file beneath source_resolved without following symlinks."""
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    skip_errnos = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENXIO)
+    try:
+        parent = os.open(source_resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise
+    fd = None
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return None
+                raise
+            os.close(parent)
+            parent = next_fd
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno in skip_errnos:
+                return None
+            raise
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        try:
+            resolved = (source_resolved / relative).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, OSError) and exc.errno not in skip_errnos:
+                raise
+            return None
+        if not resolved.is_relative_to(source_resolved):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), info.st_mode & 0o777
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(parent)
+
+
 def config_archive(
     data,
     *,
@@ -3416,6 +4021,7 @@ def config_archive(
         Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
         / "opencode"
     )
+    source_resolved = source.resolve() if include_host and source.is_dir() else None
     release = data.get("opencode_version", "1.0.0")
     v2 = opencode_compat.major(release) == 2
     # Manual sync uses normal config transport but never needs the broader
@@ -3451,13 +4057,13 @@ def config_archive(
             raise BoxError(
                 "Generated UI-state helper conflicts with an existing host plugin."
             )
-    if include_host and v2 and source.is_dir():
+    if include_host and v2 and source_resolved is not None:
         candidates = set()
         configured = {}
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
-            file = source / filename
-            if file.is_file():
-                config = parse_jsonc(file.read_text())
+            loaded = _read_config_file_nofollow(source_resolved, Path(filename))
+            if loaded is not None:
+                config = parse_jsonc(loaded[0].decode())
                 for key in ("plugin", "plugins"):
                     for entry in config.get(key, []):
                         target = (
@@ -3475,13 +4081,23 @@ def config_archive(
                         if package:
                             sandbox_version = package[1]
         for folder in ("plugin", "plugins"):
-            candidates.update(
-                file
-                for file in (source / folder).glob("*")
-                if file.is_file() and file.suffix in (".ts", ".js")
-            )
+            folder_path = source / folder
+            if folder_path.is_dir() and not folder_path.is_symlink():
+                candidates.update(
+                    file
+                    for file in folder_path.glob("*")
+                    if not file.is_symlink()
+                    and file.is_file()
+                    and file.suffix in (".ts", ".js")
+                )
         for file in sorted(candidates):
-            text = file.read_text()
+            relative = file.relative_to(source)
+            if is_isolated and _is_standalone_seed_secret_file(relative):
+                continue
+            loaded = _read_config_file_nofollow(source_resolved, relative)
+            if loaded is None:
+                continue
+            text = loaded[0].decode()
             native = "@opencode/plugin" in text or re.search(
                 r"export\s+default\s*\{", text
             )
@@ -3490,7 +4106,6 @@ def config_archive(
                 or not native
                 or file in configured.values()
             ):
-                relative = file.relative_to(source)
                 original, directory, script = plugin_compat.bridge_file(relative)
                 if (source / original).exists() or (source / directory).exists():
                     raise BoxError(
@@ -3523,13 +4138,17 @@ def config_archive(
             info.mtime = 0
             archive.addfile(info, io.BytesIO(content))
 
-        for file in sorted(_config_archive_paths(source)) if include_host else ():
+        for file in (
+            sorted(_config_archive_paths(source))
+            if include_host and source_resolved is not None
+            else ()
+        ):
             relative = file.relative_to(source)
             if (
                 (image_preview and relative.parts[0] == "cli.json")
-                or not file.is_file()
                 or relative == Path("AGENTS.md")
                 or (file.name.startswith("service") and file.suffix == ".json")
+                or (is_isolated and _is_standalone_seed_secret_file(relative))
                 or (
                     v2
                     and (local_plugins or sandbox_version)
@@ -3537,11 +4156,14 @@ def config_archive(
                 )
             ):
                 continue
-            content = file.read_bytes()
+            loaded = _read_config_file_nofollow(source_resolved, relative)
+            if loaded is None:
+                continue
+            content, mode = loaded
             if relative in local_plugins:
                 original, directory, script = local_plugins[relative]
                 patched = plugin_compat.copied_source(relative, content)
-                add_bytes(str(original), patched, file.stat().st_mode & 0o777)
+                add_bytes(str(original), patched, mode)
                 add_bytes(str(directory / "index.js"), script)
                 add_bytes(
                     str(directory / "package.json"),
@@ -3553,7 +4175,8 @@ def config_archive(
                 "opencode.json",
                 "opencode.jsonc",
             ):
-                config = rewrite_config(parse_jsonc(content.decode()))
+                parsed = parse_jsonc(content.decode())
+                config = parsed if is_isolated else rewrite_config(parsed)
                 if v2:
                     plugin_compat.rewrite_plugins(
                         config,
@@ -3578,7 +4201,7 @@ def config_archive(
                     .replace(str(source), data["home"] + "/.config/opencode")
                     .encode()
                 )
-            add_bytes(str(relative), content, file.stat().st_mode & 0o777)
+            add_bytes(str(relative), content, mode)
         if preview_config is not None:
             add_bytes("cli.json", preview_config)
         if v2 and (local_plugins or sandbox_version):
@@ -3596,10 +4219,14 @@ def config_archive(
             add_bytes(
                 "oc-box-v1-bridge.js", (PACKAGE / "plugin_bridge.js").read_bytes()
             )
-            manifest_file = source / "package.json"
+            manifest_loaded = (
+                _read_config_file_nofollow(source_resolved, Path("package.json"))
+                if source_resolved is not None
+                else None
+            )
             manifest = (
-                parse_jsonc(manifest_file.read_text())
-                if manifest_file.is_file()
+                parse_jsonc(manifest_loaded[0].decode())
+                if manifest_loaded is not None
                 else {}
             )
             manifest.setdefault("dependencies", {}).setdefault(
@@ -3623,23 +4250,27 @@ def config_archive(
             "For this oc-box launch the host instructions about Bubblewrap, the host network allowlist, and read-only HOME do not apply: Bash is not wrapped in Bubblewrap here and HOME is private writable container storage. You may install packages and modify the container OS. "
             "Do not edit .oc-box-id. Host services are reachable as host.containers.internal.\n"
         )
-        original = (
-            (source / "AGENTS.md").read_text()
-            if include_host and (source / "AGENTS.md").is_file()
-            else ""
+        agents_loaded = (
+            _read_config_file_nofollow(source_resolved, Path("AGENTS.md"))
+            if include_host and source_resolved is not None
+            else None
         )
+        original = agents_loaded[0].decode() if agents_loaded is not None else ""
         add_bytes("AGENTS.md", (original + note).encode())
         # A final local-scope overlay enables native integrations only when
         # omitted, and selects the container shell, without changing user files.
         merged = {}
-        if include_host:
+        if include_host and source_resolved is not None:
             for filename in ("config.json", "opencode.json", "opencode.jsonc"):
-                file = source / filename
-                if file.is_file():
-                    merged.update(parse_jsonc(file.read_text()))
+                loaded = _read_config_file_nofollow(source_resolved, Path(filename))
+                if loaded is not None:
+                    merged.update(parse_jsonc(loaded[0].decode()))
         if v2 and (local_plugins or sandbox_version):
-            provider_config = rewrite_config(
-                {key: merged[key] for key in ("provider", "providers") if key in merged}
+            provider_raw = {
+                key: merged[key] for key in ("provider", "providers") if key in merged
+            }
+            provider_config = (
+                provider_raw if is_isolated else rewrite_config(provider_raw)
             )
             add_bytes(
                 "oc-box-v1-provider-config.json", json.dumps(provider_config).encode()
@@ -3719,7 +4350,7 @@ def verify_standalone_official_digest(version, *, musl=False):
     return digest
 
 
-def _standalone_container_digest(data, *, materialize=None):
+def _standalone_container_digest(data, *, materialize=None, container_id=None):
     """Fingerprint or materialize /opt/oc-box/runtime inside a standalone container."""
     if __package__:
         from . import native_preflight
@@ -3728,17 +4359,20 @@ def _standalone_container_digest(data, *, materialize=None):
     options = (
         () if materialize is None else ("--materialize", materialize[0], materialize[1])
     )
+    target = _verified_standalone_container(data, container_id)
     try:
         result = podman(
+            "--remote=false",
             "exec",
             "--workdir",
             "/",
-            data["container"],
+            target,
             *runtime_safeguard.SYSTEM_HELPER,
             "-c",
             native_preflight.FINGERPRINT_SOURCE,
             runtime_safeguard.PREFIX,
             *options,
+            env=maintenance_host_env(),
             capture=True,
             private=True,
             check=False,
@@ -3755,13 +4389,18 @@ def _standalone_container_digest(data, *, materialize=None):
     )
 
 
-def ensure_opencode_version(data, version, *, path=None):
+def ensure_opencode_version(data, version, *, path=None, container_id=None):
     """Use exactly the pinned/host release; verify artifact SHA-256 when enabled."""
     guarded = runtime_safeguard.current()
     verified_standalone = (
         not guarded and is_standalone(data) and data.get("verify_runtime") is True
     )
     expected_digest = None
+    standalone_target = (
+        _verified_standalone_container(data, container_id)
+        if verified_standalone
+        else None
+    )
     if guarded:
         digest = runtime_safeguard.container_digest(sys.modules[__name__], data)
         install = digest != guarded.record.digest
@@ -3804,7 +4443,11 @@ def ensure_opencode_version(data, version, *, path=None):
             expected_digest = verify_standalone_official_digest(
                 version, musl=(data.get("distro") == "alpine")
             )
-        observed = _standalone_container_digest(data)
+        observed = (
+            _standalone_container_digest(data, container_id=container_id)
+            if container_id is not None
+            else _standalone_container_digest(data)
+        )
         install = observed != expected_digest
         if install and has_pinned:
             raise BoxError(
@@ -3828,10 +4471,11 @@ def ensure_opencode_version(data, version, *, path=None):
             install_command = ContainerCommand(
                 [
                     "podman",
+                    "--remote=false",
                     "exec",
                     "--workdir",
                     "/",
-                    data["container"],
+                    standalone_target,
                     *runtime_safeguard.SYSTEM_HELPER,
                     "-c",
                     runtime_safeguard._INSTALL_SOURCE,
@@ -3847,10 +4491,22 @@ def ensure_opencode_version(data, version, *, path=None):
                 preparation="native-cli-install",
                 detail_step="npm-cli-install",
             )
-            materialized = _standalone_container_digest(
-                data, materialize=(version, expected_digest)
+            materialized = (
+                _standalone_container_digest(
+                    data,
+                    materialize=(version, expected_digest),
+                    container_id=container_id,
+                )
+                if container_id is not None
+                else _standalone_container_digest(
+                    data, materialize=(version, expected_digest)
+                )
             )
-            verified = _standalone_container_digest(data)
+            verified = (
+                _standalone_container_digest(data, container_id=container_id)
+                if container_id is not None
+                else _standalone_container_digest(data)
+            )
             if materialized != expected_digest or verified != expected_digest:
                 raise BoxError(
                     f"Installed standalone OpenCode {version} failed SHA-256 artifact verification; "
@@ -3877,11 +4533,27 @@ def ensure_opencode_version(data, version, *, path=None):
                 detail_step="npm-cli-install",
             )
     if install or guarded or verified_standalone:
-        installed = run(
-            exec_command(data, [CONTAINER_OPENCODE, "--version"]),
-            capture=True,
-            timeout=30,
-        ).stdout.strip()
+        digest_token = (
+            _STANDALONE_RUNTIME_DIGEST.set(expected_digest)
+            if verified_standalone and expected_digest is not None
+            else None
+        )
+        container_token = (
+            _STANDALONE_RUNTIME_CONTAINER.set(standalone_target)
+            if verified_standalone and re.fullmatch(r"[0-9a-f]{64}", standalone_target)
+            else None
+        )
+        try:
+            installed = run(
+                exec_command(data, [CONTAINER_OPENCODE, "--version"]),
+                capture=True,
+                timeout=30,
+            ).stdout.strip()
+        finally:
+            if container_token is not None:
+                _STANDALONE_RUNTIME_CONTAINER.reset(container_token)
+            if digest_token is not None:
+                _STANDALONE_RUNTIME_DIGEST.reset(digest_token)
         if opencode_compat.version(installed) != version:
             if guarded:
                 raise BoxError(
@@ -3955,18 +4627,36 @@ def prepare_runtime(
         # Seed the V2-only database from a consistent SQLite snapshot once.
         # Mainline performs its own supported migration; V1 bytes stay intact.
         bridge = (PACKAGE / "opencode_v2_io.py").read_text()
+        with _exec_workdir("/"):
+            seed_command = exec_command(
+                data,
+                [
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    bridge,
+                    "seed",
+                    CONTAINER_OPENCODE,
+                ],
+            )
         run(
-            exec_command(data, ["python3", "-c", bridge, "seed", CONTAINER_OPENCODE]),
+            seed_command,
             capture=True,
             timeout=120,
         )
     if archive is None:
         archive = config_archive(data, **archive_options)
     unpack = (PACKAGE / "sync_config.py").read_text()
-    copy_command = exec_command(
-        data,
-        ["python3", "-c", unpack, version, *(["--standalone"] if standalone else [])],
-    )
+    with _exec_workdir("/"):
+        copy_command = exec_command(
+            data,
+            [
+                *runtime_safeguard.SYSTEM_HELPER,
+                "-c",
+                unpack,
+                version,
+                *(["--standalone"] if standalone else []),
+            ],
+        )
     # binary input requires the binary subprocess mode here.
     try:
         guarded = runtime_safeguard.current()
@@ -4043,10 +4733,19 @@ def prepare_runtime(
                     preparation="plugin-dependencies",
                     detail_step="npm-lock",
                 )
+                with _exec_workdir("/"):
+                    check_lock_command = exec_command(
+                        data,
+                        [
+                            *runtime_safeguard.SYSTEM_HELPER,
+                            "-c",
+                            unpack,
+                            "check-sdk-lock",
+                            version,
+                        ],
+                    )
                 checked = run(
-                    exec_command(
-                        data, ["python3", "-c", unpack, "check-sdk-lock", version]
-                    ),
+                    check_lock_command,
                     check=False,
                     capture=True,
                     private=True,
@@ -4078,10 +4777,19 @@ def prepare_runtime(
                 detail_step="npm-install",
             )
             if managed:
+                with _exec_workdir("/"):
+                    mark_installed_command = exec_command(
+                        data,
+                        [
+                            *runtime_safeguard.SYSTEM_HELPER,
+                            "-c",
+                            unpack,
+                            "mark-sdk-installed",
+                            version,
+                        ],
+                    )
                 cached = run(
-                    exec_command(
-                        data, ["python3", "-c", unpack, "mark-sdk-installed", version]
-                    ),
+                    mark_installed_command,
                     check=False,
                     capture=True,
                     private=True,
@@ -4114,8 +4822,12 @@ def prepare_runtime(
         if auth_content:
             json.loads(auth_content)
             target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
+            with _exec_workdir("/"):
+                auth_write_cmd = exec_command(
+                    data, [*runtime_safeguard.SYSTEM_HELPER, "-c", target]
+                )
             run(
-                exec_command(data, ["python3", "-c", target]),
+                auth_write_cmd,
                 input=auth_content,
                 capture=True,
                 timeout=30,
@@ -4123,8 +4835,12 @@ def prepare_runtime(
         mcp_auth = auth.with_name("mcp-auth.json")
         if not v2 and mcp_auth.is_file():
             target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
+            with _exec_workdir("/"):
+                mcp_auth_cmd = exec_command(
+                    data, [*runtime_safeguard.SYSTEM_HELPER, "-c", target]
+                )
             run(
-                exec_command(data, ["python3", "-c", target]),
+                mcp_auth_cmd,
                 input=json.dumps(rewrite_config(read_json(mcp_auth))),
                 capture=True,
                 timeout=30,
@@ -4158,10 +4874,19 @@ def prepare_runtime(
                     if entry.get("integrationID") not in replaced
                 ] + overrides
             if entries:
+                with _exec_workdir("/"):
+                    auth_import_cmd = exec_command(
+                        data,
+                        [
+                            *runtime_safeguard.SYSTEM_HELPER,
+                            "-c",
+                            bridge,
+                            "auth",
+                            CONTAINER_OPENCODE,
+                        ],
+                    )
                 run(
-                    exec_command(
-                        data, ["python3", "-c", bridge, "auth", CONTAINER_OPENCODE]
-                    ),
+                    auth_import_cmd,
                     input=json.dumps(entries),
                     capture=True,
                     private=True,
@@ -4191,7 +4916,14 @@ def prepare_runtime(
         ):
             initialized = run(
                 exec_command(
-                    data, ["python3", "-c", bridge, "plugins", CONTAINER_OPENCODE]
+                    data,
+                    [
+                        *runtime_safeguard.SYSTEM_HELPER,
+                        "-c",
+                        bridge,
+                        "plugins",
+                        CONTAINER_OPENCODE,
+                    ],
                 ),
                 capture=True,
                 private=True,
@@ -4398,19 +5130,26 @@ def run_v2_history(data, action, **settings):
             raise BoxError("Invalid execution target for the bound history source.")
         command = quiet_source.read_command(data, action)
     else:
-        arguments = [
-            "python3",
-            "-c",
-            (PACKAGE / "opencode_v2_io.py").read_text(),
-            action,
-            CONTAINER_OPENCODE,
-        ]
+        script = (PACKAGE / "opencode_v2_io.py").read_text()
         if reader is not None:
             if reader.data["id"] != data["id"] or endpoint is None:
                 raise BoxError("History reader does not own this snapshot request.")
-            command = reader.command(arguments)
+            # history_reader.py validates this exact logical argv and rewrites
+            # python3 -> /usr/bin/python3 under --workdir / with /usr/bin/python3 -I -S.
+            command = reader.command(
+                ["python3", "-c", script, action, CONTAINER_OPENCODE]
+            )
         else:
-            command = exec_command(data, arguments)
+            command = exec_command(
+                data,
+                [
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    script,
+                    action,
+                    CONTAINER_OPENCODE,
+                ],
+            )
     try:
         result = run(
             command,
@@ -5192,7 +5931,7 @@ with tempfile.TemporaryFile() as output:
         exec_command(
             data,
             [
-                "python3",
+                *runtime_safeguard.SYSTEM_HELPER,
                 "-c",
                 spool,
                 ident,
@@ -5345,7 +6084,7 @@ with tempfile.TemporaryDirectory(prefix='oc-box-import-') as directory:
         exec_command(
             data,
             [
-                "python3",
+                *runtime_safeguard.SYSTEM_HELPER,
                 "-c",
                 transfer,
                 CONTAINER_OPENCODE,
@@ -8311,12 +9050,24 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
     report = history_recovery.Report(manual=args.command == "sync")
     report_token = history_recovery.REPORT.set(report)
     binding_token = _QUIET_SYNC_BINDING.set(quiet_binding)
+    standalone_container_token = None
     try:
         with loading_stage(f"Starting {data['distro']} container", stage="container"):
             initial_info = (
                 guarded.start(sys.modules[__name__], data)
                 if guarded
                 else start_container(path, manual_source or data)
+            )
+        if (
+            not guarded
+            and standalone
+            and data.get("verify_runtime") is True
+            and isinstance(initial_info, dict)
+            and isinstance(initial_info.get("Id"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", initial_info["Id"])
+        ):
+            standalone_container_token = _STANDALONE_RUNTIME_CONTAINER.set(
+                initial_info["Id"]
             )
         if args.command in ("start", "reset", "web"):
             if __package__:
@@ -8597,6 +9348,8 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             )
         raise
     finally:
+        if standalone_container_token is not None:
+            _STANDALONE_RUNTIME_CONTAINER.reset(standalone_container_token)
         history_recovery.REPORT.reset(report_token)
         if pressure_monitor is not None:
             pressure_monitor.active.clear()
@@ -9375,17 +10128,20 @@ def purge(path, data, args, *, before_effects=None):
                 raise BoxError(str(exc)) from exc
     project = Path(data["project"])
     marker = project / MARKER
-    same = (
-        project.is_dir()
-        and not project.is_symlink()
-        and workspace_identity.same_project(data, project)
-    )
-    marker_matches = (
-        same
-        and marker.is_file()
-        and not marker.is_symlink()
-        and marker.read_text().strip() == data["id"]
-    )
+
+    def _project_marker_matches():
+        if not (
+            project.is_dir()
+            and not project.is_symlink()
+            and workspace_identity.same_project(data, project)
+        ):
+            return False
+        try:
+            return read_workspace_marker(project) == data["id"]
+        except BoxError:
+            return False
+
+    marker_matches = _project_marker_matches()
     if args.all and (project.exists() or project.is_symlink()) and not marker_matches:
         raise BoxError(
             "Project identity or marker belongs to another workspace; refusing --all before deleting any history or resources. For stale duplicate cleanup use plain 'oc-box purge --workspace "
@@ -9447,17 +10203,7 @@ def purge(path, data, args, *, before_effects=None):
         else:
             retain_archive_provenance(path, data)
     remove_resources(data)
-    same = (
-        project.is_dir()
-        and not project.is_symlink()
-        and workspace_identity.same_project(data, project)
-    )
-    marker_matches = (
-        same
-        and marker.is_file()
-        and not marker.is_symlink()
-        and marker.read_text().strip() == data["id"]
-    )
+    marker_matches = _project_marker_matches()
     if args.all and project.exists():
         if not marker_matches:
             raise BoxError(
@@ -10798,8 +11544,15 @@ def _stop_v2(path, data, *, before_effects=None):
     binding = _stop_guard_binding(path, data)
     guarded = bool(binding[0]) or binding[1] is not None
     if not guarded:
+        verified_standalone = is_standalone(data) and data.get("verify_runtime") is True
         with loading_stage("Checking rootless Podman", stage="backend"):
-            check_backend()
+            check_backend(
+                **(
+                    {"env": maintenance_host_env(), "local_only": True}
+                    if verified_standalone
+                    else {}
+                )
+            )
     stopped = False
     try:
         # Publish before reading the independent runtime sidecar. A pending
@@ -11706,8 +12459,24 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 if selection is not None and is_standalone(selection[1])
                 else "launch"
             )
+            reset_verified_standalone = bool(
+                selection is not None
+                and selection[1] is not None
+                and is_standalone(selection[1])
+                and (
+                    selection[1].get("verify_runtime") is True
+                    or getattr(args, "verify_runtime", None) is True
+                )
+            )
             with loading_stage("Checking rootless Podman", stage="backend"):
-                check_backend(feature=reset_feature)
+                check_backend(
+                    feature=reset_feature,
+                    **(
+                        {"env": maintenance_host_env(), "local_only": True}
+                        if reset_verified_standalone
+                        else {}
+                    ),
+                )
             backend_checked = True
         if invalid_registration is not None:
             recheck_route()
@@ -11848,13 +12617,28 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         recheck_bulk()
     if not args.repair_private_home and not stop_v2 and not backend_checked:
         launch_feature = "launch-standalone" if standalone_selected else "launch"
+        verified_standalone_selected = bool(
+            (
+                getattr(args, "standalone", False)
+                and getattr(args, "verify_runtime", None) is True
+            )
+            or (
+                selection is not None
+                and selection[1] is not None
+                and is_standalone(selection[1])
+                and selection[1].get("verify_runtime") is True
+            )
+        )
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
                 **(
                     {"env": maintenance_host_env()}
-                    if args.command == "terminal" or getattr(args, "persisted", False)
+                    if args.command == "terminal"
+                    or getattr(args, "persisted", False)
+                    or verified_standalone_selected
                     else {}
                 ),
+                **({"local_only": True} if verified_standalone_selected else {}),
                 **(
                     {"feature": launch_feature}
                     if args.command in ("start", "reset", "sync", "web")
@@ -12039,7 +12823,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     data,
                     connection,
                     [
-                        "python3",
+                        *runtime_safeguard.SYSTEM_HELPER,
                         "-c",
                         (PACKAGE / "session_terminal.py").read_text(),
                         connection["url"],
@@ -12062,7 +12846,12 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     from .terminal_ui import run_tui as relay
                 else:
                     from terminal_ui import run_tui as relay
-                return relay(command, env=command.environment, show_loading=False)
+                return relay(
+                    command,
+                    env=command.environment,
+                    show_loading=False,
+                    **getattr(command, "engine_spawn_options", {}),
+                )
         if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):

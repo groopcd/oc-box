@@ -57,7 +57,14 @@ else:
 
 PROTOCOL = "oc-box.live-history/1"
 MAX_CONTROL = 65536
-MAX_PAYLOAD = opencode_v2_io.HISTORY_WORKER_PAYLOAD
+MAX_ACTIVITY_PAYLOAD = opencode_v2_io.HISTORY_WORKER_ACTIVITY_PAYLOAD
+MAX_SESSIONS_PAYLOAD = opencode_v2_io.HISTORY_WORKER_SESSIONS_PAYLOAD
+MAX_DB_HASHES_PAYLOAD = opencode_v2_io.HISTORY_WORKER_DB_HASHES_PAYLOAD
+MAX_EXPORT_PAYLOAD = opencode_v2_io.HISTORY_WORKER_EXPORT_PAYLOAD
+MAX_PAYLOAD = MAX_EXPORT_PAYLOAD
+_MIN_EXPORT_PAYLOAD_FLOOR = 128 * 1024 * 1024
+MAX_WORKSPACE_HISTORY_FILES = 2000
+MAX_WORKSPACE_HISTORY_BYTES = 512 * 1024 * 1024
 DEFAULT_WORKER_TIMEOUT = 600.0
 DEFAULT_ACTION_TIMEOUT = 180.0
 DEFAULT_STARTUP_TIMEOUT = 45.0
@@ -139,7 +146,11 @@ os.umask(0o077)
 
 PROTOCOL = "oc-box.live-history/1"
 MAX_CONTROL = 65536
-MAX_PAYLOAD = 1073741824
+MAX_ACTIVITY_PAYLOAD = 256 * 1024
+MAX_SESSIONS_PAYLOAD = 16 * 1024 * 1024
+MAX_DB_HASHES_PAYLOAD = 16 * 1024 * 1024
+MAX_EXPORT_PAYLOAD = 512 * 1024 * 1024
+MAX_PAYLOAD = MAX_EXPORT_PAYLOAD
 MAX_ACTION = 180.0
 QUIET_WIRE_LIMIT = 16 * 1024 * 1024
 KEEPALIVE_IDLE_MAX = 3.5
@@ -2434,7 +2445,14 @@ def main():
                     body = json.dumps(result, separators=(",", ":")).encode("utf-8")
                     header = {"id": seq, "size": len(body)}
 
-                if len(body) > MAX_PAYLOAD:
+                action_limit = {
+                    "activity": MAX_ACTIVITY_PAYLOAD,
+                    "sessions": MAX_SESSIONS_PAYLOAD,
+                    "db_session_hashes": MAX_DB_HASHES_PAYLOAD,
+                    "export": MAX_EXPORT_PAYLOAD,
+                    "export-wire": MAX_EXPORT_PAYLOAD,
+                }.get(action, MAX_PAYLOAD)
+                if len(body) > min(action_limit, MAX_PAYLOAD):
                     raise FixedError(WORKER)
                 write_reply(header, body, end=max(act_deadline, reply_deadline()))
                 del body
@@ -2472,6 +2490,23 @@ def main():
 if __name__ == "__main__":
     main()
 """
+
+
+def action_payload_limit(action):
+    """Return the memory-safe host payload byte ceiling for one worker action."""
+    if action == "activity":
+        return min(MAX_ACTIVITY_PAYLOAD, MAX_PAYLOAD)
+    if action == "sessions":
+        return min(MAX_SESSIONS_PAYLOAD, MAX_PAYLOAD)
+    if action == "db_session_hashes":
+        return min(MAX_DB_HASHES_PAYLOAD, MAX_PAYLOAD)
+    if action in ("export", "export-wire"):
+        ceiling = min(MAX_EXPORT_PAYLOAD, MAX_PAYLOAD)
+        if ceiling <= _MIN_EXPORT_PAYLOAD_FLOOR:
+            return ceiling
+        dynamic = host_archive_service.direct_archive_limit()
+        return min(ceiling, max(_MIN_EXPORT_PAYLOAD_FLOOR, dynamic))
+    raise LiveWorkerError("binding")
 
 
 class LiveWorkerError(RuntimeError):
@@ -3166,6 +3201,7 @@ class LiveExportWorker:
             return result
 
         size = header.get("size")
+        payload_limit = action_payload_limit(action)
         allowed_keys = {"id", "size", "wire"} | (
             {"export_sha256", "interrupted"} if is_export else set()
         )
@@ -3174,7 +3210,7 @@ class LiveExportWorker:
         if (
             not set(header) <= allowed_keys
             or type(size) is not int
-            or not 0 < size <= MAX_PAYLOAD
+            or not 0 < size <= payload_limit
             or (want_wire and header.get("wire") is not True)
             or (not want_wire and "wire" in header)
             or (
@@ -3245,7 +3281,11 @@ class LiveExportWorker:
         result = self.run("sessions", timeout=timeout)
         if result.returncode != 0:
             self._raise_for_completed(result)
-        data = json.loads(result.stdout)
+        try:
+            data = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
         if not isinstance(data, list):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -3257,7 +3297,11 @@ class LiveExportWorker:
             self._raise_for_completed(result)
         if wire:
             return result.stdout
-        data = json.loads(result.stdout)
+        try:
+            data = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
         if not isinstance(data, dict):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -3282,7 +3326,11 @@ class LiveExportWorker:
             return None, sha256, True, interrupted
         if wire:
             return result.stdout, sha256, False, interrupted
-        data = json.loads(result.stdout)
+        try:
+            data = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
         if not isinstance(data, dict):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -3292,7 +3340,11 @@ class LiveExportWorker:
         result = self.run("activity", timeout=timeout)
         if result.returncode != 0:
             self._raise_for_completed(result)
-        data = json.loads(result.stdout)
+        try:
+            data = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
         if not isinstance(data, dict):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -3793,6 +3845,8 @@ class LiveBackgroundSync:
         max_bg_archive_bytes=None,
         expected_version=None,
         status_dir=None,
+        max_history_files=None,
+        max_history_bytes=None,
     ):
         self._box = box
         self._path = Path(path)
@@ -3820,6 +3874,12 @@ class LiveBackgroundSync:
         )
         self._status_dir = (
             _validate_status_dir(status_dir) if status_dir is not None else None
+        )
+        self._max_history_files = (
+            None if max_history_files is None else max(0, int(max_history_files))
+        )
+        self._max_history_bytes = (
+            None if max_history_bytes is None else max(0, int(max_history_bytes))
         )
 
         self._stop_event = threading.Event()
@@ -4215,7 +4275,10 @@ class LiveBackgroundSync:
                     "get",
                     "/api/session?parentID=" + quoted_id + "&limit=1",
                 )
-                response = json.loads(child_res.stdout)
+                try:
+                    response = json.loads(child_res.stdout)
+                except (ValueError, RecursionError):
+                    raise host_archive_service.DirectArchiveError("request") from None
                 if (
                     not isinstance(response, dict)
                     or not isinstance(response.get("data"), list)
@@ -4239,7 +4302,10 @@ class LiveBackgroundSync:
 
             run_cli("--pure", "import", str(target), mutates=True)
             export_res = run_cli("--pure", "export", archive_id)
-            imported = json.loads(export_res.stdout)
+            try:
+                imported = json.loads(export_res.stdout)
+            except (ValueError, RecursionError):
+                raise host_archive_service.DirectArchiveError("request") from None
             self._box._verify_host_projection(self._path, archived, imported)
         except BaseException as exc:
             if mutated and isinstance(exc, host_archive_service.DirectArchiveError):
@@ -4251,6 +4317,44 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._write_clean = False
             raise
+
+    def _within_history_quota(self, archives, target, incoming_size):
+        """Enforce bounded per-workspace archive file count and disk byte quota."""
+        max_files = (
+            MAX_WORKSPACE_HISTORY_FILES
+            if self._max_history_files is None
+            else self._max_history_files
+        )
+        max_bytes = (
+            MAX_WORKSPACE_HISTORY_BYTES
+            if self._max_history_bytes is None
+            else self._max_history_bytes
+        )
+        if incoming_size < 0 or max_files < 1 or max_bytes < 1:
+            return False
+        file_count = 0
+        total_bytes = 0
+        target_exists = False
+        target_existing_size = 0
+        try:
+            with os.scandir(archives) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return False
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    file_count += 1
+                    total_bytes += info.st_size
+                    if entry.name == target.name:
+                        target_exists = True
+                        target_existing_size = info.st_size
+        except OSError:
+            return False
+        projected_files = file_count + (0 if target_exists else 1)
+        projected_bytes = total_bytes - target_existing_size + incoming_size
+        return projected_files <= max_files and projected_bytes <= max_bytes
 
     def _poll_activity(self, worker):
         reply = worker.activity(timeout=10.0)
@@ -4908,6 +5012,30 @@ class LiveBackgroundSync:
                     sid in latest_state.get("host_sessions", {})
                     or sid in self._host_uncertain_sids
                 )
+                if not self._within_history_quota(archives, target, size):
+                    prev_fail = self._failed_watermarks.get(sid)
+                    fail_count = (
+                        prev_fail[1] + 1
+                        if prev_fail is not None and prev_fail[0] == updated
+                        else 1
+                    )
+                    delay = min(
+                        300.0,
+                        self._poll_interval * (2 ** min(fail_count, 6)),
+                    )
+                    self._failed_watermarks[sid] = (
+                        updated,
+                        fail_count,
+                        time.monotonic() + delay,
+                    )
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    with self._lock:
+                        self._errors += 1
+                    self._record_debug(outcome="failure", reason="sync-failed")
+                    publish_counts("error", reason="error")
+                    needs_summary_publish = False
+                    continue
                 self._mark_touched(sid)
 
                 try:
@@ -5540,6 +5668,7 @@ def probe_activity_worker(
             LiveWorkerError,
             OSError,
             ValueError,
+            RecursionError,
             subprocess.SubprocessError,
         ) as err:
             timed_out = getattr(err, "category", None) == "timeout"
@@ -5570,6 +5699,7 @@ def probe_activity_worker(
                 LiveWorkerError,
                 OSError,
                 ValueError,
+                RecursionError,
                 subprocess.SubprocessError,
             ) as err:
                 timed_out = getattr(err, "category", None) == "timeout"

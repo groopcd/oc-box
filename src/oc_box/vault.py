@@ -112,8 +112,13 @@ def validate_value(value):
 
 
 def vault_path():
-    base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
-    return base.expanduser().absolute() / "oc-box/credentials/vault.json"
+    raw = os.environ.get("XDG_DATA_HOME", "")
+    candidate = Path(raw) if raw else None
+    if candidate is None or candidate.anchor != "/" or ".." in candidate.parts:
+        base = Path.home() / ".local/share"
+    else:
+        base = candidate
+    return base.absolute() / "oc-box/credentials/vault.json"
 
 
 def is_present(*, path=None):

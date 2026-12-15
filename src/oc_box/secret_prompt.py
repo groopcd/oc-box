@@ -78,17 +78,41 @@ def validate_minimum(length):
     return length
 
 
+def _zero_bytes(buffer):
+    if buffer is not None:
+        buffer[:] = bytes(len(buffer))
+        buffer.clear()
+
+
+def _clear_chars(chars):
+    for index in range(len(chars)):
+        chars[index] = ""
+    chars.clear()
+
+
 def passphrase_minimum(kind, override=None):
     """Resolve public creation policy only; never restrict existing unlocks."""
     if override is not None:
         return validate_minimum(override)
     key = kind + "_min_passphrase_length"
-    base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    if __package__:
+        from . import log_config
+    else:
+        import log_config
+    raw_xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    candidate = Path(raw_xdg) if raw_xdg else None
+    if candidate is None or candidate.anchor != "/" or ".." in candidate.parts:
+        base = Path.home() / ".config"
+    else:
+        base = candidate
+    config_dir = base / "oc-box"
     try:
-        settings = json.loads((base / "oc-box/config.json").read_text())
-    except FileNotFoundError:
-        settings = {}
-    except (OSError, ValueError) as exc:
+        with log_config._open_config_directory(
+            config_dir, writer=True, create=False
+        ) as parent:
+            raw, _ = log_config._read_config_file(parent, writer=False)
+        settings = {} if raw is None else json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
         raise ValueError(
             "Cannot read passphrase policy from oc-box/config.json."
         ) from exc
@@ -176,6 +200,8 @@ class Editor:
 
     def erase(self, first, last):
         self.bytes -= sum(len(char.encode("utf-8")) for char in self.chars[first:last])
+        for index in range(first, last):
+            self.chars[index] = ""
         del self.chars[first:last]
         self.cursor = first
         self.notice = ""
@@ -441,6 +467,8 @@ def view_secret(prompt, value):
                 if attributes is not None:
                     termios.tcsetattr(fd, termios.TCSAFLUSH, attributes)
             finally:
+                _zero_bytes(pending)
+                _clear_chars(viewer.chars)
                 for sig, previous in handlers.items():
                     signal.signal(sig, previous)
                 os.close(fd)
@@ -548,6 +576,7 @@ def read_secret(
                             editor.insert(pasted.decode("utf-8"))
                         except UnicodeError:
                             editor.notice = "Paste rejected: invalid UTF-8"
+                    _zero_bytes(pasted)
                     pasted = None
                     paste_too_large = False
                     continue
@@ -582,7 +611,7 @@ def read_secret(
                 if char in (10, 13):
                     if editor.notice:
                         draw()
-                        pending.clear()
+                        _zero_bytes(pending)
                         break  # require correcting/retyping rejected input
                     if before_accept is not None:
                         before_accept()
@@ -654,6 +683,9 @@ def read_secret(
                 if attributes is not None:
                     termios.tcsetattr(fd, termios.TCSAFLUSH, attributes)
             finally:
+                _zero_bytes(pending)
+                _zero_bytes(pasted)
+                _clear_chars(editor.chars)
                 for sig, previous in handlers.items():
                     signal.signal(sig, previous)
                 os.close(fd)

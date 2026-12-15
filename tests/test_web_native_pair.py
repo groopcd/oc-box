@@ -164,7 +164,8 @@ class NativePairTests(unittest.TestCase):
                     self.assertEqual(command[:3], ["podman", "exec", "-i"])
                     marker = command.index(data["container"])
                     self.assertEqual(
-                        command[marker + 1 : marker + 5], ["python3", "-I", "-S", "-c"]
+                        command[marker + 1 : marker + 6],
+                        ["/usr/bin/python3", "-I", "-S", "-B", "-c"],
                     )
                     self.assertEqual(
                         command[-3:], [endpoint, origin.value[8:], version]

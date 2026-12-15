@@ -988,6 +988,16 @@ def _authenticated(child, headers, authority):
     )
 
 
+def _referer_origin(referer):
+    try:
+        parsed = urlsplit(referer.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return parsed.scheme + "://" + parsed.netloc
+
+
 def respond(gateway, stream, child, request):
     """Intercept only the oc-box index; all native assets/API/WS pass untouched."""
     header, _, body = request.partition(b"\r\n\r\n")
@@ -998,7 +1008,14 @@ def respond(gateway, stream, child, request):
         path.encode() for path in (INDEX, SCRIPT, STYLE, CATALOG, SELECTION, HISTORY)
     ):
         return False
-    target = urlsplit(first[1].decode("ascii"))
+    if any(byte <= 32 or byte >= 127 for byte in first[1]):
+        _reply(stream, "400 Bad Request", b"Invalid session index request.")
+        return True
+    try:
+        target = urlsplit(first[1].decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        _reply(stream, "400 Bad Request", b"Invalid session index request.")
+        return True
     if first[0] != b"GET" or body or len(request) > 16384:
         _reply(stream, "400 Bad Request", b"Invalid session index request.")
         return True
@@ -1010,7 +1027,7 @@ def respond(gateway, stream, child, request):
             not separator
             or name in fields
             or re.fullmatch(rb"[A-Za-z0-9-]+", name) is None
-            or any(byte < 32 or byte == 127 for byte in value)
+            or any(byte < 32 or byte >= 127 for byte in value)
         ):
             _reply(stream, "401 Unauthorized", b"Invalid first-party request.")
             return True
@@ -1024,13 +1041,7 @@ def respond(gateway, stream, child, request):
         or fields.get(b"content-length", b"0") != b"0"
         or b"transfer-encoding" in fields
         or b"upgrade" in fields
-        or (
-            referer is not None
-            and (lambda u: u.scheme + "://" + u.netloc)(
-                urlsplit(referer.decode("ascii"))
-            )
-            != gateway.url
-        )
+        or (referer is not None and _referer_origin(referer) != gateway.url)
     ):
         _reply(stream, "401 Unauthorized", b"Invalid first-party request origin.")
         return True

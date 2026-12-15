@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 from threading import current_thread, main_thread
 
@@ -279,25 +280,36 @@ class _OperationBackend(DashboardBackend):
             self.host_request("GET", "/api/info")
             env = self.box.maintenance_host_env()
             env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+            env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+            env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
             # Native import has a stricter service resolver than generic api.
             # Refuse a version mismatch before it can replace a healthy service.
-            version = self.box.run(
-                ["opencode", "--version"],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture=True,
-                private=True,
-                timeout=15,
-            )
-            try:
-                cli_version = opencode_compat.version(version.stdout)
-            except (TypeError, ValueError):
-                fail("native-version-unverified")
-            if cli_version != self._expected_host_version:
-                fail("native-version-mismatch")
-            response = self.box.run(
-                command, input=body, env=env, capture=True, private=True, timeout=60
-            )
+            with tempfile.TemporaryDirectory(prefix="oc-box-host-cli-") as neutral_cwd:
+                version = self.box.run(
+                    ["opencode", "--version"],
+                    env=env,
+                    cwd=neutral_cwd,
+                    stdin=subprocess.DEVNULL,
+                    capture=True,
+                    private=True,
+                    timeout=15,
+                )
+                try:
+                    cli_version = opencode_compat.version(version.stdout)
+                except (TypeError, ValueError):
+                    fail("native-version-unverified")
+                if cli_version != self._expected_host_version:
+                    fail("native-version-mismatch")
+                response = self.box.run(
+                    command,
+                    input=body,
+                    env=env,
+                    cwd=neutral_cwd,
+                    capture=True,
+                    private=True,
+                    timeout=60,
+                )
             _import_acknowledged(response, ident)
             self.host_request("GET", "/api/info")
             return None
@@ -320,28 +332,39 @@ class _OperationBackend(DashboardBackend):
                 value, service.executable, server=server_url
             )
             self._ephemeral_host_connection_request(service, "GET", "/api/info")
-            version = self.box.run(
-                [service.executable, "--version"],
-                env=service.cli_env(include_password=False),
-                stdin=subprocess.DEVNULL,
-                capture=True,
-                private=True,
-                timeout=15,
-            )
-            try:
-                cli_version = opencode_compat.version(version.stdout)
-            except (TypeError, ValueError):
-                fail("native-version-unverified")
-            if cli_version != self._expected_host_version:
-                fail("native-version-mismatch")
-            response = self.box.run(
-                command,
-                input=body,
-                env=service.cli_env(include_password=True),
-                capture=True,
-                private=True,
-                timeout=60,
-            )
+            version_env = dict(service.cli_env(include_password=False))
+            version_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            version_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+            version_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+            with tempfile.TemporaryDirectory(prefix="oc-box-host-cli-") as neutral_cwd:
+                version = self.box.run(
+                    [service.executable, "--version"],
+                    env=version_env,
+                    cwd=neutral_cwd,
+                    stdin=subprocess.DEVNULL,
+                    capture=True,
+                    private=True,
+                    timeout=15,
+                )
+                try:
+                    cli_version = opencode_compat.version(version.stdout)
+                except (TypeError, ValueError):
+                    fail("native-version-unverified")
+                if cli_version != self._expected_host_version:
+                    fail("native-version-mismatch")
+                import_env = dict(service.cli_env(include_password=True))
+                import_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+                import_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+                import_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+                response = self.box.run(
+                    command,
+                    input=body,
+                    env=import_env,
+                    cwd=neutral_cwd,
+                    capture=True,
+                    private=True,
+                    timeout=60,
+                )
             _import_acknowledged(response, ident)
             self._ephemeral_host_connection_request(service, "GET", "/api/info")
             return None

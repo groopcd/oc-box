@@ -1250,6 +1250,7 @@ function _safeHttpUrl(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return null;
+  if (typeof URL.canParse === "function" && !URL.canParse(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
@@ -1257,58 +1258,128 @@ function _safeHttpUrl(raw) {
   return null;
 }
 
-function _findMatchingBracket(src, openIdx) {
-  let depth = 0;
-  for (let i = openIdx; i < src.length; i++) {
+function _createBacktickIndex(src) {
+  let misses = 0;
+  let maxFailed = Infinity;
+  let suffixRuns = null;
+
+  function _ensureSuffix() {
+    if (suffixRuns !== null) return;
+    const posToSuffixMax = new Map();
+    const runs = [];
+    for (let i = 0; i < src.length; i++) {
+      if (src[i] === "`") {
+        const start = i;
+        while (i < src.length && src[i] === "`") i++;
+        runs.push([start, i - start]);
+        i--;
+      }
+    }
+    let maxAfter = 0;
+    for (let r = runs.length - 1; r >= 0; r--) {
+      posToSuffixMax.set(runs[r][0], maxAfter);
+      if (runs[r][1] > maxAfter) maxAfter = runs[r][1];
+    }
+    suffixRuns = posToSuffixMax;
+  }
+
+  return function findTickClose(openIdx, ticks) {
+    if (ticks >= maxFailed) return -1;
+    if (suffixRuns !== null) {
+      const avail = suffixRuns.get(openIdx) ?? 0;
+      if (avail < ticks) return -1;
+    }
+    const end = src.indexOf("`".repeat(ticks), openIdx + ticks);
+    if (end !== -1) return end;
+    if (ticks < maxFailed) maxFailed = ticks;
+    misses++;
+    if (misses >= 2) _ensureSuffix();
+    return -1;
+  };
+}
+
+function _buildBracketMap(src, findTickClose) {
+  const map = new Int32Array(src.length).fill(-1);
+  const stack = [];
+  for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     if (ch === "\\" && i + 1 < src.length) { i++; continue; }
     if (ch === "`") {
       let ticks = 1;
       while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
-      const end = src.indexOf("`".repeat(ticks), i + ticks);
+      const end = findTickClose(i, ticks);
       if (end !== -1) { i = end + ticks - 1; continue; }
+      i += ticks - 1;
+      continue;
     }
-    if (ch === "[") depth++;
-    else if (ch === "]") {
-      depth--;
-      if (depth === 0) return i;
+    if (ch === "[") stack.push(i);
+    else if (ch === "]" && stack.length > 0) {
+      map[stack.pop()] = i;
     }
   }
-  return -1;
+  return map;
 }
 
-function _findClosingParen(src, openIdx) {
-  let depth = 0;
-  for (let i = openIdx; i < src.length; i++) {
+function _isSpace(ch) {
+  const c = ch.charCodeAt(0);
+  if (c <= 32) return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  return c > 127 && /\s/u.test(ch);
+}
+
+function _buildParenIndex(src) {
+  const n = src.length;
+  const match = new Int32Array(n).fill(-1);
+  const ws = new Int32Array(n).fill(-1);
+  const nextClose = new Int32Array(n);
+  const stack = [];
+  for (let i = 0; i < n; i++) {
+    const ch = src[i];
+    if (ch === "\\" && i + 1 < n) { i++; continue; }
+    if (ch === "(") {
+      stack.push(i);
+    } else if (ch === ")") {
+      if (stack.length > 0) {
+        match[stack.pop()] = i;
+      }
+    } else if (stack.length > 0 && _isSpace(ch)) {
+      const top = stack[stack.length - 1];
+      if (ws[top] === -1) ws[top] = i;
+    }
+  }
+  let lastClose = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    if (src[i] === ")") lastClose = i;
+    nextClose[i] = lastClose;
+  }
+  return { match, ws, nextClose };
+}
+
+function _hasHttpUrlPrefix(src, openParenIdx) {
+  let p = openParenIdx + 1;
+  while (p < src.length && (src[p] === " " || src[p] === "\t")) p++;
+  if (p < src.length && src[p] === "<") p++;
+  const head = src.slice(p, p + 8).toLowerCase();
+  return head.startsWith("https://") || head.startsWith("http://");
+}
+
+function _findDelimClose(src, start, delim, boundary, findTickClose) {
+  const len = delim.length;
+  const first = delim[0];
+  for (let i = start; i <= src.length - len; i++) {
     const ch = src[i];
     if (ch === "\\" && i + 1 < src.length) { i++; continue; }
-    if (ch === "(") depth++;
-    else if (ch === ")") {
-      depth--;
-      if (depth === 0) return i;
-    } else if (/\s/u.test(ch) && depth === 1) {
-      // Optional title after whitespace inside [label](url "title")
-      const close = src.indexOf(")", i);
-      return close;
-    }
-  }
-  return -1;
-}
-
-function _findDelimClose(src, start, delim, boundary) {
-  const len = delim.length;
-  for (let i = start; i <= src.length - len; i++) {
-    if (src[i] === "\\" && i + 1 < src.length) { i++; continue; }
-    if (src[i] === "`") {
+    if (ch === "`") {
       let ticks = 1;
       while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
-      const end = src.indexOf("`".repeat(ticks), i + ticks);
+      const end = findTickClose(i, ticks);
       if (end !== -1) { i = end + ticks - 1; continue; }
+      i += ticks - 1;
+      continue;
     }
-    if (src.startsWith(delim, i)) {
+    if (ch === first && src.startsWith(delim, i)) {
       const prev = i > 0 ? src[i - 1] : "";
       const next = i + len < src.length ? src[i + len] : "";
-      if (prev && /\s/u.test(prev)) continue;
+      if (prev && _isSpace(prev)) continue;
       if (boundary && next && _MD_WORD.test(next)) continue;
       // Avoid splitting "***" prematurely when looking for "*"
       if (delim === "*" && (next === "*" || prev === "*")) continue;
@@ -1325,6 +1396,28 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
     parent.append(document.createTextNode(src));
     return;
   }
+  const findTickClose = _createBacktickIndex(src);
+  const failedDelim = new Set();
+  let bracketMap = null;
+  let parenIndex = null;
+  let urlBreakEnd = -1;
+  let urlNonPunctEnd = -1;
+  let urlTokenStart = -1;
+
+  const findClose = (start, delim, boundary) => {
+    const key = boundary ? `${delim}:1` : `${delim}:0`;
+    if (failedDelim.has(key)) return -1;
+    const pos = _findDelimClose(src, start, delim, boundary, findTickClose);
+    if (pos === -1) failedDelim.add(key);
+    return pos;
+  };
+  const findClosingParen = openIdx => {
+    if (parenIndex === null) parenIndex = _buildParenIndex(src);
+    const spaceAt = parenIndex.ws[openIdx];
+    if (spaceAt !== -1) return parenIndex.nextClose[spaceAt];
+    return parenIndex.match[openIdx];
+  };
+
   let buf = "";
   const flush = () => {
     if (buf) {
@@ -1345,8 +1438,7 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
     if (ch === "`") {
       let ticks = 1;
       while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
-      const marker = "`".repeat(ticks);
-      const end = src.indexOf(marker, i + ticks);
+      const end = findTickClose(i, ticks);
       if (end !== -1) {
         flush();
         let raw = src.slice(i + ticks, end);
@@ -1360,18 +1452,27 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         i = end + ticks;
         continue;
       }
+      buf += src.slice(i, i + ticks);
+      i += ticks;
+      continue;
     }
     // 3. Markdown link [label](url)
     if (ch === "[" && !inLink) {
-      const closeBracket = _findMatchingBracket(src, i);
-      if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
-        const closeParen = _findClosingParen(src, closeBracket + 1);
+      if (bracketMap === null) bracketMap = _buildBracketMap(src, findTickClose);
+      const closeBracket = bracketMap[i];
+      if (closeBracket !== -1 && src[closeBracket + 1] === "(" && _hasHttpUrlPrefix(src, closeBracket + 1)) {
+        const closeParen = findClosingParen(closeBracket + 1);
         if (closeParen !== -1) {
-          const label = src.slice(i + 1, closeBracket);
-          const rawTarget = src.slice(closeBracket + 2, closeParen).trim();
-          const urlPart = rawTarget.split(/\s+/u, 1)[0].replace(/^<|>$/gu, "");
-          const safe = _safeHttpUrl(urlPart);
+          let uStart = closeBracket + 2;
+          while (uStart < closeParen && _isSpace(src[uStart])) uStart++;
+          let uEnd = uStart;
+          const uLimit = Math.min(closeParen, uStart + 2056);
+          while (uEnd < uLimit && !_isSpace(src[uEnd])) uEnd++;
+          const safe = (uEnd === closeParen || _isSpace(src[uEnd]))
+            ? _safeHttpUrl(src.slice(uStart, uEnd).replace(/^<|>$/gu, ""))
+            : null;
           if (safe) {
+            const label = src.slice(i + 1, closeBracket);
             flush();
             const a = document.createElement("a");
             a.className = "studio-md-link";
@@ -1387,33 +1488,49 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       }
     }
     // 4. Bare http(s) autolink
-    if (!inLink && (src.startsWith("https://", i) || src.startsWith("http://", i)) &&
+    if (ch === "h" && !inLink && (src.startsWith("https://", i) || src.startsWith("http://", i)) &&
         (i === 0 || _MD_PUNCT.test(src[i - 1]))) {
-      let j = i;
-      while (j < src.length && !/[\s<>"'`]/u.test(src[j])) j++;
-      let candidate = src.slice(i, j);
-      while (/[.,;:!?]$/u.test(candidate)) candidate = candidate.slice(0, -1);
-      while (candidate.endsWith(")") &&
-             (candidate.match(/\(/gu)?.length ?? 0) < (candidate.match(/\)/gu)?.length ?? 0)) {
-        candidate = candidate.slice(0, -1);
+      if (i >= urlBreakEnd) {
+        urlTokenStart = i;
+        let j = i;
+        while (j < src.length && !/[\s<>"'`]/u.test(src[j])) j++;
+        urlBreakEnd = j;
+        let k = j;
+        while (k > i && /[.,;:!?]/u.test(src[k - 1])) k--;
+        urlNonPunctEnd = k;
       }
-      const safe = _safeHttpUrl(candidate);
-      if (safe) {
-        flush();
-        const a = document.createElement("a");
-        a.className = "studio-md-link";
-        a.href = safe;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer nofollow";
-        a.textContent = candidate;
-        parent.append(a);
-        i += candidate.length;
-        continue;
+      let endCand = urlNonPunctEnd;
+      if (endCand > i && src[endCand - 1] === ")" && (i === urlTokenStart || endCand - i <= 2100)) {
+        let opens = 0, closes = 0;
+        for (let k = i; k < endCand; k++) {
+          if (src[k] === "(") opens++;
+          else if (src[k] === ")") closes++;
+        }
+        while (endCand > i && src[endCand - 1] === ")" && closes > opens) {
+          endCand--;
+          closes--;
+        }
+      }
+      if (endCand > i && endCand - i <= 2048) {
+        const candidate = src.slice(i, endCand);
+        const safe = _safeHttpUrl(candidate);
+        if (safe) {
+          flush();
+          const a = document.createElement("a");
+          a.className = "studio-md-link";
+          a.href = safe;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer nofollow";
+          a.textContent = candidate;
+          parent.append(a);
+          i += candidate.length;
+          continue;
+        }
       }
     }
     // 5. Bold + Italic (***text***)
-    if (src.startsWith("***", i) && i + 3 < src.length && !/\s/u.test(src[i + 3])) {
-      const end = _findDelimClose(src, i + 3, "***", false);
+    if (ch === "*" && src.startsWith("***", i) && i + 3 < src.length && !_isSpace(src[i + 3])) {
+      const end = findClose(i + 3, "***", false);
       if (end > i + 3) {
         flush();
         const strong = document.createElement("strong");
@@ -1426,8 +1543,8 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       }
     }
     // 6. Bold (**text** or boundary-guarded __text__)
-    if (src.startsWith("**", i) && i + 2 < src.length && !/\s/u.test(src[i + 2])) {
-      const end = _findDelimClose(src, i + 2, "**", false);
+    if (ch === "*" && src.startsWith("**", i) && i + 2 < src.length && !_isSpace(src[i + 2])) {
+      const end = findClose(i + 2, "**", false);
       if (end > i + 2) {
         flush();
         const strong = document.createElement("strong");
@@ -1437,9 +1554,9 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         continue;
       }
     }
-    if (src.startsWith("__", i) && i + 2 < src.length && !/\s/u.test(src[i + 2]) &&
+    if (ch === "_" && src.startsWith("__", i) && i + 2 < src.length && !_isSpace(src[i + 2]) &&
         (i === 0 || !_MD_WORD.test(src[i - 1]))) {
-      const end = _findDelimClose(src, i + 2, "__", true);
+      const end = findClose(i + 2, "__", true);
       if (end > i + 2) {
         flush();
         const strong = document.createElement("strong");
@@ -1450,8 +1567,8 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       }
     }
     // 7. Strikethrough (~~text~~)
-    if (src.startsWith("~~", i) && i + 2 < src.length && !/\s/u.test(src[i + 2])) {
-      const end = _findDelimClose(src, i + 2, "~~", false);
+    if (ch === "~" && src.startsWith("~~", i) && i + 2 < src.length && !_isSpace(src[i + 2])) {
+      const end = findClose(i + 2, "~~", false);
       if (end > i + 2) {
         flush();
         const del = document.createElement("del");
@@ -1462,8 +1579,8 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       }
     }
     // 8. Italic (*text* or boundary-guarded _text_)
-    if (ch === "*" && src[i + 1] !== "*" && i + 1 < src.length && !/\s/u.test(src[i + 1])) {
-      const end = _findDelimClose(src, i + 1, "*", false);
+    if (ch === "*" && src[i + 1] !== "*" && i + 1 < src.length && !_isSpace(src[i + 1])) {
+      const end = findClose(i + 1, "*", false);
       if (end > i + 1) {
         flush();
         const em = document.createElement("em");
@@ -1473,9 +1590,9 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         continue;
       }
     }
-    if (ch === "_" && src[i + 1] !== "_" && i + 1 < src.length && !/\s/u.test(src[i + 1]) &&
+    if (ch === "_" && src[i + 1] !== "_" && i + 1 < src.length && !_isSpace(src[i + 1]) &&
         (i === 0 || !_MD_WORD.test(src[i - 1]))) {
-      const end = _findDelimClose(src, i + 1, "_", true);
+      const end = findClose(i + 1, "_", true);
       if (end > i + 1) {
         flush();
         const em = document.createElement("em");
@@ -1518,7 +1635,44 @@ function _splitTableRow(line) {
 }
 
 function _isTableDelim(line) {
-  return /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/u.test(line) && line.includes("|");
+  if (!line.includes("|")) return false;
+  let lo = 0;
+  let hi = line.length;
+  while (lo < hi && _isSpace(line[lo])) lo++;
+  while (hi > lo && _isSpace(line[hi - 1])) hi--;
+  if (lo < hi && line[lo] === "|") lo++;
+  if (hi > lo && line[hi - 1] === "|") hi--;
+  if (lo >= hi) return false;
+  let pos = lo;
+  let count = 0;
+  while (pos <= hi) {
+    let sep = line.indexOf("|", pos);
+    if (sep === -1 || sep > hi) sep = hi;
+    let cLo = pos;
+    let cHi = sep;
+    while (cLo < cHi && _isSpace(line[cLo])) cLo++;
+    while (cHi > cLo && _isSpace(line[cHi - 1])) cHi--;
+    if (cLo < cHi && line[cLo] === ":") cLo++;
+    if (cHi > cLo && line[cHi - 1] === ":") cHi--;
+    if (cHi - cLo < 3) return false;
+    for (let k = cLo; k < cHi; k++) {
+      if (line[k] !== "-") return false;
+    }
+    count++;
+    pos = sep + 1;
+  }
+  return count > 0;
+}
+
+function _stripAtxHeading(raw) {
+  let end = raw.length;
+  while (end > 0 && _isSpace(raw[end - 1])) end--;
+  let hashStart = end;
+  while (hashStart > 0 && raw[hashStart - 1] === "#") hashStart--;
+  if (hashStart < end && (hashStart === 0 || _isSpace(raw[hashStart - 1]))) {
+    return raw.slice(0, hashStart).trim();
+  }
+  return raw.slice(0, end).trim();
 }
 
 function _isHr(line) {
@@ -1528,7 +1682,29 @@ function _isHr(line) {
 }
 
 function _matchFence(line) {
-  return /^\s{0,3}(`{3,}|~{3,})([^`]*)$/u.exec(line);
+  let i = 0;
+  const n = line.length;
+  while (i < n && i < 3 && _isSpace(line[i])) i++;
+  if (i >= n) return null;
+  const ch = line[i];
+  if (ch !== "`" && ch !== "~") return null;
+  let j = i;
+  while (j < n && line[j] === ch) j++;
+  if (j - i < 3) return null;
+  const rest = line.slice(j);
+  if (rest.includes("`")) return null;
+  return [line, line.slice(i, j), rest];
+}
+
+function _isClosingFence(line, ch, minLen) {
+  let i = 0;
+  const n = line.length;
+  while (i < n && i < 3 && _isSpace(line[i])) i++;
+  let j = i;
+  while (j < n && line[j] === ch) j++;
+  if (j - i < minLen) return false;
+  while (j < n && _isSpace(line[j])) j++;
+  return j === n;
 }
 
 function _matchHeading(line) {
@@ -1539,12 +1715,30 @@ function _matchListItem(line) {
   return /^(\s*)(?:([-*+])|(\d{1,6})[.)])\s+(.*)$/u.exec(line);
 }
 
+const _MD_MAX_TABLE_COLS = 64;
+const _MD_MAX_TABLE_CELLS = 16384;
+
+function _matchTableHeader(lines, idx) {
+  if (idx + 1 >= lines.length || !lines[idx].includes("|") || !_isTableDelim(lines[idx + 1])) {
+    return null;
+  }
+  const headers = _splitTableRow(lines[idx]);
+  if (!headers.length || headers.length > _MD_MAX_TABLE_COLS) return null;
+  const aligns = _splitTableRow(lines[idx + 1]).map(c => {
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  });
+  if (aligns.length !== headers.length) return null;
+  return { headers, aligns };
+}
+
 function _isBlockStarter(lines, idx) {
   const line = lines[idx];
   if (!line.trim()) return true;
   if (_matchFence(line) || _matchHeading(line) || _isHr(line) || /^\s{0,3}>/u.test(line)) return true;
   if (_matchListItem(line)) return true;
-  if (idx + 1 < lines.length && line.includes("|") && _isTableDelim(lines[idx + 1])) return true;
+  if (_matchTableHeader(lines, idx)) return true;
   return false;
 }
 
@@ -1568,8 +1762,9 @@ function _renderBlocks(document, parent, lines, depth = 0) {
       const lang = fence[2].trim().split(/\s+/u, 1)[0];
       const codeLines = [];
       i++;
-      const closeRe = new RegExp(`^\\s{0,3}${marker[0]}{${marker.length},}\\s*$`, "u");
-      while (i < lines.length && !closeRe.test(lines[i])) {
+      const closeCh = marker[0];
+      const closeLen = marker.length;
+      while (i < lines.length && !_isClosingFence(lines[i], closeCh, closeLen)) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -1602,7 +1797,7 @@ function _renderBlocks(document, parent, lines, depth = 0) {
       const tag = `h${Math.min(6, level + 2)}`;
       const h = document.createElement(tag);
       h.className = `studio-md-h studio-md-h${level}`;
-      const text = heading[2].replace(/\s+#+\s*$/u, "").trim();
+      const text = _stripAtxHeading(heading[2]);
       _appendInline(document, h, text);
       parent.append(h);
       i++;
@@ -1632,19 +1827,29 @@ function _renderBlocks(document, parent, lines, depth = 0) {
       continue;
     }
 
-    // 5. GFM Pipe Table
-    if (i + 1 < lines.length && line.includes("|") && _isTableDelim(lines[i + 1])) {
-      const headers = _splitTableRow(line);
-      const aligns = _splitTableRow(lines[i + 1]).map(c => {
-        if (c.startsWith(":") && c.endsWith(":")) return "center";
-        if (c.endsWith(":")) return "right";
-        return "left";
-      });
+    // 5. GFM Pipe Table (bounded columns and total cells to prevent DOM-explosion DoS)
+    const tableHeader = _matchTableHeader(lines, i);
+    if (tableHeader) {
+      const { headers, aligns } = tableHeader;
+      const startIdx = i;
       i += 2;
+      const maxRows = Math.floor(_MD_MAX_TABLE_CELLS / headers.length);
       const rows = [];
+      let overflowed = false;
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        rows.push(_splitTableRow(lines[i]));
+        if (rows.length >= maxRows) {
+          overflowed = true;
+        } else {
+          rows.push(_splitTableRow(lines[i]));
+        }
         i++;
+      }
+      if (overflowed) {
+        const p = document.createElement("p");
+        p.className = "studio-md-p";
+        p.textContent = lines.slice(startIdx, i).join("\n");
+        parent.append(p);
+        continue;
       }
       const wrap = document.createElement("div");
       wrap.className = "studio-md-table-wrap";
@@ -1699,19 +1904,19 @@ function _renderBlocks(document, parent, lines, depth = 0) {
           if (openFence) {
             subLines.push(next);
             const stripped = next.slice(Math.min(next.length, baseIndent));
-            if (openFence.test(stripped)) openFence = null;
+            if (_isClosingFence(stripped, openFence[0], openFence[1])) openFence = null;
             i++;
             continue;
           }
           if (!next.trim()) {
-            // Keep blank line only if followed by indented continuation/sub-block
+            // Keep blank lines only if followed by indented continuation/sub-block
             let k = i + 1;
             while (k < lines.length && !lines[k].trim()) k++;
             if (k < lines.length) {
               const indentK = /^(\s*)/u.exec(lines[k])[1].length;
               if (indentK > baseIndent) {
                 subLines.push("");
-                i++;
+                i = k;
                 continue;
               }
             }
@@ -1724,7 +1929,7 @@ function _renderBlocks(document, parent, lines, depth = 0) {
           const stripped = next.slice(Math.min(next.length, baseIndent + 2));
           const subFence = _matchFence(stripped);
           if (subFence) {
-            openFence = new RegExp(`^\\s{0,3}${subFence[1][0]}{${subFence[1].length},}\\s*$`, "u");
+            openFence = [subFence[1][0], subFence[1].length];
           }
           subLines.push(next);
           i++;

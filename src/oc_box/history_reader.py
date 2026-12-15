@@ -125,6 +125,13 @@ class Refusal(ValueError):
         super().__init__(f"History reader refused ({self.category}).")
 
 
+def _json(raw, cat):
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        raise Refusal(cat) from None
+
+
 def _boxed(box, category):
     refusal = Refusal(category)
     error = box.BoxError(str(refusal))
@@ -1900,40 +1907,48 @@ def _check_database(
         raise Refusal("database-missing") from None
     except OSError:
         raise Refusal("database-unsafe") from None
+    uid = os.getuid()
     if (
         not stat.S_ISREG(before.st_mode)
-        or before.st_uid != os.getuid()
+        or before.st_uid != uid
         or before.st_nlink != 1
         or before.st_mode & 0o022
     ):
         raise Refusal("database-unsafe")
-    if startup_projects is not None:
-        if (
-            not path.is_absolute()
-            or os.path.normpath(os.fspath(path)) != os.fspath(path)
-            or stat.S_IMODE(before.st_mode) != 0o600
-        ):
-            raise Refusal("database-unsafe")
-        with _native_directory(path.parent, deadline, "database-unsafe") as parent:
+    sp = startup_projects is not None
+    if sp and (
+        not path.is_absolute()
+        or os.path.normpath(os.fspath(path)) != os.fspath(path)
+        or stat.S_IMODE(before.st_mode) != 0o600
+    ):
+        raise Refusal("database-unsafe")
+    try:
+        with _native_directory(
+            path.absolute().parent, deadline, "database-unsafe"
+        ) as parent:
             if parent is None:
                 raise Refusal("database-unsafe")
-            for suffix in ("-wal", "-shm", "-journal"):
+            for sfx in ("-wal", "-shm", "-journal"):
                 try:
                     info = os.stat(
-                        path.name + suffix, dir_fd=parent, follow_symlinks=False
+                        path.name + sfx, dir_fd=parent, follow_symlinks=False
                     )
                 except FileNotFoundError:
                     continue
                 if (
-                    suffix == "-journal"
-                    or not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != uid
                     or info.st_nlink != 1
-                    or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_mode & 0o022
+                    or (
+                        sp
+                        and (sfx == "-journal" or stat.S_IMODE(info.st_mode) != 0o600)
+                    )
                 ):
                     raise Refusal("database-unsafe")
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            descriptor = os.open(
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
         with contextlib.ExitStack() as stack:
             stack.callback(os.close, descriptor)
             opened = os.fstat(descriptor)
@@ -1951,12 +1966,13 @@ def _check_database(
                     )
                 )
             )
-            if strict:
-                connection.set_progress_handler(
-                    lambda: int(time.monotonic() >= deadline), 1000
-                )
-            connection.execute("PRAGMA trusted_schema=OFF")
-            connection.execute("PRAGMA query_only=ON")
+            connection.set_progress_handler(
+                lambda: int(time.monotonic() >= deadline), 1000
+            )
+            for p, v in (("trusted_schema=OFF", (0,)), ("query_only=ON", (1,))):
+                connection.execute("PRAGMA " + p)
+                if connection.execute("PRAGMA " + p.split("=")[0]).fetchone() != v:
+                    raise Refusal("database-unsafe")
             connection.execute("BEGIN")
             scheduler = _check_scheduler(connection, profile)
             if version == "2.3.0" and scheduler == "automation":
@@ -2023,7 +2039,7 @@ def _check_database(
     except (OSError, sqlite3.Error, ValueError) as error:
         if isinstance(error, Refusal):
             raise
-        if strict and time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             raise Refusal("deadline") from None
         raise Refusal("database-invalid") from None
 
@@ -2361,7 +2377,7 @@ def _remote(argv):
         payload = sys.stdin.buffer.readline(MAX_PAYLOAD + 1)
         if len(payload) > MAX_PAYLOAD or not payload.endswith(b"\n"):
             raise Refusal("startup-payload")
-        settings = json.loads(payload)
+        settings = _json(payload, "startup-payload")
         if (
             not isinstance(settings, dict)
             or snapshot_profile(settings.get("version")) is None
@@ -2406,8 +2422,6 @@ def _remote(argv):
         if password is not None:
             os.environ["OPENCODE_PASSWORD"] = password
         if action == "command":
-            # A normal command has no scope marker; the audited route does
-            # not run an unaudited executable for its native idle probes.
             if audited_digest is not None:
                 arguments = arguments[1:]
                 if arguments[:1] == ["/opt/oc-box/runtime/bin/opencode"]:
@@ -2417,8 +2431,11 @@ def _remote(argv):
                         return subprocess.call(
                             [command(), *arguments[1:]], env=os.environ
                         )
-                if arguments[:1] == ["python3"]:
-                    arguments[0] = "/usr/bin/python3"
+            if arguments[:1] == ["python3"]:
+                j = 1
+                while j < len(arguments) and arguments[j] in ("-I", "-S", "-B"):
+                    j += 1
+                arguments = ["/usr/bin/python3", "-I", "-S", "-B", *arguments[j:]]
             return subprocess.call(arguments, env=os.environ)
         if snapshot_profile(settings.get("version")) is None:
             raise Refusal("unsupported-version")
@@ -2642,7 +2659,7 @@ class _Exports:
         # Admission covers each bounded write, not the subsequent history read.
         with self.box.history_recovery.admit():
             self.write(payload, min(deadline, time.monotonic() + 5))
-        if json.loads(self.read(4096, deadline, line=True)) != {
+        if _json(self.read(4096, deadline, line=True), "history-response") != {
             "protocol": bridge.HISTORY_WORKER_PROTOCOL
         }:
             raise self.fail("history-response")
@@ -2682,7 +2699,7 @@ class _Exports:
             deadline = self.deadline(bridge.HISTORY_WORKER_ACTION_TIMEOUT)
             with self.box.history_recovery.admit():
                 self.write(payload, min(deadline, time.monotonic() + 5))
-            response = json.loads(self.read(4096, deadline, line=True))
+            response = _json(self.read(4096, deadline, line=True), "history-response")
             if (
                 not isinstance(response, dict)
                 or type(response.get("id")) is not int
@@ -2698,7 +2715,9 @@ class _Exports:
             if (
                 set(response) != {"id", "size"}
                 or type(response["size"]) is not int
-                or not 0 < response["size"] <= bridge.HISTORY_WORKER_PAYLOAD
+                or not 0
+                < response["size"]
+                <= bridge.history_worker_payload_limit(action)
             ):
                 raise self.fail("history-response")
             value = self.read(response["size"], deadline).decode("utf-8")
@@ -2714,7 +2733,7 @@ class _Exports:
         ):
             self.failed = True
             raise
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             raise self.fail("history-response") from None
 
     def close(self):
@@ -2961,7 +2980,7 @@ class Reader:
             # Read the exec-injected token before resetting the environment,
             # with Python's environment/site hooks disabled, then pass it in memory.
             bootstrap = "import os,sys; p=os.environ['OPENCODE_PASSWORD']; e={'PATH':sys.argv[1],'LANG':'C.UTF-8','OPENCODE_PASSWORD':p}; os.execvpe(sys.argv[2],sys.argv[2:],e)"
-            prefix = ["/usr/bin/python3", "-I", "-S", "-c", bootstrap, PATH]
+            prefix = ["/usr/bin/python3", "-I", "-S", "-B", "-c", bootstrap, PATH]
         else:
             prefix = clean
         command.extend([self.data["container"], *prefix, *arguments])
@@ -2969,9 +2988,10 @@ class Reader:
 
     def _helper_command(self, action, arguments):
         command = [
-            "python3",
+            "/usr/bin/python3",
             "-I",
             "-S",
+            "-B",
             "-c",
             (self.box.PACKAGE / "history_reader.py").read_text(),
             action,
@@ -2987,7 +3007,6 @@ class Reader:
                 raise Refusal("runtime-executable-unverified")
             # Ordinary npm may install a symlink without the guarded layout;
             # the remote lease hashes and executes the descriptor it opened.
-            command[0] = "/usr/bin/python3"
             if action == "command":
                 command.insert(len(command) - len(arguments), audited[3])
         elif self._runtime_digest is not None:
@@ -3153,7 +3172,9 @@ class Reader:
             line, trailing = output.split(b"\n", 1)
             if trailing.strip():
                 raise Refusal("startup-response")
-            endpoint = workspace_service.validate_endpoint(json.loads(line))
+            endpoint = workspace_service.validate_endpoint(
+                _json(line, "startup-response")
+            )
             self.connection = {
                 "url": endpoint["url"],
                 "password": endpoint["password"],
@@ -3210,7 +3231,7 @@ class Reader:
                 timeout=_budget(self.remaining, 15),
             )
             _budget(self.remaining, 15)
-            response = json.loads(result.stdout)
+            response = _json(result.stdout, "active-query")
             if not isinstance(response, dict) or not isinstance(
                 response.get("data"), dict
             ):

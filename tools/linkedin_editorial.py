@@ -8,8 +8,8 @@ import re
 import sys
 import unicodedata
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 BUFFER = "https://api.buffer.com"
@@ -61,7 +61,9 @@ def request(url, *, data=None, token=None, limit=1_000_000, github=False):
         url, headers=headers, data=encoded(data) if data is not None else None
     )
     try:
-        with build_opener(NoRedirect()).open(req, timeout=30) as reply:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(
+            req, timeout=30
+        ) as reply:
             length = reply.headers.get("Content-Length")
             require(
                 not length or (length.isdecimal() and int(length) <= limit),
@@ -81,14 +83,24 @@ def public_url(value, allowed):
         parts = urlsplit(value)
     except ValueError:
         raise Refusal("invalid public URL") from None
+    raw_segments = parts.path.split("/")
+    decoded_segments = unquote(parts.path).replace("\\", "/").split("/")
     require(
         value.isascii()
         and all(32 < ord(c) < 127 and c != "\\" for c in value)
         and parts.scheme == "https"
         and parts.netloc in allowed
         and not parts.query
-        and not parts.fragment,
-        "use a direct HTTPS URL on an approved host, without credentials, port, query, or fragment",
+        and not parts.fragment
+        and "?" not in value
+        and "#" not in value
+        and "" not in raw_segments[1:-1]
+        and not any(seg in (".", "..") for seg in raw_segments)
+        and not any(seg in (".", "..") for seg in decoded_segments)
+        and all(
+            "/" not in unquote(seg) and "\\" not in unquote(seg) for seg in raw_segments
+        ),
+        "use a direct HTTPS URL on an approved host, without credentials, port, query, fragment, or dot path segments",
     )
     return parts
 

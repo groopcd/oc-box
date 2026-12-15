@@ -45,10 +45,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  channels:
+    if: >-
+      github.repository == 'groopcd/oc-box' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.action == 'channels' &&
+      github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: linkedin
+    permissions:
+      contents: read
+    steps:
+      - name: Validate read-only inputs
+        env:
+          ACTION: ${{ inputs.action }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python -I - <<'PY'
+          import os
+          action, tag = os.environ["ACTION"], os.environ["RELEASE_TAG"]
+          assert action == "channels" and not tag
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: refs/heads/master
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Discover profiles without posting
+        env:
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+        run: python -B tools/announce_release.py channels
+
   inspect:
     if: >-
       github.repository == 'groopcd/oc-box' &&
-      (inputs.action == 'channels' || inputs.action == 'preview')
+      inputs.action == 'preview'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -59,19 +94,17 @@ jobs:
           ACTION: ${{ inputs.action }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          python - <<'PY'
+          python -I - <<'PY'
           import os, re
           action, tag = os.environ["ACTION"], os.environ["RELEASE_TAG"]
-          assert action in {"channels", "preview"}
-          assert (not tag) if action == "channels" else re.fullmatch(r"v\d+\.\d+\.\d+(?:\.dev0)?", tag)
+          assert action == "preview" and re.fullmatch(r"v\d+\.\d+\.\d+(?:\.dev0)?", tag)
           PY
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ inputs.action == 'preview' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+          ref: refs/tags/${{ inputs.release_tag }}
       - name: Refuse marked Studio releases
-        if: inputs.action == 'preview'
         run: |
           policy=$(git ls-tree HEAD -- .github/studio-release-policy)
           test -z "$policy"
@@ -79,17 +112,10 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install isolated card renderer
-        if: inputs.action == 'preview'
         run: |
           python -m venv "$RUNNER_TEMP/linkedin-tools"
           "$RUNNER_TEMP/linkedin-tools/bin/python" -m pip install 'Pillow>=13,<14'
-      - name: Discover profiles without posting
-        if: inputs.action == 'channels'
-        env:
-          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
-        run: python -B tools/announce_release.py channels
       - name: Generate preview without posting
-        if: inputs.action == 'preview'
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           ANNOUNCEMENT_GITHUB_TOKEN: ${{ github.token }}
@@ -97,7 +123,6 @@ jobs:
           "$RUNNER_TEMP/linkedin-tools/bin/python" -B tools/announce_release.py preview
           --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/linkedin-preview"
       - name: Save preview for review
-        if: inputs.action == 'preview'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linkedin-preview
