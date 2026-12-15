@@ -498,6 +498,7 @@ body:has(.oc-landing) .content-panel {
 }
 
 .oc-card {
+  margin-top: 0 !important;
   border-radius: 14px;
   border: 1px solid var(--oc-border);
   background: var(--oc-panel);
@@ -559,6 +560,7 @@ body:has(.oc-landing) .content-panel {
 }
 
 .oc-trust-card {
+  margin-top: 0 !important;
   border-radius: 14px;
   border: 1px solid var(--oc-border);
   background: var(--oc-panel);
@@ -576,6 +578,109 @@ body:has(.oc-landing) .content-panel {
   color: var(--oc-muted);
   font-size: 0.92rem;
   line-height: 1.6;
+}
+
+/* About, License & Contact section */
+.oc-about-section {
+  padding-top: 2.25rem;
+  border-top: 1px solid var(--oc-border);
+}
+
+.oc-about-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+@media (max-width: 920px) {
+  .oc-about-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.oc-about-card {
+  margin-top: 0 !important;
+  border-radius: 14px;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-panel);
+  padding: 1.3rem 1.4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.oc-about-card h3 {
+  margin: 0 !important;
+  font-size: 1.05rem;
+  color: var(--oc-text);
+}
+
+.oc-about-dl {
+  margin: 0 !important;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  gap: 0.45rem 0.85rem;
+  font-size: 0.88rem;
+}
+
+.oc-about-dl dt,
+.oc-about-dl dd {
+  margin: 0 !important;
+}
+
+.oc-about-dl dt {
+  color: var(--oc-muted);
+  font-weight: 600;
+}
+
+.oc-about-dl dd {
+  color: var(--oc-text);
+  overflow-wrap: anywhere;
+}
+
+.oc-about-copy {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--oc-muted);
+}
+
+.oc-about-links {
+  margin: 0;
+  padding-left: 1.15rem;
+  font-size: 0.9rem;
+  line-height: 1.7;
+  color: var(--oc-muted);
+}
+
+.oc-about-note {
+  margin: auto 0 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--oc-border);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--oc-muted);
+}
+
+.oc-about-footer {
+  margin-top: 1.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.86rem;
+  color: var(--oc-muted);
+}
+
+.oc-about-footer a {
+  color: var(--oc-accent);
+  text-decoration: none;
+}
+
+.oc-about-footer a:hover {
+  text-decoration: underline;
 }
 
 /* Lightbox dialog */
