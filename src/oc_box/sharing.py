@@ -530,7 +530,11 @@ def serve(process, export, *, ready=lambda: None, protocol=None):
             line, _, incoming = incoming.partition(b"\n")
             if len(line) > MAX_REQUEST:
                 raise ShareError("Oversized client MCP request.")
-            response = mcp.reply(json.loads(line))
+            try:
+                request = json.loads(line)
+            except RecursionError:
+                raise ShareError("Invalid client MCP request.") from None
+            response = mcp.reply(request)
             if response is not None:
                 outgoing.extend(
                     json.dumps(response, ensure_ascii=True).encode() + b"\n"
@@ -705,7 +709,14 @@ def cli(box, arguments):
         raise box.BoxError(
             "No verified ready private V2 workspace connection; check host workspace status before sharing."
         ) from None
-    except (OSError, ValueError, UnicodeError, EOFError, subprocess.SubprocessError):
+    except (
+        OSError,
+        ValueError,
+        UnicodeError,
+        EOFError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
         raise box.BoxError(
             "Temporary host sharing failed; private paths, content and native errors were not logged."
         ) from None

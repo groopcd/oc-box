@@ -33,20 +33,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  candidate:
+  candidate_resolve:
     if: github.repository == 'groopcd/oc-box'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # GitHub's REST API hides draft releases from tokens with only contents: read.
-    permissions:
-      contents: write
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
       route: ${{ steps.resolve.outputs.route }}
-      already_published: ${{ steps.publication_status.outputs.already_published }}
-      release_id: ${{ steps.publication_status.outputs.release_id }}
-      release_draft: ${{ steps.publication_status.outputs.release_draft }}
-      release_skip_linkedin: ${{ steps.publication_status.outputs.release_skip_linkedin }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -88,15 +81,42 @@ jobs:
           printf 'commit=%s\n' "$EVENT_SHA" >> "$GITHUB_OUTPUT"
           printf 'route=%s\n' "$route" >> "$GITHUB_OUTPUT"
           printf 'Candidate: `%s`\n' "$EVENT_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  publication_status:
+    needs: candidate_resolve
+    if: >-
+      github.repository == 'groopcd/oc-box' &&
+      (needs.candidate_resolve.outputs.route == 'legacy' ||
+       needs.candidate_resolve.outputs.route == 'studio')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # GitHub's REST API hides draft releases from tokens with only contents: read;
+    # preflight and hold runs never enter this job.
+    permissions:
+      contents: write
+    outputs:
+      already_published: ${{ steps.publication_status.outputs.already_published }}
+      release_id: ${{ steps.publication_status.outputs.release_id }}
+      release_draft: ${{ steps.publication_status.outputs.release_draft }}
+      release_skip_linkedin: ${{ steps.publication_status.outputs.release_skip_linkedin }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify pinned candidate commit
+        env:
+          CANDIDATE: ${{ needs.candidate_resolve.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
       - id: publication_status
         name: Verify any existing PyPI publication
-        if: steps.resolve.outputs.route == 'legacy' || steps.resolve.outputs.route == 'studio'
         env:
           EVENT: ${{ github.event_name }}
-          ROUTE: ${{ steps.resolve.outputs.route }}
+          ROUTE: ${{ needs.candidate_resolve.outputs.route }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
-          STUDIO_RELEASE_APPROVAL: ${{ steps.resolve.outputs.route == 'studio' && vars.STUDIO_RELEASE_APPROVAL || '' }}
+          STUDIO_RELEASE_APPROVAL: ${{ needs.candidate_resolve.outputs.route == 'studio' && vars.STUDIO_RELEASE_APPROVAL || '' }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
           if [[ "$EVENT" == release || "$ROUTE" == studio ]]; then
@@ -195,12 +215,41 @@ jobs:
               )
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.resolve.outputs.route == 'legacy' && steps.publication_status.outputs.release_draft == 'true' && steps.publication_status.outputs.already_published != 'true'
+        if: needs.candidate_resolve.outputs.route == 'legacy' && steps.publication_status.outputs.release_draft == 'true' && steps.publication_status.outputs.already_published != 'true'
         with:
           name: draft-release-metadata
           path: ${{ runner.temp }}/draft-release-meta/release.json
           if-no-files-found: error
           retention-days: 1
+
+  candidate:
+    needs: [candidate_resolve, publication_status]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == 'groopcd/oc-box' &&
+      needs.candidate_resolve.result == 'success' &&
+      (needs.publication_status.result == 'success' ||
+       (needs.publication_status.result == 'skipped' &&
+        (needs.candidate_resolve.outputs.route == 'preflight' ||
+         needs.candidate_resolve.outputs.route == 'hold')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      commit: ${{ needs.candidate_resolve.outputs.commit }}
+      route: ${{ needs.candidate_resolve.outputs.route }}
+      already_published: ${{ needs.publication_status.outputs.already_published }}
+      release_id: ${{ needs.publication_status.outputs.release_id }}
+      release_draft: ${{ needs.publication_status.outputs.release_draft }}
+      release_skip_linkedin: ${{ needs.publication_status.outputs.release_skip_linkedin }}
+    steps:
+      - name: Summarize candidate route
+        env:
+          CANDIDATE: ${{ needs.candidate_resolve.outputs.commit }}
+          ROUTE: ${{ needs.candidate_resolve.outputs.route }}
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          case "$ROUTE" in preflight|hold|legacy|studio) ;; *) exit 1 ;; esac
 
   source:
     needs: candidate
@@ -245,9 +294,10 @@ jobs:
           sudo apt-get -c "$apt_config" update
           sudo apt-get -c "$apt_config" install -y --no-install-recommends age
           python -m venv "$RUNNER_TEMP/oc-box-build"
-          python tools/release_python_deps.py > "$RUNNER_TEMP/release-requirements.txt"
-          "$RUNNER_TEMP/oc-box-build/bin/python" -m pip install --only-binary=:all: \
-            --upgrade -r "$RUNNER_TEMP/release-requirements.txt"
+          python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock
+          "$RUNNER_TEMP/oc-box-build/bin/python" -m pip install \
+            --require-hashes --only-binary=:all: --no-deps \
+            --upgrade -r tools/release-build-requirements.lock
       - name: Gate the resolved Python release dependencies
         env:
           CANDIDATE: ${{ needs.candidate.outputs.commit }}

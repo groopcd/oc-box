@@ -253,17 +253,23 @@ _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\Z")
 
 def _root(root):
     if root is None:
-        root = os.environ.get("OC_BOX_STATE_HOME")
-        if root is None:
-            root = (
-                Path(
-                    os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
-                )
-                / "oc-box"
-            )
+        env_root = os.environ.get("OC_BOX_STATE_HOME")
+        if env_root is not None:
+            candidate = Path(env_root)
+            if not env_root or candidate.anchor != "/" or ".." in candidate.parts:
+                raise ValueError("Invalid activity directory")
+            root = candidate
+        else:
+            raw_xdg = os.environ.get("XDG_STATE_HOME", "")
+            xdg = Path(raw_xdg) if raw_xdg else None
+            if xdg is None or xdg.anchor != "/" or ".." in xdg.parts:
+                base = Path.home() / ".local/state"
+            else:
+                base = xdg
+            root = base / "oc-box"
     # Do not resolve symlinks: every component is opened with O_NOFOLLOW below.
     path = Path(root).expanduser().absolute()
-    if ".." in path.parts:
+    if path.anchor != "/" or ".." in path.parts:
         raise ValueError("Invalid activity directory")
     return path
 

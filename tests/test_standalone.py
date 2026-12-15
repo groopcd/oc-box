@@ -891,8 +891,15 @@ class StandaloneFailClosedAndLifecycleTests(unittest.TestCase):
             ]
             self.assertEqual(len(install_cmds), 1, run_calls)
             self.assertEqual(
-                install_cmds[0][:5],
-                ["podman", "exec", "--workdir", "/", data["container"]],
+                install_cmds[0][:6],
+                [
+                    "podman",
+                    "--remote=false",
+                    "exec",
+                    "--workdir",
+                    "/",
+                    data["container"],
+                ],
             )
             self.assertIn("--ignore-scripts", box.runtime_safeguard._INSTALL_SOURCE)
             self.assertEqual(data["runtime_digest"], digest_a)

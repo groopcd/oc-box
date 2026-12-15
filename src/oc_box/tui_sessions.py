@@ -695,28 +695,48 @@ class FavoriteStore:
     def _locked(self, *, write=False):
         root_fd = lock_fd = None
         try:
-            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if write:
+                self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                root_fd = os.open(
+                    self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+            except FileNotFoundError:
+                if not write:
+                    yield None
+                    return
+                raise
             if not self._private(os.fstat(root_fd), directory=True):
                 _fail("unsafe-favorites-state")
-            lock_fd = os.open(
-                "favorites.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                0o600,
-                dir_fd=root_fd,
-            )
-            if not self._private(os.fstat(lock_fd)):
-                _fail("unsafe-favorites-state")
-            deadline = time.monotonic() + FAVORITES_LOCK_TIMEOUT
-            operation = fcntl.LOCK_EX if write else fcntl.LOCK_SH
-            while True:
+            if write:
+                lock_fd = os.open(
+                    "favorites.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    0o600,
+                    dir_fd=root_fd,
+                )
+            else:
                 try:
-                    fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        _fail("favorites-busy")
-                    time.sleep(0.005)
+                    lock_fd = os.open(
+                        "favorites.lock",
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=root_fd,
+                    )
+                except FileNotFoundError:
+                    lock_fd = None
+            if lock_fd is not None:
+                if not self._private(os.fstat(lock_fd)):
+                    _fail("unsafe-favorites-state")
+                deadline = time.monotonic() + FAVORITES_LOCK_TIMEOUT
+                operation = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            _fail("favorites-busy")
+                        time.sleep(0.005)
             yield root_fd
         except (OSError, ValueError, UnicodeError, RecursionError):
             _fail("favorites-state-failed")
@@ -766,6 +786,8 @@ class FavoriteStore:
 
     def list(self):
         with self._locked() as root_fd:
+            if root_fd is None:
+                return []
             return self._read(root_fd)
 
     def contains(self, origin, store, session_id):

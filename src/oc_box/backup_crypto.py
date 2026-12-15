@@ -96,6 +96,21 @@ def memory_file(content=b""):
         yield stream
 
 
+class _EnvelopeTarInfo(BoundedTarInfo):
+    """Outer .ocbox envelopes only contain fixed short ASCII component names."""
+
+    def _proc_pax(self, archive):
+        raise ValueError(
+            "Extended archive metadata is not accepted in backup envelopes"
+        )
+
+    def _proc_gnulong(self, archive):
+        raise ValueError("Extended archive names are not accepted in backup envelopes")
+
+    def _proc_sparse(self, archive):
+        raise ValueError("Sparse archive extensions are not accepted")
+
+
 def small(command, *, data=None, timeout=30, tty_errors=False, pass_fds=()):
     if tty_errors and secret_prompt.operation_active():
         raise BackupError(
@@ -106,11 +121,16 @@ def small(command, *, data=None, timeout=30, tty_errors=False, pass_fds=()):
     if tty_errors:
         try:
             terminal = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+            if not os.isatty(terminal):
+                raise OSError("not a controlling terminal")
             attributes = termios.tcgetattr(terminal)
-        except OSError:
+            termios.tcflush(terminal, termios.TCIFLUSH)
+        except OSError as exc:
             if terminal is not None:
                 os.close(terminal)
-            terminal = None
+            raise BackupError(
+                "Passphrase-encrypted backup requires a controlling host terminal; use --identity for unattended restores."
+            ) from exc
     try:
         return small_capture(
             command,
@@ -133,7 +153,11 @@ def small_capture(command, *, data=None, timeout=30, tty_errors=False, pass_fds=
         try:
             result = subprocess.run(
                 command,
-                input=data,
+                **(
+                    {"input": data}
+                    if data is not None
+                    else {"stdin": subprocess.DEVNULL}
+                ),
                 stdout=output,
                 stderr=None if tty_errors else errors,
                 env=environment(),
@@ -269,12 +293,81 @@ def encrypt_passphrase(private, output, minimum, *, protect=None):
         raise BackupError(str(exc)) from exc
     with memory_file(private) as source:
         _passphrase_tool(
-            ["age", "--encrypt", "--passphrase", "--output", str(output)],
+            [
+                "age",
+                "--encrypt",
+                "--passphrase",
+                "--output",
+                str(Path(output).absolute()),
+            ],
             phrase,
             source=source,
             prompts=(b"Enter passphrase", b"Confirm passphrase"),
             **({"protect": protect} if protect is not None else {}),
         )
+
+
+def _absolutize_command(command):
+    """Resolve relative executable/file path arguments before pinning cwd='/'."""
+    items = list(command)
+    if not items:
+        return []
+    cmd0 = os.fspath(items[0])
+    if os.sep in cmd0 and not os.path.isabs(cmd0):
+        cmd0 = str(Path(cmd0).absolute())
+    is_age = os.path.basename(cmd0) == "age"
+    resolved = [cmd0]
+    expect_path = False
+    expect_non_path = False
+    after_double_dash = False
+    path_flags = {"-o", "--output", "-i", "--identity", "-R", "--recipients-file"}
+    path_prefixes = ("--output=", "--identity=", "--recipients-file=")
+    non_path_flags = {"-r", "--recipient"}
+    for raw in items[1:]:
+        arg = os.fspath(raw)
+        if expect_path:
+            expect_path = False
+            resolved.append(
+                arg if arg == "-" or os.path.isabs(arg) else str(Path(arg).absolute())
+            )
+            continue
+        if expect_non_path:
+            expect_non_path = False
+            resolved.append(arg)
+            continue
+        if isinstance(raw, os.PathLike):
+            resolved.append(arg if os.path.isabs(arg) else str(Path(arg).absolute()))
+            continue
+        if not after_double_dash:
+            if arg == "--":
+                after_double_dash = True
+                resolved.append(arg)
+                continue
+            if arg in path_flags:
+                expect_path = True
+                resolved.append(arg)
+                continue
+            if is_age and arg in non_path_flags:
+                expect_non_path = True
+                resolved.append(arg)
+                continue
+            matched_prefix = next(
+                (prefix for prefix in path_prefixes if arg.startswith(prefix)), None
+            )
+            if matched_prefix is not None:
+                val = arg[len(matched_prefix) :]
+                if val and val != "-" and not os.path.isabs(val):
+                    val = str(Path(val).absolute())
+                resolved.append(matched_prefix + val)
+                continue
+            if arg.startswith("-"):
+                resolved.append(arg)
+                continue
+        if is_age and arg != "-" and not os.path.isabs(arg):
+            resolved.append(str(Path(arg).absolute()))
+        else:
+            resolved.append(arg)
+    return resolved
 
 
 def _passphrase_tool(
@@ -288,6 +381,7 @@ def _passphrase_tool(
     # age has no passphrase-fd option. Give it a private controlling PTY, with
     # echo disabled before exec, and answer its standard prompts there. Only
     # validated user input crosses this PTY; no secret enters argv/env or disk.
+    resolved_command = _absolutize_command(command)
     master, slave = pty.openpty()
     process = None
     try:
@@ -302,15 +396,18 @@ def _passphrase_tool(
             process = subprocess.Popen(
                 [
                     sys.executable,
+                    "-I",
+                    "-S",
                     "-B",
                     "-c",
                     child,
-                    *command,
+                    *resolved_command,
                 ],
                 stdin=source if source is not None else subprocess.DEVNULL,
                 stdout=output,
                 stderr=slave,
                 env=environment(),
+                cwd="/",
                 start_new_session=True,
             )
             os.close(slave)
@@ -476,7 +573,7 @@ def load_key(path, identities):
             memory = stack.enter_context(memory_file(prefix))
             descriptors.append(memory.fileno())
             command.extend(["--identity", f"/proc/self/fd/{memory.fileno()}"])
-        command.append(str(path))
+        command.append(str(Path(path).absolute()))
         if not identities and secret_prompt.operation_active():
             # Embedded mode still reads through the original controlling-TTY
             # editor. No new-password minimum applies to an existing archive.
@@ -526,7 +623,13 @@ def pipeline_error(processes, errors):
         code = process.poll()
         if code in (None, 0):
             continue
-        name = "producer" if index == 0 else "consumer"
+        name = (
+            "producer"
+            if index == 0
+            else "consumer"
+            if index == len(processes) - 1
+            else "filter"
+        )
         stream.seek(0, os.SEEK_END)
         size = stream.tell()
         stream.seek(max(0, size - 65536))
@@ -568,6 +671,20 @@ def pipeline_error(processes, errors):
                     ),
                     (
                         (
+                            b"image archive",
+                            b"image blob",
+                            b"image layer",
+                            b"oci image",
+                            b"docker image",
+                            b"nested archive metadata",
+                            b"unsupported compressed image",
+                            b"container image archive",
+                            b"symlinks, hardlinks",
+                        ),
+                        "image archive validation rejected untrusted or oversized container image data",
+                    ),
+                    (
+                        (
                             b"payload does not match",
                             b"unsupported image format",
                             b"invalid tar header",
@@ -604,43 +721,44 @@ def stream_pipeline(
     first,
     second,
     *,
+    middle=None,
     source=None,
     destination=None,
     first_fds=(),
     timeout=3600.0,
     ciphertext_progress=None,
 ):
-    """Pipe bytes directly; optionally measure the existing age stdout file."""
+    """Pipe bytes directly; optionally insert a filter stage or measure stdout."""
     meter = (
         _ByteProgress(ciphertext_progress)
         if ciphertext_progress is not None and destination is not None
         else None
     )
+    commands = [first, middle, second] if middle is not None else [first, second]
     processes = []
-    with memory_file() as producer_errors, memory_file() as consumer_errors:
-        errors = (producer_errors, consumer_errors)
+    with contextlib.ExitStack() as stack:
+        errors = tuple(stack.enter_context(memory_file()) for _ in commands)
         try:
-            producer = subprocess.Popen(
-                first,
-                stdin=subprocess.DEVNULL if source is None else source,
-                stdout=subprocess.PIPE,
-                stderr=producer_errors,
-                env=environment(),
-                pass_fds=first_fds,
-                start_new_session=True,
-            )
-            processes.append(producer)
-            consumer = subprocess.Popen(
-                second,
-                stdin=producer.stdout,
-                stdout=destination or subprocess.DEVNULL,
-                stderr=consumer_errors,
-                env=environment(),
-                start_new_session=True,
-            )
-            processes.append(consumer)
-            assert producer.stdout is not None
-            producer.stdout.close()
+            upstream = subprocess.DEVNULL if source is None else source
+            for index, (command, error_stream) in enumerate(zip(commands, errors)):
+                is_last = index == len(commands) - 1
+                process = subprocess.Popen(
+                    command,
+                    stdin=upstream,
+                    stdout=(
+                        (destination or subprocess.DEVNULL)
+                        if is_last
+                        else subprocess.PIPE
+                    ),
+                    stderr=error_stream,
+                    env=environment(),
+                    pass_fds=first_fds if index == 0 else (),
+                    start_new_session=True,
+                )
+                processes.append(process)
+                if index > 0 and processes[index - 1].stdout is not None:
+                    processes[index - 1].stdout.close()
+                upstream = process.stdout
             until = time.monotonic() + timeout
             while True:
                 codes = [process.poll() for process in processes]
@@ -665,8 +783,9 @@ def stream_pipeline(
                 "Cannot run backup tool; check age, Python, and Podman on the host."
             ) from exc
         finally:
-            if processes and processes[0].stdout is not None:
-                processes[0].stdout.close()
+            for process in processes:
+                if process.stdout is not None and not process.stdout.closed:
+                    process.stdout.close()
             for process in processes:
                 if process.poll() is None:
                     try:
@@ -677,7 +796,10 @@ def stream_pipeline(
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     process.wait()
 
 
@@ -692,7 +814,7 @@ def encrypt_stream(producer, recipient, path, *, progress=None):
         )
 
 
-def decrypt_stream(path, private, consumer):
+def decrypt_stream(path, private, consumer, *, filter_command=None):
     with memory_file(private) as identity:
         stream_pipeline(
             [
@@ -703,6 +825,7 @@ def decrypt_stream(path, private, consumer):
                 str(path),
             ],
             consumer,
+            middle=filter_command,
             first_fds=(identity.fileno(),),
         )
 
@@ -795,7 +918,7 @@ def opened(archive_path, identities, *, reviewed_parent=None, reviewed_file=None
         total = 0
         try:
             with tarfile.open(
-                fileobj=source_file, mode="r|", tarinfo=BoundedTarInfo
+                fileobj=source_file, mode="r|", tarinfo=_EnvelopeTarInfo
             ) as archive:
                 for member in archive:
                     if (
@@ -827,7 +950,7 @@ def opened(archive_path, identities, *, reviewed_parent=None, reviewed_file=None
                         destination.chmod(0o600)
                         shutil.copyfileobj(source, output, length=1024 * 1024)
                     seen.add(member.name)
-        except (tarfile.TarError, EOFError, ValueError) as exc:
+        except (tarfile.TarError, EOFError, ValueError, RecursionError) as exc:
             raise BackupError("Invalid or truncated backup envelope.") from exc
         if reviewed_file is not None and _file_stamp(os.fstat(descriptor)) != tuple(
             reviewed_file

@@ -140,7 +140,8 @@ def exercise(binary, root):
                 "--env",
                 "OPENCODE_PASSWORD",
             ]
-            and command[offset + 1 : offset + 5] == ["python3", "-I", "-S", "-c"]
+            and command[offset + 1 : offset + 6]
+            == ["/usr/bin/python3", "-I", "-S", "-B", "-c"]
             and command[-3:] == [connection["url"], str(project), arguments[-1]]
             and connection["password"] not in " ".join(command)
             and not any("SYNTHETIC_PROVIDER" in name for name in command.environment),

@@ -1026,7 +1026,7 @@ class ExitJobCancelGuardAndWiringTests(unittest.TestCase):
                 "-i",
                 "PATH=/usr/bin:/bin",
                 "LANG=C.UTF-8",
-                "python3",
+                "/usr/bin/python3",
                 "-I",
                 "-S",
                 "-B",

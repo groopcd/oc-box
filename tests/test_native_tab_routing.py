@@ -248,7 +248,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 {key: self.connection[key] for key in ("url", "password")},
             )
             tail = command[command.index(self.data["container"]) + 1 :]
-            self.assertEqual(tail[:4], ["python3", "-I", "-S", "-c"])
+            self.assertEqual(tail[:5], ["/usr/bin/python3", "-I", "-S", "-B", "-c"])
             self.assertIn("sessions", tail)
             observed.append(command)
             return SimpleNamespace(returncode=0, stdout=json.dumps(self.inventory))

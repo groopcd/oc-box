@@ -2,6 +2,7 @@
 
 import contextlib
 from datetime import datetime, timezone
+import errno
 import json
 import math
 import os
@@ -14,8 +15,9 @@ import time
 import urllib.parse
 
 if __package__:
-    from . import dependencies, resource_monitor, workspace_identity
+    from . import cli_table, dependencies, resource_monitor, workspace_identity
 else:
+    import cli_table
     import workspace_identity
     import dependencies
     import resource_monitor
@@ -153,29 +155,69 @@ def filesystem_usage(path):
 def project_condition(data):
     """Use both the directory identity and marker, without starting Podman."""
     project = Path(data["project"])
+    dir_fd = None
     try:
-        project.stat()
-        if not project.is_dir() or project.is_symlink():
-            return "replaced directory", None
-        marker = project / ".oc-box-id"
-        if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        try:
+            dir_fd = os.open(
+                project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+        except FileNotFoundError:
+            return "missing directory", None
+        except OSError as exc:
+            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                return "replaced directory", None
+            return "inaccessible", None
+        marker_fd = None
+        try:
+            try:
+                marker_fd = os.open(
+                    ".oc-box-id",
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                return "marker missing", None
+            except OSError as exc:
+                if exc.errno in (
+                    errno.ELOOP,
+                    errno.ENXIO,
+                    errno.EISDIR,
+                    errno.EOPNOTSUPP,
+                ):
+                    return "invalid marker", None
+                return "inaccessible", None
+            st = os.fstat(marker_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 128:
+                return "invalid marker", None
+            chunks = []
+            total = 0
+            while total < 129:
+                chunk = os.read(marker_fd, 129 - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > 128:
+                return "invalid marker", None
+            raw = b"".join(chunks)
+        finally:
+            if marker_fd is not None:
+                os.close(marker_fd)
+        selected = raw.decode("utf-8").strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", selected):
             return "invalid marker", None
-        selected = marker.read_text().strip() if marker.is_file() else None
-        if selected is not None and not re.fullmatch(r"[0-9a-f]{32}", selected):
-            return "invalid marker", None
-        if selected is not None and selected != data["id"]:
+        if selected != data["id"]:
             return "marker mismatch", selected
-        if selected is None:
-            return "marker missing", None
         if not workspace_identity.same_project(data, project):
             return "identity changed", selected
         return "present", selected
-    except FileNotFoundError:
-        return "missing directory", None
     except UnicodeError:
         return "invalid marker", None
     except OSError:
         return "inaccessible", None
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def inspect_resource(podman, kind, name, owner, notes, *, size=False):
@@ -245,7 +287,7 @@ def collect_workspace(
         "image": data["image"],
         "storage_driver": None,
         "devices": data.get("devices", []),
-        "podman_args": data.get("podman_args", []),
+        "podman_args": cli_table.redacted_options(data.get("podman_args", [])),
         "created_at": None,
         "started_at": None,
         "uptime_seconds": None,
@@ -1166,7 +1208,7 @@ def format_history_archive_lines(report):
 
 
 def print_table(headers, rows):
-    values = [headers, *rows]
+    values = [tuple(cli_table.cell(cell) for cell in row) for row in (headers, *rows)]
     widths = [max(len(row[column]) for row in values) for column in range(len(headers))]
     for row in values:
         print(
@@ -1176,11 +1218,6 @@ def print_table(headers, rows):
 
 def print_tabular_report(report):
     """Display the structured status snapshot without JSON punctuation."""
-    if __package__:
-        from . import cli_table
-    else:
-        import cli_table
-
     print(
         cli_table.fields(
             {name: value for name, value in report.items() if name != "workspaces"}
@@ -1209,7 +1246,7 @@ def print_report(report):
     if not items:
         print("No oc-box workspaces registered.")
         return
-    print("Resource snapshot: " + report["sampled_at"])
+    print("Resource snapshot: " + cli_table.cell(report["sampled_at"]))
     rows = []
     for item in items:
         metrics = item["metrics"] or {}
@@ -1250,11 +1287,14 @@ def print_report(report):
         ],
     )
     for item in items:
-        print(f"\n{item['workspace_id']}")
+        print(f"\n{cli_table.cell(item['workspace_id'])}")
         if item.get("standalone"):
-            print(
-                f"  Mode: standalone (OpenCode {item.get('opencode_version') or 'unknown'})"
+            version_text = (
+                cli_table.cell(item["opencode_version"])
+                if item.get("opencode_version")
+                else "unknown"
             )
+            print(f"  Mode: standalone (OpenCode {version_text})")
             if item.get("verify_runtime"):
                 digest = item.get("runtime_digest")
                 status_text = (
@@ -1264,32 +1304,65 @@ def print_report(report):
                     else "enabled (pending first launch)"
                 )
                 print(f"  Runtime artifact verification: {status_text}")
-        print(f"  Project: {item['project']} ({item['project_status']})")
+        print(
+            f"  Project: {cli_table.cell(item['project'])} ({cli_table.cell(item['project_status'])})"
+        )
         if item["container_project"] != item["project"]:
-            print(f"  In-container project path: {item['container_project']}")
-        print(
-            f"  Container: {item['container_name']} ({item['container_id'] or 'missing'})"
+            print(
+                f"  In-container project path: {cli_table.cell(item['container_project'])}"
+            )
+        container_id = (
+            cli_table.cell(item["container_id"]) if item["container_id"] else "missing"
+        )
+        print(f"  Container: {cli_table.cell(item['container_name'])} ({container_id})")
+        storage_driver = (
+            cli_table.cell(item["storage_driver"]) if item["storage_driver"] else "n/a"
         )
         print(
-            f"  Image: {item['image']} | Storage driver: {item['storage_driver'] or 'n/a'}"
+            f"  Image: {cli_table.cell(item['image'])} | Storage driver: {storage_driver}"
+        )
+        cpu_limit = (
+            cli_table.cell(item["limits"]["cpu_cores"])
+            if item["limits"]["cpu_cores"]
+            else "unlimited"
+        )
+        pids_limit = (
+            cli_table.cell(item["limits"]["pids"])
+            if item["limits"]["pids"]
+            else "unlimited"
+        )
+        print(f"  Limits: {cpu_limit} CPUs | {pids_limit} processes")
+        devices = (
+            ", ".join(cli_table.cell(device) for device in item["devices"])
+            if isinstance(item.get("devices"), (list, tuple))
+            else cli_table.cell(item.get("devices"))
+        )
+        print("  Devices: " + (devices or "none"))
+        redacted_args = cli_table.redacted_options(item.get("podman_args", []))
+        print(
+            "  Additional Podman options: "
+            + (" ".join(cli_table.cell(arg) for arg in redacted_args) or "none")
+        )
+        session_id = (
+            cli_table.cell(item["session_id"]) if item["session_id"] else "none"
         )
         print(
-            f"  Limits: {item['limits']['cpu_cores'] or 'unlimited'} CPUs | {item['limits']['pids'] or 'unlimited'} processes"
-        )
-        print("  Devices: " + (", ".join(item["devices"]) or "none"))
-        print(
-            "  Additional Podman options: " + (" ".join(item["podman_args"]) or "none")
-        )
-        print(
-            f"  Session: {item['session_id'] or 'none'} | Recorded sessions: {item['recorded_sessions']}"
+            f"  Session: {session_id} | Recorded sessions: {cli_table.cell(item['recorded_sessions'])}"
         )
         if item.get("standalone"):
             print("  History: local container volume only")
         else:
-            print(f"  Host archive: {item['host_archive_id'] or 'not recorded'}")
-        print(
-            f"  Created: {item['created_at'] or 'n/a'} | Restarts: {item['restarts'] if item['restarts'] is not None else 'n/a'}"
+            host_archive = (
+                cli_table.cell(item["host_archive_id"])
+                if item["host_archive_id"]
+                else "not recorded"
+            )
+            print(f"  Host archive: {host_archive}")
+        created_at = cli_table.cell(item["created_at"]) if item["created_at"] else "n/a"
+        restarts = (
+            cli_table.cell(item["restarts"]) if item["restarts"] is not None else "n/a"
         )
+        print(f"  Created: {created_at} | Restarts: {restarts}")
         metrics = item["metrics"] or {}
         print(
             f"  Block I/O read/write: {byte_size(metrics.get('block_read_bytes'))} / {byte_size(metrics.get('block_write_bytes'))}"
@@ -1307,17 +1380,17 @@ def print_report(report):
                     f"  {label}: {byte_size(disk['used_bytes'])} used / {byte_size(disk['total_bytes'])} total; {byte_size(disk['free_bytes'])} free"
                 )
         if item["exit_code"] is not None:
-            print(f"  Last exit: {item['exit_code']}")
+            print(f"  Last exit: {cli_table.cell(item['exit_code'])}")
         if item["oom_killed"]:
             print("  Last exit involved an out-of-memory kill.")
         if item["health"]:
-            print(f"  Health: {item['health']}")
+            print(f"  Health: {cli_table.cell(item['health'])}")
         for line in format_db_bloat_lines(item.get("db_bloat")):
-            print("  " + line)
+            print("  " + cli_table.cell(line))
         for line in format_history_archive_lines(item.get("history_archives")):
-            print("  " + line)
+            print("  " + cli_table.cell(line))
         for note in item["notes"]:
-            print("  Note: " + note)
+            print("  Note: " + cli_table.cell(note))
     print(
         "\nCPU is a sampled percentage (100% = one CPU); stopped containers have no live sample."
     )

@@ -70,12 +70,75 @@ while readers:
 """
 
 
+_SYSTEM_PYTHON_HELPER = ("/usr/bin/python3", "-I", "-S", "-B")
+_SOCKET_PATH_STATE_LIMIT = 104
+
+
+def _system_python_helper(safeguard=None):
+    if safeguard is not None and hasattr(safeguard, "SYSTEM_HELPER"):
+        return tuple(safeguard.SYSTEM_HELPER)
+    return _SYSTEM_PYTHON_HELPER
+
+
+def _normalize_private_python(arguments, safeguard=None):
+    if safeguard is not None and hasattr(safeguard, "private_python"):
+        return safeguard.private_python(arguments)
+    if not arguments or arguments[0] != "python3":
+        return arguments
+    index = 1
+    while index < len(arguments) and arguments[index] in ("-I", "-S", "-B"):
+        index += 1
+    if index < len(arguments) and arguments[index] == "-c":
+        return [*_SYSTEM_PYTHON_HELPER, *arguments[index:]]
+    return arguments
+
+
+def _standalone_verified_digest(box, data):
+    if not (
+        getattr(box, "is_standalone", lambda _d: False)(data)
+        and data.get("verify_runtime") is True
+    ):
+        return None
+    helper = getattr(box, "_verified_standalone_digest", None)
+    if callable(helper):
+        return helper(data)
+    digest = data.get("runtime_digest")
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+        return digest
+    return None
+
+
 def socket_path(box, data, *, create=True):
-    root = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir())) / (
-        "oc-box-live-" + str(os.getuid())
-    )
-    if create:
-        root.mkdir(mode=0o700, exist_ok=True)
+    digest = hashlib.sha256(
+        (str(box.state_root()) + ":" + data["id"]).encode()
+    ).hexdigest()[:24]
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime_dir and os.path.isabs(runtime_dir):
+        root = Path(runtime_dir) / ("oc-box-live-" + str(os.getuid()))
+        if create:
+            root.mkdir(mode=0o700, exist_ok=True)
+    else:
+        state_dir = Path(box.state_root())
+        root = state_dir / "live"
+        candidate = root / (digest + ".sock")
+        if len(os.fsencode(candidate)) > _SOCKET_PATH_STATE_LIMIT:
+            raise box.BoxError(
+                "XDG_RUNTIME_DIR is unset and the private oc-box state directory path "
+                "is too long for a Unix socket; set a private XDG_RUNTIME_DIR."
+            )
+        if create:
+            state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        state_info = state_dir.lstat()
+        if (
+            not stat.S_ISDIR(state_info.st_mode)
+            or state_info.st_uid != os.getuid()
+            or (state_info.st_mode & 0o022)
+        ):
+            raise box.BoxError(
+                "Private oc-box live-client runtime directory has unsafe ownership or mode."
+            )
+        if create:
+            root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -85,9 +148,6 @@ def socket_path(box, data, *, create=True):
         raise box.BoxError(
             "Private oc-box live-client runtime directory has unsafe ownership or mode."
         )
-    digest = hashlib.sha256(
-        (str(box.state_root()) + ":" + data["id"]).encode()
-    ).hexdigest()[:24]
     address = root / (digest + ".sock")
     if len(os.fsencode(address)) >= 108:
         raise box.BoxError(
@@ -214,9 +274,7 @@ class HistorySource:
                 "-i",
                 "PATH=" + history_reader.PATH,
                 "LANG=C.UTF-8",
-                "/usr/bin/python3",
-                "-I",
-                "-S",
+                *_SYSTEM_PYTHON_HELPER,
                 "-c",
                 source,
                 "history-source",
@@ -712,24 +770,32 @@ def history_worker_command(box, data, connection, script, *, engine_env=None):
         raise box.BoxError(
             "Private workspace worker lost its local device engine binding."
         )
+    verified_standalone = (
+        getattr(box, "is_standalone", lambda _d: False)(data)
+        and data.get("verify_runtime") is True
+    )
+    standalone_container = None
+    if verified_standalone and not guarded_container:
+        scoped_cid = getattr(box, "_STANDALONE_RUNTIME_CONTAINER", None)
+        if scoped_cid is not None:
+            cid = scoped_cid.get()
+            if isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{64}", cid):
+                standalone_container = cid
     env = pinned.copy() if pinned is not None else box.maintenance_host_env()
     return box.ContainerCommand(
         [
             "podman",
-            *(("--remote=false",) if pinned is not None else ()),
+            *(("--remote=false",) if pinned is not None or verified_standalone else ()),
             "exec",
             "-i",
             "--workdir",
             "/",
-            guarded_container or data["container"],
+            guarded_container or standalone_container or data["container"],
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
             "LANG=C.UTF-8",
-            "python3",
-            "-I",
-            "-S",
-            "-B",
+            *_system_python_helper(safeguard),
             "-c",
             script,
         ],
@@ -921,12 +987,19 @@ def _validate_workspace_identity(box, path, data):
 
 def validate_workspace(box, path, data, *, engine_env=None):
     _validate_workspace_identity(box, path, data)
+    verified_standalone = (
+        getattr(box, "is_standalone", lambda _d: False)(data)
+        and data.get("verify_runtime") is True
+    )
     info = box.inspect_owned(
         data,
         **(
             {"local_only": True, "env": engine_env}
             if engine_env is not None
-            else {"env": box.maintenance_host_env()}
+            else {
+                **({"local_only": True} if verified_standalone else {}),
+                "env": box.maintenance_host_env(),
+            }
         ),
     )
     if not info or not info["State"].get("Running") or info["State"].get("Paused"):
@@ -941,6 +1014,7 @@ def validate_workspace(box, path, data, *, engine_env=None):
         raise box.BoxError(
             "Container workspace mount does not match the host registry."
         )
+    return info
 
 
 def _borrowed_device_engine(data, container):
@@ -996,6 +1070,33 @@ def client_command(
         if guarded
         else connection.get("_runtime_layout", "npm-global")
     )
+    verified_standalone = (
+        not guarded
+        and getattr(box, "is_standalone", lambda _d: False)(data)
+        and data.get("verify_runtime") is True
+    )
+    standalone_digest = (
+        _standalone_verified_digest(box, data) if verified_standalone else None
+    )
+    if (
+        verified_standalone
+        and not guarded_digest
+        and box.CONTAINER_OPENCODE in arguments
+        and not standalone_digest
+    ):
+        raise box.BoxError(
+            "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to launch."
+        )
+    effective_digest = guarded_digest or standalone_digest
+    effective_layout = guarded_layout if guarded_digest else "npm-global"
+    standalone_container = None
+    if verified_standalone and not guarded_container:
+        scoped_cid = getattr(box, "_STANDALONE_RUNTIME_CONTAINER", None)
+        candidate_cid = scoped_cid.get() if scoped_cid is not None else None
+        if isinstance(candidate_cid, str) and re.fullmatch(
+            r"[0-9a-f]{64}", candidate_cid
+        ):
+            standalone_container = candidate_cid
     image_preview = connection.get("image_preview", False)
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
@@ -1021,7 +1122,7 @@ def client_command(
     env["OPENCODE_PASSWORD"] = connection["password"]
     command = [
         "podman",
-        *(("--remote=false",) if pinned is not None else ()),
+        *(("--remote=false",) if pinned is not None or verified_standalone else ()),
         "exec",
         "-i",
     ]
@@ -1035,7 +1136,7 @@ def client_command(
             box.container_project(data),
             "--env",
             "OPENCODE_PASSWORD",
-            guarded_container or data["container"],
+            guarded_container or standalone_container or data["container"],
         ]
     )
     names = {
@@ -1197,15 +1298,13 @@ def client_command(
         else "xterm-256color"
     )
     bridge = "import os,sys,json; env=json.loads(sys.argv[1]); env['OPENCODE_PASSWORD']=os.environ['OPENCODE_PASSWORD']; os.execvpe(sys.argv[2],sys.argv[2:],env)"
-    if guarded_digest and safeguard:
+    if effective_digest and safeguard:
         arguments = safeguard.bound_command(
-            arguments, guarded_digest, layout=guarded_layout
+            arguments, effective_digest, layout=effective_layout
         )
-    interpreter = (
-        safeguard.SYSTEM_HELPER
-        if guarded_digest and safeguard
-        else ("python3", "-I", "-S")
-    )
+    else:
+        arguments = _normalize_private_python(arguments, safeguard)
+    interpreter = _system_python_helper(safeguard)
     command.extend([*interpreter, "-c", bridge, json.dumps(names), *arguments])
     result = box.ContainerCommand(command, env)
     if guarded:
@@ -1225,10 +1324,7 @@ def tab_inventory(box, data, connection, *, timeout=4, engine_env=None):
         data,
         connection,
         [
-            "python3",
-            "-I",
-            "-S",
-            "-B",
+            *_SYSTEM_PYTHON_HELPER,
             "-c",
             (box.PACKAGE / "opencode_v2_io.py").read_text(),
             "sessions",
@@ -1268,10 +1364,7 @@ def web_session_catalog(box, data, connection, members, *, timeout=4):
         data,
         connection,
         [
-            "python3",
-            "-I",
-            "-S",
-            "-B",
+            *_SYSTEM_PYTHON_HELPER,
             "-c",
             (box.PACKAGE / "opencode_v2_io.py").read_text(),
             "web-sessions",
@@ -1965,6 +2058,16 @@ def cancel_background_jobs_on_exit(
             pinned = _borrowed_device_engine(data, guarded_container)
         if data.get("devices") and guarded_container and pinned is None:
             return 0
+        verified_standalone = (
+            getattr(box, "is_standalone", lambda _d: False)(data)
+            and data.get("verify_runtime") is True
+        )
+        if verified_standalone and not guarded_container:
+            scoped_cid = getattr(box, "_STANDALONE_RUNTIME_CONTAINER", None)
+            if scoped_cid is not None:
+                cid = scoped_cid.get()
+                if isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{64}", cid):
+                    guarded_container = cid
         target_container = (
             guarded_container
             if isinstance(guarded_container, str) and guarded_container
@@ -1975,7 +2078,7 @@ def cancel_background_jobs_on_exit(
         env = dict(pinned) if pinned is not None else box.maintenance_host_env()
         command = [
             "podman",
-            *(("--remote=false",) if pinned is not None else ()),
+            *(("--remote=false",) if pinned is not None or verified_standalone else ()),
             "exec",
             "-i",
             "--workdir",
@@ -1985,10 +2088,7 @@ def cancel_background_jobs_on_exit(
             "-i",
             "PATH=/usr/bin:/bin",
             "LANG=C.UTF-8",
-            "python3",
-            "-I",
-            "-S",
-            "-B",
+            *_SYSTEM_PYTHON_HELPER,
             "-c",
             _EXIT_JOB_CANCEL_WORKER,
         ]
@@ -2589,7 +2689,7 @@ class Owner:
                     )
         script = (box.PACKAGE / "opencode_v2_io.py").read_text()
         execution_data = self.data
-        worker = ["python3", "-c", script, "lease", box.CONTAINER_OPENCODE]
+        worker = [*_SYSTEM_PYTHON_HELPER, "-c", script, "lease", box.CONTAINER_OPENCODE]
         if named:
             if __package__:
                 from . import web_named_protocol
@@ -2745,6 +2845,23 @@ class Owner:
                 self.connection["_runtime_layout"] = getattr(
                     guarded.record, "layout", "npm-global"
                 )
+            elif (
+                getattr(box, "is_standalone", lambda _d: False)(self.data)
+                and self.data.get("verify_runtime") is True
+            ):
+                standalone_digest = _standalone_verified_digest(box, self.data)
+                if not standalone_digest:
+                    raise box.BoxError(
+                        "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to launch."
+                    )
+                self.connection["_runtime_digest"] = standalone_digest
+                self.connection["_runtime_layout"] = "npm-global"
+                scoped_cid = getattr(box, "_STANDALONE_RUNTIME_CONTAINER", None)
+                candidate_cid = scoped_cid.get() if scoped_cid is not None else None
+                if isinstance(candidate_cid, str) and re.fullmatch(
+                    r"[0-9a-f]{64}", candidate_cid
+                ):
+                    self.connection["_runtime_container"] = candidate_cid
             if __package__:
                 from . import ui_state
             else:
@@ -3092,10 +3209,11 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
     """
     safeguard = getattr(box, "runtime_safeguard", None)
     engine_env = None
+    inspected = None
     if named is None:
         if safeguard and data.get("devices"):
             engine_env = safeguard.client_engine(box, path, data)
-        validate_workspace(
+        inspected = validate_workspace(
             box,
             path,
             data,
@@ -3128,6 +3246,24 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
                     connection,
                     **({"engine_env": engine_env} if engine_env is not None else {}),
                 )
+            if (
+                not connection.get("_runtime_digest")
+                and getattr(box, "is_standalone", lambda _d: False)(data)
+                and data.get("verify_runtime") is True
+            ):
+                standalone_digest = _standalone_verified_digest(box, data)
+                if not standalone_digest:
+                    raise box.BoxError(
+                        "Standalone workspace with --verify-runtime has no verified SHA-256 digest; refusing to attach."
+                    )
+                connection["_runtime_digest"] = standalone_digest
+                connection["_runtime_layout"] = "npm-global"
+                if (
+                    isinstance(inspected, dict)
+                    and isinstance(inspected.get("Id"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", inspected["Id"])
+                ):
+                    connection["_runtime_container"] = inspected["Id"]
     except (OSError, ValueError) as exc:
         stream.close()
         if named is not None:
@@ -3205,17 +3341,35 @@ def attach(box, path, data):
 
 
 def relay_command(box, data, port, *, engine_env=None, container=None):
+    safeguard = getattr(box, "runtime_safeguard", None)
+    verified_standalone = (
+        getattr(box, "is_standalone", lambda _d: False)(data)
+        and data.get("verify_runtime") is True
+    )
+    target_container = container
+    if verified_standalone and not target_container:
+        scoped_cid = getattr(box, "_STANDALONE_RUNTIME_CONTAINER", None)
+        if scoped_cid is not None:
+            cid = scoped_cid.get()
+            if isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{64}", cid):
+                target_container = cid
     return box.ContainerCommand(
         [
             "podman",
-            *(("--remote=false",) if engine_env is not None else ()),
+            *(
+                ("--remote=false",)
+                if engine_env is not None or verified_standalone
+                else ()
+            ),
             "exec",
             "-i",
-            container or data["container"],
+            "--workdir",
+            "/",
+            target_container or data["container"],
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
-            "python3",
+            *_system_python_helper(safeguard),
             "-c",
             PROXY,
             str(port),
@@ -3725,12 +3879,14 @@ def open_web_session(box, data, connection, args):
             subprocess.run(
                 [
                     sys.executable,
+                    "-I",
                     "-B",
                     "-c",
                     "import sys,webbrowser; webbrowser.open(sys.stdin.read())",
                 ],
                 input=link,
                 text=True,
+                cwd="/",
                 env=clean,
                 check=False,
                 timeout=15,

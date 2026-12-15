@@ -197,7 +197,7 @@ class BackupInfoTableTests(unittest.TestCase):
         manifest["sessions"]["future"] = nested
         manifest["image_id"] = nested
         manifest["components"]["project.age"]["future"] = nested
-        manifest["architecture"] += "\x1b[31m" + "a" * 4096 + "private-display-tail"
+        manifest["architecture"] += "a" * 4096 + "private-display-tail"
         manifest["project"] += "p" * 4096 + "private-display-tail"
         sessions = ["ses_" + "s" * 4096 + "private-display-tail"] + [
             f"ses_example_{i}" for i in range(8192)
@@ -210,9 +210,10 @@ class BackupInfoTableTests(unittest.TestCase):
             "env": [f"ENV_{i}" for i in range(128)],
             "vault": [f"VAULT_{i}" for i in range(128)],
         }
-        manifest["limitations"] += [nested, "l" * 4096 + "private-display-tail"] + [
-            "known-text"
-        ] * 128
+        manifest["limitations"] += [
+            nested,
+            "\x1b[31m" + "l" * 4096 + "private-display-tail",
+        ] + ["known-text"] * 128
         size = len(json.dumps(manifest).encode())
         self.assertGreater(size, 3 * 1024**2)
         self.assertLess(size, backups.crypto.MAX_SMALL - 64 * 1024)

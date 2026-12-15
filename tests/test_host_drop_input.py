@@ -1151,12 +1151,13 @@ class OutputFilterTests(FramingCase):
     def test_only_reserved_protocol_is_removed_among_other_terminal_output(self):
         surrounding = (
             b"text\x1b[31mred\x1b[0m\x1b]0;title\x07"
-            b"\x1b]52;c;clipboard\x1b\\"
+            b"\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\"
             b"\x1b]133;A\x07\x1b[?2004h"
         )
         self.assert_output(
             surrounding + osc72() + b"after", surrounding + NEUTRAL + b"after"
         )
+        self.assert_output(b"before\x1b]52;c;clipboard\x1b\\after", b"beforeafter")
 
     def test_all_osc_introducers_and_terminators_are_blocked(self):
         for intro in OSC_INTROS:
@@ -1333,11 +1334,16 @@ class OutputFilterTests(FramingCase):
             parser.finish()
 
     def test_non_target_body_is_forwarded_with_constant_storage(self):
-        # A normal clipboard integration may exceed 64 KiB. It stays byte
-        # exact below the ordinary-control limit, not the private-packet cap.
+        # A large ordinary OSC title/hyperlink may exceed 64 KiB and stays byte
+        # exact below the ordinary-control limit, while OSC 52 is stripped.
+        ordinary = b"\x1b]0;" + b"A" * (80 * 1024) + b"\x1b\\"
+        ordinary_parser = OutputFilter()
+        self.assertEqual(ordinary_parser.feed(ordinary), ordinary)
+        self.assertTrue(ordinary_parser.safe_to_inject())
+        self.assertEqual(ordinary_parser.finish(), b"")
         clipboard = b"\x1b]52;c;" + b"A" * (80 * 1024) + b"\x1b\\"
         clipboard_parser = OutputFilter()
-        self.assertEqual(clipboard_parser.feed(clipboard), clipboard)
+        self.assertEqual(clipboard_parser.feed(clipboard), b"")
         self.assertTrue(clipboard_parser.safe_to_inject())
         self.assertEqual(clipboard_parser.finish(), b"")
         for prefix in (b"\x1b]0;", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_G"):
@@ -1486,7 +1492,7 @@ class HostDropSecurityRegressions(FramingCase):
             b"720;",
             b"72000t=A;",
             b"73;",
-            b"52;",
+            b"53;",
             b"+72;",
             b"-72;",
             b" 72;",
@@ -1496,6 +1502,10 @@ class HostDropSecurityRegressions(FramingCase):
                 content = b"\x1b]" + selector + b"ordinary\x07"
                 self.assert_output(content, content)
                 self.assert_input(content, content, reserve_osc72=True)
+        # OSC 52 is stripped on child output while remaining opaque on host input.
+        osc52 = b"\x1b]52;ordinary\x07"
+        self.assert_output(osc52, b"")
+        self.assert_input(osc52, osc52, reserve_osc72=True)
 
     def test_malformed_selector_separator_cannot_flush_reserved_payload(self):
         for selector in (b"72", b"072", b"0072", b"00072"):

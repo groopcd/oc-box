@@ -136,13 +136,13 @@ class OwnerProtocolTests(unittest.TestCase):
 
     def local_exec(self, data, arguments):
         # Replace ONLY the actual Podman exec/native process with a held pipe.
-        self.assertIn(arguments[3], ("lease", "named-lease"))
-        expected = (
-            _CONTAINER if arguments[3] == "named-lease" else self.data["container"]
-        )
+        c_index = arguments.index("-c")
+        action = arguments[c_index + 2]
+        self.assertIn(action, ("lease", "named-lease"))
+        expected = _CONTAINER if action == "named-lease" else self.data["container"]
         self.assertEqual(
-            arguments[5:],
-            [data["opencode_version"]] if arguments[3] == "named-lease" else [],
+            arguments[c_index + 4 :],
+            [data["opencode_version"]] if action == "named-lease" else [],
         )
         self.assertEqual(data["container"], expected)
         program = (

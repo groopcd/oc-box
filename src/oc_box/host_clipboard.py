@@ -7,6 +7,7 @@ checks identify a format only; they do not decode or sanitize image content.
 import os
 import select
 import shutil
+import stat
 import subprocess
 import time
 
@@ -17,6 +18,7 @@ FILE_TYPES = ("text/uri-list", "x-special/gnome-copied-files")
 READ_TIMEOUT = 2.0
 REAP_TIMEOUT = 0.25
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_TRUSTED_PATH = "/usr/bin:/bin"
 _DESKTOP_ENV = frozenset(
     (
         "HOME",
@@ -45,6 +47,19 @@ def missing_helper(helper):
     )
 
 
+def _trusted_exec(path):
+    try:
+        info = os.stat(path)
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not info.st_mode & 0o022
+            and os.access(path, os.X_OK)
+        )
+    except OSError:
+        return False
+
+
 def preflight() -> "Reader":
     """Discover the selected desktop helper; never execute it or read data."""
     if "WAYLAND_DISPLAY" in os.environ:
@@ -57,14 +72,17 @@ def preflight() -> "Reader":
     else:
         raise ClipboardError("Host clipboard requires a desktop session.")
     try:
-        executable = shutil.which(helper)
+        executable = shutil.which(helper, path=_TRUSTED_PATH)
         if executable is None:
             raise missing_helper(helper)
-        command = (os.path.abspath(executable), *arguments)
+        executable = os.path.abspath(executable)
+        if not _trusted_exec(executable):
+            raise missing_helper(helper)
+        command = (executable, *arguments)
         environment = {
             key: value for key, value in os.environ.items() if key in _DESKTOP_ENV
         }
-        environment["PATH"] = os.defpath
+        environment["PATH"] = _TRUSTED_PATH
         return Reader(command, environment, helper=helper)
     except ClipboardError:
         raise

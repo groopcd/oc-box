@@ -905,7 +905,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
         section = workflow.split("name: Pin the release or preflight candidate", 1)[1]
         script = textwrap.dedent(
-            section.split("run: |\n", 1)[1].split("\n      - id:", 1)[0]
+            section.split("run: |\n", 1)[1].split("\n  publication_status:\n", 1)[0]
         )
         (self.root / "tools").mkdir()
         shutil.copyfile(
@@ -1528,6 +1528,12 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         self,
     ):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
+        candidate_resolve_job = workflow.split("\n  candidate_resolve:\n", 1)[1].split(
+            "\n  publication_status:\n", 1
+        )[0]
+        publication_status_job = workflow.split("\n  publication_status:\n", 1)[
+            1
+        ].split("\n  candidate:\n", 1)[0]
         candidate_job = workflow.split("\n  candidate:\n", 1)[1].split(
             "\n  source:\n", 1
         )[0]
@@ -1545,7 +1551,13 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         for name in ("ci.yml", "distros.yml", "security-codeql.yml"):
             self.assertIn(f"uses: ./.github/workflows/{name}", workflow)
         self.assertIn("permissions:\n  contents: read\n", workflow)
-        self.assertIn("name: draft-release-metadata", candidate_job)
+        # Preflight resolution and candidate relay stay strictly read-only; only
+        # publication_status holds contents: write (gated to legacy/studio).
+        self.assertNotIn("contents: write", candidate_resolve_job)
+        self.assertNotIn("permissions:", candidate_resolve_job)
+        self.assertNotIn("contents: write", candidate_job)
+        self.assertNotIn("permissions:", candidate_job)
+        self.assertIn("name: draft-release-metadata", publication_status_job)
         # build runs strictly read-only (no contents: write, no draft API fetch) with deterministic SOURCE_DATE_EPOCH.
         self.assertNotIn("contents: write", build_job)
         self.assertNotIn("permissions:", build_job)

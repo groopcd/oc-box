@@ -1589,12 +1589,14 @@ def open_browser_link(url, box):
         subprocess.run(
             [
                 sys.executable,
+                "-I",
                 "-B",
                 "-c",
                 "import sys, webbrowser; webbrowser.open(sys.stdin.read())",
             ],
             input=url,
             text=True,
+            cwd="/",
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1694,6 +1696,12 @@ class AttachedTerminalBroker:
             )
             return nonce
 
+    def set_session(self, session_id):
+        if not valid_session(session_id):
+            raise manager_terminal.ManagerTerminalError("Invalid terminal session ID.")
+        with self._lock:
+            self._session_id = session_id
+
     def serve(self, use, upgrade, *, deadline):
         if (
             type(use) is not workers.AcceptedWorker
@@ -1711,6 +1719,7 @@ class AttachedTerminalBroker:
             ):
                 return
             self._pending = None
+            session_id = self._session_id
         with self._reads._lock:
             key = self._reads._key
             launch = self._reads._launch
@@ -1725,7 +1734,7 @@ class AttachedTerminalBroker:
             upgrade.proof,
             hmac.digest(
                 key,
-                _TERMINAL_DOMAIN + pending.nonce + self._session_id.encode("ascii"),
+                _TERMINAL_DOMAIN + pending.nonce + session_id.encode("ascii"),
                 "sha256",
             ),
         ):
@@ -1737,7 +1746,6 @@ class AttachedTerminalBroker:
         box = owner.owner.box
         pinned = owner.pinned_data()
         connection = owner._connection
-        session_id = self._session_id
         coordinator = self._transport._coordinator
 
         if __package__:
@@ -1802,7 +1810,10 @@ class AttachedTerminalBroker:
                     "Workspace service stopped."
                 )
             target_args = [
-                "python3",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
                 "-c",
                 (box.PACKAGE / "session_terminal.py").read_text(),
                 connection["url"],

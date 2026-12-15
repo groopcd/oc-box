@@ -510,28 +510,30 @@ class _Native:
                     start_new_session=True,
                     umask=0o077,
                 )
+                group_alive = True
                 try:
                     code = process.wait(timeout=15)
-                except BaseException:
-                    if process.poll() is None:
+                    self._check()
+                    # In the audited native contract the standalone CLI reaps its
+                    # server. Do not use output or the DB while its group lives.
+                    deadline = time.monotonic() + 1
+                    while True:
+                        try:
+                            os.killpg(process.pid, 0)
+                        except ProcessLookupError:
+                            group_alive = False
+                            break
+                        if time.monotonic() >= deadline:
+                            _fail(reason)
+                        time.sleep(0.02)
+                finally:
+                    if group_alive:
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
-                    process.wait()
-                    raise
-                self._check()
-                # In the audited native contract the standalone CLI reaps its
-                # server. Do not use output or the DB while its group lives.
-                deadline = time.monotonic() + 1
-                while True:
-                    try:
-                        os.killpg(process.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    if time.monotonic() >= deadline:
-                        _fail(reason)
-                    time.sleep(0.02)
+                    if process.poll() is None:
+                        process.wait()
                 if code != 0 or os.fstat(output.fileno()).st_size > limit:
                     _fail(reason)
                 output.seek(0)

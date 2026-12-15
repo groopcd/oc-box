@@ -161,8 +161,17 @@ class DashboardBackendTests(unittest.TestCase):
         self.assertEqual(call.args[0][:3], ["opencode", "api", "patch"])
         self.assertEqual(
             call.kwargs["env"],
-            {"PATH": "/bin", "HOME": "/home/demo", "OPENCODE_DISABLE_AUTOUPDATE": "1"},
+            {
+                "PATH": "/bin",
+                "HOME": "/home/demo",
+                "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+                "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            },
         )
+        self.assertTrue(call.kwargs["cwd"])
+        self.assertNotEqual(call.kwargs["cwd"], os.getcwd())
         self.assertTrue(call.kwargs["private"])
 
     def test_private_host_errors_are_not_presented(self):
@@ -358,7 +367,10 @@ class DashboardBackendTests(unittest.TestCase):
         for session in (None, "ses_selected"):
             target = session or "ses_demo"
             tail = [
-                "python3",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
                 "-c",
                 source,
                 "http://127.0.0.1:1234",

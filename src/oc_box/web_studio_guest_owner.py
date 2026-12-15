@@ -18,6 +18,7 @@ if __package__:
         runtime_safeguard,
         web_named_native_profile,
         web_named_protocol,
+        web_named_stop_fence as stop_fence,
         workspace_control,
         workspace_service,
     )
@@ -28,6 +29,7 @@ else:
     import runtime_safeguard
     import web_named_native_profile
     import web_named_protocol
+    import web_named_stop_fence as stop_fence
     import web_studio_guest_resident_supervisor as resident
     import workspace_control
     import workspace_service
@@ -150,10 +152,18 @@ def _lock_stamp(path, stream):
         raw = status.read(4097)
     device, inode = identity
     pid = str(os.getpid()).encode()
-    encoded = f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode()
-    if len(raw) > 4096 or not any(
+    identities = {f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode()}
+    if len(raw) > 4096:
+        raise GuestOwnerError()
+    btrfs_id = stop_fence._mountinfo_sdev_identity(raw, inode)
+    if btrfs_id is not None:
+        identities.add(btrfs_id)
+    if not any(
         row[:1] == [b"lock:"]
-        and row[2:] == [b"FLOCK", b"ADVISORY", b"WRITE", pid, encoded, b"0", b"EOF"]
+        and row[2:6] == [b"FLOCK", b"ADVISORY", b"WRITE", pid]
+        and len(row) == 9
+        and row[6] in identities
+        and row[7:] == [b"0", b"EOF"]
         for row in (line.split() for line in raw.splitlines())
     ):
         raise GuestOwnerError()

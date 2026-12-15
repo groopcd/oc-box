@@ -184,18 +184,58 @@ def _identity(fd):
     return info.st_dev, info.st_ino
 
 
+def _mountinfo_sdev_identity(raw, inode):
+    """Resolve superblock s_dev from /proc/self/mountinfo for Btrfs subvolume fdinfo locks."""
+    mnt_id = None
+    fd_ino = None
+    for fields in (line.split() for line in raw.splitlines()):
+        if len(fields) == 2 and fields[0] == b"mnt_id:":
+            mnt_id = fields[1]
+        elif len(fields) == 2 and fields[0] == b"ino:":
+            fd_ino = fields[1]
+    if mnt_id is None or fd_ino != str(inode).encode():
+        return None
+    try:
+        with open("/proc/self/mountinfo", "rb") as stream:
+            data = stream.read(1048576)
+    except OSError:
+        return None
+    for line in data.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or fields[0] != mnt_id:
+            continue
+        try:
+            sep = fields.index(b"-")
+        except ValueError:
+            continue
+        if sep + 1 >= len(fields) or fields[sep + 1] != b"btrfs":
+            return None
+        major_b, colon, minor_b = fields[2].partition(b":")
+        if not colon or not major_b.isdigit() or not minor_b.isdigit():
+            return None
+        return f"{int(major_b):02x}:{int(minor_b):02x}:{inode}".encode()
+    return None
+
+
 def _require_flock(fd, category, *, exclusive=True):
     """Verify this open description holds our kernel lock, without acquiring it."""
     device, inode = _identity(fd)
-    identity = f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode()
+    identities = {f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode()}
     pid = str(os.getpid()).encode()
     access = b"WRITE" if exclusive else b"READ"
     with open(f"/proc/self/fdinfo/{fd}", "rb") as stream:
         raw = stream.read(4097)
-    if len(raw) > 4096 or not any(
+    if len(raw) > 4096:
+        raise FenceError(category)
+    btrfs_id = _mountinfo_sdev_identity(raw, inode)
+    if btrfs_id is not None:
+        identities.add(btrfs_id)
+    if not any(
         fields[:1] == [b"lock:"]
         and fields[2:6] == [b"FLOCK", b"ADVISORY", access, pid]
-        and fields[6:] == [identity, b"0", b"EOF"]
+        and len(fields) == 9
+        and fields[6] in identities
+        and fields[7:] == [b"0", b"EOF"]
         for fields in (line.split() for line in raw.splitlines())
     ):
         raise FenceError(category)

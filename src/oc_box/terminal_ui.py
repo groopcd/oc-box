@@ -15,8 +15,9 @@ import time
 import tty
 
 if __package__:
-    from . import startup_output
+    from . import host_drop_input, startup_output
 else:
+    import host_drop_input
     import startup_output
 
 
@@ -137,12 +138,12 @@ def run_tui(
             # directly attached podman exec. Acquire a controlling terminal.
             child_code = "import fcntl,os,sys,termios; os.setsid(); fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])"
             process = subprocess.Popen(
-                [sys.executable, "-c", child_code, *command],
+                [sys.executable, "-I", "-S", "-B", "-c", child_code, *command],
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
                 env=env,
-                **({"cwd": cwd} if cwd is not None else {}),
+                cwd=cwd if cwd is not None else "/",
             )
             os.close(slave)
             slave = None
@@ -161,6 +162,7 @@ def run_tui(
             return process.wait()
 
         detector = VisibleOutput()
+        osc52_filter = host_drop_input.Osc52Filter()
         if file_drops is not None:
             file_drops.start()
         loading = show_loading and os.environ.get("TERM", "") not in ("", "dumb")
@@ -205,8 +207,10 @@ def run_tui(
             write_all(output_fd, (controls + "\x1b8").encode())
 
         def safe_to_paint():
-            return detector.safe_to_draw() and (
-                file_drops is None or file_drops.safe_to_inject()
+            return (
+                detector.safe_to_draw()
+                and osc52_filter.safe_to_draw()
+                and (file_drops is None or file_drops.safe_to_inject())
             )
 
         def clear_if_drawn():
@@ -249,14 +253,16 @@ def run_tui(
                     output = b""
                 if not output:
                     clear_if_drawn()
+                    trailing = b""
                     if preview_relay is not None:
                         trailing = preview_relay.finish_output()
-                        if trailing:
-                            write_all(output_fd, trailing)
                     if file_drops is not None:
-                        trailing = file_drops.finish_output()
                         if trailing:
-                            write_all(output_fd, trailing)
+                            trailing = file_drops.output_bytes(trailing)
+                        trailing += file_drops.finish_output()
+                    trailing = osc52_filter.feed(trailing) + osc52_filter.finish()
+                    if trailing:
+                        write_all(output_fd, trailing)
                     break
                 # Clear in the previous, already-forwarded state. The Kitty
                 # boundary advances while filtering the next chunk, even when
@@ -266,9 +272,11 @@ def run_tui(
                     output = preview_relay.output_bytes(output)
                 if file_drops is not None:
                     output = file_drops.output_bytes(output)
+                output = osc52_filter.feed(output)
                 if loading and detector.feed(output):
                     loading = False
-                write_all(output_fd, output)
+                if output:
+                    write_all(output_fd, output)
             if input_fd in ready:
                 content = os.read(input_fd, 65536)
                 if content:

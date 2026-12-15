@@ -121,8 +121,42 @@ HISTORY_WORKER_PROTOCOL = "oc-box.history/1"
 GUEST_OWNER_PROTOCOL = "oc-box.studio-guest-owner/1"
 GUEST_OWNER_VERSION = "2.4.1"
 HISTORY_WORKER_CONTROL = 65536
-HISTORY_WORKER_PAYLOAD = 1073741824
+HISTORY_WORKER_ACTIVITY_PAYLOAD = 256 * 1024
+HISTORY_WORKER_SESSIONS_PAYLOAD = 16 * 1024 * 1024
+HISTORY_WORKER_DB_HASHES_PAYLOAD = 16 * 1024 * 1024
+HISTORY_WORKER_EXPORT_PAYLOAD = 512 * 1024 * 1024
+HISTORY_WORKER_PAYLOAD = HISTORY_WORKER_EXPORT_PAYLOAD
+HISTORY_WORKER_EXPORT_FLOOR = 128 * 1024 * 1024
 HISTORY_WORKER_TIMEOUT = 600
+
+
+def history_worker_payload_limit(action, archive_service=None):
+    """Return the memory-safe per-action host payload ceiling for history workers."""
+    if action == "activity":
+        return min(HISTORY_WORKER_ACTIVITY_PAYLOAD, HISTORY_WORKER_PAYLOAD)
+    if action == "sessions":
+        return min(HISTORY_WORKER_SESSIONS_PAYLOAD, HISTORY_WORKER_PAYLOAD)
+    if action == "db_session_hashes":
+        return min(HISTORY_WORKER_DB_HASHES_PAYLOAD, HISTORY_WORKER_PAYLOAD)
+    if action in ("export", "export-wire"):
+        ceiling = min(HISTORY_WORKER_EXPORT_PAYLOAD, HISTORY_WORKER_PAYLOAD)
+        if ceiling <= HISTORY_WORKER_EXPORT_FLOOR:
+            return ceiling
+        if archive_service is None:
+            try:
+                if __package__:
+                    from . import host_archive_service as archive_service
+                else:
+                    import host_archive_service as archive_service
+            except ImportError:
+                return ceiling
+        return min(
+            ceiling,
+            max(HISTORY_WORKER_EXPORT_FLOOR, archive_service.direct_archive_limit()),
+        )
+    raise FixedError(WORKER)
+
+
 HISTORY_WORKER_ACTION_TIMEOUT = 180
 FIXED_MESSAGES = frozenset(
     (
@@ -2117,7 +2151,13 @@ def history_worker():
                     else checked_export(bounded_request, session)
                 )
                 body = json.dumps(value).encode("utf-8")
-                if len(body) > HISTORY_WORKER_PAYLOAD:
+                action_limit = min(
+                    HISTORY_WORKER_PAYLOAD,
+                    HISTORY_WORKER_SESSIONS_PAYLOAD
+                    if action == "sessions"
+                    else HISTORY_WORKER_EXPORT_PAYLOAD,
+                )
+                if len(body) > action_limit:
                     raise FixedError(WORKER)
             except FixedError as error:
                 reason = str(error)

@@ -460,6 +460,15 @@ def _sanitized_browser_env(box):
     return env
 
 
+def _sanitized_ssh_env():
+    """Return host env for child ssh with PYTHON* variables stripped."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("PYTHON")
+    }
+
+
 def _open_browser_link(url, box):
     """Open the Studio URL locally without blocking the SSH PTY or leaking secrets."""
     if sys.platform.startswith("linux") and not (
@@ -473,6 +482,7 @@ def _open_browser_link(url, box):
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-I",
                     "-B",
                     "-c",
                     "import sys, webbrowser; webbrowser.open(sys.stdin.read())",
@@ -480,6 +490,7 @@ def _open_browser_link(url, box):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                cwd="/",
                 env=env,
                 start_new_session=True,
                 close_fds=True,
@@ -666,6 +677,8 @@ def run_ssh_web(box, web, *, open_browser=None):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    cwd="/",
+                    env=_sanitized_ssh_env(),
                     timeout=15,
                     check=False,
                 )
@@ -755,10 +768,12 @@ def run_ssh_web(box, web, *, open_browser=None):
             "fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])"
         )
         proc = subprocess.Popen(
-            [sys.executable, "-B", "-c", child_code, *master_cmd],
+            [sys.executable, "-I", "-S", "-B", "-c", child_code, *master_cmd],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
+            cwd="/",
+            env=_sanitized_ssh_env(),
             close_fds=True,
         )
         os.close(slave_fd)
@@ -880,6 +895,8 @@ def run_ssh_web(box, web, *, open_browser=None):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                cwd="/",
+                env=_sanitized_ssh_env(),
                 timeout=5,
                 check=False,
             )

@@ -1151,13 +1151,22 @@ class DashboardBackend:
         """
         env = self.box.maintenance_host_env()
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         command = ["opencode", "api", method.lower(), target]
         if value is not None:
             command.extend(["--data", json.dumps(value)])
         try:
-            result = self.box.run(
-                command, env=env, capture=True, private=True, timeout=30
-            )
+            with tempfile.TemporaryDirectory(prefix="oc-box-host-cli-") as neutral_cwd:
+                result = self.box.run(
+                    command,
+                    env=env,
+                    cwd=neutral_cwd,
+                    capture=True,
+                    private=True,
+                    timeout=30,
+                )
             return json.loads(result.stdout) if result.stdout.strip() else None
         except (self.box.BoxError, OSError, ValueError, subprocess.SubprocessError):
             raise DashboardError(
@@ -1189,14 +1198,20 @@ class DashboardBackend:
         return service.request(method, target, value)
 
     def _read_host_store_path(self, env, *, executable="opencode"):
+        fenced_env = dict(env)
+        fenced_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        fenced_env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+        fenced_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         try:
-            result = self.box.run(
-                [executable, "debug", "paths", "db"],
-                env=env,
-                capture=True,
-                private=True,
-                timeout=10,
-            )
+            with tempfile.TemporaryDirectory(prefix="oc-box-host-cli-") as neutral_cwd:
+                result = self.box.run(
+                    [executable, "debug", "paths", "db"],
+                    env=fenced_env,
+                    cwd=neutral_cwd,
+                    capture=True,
+                    private=True,
+                    timeout=10,
+                )
             candidate = result.stdout.strip()
             if (
                 not candidate.startswith("/")
@@ -1404,7 +1419,10 @@ class DashboardBackend:
                 raise TerminalAttachmentError("session-scope")
             stage = "client"
             arguments = [
-                "python3",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
                 "-c",
                 (self.box.PACKAGE / "session_terminal.py").read_text(),
                 connection["url"],

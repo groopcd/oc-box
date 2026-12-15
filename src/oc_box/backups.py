@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 
 if __package__:
@@ -525,7 +526,7 @@ def archive_command(
             ".",
         ]
     else:
-        result = [sys.executable, script, action, str(root)]
+        result = [sys.executable, "-I", "-B", script, action, str(root)]
     if private:
         result = ["podman", "unshare", *result]
     if limit is not None:
@@ -535,6 +536,23 @@ def archive_command(
     if excluded_inode is not None:
         result.extend(["--exclude-inode", *map(str, excluded_inode)])
     return result
+
+
+def image_sanitize_command(box, image_id, *, limit, decompressed_limit):
+    script = str(box.PACKAGE / "backup_archive.py")
+    return [
+        sys.executable,
+        "-I",
+        "-B",
+        script,
+        "sanitize-image",
+        "--image-id",
+        str(image_id),
+        "--limit",
+        str(limit),
+        "--decompressed-limit",
+        str(decompressed_limit),
+    ]
 
 
 def owned_volume(box, data):
@@ -1191,6 +1209,14 @@ def _make_workspace_backup(
                 command(box, "image", "rm", image_tag, check=False)
 
 
+def _has_unsafe_display_chars(value):
+    return any(
+        not char.isprintable()
+        or unicodedata.category(char) in ("Cc", "Cf", "Cs", "Co", "Cn")
+        for char in value
+    )
+
+
 def validate_manifest(box, value):
     if not isinstance(value, dict):
         raise BackupError("Invalid backup manifest.")
@@ -1206,7 +1232,8 @@ def validate_manifest(box, value):
             or Path(path) in (Path("/"), Path("/home"))
             or str(Path(path)) != path
             or ".." in Path(path).parts
-            or any(char in path for char in ("\0", "\n", ":", ","))
+            or any(char in path for char in ("\0", "\r", "\n", ":", ","))
+            or _has_unsafe_display_chars(path)
         ):
             raise BackupError("Invalid project path in backup manifest.")
     config = value.get("configuration")
@@ -1219,6 +1246,7 @@ def validate_manifest(box, value):
         or str(Path(config["home"])) != config["home"]
         or ".." in Path(config["home"]).parts
         or any(char in config["home"] for char in ("\0", "\r", "\n", ":", ","))
+        or _has_unsafe_display_chars(config["home"])
         or not isinstance(config.get("devices"), list)
         or not all(isinstance(item, str) for item in config["devices"])
         or not isinstance(config.get("podman_args"), list)
@@ -1271,7 +1299,10 @@ def validate_manifest(box, value):
         len(config["devices"]) > 128
         or len(config["podman_args"]) > 128
         or any(
-            "\0" in item or "\r" in item or "\n" in item
+            "\0" in item
+            or "\r" in item
+            or "\n" in item
+            or _has_unsafe_display_chars(item)
             for item in config["devices"] + config["podman_args"]
         )
     ):
@@ -1279,7 +1310,9 @@ def validate_manifest(box, value):
     if (
         not isinstance(config.get("ready"), bool)
         or not isinstance(value.get("architecture"), str)
+        or _has_unsafe_display_chars(value["architecture"])
         or not isinstance(value.get("created_at"), str)
+        or _has_unsafe_display_chars(value["created_at"])
     ):
         raise BackupError("Invalid backup platform/setup metadata.")
     for location in (value["container_project"], config["home"]):
@@ -1747,6 +1780,7 @@ def _rollback_restore(
     completion_attempted,
     create_returned,
     interaction,
+    image_rollback_id=None,
 ):
     directory = record_path.parent
     fenced = _stage_entry_matches(directory, registry_identity)
@@ -1776,6 +1810,26 @@ def _rollback_restore(
                 cleanup_ok = removed and cleanup_ok
             except (Exception, KeyboardInterrupt):
                 cleanup_ok = False
+        if image_rollback_id is not None:
+            # Best-effort fail-safe cleanup of an image newly loaded by this
+            # failed restore; pre-existing images are never removed.
+            try:
+                exists = command(box, "image", "exists", image_rollback_id, check=False)
+                if exists.returncode == 0:
+                    inspected = json.loads(
+                        command(box, "image", "inspect", image_rollback_id).stdout
+                    )
+                    if (
+                        isinstance(inspected, list)
+                        and len(inspected) == 1
+                        and inspected[0]
+                        .get("Id", inspected[0].get("ID", ""))
+                        .removeprefix("sha256:")
+                        == image_rollback_id.removeprefix("sha256:")
+                    ):
+                        command(box, "image", "rm", image_rollback_id, check=False)
+            except (Exception, KeyboardInterrupt):
+                pass
         if stage_attempted:
             try:
                 if _stage_entry_matches(staged_target, stage_identity):
@@ -1999,6 +2053,7 @@ def _restore_workspace(
         activation_attempted = False
         completion_attempted = False
         create_returned = set()
+        image_rollback_id = None
         success = False
         _check_reviewed_parent(destination.parent, expected_parent)
         directory.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -2122,11 +2177,33 @@ def _restore_workspace(
                 if manifest["kind"] == "full":
                     if interaction is not None:
                         interaction.stage("image")
+                    image_absent_before = (
+                        command(
+                            box, "image", "exists", data["image"], check=False
+                        ).returncode
+                        == 1
+                    )
+                    if image_absent_before:
+                        image_rollback_id = data["image"]
+                    archive_limit = min(
+                        manifest["expanded_byte_limit"],
+                        backup_archive.IMAGE_ARCHIVE_MAX_BYTES,
+                    )
+                    decompressed_limit = min(
+                        manifest["expanded_byte_limit"],
+                        backup_archive.IMAGE_DECOMPRESSED_MAX_BYTES,
+                    )
                     with box.loading_stage("Loading backed-up container OS image"):
                         crypto.decrypt_stream(
                             encrypted / "image.age",
                             private,
                             ["podman", "load", "--quiet"],
+                            filter_command=image_sanitize_command(
+                                box,
+                                data["image"],
+                                limit=archive_limit,
+                                decompressed_limit=decompressed_limit,
+                            ),
                         )
                     image = json.loads(
                         command(box, "image", "inspect", data["image"]).stdout
@@ -2208,6 +2285,7 @@ def _restore_workspace(
                         completion_attempted=completion_attempted,
                         create_returned=create_returned,
                         interaction=interaction,
+                        image_rollback_id=image_rollback_id,
                     )
         if interaction is not None:
             interaction.inspection(

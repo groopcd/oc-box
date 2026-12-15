@@ -87,8 +87,12 @@ jobs:
           apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --mirror azure --force-ipv4)
           sudo apt-get -c "$apt_config" update
           sudo apt-get -c "$apt_config" install -y --no-install-recommends poppler-utils age
-          npm install --prefix "$RUNNER_TEMP/opencode-v1" --no-audit --no-fund opencode-ai@1.19.5
-          npm install --prefix "$RUNNER_TEMP/opencode-v2" --no-audit --no-fund @opencode/cli@2.2.6
+          npm install --prefix "$RUNNER_TEMP/opencode-v1" --ignore-scripts --no-audit --no-fund opencode-ai@1.19.5
+          ln -sf ../opencode-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v1/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v1/node_modules/.bin/opencode"
+          npm install --prefix "$RUNNER_TEMP/opencode-v2" --ignore-scripts --no-audit --no-fund @opencode/cli@2.2.6
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
       - name: Offline V1 and V2 native integration
         run: |
           trap 'printf "::error title=Native integration command failed::%s\n" "$BASH_COMMAND"' ERR
@@ -131,7 +135,10 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install unmodified OpenCode ${{ matrix.opencode }} in temporary storage
-        run: npm install --prefix "$RUNNER_TEMP/opencode-v23" --no-audit --no-fund @opencode/cli@${{ matrix.opencode }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/opencode-v23" --ignore-scripts --no-audit --no-fund @opencode/cli@${{ matrix.opencode }}
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
       - name: Record the exact selected native version
         run: '"$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode" --version'
       - name: Native retained-subagent history snapshot regression
@@ -238,7 +245,9 @@ jobs:
           apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --mirror azure --force-ipv4)
           sudo apt-get -c "$apt_config" update
           sudo apt-get -c "$apt_config" install -y --no-install-recommends poppler-utils
-          npm install --prefix "$RUNNER_TEMP/opencode-v2-native-2-3" --no-audit --no-fund @opencode/cli@2.3.0
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-native-2-3" --ignore-scripts --no-audit --no-fund @opencode/cli@2.3.0
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
       - name: Offline native integration without OpenCode 1.x
         run: >-
           python3 -B tests/smoke_v2.py --v2-only
@@ -267,7 +276,10 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install current stable OpenCode 2.x in temporary storage
-        run: npm install --prefix "$RUNNER_TEMP/opencode-v2-web" --no-audit --no-fund '@opencode/cli@2'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-web" --ignore-scripts --no-audit --no-fund '@opencode/cli@2'
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
       - name: Native Studio live attach and session smoke
         run: |
           opencode="$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
@@ -335,7 +347,9 @@ jobs:
         env:
           BROWSER: ${{ matrix.browser }}
         run: |
-          npm install --prefix "$RUNNER_TEMP/opencode-v2-browser" --no-audit --no-fund '@opencode/cli@2'
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-browser" --ignore-scripts --no-audit --no-fund '@opencode/cli@2'
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-browser/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2-browser/node_modules/.bin/opencode"
           python3 -m venv "$RUNNER_TEMP/studio-browser-tests"
           "$RUNNER_TEMP/studio-browser-tests/bin/python" -m pip install 'playwright>=1.50'
           "$RUNNER_TEMP/studio-browser-tests/bin/python" -m playwright install --with-deps "$BROWSER"

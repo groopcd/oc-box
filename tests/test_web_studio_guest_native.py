@@ -122,7 +122,7 @@ class ManagedGuestCookieTests(unittest.TestCase):
                     "/usr/bin/env",
                     "-i",
                     "PATH=/usr/bin:/bin",
-                    "python3",
+                    "/usr/bin/python3",
                     "-I",
                     "-S",
                     "-B",
