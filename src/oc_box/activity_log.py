@@ -175,6 +175,7 @@ REASONS = frozenset(
         "build-plugin-failed",
         "stage-image",
         "scratch-creation",
+        "write-unclean",
     }
 )
 METRICS = frozenset(

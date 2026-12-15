@@ -372,6 +372,23 @@ class ActivityLogTests(ActivityJournalFixture):
             + " ".join(f"{k}={v}" for k, v in sorted(realistic.items())),
         )
 
+        self.assertIn("write-unclean", journal.REASONS)
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="start",
+                workspace="a" * 32,
+                outcome="failure",
+                level="debug",
+                stage="private-endpoint",
+                reason="write-unclean",
+                root=self.root,
+            )
+        )
+        records_with_unclean = journal.read_events(self.root, strict_snapshot=True)
+        self.assertEqual(len(records_with_unclean), 4)
+        self.assertEqual(records_with_unclean[-1]["reason"], "write-unclean")
+
         # Invalid metric names, negative, oversized, non-int values must be rejected.
         before = self.active.read_bytes()
         for bad_metrics in (

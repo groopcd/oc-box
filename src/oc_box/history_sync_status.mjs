@@ -10,7 +10,7 @@ const PROC_SUPER_MAGIC = 0x9fa0
 const TMPFS_MAGIC = 0x01021994
 
 const STATES = new Set(["starting", "syncing", "synced", "paused", "deferred", "error"])
-const REASONS = new Set(["active", "host-service", "lock-busy", "error"])
+const REASONS = new Set(["active", "host-service", "lock-busy", "quit-sync", "error"])
 const FIELDS = new Set([
   "version",
   "generation",
@@ -214,7 +214,12 @@ export function formatSidebarStatus(status, options = {}) {
       }
     }
     case "deferred": {
-      const why = status.reason === "host-service" ? "host service" : "busy"
+      const why =
+        status.reason === "host-service"
+          ? "host service"
+          : status.reason === "quit-sync"
+            ? "on exit"
+            : "busy"
       return {
         icon: "◌",
         label: "Deferred",

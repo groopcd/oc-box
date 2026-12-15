@@ -218,6 +218,10 @@ test("formatSidebarStatus covers every state, reason, zero-session, disabled, an
     { icon: "◌", label: "Deferred", detail: "13/14 · busy", tone: "warning", percent: 92 },
   )
   assert.deepEqual(
+    formatSidebarStatus({ ...baseSnapshot, state: "deferred", reason: "quit-sync", synced: 13, total: 14, pending: 1, percent: 92 }),
+    { icon: "◌", label: "Deferred", detail: "13/14 · on exit", tone: "warning", percent: 92 },
+  )
+  assert.deepEqual(
     formatSidebarStatus({ ...baseSnapshot, state: "starting", synced: 0, total: 0, percent: 0 }),
     { icon: "◌", label: "Starting", detail: "checking...", tone: "muted", percent: null },
   )
