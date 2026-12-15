@@ -2,6 +2,7 @@
 
 [![Stable release](https://img.shields.io/github/v/release/groopcd/oc-box?label=stable)](https://github.com/groopcd/oc-box/releases/latest)
 [![Development pre-release](https://img.shields.io/github/v/release/groopcd/oc-box?include_prereleases&sort=date&filter=*.dev0&label=devel)](https://github.com/groopcd/oc-box/releases?q=prerelease%3Atrue)
+[![Documentation Hub](https://img.shields.io/badge/docs-hub-0ea5e9)](https://groopcd.github.io/oc-box/)
 
 **Persistent rootless Podman development environments for unmodified OpenCode.**
 
@@ -39,6 +40,15 @@ development `2.1`), captured from the real interface with unmodified OpenCode
 2.5.1 and synthetic `orbit-web` data — no host data, credentials, or live
 provider inference. [Web interface reference](docs/cli.md#web--browser-interface) ·
 [See the earlier Dashboard capture](docs/assets/readme-web-interface.md).*
+
+![Unmodified OpenCode 2.5.1 TUI inside oc-box showing all 7 oc-box features active, live History sync progress in the right sidebar, and inline timestamps with synthetic orbit-web data](docs/assets/readme-opencode-tui.png)
+
+*Unmodified OpenCode 2.5.1 running inside `oc-box` with all bundled TUI features
+and add-ons active (`Host drop`, `Clipboard`, `Host file open`, `Image preview`,
+`Live sync`, `Activity timeline`, `Inline timestamps`) plus the live **History sync**
+sidebar status, captured with synthetic `orbit-web` data.
+[Preferences reference](docs/cli.md#preferences) ·
+[TUI add-ons](docs/cli.md#addon).*
 
 ## Why oc-box?
 
@@ -169,6 +179,8 @@ reading activity logs. Help does not need or change a workspace.
 | Open a remote host's Studio locally over SSH | `oc-box web --ssh-host user@devbox --project /work/demo` |
 | Prepare a remote Studio for manual SSH port forwarding | `oc-box web --ssh --project ~/devel/demo` |
 | Inspect workspaces in the Textual dashboard | `oc-box tui --read-only` |
+| Configure workspace UI preferences & live sync | `oc-box preferences --project ~/devel/demo --table` |
+| Enable bundled OpenCode TUI add-ons | `oc-box addon activity-timeline on` / `inline-timestamps on` |
 | Read fixed startup/preparation metadata | `oc-box logs --tail` |
 | Import history, repair identity or rebuild the OS | [Manage workspaces](docs/guides/workspaces.md) |
 | Protect a workspace before changing it | [Back up and restore](docs/guides/backups.md) |
@@ -212,6 +224,30 @@ oc-box doctor --feature launch-standalone
 oc-box create --project ~/devel/demo --standalone
 oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
 oc-box create --project ~/devel/demo --standalone --verify-runtime --no-start
+```
+
+### Workspace preferences, TUI add-ons, and web settings
+
+Per-workspace UI preferences and bundled native OpenCode V2 TUI add-ons persist
+on the host in `ui-preferences.json` without modifying OpenCode or starting the
+container:
+
+```sh
+# Inspect saved and default preferences for a workspace:
+oc-box preferences --project ~/devel/demo --table
+
+# Enable or tune workspace UI features (host drop, clipboard, file open, image preview, live history sync, sidebars):
+oc-box preferences --project ~/devel/demo --host-clipboard on --host-file-open on --image-preview on
+oc-box preferences --project ~/devel/demo --live-history-sync on --live-history-sync-sidebar on --features-sidebar on
+oc-box preferences --project ~/devel/demo --startup-logo graphics
+
+# List or toggle bundled native OpenCode V2 TUI add-ons (off by default):
+oc-box addon
+oc-box addon activity-timeline on     # Adds /activity-timeline and Ctrl+P panel
+oc-box addon inline-timestamps on     # Shows date/time below matched transcript rows
+
+# Override live history sync per web Studio launch (or manage live preferences from Studio's Settings tab):
+oc-box web --project ~/devel/demo --live-history-sync --live-history-sync-sidebar
 ```
 
 `--status` does not start or stop containers. Normal 2.x terminal attachment
