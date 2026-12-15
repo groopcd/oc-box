@@ -861,6 +861,7 @@ class DashboardBackend:
         self.box = box
         self._queries = _PrivateQueries(box)
         self.sampler = HostSampler()
+        self.cpu_sampler = status_report.ContainerCpuSampler()
         self._fix_reviews = {}
         self._fix_lock = threading.Lock()
         self._fix_collection = 0
@@ -1104,6 +1105,7 @@ class DashboardBackend:
             podman=self._podman,
             session_state=self.box.session_state,
             scan_storage=scan_storage,
+            cpu_sampler=self.cpu_sampler,
         )
         # Native status has historical raw-option/error fields. They are never
         # a dashboard data source: create arguments can contain private values.

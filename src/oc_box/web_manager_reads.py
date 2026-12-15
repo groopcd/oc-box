@@ -11,6 +11,7 @@ import subprocess
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 if __package__:
     from . import (
@@ -158,6 +159,31 @@ def parse_read(scope, *, actual_origin, method, target, headers, body):
     raise web_manager_data.ManagerDataError()
 
 
+_OWNER_CPU_SAMPLERS_LOCK = Lock()
+_OWNER_CPU_SAMPLERS = WeakKeyDictionary()
+
+
+def _owner_cpu_sampler(owner):
+    """Return a per-owner ContainerCpuSampler for live interval CPU deltas."""
+    # HeldResidentOwner is slotted without __weakref__ (Python 3.10+ compat),
+    # while its 1:1 ResidentOwnerProducer is weakrefable and identity-bound.
+    key = (
+        owner._producer
+        if type(owner) is HeldResidentOwner
+        and getattr(owner, "_producer", None) is not None
+        else owner
+    )
+    try:
+        with _OWNER_CPU_SAMPLERS_LOCK:
+            sampler = _OWNER_CPU_SAMPLERS.get(key)
+            if sampler is None:
+                sampler = status_report.ContainerCpuSampler(max_entries=4)
+                _OWNER_CPU_SAMPLERS[key] = sampler
+            return sampler
+    except TypeError:
+        return status_report.ContainerCpuSampler(max_entries=4)
+
+
 class WorkspaceReportCollector:
     """Use one pinned host registration and the existing status collector.
 
@@ -167,7 +193,7 @@ class WorkspaceReportCollector:
     Raw reports are private until projected.
     """
 
-    def __init__(self, box, scope, record):
+    def __init__(self, box, scope, record, *, cpu_sampler=None):
         if (
             type(scope) is not web_manager_data.WorkspaceScope
             or type(record) is not tui_storage.WorkspaceActionRecord
@@ -179,6 +205,7 @@ class WorkspaceReportCollector:
         self._box = box
         self._scope = scope
         self._record = record
+        self._cpu_sampler = cpu_sampler
 
     def _current(self):
         if os.environ.get("OC_BOX_CONTAINER") == "1":
@@ -228,12 +255,18 @@ class WorkspaceReportCollector:
         # Do not let a reused container name substitute another engine resource.
         registration = {**found.data, "container": scope.container_id}
 
+        extra = (
+            {"cpu_sampler": self._cpu_sampler}
+            if self._cpu_sampler is not None and "cpu_sampler" not in options
+            else {}
+        )
         report = status_report.collect_reports(
             [(found.row.record_path, registration)],
             podman=podman,
             # Status and sizes need no retained host-session metadata.
             session_state=lambda _path: {},
             scan_storage=scan_storage,
+            **extra,
             **options,
         )
         self._current()
@@ -296,7 +329,14 @@ def original_workspace_read(owner, identity, query, *, deadline, current):
             raise web_manager_data.ManagerDataError()
     elif record.row.record_path != owner.owner.path or record.data != owner.data:
         raise web_manager_data.ManagerDataError()
-    collector = WorkspaceReportCollector(box, scope, record)
+    collector = WorkspaceReportCollector(
+        box,
+        scope,
+        record,
+        cpu_sampler=_owner_cpu_sampler(owner)
+        if query.kind is ReadKind.STATUS
+        else None,
+    )
 
     if query.kind is ReadKind.SESSIONS:
 

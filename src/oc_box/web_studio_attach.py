@@ -274,6 +274,11 @@ class AttachedStudioOwner:
         self._reviewed_gateway = None
         self._lock = Lock()
         self._host_sampler = None
+        if __package__:
+            from . import status_report as _status_report
+        else:
+            import status_report as _status_report
+        self._cpu_sampler = _status_report.ContainerCpuSampler(max_entries=4)
         self.owner = _AttachedOwnerHandle(
             box, path, self.data, self._connection, self, owner=owner
         )
@@ -815,7 +820,7 @@ class AttachedStudioOwner:
             "features": features,
         }
 
-    def _collect_workspace_report(self):
+    def _collect_workspace_report(self, *, sample_metrics=True):
         """Collect live Podman inspect + stats report for this pinned workspace."""
         if __package__:
             from . import status_report
@@ -828,6 +833,23 @@ class AttachedStudioOwner:
         def podman(*args, **kwargs):
             return box.podman(*args, env=env, private=True, **kwargs)
 
+        cpu_sampler = None
+        if sample_metrics:
+            cpu_sampler = getattr(self, "_cpu_sampler", None)
+            if cpu_sampler is None:
+                lock = getattr(self, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        cpu_sampler = getattr(self, "_cpu_sampler", None)
+                        if cpu_sampler is None:
+                            cpu_sampler = status_report.ContainerCpuSampler(
+                                max_entries=4
+                            )
+                            self._cpu_sampler = cpu_sampler
+                else:
+                    cpu_sampler = status_report.ContainerCpuSampler(max_entries=4)
+                    self._cpu_sampler = cpu_sampler
+
         return status_report.collect_reports(
             [(self.owner.path, self.pinned_data())],
             podman=podman,
@@ -835,6 +857,8 @@ class AttachedStudioOwner:
             scan_storage=False,
             include_storage=False,
             include_filesystems=False,
+            sample_metrics=sample_metrics,
+            cpu_sampler=cpu_sampler,
         )
 
     def live_status_snapshot(self):
@@ -1003,7 +1027,7 @@ class AttachedStudioOwner:
         wid = self.data["id"]
         box = self.owner.box
         try:
-            report = self._collect_workspace_report()
+            report = self._collect_workspace_report(sample_metrics=False)
             item = next(
                 (
                     row
