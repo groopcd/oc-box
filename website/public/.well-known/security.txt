@@ -1,0 +1,6 @@
+Contact: mailto:paulo.miguel.dias@oc-box.org
+Contact: https://github.com/groopcd/oc-box/security/advisories/new
+Expires: 2027-12-15T00:00:00.000Z
+Policy: https://oc-box.org/docs/security/
+Canonical: https://oc-box.org/.well-known/security.txt
+Preferred-Languages: en
