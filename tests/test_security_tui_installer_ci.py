@@ -27,7 +27,11 @@ from oc_box import (
     tui_sessions as sessions,
 )
 from tools import linkedin_editorial as editorial
-from tools import release_python_deps
+
+try:
+    from tools import release_python_deps
+except ModuleNotFoundError:
+    release_python_deps = None
 
 APP = Path(__file__).resolve().parents[1]
 TUI_AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -792,6 +796,7 @@ class M10bBootstrapUvHardeningTests(unittest.TestCase):
                 self.assertEqual(leftovers, [])
 
 
+@unittest.skipIf(release_python_deps is None, "tomllib requires Python 3.11+")
 class M10cReleaseBuildLockfileTests(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 11), "release tool uses stdlib tomllib")
     def test_committed_lockfile_matches_manifest_and_publish_workflow_enforces_hashes(

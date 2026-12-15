@@ -1250,7 +1250,10 @@ class WorkspaceMarkerReaderTests(unittest.TestCase):
             box.find_workspace(proj)
 
         args_all = box.parser().parse_args(["purge", "--all", "--yes"])
-        with self.assertRaisesRegex(box.BoxError, "refusing --all"):
+        with (
+            patch.object(box.dependencies, "require"),
+            self.assertRaisesRegex(box.BoxError, "refusing --all"),
+        ):
             box.purge(path, data, args_all, before_effects=lambda: None)
         self.assertTrue(proj.is_dir())
         self.assertTrue(stat.S_ISFIFO(marker.lstat().st_mode))
@@ -1258,6 +1261,7 @@ class WorkspaceMarkerReaderTests(unittest.TestCase):
         # Plain purge removes workspace resources/registry without unlinking unsafe FIFO marker.
         args_plain = box.parser().parse_args(["purge", "--yes"])
         with (
+            patch.object(box.dependencies, "require"),
             patch.object(box, "detect_opencode_release", return_value="1.19.5"),
             patch.object(box, "inspect_owned", return_value=None),
             patch.object(box, "stop_container"),

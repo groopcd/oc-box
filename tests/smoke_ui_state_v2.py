@@ -374,7 +374,7 @@ class Client(PreferencesClient):
             interactive=True,
             ui_owner=owner,
         )
-        names = json.loads(command[5])
+        names = json.loads(command[command.index("-c") + 2])
         self.client_id = names["OC_BOX_UI_STATE_CLIENT"]
         self.transport = transport
         self.metadata_bound = (
