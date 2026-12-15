@@ -275,11 +275,14 @@ def validate_purpose(root, current):
                     ("1.9", ".dev0"),
                 )
             )
-            or bool(
-                re.fullmatch(
-                    r"(?:2\.0\.(?:0|[1-9]\d*)|2\.1\.(?:0|[1-9]\d*)\.dev0)\+g"
-                    + re.escape(original["commit"][:7]),
-                    original["version"],
+            or (
+                isinstance(original["version"], str)
+                and bool(
+                    re.fullmatch(
+                        r"(?:2\.0\.(?:0|[1-9]\d*)|2\.1\.(?:0|[1-9]\d*)\.dev0)\+g"
+                        + re.escape(original["commit"][:7]),
+                        original["version"],
+                    )
                 )
             )
         )
