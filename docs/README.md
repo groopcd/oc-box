@@ -56,6 +56,7 @@ task guides do not replace it.
 
 | Reference | Contents |
 | --- | --- |
+| [Live 3-Pane Web Studio](web-studio.md) | Visual tab-by-tab tour of `oc-box web` (Status, Sessions, Logs, Storage, Terminals, Settings, Chat focus) with synthetic screenshots |
 | [Commands and options](cli.md) | Every CLI command, flag, configuration path, lifecycle rule and troubleshooting entry |
 | [OpenCode 2.x compatibility](opencode-2.md) | Native version differences, environment/service strategy, history and downgrade |
 | [Workspace dashboard](tui.md) | Installation, sections, keyboard controls, settings, clipboard and guarded operations |

@@ -1,0 +1,656 @@
+---
+const rawBase = import.meta.env.BASE_URL || "/";
+const base = rawBase === "/" ? "" : rawBase.replace(/\/+$/, "");
+
+const installs = [
+  {
+    id: "curl",
+    label: "GitHub curl (Recommended)",
+    cmd: "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh",
+  },
+  {
+    id: "pipx",
+    label: "pipx",
+    cmd: "pipx install oc-box",
+  },
+  {
+    id: "uv",
+    label: "uv tool",
+    cmd: "uv tool install oc-box",
+  },
+  {
+    id: "pip",
+    label: "pip (venv)",
+    cmd: "python -m pip install oc-box",
+  },
+];
+
+const gallery = [
+  {
+    id: "web",
+    label: "Live Web Studio (7 views)",
+    tabs: [
+      {
+        id: "web-status",
+        label: "Status",
+        src: `${base}/assets/web/status.png`,
+        title: "Live 3-Pane Web Studio · Status",
+        caption: "Pinned OPEN TUI TABS, collapsible Recent history, Session Sidebar, Markdown chat with attachments, and live 2s SVG sparkline Status cards.",
+        docHref: `${base}/docs/web-studio/#1-status-tab-default-3-pane-studio`,
+        docLabel: "Web Studio Status docs →",
+      },
+      {
+        id: "web-sessions",
+        label: "Sessions",
+        src: `${base}/assets/web/sessions.png`,
+        title: "Live Web Studio · Sessions",
+        caption: "Paginated workspace session inventory with archive filters, local favorites, session tree inspection, and guarded archive/delete reviews.",
+        docHref: `${base}/docs/web-studio/#2-sessions-tab`,
+        docLabel: "Sessions tab docs →",
+      },
+      {
+        id: "web-logs",
+        label: "Logs",
+        src: `${base}/assets/web/logs.png`,
+        title: "Live Web Studio · Logs",
+        caption: "Private host activity journal with severity/text filtering, live follow, and history.pass sync phase metrics (inventory_ms, db_hash_ms, db_fastpath_hits).",
+        docHref: `${base}/docs/web-studio/#3-logs-tab`,
+        docLabel: "Logs tab docs →",
+      },
+      {
+        id: "web-storage",
+        label: "Storage",
+        src: `${base}/assets/web/storage.png`,
+        title: "Live Web Studio · Storage",
+        caption: "On-demand storage inventory and Measure usage scan for writable container layers, private home volumes, and project directories.",
+        docHref: `${base}/docs/web-studio/#4-storage-tab`,
+        docLabel: "Storage tab docs →",
+      },
+      {
+        id: "web-terminals",
+        label: "Terminals",
+        src: `${base}/assets/web/terminals.png`,
+        title: "Live Web Studio · Terminals",
+        caption: "Dynamic zero-scroll persistent session shell attached directly inside the Inspector (with host approval, detach, and pop-out window support).",
+        docHref: `${base}/docs/web-studio/#5-terminals-tab`,
+        docLabel: "Terminals tab docs →",
+      },
+      {
+        id: "web-settings",
+        label: "Settings",
+        src: `${base}/assets/web/settings.png`,
+        title: "Live Web Studio · Settings",
+        caption: "Live browser preferences, host activity logging, workspace UI preferences (host drop, clipboard, live sync, TUI add-ons), and auto-scaling resource ceilings.",
+        docHref: `${base}/docs/web-studio/#6-settings-tab`,
+        docLabel: "Settings tab docs →",
+      },
+      {
+        id: "web-focus",
+        label: "Chat focus",
+        src: `${base}/assets/web/chat-focus.png`,
+        title: "Live Web Studio · Chat focus",
+        caption: "Full-width fluid Markdown conversation mode with unclipped 128 KiB messages, tables, syntax code blocks, and drag-and-drop/clipboard attachments.",
+        docHref: `${base}/docs/web-studio/#7-chat-focus-layout`,
+        docLabel: "Chat focus docs →",
+      },
+    ],
+  },
+  {
+    id: "tui",
+    label: "Textual TUI Dashboard (7 tabs)",
+    tabs: [
+      {
+        id: "tui-hero",
+        label: "Overview",
+        src: `${base}/assets/readme-hero.png`,
+        title: "Textual Dashboard · Hero Overview",
+        caption: "Real Textual compositor capture with Braille 3D cube mark, host resource cards, workspace table, Healthy/Warning/Critical pressure monitor, and inspector.",
+        docHref: `${base}/docs/tui/`,
+        docLabel: "TUI Dashboard guide →",
+      },
+      {
+        id: "tui-status",
+        label: "Status",
+        src: `${base}/assets/tui/status.png`,
+        title: "Textual TUI · Status Tab",
+        caption: "Live CPU/RAM/filesystem cards, multi-workspace pressure counts, and side-by-side Resource pressure & mount details.",
+        docHref: `${base}/docs/tui/#1-status`,
+        docLabel: "TUI Status docs →",
+      },
+      {
+        id: "tui-settings",
+        label: "Settings",
+        src: `${base}/assets/tui/settings.png`,
+        title: "Textual TUI · Settings Tab",
+        caption: "Inline form covering Monitoring, Display, Sessions, Logs, Resources, and Safety preference groups.",
+        docHref: `${base}/docs/tui/#2-settings`,
+        docLabel: "TUI Settings docs →",
+      },
+      {
+        id: "tui-sessions",
+        label: "Sessions",
+        src: `${base}/assets/tui/sessions.png`,
+        title: "Textual TUI · Sessions Tab",
+        caption: "Metadata-only root, child, and archived session catalog with explicit host connection controls.",
+        docHref: `${base}/docs/tui/#3-sessions`,
+        docLabel: "TUI Sessions docs →",
+      },
+      {
+        id: "tui-terminals",
+        label: "Terminals",
+        src: `${base}/assets/tui/terminals.png`,
+        title: "Textual TUI · Terminals Tab",
+        caption: "Embedded native session terminal attachment with interactive Choose session picker and guarded detach.",
+        docHref: `${base}/docs/tui/#4-terminals`,
+        docLabel: "TUI Terminals docs →",
+      },
+      {
+        id: "tui-logs",
+        label: "Logs",
+        src: `${base}/assets/tui/logs.png`,
+        title: "Textual TUI · Logs Tab",
+        caption: "Searchable private activity journal with source-scoped match counters and zero secret leakage.",
+        docHref: `${base}/docs/tui/#5-logs`,
+        docLabel: "TUI Logs docs →",
+      },
+      {
+        id: "tui-storage",
+        label: "Storage",
+        src: `${base}/assets/tui/storage.png`,
+        title: "Textual TUI · Storage Tab",
+        caption: "All-workspaces storage breakdown with explicit on-demand scans and guarded single-target maintenance.",
+        docHref: `${base}/docs/tui/#6-storage`,
+        docLabel: "TUI Storage docs →",
+      },
+      {
+        id: "tui-backups",
+        label: "Backup / Restore",
+        src: `${base}/assets/tui/backups.png`,
+        title: "Textual TUI · Backup & Restore Tab",
+        caption: "Encrypted full and portable workspace archives, session-tree exports, and fresh stopped restores.",
+        docHref: `${base}/docs/tui/#7-backup--restore`,
+        docLabel: "TUI Backup docs →",
+      },
+    ],
+  },
+  {
+    id: "opencode",
+    label: "OpenCode 2.5.1 TUI (All Features)",
+    tabs: [
+      {
+        id: "oc-all",
+        label: "All 7 Features + History Sync",
+        src: `${base}/assets/readme-opencode-tui.png`,
+        title: "Unmodified OpenCode 2.5.1 TUI · All oc-box Features Active",
+        caption: "Real unmodified OpenCode 2.5.1 running inside oc-box with all 7 features Active (Host drop, Clipboard, Host file open, Image preview, Live sync, Activity timeline, Inline timestamps) plus live History sync 13/13 (100%) in the right sidebar.",
+        docHref: `${base}/docs/cli/#preferences`,
+        docLabel: "Preferences & Add-ons docs →",
+      },
+    ],
+  },
+];
+
+const modes = [
+  {
+    id: "ssl",
+    label: "Local HTTPS (--ssl)",
+    heading: "Zero-Warning Local HTTPS Studio",
+    desc: "Default --ssl mints a burn-after-signing ephemeral .localhost-constrained ECDSA P-256 session CA (destroying the CA key before serving) so Brave, Chromium, and Firefox open HTTPS Studio with zero password prompts and zero browser warnings. Optional persistent encrypted CA and zero-NSS self-signed modes are built in too.",
+    docHref: `${base}/docs/cli/#--ssl`,
+    docLabel: "Read --ssl reference →",
+    code: `# Default local HTTPS (ephemeral .localhost CA; 0 prompts, 0 warnings):
+oc-box web --project ~/devel/demo --ssl
+
+# Optional persistent passphrase-encrypted local Studio CA:
+oc-box web --ssl-install-ca
+oc-box web --project ~/devel/demo --ssl --ssl-persistent-ca
+oc-box web --ssl-remove-ca
+
+# Skip browser trust stores completely (transient self-signed + same-tab bounce):
+oc-box web --project ~/devel/demo --ssl --ssl-self-signed`,
+  },
+  {
+    id: "ssh",
+    label: "Remote SSH (--ssh-host)",
+    heading: "One-Command Remote Studio Over SSH",
+    desc: "Open a remote Linux host's live 3-pane Studio in your local desktop browser without installing Podman or OpenCode locally. Uses hardened OpenSSH ControlPath multiplexing (ForwardAgent=no, ClearAllForwardings=yes, GatewayPorts=no) and supports --ssl.",
+    docHref: `${base}/docs/cli/#--ssh`,
+    docLabel: "Read --ssh & --ssh-host reference →",
+    code: `# One command on your local machine (no local Podman or OpenCode needed):
+oc-box web --ssh-host user@devbox --project /work/demo
+oc-box web --ssh-host user@devbox --project /work/demo --ssl
+
+# Manual 2-step workflow inside an existing remote SSH session:
+oc-box web --ssh --project ~/devel/demo
+oc-box web --ssh --ssl --project ~/devel/demo`,
+  },
+  {
+    id: "standalone",
+    label: "Standalone (--standalone)",
+    heading: "Self-Contained Containers Without Host OpenCode",
+    desc: "Create isolated rootless Podman workspaces that manage their own pinned OpenCode 2.x release completely inside the container — no host OpenCode binary required, with optional --verify-runtime and one-time --seed-config.",
+    docHref: `${base}/docs/cli/#--standalone`,
+    docLabel: "Read --standalone reference →",
+    code: `# Check host prerequisites without requiring a host OpenCode binary:
+oc-box doctor --feature launch-standalone
+
+# Create a self-contained workspace installing OpenCode inside the container:
+oc-box create --project ~/devel/demo --standalone
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
+oc-box create --project ~/devel/demo --standalone --verify-runtime --no-start`,
+  },
+  {
+    id: "prefs",
+    label: "Preferences & Add-ons",
+    heading: "Per-Workspace Preferences, Add-ons & Live Sync",
+    desc: "Tune host-only UI preferences (host drop, Ctrl+Y clipboard bridge, Ctrl-click host file opening, image preview, live history sync, sidebars) and toggle bundled native OpenCode V2 TUI add-ons without editing OpenCode or starting the container.",
+    docHref: `${base}/docs/cli/#preferences`,
+    docLabel: "Read preferences & addon reference →",
+    code: `# Inspect saved and default workspace UI preferences:
+oc-box preferences --project ~/devel/demo --table
+
+# Enable features and live history sync sidebars:
+oc-box preferences --project ~/devel/demo --host-clipboard on --host-file-open on --image-preview on
+oc-box preferences --project ~/devel/demo --live-history-sync on --live-history-sync-sidebar on --features-sidebar on
+
+# Enable bundled OpenCode V2 TUI add-ons:
+oc-box addon activity-timeline on   # Adds /activity-timeline and Ctrl+P panel
+oc-box addon inline-timestamps on   # Shows dates/times below matched transcript rows`,
+  },
+];
+---
+
+<div class="oc-landing">
+  <!-- HERO -->
+  <section class="oc-hero">
+    <div class="oc-pill">
+      <span class="oc-pill-dot" aria-hidden="true"></span>
+      <span>v2.0.0 Stable · v2.1.x Devel · GPL-3.0-or-later</span>
+    </div>
+    <div>
+      <div class="oc-hero-brand">
+        <img src={`${base}/oc-box-mark.svg`} alt="oc-box cube logo" width="52" height="52" />
+      </div>
+    </div>
+    <h1>
+      Persistent Linux dev environments for <span class="oc-hero-accent">unmodified OpenCode</span>.
+    </h1>
+    <p class="oc-hero-sub">
+      Give OpenCode its own rootless Podman container, compilers, SDKs, and services while mounting only your selected
+      project by default — with a <strong>Live 3-Pane Web Studio</strong>, <strong>Encrypted Host Vault</strong>, and
+      <strong>Textual TUI Dashboard</strong> included out of the box.
+    </p>
+
+    <div class="oc-install-box" data-oc-install>
+      <div class="oc-install-tabs" role="tablist" aria-label="Installation method">
+        {installs.map((item, idx) => (
+          <button
+            type="button"
+            class="oc-install-tab"
+            role="tab"
+            aria-selected={idx === 0 ? "true" : "false"}
+            data-install-cmd={item.cmd}
+          >
+            {item.label}
+          </button>
+        ))}
+        <button type="button" class="oc-copy-btn" data-install-copy>Copy</button>
+      </div>
+      <pre class="oc-install-cmd" data-install-display>{installs[0].cmd}</pre>
+    </div>
+
+    <p class="oc-install-note">
+      Stable <code>2.0</code> and development <code>2.1</code> install <strong>web Studio</strong>,
+      <strong>vault</strong>, and <strong>TUI</strong> by default. Ordinary CLI startup stays lazy and fast.
+    </p>
+
+    <div class="oc-cta-row">
+      <a class="oc-btn oc-btn-primary" href={`${base}/docs/getting-started/`}>Get Started →</a>
+      <a class="oc-btn oc-btn-secondary" href={`${base}/docs/web-studio/`}>Web Studio Tour</a>
+      <a class="oc-btn oc-btn-secondary" href={`${base}/docs/`}>Documentation Hub</a>
+      <a class="oc-btn oc-btn-secondary" href="https://github.com/groopcd/oc-box/releases" target="_blank" rel="noopener">
+        GitHub Releases
+      </a>
+    </div>
+  </section>
+
+  <!-- INTERACTIVE SCREENSHOT GALLERY -->
+  <section class="oc-section" id="interfaces">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">Real Interface Captures · Zero Mockups</p>
+      <h2>Explore Every Visual Tab &amp; Surface</h2>
+      <p>
+        Every screenshot below is rendered from the real production UI using 100% synthetic <code>orbit-web</code> data —
+        switch between all 7 Web Studio views, all 7 Textual TUI tabs, and OpenCode 2.5.1 with every feature active.
+      </p>
+    </div>
+
+    <div class="oc-gallery-shell" data-oc-gallery>
+      <div class="oc-cat-bar" role="tablist" aria-label="Interface family">
+        {gallery.map((cat, idx) => (
+          <button
+            type="button"
+            class="oc-cat-btn"
+            role="tab"
+            aria-selected={idx === 0 ? "true" : "false"}
+            data-cat={cat.id}
+          >
+            {cat.label}
+          </button>
+        ))}
+      </div>
+
+      {gallery.map((cat, catIdx) => (
+        <div
+          class="oc-sub-bar"
+          role="tablist"
+          aria-label={`${cat.label} tabs`}
+          data-sub-group={cat.id}
+          hidden={catIdx !== 0}
+        >
+          {cat.tabs.map((tab, tabIdx) => (
+            <button
+              type="button"
+              class="oc-sub-btn"
+              role="tab"
+              aria-selected={catIdx === 0 && tabIdx === 0 ? "true" : "false"}
+              data-src={tab.src}
+              data-title={tab.title}
+              data-caption={tab.caption}
+              data-doc-href={tab.docHref}
+              data-doc-label={tab.docLabel}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      ))}
+
+      <div class="oc-shot-frame" data-shot-trigger title="Click to inspect full resolution">
+        <img
+          data-shot-img
+          src={gallery[0].tabs[0].src}
+          alt={gallery[0].tabs[0].title}
+          loading="eager"
+        />
+      </div>
+
+      <div class="oc-shot-meta">
+        <p class="oc-shot-caption">
+          <strong data-shot-title>{gallery[0].tabs[0].title}:</strong>{" "}
+          <span data-shot-caption>{gallery[0].tabs[0].caption}</span>
+        </p>
+        <a class="oc-shot-link" data-shot-link href={gallery[0].tabs[0].docHref}>
+          {gallery[0].tabs[0].docLabel}
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- INTERACTIVE 2.0 MODES SHOWCASE -->
+  <section class="oc-section" id="modes">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">New in oc-box 2.0</p>
+      <h2>HTTPS Studio, Remote SSH, Standalone Containers &amp; Add-ons</h2>
+      <p>Run locally with zero-warning HTTPS, attach to a remote Linux devbox over SSH, or launch without host OpenCode.</p>
+    </div>
+
+    <div class="oc-modes-shell" data-oc-modes>
+      <div class="oc-modes-bar" role="tablist" aria-label="oc-box 2.0 modes">
+        {modes.map((m, idx) => (
+          <button
+            type="button"
+            class="oc-mode-btn"
+            role="tab"
+            aria-selected={idx === 0 ? "true" : "false"}
+            data-mode-id={m.id}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+
+      {modes.map((m, idx) => (
+        <div class="oc-mode-body" data-mode-panel={m.id} hidden={idx !== 0}>
+          <div class="oc-mode-info">
+            <h3>{m.heading}</h3>
+            <p>{m.desc}</p>
+            <a class="oc-shot-link" href={m.docHref}>{m.docLabel}</a>
+          </div>
+          <div class="oc-mode-code-wrap">
+            <div class="oc-mode-code-head">
+              <span>shell</span>
+              <button type="button" class="oc-copy-btn" data-mode-copy={m.code}>Copy</button>
+            </div>
+            <pre class="oc-mode-pre">{m.code}</pre>
+          </div>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  <!-- FEATURE BENTO GRID -->
+  <section class="oc-section" id="features">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">Architecture &amp; Capabilities</p>
+      <h2>Built for Everyday Linux Engineering</h2>
+      <p>Unmodified OpenCode inside rootless Podman, backed by fail-closed lifecycle and storage invariants.</p>
+    </div>
+
+    <div class="oc-bento">
+      <article class="oc-card">
+        <p class="oc-card-kicker">Browser UI</p>
+        <h3>Live 3-Pane Web Studio</h3>
+        <p>
+          Verified in Chromium, Brave, and Firefox. Includes fluid Markdown, up to 20 MiB attachments, live thinking
+          bar, auto-scroll to latest turn, live SVG sparklines, and dynamic zero-scroll Terminals.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Zero-Patch Native</p>
+        <h3>Unmodified OpenCode 2.x (and 1.x Legacy)</h3>
+        <p>
+          MCP servers, formatters, LSPs, and plugins run natively inside your workspace container. Legacy OpenCode 1.x
+          remains supported with its own dedicated guide.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Credentials &amp; Backups</p>
+        <h3>Encrypted Host Vault &amp; Archives</h3>
+        <p>
+          Secrets stay encrypted at rest on the host with masked controlling-TTY prompts, scoped per-workspace policy,
+          and encrypted full/portable workspace and session backups.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Continuity</p>
+        <h3>Fast <code>db_hashes</code> History Sync</h3>
+        <p>
+          Paced live background sync + authoritative exit sync short-circuits unchanged SQLite stores in milliseconds
+          while keeping fail-closed archive verification on every modified session.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Monitoring</p>
+        <h3>Textual TUI &amp; Pressure Controls</h3>
+        <p>
+          Inspect multi-workspace CPU/RAM/PID/storage pressure across all projects without starting containers, apply
+          live cgroup limits, and manage guarded restores.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Safety</p>
+        <h3>Guarded Upgrades &amp; Rollback</h3>
+        <p>
+          Verified immutable GitHub releases with automatic old-release pruning and <code>oc-box upgrade --rollback</code>,
+          plus clean package-manager delegation for <code>pipx</code> and <code>uv tool</code>.
+        </p>
+      </article>
+    </div>
+
+    <div class="oc-distros" aria-label="Supported Linux distributions">
+      {["openSUSE Tumbleweed", "openSUSE Leap", "Ubuntu", "Debian", "Fedora", "Arch Linux", "Alpine"].map((d) => (
+        <span class="oc-distro-pill">{d}</span>
+      ))}
+    </div>
+  </section>
+
+  <!-- TRUST BOUNDARIES -->
+  <section class="oc-section" id="security">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">Honest Security Model</p>
+      <h2>Understand the Trust Boundaries</h2>
+    </div>
+
+    <div class="oc-trust">
+      <div class="oc-trust-card">
+        <h3>What oc-box Isolates</h3>
+        <ul>
+          <li>Private container <code>$HOME</code> volume — never mounts your host home directory.</li>
+          <li>Only your explicitly selected project path is bind-mounted into the container.</li>
+          <li>Loopback-only Studio pairing tokens, explicit host consent for file drops/shares, and closed-allowlist activity logs.</li>
+          <li>Global host vault and outside env files are never copied into workspace backups.</li>
+        </ul>
+      </div>
+      <div class="oc-trust-card">
+        <h3>Not a Virtual Machine</h3>
+        <ul>
+          <li>Rootless Podman containers share the host Linux kernel and retain outbound network access by default.</li>
+          <li>Your mounted project directory is writable by OpenCode and its tools.</li>
+          <li>Delivered environment credentials are readable by the running agent and its tools inside that workspace.</li>
+          <li>
+            Read the complete <a href={`${base}/docs/security/`}>Security &amp; Trust Boundaries guide</a> before using
+            oc-box on sensitive repositories.
+          </li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- FULL-RESOLUTION LIGHTBOX -->
+<div class="oc-lightbox" data-oc-lightbox hidden>
+  <div class="oc-lightbox-inner">
+    <div class="oc-lightbox-bar">
+      <span data-lb-title></span>
+      <button type="button" class="oc-lightbox-close" data-lb-close>Close (Esc)</button>
+    </div>
+    <img data-lb-img src="" alt="" />
+  </div>
+</div>
+
+<script>
+  // Pure DOM event wiring — zero innerHTML, zero eval.
+  function copyText(text, btn) {
+    if (!navigator.clipboard?.writeText) return;
+    navigator.clipboard.writeText(text).then(() => {
+      const prev = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    }).catch(() => {});
+  }
+
+  // 1. Install switcher
+  const installRoot = document.querySelector("[data-oc-install]");
+  if (installRoot) {
+    const tabs = [...installRoot.querySelectorAll(".oc-install-tab")];
+    const display = installRoot.querySelector("[data-install-display]");
+    const copyBtn = installRoot.querySelector("[data-install-copy]");
+    let currentCmd = display?.textContent || "";
+    tabs.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        tabs.forEach((t) => t.setAttribute("aria-selected", String(t === btn)));
+        currentCmd = btn.dataset.installCmd || "";
+        if (display) display.textContent = currentCmd;
+      });
+    });
+    copyBtn?.addEventListener("click", () => copyText(currentCmd, copyBtn));
+  }
+
+  // 2. Multi-category screenshot gallery + lightbox
+  const gal = document.querySelector("[data-oc-gallery]");
+  const lb = document.querySelector("[data-oc-lightbox]");
+  const lbImg = lb?.querySelector("[data-lb-img]");
+  const lbTitle = lb?.querySelector("[data-lb-title]");
+  const lbClose = lb?.querySelector("[data-lb-close]");
+
+  if (gal) {
+    const catBtns = [...gal.querySelectorAll(".oc-cat-btn")];
+    const subGroups = [...gal.querySelectorAll("[data-sub-group]")];
+    const img = gal.querySelector("[data-shot-img]");
+    const titleEl = gal.querySelector("[data-shot-title]");
+    const capEl = gal.querySelector("[data-shot-caption]");
+    const linkEl = gal.querySelector("[data-shot-link]");
+    const trigger = gal.querySelector("[data-shot-trigger]");
+
+    function selectShot(btn) {
+      const group = btn.closest("[data-sub-group]");
+      if (group) {
+        group.querySelectorAll(".oc-sub-btn").forEach((b) =>
+          b.setAttribute("aria-selected", String(b === btn))
+        );
+      }
+      if (img) {
+        img.src = btn.dataset.src || "";
+        img.alt = btn.dataset.title || "";
+      }
+      if (titleEl) titleEl.textContent = (btn.dataset.title || "") + ":";
+      if (capEl) capEl.textContent = btn.dataset.caption || "";
+      if (linkEl) {
+        linkEl.href = btn.dataset.docHref || "#";
+        linkEl.textContent = btn.dataset.docLabel || "Read docs →";
+      }
+    }
+
+    catBtns.forEach((cbtn) => {
+      cbtn.addEventListener("click", () => {
+        const cid = cbtn.dataset.cat;
+        catBtns.forEach((b) => b.setAttribute("aria-selected", String(b === cbtn)));
+        subGroups.forEach((g) => {
+          const match = g.dataset.subGroup === cid;
+          g.hidden = !match;
+          if (match) {
+            const active = g.querySelector('.oc-sub-btn[aria-selected="true"]') || g.querySelector(".oc-sub-btn");
+            if (active) selectShot(active);
+          }
+        });
+      });
+    });
+
+    gal.querySelectorAll(".oc-sub-btn").forEach((sbtn) => {
+      sbtn.addEventListener("click", () => selectShot(sbtn));
+    });
+
+    trigger?.addEventListener("click", () => {
+      if (!lb || !lbImg || !img) return;
+      lbImg.src = img.src;
+      lbImg.alt = img.alt;
+      if (lbTitle) lbTitle.textContent = img.alt;
+      lb.hidden = false;
+    });
+  }
+
+  function closeLb() {
+    if (lb) lb.hidden = true;
+  }
+  lbClose?.addEventListener("click", closeLb);
+  lb?.addEventListener("click", (ev) => { if (ev.target === lb) closeLb(); });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeLb(); });
+
+  // 3. Modes code switcher
+  const modesRoot = document.querySelector("[data-oc-modes]");
+  if (modesRoot) {
+    const mBtns = [...modesRoot.querySelectorAll(".oc-mode-btn")];
+    const mPanels = [...modesRoot.querySelectorAll("[data-mode-panel]")];
+    mBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.modeId;
+        mBtns.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+        mPanels.forEach((p) => { p.hidden = p.dataset.modePanel !== id; });
+      });
+    });
+    modesRoot.querySelectorAll("[data-mode-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => copyText(btn.dataset.modeCopy || "", btn));
+    });
+  }
+</script>
