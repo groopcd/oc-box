@@ -9885,7 +9885,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and type(owner) is workspace_service.Owner
                 and args.command in ("start", "reset", "web")
                 and type(code) is int
-                and code == 0
+                and (code == 0 or (code == 130 and args.command in ("start", "reset")))
                 and owner.ready is True
                 and owner.closing is True
                 and owner.clients == 0

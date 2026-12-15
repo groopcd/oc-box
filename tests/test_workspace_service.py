@@ -1724,11 +1724,14 @@ class WorkspaceServiceTests(unittest.TestCase):
         for command, code, matching_owner, sync_failure in (
             ("start", 0, True, False),
             ("start", 0, True, True),
+            ("start", 130, True, False),
             ("start", 7, True, False),
             ("start", 0, False, False),
             ("reset", 0, True, False),
+            ("reset", 130, True, False),
             ("web", 0, True, False),
             ("web", 1, True, False),
+            ("web", 130, True, False),
             ("sync", 0, True, False),
         ):
             with self.subTest(
@@ -1745,7 +1748,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                 args.command = command
                 expect_wire = (
                     command in ("start", "reset", "web")
-                    and code == 0
+                    and (code == 0 or (code == 130 and command in ("start", "reset")))
                     and matching_owner
                 )
 
