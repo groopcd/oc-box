@@ -45,7 +45,7 @@ if __package__:
         tui_limits,
         workspace_reset,
     )
-    from .tui_backend import plain, TerminalAttachmentError
+    from .tui_backend import DashboardError, plain, TerminalAttachmentError
     from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
         JOURNAL_LIMIT,
@@ -58,7 +58,12 @@ if __package__:
         raw_copy_text,
         sort_entries,
     )
-    from .tui_sessions import FavoriteStore, SessionCatalog
+    from .tui_sessions import (
+        FavoriteStore,
+        SessionCatalog,
+        _directory as _valid_directory,
+        _session_id as _valid_session_id,
+    )
     from .tui_notifications import FailureNotice, failure_notice
     from .tui_terminal import NativeTerminal
     from .tui_clipboard import (
@@ -95,7 +100,7 @@ else:
     import tui_clipboard
     import tui_limits
     import workspace_reset
-    from tui_backend import plain, TerminalAttachmentError
+    from tui_backend import DashboardError, plain, TerminalAttachmentError
     from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
         JOURNAL_LIMIT,
@@ -108,7 +113,12 @@ else:
         raw_copy_text,
         sort_entries,
     )
-    from tui_sessions import FavoriteStore, SessionCatalog
+    from tui_sessions import (
+        FavoriteStore,
+        SessionCatalog,
+        _directory as _valid_directory,
+        _session_id as _valid_session_id,
+    )
     from tui_notifications import FailureNotice, failure_notice
     from tui_terminal import NativeTerminal
     from tui_clipboard import (
@@ -187,6 +197,274 @@ def _matches_workspace_generation(review, item):
         item.get(key) == getattr(review, key)
         for key in ("workspace_id", "project", "container_id", "started_at", "state")
     )
+
+
+def _session_age(updated_ms, *, now_s=None):
+    if type(updated_ms) not in (int, float) or not (0 <= updated_ms <= 2**53 - 1):
+        return "—"
+    now = time.time() if now_s is None else now_s
+    if type(now) not in (int, float) or not (0 <= now <= 2**53 - 1):
+        return "—"
+    delta = max(0, int(now - (updated_ms / 1000.0)))
+    if delta < 60:
+        return "now"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    return f"{delta // 86400}d"
+
+
+def _valid_terminal_session_id(value):
+    return _valid_session_id(value) and len(value) <= 203
+
+
+class TerminalSessionPicker(ModalScreen):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    AUTO_FOCUS = "#terminal-session-filter"
+    CSS = """
+    TerminalSessionPicker { align: center middle; }
+    TerminalSessionPicker > Vertical { width: 96; max-width: 95%; height: 80%; max-height: 36;
+      padding: 1 2; border: round $primary; background: $surface; }
+    #terminal-picker-title { height: auto; text-style: bold; margin-bottom: 1; }
+    #terminal-session-filter { margin-bottom: 1; }
+    #terminal-picker-progress { height: 1; margin-bottom: 1; }
+    #terminal-picker-spinner { width: 4; height: 1; }
+    #terminal-picker-status { width: 1fr; height: 1; color: $text-muted; }
+    #terminal-session-table { height: 1fr; margin-bottom: 1; }
+    #terminal-picker-actions { height: 3; align-horizontal: right; }
+    """
+
+    def __init__(
+        self, workspace, workspace_label, *, initial_session=None, on_cancel=None
+    ):
+        super().__init__()
+        self.workspace = workspace
+        self.workspace_label = plain(workspace_label or workspace)
+        self._initial_session = (
+            initial_session if _valid_terminal_session_id(initial_session) else None
+        )
+        self._on_cancel = on_cancel
+        self._all_sessions = []
+        self._visible = []
+        self._cancelled = False
+        self._mounted = False
+        self._pending_sessions = None
+        self._pending_error = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(
+                f"Choose workspace session ({self.workspace_label})",
+                id="terminal-picker-title",
+                markup=False,
+            )
+            yield ClipboardInput(
+                placeholder="Filter by title or session ID",
+                id="terminal-session-filter",
+            )
+            with Horizontal(id="terminal-picker-progress"):
+                yield LoadingIndicator(id="terminal-picker-spinner")
+                yield Static(
+                    "Loading live workspace sessions…",
+                    id="terminal-picker-status",
+                    markup=False,
+                )
+            yield SelectableDataTable(
+                id="terminal-session-table", cursor_type="row", zebra_stripes=True
+            )
+            with Horizontal(id="terminal-picker-actions"):
+                yield Button("Cancel", id="terminal-picker-cancel")
+                yield Button(
+                    "Select…",
+                    id="terminal-picker-select",
+                    variant="primary",
+                    disabled=True,
+                )
+
+    def on_mount(self):
+        table = self.query_one("#terminal-session-table", DataTable)
+        table.add_columns("Session", "Title", "Kind", "Updated")
+        self._mounted = True
+        if self._pending_error is not None:
+            message, self._pending_error = self._pending_error, None
+            self.set_error(message)
+        elif self._pending_sessions is not None:
+            sessions, self._pending_sessions = self._pending_sessions, None
+            self.set_sessions(sessions)
+
+    def on_unmount(self):
+        self._mounted = False
+        self._notify_cancel()
+
+    def _notify_cancel(self):
+        if not self._cancelled:
+            self._cancelled = True
+            if callable(self._on_cancel):
+                self._on_cancel()
+
+    def _can_dismiss(self):
+        return not self._cancelled and self.is_attached and self.app.screen is self
+
+    def action_cancel(self):
+        if not self._can_dismiss():
+            return
+        self._notify_cancel()
+        self.dismiss(None)
+
+    def _render_rows(self, *, select_id=None):
+        if not self._mounted or not self.is_attached:
+            return
+        query = self.query_one("#terminal-session-filter", Input).value.casefold()
+        self._visible = [
+            session
+            for session in self._all_sessions
+            if query in (session["title"] + " " + session["id"]).casefold()
+        ]
+        table = self.query_one("#terminal-session-table", DataTable)
+        table.clear(columns=False)
+        selected_index = 0
+        for index, session in enumerate(self._visible):
+            table.add_row(
+                text(session["id"]),
+                text(session["title"]),
+                text(session["kind"]),
+                text(session["updated_label"]),
+                key=session["id"],
+            )
+            if select_id is not None and session["id"] == select_id:
+                selected_index = index
+        select_button = self.query_one("#terminal-picker-select", Button)
+        select_button.disabled = not bool(self._visible)
+        if self._visible:
+            table.move_cursor(row=selected_index, column=0, animate=False)
+
+    def _sort_updated(self, session):
+        if not isinstance(session, dict):
+            return 0
+        timing = session.get("time")
+        if not isinstance(timing, dict):
+            return 0
+        updated = timing.get("updated", 0)
+        if type(updated) in (int, float) and 0 <= updated <= 2**53 - 1:
+            return updated
+        return 0
+
+    def set_sessions(self, sessions):
+        if self._cancelled:
+            return
+        if not self._mounted:
+            self._pending_sessions = list(sessions)
+            self._pending_error = None
+            return
+        if not self.is_attached:
+            return
+        self.query_one("#terminal-picker-spinner", LoadingIndicator).display = False
+        ordered = sorted(
+            (s for s in sessions if isinstance(s, dict)),
+            key=self._sort_updated,
+            reverse=True,
+        )
+        now_s = time.time()
+        self._all_sessions = []
+        seen = set()
+        for session in ordered:
+            raw_id = session.get("id")
+            if not _valid_terminal_session_id(raw_id) or raw_id in seen:
+                continue
+            seen.add(raw_id)
+            timing = (
+                session.get("time") if isinstance(session.get("time"), dict) else {}
+            )
+            kind = (
+                "archived"
+                if timing.get("archived") is not None
+                else "child"
+                if session.get("parentID")
+                else "root"
+            )
+            self._all_sessions.append(
+                {
+                    "id": raw_id,
+                    "title": plain(str(session.get("title") or "Untitled")),
+                    "kind": kind,
+                    "updated_label": _session_age(timing.get("updated"), now_s=now_s),
+                }
+            )
+        self._render_rows(select_id=self._initial_session)
+        status = self.query_one("#terminal-picker-status", Static)
+        filter_value = self.query_one("#terminal-session-filter", Input).value
+        if self._all_sessions:
+            status.update(
+                f"{len(self._all_sessions)} live session(s) · lease released after load · Esc to cancel"
+            )
+            if self._visible and not filter_value:
+                self.query_one("#terminal-session-table", DataTable).focus()
+        else:
+            status.update("No live sessions found in this workspace.")
+            self.query_one("#terminal-picker-cancel", Button).focus()
+
+    def set_error(self, message):
+        if self._cancelled:
+            return
+        if not self._mounted:
+            self._pending_error = str(message)
+            self._pending_sessions = None
+            return
+        if not self.is_attached:
+            return
+        self.query_one("#terminal-picker-spinner", LoadingIndicator).display = False
+        self._all_sessions = []
+        self._visible = []
+        self.query_one("#terminal-session-table", DataTable).clear(columns=False)
+        self.query_one("#terminal-picker-select", Button).disabled = True
+        self.query_one("#terminal-picker-status", Static).update(plain(message))
+        self.query_one("#terminal-picker-cancel", Button).focus()
+
+    def _select_session_id(self, chosen):
+        if not self._can_dismiss() or not _valid_terminal_session_id(chosen):
+            return
+        if not any(item["id"] == chosen for item in self._visible):
+            return
+        self._notify_cancel()
+        self.dismiss(chosen)
+
+    def _select_current(self):
+        if not self._can_dismiss():
+            return
+        table = self.query_one("#terminal-session-table", DataTable)
+        index = table.cursor_row
+        if not (0 <= index < len(self._visible)):
+            return
+        self._select_session_id(self._visible[index]["id"])
+
+    def on_input_changed(self, event):
+        if event.input.id == "terminal-session-filter":
+            event.stop()
+            self._render_rows()
+
+    def on_input_submitted(self, event):
+        if event.input.id == "terminal-session-filter":
+            event.stop()
+            if self._visible and self.is_attached:
+                self.query_one("#terminal-session-table", DataTable).focus()
+
+    def on_data_table_row_selected(self, event):
+        if event.data_table.id == "terminal-session-table":
+            event.stop()
+            row_key = getattr(event.row_key, "value", None)
+            if isinstance(row_key, str):
+                self._select_session_id(row_key)
+            else:
+                self._select_current()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "terminal-picker-cancel":
+            event.stop()
+            self.action_cancel()
+        elif event.button.id == "terminal-picker-select":
+            event.stop()
+            self._select_current()
 
 
 class Confirm(ModalScreen):
@@ -630,6 +908,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._pending_cancel = None
         self._pending_connection = None
         self._pending_generation = None
+        self._terminal_picker_lock = threading.Lock()
+        self._terminal_picker_generation = 0
+        self._terminal_picker_cancel = None
+        self._terminal_picker_connection = None
         self._session_source = ""
         self._session_scope_explicit = False
         self._session_scope_auto_workspace = False
@@ -834,7 +1116,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         id="session-table", cursor_type="row", zebra_stripes=True
                     )
                     yield Static(
-                        "Not connected. Host connect may start the native host OpenCode service. "
+                        "Not connected. Host connect reuses an existing host service or starts an ephemeral local server closed on disconnect. "
                         "Workspace connect only attaches to an existing owner.",
                         id="session-details",
                         markup=False,
@@ -863,7 +1145,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                             disabled=self.read_only,
                         )
                         yield Button(
-                            "Connect selected source…",
+                            "Choose session…",
                             id="terminal-selected",
                             disabled=self.read_only,
                         )
@@ -1839,11 +2121,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
         if self.selected not in {w["workspace_id"] for w in workspaces}:
             selected = workspaces[0]["workspace_id"] if workspaces else None
-            if selected != self.selected:
+            changed = selected != self.selected
+            self.selected = selected
+            if changed:
                 self._workspace_selection_revision += 1
                 self._update_text("#workspace-limits-result", "")
                 self._session_source_changed()
-            self.selected = selected
         self._sync_workspace_picker()
         pressure_counts = Counter()
         workspace_rows = []
@@ -2408,7 +2691,15 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ):
             self._copy_all_logs()
         elif action in ("terminal-owner", "terminal-selected"):
-            self._confirm_terminal(action == "terminal-selected")
+            if (
+                event.button.is_attached
+                and event.button.screen is self.screen
+                and not self._clipboard_private()
+                and not isinstance(self.screen, ModalScreen)
+                and self.query_one("#content", TabbedContent).active == "terminals"
+            ):
+                event.stop()
+                self._confirm_terminal(action == "terminal-selected")
         elif action == "terminal-disconnect":
             self._detach_terminal()
 
@@ -3470,6 +3761,14 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def _session_source_changed(self):
         self._catalog_generation += 1
         self._cancel_pending_connection(reason="Source selection changed")
+        if isinstance(self.screen, TerminalSessionPicker):
+            if self.screen.workspace != self.selected:
+                self._cancel_terminal_picker()
+                self.screen.set_error(
+                    "Workspace selection changed; close and reopen Choose session… for the selected workspace."
+                )
+        else:
+            self._cancel_terminal_picker()
 
     def _cancel_pending_connection(self, *, reason=None):
         with self._pending_lock:
@@ -3814,31 +4113,210 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         finally:
             self._operation_lock.release()
 
-    def _confirm_terminal(self, selected):
-        if self.read_only or not self.selected or self.demo:
+    def _cancel_terminal_picker(self):
+        with self._terminal_picker_lock:
+            self._terminal_picker_generation += 1
+            cancel, self._terminal_picker_cancel = self._terminal_picker_cancel, None
+            connection, self._terminal_picker_connection = (
+                self._terminal_picker_connection,
+                None,
+            )
+        if cancel is not None:
+            cancel.set()
+        if connection is not None:
+            connection.close()
+
+    def _push_terminal_confirm(self, workspace, target):
+        if target is not None and not _valid_terminal_session_id(target):
             return
-        workspace, target = self.selected, None
-        if selected:
-            session = self._session()
-            if (
-                not session
-                or not self.catalog
-                or self.catalog.origin != "workspace"
-                or self.catalog.store != workspace
-            ):
-                self._message(
-                    "Select a source session from this live workspace first; host copies are not terminal targets."
-                )
-                return
-            target = session["id"]
         self.push_screen(
             Confirm(
                 f"Attach to {'session ' + target if target else 'the owner-published session'} "
                 f"of workspace {workspace}? This can create a persistent shell and take control. "
                 "No credentials are refreshed. Ctrl-] detaches without closing the shell."
             ),
-            lambda ok: self.open_terminal(workspace, target) if ok else None,
+            lambda ok: (
+                self.open_terminal(workspace, target)
+                if ok
+                and not self.read_only
+                and not self.demo
+                and not self._clipboard_private()
+                and self.selected == workspace
+                else None
+            ),
         )
+
+    def _confirm_terminal(self, selected):
+        if (
+            self.read_only
+            or not self.selected
+            or self.demo
+            or self._clipboard_private()
+            or isinstance(self.screen, ModalScreen)
+        ):
+            return
+        workspace = self.selected
+        if not selected:
+            self._push_terminal_confirm(workspace, None)
+            return
+        self._open_terminal_session_picker(workspace)
+
+    def _open_terminal_session_picker(self, workspace):
+        self._cancel_terminal_picker()
+        cancel = threading.Event()
+        with self._terminal_picker_lock:
+            generation = self._terminal_picker_generation
+            self._terminal_picker_cancel = cancel
+        item = self._workspace()
+        workspace_label = workspace
+        if isinstance(item, dict) and item.get("workspace_id") == workspace:
+            project = item.get("project")
+            if isinstance(project, str) and project:
+                workspace_label = Path(project).name or project
+        initial_session = None
+        if (
+            self.catalog
+            and self.catalog.origin == "workspace"
+            and self.catalog.store == workspace
+        ):
+            highlighted = self._session()
+            if highlighted:
+                initial_session = highlighted.get("id")
+
+        def _on_picked(session_id):
+            self._cancel_terminal_picker()
+            if (
+                not session_id
+                or self.read_only
+                or self.demo
+                or self._clipboard_private()
+            ):
+                return
+            if self.selected != workspace:
+                self._message(
+                    "Workspace selection changed; terminal attachment cancelled."
+                )
+                return
+            if not _valid_terminal_session_id(session_id):
+                return
+            self._push_terminal_confirm(workspace, session_id)
+
+        picker = TerminalSessionPicker(
+            workspace,
+            workspace_label,
+            initial_session=initial_session,
+            on_cancel=self._cancel_terminal_picker,
+        )
+        self.push_screen(picker, _on_picked)
+        self._load_terminal_picker_sessions(workspace, picker, generation, cancel)
+
+    @work(thread=True, group="terminal-picker", exit_on_error=False)
+    def _load_terminal_picker_sessions(self, workspace, picker, generation, cancel):
+        connection = None
+        worker = get_current_worker()
+
+        def cancelled():
+            with self._terminal_picker_lock:
+                current_gen = self._terminal_picker_generation
+            return (
+                cancel.is_set()
+                or generation != current_gen
+                or not self.is_running
+                or worker.is_cancelled
+            )
+
+        sessions = None
+        error_message = None
+        try:
+            if cancelled():
+                return
+            if not isinstance(workspace, str) or not workspace:
+                raise DashboardError("No live workspace is selected.")
+            _, data = self.backend.selected(workspace)
+            box_obj = getattr(self.backend, "box", None)
+            directory = (
+                box_obj.container_project(data)
+                if box_obj is not None
+                and callable(getattr(box_obj, "container_project", None))
+                else data.get("project")
+            )
+            if not _valid_directory(directory):
+                raise DashboardError(
+                    "Workspace project directory could not be verified; no workspace was started."
+                )
+            if cancelled():
+                return
+            connection = self.backend.session_connection(workspace)
+            if connection.origin != "workspace" or connection.store != workspace:
+                raise DashboardError(
+                    "Live workspace sessions unavailable; no workspace was started."
+                )
+            with self._terminal_picker_lock:
+                if (
+                    cancel.is_set()
+                    or generation != self._terminal_picker_generation
+                    or not self.is_running
+                    or worker.is_cancelled
+                ):
+                    return
+                self._terminal_picker_connection = connection
+            catalog = SessionCatalog(
+                connection.request,
+                connection.origin,
+                connection.store,
+                ownership=connection.ownership,
+            )
+            loaded = catalog.list(directory=directory, cancelled=cancelled)
+            if cancelled():
+                return
+            sessions = [
+                s for s in loaded if s.get("location", {}).get("directory") == directory
+            ]
+        except Exception as exc:
+            if not cancelled():
+                if isinstance(exc, DashboardError):
+                    error_message = str(exc)
+                else:
+                    error_message = "Live workspace sessions unavailable; ensure this OpenCode V2 workspace is running."
+        finally:
+            with self._terminal_picker_lock:
+                if self._terminal_picker_connection is connection:
+                    self._terminal_picker_connection = None
+            if connection is not None:
+                connection.close()
+        if not cancelled() and self.is_running:
+            try:
+                self.call_from_thread(
+                    self._apply_terminal_picker_result,
+                    picker,
+                    generation,
+                    cancel,
+                    sessions,
+                    error_message,
+                )
+            except RuntimeError:
+                pass
+
+    def _apply_terminal_picker_result(
+        self, picker, generation, cancel, sessions, error_message
+    ):
+        with self._terminal_picker_lock:
+            current_gen = self._terminal_picker_generation
+        if (
+            cancel.is_set()
+            or generation != current_gen
+            or picker._cancelled
+            or not self.is_running
+            or not self.is_mounted
+            or not picker.is_attached
+            or self.screen is not picker
+            or self._clipboard_private()
+        ):
+            return
+        if error_message is not None:
+            picker.set_error(error_message)
+        elif sessions is not None:
+            picker.set_sessions(sessions)
 
     @work(thread=True, group="terminal-connect", exit_on_error=False)
     def open_terminal(self, workspace, target):
@@ -3926,6 +4404,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._filter_timers.clear()
         self._catalog_generation += 1
         self._cancel_pending_connection()
+        self._cancel_terminal_picker()
         if self._terminal_widget:
             self._terminal_widget.transport.disconnect()
         if self._session_connection:
