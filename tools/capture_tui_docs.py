@@ -78,16 +78,79 @@ class ScreenshotBackend(DemoBackend):
         ):
             item = deepcopy(template)
             ident, project = f"{index:032x}", "/projects/" + name
+            cid = f"{index:064x}"
+            started = "2026-01-01T11:45:00+00:00"
+            observed_at = 1767268800
+            pressure = None
+            if running:
+                level = "warning" if name == "atlas-api" else "healthy"
+                mem_used = int(ram * GIB)
+                mem_limit = 4 * GIB if name == "atlas-api" else 8 * GIB
+                tasks_used = 20 + index
+                cpu_milli = int(cpu * 10)
+                pressure = {
+                    "version": 1,
+                    "container": cid,
+                    "started_at": started,
+                    "observed_at": observed_at,
+                    "status": level,
+                    "resources": {
+                        "tasks": {
+                            "used": tasks_used,
+                            "limit": 2048,
+                            "headroom": 2048 - tasks_used,
+                            "limit_kind": "finite",
+                            "level": "healthy",
+                            "peak": tasks_used + 9,
+                            "saved": 2048,
+                            "mode": "off",
+                        },
+                        "cpu": {
+                            "used": cpu_milli,
+                            "limit": 4000,
+                            "headroom": 4000 - cpu_milli,
+                            "limit_kind": "finite",
+                            "level": "healthy",
+                            "peak": cpu_milli + 300,
+                            "saved": 4000,
+                            "mode": "auto",
+                            "ceiling": 6000,
+                        },
+                        "memory": {
+                            "used": mem_used,
+                            "limit": mem_limit,
+                            "headroom": mem_limit - mem_used,
+                            "limit_kind": "finite",
+                            "level": level,
+                            "peak": mem_used + 256 * 1024**2,
+                            "saved": mem_limit,
+                            "mode": "auto" if level == "warning" else "off",
+                            **({"ceiling": 8 * GIB} if level == "warning" else {}),
+                        },
+                        "swap": {
+                            "used": 0,
+                            "limit": GIB,
+                            "headroom": GIB,
+                            "limit_kind": "finite",
+                            "level": "healthy",
+                            "peak": 0,
+                            "saved": GIB,
+                            "mode": "off",
+                        },
+                    },
+                }
             item.update(
                 workspace_id=ident,
                 project=project,
                 container_project=project,
                 distro=distro,
                 state="running" if running else "stopped",
-                container_id=f"{index:064x}",
+                container_id=cid,
                 container_name="oc-box-" + name,
                 image=distro + ":synthetic",
                 session_id="ses_demo_" + name.replace("-", "_"),
+                started_at=started if running else None,
+                pressure=pressure,
                 recorded_sessions=14 - index,
                 storage_sampled_at=STAMP if index != 6 else None,
                 metrics=(
@@ -264,6 +327,26 @@ class Renderer:
                             # not a new widget or a change to the captured UI.
                             draw.line((x + 5, y + 5, x + 20, y + 20), fill=fg, width=5)
                             draw.line((x + 20, y + 5, x + 5, y + 20), fill=fg, width=5)
+                        elif len(character) == 1 and 0x2800 <= ord(character) <= 0x28FF:
+                            # Braille dot fallback (DejaVu Sans Mono lacks U+2800..U+28FF).
+                            bits = ord(character) - 0x2800
+                            dot_pos = (
+                                (0, 0),
+                                (0, 1),
+                                (0, 2),
+                                (1, 0),
+                                (1, 1),
+                                (1, 2),
+                                (0, 3),
+                                (1, 3),
+                            )
+                            for bit, (dc, dr) in enumerate(dot_pos):
+                                if bits & (1 << bit):
+                                    cx = x + 3 + dc * 6
+                                    cy = y + 4 + dr * 6
+                                    draw.ellipse(
+                                        (cx - 1, cy - 1, cx + 2, cy + 2), fill=fg
+                                    )
                         else:
                             draw.text(
                                 (x, y),

@@ -25,21 +25,20 @@ as [legacy, with its own guide](docs/legacy/README.md).
 > [Choose a channel](docs/update-channels.md)
 
 <!-- readme-hero -->
-![oc-box OpenCode 2.x development dashboard with resource cards, workspace inventory and a selected-workspace inspector, using synthetic data](docs/assets/readme-hero.png)
+![oc-box OpenCode 2.x Textual dashboard showing host resource cards, workspace inventory, resource pressure monitor, and selected-workspace inspector with synthetic data](docs/assets/readme-hero.png)
 
-*The experimental OpenCode 2.x dashboard, captured from the real interface with synthetic
-read-only sample data. [Read the TUI guide](docs/tui.md#tui-guide).*
+*The real OpenCode 2.x Textual dashboard (`oc-box tui`), captured from the live
+compositor with synthetic read-only data. [Read the TUI guide](docs/tui.md#tui-guide).*
 
 <!-- /readme-hero -->
 
-![Studio view of the offline oc-box browser redesign, with synthetic sessions, chat, and a workspace inspector](docs/assets/readme-web-studio-demo.png)
+![Live oc-box web Studio interface showing open TUI session tabs, collapsible recent history, Markdown chat with attachments, session sidebar, and live workspace resource cards with synthetic data](docs/assets/readme-web-studio.png)
 
-*The Studio view in the offline browser redesign demo, with synthetic data.
-This is a design preview, not the live interface. The live Studio shell opens
-with `oc-box web` on this branch, or `oc-box web --workspace-layout` on the
-initial 1.8/1.9 releases. The preview's **Full TUI** is not a live browser feature.
-[Try the offline demo](docs/mockups/README.md) ·
-[See the live Dashboard capture](docs/assets/readme-web-interface.md).*
+*The live 3-pane browser Studio (`oc-box web`, available on the `devel` `1.9` channel),
+captured from the real interface with unmodified OpenCode 2.5.1 and synthetic `orbit-web`
+data — no host data, credentials, or live provider inference.
+[Web interface reference](docs/cli.md#web--browser-interface) ·
+[See the earlier Dashboard capture](docs/assets/readme-web-interface.md).*
 
 ## Why oc-box?
 
