@@ -1,5 +1,12 @@
 # Security checks for stable and development releases
 
+**Standing policy — mandatory pre-publication security audit:** Every
+publication — GitHub Immutable Releases, PyPI packages, `oc-box.org` / GitHub
+Pages site deployments, and external announcements — must pass a security audit
+on the exact candidate before publishing (automated static/dependency gates,
+focused diff/permission/secret-hygiene review, and artifact/content inspection).
+A failed, skipped, stale, or incomplete audit blocks publication.
+
 Both `master` (stable) and `devel` (prerelease) use the same policy:
 
 | When | Checks and effect |
@@ -81,9 +88,12 @@ For control verification, use [the security boundary](../SECURITY.md) and the
 [test layers](testing.md#layers): browser and workspace authorization, guarded
 host-file access, vault/backup crypto, and release integrity each need their own
 behavioral evidence. Keep external host acceptance separate from offline CI.
-The seven-distro job tests installation, **not** OS/image CVEs. Actual image and
-OS scanning, npm audit, SBOMs and dependency-license policing are outside this
-initial gate. Dependabot does not infer arbitrary install commands in workflows.
+The seven-distro job tests installation, **not** OS/image CVEs. Website builds
+in `.github/workflows/docs-pages.yml` separately enforce
+`npm ci --ignore-scripts` and `npm audit --audit-level=moderate` before
+deploying to `https://oc-box.org/`. Actual container image/OS CVE scanning,
+SBOMs, and dependency-license policing are outside this initial package gate.
+Dependabot does not infer arbitrary install commands in workflows.
 
 To reproduce the Python scan locally with Python 3.13:
 

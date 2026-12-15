@@ -5,6 +5,16 @@ description: Prepare, tag, build, and publish oc-box stable or development relea
 
 # Release and publication workflow
 
+**Mandatory pre-publication security audit:** Every publication (GitHub
+Immutable Release, PyPI upload, website/Pages deployment, or external
+announcement) must pass an explicit pre-publication security audit on the exact
+candidate before publishing — including automated static/dependency gates
+(`docs/release-security.md`, CodeQL, `pip-audit --gate`, and `npm audit` for
+site builds), a focused code/workflow/permission/secret-hygiene review of the
+candidate diff, and artifact/content inspection. A failed, skipped, or
+incomplete audit blocks publication; pre-authorization to publish never waives
+this audit.
+
 **Mandatory approval gate (unless explicitly pre-authorized):** Always ask the
 user and receive explicit approval before merging or fast-forwarding
 `devel`/`master`, tagging, creating or publishing GitHub releases, or publishing
@@ -89,6 +99,16 @@ verifying published GitHub/PyPI artifacts. Read
 ## 3. GitHub Immutable Releases and PyPI Trusted Publishing
 
 - **Pre-freeze checks:**
+  - **Mandatory pre-publication security audit:** Audit the exact release
+    candidate before tagging or publishing — confirm CodeQL (Python, JS/TS,
+    Actions) and `pip-audit --gate` pass with zero blocking findings (see
+    `docs/release-security.md`), review the diff since the last release for
+    auth/token boundaries, least-privilege permissions, secret/log hygiene, and
+    fail-closed lifecycle safety, verify `website/` builds pass
+    `npm ci --ignore-scripts` and `npm audit --audit-level=moderate` when
+    site files are included, and inspect release artifacts and notes for leaked
+    secrets, private paths, or unintended files. Never waive or bypass a
+    failed, skipped, or incomplete security audit.
   - If CLI behavior changed, update `docs/cli.md` and regenerate committed
     manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`).
   - Run required source, package, native, and distro checks on the exact clean
