@@ -227,9 +227,9 @@ reusable source gate. The launcher scopes dependency overrides for affected
 [glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
 [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
-([compile time](https://github.com/advisories/GHSA-cf2h-pxjq-68xw),
+([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw),
 [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4), and
-[matcher cache](https://github.com/advisories/GHSA-3924-r96c-gp9w)),
+[the 11.x advisory](https://github.com/advisories/GHSA-3924-r96c-gp9w)),
 [cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
 ([additional advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f)), and
 [tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) versions to
@@ -685,6 +685,34 @@ DOM/stores or establish rendered native composer/focus acceptance.
 The native web script checks the new shell bootstrap, single iframe, authenticated
 assets/catalog/selection endpoints and explicit selection against both pinned
 native versions, retaining cross-directory/archive and unchanged-history checks.
+
+### Live Studio dual-browser regression (Chromium and Firefox)
+
+`tests/smoke_web_studio_live_browser.py` exercises live 3-pane Studio end-to-end
+against an unmodified OpenCode 2.x server (without optional `pyte`, exercising
+the stdlib terminal emulator) in real headless **Chromium** and **Firefox**:
+
+```sh
+uv run --no-project --with playwright python -B tests/smoke_web_studio_live_browser.py \
+  --opencode /path/to/opencode --browser chromium
+uv run --no-project --with playwright python -B tests/smoke_web_studio_live_browser.py \
+  --opencode /path/to/opencode --browser firefox
+```
+
+Each engine verifies pure-DOM assistant Markdown rendering and XSS blocking
+(`javascript:` links and raw `<script>` tags remain inert), unclipped >9 KiB
+live messages alongside literal user prompts, fluid full-width Chat focus
+reflow (>1000px), live Chat auto-refresh without a manual Refresh button,
+symmetric Status card row heights, the right-pane `Sidebar` ↔ `Inspector` swap
+without duplicate sidebars, live composer `Shift+Enter` newline, `Enter` and
+`Send` queueing, PNG/text file attachment queueing with transcript badges,
+zero-scroll attached Terminal viewport fitting (with redundant `Set exact size`
+removed) across `1600×900` and `1440×900` viewports, and zero uncaught page
+errors. The
+`studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
+`chromium` and `firefox` in parallel on CI pushes, pull requests, and release
+pipelines. This fixture replaces the outer Podman exec boundary with local
+processes and does not replace external-host rootless-Podman acceptance.
 
 ### Reviewed 5573965 candidate evidence
 
@@ -1180,7 +1208,9 @@ compact resource-strip rendering and short fixed 0–100% CPU/RAM
 histories, not auto-scaled sparklines. Use synthetic readings, including
 workspace CPU above 100% (100% = one core), observed quota normalization, unknown/
 unlimited capacity, unavailable readings and unchanged raw totals/data. Check
-that full details/mounts remain expandable and initially collapsed. Include no
+that Resource pressure and full details/mounts are open by default on wide
+layouts, auto-collapse on compact layouts, and remain toggleable interactively
+and via Settings. Include no
 current workspace: System and monitoring settings must remain usable without
 fabricating workspace readings. Include 80×24, 100×30, 140×44 and wide layouts,
 header/context selection from every section, empty/partial inventories, selected

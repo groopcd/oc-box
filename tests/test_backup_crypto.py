@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import io
 from itertools import count
 import json
@@ -13,9 +14,10 @@ import tarfile
 import tempfile
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import backup_crypto as crypto
+from oc_box.tui_operation_io import CoreDumpPolicyError
 
 
 @unittest.skipUnless(
@@ -453,13 +455,26 @@ class AgeEnvelopeTests(unittest.TestCase):
         try:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                if select.select([master], [], [], 0.1)[0]:
+                prompt_ready = step < len(prompts) and prompts[step] in seen[offset:]
+                if select.select([master], [], [], 0.01 if prompt_ready else 0.1)[0]:
                     seen.extend(os.read(master, 65536))
-                if step < len(prompts) and prompts[step] in seen[offset:]:
+                # age prints "Enter passphrase: " before term.ReadPassword
+                # clears termios.ECHO via TCSETS; wait until ECHO is disabled
+                # before typing so automated PTY input does not outrun tcsetattr.
+                if (
+                    step < len(prompts)
+                    and prompts[step] in seen[offset:]
+                    and not (termios.tcgetattr(slave)[3] & termios.ECHO)
+                ):
                     os.write(master, phrase + b"\n")
                     offset = len(seen)
                     step += 1
                 if process.poll() is not None:
+                    while select.select([master], [], [], 0)[0]:
+                        chunk = os.read(master, 65536)
+                        if not chunk:
+                            break
+                        seen.extend(chunk)
                     break
             self.assertIsNotNone(process.poll(), bytes(seen))
             self.assertEqual(process.returncode, 0, bytes(seen))
@@ -582,6 +597,57 @@ class BackupEnvironmentTests(unittest.TestCase):
             ):
                 crypto.encrypt_passphrase(b"synthetic-key", Path("unused.age"), 8)
             child.assert_not_called()
+
+    def test_opt_in_backup_policy_brackets_each_masked_prompt(self):
+        events = []
+
+        def protect():
+            events.append("policy")
+
+        def read(prompt, *, before_accept):
+            events.append("prompt")
+            before_accept()
+            return "synthetic-password"
+
+        with (
+            patch.object(crypto.secret_prompt, "read_secret", side_effect=read),
+            patch.object(crypto, "_passphrase_tool") as age,
+        ):
+            crypto.encrypt_passphrase(
+                b"synthetic-key", Path("unused.age"), 8, protect=protect
+            )
+        self.assertEqual(events, ["policy", "prompt", "policy", "policy"] * 2)
+        age.assert_called_once()
+        self.assertIs(age.call_args.kwargs["protect"], protect)
+
+    def test_opt_in_policy_refusal_prevents_second_age_write_and_reaps_child(self):
+        process = Mock(pid=47)
+        process.poll.return_value = None
+        output = Mock()
+        output.fileno.return_value = 10
+        protect = Mock(side_effect=(None, CoreDumpPolicyError()))
+        phrase = "synthetic-password"
+        prompts = (b"Enter passphrase", b"Confirm passphrase")
+        with (
+            patch.object(crypto.pty, "openpty", return_value=(8, 9)),
+            patch.object(termios, "tcgetattr", return_value=[0, 0, 0, termios.ECHO]),
+            patch.object(termios, "tcsetattr"),
+            patch.object(crypto, "memory_file", return_value=nullcontext(output)),
+            patch.object(crypto, "environment", return_value={}),
+            patch.object(crypto.subprocess, "Popen", return_value=process),
+            patch.object(os, "fstat", return_value=Mock(st_size=0)),
+            patch.object(os, "close"),
+            patch.object(os, "killpg") as terminate,
+            patch.object(select, "select", return_value=([8], [], [])),
+            patch.object(os, "read", side_effect=prompts),
+            patch.object(os, "write", return_value=len(phrase) + 1) as write,
+            self.assertRaises(CoreDumpPolicyError),
+        ):
+            crypto._passphrase_tool(["age"], phrase, prompts=prompts, protect=protect)
+        self.assertEqual(protect.call_count, 2)
+        write.assert_called_once_with(8, phrase.encode() + b"\n")
+        terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=3)
 
     def test_backup_children_never_inherit_tokens_loader_hooks_or_age_settings(self):
         with patch.dict(

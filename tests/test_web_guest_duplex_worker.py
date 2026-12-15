@@ -45,9 +45,10 @@ def _ack(serial):
 
 class DuplexWorkerTests(unittest.TestCase):
     @contextlib.contextmanager
-    def _process(self, port):
+    def _process(self, port, *, native_pid=None):
+        extra = [] if native_pid is None else [str(native_pid)]
         with subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", str(_SCRIPT), str(port)],
+            [sys.executable, "-I", "-S", "-B", str(_SCRIPT), str(port), *extra],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -67,15 +68,90 @@ class DuplexWorkerTests(unittest.TestCase):
                         proc.wait(timeout=2)
 
     @contextlib.contextmanager
-    def _listener(self, *, backpressure=False):
+    def _listener(self, *, backpressure=False, defer_accept=False, native_pid=None):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             if backpressure:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            if defer_accept:
+                listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 3)
             listener.settimeout(3)
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
-            with self._process(listener.getsockname()[1]) as proc:
+            with self._process(
+                listener.getsockname()[1], native_pid=native_pid
+            ) as proc:
                 yield listener, proc
+
+    def test_one_loan_uses_the_retained_peer_and_cannot_reopen(self):
+        for mode in ("same-namespace", "owner-verified", "cancel-before-open"):
+            with self.subTest(mode=mode):
+                self._check_single_loan(mode)
+
+    def _check_single_loan(self, mode):
+        program = """\
+import runpy, socket, sys
+source, loan, port, pid = sys.argv[1:]
+mod = runpy.run_path(source)
+stream = socket.socket(fileno=int(loan))
+stream.set_inheritable(False)
+if pid:
+    mod["run_connected"](stream, int(port), int(pid))
+else:
+    mod["run_owner_verified"](stream, int(port))
+"""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            address = listener.getsockname()
+            with socket.create_connection(address, timeout=3) as connected:
+                peer, _ = listener.accept()
+                with (
+                    peer,
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            program,
+                            str(_SCRIPT),
+                            str(connected.fileno()),
+                            str(address[1]),
+                            str(os.getpid()) if mode == "same-namespace" else "",
+                        ],
+                        pass_fds=(connected.fileno(),),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                        env={},
+                    ) as proc,
+                ):
+                    connected.close()
+                    peer.settimeout(3)
+                    if mode != "cancel-before-open":
+                        self._write(proc, _wire(worker.Op.OPEN, _TAG))
+                        self.assertEqual(self._frame(proc), (worker.Op.READY, _TAG))
+                        self._write(proc, _data(1, b"through original socket"))
+                        self.assertEqual(
+                            self._peer_read(peer, 23), b"through original socket"
+                        )
+                        self.assertEqual(
+                            self._frame(proc),
+                            (worker.Op.ACK, _SERIAL.pack(1) + _CREDIT),
+                        )
+                    self._cancel(proc)
+                    self._retired(
+                        proc,
+                        worker.Closure.NEVER_OPENED
+                        if mode == "cancel-before-open"
+                        else worker.Closure.SOCKET_CLOSED,
+                    )
+                    self.assertEqual(peer.recv(1), b"")
+                    listener.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
 
     def _write(self, proc, data):
         remaining = memoryview(data)
@@ -210,6 +286,60 @@ class DuplexWorkerTests(unittest.TestCase):
                 with peer:
                     peer.settimeout(3)
                     self.assertEqual(peer.recv(1), b"")
+
+    @unittest.skipUnless(hasattr(socket, "TCP_DEFER_ACCEPT"), "needs TCP_DEFER_ACCEPT")
+    def test_deferred_peer_receives_only_one_byte_before_verified_ready(self):
+        for route in (b"/api/info", b"/other"):
+            with (
+                self.subTest(route=route),
+                self._listener(defer_accept=True, native_pid=os.getpid()) as (
+                    listener,
+                    proc,
+                ),
+            ):
+                self._write(proc, _wire(worker.Op.OPEN, _TAG))
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(2)
+                    self.assertEqual(self._frame(proc), (worker.Op.READY, _TAG))
+                    self.assertEqual(peer.recv(1), b"G")
+                    self.assertFalse(select.select([peer], [], [], 0)[0])
+                    request = b"GET " + route + b" HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    self._write(proc, _data(1, request))
+                    if route == b"/api/info":
+                        self.assertEqual(
+                            b"G" + self._peer_read(peer, len(request) - 1), request
+                        )
+                        self.assertEqual(
+                            self._frame(proc),
+                            (worker.Op.ACK, _SERIAL.pack(1) + _CREDIT),
+                        )
+                        onward = b"POST /synthetic HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        self._write(proc, _data(2, onward))
+                        self.assertEqual(self._peer_read(peer, len(onward)), onward)
+                        self.assertEqual(
+                            self._frame(proc),
+                            (worker.Op.ACK, _SERIAL.pack(2) + _CREDIT),
+                        )
+                        self._cancel(proc)
+                        self._retired(proc)
+                    else:
+                        self._failed(proc)
+                    self.assertEqual(peer.recv(1), b"")
+
+    def test_native_pid_without_the_listener_refuses_before_sending_a_byte(self):
+        with (
+            self._listener() as (_, other),
+            self._listener(native_pid=other.pid) as (listener, proc),
+        ):
+            self._write(proc, _wire(worker.Op.OPEN, _TAG))
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(2)
+                self._failed(proc)
+                self.assertEqual(peer.recv(1), b"")
+            self._cancel(other)
+            self._retired(other, worker.Closure.NEVER_OPENED)
 
     def test_ready_then_duplex_keeps_credits_independent_and_bytes_opaque(self):
         with self._open(fragment=True) as (proc, peer):

@@ -18,9 +18,11 @@ xterm implementation; mouse, images, hyperlinks, complex grapheme clusters and
 extended keyboard protocols are unsupported. Host acceptance remains separate.
 """
 
+import asyncio
 import codecs
 import errno
 import fcntl
+from functools import lru_cache
 import os
 import re
 import signal
@@ -66,8 +68,11 @@ class LocalPTY:
         self.fd = None
         self._pending = bytearray()
         self._on_close = None
+        self._before_close_fd = None
 
-    def connect(self, command, env, on_close=None, *, columns=80, rows=24):
+    def connect(
+        self, command, env, on_close=None, *, columns=80, rows=24, _pass_fds=()
+    ):
         if self.fd is not None or self.process is not None:
             raise TerminalError("Disconnect the current terminal client first.")
         self._on_close = on_close
@@ -81,6 +86,13 @@ class LocalPTY:
                 or not command
                 or not all(isinstance(part, str) and part for part in command)
                 or not isinstance(env, Mapping)
+                or type(_pass_fds) is not tuple
+                or len(_pass_fds) > 2
+                or any(
+                    type(fd) is not int or fd < 3 or os.get_inheritable(fd)
+                    for fd in _pass_fds
+                )
+                or len(set(_pass_fds)) != len(_pass_fds)
             ):
                 raise ValueError("Invalid client specification")
             child_env = dict(env)  # Never inherit ambient provider/vault values.
@@ -98,6 +110,7 @@ class LocalPTY:
                 stderr=subprocess.DEVNULL,
                 env=child_env,
                 close_fds=True,
+                pass_fds=_pass_fds,
                 start_new_session=True,
             )
             os.set_blocking(master, False)
@@ -211,10 +224,17 @@ class LocalPTY:
             process.wait()
             self.returncode = process.returncode
         if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            fd, self.fd = self.fd, None
+            before_close = self._before_close_fd
+            if before_close is not None:
+                try:
+                    before_close(fd)
+                except Exception:
+                    pass
+            os.close(fd)
         self._pending.clear()
         self.state = _state
+        self.reason = ""
         if _state == "exited" and self.returncode not in (None, 0):
             self.state, self.reason = (
                 "failed",
@@ -228,6 +248,11 @@ class LocalPTY:
                 self.state, self.reason = "failed", "Terminal lease release failed."
 
 
+_SAFE_TEXT_RE = re.compile(r"[\x08-\x0d\x20-\x7e\xa0-\U0010ffff]+")
+_STRING_BODY_RE = re.compile(r"[^\x07\x1b\x9c]+")
+_DISCARD_CSI_RE = re.compile(r"[ -?]+")
+
+
 class ControlFilter:
     """Incremental UTF-8/control filter with constant-sized escape storage."""
 
@@ -237,11 +262,39 @@ class ControlFilter:
         self.escape = ""
 
     def feed(self, content):
+        decoded = self.decoder.decode(content)
+        if not decoded:
+            return ""
         output = []
-        for char in self.decoder.decode(content):
-            if self.state in ("string", "string_escape"):
+        pos = 0
+        length = len(decoded)
+        while pos < length:
+            state = self.state
+            if state == "text":
+                match = _SAFE_TEXT_RE.match(decoded, pos)
+                if match is not None:
+                    output.append(match.group(0))
+                    pos = match.end()
+                    if pos >= length:
+                        break
+            elif state == "string":
+                match = _STRING_BODY_RE.match(decoded, pos)
+                if match is not None:
+                    pos = match.end()
+                    if pos >= length:
+                        break
+            elif state == "discard_csi":
+                match = _DISCARD_CSI_RE.match(decoded, pos)
+                if match is not None:
+                    pos = match.end()
+                    if pos >= length:
+                        break
+
+            char = decoded[pos]
+            pos += 1
+            if state in ("string", "string_escape"):
                 if char in ("\a", "\x9c") or (
-                    self.state == "string_escape" and char == "\\"
+                    state == "string_escape" and char == "\\"
                 ):
                     self.state = "text"
                 else:
@@ -256,7 +309,7 @@ class ControlFilter:
             if char == "\x9b":
                 self.state, self.escape = "csi", "\x1b["
                 continue
-            if self.state == "escape":
+            if state == "escape":
                 if char in "]P_X^":
                     self.state, self.escape = "string", ""
                 elif char == "[":
@@ -268,18 +321,18 @@ class ControlFilter:
                         output.append(self.escape + char)
                     self.state, self.escape = "text", ""
                 continue
-            if self.state == "charset":
+            if state == "charset":
                 if "0" <= char <= "~":
                     output.append(self.escape + char)
                 self.state, self.escape = "text", ""
                 continue
-            if self.state in ("csi", "discard_csi"):
+            if state in ("csi", "discard_csi"):
                 if "@" <= char <= "~":
-                    if self.state == "csi":
+                    if state == "csi":
                         output.append(self.escape + char)
                     self.state, self.escape = "text", ""
                 elif " " <= char <= "?":
-                    if self.state == "csi":
+                    if state == "csi":
                         self.escape += char
                         if len(self.escape) > 128:
                             self.state, self.escape = "discard_csi", ""
@@ -301,6 +354,9 @@ if pyte is not None:
 
     class _Screen(pyte.HistoryScreen):
         def draw(self, data):
+            if data.isascii():
+                super().draw(data)
+                return
             # pyte appends combining marks to a cell. Bound that cell too, not
             # just the number of rows: a combining-only stream has no width.
             start = 0
@@ -318,6 +374,8 @@ if pyte is not None:
                     previous = self.default_char
                 if len(previous.data) < MAX_CELL_CODEPOINTS:
                     super().draw(char)
+                    if not cursor.x and cursor.y:
+                        self.dirty.add(cursor.y - 1)
                 start = index + 1
             if start < len(data):
                 super().draw(data[start:])
@@ -327,6 +385,39 @@ if pyte is not None:
             if len(self.savepoints) >= 16:
                 del self.savepoints[0]
             super().save_cursor()
+
+        def resize(self, lines=None, columns=None):
+            lines = lines or self.lines
+            columns = columns or self.columns
+            if lines == self.lines and columns == self.columns:
+                return
+            # Snap scrolled-up history back to bottom before mutating geometry.
+            while self.history.position < self.history.size:
+                self.next_page()
+            if lines < self.lines:
+                # Trim unused rows below the cursor first, matching real
+                # terminals instead of discarding top output on shrink.
+                drop_top = max(0, self.cursor.y + 1 - lines)
+                if drop_top:
+                    for y in range(lines):
+                        src = y + drop_top
+                        if src in self.buffer:
+                            self.buffer[y] = self.buffer.pop(src)
+                        else:
+                            self.buffer.pop(y, None)
+                for row in list(self.buffer):
+                    if row >= lines:
+                        self.buffer.pop(row, None)
+                self.cursor.y = max(0, min(lines - 1, self.cursor.y - drop_top))
+            if columns < self.columns:
+                for line in self.buffer.values():
+                    for x in list(line):
+                        if x >= columns:
+                            line.pop(x, None)
+                self.cursor.x = min(self.cursor.x, columns - 1)
+            self.lines, self.columns = lines, columns
+            self.set_margins()
+            self.dirty = set(range(lines))
 
     class TerminalEmulator:
         """Bounded screen model with a separate DEC alternate-screen buffer."""
@@ -374,8 +465,12 @@ if pyte is not None:
 
         def reset(self):
             self.main.reset()
+            self.main.savepoints.clear()
             self.alternate.reset()
+            self.alternate.savepoints.clear()
             self.screen = self.main
+            self.filter = ControlFilter()
+            self.stream = pyte.Stream(self)
             self.application_cursor = self.bracketed_paste = False
 
         def report_device_status(self, mode, **kwargs):
@@ -424,52 +519,83 @@ else:
     TerminalEmulator = None
 
 
+_SPECIAL_KEYS = {
+    "enter": b"\r",
+    "tab": b"\t",
+    "backspace": b"\x7f",
+    "escape": b"\x1b",
+    "shift+tab": b"\x1b[Z",
+    "insert": b"\x1b[2~",
+    "delete": b"\x1b[3~",
+    "pageup": b"\x1b[5~",
+    "pagedown": b"\x1b[6~",
+    "f1": b"\x1bOP",
+    "f2": b"\x1bOQ",
+    "f3": b"\x1bOR",
+    "f4": b"\x1bOS",
+    "f5": b"\x1b[15~",
+    "f6": b"\x1b[17~",
+    "f7": b"\x1b[18~",
+    "f8": b"\x1b[19~",
+    "f9": b"\x1b[20~",
+    "f10": b"\x1b[21~",
+    "f11": b"\x1b[23~",
+    "f12": b"\x1b[24~",
+    "ctrl+space": b"\x00",
+    "ctrl+at": b"\x00",
+    "ctrl+left_square_bracket": b"\x1b",
+    "ctrl+backslash": b"\x1c",
+    "ctrl+circumflex_accent": b"\x1e",
+    "ctrl+underscore": b"\x1f",
+}
+_ARROW_KEYS = {
+    "up": "A",
+    "down": "B",
+    "right": "C",
+    "left": "D",
+    "home": "H",
+    "end": "F",
+}
+_COLORS = {
+    "black": "black",
+    "red": "red",
+    "green": "green",
+    "yellow": "yellow",
+    "blue": "blue",
+    "magenta": "magenta",
+    "cyan": "cyan",
+    "white": "white",
+    "brown": "yellow",
+    "brightblack": "bright_black",
+    "brightred": "bright_red",
+    "brightgreen": "bright_green",
+    "brightbrown": "bright_yellow",
+    "brightblue": "bright_blue",
+    "brightmagenta": "bright_magenta",
+    "brightcyan": "bright_cyan",
+    "brightwhite": "bright_white",
+}
+_HEX_COLOR_RE = re.compile(r"[0-9a-fA-F]{6}")
+
+
+def _resolve_color(value):
+    if not isinstance(value, str) or value == "default":
+        return None
+    if len(value) == 6 and _HEX_COLOR_RE.fullmatch(value):
+        return "#" + value
+    return _COLORS.get(value)
+
+
 def key_bytes(key, character=None, *, application_cursor=False):
     """Translate Textual key names, without consuming dashboard keys globally."""
-    special = {
-        "enter": b"\r",
-        "tab": b"\t",
-        "backspace": b"\x7f",
-        "escape": b"\x1b",
-        "shift+tab": b"\x1b[Z",
-        "insert": b"\x1b[2~",
-        "delete": b"\x1b[3~",
-        "pageup": b"\x1b[5~",
-        "pagedown": b"\x1b[6~",
-        "f1": b"\x1bOP",
-        "f2": b"\x1bOQ",
-        "f3": b"\x1bOR",
-        "f4": b"\x1bOS",
-        "f5": b"\x1b[15~",
-        "f6": b"\x1b[17~",
-        "f7": b"\x1b[18~",
-        "f8": b"\x1b[19~",
-        "f9": b"\x1b[20~",
-        "f10": b"\x1b[21~",
-        "f11": b"\x1b[23~",
-        "f12": b"\x1b[24~",
-        "ctrl+space": b"\x00",
-        "ctrl+at": b"\x00",
-        "ctrl+left_square_bracket": b"\x1b",
-        "ctrl+backslash": b"\x1c",
-        "ctrl+circumflex_accent": b"\x1e",
-        "ctrl+underscore": b"\x1f",
-    }
     if key in ("ctrl+]", "ctrl+right_square_bracket"):
         return None  # Local detach, never sent to the native shell.
-    if key in special:
-        return special[key]
-    arrows = {
-        "up": "A",
-        "down": "B",
-        "right": "C",
-        "left": "D",
-        "home": "H",
-        "end": "F",
-    }
+    mapped = _SPECIAL_KEYS.get(key)
+    if mapped is not None:
+        return mapped
     parts = key.split("+")
     base = parts[-1]
-    if base in arrows:
+    if base in _ARROW_KEYS:
         modifiers = set(parts[:-1])
         if modifiers:
             number = (
@@ -478,8 +604,8 @@ def key_bytes(key, character=None, *, application_cursor=False):
                 + (2 if "alt" in modifiers else 0)
                 + (4 if "ctrl" in modifiers else 0)
             )
-            return f"\x1b[1;{number}{arrows[base]}".encode()
-        return ("\x1bO" if application_cursor else "\x1b[").encode() + arrows[
+            return f"\x1b[1;{number}{_ARROW_KEYS[base]}".encode()
+        return ("\x1bO" if application_cursor else "\x1b[").encode() + _ARROW_KEYS[
             base
         ].encode()
     if key.startswith("ctrl+") and len(base) == 1 and "a" <= base.lower() <= "z":
@@ -495,6 +621,7 @@ try:
     from rich.segment import Segment
     from rich.style import Style
     from textual import events
+    from textual.geometry import Region
     from textual.message import Message
     from textual.strip import Strip
     from textual.widget import Widget
@@ -509,12 +636,25 @@ except ImportError:
 
 if Widget is not None and pyte is not None:
 
+    @lru_cache(maxsize=1024)
+    def _cell_style(fg, bg, bold, italic, underline, strike, reverse):
+        return Style(
+            color=_resolve_color(fg),
+            bgcolor=_resolve_color(bg),
+            bold=bold,
+            italic=italic,
+            underline=underline,
+            strike=strike,
+            reverse=reverse,
+        )
+
     class NativeTerminal(SelectableViewport, Widget, can_focus=True):
         """Explicit-connect embedded terminal; Textual alone owns UI signals.
 
         ``state`` / ``reason`` are fixed transport status, not proof of native
         protocol readiness. Listen for ``StateChanged`` and ``Detached``. Mount
-        only installs a nonblocking poll timer. Ctrl-] disconnects and blurs;
+        starts no client; connected PTY I/O uses event-driven nonblocking reads
+        with a paused-when-idle liveness fallback timer. Ctrl-] disconnects and blurs;
         the dashboard should restore focus on ``Detached``. Dashboard priority
         shortcuts must be disabled while this widget has focus, since priority
         app bindings run before widget input handlers.
@@ -537,8 +677,17 @@ if Widget is not None and pyte is not None:
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.transport = LocalPTY()
-            self.emulator = TerminalEmulator(send=self.transport.send)
+            self.transport._before_close_fd = self._detach_io
+            self.emulator = TerminalEmulator(send=self._send_input)
             self._last_status = (self.state, self.reason)
+            self._row_cache = {}
+            self._cache_meta = None
+            self._last_cursor = None
+            self._io_loop = None
+            self._watched_read_fd = None
+            self._watched_write_fd = None
+            self._poll_timer = None
+            self._poll_timer_fallback = False
 
         @property
         def state(self):
@@ -549,7 +698,121 @@ if Widget is not None and pyte is not None:
             return self.transport.reason
 
         def on_mount(self):
-            self.set_interval(1 / 30, self._poll)
+            self._poll_timer = self.set_interval(0.25, self._poll, pause=True)
+            if self.transport.fd is not None:
+                self._attach_io()
+
+        def _attach_io(self):
+            fd = self.transport.fd
+            if fd is None:
+                return
+            if self._watched_read_fd is not None and self._watched_read_fd != fd:
+                self._detach_io()
+            attached = self._watched_read_fd == fd
+            if not attached:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.add_reader(fd, self._on_pty_readable)
+                except (RuntimeError, NotImplementedError, OSError, ValueError):
+                    pass
+                else:
+                    self._io_loop = loop
+                    self._watched_read_fd = fd
+                    attached = True
+            if attached and self.transport._pending:
+                self._watch_writable()
+            if self._poll_timer is not None:
+                if attached:
+                    if self._poll_timer_fallback:
+                        self._poll_timer.stop()
+                        self._poll_timer = self.set_interval(0.25, self._poll)
+                        self._poll_timer_fallback = False
+                    else:
+                        self._poll_timer.resume()
+                else:
+                    if not self._poll_timer_fallback:
+                        self._poll_timer.stop()
+                        self._poll_timer = self.set_interval(1 / 60, self._poll)
+                        self._poll_timer_fallback = True
+                    else:
+                        self._poll_timer.resume()
+
+        def _watch_writable(self):
+            fd = self.transport.fd
+            if (
+                fd is None
+                or not self.transport._pending
+                or self._io_loop is None
+                or self._watched_write_fd == fd
+            ):
+                return
+            try:
+                self._io_loop.add_writer(fd, self._on_pty_writable)
+            except (RuntimeError, NotImplementedError, OSError, ValueError):
+                return
+            self._watched_write_fd = fd
+
+        def _unwatch_writable(self, fd=None):
+            target = self._watched_write_fd if fd is None else fd
+            if target is None or self._watched_write_fd != target:
+                return
+            self._watched_write_fd = None
+            if self._io_loop is not None:
+                try:
+                    self._io_loop.remove_writer(target)
+                except (RuntimeError, ValueError, OSError):
+                    pass
+
+        def _detach_io(self, fd=None):
+            loop = self._io_loop
+            read_fd = self._watched_read_fd
+            write_fd = self._watched_write_fd
+            if fd is None or read_fd == fd:
+                self._watched_read_fd = None
+                if loop is not None and read_fd is not None:
+                    try:
+                        loop.remove_reader(read_fd)
+                    except (RuntimeError, ValueError, OSError):
+                        pass
+            if fd is None or write_fd == fd:
+                self._watched_write_fd = None
+                if loop is not None and write_fd is not None:
+                    try:
+                        loop.remove_writer(write_fd)
+                    except (RuntimeError, ValueError, OSError):
+                        pass
+            if self._watched_read_fd is None and self._watched_write_fd is None:
+                self._io_loop = None
+            if self._poll_timer is not None and self.transport.fd is None:
+                self._poll_timer.pause()
+
+        def _send_input(self, content):
+            ok = self.transport.send(content)
+            if self.transport.fd is not None and self.transport._pending:
+                self._watch_writable()
+            else:
+                self._unwatch_writable()
+            self._notify_state()
+            return ok
+
+        def _on_pty_readable(self):
+            if self.transport.fd is None:
+                self._detach_io()
+                return
+            self._poll()
+            if self.transport.fd is not None and self.transport._pending:
+                self._watch_writable()
+            else:
+                self._unwatch_writable()
+
+        def _on_pty_writable(self):
+            if self.transport.fd is None:
+                self._detach_io()
+                return
+            self.transport._flush()
+            if self.transport.fd is None or not self.transport._pending:
+                self._unwatch_writable()
+            self._notify_state()
 
         def connect(self, command, env, on_close=None):
             columns, rows = _size(
@@ -557,17 +820,27 @@ if Widget is not None and pyte is not None:
             )
             if self.transport.fd is not None:
                 raise TerminalError("Disconnect the current terminal client first.")
-            self.emulator = TerminalEmulator(columns, rows, send=self.transport.send)
+            self.emulator = TerminalEmulator(columns, rows, send=self._send_input)
+            self._invalidate_cache()
             try:
                 self.transport.connect(
                     command, env, on_close, columns=columns, rows=rows
                 )
+                self.display = True
+                self._attach_io()
             finally:
                 self._notify_state()
                 self.refresh()
 
         def disconnect(self):
+            self._detach_io()
             self.transport.disconnect()
+            if self._poll_timer is not None:
+                self._poll_timer.pause()
+            self.emulator.reset()
+            self._invalidate_cache()
+            if self.is_attached and self in self.screen.selections:
+                self.screen.clear_selection()
             self._notify_state()
             self.refresh()
 
@@ -580,6 +853,64 @@ if Widget is not None and pyte is not None:
                 self._last_status = status
                 self.post_message(self.StateChanged(self))
 
+        def _invalidate_cache(self):
+            self._row_cache.clear()
+            self._cache_meta = None
+            self._last_cursor = None
+
+        def _cursor_cell(self, screen):
+            if self.has_focus and not screen.cursor.hidden and screen.columns > 0:
+                return (min(screen.cursor.x, screen.columns - 1), screen.cursor.y)
+            return None
+
+        def _sync_dirty_rows(self, width):
+            """Invalidate cached Strips for modified or cursor-affected rows.
+
+            Returns ``None`` for a full repaint or a set of changed row indexes.
+            """
+            screen = self.emulator.screen
+            meta = (
+                id(screen),
+                width,
+                screen.columns,
+                screen.lines,
+                screen.history.position,
+            )
+            cursor = self._cursor_cell(screen)
+            if meta != self._cache_meta:
+                self._cache_meta = meta
+                self._row_cache.clear()
+                self._last_cursor = cursor
+                screen.dirty.clear()
+                return None
+            changed = set()
+            if screen.dirty:
+                changed.update(screen.dirty)
+                screen.dirty.clear()
+            if cursor != self._last_cursor:
+                if self._last_cursor is not None:
+                    changed.add(self._last_cursor[1])
+                if cursor is not None:
+                    changed.add(cursor[1])
+                self._last_cursor = cursor
+            for row in changed:
+                self._row_cache.pop(row, None)
+            return changed
+
+        def _refresh_dirty(self):
+            width, height = self.content_size.width, self.content_size.height
+            if width <= 0 or height <= 0:
+                self._invalidate_cache()
+                self.refresh()
+                return
+            changed = self._sync_dirty_rows(width)
+            if changed is None or len(changed) >= max(1, height // 2):
+                self.refresh()
+                return
+            regions = [Region(0, y, width, 1) for y in changed if 0 <= y < height]
+            if regions:
+                self.refresh(*regions)
+
         def _poll(self):
             content = self.transport.read()
             if content:
@@ -587,19 +918,28 @@ if Widget is not None and pyte is not None:
                     self.emulator.feed(content)
                 except TerminalError:
                     self.transport._fail("Native terminal output is unsupported.")
-                self.refresh()
+                    self._invalidate_cache()
+                    self.refresh()
+                else:
+                    self._refresh_dirty()
             self._notify_state()
 
         def on_resize(self, event):
+            if self.content_size.width <= 0 or self.content_size.height <= 0:
+                return
             columns, rows = _size(self.content_size.width, self.content_size.height)
             self.emulator.resize(columns, rows)
             self.transport.resize(columns, rows)
+            self._invalidate_cache()
+            self._notify_state()
             self.refresh()
 
         def on_focus(self):
+            self._invalidate_cache()
             self.refresh()
 
         def on_blur(self):
+            self._invalidate_cache()
             self.refresh()
 
         def on_key(self, event: events.Key):
@@ -609,7 +949,8 @@ if Widget is not None and pyte is not None:
             # these bindings are installed globally or on the dashboard.
             event.stop()
             event.prevent_default()
-            self.screen.clear_selection()
+            if self.screen.selections:
+                self.screen.clear_selection()
             if event.key in ("ctrl+]", "ctrl+right_square_bracket"):
                 self.disconnect()
                 self.blur()
@@ -621,11 +962,12 @@ if Widget is not None and pyte is not None:
                     else self.emulator.screen.next_page
                 )
                 method()
+                self._invalidate_cache()
                 self.refresh()
             else:
                 content = self.emulator.key(event.key, event.character)
                 if content is not None:
-                    self.transport.send(content)
+                    self._send_input(content)
 
         def on_paste(self, event: events.Paste):
             if self.has_focus and self.state == "connected":
@@ -645,7 +987,7 @@ if Widget is not None and pyte is not None:
                         severity="warning",
                     )
                     return
-                if not self.transport.send(content):
+                if not self._send_input(content):
                     self.notify(
                         (
                             "Terminal input is busy; the paste was not queued."
@@ -654,65 +996,57 @@ if Widget is not None and pyte is not None:
                         ),
                         severity="warning",
                     )
-                else:
+                elif self.screen.selections:
                     self.screen.clear_selection()
 
-        @staticmethod
-        def _color(value):
-            if not isinstance(value, str) or value == "default":
-                return None
-            if re.fullmatch("[0-9a-fA-F]{6}", value):
-                return "#" + value
-            return {
-                "black": "black",
-                "red": "red",
-                "green": "green",
-                "yellow": "yellow",
-                "blue": "blue",
-                "magenta": "magenta",
-                "cyan": "cyan",
-                "white": "white",
-                "brown": "yellow",
-                "brightblack": "bright_black",
-                "brightred": "bright_red",
-                "brightgreen": "bright_green",
-                "brightbrown": "bright_yellow",
-                "brightblue": "bright_blue",
-                "brightmagenta": "bright_magenta",
-                "brightcyan": "bright_cyan",
-                "brightwhite": "bright_white",
-            }.get(value)
+        _color = staticmethod(_resolve_color)
 
         def _selection_line(self, y):
             width = self.content_size.width
             screen = self.emulator.screen
             if y >= screen.lines:
                 return Strip.blank(width)
+            self._sync_dirty_rows(width)
+            cached = self._row_cache.get(y)
+            if cached is not None:
+                return cached
             line = screen.buffer[y]
+            columns = min(width, screen.columns)
+            cursor = self._last_cursor
+            cursor_x = cursor[0] if (cursor is not None and cursor[1] == y) else -1
             segments = []
-            for x in range(min(width, screen.columns)):
+            run_key = None
+            run_chars = []
+            for x in range(columns):
                 cell = line[x]
-                if not cell.data:  # The trailing cell of a wide code point.
+                data = cell.data
+                if not data:  # The trailing cell of a wide code point.
                     continue
-                style = Style(
-                    color=self._color(cell.fg),
-                    bgcolor=self._color(cell.bg),
-                    bold=cell.bold,
-                    italic=cell.italics,
-                    underline=cell.underscore,
-                    strike=cell.strikethrough,
-                    reverse=cell.reverse,
+                reverse = (not cell.reverse) if x == cursor_x else cell.reverse
+                key = (
+                    cell.fg,
+                    cell.bg,
+                    cell.bold,
+                    cell.italics,
+                    cell.underscore,
+                    cell.strikethrough,
+                    reverse,
                 )
-                if (
-                    self.has_focus
-                    and not screen.cursor.hidden
-                    and (x, y)
-                    == (min(screen.cursor.x, screen.columns - 1), screen.cursor.y)
-                ):
-                    style += Style(reverse=not cell.reverse)
+                if key == run_key:
+                    run_chars.append(data)
+                else:
+                    if run_chars:
+                        segments.append(
+                            Segment("".join(run_chars), _cell_style(*run_key))
+                        )
+                    run_key = key
+                    run_chars = [data]
+            if run_chars:
                 # Segment text is literal; no markup, OSC links, or raw ANSI.
-                segments.append(Segment(cell.data, style))
-            return Strip(segments).adjust_cell_length(width)
+                segments.append(Segment("".join(run_chars), _cell_style(*run_key)))
+            strip = Strip(segments).adjust_cell_length(width)
+            self._row_cache[y] = strip
+            return strip
 
 else:
 

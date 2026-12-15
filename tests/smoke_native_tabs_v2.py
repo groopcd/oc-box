@@ -27,7 +27,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from smoke_session_sync_v2 import bounded, private_environment, require, seed
+from smoke_session_sync_v2 import (
+    FixtureFailure,
+    bounded,
+    private_environment,
+    require,
+    seed,
+)
 
 from oc_box import native_tabs, opencode_compat
 from oc_box import oc_box as box
@@ -35,7 +41,7 @@ from oc_box import opencode_v2_io as bridge
 
 
 class Client:
-    """Bounded real PTY; output discarded except a transient close-glyph flag."""
+    """Bounded real PTY; retain only flags and transient label matching state."""
 
     def __init__(self, binary, env, project, endpoint, selected):
         self.master, slave = pty.openpty()
@@ -66,6 +72,51 @@ class Client:
             os.close(slave)
         self.close_glyph = False
         self.tail = b""
+        self.terminal_state = "text"
+        self.palette_labels = ()
+        self.palette_max = 0
+        self.palette_tail = b" "
+        self.palette_match = False
+
+    def observe_palette(self, data):
+        # Match printable labels, not bytes inside terminal control strings.
+        # SGR can split a label; cursor movement and other controls end it.
+        for value in data:
+            if self.terminal_state == "escape":
+                if value == ord("["):
+                    self.terminal_state = "csi"
+                    continue
+                if value in b"]P^_X":
+                    self.terminal_state = "string"
+                    continue
+                self.terminal_state = "text"
+                value = ord(" ")
+            elif self.terminal_state == "csi":
+                if not 0x40 <= value <= 0x7E:
+                    continue
+                self.terminal_state = "text"
+                if value == ord("m"):
+                    continue
+                value = ord(" ")
+            elif self.terminal_state == "string":
+                if value == 27:
+                    self.terminal_state = "string-escape"
+                elif value == 7:
+                    self.terminal_state = "text"
+                continue
+            elif self.terminal_state == "string-escape":
+                self.terminal_state = "text" if value == ord("\\") else "string"
+                continue
+            elif value == 27:
+                self.terminal_state = "escape"
+                continue
+
+            if self.palette_labels and not self.palette_match:
+                cell = bytes((value,)) if 0x20 <= value < 0x7F else b" "
+                self.palette_tail = (self.palette_tail + cell)[-self.palette_max :]
+                self.palette_match = any(
+                    self.palette_tail.endswith(label) for label in self.palette_labels
+                )
 
     def drain(self, duration):
         deadline = time.monotonic() + duration
@@ -81,6 +132,7 @@ class Client:
                 return
             self.close_glyph |= "✕".encode() in self.tail + data
             self.tail = data[-3:]
+            self.observe_palette(data)
 
     def send(self, value, settle=0.2):
         os.write(self.master, value)
@@ -113,10 +165,37 @@ class Client:
         self.send(title.encode(), 0.5)
         self.send(b"\r", 0.3)
 
+    def wait_for_palette_label(self, keys, *labels):
+        self.palette_labels = tuple(b" " + label + b" " for label in labels)
+        self.palette_max = max(len(item) for item in self.palette_labels)
+        self.palette_match = False
+        self.palette_tail = b" "
+        try:
+            self.send(keys)
+            self.wait(
+                lambda: self.palette_match,
+                "/".join(label.decode("ascii") for label in labels),
+                timeout=8,
+            )
+        finally:
+            self.palette_labels = ()
+            self.palette_max = 0
+            self.palette_tail = b" "
+
     def close(self):
         try:
             if self.process.poll() is None:
-                self.send(b"\x03")
+                try:
+                    self.wait_for_palette_label(
+                        b"\x10", b"Search commands", b"Commands"
+                    )
+                    # The search field must not itself echo the exact result label.
+                    self.wait_for_palette_label(b"Exit the ap", b"Exit the app")
+                    self.send(b"\r")
+                except OSError:
+                    raise FixtureFailure(
+                        "Native tab TUI quit transport failed."
+                    ) from None
                 deadline = time.monotonic() + 8
                 while self.process.poll() is None and time.monotonic() < deadline:
                     self.drain(0.1)

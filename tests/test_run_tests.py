@@ -136,7 +136,8 @@ class ParallelTestRunnerTests(unittest.TestCase):
                 out.getvalue(),
             )
 
-            # 2. A module with 0 tests must fail closed even if Python exits 0.
+            # 2. A module with 0 tests must fail closed even if Python exits 0,
+            # while a module whose test class skips via setUpClass (0 ran, >=1 skipped) passes.
             (root / "test_zero.py").write_text("import unittest\n", encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -144,6 +145,23 @@ class ParallelTestRunnerTests(unittest.TestCase):
                     ["-s", str(root), "-p", "test_zero.py", "--workers", "1"]
                 )
             self.assertEqual(rc, 1)
+
+            (root / "test_class_skip.py").write_text(
+                "import unittest\n"
+                "class SkippedClass(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise unittest.SkipTest('optional host dep unavailable')\n"
+                "    def test_unused(self):\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = run_tests.main(
+                    ["-s", str(root), "-p", "test_class_skip.py", "--workers", "1"]
+                )
+            self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
 
             # 3. Syntax/import failure emits safe identifier-only annotation without leaking code.
             (root / "test_syntax.py").write_text(

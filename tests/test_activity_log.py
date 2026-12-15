@@ -219,7 +219,21 @@ class ActivityLogTests(ActivityJournalFixture):
         self.assertEqual(journal.read_events(self.root), [standard])
 
     def test_structured_history_record_fits_existing_journal_bounds(self):
-        metrics = {name: journal.MAX_METRIC_VALUE for name in journal.METRICS}
+        self.assertEqual(journal._MAX_RECORD_BYTES, 1024)
+        phase_metrics = frozenset(
+            {
+                "inventory_ms",
+                "db_hash_ms",
+                "archive_check_ms",
+                "export_ms",
+                "archive_ms",
+                "destination_ms",
+                "db_fastpath_hits",
+            }
+        )
+        metrics = {
+            name: journal.MAX_METRIC_VALUE for name in journal.METRICS - phase_metrics
+        }
         self.assertTrue(
             journal.record_event(
                 "history.recovery",
@@ -250,6 +264,166 @@ class ActivityLogTests(ActivityJournalFixture):
                 "activity.lock",
             ],
         )
+
+    def test_history_pass_phase_metrics_roundtrip_format_and_reject_invalid(self):
+        phase_metrics = (
+            "inventory_ms",
+            "db_hash_ms",
+            "archive_check_ms",
+            "export_ms",
+            "archive_ms",
+            "destination_ms",
+            "db_fastpath_hits",
+        )
+        pass_counts = (
+            "sessions",
+            "exported",
+            "unchanged",
+            "updated",
+            "pending",
+            "interrupted",
+        )
+        self.assertTrue(set(phase_metrics) <= journal.METRICS)
+
+        # Legacy history.pass without phase metrics remains fully compatible.
+        legacy_metrics = {
+            "sessions": 4,
+            "exported": 1,
+            "unchanged": 3,
+            "updated": 1,
+            "pending": 0,
+            "interrupted": 0,
+        }
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="sync",
+                workspace="a" * 32,
+                outcome="success",
+                duration_ms=42,
+                level="debug",
+                stage="private-endpoint",
+                metrics=legacy_metrics,
+                root=self.root,
+            )
+        )
+
+        # Realistic history.pass with all 6 counts + all 7 phase metrics.
+        realistic = {
+            **legacy_metrics,
+            "inventory_ms": 12,
+            "db_hash_ms": 3,
+            "archive_check_ms": 0,
+            "export_ms": 18,
+            "archive_ms": 4,
+            "destination_ms": 5,
+            "db_fastpath_hits": 3,
+        }
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="sync",
+                workspace="a" * 32,
+                outcome="success",
+                duration_ms=42,
+                level="debug",
+                stage="private-endpoint",
+                metrics=realistic,
+                root=self.root,
+            )
+        )
+
+        # Worst-case history.pass (all 13 metrics at MAX_METRIC_VALUE) still fits 1024 B.
+        worst_case = {
+            name: journal.MAX_METRIC_VALUE for name in (*pass_counts, *phase_metrics)
+        }
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="start",
+                workspace="a" * 32,
+                outcome="failure",
+                exit_code=1,
+                duration_ms=2**53 - 1,
+                level="debug",
+                stage="post-stop-reader",
+                reason="cleanup-unverified",
+                metrics=worst_case,
+                root=self.root,
+            )
+        )
+        lines = self.active.read_bytes().splitlines(keepends=True)
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertLessEqual(len(line), journal._MAX_RECORD_BYTES)
+
+        records = journal.read_events(self.root, strict_snapshot=True)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(records[0]["metrics"], legacy_metrics)
+        self.assertEqual(records[1]["metrics"], realistic)
+        self.assertEqual(records[2]["metrics"], worst_case)
+        self.assertEqual(journal.event_level(records[1]), "debug")
+        formatted = journal.format_event(records[1])
+        self.assertEqual(
+            formatted,
+            "history.pass command=sync workspace="
+            + "a" * 32
+            + " stage=private-endpoint outcome=success duration_ms=42 "
+            + " ".join(f"{k}={v}" for k, v in sorted(realistic.items())),
+        )
+
+        # Invalid metric names, negative, oversized, non-int values must be rejected.
+        before = self.active.read_bytes()
+        for bad_metrics in (
+            {"inventory_us": 1},
+            {"phase_ms": 1},
+            {"inventory_ms": -1},
+            {"db_hash_ms": -100},
+            {"archive_check_ms": journal.MAX_METRIC_VALUE + 1},
+            {"destination_ms": 2**31},
+            {"db_fastpath_hits": True},
+            {"export_ms": 1.5},
+            {"archive_ms": "12"},
+            {"inventory_ms": None},
+            {**realistic, "freeform": 1},
+        ):
+            with self.subTest(bad_metrics=bad_metrics):
+                self.assertIsNone(
+                    journal.make_record("history.pass", metrics=bad_metrics)
+                )
+                self.assertFalse(
+                    journal.record_event(
+                        "history.pass", metrics=bad_metrics, root=self.root
+                    )
+                )
+                self.assertEqual(
+                    journal.format_event(
+                        {
+                            "timestamp": "2026-12-13T00:00:00.000Z",
+                            "event": "history.pass",
+                            "metrics": bad_metrics,
+                        }
+                    ),
+                    "",
+                )
+        # Packing every metric across disjoint event families at max value stays byte-bounded.
+        all_max = {name: journal.MAX_METRIC_VALUE for name in journal.METRICS}
+        self.assertFalse(
+            journal.record_event(
+                "history.recovery",
+                command="start",
+                workspace="a" * 32,
+                outcome="failure",
+                exit_code=1,
+                duration_ms=2**53 - 1,
+                level="warn",
+                stage="history-recovery",
+                reason="cleanup-unverified",
+                metrics=all_max,
+                root=self.root,
+            )
+        )
+        self.assertEqual(self.active.read_bytes(), before)
 
     def test_derived_levels_keep_legacy_behavior_and_allow_stored_override(self):
         self.assertEqual(journal.LEVELS, ("debug", "info", "warn", "error"))

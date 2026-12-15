@@ -354,26 +354,70 @@ class DashboardBackendTests(unittest.TestCase):
         self.backend.selected = Mock(
             return_value=(Path("/private/workspace.json"), data)
         )
-        with (
-            patch.object(backend.workspace_service, "attach", return_value=lease),
-            patch.object(
-                backend.workspace_service,
-                "api",
-                return_value={
-                    "data": {"id": "ses_demo", "location": {"directory": "/project"}}
-                },
-            ),
+        source = (box.PACKAGE / "session_terminal.py").read_text()
+        for session in (None, "ses_selected"):
+            target = session or "ses_demo"
+            tail = [
+                "python3",
+                "-c",
+                source,
+                "http://127.0.0.1:1234",
+                target,
+                "/project",
+            ]
+            if session:
+                tail.append(backend.session_terminal.EXISTING_ONLY_ARGUMENT)
+            lease.__exit__.reset_mock()
+            with (
+                self.subTest(session=session),
+                patch.object(backend.workspace_service, "attach", return_value=lease),
+                patch.object(
+                    backend.workspace_service,
+                    "api",
+                    return_value={
+                        "data": {"id": target, "location": {"directory": "/project"}}
+                    },
+                ) as api,
+            ):
+                if session is None:
+                    handle = self.backend.terminal(data["id"])
+                else:
+                    handle = self.backend.terminal(
+                        data["id"], session, existing_only=True
+                    )
+                self.assertEqual(
+                    api.call_args.args[-2:], ("GET", "/api/session/" + target)
+                )
+                self.assertEqual(handle.command[:4], ["podman", "exec", "-i", "-t"])
+                self.assertEqual(handle.command[-len(tail) :], tail)
+                self.assertNotIn("synthetic-private-control", " ".join(handle.command))
+                self.assertNotIn("synthetic-private-control", repr(handle))
+                self.assertEqual(
+                    handle.environment["OPENCODE_PASSWORD"], "synthetic-private-control"
+                )
+                self.assertEqual(handle.session_id, target)
+                self.assertIs(handle.existing_only, session is not None)
+                handle.close()
+                lease.__exit__.assert_called_once()
+
+    def test_existing_only_requires_exact_session_and_literal_mode_before_attach(self):
+        self.box.valid_session_id = box.valid_session_id
+        self.backend.selected = Mock()
+        for session, mode, reason in (
+            (None, True, "invalid-session"),
+            ("", True, "invalid-session"),
+            ("ses_../other", True, "invalid-session"),
+            ("ses_" + "x" * 200, True, "invalid-session"),
+            ("ses_demo", 1, "invalid-mode"),
+            ("ses_demo", "existing-only", "invalid-mode"),
         ):
-            handle = self.backend.terminal(data["id"])
-        self.assertEqual(handle.command[:4], ["podman", "exec", "-i", "-t"])
-        self.assertNotIn("synthetic-private-control", " ".join(handle.command))
-        self.assertNotIn("synthetic-private-control", repr(handle))
-        self.assertEqual(
-            handle.environment["OPENCODE_PASSWORD"], "synthetic-private-control"
-        )
-        self.assertEqual(handle.session_id, "ses_demo")
-        handle.close()
-        lease.__exit__.assert_called_once()
+            with (
+                self.subTest(session=session, mode=mode),
+                self.assertRaises(backend.TerminalAttachmentError) as caught,
+            ):
+                self.backend.terminal("a" * 32, session, existing_only=mode)
+            self.assertEqual(caught.exception.reason, reason)
+        self.backend.selected.assert_not_called()
 
     def test_terminal_refusals_are_fixed_categories_not_private_exception_text(self):
         cases = (
@@ -487,6 +531,544 @@ class DashboardBackendTests(unittest.TestCase):
                     self.assertEqual(podman.call_args.kwargs["timeout"], 20)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual((project / box.MARKER).read_text().strip(), data["id"])
+
+    def test_cross_thread_terminal_and_session_leases_reset_contextvars_cleanly(self):
+        import contextlib
+
+        data = {
+            "id": "a" * 32,
+            "project": "/projects/example",
+            "opencode_version": "2.5.1",
+        }
+        dashboard = backend.DashboardBackend(box)
+        ws = backend.workspace_service
+        expected_vars = ("synthetic-stream", (data["id"], "ctr", {"DEV": "1"}))
+        main_tid = threading.get_ident()
+
+        released = []
+        observed_vars = []
+        concurrent_barrier = [None]
+        deferred_entered = threading.Event()
+        deferred_release = threading.Event()
+
+        @contextlib.contextmanager
+        def fake_attach(_box, _path, _data):
+            stream_token = ws._ATTACH_STREAM.set("synthetic-stream")
+            device_token = ws._DEVICE_LEASE.set((data["id"], "ctr", {"DEV": "1"}))
+            try:
+                yield {
+                    "url": "http://127.0.0.1:43210",
+                    "session": "ses_demo",
+                    "version": "2.5.1",
+                }
+            finally:
+                try:
+                    ws._DEVICE_LEASE.reset(device_token)
+                finally:
+                    ws._ATTACH_STREAM.reset(stream_token)
+                released.append(threading.get_ident())
+
+        def fake_api(_box, _data, _conn, method, target, value=None, **kwargs):
+            if target == "/api/concurrent" and concurrent_barrier[0] is not None:
+                # Force genuine simultaneous execution inside _LeaseHolder.run().
+                concurrent_barrier[0].wait(timeout=5)
+            if target == "/api/deferred":
+                deferred_entered.set()
+                self.assertTrue(deferred_release.wait(timeout=5))
+            observed_vars.append((ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()))
+            if target in ("/api/info", "/api/concurrent", "/api/deferred"):
+                return {"data": {"pid": 1234, "version": "2.5.1"}}
+            return {
+                "data": {
+                    "id": "ses_demo",
+                    "location": {"directory": "/projects/example"},
+                }
+            }
+
+        def fake_client_command(_box, _data, _conn, arguments, **kwargs):
+            observed_vars.append((ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()))
+            return box.ContainerCommand(["podman", "exec", "-it"], {"TERM": "xterm"})
+
+        with (
+            patch.object(dashboard, "selected", return_value=(Path("/reg"), data)),
+            patch.object(ws, "attach", side_effect=fake_attach),
+            patch.object(ws, "api", side_effect=fake_api),
+            patch.object(ws, "client_command", side_effect=fake_client_command),
+            patch.object(box, "container_project", return_value="/projects/example"),
+        ):
+            # 1. Terminal lease: entered on worker thread, closed on main thread.
+            result = {}
+            worker_errors = []
+            worker_ambient = {}
+
+            def open_in_worker():
+                try:
+                    result["handle"] = dashboard.terminal(data["id"])
+                    worker_ambient["terminal"] = (
+                        ws._ATTACH_STREAM.get(),
+                        ws._DEVICE_LEASE.get(),
+                    )
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = threading.Thread(target=open_in_worker)
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertNotEqual(worker.ident, main_tid)
+            self.assertEqual(worker_ambient["terminal"], (None, None))
+            self.assertEqual(observed_vars, [expected_vars, expected_vars])
+            # Closing on the main thread (different Context) must succeed cleanly.
+            result["handle"].close()
+            result["handle"].close()  # idempotent
+            self.assertEqual(released, [main_tid])
+            self.assertEqual(
+                (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()), (None, None)
+            )
+
+            # 2. Session connection lease: entered on worker thread, genuinely overlapping
+            #    concurrent requests inside _LeaseHolder.run(), closed on main thread.
+            observed_vars.clear()
+            released.clear()
+            conn_holder = {}
+
+            def open_sessions_in_worker():
+                try:
+                    conn_holder["conn"] = dashboard.session_connection(data["id"])
+                    worker_ambient["sessions"] = (
+                        ws._ATTACH_STREAM.get(),
+                        ws._DEVICE_LEASE.get(),
+                    )
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker2 = threading.Thread(target=open_sessions_in_worker)
+            worker2.start()
+            worker2.join(timeout=5)
+            self.assertFalse(worker2.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertEqual(worker_ambient["sessions"], (None, None))
+
+            concurrent_barrier[0] = threading.Barrier(2)
+            req_errors = []
+            req_ambient = []
+
+            def concurrent_req():
+                try:
+                    conn_holder["conn"].request("GET", "/api/concurrent")
+                    req_ambient.append(
+                        (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get())
+                    )
+                except BaseException as exc:
+                    req_errors.append(exc)
+
+            t1 = threading.Thread(target=concurrent_req)
+            t2 = threading.Thread(target=concurrent_req)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(req_errors, [])
+            self.assertEqual(req_ambient, [(None, None), (None, None)])
+            # 1 initial /api/info probe + 2 concurrent /api/concurrent requests.
+            self.assertEqual(observed_vars, [expected_vars] * 3)
+            conn_holder["conn"].close()
+            conn_holder["conn"].close()  # idempotent
+            self.assertEqual(released, [main_tid])
+            self.assertEqual(
+                (ws._ATTACH_STREAM.get(), ws._DEVICE_LEASE.get()), (None, None)
+            )
+
+            # 3. Deferred cross-thread release: entered on worker A, in-flight request
+            #    paused on worker B (while worker A is still alive so pthread IDs stay distinct),
+            #    close() called on main thread -> worker B releases.
+            observed_vars.clear()
+            released.clear()
+            conn_holder.clear()
+            concurrent_barrier[0] = None
+            worker_a_opened = threading.Event()
+            worker_a_finish = threading.Event()
+
+            def open_sessions_held():
+                try:
+                    conn_holder["conn"] = dashboard.session_connection(data["id"])
+                    worker_a_opened.set()
+                    worker_a_finish.wait(timeout=5)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+                    worker_a_opened.set()
+
+            worker_a = threading.Thread(target=open_sessions_held)
+            worker_a.start()
+            self.assertTrue(worker_a_opened.wait(timeout=5))
+            self.assertEqual(worker_errors, [])
+
+            deferred_errors = []
+
+            def inflight_req():
+                try:
+                    conn_holder["conn"].request("GET", "/api/deferred")
+                except BaseException as exc:
+                    deferred_errors.append(exc)
+
+            worker_b = threading.Thread(target=inflight_req)
+            worker_b.start()
+            self.assertTrue(deferred_entered.wait(timeout=5))
+            conn_holder["conn"].close()
+            self.assertEqual(released, [])  # still held while worker_b is in-flight
+            deferred_release.set()
+            worker_b.join(timeout=5)
+            worker_a_finish.set()
+            worker_a.join(timeout=5)
+            self.assertFalse(worker_a.is_alive())
+            self.assertFalse(worker_b.is_alive())
+            self.assertEqual(deferred_errors, [])
+            self.assertEqual(released, [worker_b.ident])
+            self.assertNotIn(worker_b.ident, (worker_a.ident, main_tid))
+
+        # 4. _LeaseHolder lifecycle guards: failed enter, post-close run, double enter,
+        #    and genuine __exit__ exception propagation.
+        @contextlib.contextmanager
+        def failing_enter():
+            raise RuntimeError("enter failed")
+            yield  # pragma: no cover
+
+        bad_enter = backend._LeaseHolder(failing_enter())
+        with self.assertRaisesRegex(RuntimeError, "enter failed"):
+            bad_enter.enter()
+        bad_enter.close()  # no-op when enter never succeeded
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            bad_enter.run(lambda: None)
+
+        @contextlib.contextmanager
+        def failing_exit():
+            try:
+                yield "ok"
+            finally:
+                raise RuntimeError("real cleanup failure")
+
+        holder = backend._LeaseHolder(failing_exit())
+        self.assertEqual(holder.enter(), "ok")
+        with self.assertRaisesRegex(RuntimeError, "cannot be re-entered"):
+            holder.enter()
+        with self.assertRaisesRegex(RuntimeError, "real cleanup failure"):
+            holder.close()
+        holder.close()  # second close after failed exit is a safe no-op
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            holder.run(lambda: None)
+
+
+class EphemeralHostServiceTests(unittest.TestCase):
+    def test_production_box_run_accepts_package_and_flat_main_and_rejects_mocks(self):
+        self.assertTrue(backend._is_production_box_run(box))
+        self.assertFalse(backend._is_production_box_run(SimpleNamespace(run=Mock())))
+        self.assertFalse(
+            backend._is_production_box_run(SimpleNamespace(run=lambda *a: None))
+        )
+        # Simulate GitHub flat install where oc_box.py runs as __main__.
+        original_module = box.run.__module__
+        try:
+            box.run.__module__ = "__main__"
+            self.assertTrue(backend._is_production_box_run(box))
+        finally:
+            box.run.__module__ = original_module
+
+    def test_host_service_present_detection_and_fail_safe_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_home = root / "state"
+            # 1. Missing opencode state dir -> False (no host service running).
+            self.assertFalse(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                )
+            )
+            # 2. Empty or unrelated files -> False.
+            oc_dir = state_home / "opencode"
+            oc_dir.mkdir(parents=True, mode=0o700)
+            (oc_dir / "other.json").write_text("{}", encoding="utf-8")
+            self.assertFalse(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                )
+            )
+            # 3. service.json -> True.
+            svc = oc_dir / "service.json"
+            svc.write_text("{}", encoding="utf-8")
+            self.assertTrue(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                )
+            )
+            svc.unlink()
+            # 4. Named service-<name>.json -> True.
+            named = oc_dir / "service-work.json"
+            named.write_text("{}", encoding="utf-8")
+            self.assertTrue(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                )
+            )
+            named.unlink()
+            # 5. Symlinked leaf opencode state dir -> fail-safe True.
+            link_state = root / "link_state"
+            link_state.mkdir(mode=0o700)
+            (link_state / "opencode").symlink_to(oc_dir)
+            self.assertTrue(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(link_state)}
+                )
+            )
+            # 6. Intermediate ancestor symlink AND dangling ancestor symlink -> fail-safe True!
+            anc_home = root / "anc_home"
+            (anc_home / ".local").mkdir(parents=True, mode=0o700)
+            (anc_home / ".local" / "state").symlink_to(state_home)
+            self.assertTrue(backend._host_service_present({"HOME": str(anc_home)}))
+
+            dangling_home = root / "dangling_home"
+            (dangling_home / ".local").mkdir(parents=True, mode=0o700)
+            (dangling_home / ".local" / "state").symlink_to(root / "does-not-exist")
+            self.assertTrue(backend._host_service_present({"HOME": str(dangling_home)}))
+
+            # 7. Group-writable opencode state dir -> fail-safe True.
+            os.chmod(oc_dir, 0o770)
+            self.assertTrue(
+                backend._host_service_present(
+                    {"HOME": str(root), "XDG_STATE_HOME": str(state_home)}
+                )
+            )
+            os.chmod(oc_dir, 0o700)
+
+            # 8. Relative / traversal / NUL / missing XDG_STATE_HOME or HOME -> fail-safe True
+            #    (never falls back to HOME when XDG_STATE_HOME is set relative!).
+            for bad_env in (
+                {},
+                None,
+                {"HOME": "relative"},
+                {"HOME": str(root), "XDG_STATE_HOME": "relative/state"},
+                {"HOME": str(root), "XDG_STATE_HOME": f"{state_home}/../state"},
+                {"HOME": str(root), "XDG_STATE_HOME": f"{state_home}\0bad"},
+                {"HOME": f"{root}//state"},
+            ):
+                with self.subTest(bad_env=bad_env):
+                    self.assertTrue(backend._host_service_present(bad_env))
+
+            # 9. Relative XDG_DATA_HOME refuses ephemeral host service (prevents DB split-brain).
+            dash = backend.DashboardBackend(box)
+            self.assertIsNone(
+                dash._open_ephemeral_host_service(
+                    {
+                        "HOME": str(root),
+                        "XDG_STATE_HOME": str(state_home),
+                        "XDG_DATA_HOME": "relative/data",
+                        "PATH": "/usr/bin:/bin",
+                    }
+                )
+            )
+
+    def test_ephemeral_service_validates_requests_atexit_and_cleans_up_on_startup_failure(
+        self,
+    ):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        # 1. Startup failure (immediate non-zero exit) closes & removes temp dir cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_env = {"HOME": tmp, "PATH": "/usr/bin:/bin"}
+            svc = backend._EphemeralHostService("/bin/false", bad_env)
+            with self.assertRaises(backend.DashboardError):
+                with svc:
+                    pass  # pragma: no cover
+            self.assertTrue(svc._closed)
+            self.assertIsNone(svc._tmp_dir)
+            self.assertEqual(repr(svc), "<_EphemeralHostService>")
+
+        # 2. Per-instance atexit hooks do not unregister other live instances.
+        registered = []
+        unregistered = []
+        svc_a = backend._EphemeralHostService("/bin/true", {"HOME": "/tmp"})
+        svc_b = backend._EphemeralHostService("/bin/true", {"HOME": "/tmp"})
+        ref_a = backend.weakref.ref(svc_a)
+        ref_b = backend.weakref.ref(svc_b)
+
+        def hook_a():
+            backend._cleanup_weak_service(ref_a)
+
+        def hook_b():
+            backend._cleanup_weak_service(ref_b)
+
+        svc_a._atexit_hook = hook_a
+        svc_b._atexit_hook = hook_b
+        self.assertIsNot(hook_a, hook_b)
+        with patch.object(
+            backend.atexit, "unregister", side_effect=unregistered.append
+        ):
+            svc_a.close()
+            self.assertEqual(unregistered, [hook_a])
+            svc_b.close()
+            self.assertEqual(unregistered, [hook_a, hook_b])
+        del registered
+
+        # 3. HTTP client rejects bad methods/targets, redirects, cookies, compressed bodies,
+        #    non-2xx, and unauth/mismatched PID in _verify_ready.
+        response_cfg = {
+            "status": 200,
+            "headers": {},
+            "body": b'{"ok":true}',
+            "require_auth": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if response_cfg["require_auth"] and "Authorization" not in self.headers:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(response_cfg["status"])
+                for k, v in response_cfg["headers"].items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(response_cfg["body"])))
+                self.end_headers()
+                self.wfile.write(response_cfg["body"])
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            svc = backend._EphemeralHostService("/bin/true", {"HOME": "/tmp"})
+            svc._process = SimpleNamespace(poll=lambda: None, stdin=None, stdout=None)
+            svc.pid = 4242
+            svc.port = srv.server_port
+            svc._password = "SECRET_NEVER_LEAK"
+            svc._cli_env = {"XDG_STATE_HOME": "/tmp/iso"}
+            self.assertNotIn("SECRET_NEVER_LEAK", repr(svc))
+            self.assertEqual(svc.request("GET", "/api/info"), {"ok": True})
+            self.assertEqual(
+                svc.cli_env(include_password=True)["OPENCODE_PASSWORD"],
+                "SECRET_NEVER_LEAK",
+            )
+
+            for bad_method, bad_target in (
+                ("TRACE", "/api/info"),
+                ("GET", "http://127.0.0.1/api/info"),
+                ("GET", "//evil/api/info"),
+                ("GET", "/api/info\\evil"),
+                ("GET", "/api/info#frag"),
+                ("GET", "/api/info\r\nX-Evil: 1"),
+                ("GET", "/api/info bad"),
+                ("GET", "/api/caf\u00e9"),
+            ):
+                with self.assertRaises(backend.DashboardError):
+                    svc.request(bad_method, bad_target)
+
+            for bad_headers in (
+                {"Location": "http://127.0.0.1/other"},
+                {"Set-Cookie": "sid=1"},
+                {"Content-Encoding": "gzip"},
+            ):
+                response_cfg["headers"] = bad_headers
+                with self.assertRaises(backend.DashboardError):
+                    svc.request("GET", "/api/info")
+
+            response_cfg["headers"] = {}
+            response_cfg["status"] = 500
+            with self.assertRaises(backend.DashboardError):
+                svc.request("GET", "/api/info")
+
+            response_cfg["status"] = 204
+            response_cfg["body"] = b""
+            self.assertIsNone(svc.request("GET", "/api/info"))
+
+            # _verify_ready rejects unauthenticated 200 (must be 401) and PID mismatch!
+            response_cfg["status"] = 200
+            response_cfg["body"] = b'{"pid":4242,"version":"2.5.1"}'
+            response_cfg["require_auth"] = False
+            with self.assertRaises(backend.DashboardError):
+                svc._verify_ready(backend.time.monotonic() + 5.0)
+
+            response_cfg["require_auth"] = True
+            response_cfg["body"] = b'{"pid":9999,"version":"2.5.1"}'
+            with self.assertRaises(backend.DashboardError):
+                svc._verify_ready(backend.time.monotonic() + 5.0)
+
+            # Dead child -> cli_env refuses handing out credentials.
+            svc._process = SimpleNamespace(poll=lambda: 1, stdin=None, stdout=None)
+            with self.assertRaises(backend.DashboardError):
+                svc.cli_env(include_password=True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_session_connection_uses_reaped_ephemeral_server_against_real_v2_without_service_json(
+        self,
+    ):
+        opencode_bin = Path("/opt/oc-box/runtime/bin/opencode")
+        if not (opencode_bin.is_file() and os.access(opencode_bin, os.X_OK)):
+            self.skipTest("Local stock OpenCode 2.x binary not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            data_home = home / ".local" / "share"
+            state_home = home / ".local" / "state"
+            config_home = home / ".local" / "config"
+            cache_home = home / ".local" / "cache"
+            for d in (home, data_home, state_home, config_home, cache_home):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(mode=0o700)
+            (bin_dir / "opencode").symlink_to(opencode_bin)
+            host_env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(data_home),
+                "XDG_STATE_HOME": str(state_home),
+                "XDG_CONFIG_HOME": str(config_home),
+                "XDG_CACHE_HOME": str(cache_home),
+            }
+            dash = backend.DashboardBackend(box)
+            with patch.object(box, "maintenance_host_env", return_value=dict(host_env)):
+                conn = dash.session_connection()
+                try:
+                    self.assertEqual(conn.origin, "host")
+                    self.assertTrue(conn.store.startswith(str(data_home)))
+                    info = conn.request("GET", "/api/info")
+                    info_data = info.get("data", info)
+                    pid = info_data["pid"]
+                    self.assertIsInstance(pid, int)
+                    self.assertGreater(pid, 0)
+                    self.assertEqual(
+                        conn.ownership("host", conn.store, ()), "process-local"
+                    )
+                    # Listing sessions works via ephemeral serve --stdio.
+                    sessions = conn.request("GET", "/api/session?limit=5")
+                    self.assertIsInstance(sessions, dict)
+                    # Real host XDG_STATE_HOME MUST NOT contain service*.json!
+                    oc_state = state_home / "opencode"
+                    found = list(oc_state.glob("service*")) if oc_state.exists() else []
+                    self.assertEqual(found, [])
+                finally:
+                    conn.close()
+
+                # Ephemeral process MUST be positively reaped after close()!
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                oc_state = state_home / "opencode"
+                self.assertEqual(
+                    list(oc_state.glob("service*")) if oc_state.exists() else [], []
+                )
+
+                # Once a real host service.json IS present, _open_ephemeral_host_service
+                # returns None so existing host OpenCode services are reused safely.
+                oc_state.mkdir(parents=True, mode=0o700, exist_ok=True)
+                (oc_state / "service.json").write_text("{}", encoding="utf-8")
+                self.assertIsNone(dash._open_ephemeral_host_service(host_env))
 
 
 if __name__ == "__main__":

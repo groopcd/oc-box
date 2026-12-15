@@ -204,7 +204,9 @@ class WebTLSCLITests(unittest.TestCase):
                 self.assertIn(root, sharing.protected_paths(oc_box))
 
     def test_nss_confirm_uses_controlling_tty_and_requires_exact_phrase(self):
+        source = Path(__file__).resolve().parents[1] / "src"
         snippet = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
             "from oc_box.web_tls_cli import _approve_browser_trust; "
             "print('ACCEPTED' if _approve_browser_trust() else 'REFUSED', flush=True)"
         )
@@ -217,7 +219,7 @@ class WebTLSCLITests(unittest.TestCase):
                 if pid == 0:
                     os.execve(
                         sys.executable,
-                        [sys.executable, "-B", "-c", snippet],
+                        [sys.executable, "-I", "-B", "-c", snippet, str(source)],
                         os.environ,
                     )
                 deadline = time.monotonic() + 8

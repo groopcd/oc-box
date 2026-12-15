@@ -118,6 +118,25 @@ class WorkspaceRepairTests(unittest.TestCase):
         self.assertEqual(repaired["id"], self.data["id"])
         self.assertEqual(box.find_workspace(self.project), (self.path, repaired))
 
+    def test_managed_studio_fence_prevents_marker_repair(self):
+        marker = self.project / box.MARKER
+        marker.unlink()
+        original = self.path.read_bytes()
+        slot = self.path.with_name("managed-guest")
+        slot.mkdir(mode=0o700)
+
+        with (
+            patch.object(box, "check_backend") as backend,
+            patch.object(box, "inspect_owned") as engine,
+        ):
+            with self.assertRaisesRegex(box.BoxError, "Ordinary repair refused"):
+                box.main(["repair", "--workspace", self.data["id"]])
+        backend.assert_not_called()
+        engine.assert_not_called()
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(slot.iterdir()), [])
+
     def test_repair_unchanged_identity_is_read_only(self):
         before = self.path.read_bytes()
         with patch.object(box, "atomic_json") as write:

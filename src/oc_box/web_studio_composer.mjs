@@ -9,6 +9,8 @@ const maxText = 4096;
 const controls = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u;
 const encoder = new TextEncoder();
 const unconfirmed = "Send unconfirmed. The message may already be queued. Check this conversation in native OpenCode before trying again.";
+const maxUnconfirmedSessions = 64;
+const uncertaintyLimit = "Send is unavailable in this page after multiple unconfirmed Sends. Check native OpenCode.";
 
 function sameSelection(a, b) {
   return a !== null && b !== null &&
@@ -46,8 +48,10 @@ function sendIcon(document) {
  * POST was attempted, or "unconfirmed". Throws/rejections and other values
  * are unconfirmed, not permission to retry. The view does not authenticate
  * actions or implement any endpoint, permit or native work.
+ * The private guest page may retain a bounded, text-free uncertainty fence
+ * across selections. A read (even a successful refresh) cannot clear it.
  */
-export function createStudioComposerView(mount, readSelection, send) {
+export function createStudioComposerView(mount, readSelection, send, { retainUncertainty = false } = {}) {
   if (mount?.localName !== "div" || mount.id !== mountID ||
       mount.hasChildNodes() || mounted.has(mount) || mount.closest("form") ||
       typeof readSelection !== "function" || typeof send !== "function") {
@@ -77,6 +81,13 @@ export function createStudioComposerView(mount, readSelection, send) {
   let draft = null;
   let pending = null;
   let composing = false;
+  const unconfirmedSessions = retainUncertainty ? new Set() : null;
+
+  function uncertainty(sessionID) {
+    if (unconfirmedSessions?.has(sessionID)) return unconfirmed;
+    if (unconfirmedSessions?.size === maxUnconfirmedSessions) return uncertaintyLimit;
+    return "";
+  }
 
   function current() {
     if (!mount.isConnected || mount.ownerDocument !== document || mount.closest("form")) return null;
@@ -91,9 +102,10 @@ export function createStudioComposerView(mount, readSelection, send) {
   function render() {
     mount.hidden = draft === null;
     editor.disabled = draft === null;
-    button.disabled = !draft?.valid || draft.blocked || pending !== null || composing ||
+    const fence = draft === null ? "" : uncertainty(draft.selection.sessionID);
+    button.disabled = !draft?.valid || draft.blocked || !!fence || pending !== null || composing ||
       editor.value !== draft.text;
-    const copy = draft === null ? "" : pending === null ? draft.notice :
+    const copy = draft === null ? "" : pending === null ? fence || draft.notice :
       pending === draft ? "Sending to native OpenCode…" : "Waiting for a previous Send to settle…";
     if (status.textContent !== copy) status.textContent = copy;
   }
@@ -182,7 +194,8 @@ export function createStudioComposerView(mount, readSelection, send) {
   button.addEventListener("click", async event => {
     const owner = draft;
     if (event.isTrusted !== true || owner === null || pending !== null || composing ||
-        owner.blocked || !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
+        owner.blocked || uncertainty(owner.selection.sessionID) || !owner.valid ||
+        !stillCurrent(owner) || editor.value !== owner.text) return;
     const { revision, text } = owner;
     const action = Object.freeze({ ...owner.selection, text });
     pending = owner;
@@ -191,6 +204,12 @@ export function createStudioComposerView(mount, readSelection, send) {
     try { result = await send(action); }
     catch { /* A callback failure cannot prove that a write did not happen. */ }
     pending = null;
+    if (unconfirmedSessions && result !== "queued" && result !== "refused" &&
+        unconfirmedSessions.size < maxUnconfirmedSessions) {
+      // Remember the session even when the scope was left during Send.
+      // Never retain its submitted text or evict an older uncertain action.
+      unconfirmedSessions.add(action.sessionID);
+    }
     const visible = draft;
     if (visible !== null && !stillCurrent(visible)) return;
     if (visible === owner) {

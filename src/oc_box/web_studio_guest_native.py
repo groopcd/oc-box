@@ -61,7 +61,7 @@ class GuestNativeScope:
             or type(self.native_pid) is not int
             or not 0 < self.native_pid <= 2**31 - 1
             or type(self.version) is not str
-            or self.version != NATIVE_VERSION
+            or not web_native_pair.named_native_supports(self.version)
         ):
             _refuse()
 

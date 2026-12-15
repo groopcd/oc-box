@@ -1,0 +1,3043 @@
+// Live Studio interactive Status dashboard (auto-updating TUI-grade graphical cards +
+// live CPU/memory/PIDs limit editing) and full TUI-parity live Settings panel.
+
+const svgNS = "http://www.w3.org/2000/svg";
+const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+const GIB = 1024 ** 3;
+
+export function makeSkeleton(document, count = 4, variant = "lines") {
+  const wrap = document.createElement("div");
+  wrap.className = `studio-skel studio-skel-${variant}`;
+  wrap.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < count; i += 1) {
+    const item = document.createElement("div");
+    item.className = variant === "cards" ? "studio-skel-card" : "studio-skel-row";
+    if (variant === "chat") {
+      const a = document.createElement("div");
+      a.className = "studio-skel-line is-short";
+      const b = document.createElement("div");
+      b.className = "studio-skel-line";
+      const c = document.createElement("div");
+      c.className = "studio-skel-line is-med";
+      item.append(a, b, c);
+    } else if (variant === "cards") {
+      const h = document.createElement("div");
+      h.className = "studio-skel-line is-short";
+      const b = document.createElement("div");
+      b.className = "studio-skel-line";
+      const c = document.createElement("div");
+      c.className = "studio-skel-line is-med";
+      item.append(h, b, c);
+    } else {
+      const line = document.createElement("div");
+      line.className = i % 2 === 0 ? "studio-skel-line" : "studio-skel-line is-med";
+      item.append(line);
+    }
+    wrap.append(item);
+  }
+  return wrap;
+}
+
+function fmtBytes(v) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "n/a";
+  if (v < 1024) return `${Math.round(v)} B`;
+  let s = v, u = 0;
+  while (s >= 1024 && u < byteUnits.length - 1) { s /= 1024; u += 1; }
+  return `${s.toFixed(s >= 100 ? 1 : 2)} ${byteUnits[u]}`;
+}
+
+function fmtUptime(v) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "n/a";
+  if (v < 60) return `${Math.floor(v)}s`;
+  const d = Math.floor(v / 86400), h = Math.floor((v % 86400) / 3600);
+  const m = Math.floor((v % 3600) / 60), s = Math.floor(v % 60);
+  return d ? `${d}d ${h}h ${m}m` : h ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+}
+
+const fmtPct = v => (typeof v === "number" && Number.isFinite(v)) ? `${(Math.round(v * 10) / 10).toFixed(1)}%` : "n/a";
+const clampPct = v => (typeof v === "number" && Number.isFinite(v)) ? Math.max(0, Math.min(100, v)) : 0;
+const toneFor = pct => pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
+
+function makeSparkline(document, values, colorClass) {
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", `studio-spark studio-spark-${colorClass}`);
+  svg.setAttribute("viewBox", "0 0 180 34");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const pts = values.slice(-60);
+  if (pts.length >= 2) {
+    const step = 180 / Math.max(1, pts.length - 1);
+    const coords = pts.map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (32 - (clampPct(v) / 100) * 28).toFixed(1);
+      return `${x},${y}`;
+    });
+    const area = document.createElementNS(svgNS, "polygon");
+    area.setAttribute("class", "studio-spark-fill");
+    area.setAttribute("points", `0,34 ${coords.join(" ")} 180,34`);
+    const line = document.createElementNS(svgNS, "polyline");
+    line.setAttribute("class", "studio-spark-line");
+    line.setAttribute("points", coords.join(" "));
+    svg.append(area, line);
+  }
+  return svg;
+}
+
+function makeGauge(document, pct, tone) {
+  const wrap = document.createElement("div");
+  wrap.className = "studio-gauge";
+  const fill = document.createElement("div");
+  fill.className = `studio-gauge-fill studio-tone-${tone}`;
+  fill.style.width = `${clampPct(pct).toFixed(1)}%`;
+  wrap.append(fill);
+  return wrap;
+}
+
+export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive, listenerOptions }) {
+  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy" };
+
+  // 1. Live Auto-Updating TUI-Grade Status Dashboard (#studio-live-status)
+  const liveStatusMount = document.createElement("section");
+  liveStatusMount.id = "studio-live-status";
+  liveStatusMount.setAttribute("aria-label", "Live workspace status");
+  liveStatusMount.hidden = true;
+
+  const statusBar = document.createElement("div");
+  statusBar.className = "studio-live-bar";
+  const livePill = document.createElement("span");
+  livePill.className = "studio-live-pill";
+  livePill.textContent = "● Live · updating";
+  const statusStamp = document.createElement("span");
+  statusStamp.className = "studio-live-stamp";
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.textContent = "Pause";
+  const resetCardsBtn = document.createElement("button");
+  resetCardsBtn.type = "button";
+  resetCardsBtn.textContent = "Reset cards";
+  const limitFeedback = document.createElement("p");
+  limitFeedback.className = "studio-limit-feedback";
+  limitFeedback.setAttribute("role", "status");
+  statusBar.append(livePill, statusStamp, pauseBtn, resetCardsBtn);
+
+  const cardTray = document.createElement("div");
+  cardTray.className = "studio-card-tray";
+  cardTray.hidden = true;
+
+  const deck = document.createElement("div");
+  deck.className = "studio-status-deck";
+  liveStatusMount.append(statusBar, limitFeedback, cardTray, deck);
+
+  const hist = { hostCpu: [], hostRam: [], wsCpu: [], wsRam: [] };
+  const limitDraft = { cpuCores: null, memBytes: null, pids: null, applying: false };
+  let latestStatus = null;
+  let statusVisible = false;
+  let statusTimer = null;
+  let maximizedId = null;
+  const minimizedSet = new Set();
+  const closedSet = new Set();
+  let draggedId = null;
+
+  const cardSpecs = [
+    ["ws-cpu", "Workspace CPU"],
+    ["ws-mem", "Workspace Memory"],
+    ["ws-limits", "Limits & I/O"],
+    ["ws-runtime", "Container & Runtime"],
+    ["host-cpu", "Host CPU"],
+    ["host-ram", "Host RAM"],
+    ["host-fs", "Host Home FS"],
+  ];
+  const cardLabels = new Map(cardSpecs);
+  const cardEls = new Map();
+
+  function syncCardStates() {
+    deck.dataset.maximized = maximizedId ? "true" : "false";
+    const chips = [];
+    for (const [id, rec] of cardEls) {
+      const isClosed = closedSet.has(id);
+      const isMin = !isClosed && minimizedSet.has(id) && maximizedId !== id;
+      const isMax = !isClosed && maximizedId === id;
+      rec.el.hidden = isClosed || isMin || (maximizedId !== null && !isMax);
+      rec.el.classList.toggle("is-maximized", isMax);
+      rec.el.classList.toggle("is-minimized", false);
+      rec.body.hidden = false;
+      rec.minBtn.textContent = "–";
+      rec.minBtn.title = "Minimize card";
+      rec.maxBtn.textContent = isMax ? "⤡" : "⤢";
+      rec.maxBtn.title = isMax ? "Restore card" : "Maximize card";
+      if (isMin || isClosed) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = isClosed ? "studio-tray-chip is-closed" : "studio-tray-chip";
+        chip.textContent = `+ ${cardLabels.get(id)}${isClosed ? " (closed)" : ""}`;
+        chip.title = isClosed ? `Reopen ${cardLabels.get(id)}` : `Restore minimized ${cardLabels.get(id)}`;
+        chip.addEventListener("click", ev => {
+          if (!ev.isTrusted) return;
+          minimizedSet.delete(id);
+          closedSet.delete(id);
+          syncCardStates();
+        });
+        chips.push(chip);
+      }
+    }
+    cardTray.replaceChildren(...chips);
+    cardTray.hidden = chips.length === 0;
+  }
+
+  for (const [id, label] of cardSpecs) {
+    const card = document.createElement("article");
+    card.className = "studio-dash-card";
+    card.dataset.cardId = id;
+    const head = document.createElement("header");
+    head.className = "studio-dash-head";
+    head.draggable = true;
+    const grip = document.createElement("span");
+    grip.className = "studio-dash-grip";
+    grip.textContent = "⋮⋮";
+    grip.setAttribute("aria-hidden", "true");
+    const titleEl = document.createElement("h3");
+    titleEl.textContent = label;
+    const ctrls = document.createElement("div");
+    ctrls.className = "studio-dash-ctrls";
+    const moveLeft = document.createElement("button");
+    moveLeft.type = "button";
+    moveLeft.textContent = "◀";
+    moveLeft.title = "Move card left";
+    moveLeft.setAttribute("aria-label", `Move ${label} left`);
+    const moveRight = document.createElement("button");
+    moveRight.type = "button";
+    moveRight.textContent = "▶";
+    moveRight.title = "Move card right";
+    moveRight.setAttribute("aria-label", `Move ${label} right`);
+    const minBtn = document.createElement("button");
+    minBtn.type = "button";
+    minBtn.textContent = "–";
+    minBtn.setAttribute("aria-label", `Minimize ${label}`);
+    const maxBtn = document.createElement("button");
+    maxBtn.type = "button";
+    maxBtn.textContent = "⤢";
+    maxBtn.setAttribute("aria-label", `Maximize ${label}`);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = `Close ${label}`;
+    closeBtn.setAttribute("aria-label", `Close ${label}`);
+    ctrls.append(moveLeft, moveRight, minBtn, maxBtn, closeBtn);
+    head.append(grip, titleEl, ctrls);
+    const body = document.createElement("div");
+    body.className = "studio-dash-body";
+    body.append(makeSkeleton(document, 2, "sidebar"));
+    const resizer = document.createElement("span");
+    resizer.className = "studio-card-resizer";
+    resizer.setAttribute("aria-hidden", "true");
+    resizer.title = "Drag to resize card horizontally and vertically (double-click to reset)";
+    card.append(head, body, resizer);
+
+    resizer.addEventListener("pointerdown", ev => {
+      if (!ev.isTrusted || ev.button !== 0 || card.classList.contains("is-maximized")) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const win = document.defaultView;
+      const r = card.getBoundingClientRect();
+      card.style.width = `${Math.round(r.width)}px`;
+      if (!card.classList.contains("is-minimized")) card.style.height = `${Math.round(r.height)}px`;
+      card.classList.add("is-custom-size");
+      const start = { x: ev.clientX, y: ev.clientY, w: r.width, h: r.height };
+      const onMove = me => {
+        if (!(me.buttons & 1)) { onUp(); return; }
+        const maxW = Math.max(220, deck.clientWidth || 1200);
+        const nextW = Math.min(maxW, Math.max(200, Math.round(start.w + (me.clientX - start.x))));
+        card.style.width = `${nextW}px`;
+        if (!card.classList.contains("is-minimized")) {
+          const nextH = Math.min(1200, Math.max(110, Math.round(start.h + (me.clientY - start.y))));
+          card.style.height = `${nextH}px`;
+        }
+      };
+      const onUp = () => {
+        win?.removeEventListener("pointermove", onMove);
+        win?.removeEventListener("pointerup", onUp);
+        win?.removeEventListener("pointercancel", onUp);
+        win?.removeEventListener("blur", onUp);
+      };
+      win?.addEventListener("pointermove", onMove);
+      win?.addEventListener("pointerup", onUp);
+      win?.addEventListener("pointercancel", onUp);
+      win?.addEventListener("blur", onUp);
+    });
+    resizer.addEventListener("dblclick", ev => {
+      if (!ev.isTrusted) return;
+      card.style.width = "";
+      card.style.height = "";
+      card.classList.remove("is-custom-size");
+    });
+
+    moveLeft.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (card.previousElementSibling) deck.insertBefore(card, card.previousElementSibling);
+    });
+    moveRight.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (card.nextElementSibling) deck.insertBefore(card.nextElementSibling, card);
+    });
+    minBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (maximizedId === id) maximizedId = null;
+      if (minimizedSet.has(id)) minimizedSet.delete(id);
+      else minimizedSet.add(id);
+      syncCardStates();
+    });
+    maxBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      maximizedId = maximizedId === id ? null : id;
+      minimizedSet.delete(id);
+      syncCardStates();
+    });
+    closeBtn.addEventListener("click", ev => {
+      if (!ev.isTrusted) return;
+      if (maximizedId === id) maximizedId = null;
+      minimizedSet.delete(id);
+      closedSet.add(id);
+      syncCardStates();
+    });
+    head.addEventListener("dragstart", ev => {
+      draggedId = id;
+      card.classList.add("is-dragging");
+      ev.dataTransfer?.setData("text/plain", id);
+    });
+    head.addEventListener("dragend", () => {
+      draggedId = null;
+      card.classList.remove("is-dragging");
+      for (const rec of cardEls.values()) rec.el.classList.remove("is-drop-target");
+    });
+    card.addEventListener("dragover", ev => {
+      if (!draggedId || draggedId === id) return;
+      ev.preventDefault();
+      card.classList.add("is-drop-target");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("is-drop-target"));
+    card.addEventListener("drop", ev => {
+      if (!draggedId || draggedId === id) return;
+      ev.preventDefault();
+      card.classList.remove("is-drop-target");
+      const src = cardEls.get(draggedId)?.el;
+      if (!src || src === card) return;
+      const all = [...deck.children];
+      if (all.indexOf(src) < all.indexOf(card)) deck.insertBefore(src, card.nextElementSibling);
+      else deck.insertBefore(src, card);
+    });
+
+    deck.append(card);
+    cardEls.set(id, { el: card, body, minBtn, maxBtn });
+  }
+
+  function clearCustomSizes() {
+    for (const rec of cardEls.values()) {
+      rec.el.style.width = "";
+      rec.el.style.height = "";
+      rec.el.classList.remove("is-custom-size");
+    }
+  }
+
+  let lastDeckWidth = 0;
+  if (typeof document.defaultView?.ResizeObserver === "function") {
+    new document.defaultView.ResizeObserver(() => {
+      const w = Math.round(deck.clientWidth || 0);
+      if (w <= 0) return;
+      if (lastDeckWidth > 0 && Math.abs(w - lastDeckWidth) >= 16) {
+        clearCustomSizes();
+      }
+      lastDeckWidth = w;
+    }).observe(deck);
+  }
+
+  resetCardsBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    maximizedId = null;
+    minimizedSet.clear();
+    closedSet.clear();
+    clearCustomSizes();
+    for (const [id] of cardSpecs) {
+      const rec = cardEls.get(id);
+      if (rec) deck.append(rec.el);
+    }
+    syncCardStates();
+  });
+
+  function updateLiveBar() {
+    livePill.textContent = livePrefs.autoRefresh ? `● Live · ${livePrefs.intervalSec}s` : "⏸ Paused";
+    livePill.classList.toggle("is-paused", !livePrefs.autoRefresh);
+    pauseBtn.textContent = livePrefs.autoRefresh ? "Pause" : "Resume";
+  }
+
+  pauseBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    livePrefs.autoRefresh = !livePrefs.autoRefresh;
+    updateLiveBar();
+    if (livePrefs.autoRefresh && statusVisible) scheduleStatusPoll(50);
+  });
+
+  async function applyLiveLimitChange(payload) {
+    if (limitDraft.applying) return;
+    limitDraft.applying = true;
+    limitFeedback.textContent = "Applying live container limits…";
+    try {
+      const res = await runLive(7, JSON.stringify(payload), { priority: true });
+      if (!alive()) return;
+      if (res?.ok) {
+        limitDraft.cpuCores = limitDraft.memBytes = limitDraft.pids = null;
+        limitFeedback.textContent = res.message || "Live resource limits updated.";
+        if (res.status) renderLiveStatus(res.status);
+      } else {
+        limitFeedback.textContent = res?.message || "Could not update live resource limits.";
+      }
+    } catch {
+      if (alive()) limitFeedback.textContent = "Could not update live resource limits.";
+    } finally {
+      limitDraft.applying = false;
+      if (latestStatus) renderLiveStatus(latestStatus);
+    }
+  }
+
+  function renderLiveStatus(snap) {
+    latestStatus = snap;
+    const h = snap.host || {};
+    const w = snap.workspace || {};
+    const m = w.metrics || {};
+    const eff = w.effective_limits || {};
+    const cfg = w.configured_limits || {};
+    if (typeof snap.sampled_at === "string") {
+      statusStamp.textContent = snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC");
+    }
+    if (typeof h.cpu_percent === "number") hist.hostCpu.push(h.cpu_percent);
+    if (typeof h.memory_percent === "number") hist.hostRam.push(h.memory_percent);
+    const wsCpuGauge = (typeof m.cpu_percent === "number" && typeof eff.cpu_cores === "number" && eff.cpu_cores > 0)
+      ? (m.cpu_percent / (eff.cpu_cores * 100)) * 100
+      : (typeof m.cpu_percent === "number" ? m.cpu_percent : null);
+    const wsRamPct = (typeof m.memory_bytes === "number" && typeof eff.memory_bytes === "number" && eff.memory_bytes > 0)
+      ? (m.memory_bytes / eff.memory_bytes) * 100
+      : (typeof m.memory_percent === "number" ? m.memory_percent : null);
+    if (wsCpuGauge !== null) hist.wsCpu.push(wsCpuGauge);
+    if (wsRamPct !== null) hist.wsRam.push(wsRamPct);
+    for (const arr of Object.values(hist)) if (arr.length > 60) arr.splice(0, arr.length - 60);
+
+    // Card 1: Workspace CPU + inline ±0.5 live stepper
+    {
+      const b = cardEls.get("ws-cpu").body;
+      const baseCores = typeof eff.cpu_cores === "number" && eff.cpu_cores > 0 ? eff.cpu_cores : null;
+      const staged = limitDraft.cpuCores ?? baseCores;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtPct(m.cpu_percent);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = baseCores ? `Quota: ${baseCores} cores` : "Quota: unlimited";
+      top.append(big, sub);
+      const ctrl = document.createElement("div");
+      ctrl.className = "studio-stepper";
+      const minus = document.createElement("button");
+      minus.type = "button"; minus.textContent = "− 0.5";
+      const val = document.createElement("span");
+      val.className = "studio-stepper-val";
+      val.textContent = staged !== null ? `${staged} cores` + (limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores ? " *" : "") : "n/a";
+      const plus = document.createElement("button");
+      plus.type = "button"; plus.textContent = "+ 0.5";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
+      const changed = baseCores !== null && limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores;
+      minus.disabled = baseCores === null || staged <= 0.5 || limitDraft.applying;
+      plus.disabled = baseCores === null || limitDraft.applying;
+      applyBtn.disabled = !changed || limitDraft.applying;
+      minus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseCores === null) return;
+        const next = Math.max(0.5, Math.round(((limitDraft.cpuCores ?? baseCores) - 0.5) * 10) / 10);
+        limitDraft.cpuCores = next === baseCores ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      plus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseCores === null) return;
+        const next = Math.round(((limitDraft.cpuCores ?? baseCores) + 0.5) * 10) / 10;
+        limitDraft.cpuCores = next === baseCores ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      applyBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !changed) return;
+        void applyLiveLimitChange({ cpu_cores: limitDraft.cpuCores });
+      });
+      ctrl.append(minus, val, plus, applyBtn);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "100% = 1 core · live podman update";
+      b.replaceChildren(top, makeGauge(document, wsCpuGauge ?? 0, toneFor(wsCpuGauge ?? 0)), makeSparkline(document, hist.wsCpu, "cpu"), ctrl, note);
+    }
+
+    // Card 2: Workspace Memory + inline ±1 GiB live stepper
+    {
+      const b = cardEls.get("ws-mem").body;
+      const baseMem = typeof eff.memory_bytes === "number" && eff.memory_bytes > 0 ? eff.memory_bytes : null;
+      const staged = limitDraft.memBytes ?? baseMem;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(m.memory_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = baseMem ? `/ ${fmtBytes(baseMem)} (${fmtPct(wsRamPct)})` : "/ unlimited";
+      top.append(big, sub);
+      const ctrl = document.createElement("div");
+      ctrl.className = "studio-stepper";
+      const minus = document.createElement("button");
+      minus.type = "button"; minus.textContent = "− 1 GiB";
+      const val = document.createElement("span");
+      val.className = "studio-stepper-val";
+      val.textContent = staged !== null ? `${fmtBytes(staged)}` + (limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem ? " *" : "") : "n/a";
+      const plus = document.createElement("button");
+      plus.type = "button"; plus.textContent = "+ 1 GiB";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
+      const changed = baseMem !== null && limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem;
+      minus.disabled = baseMem === null || staged <= GIB || limitDraft.applying;
+      plus.disabled = baseMem === null || limitDraft.applying;
+      applyBtn.disabled = !changed || limitDraft.applying;
+      minus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseMem === null) return;
+        const next = Math.max(GIB, (limitDraft.memBytes ?? baseMem) - GIB);
+        limitDraft.memBytes = next === baseMem ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      plus.addEventListener("click", ev => {
+        if (!ev.isTrusted || baseMem === null) return;
+        const next = (limitDraft.memBytes ?? baseMem) + GIB;
+        limitDraft.memBytes = next === baseMem ? null : next;
+        renderLiveStatus(latestStatus);
+      });
+      applyBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !changed) return;
+        void applyLiveLimitChange({ memory_bytes: limitDraft.memBytes });
+      });
+      ctrl.append(minus, val, plus, applyBtn);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "Preserves swap allowance · live update";
+      b.replaceChildren(top, makeGauge(document, wsRamPct ?? 0, toneFor(wsRamPct ?? 0)), makeSparkline(document, hist.wsRam, "mem"), ctrl, note);
+    }
+
+    // Card 3: Workspace Limits & I/O + PIDs live increase
+    {
+      const b = cardEls.get("ws-limits").body;
+      const pids = typeof m.pids === "number" ? m.pids : null;
+      const pidsLim = typeof eff.pids === "number" && eff.pids > 0 ? eff.pids : null;
+      const pidsPct = (pids !== null && pidsLim) ? (pids / pidsLim) * 100 : 0;
+      const stagedPids = limitDraft.pids ?? pidsLim;
+      const pRow = document.createElement("div");
+      pRow.className = "studio-metric-row";
+      const pBig = document.createElement("strong");
+      pBig.textContent = `Processes: ${pids ?? "n/a"}`;
+      const pSub = document.createElement("span");
+      pSub.className = "studio-metric-sub";
+      pSub.textContent = pidsLim ? `Limit ${pidsLim}` : "Unlimited";
+      pRow.append(pBig, pSub);
+
+      const pCtrl = document.createElement("div");
+      pCtrl.className = "studio-stepper";
+      const pPlus = document.createElement("button");
+      pPlus.type = "button"; pPlus.textContent = "+ 512 PIDs";
+      const pVal = document.createElement("span");
+      pVal.className = "studio-stepper-val";
+      pVal.textContent = stagedPids ? `${stagedPids}` + (limitDraft.pids && limitDraft.pids !== pidsLim ? " *" : "") : "n/a";
+      const pApply = document.createElement("button");
+      pApply.type = "button"; pApply.className = "studio-apply-btn"; pApply.textContent = "Apply";
+      const pChanged = pidsLim !== null && limitDraft.pids !== null && limitDraft.pids > pidsLim;
+      pPlus.disabled = pidsLim === null || limitDraft.applying;
+      pApply.disabled = !pChanged || limitDraft.applying;
+      pPlus.addEventListener("click", ev => {
+        if (!ev.isTrusted || pidsLim === null) return;
+        limitDraft.pids = (limitDraft.pids ?? pidsLim) + 512;
+        renderLiveStatus(latestStatus);
+      });
+      pApply.addEventListener("click", ev => {
+        if (!ev.isTrusted || !pChanged) return;
+        void applyLiveLimitChange({ pids: limitDraft.pids });
+      });
+      pCtrl.append(pPlus, pVal, pApply);
+
+      const kv = document.createElement("dl");
+      kv.className = "studio-kv";
+      for (const [k, v] of [
+        ["Block reads", fmtBytes(m.block_read_bytes)],
+        ["Block writes", fmtBytes(m.block_write_bytes)],
+        ["Saved CPU", cfg.cpu_cores ? `${cfg.cpu_cores} cores` : "Default"],
+        ["Saved RAM", cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "Default"],
+        ["Saved swap", cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "Default"],
+      ]) {
+        const dt = document.createElement("dt"); dt.textContent = k;
+        const dd = document.createElement("dd"); dd.textContent = v;
+        kv.append(dt, dd);
+      }
+      b.replaceChildren(pRow, makeGauge(document, pidsPct, toneFor(pidsPct)), pCtrl, kv);
+    }
+
+    // Card 4: Container & Runtime + Pressure badges
+    {
+      const b = cardEls.get("ws-runtime").body;
+      const badge = document.createElement("span");
+      badge.className = `studio-state-pill studio-state-${w.state === "running" ? "ok" : "warn"}`;
+      badge.textContent = `● ${(w.state || "unknown").toUpperCase()}`;
+      const kv = document.createElement("dl");
+      kv.className = "studio-kv";
+      for (const [k, v] of [
+        ["OS", w.os_label || w.distro || "linux"],
+        ["OpenCode", w.opencode_version || "n/a"],
+        ["oc-box", (w.oc_box_version || "n/a").split("+")[0]],
+        ["Uptime", fmtUptime(w.uptime_seconds)],
+        ["Project dir", w.project_status || "unknown"],
+        ["Restarts / OOM", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`],
+      ]) {
+        const dt = document.createElement("dt"); dt.textContent = k;
+        const dd = document.createElement("dd"); dd.textContent = v;
+        dd.title = k === "oc-box" && w.oc_box_version ? w.oc_box_version : v;
+        kv.append(dt, dd);
+      }
+      const nodes = [badge, kv];
+      if (w.pressure?.resources) {
+        const pRow = document.createElement("div");
+        pRow.className = "studio-pressure-pills";
+        for (const [rk, rv] of Object.entries(w.pressure.resources)) {
+          const pill = document.createElement("span");
+          const lvl = rv?.level || "unknown";
+          pill.className = `studio-pressure-pill studio-lvl-${lvl}`;
+          pill.textContent = `${rk}: ${lvl}`;
+          pRow.append(pill);
+        }
+        nodes.push(pRow);
+      }
+      b.replaceChildren(...nodes);
+    }
+
+    // Card 5: Host CPU
+    {
+      const b = cardEls.get("host-cpu").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtPct(h.cpu_percent);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = "Whole host · 0–100%";
+      top.append(big, sub);
+      b.replaceChildren(top, makeGauge(document, h.cpu_percent ?? 0, toneFor(h.cpu_percent ?? 0)), makeSparkline(document, hist.hostCpu, "cpu"));
+    }
+
+    // Card 6: Host RAM
+    {
+      const b = cardEls.get("host-ram").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(h.memory_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = `/ ${fmtBytes(h.memory_total_bytes)} (${fmtPct(h.memory_percent)})`;
+      top.append(big, sub);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = h.swap_total_bytes ? `Host swap: ${fmtBytes(h.swap_bytes)} / ${fmtBytes(h.swap_total_bytes)}` : "Whole host RAM";
+      b.replaceChildren(top, makeGauge(document, h.memory_percent ?? 0, toneFor(h.memory_percent ?? 0)), makeSparkline(document, hist.hostRam, "mem"), note);
+    }
+
+    // Card 7: Host Home FS
+    {
+      const b = cardEls.get("host-fs").body;
+      const top = document.createElement("div");
+      top.className = "studio-metric-row";
+      const big = document.createElement("strong");
+      big.className = "studio-metric-big";
+      big.textContent = fmtBytes(h.home_used_bytes);
+      const sub = document.createElement("span");
+      sub.className = "studio-metric-sub";
+      sub.textContent = `/ ${fmtBytes(h.home_total_bytes)} (${fmtPct(h.home_percent)})`;
+      top.append(big, sub);
+      const note = document.createElement("small");
+      note.className = "studio-metric-note";
+      note.textContent = "OS-reported home capacity";
+      b.replaceChildren(top, makeGauge(document, h.home_percent ?? 0, toneFor(h.home_percent ?? 0)), note);
+    }
+  }
+
+  function stopStatusPoll() {
+    if (statusTimer !== null) {
+      clearTimeout(statusTimer);
+      statusTimer = null;
+    }
+  }
+
+  function scheduleStatusPoll(delayMs) {
+    stopStatusPoll();
+    if (!alive() || !statusVisible || !livePrefs.autoRefresh || document.hidden) return;
+    statusTimer = setTimeout(async () => {
+      statusTimer = null;
+      if (!alive() || !statusVisible || document.hidden) return;
+      try {
+        const snap = await runLive(6, "", { wait: false });
+        if (snap && alive()) renderLiveStatus(snap);
+      } catch { /* retry next tick */ }
+      if (alive() && statusVisible && livePrefs.autoRefresh && !document.hidden) {
+        scheduleStatusPoll(Math.max(1, livePrefs.intervalSec) * 1000);
+      }
+    }, delayMs);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopStatusPoll();
+    else if (statusVisible && livePrefs.autoRefresh) scheduleStatusPoll(150);
+  }, listenerOptions);
+
+  // 2. Live TUI-Parity Settings Panel (#studio-live-settings)
+  const liveSettingsMount = document.createElement("section");
+  liveSettingsMount.id = "studio-live-settings";
+  liveSettingsMount.setAttribute("aria-label", "Workspace settings");
+  liveSettingsMount.hidden = true;
+  let settingsLoaded = false;
+
+  function renderLiveSettings(data) {
+    const prefs = data.preferences || {};
+    const logData = data.logging || {};
+    const ceil = data.ceilings || {};
+    const cfg = data.configured_limits || {};
+    const grid = document.createElement("div");
+    grid.className = "studio-settings-grid";
+
+    const makeCard = titleText => {
+      const sec = document.createElement("section");
+      sec.className = "workspace-manager-card studio-settings-card";
+      const h3 = document.createElement("h3");
+      h3.textContent = titleText;
+      sec.append(h3);
+      return sec;
+    };
+    const makeCheck = (labelText, checked) => {
+      const lbl = document.createElement("label");
+      lbl.className = "studio-check-row";
+      const inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = Boolean(checked);
+      const sp = document.createElement("span");
+      sp.textContent = labelText;
+      lbl.append(inp, sp);
+      return [lbl, inp];
+    };
+
+    // Card 1: Dashboard & Monitoring
+    const dashCard = makeCard("Dashboard & monitoring (this browser)");
+    const [autoRefLbl, autoRefInp] = makeCheck("Auto-refresh Status cards", livePrefs.autoRefresh);
+    const intLbl = document.createElement("label");
+    intLbl.className = "workspace-manager-field";
+    const intSp = document.createElement("span"); intSp.textContent = "Status refresh interval (seconds, 1–60)";
+    const intInp = document.createElement("input");
+    intInp.type = "number"; intInp.min = "1"; intInp.max = "60"; intInp.value = String(livePrefs.intervalSec);
+    intLbl.append(intSp, intInp);
+    const themeLbl = document.createElement("label");
+    themeLbl.className = "workspace-manager-field";
+    const themeSp = document.createElement("span"); themeSp.textContent = "Theme";
+    const themeSel = document.createElement("select");
+    for (const [val, cap] of [["navy", "oc-box Navy"], ["slate", "Midnight Slate"], ["contrast", "High Contrast"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      themeSel.append(opt);
+    }
+    themeSel.value = livePrefs.theme;
+    themeLbl.append(themeSp, themeSel);
+    const dashNotice = document.createElement("p");
+    dashNotice.className = "studio-settings-note";
+    dashNotice.setAttribute("role", "status");
+    const applyDash = () => {
+      livePrefs.autoRefresh = autoRefInp.checked;
+      const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
+      livePrefs.intervalSec = sec;
+      intInp.value = String(sec);
+      livePrefs.theme = themeSel.value;
+      document.documentElement.dataset.studioTheme = livePrefs.theme;
+      updateLiveBar();
+      dashNotice.textContent = "Dashboard preferences updated.";
+    };
+    autoRefInp.addEventListener("change", applyDash);
+    intInp.addEventListener("change", applyDash);
+    themeSel.addEventListener("change", applyDash);
+    dashCard.append(autoRefLbl, intLbl, themeLbl, dashNotice);
+
+    // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
+    const prefCard = makeCard("Workspace preferences (future client launches)");
+    const prefInputs = {};
+    for (const [k, labelText] of [
+      ["host_drop", "Host drop (drag & drop files into workspace)"],
+      ["host_clipboard", "Host clipboard bridge"],
+      ["host_clipboard_symlinks", "Allow host clipboard symlinks"],
+      ["image_preview", "Terminal image preview"],
+      ["live_history_sync", "Live history sync"],
+      ["live_history_sync_sidebar", "Live history sync sidebar"],
+      ["features_sidebar", "Features sidebar"],
+      ["activity_timeline", "Activity timeline add-on"],
+      ["inline_timestamps", "Inline timestamps add-on"],
+    ]) {
+      const [lbl, inp] = makeCheck(labelText, prefs[k]);
+      prefInputs[k] = inp;
+      prefCard.append(lbl);
+    }
+    const foLbl = document.createElement("label");
+    foLbl.className = "workspace-manager-field";
+    const foSp = document.createElement("span");
+    foSp.textContent = `Host file open (install default: ${prefs.host_file_open_default ? "enabled" : "disabled"})`;
+    const foSel = document.createElement("select");
+    for (const [val, cap] of [["inherit", "Inherit install policy"], ["true", "Enabled"], ["false", "Disabled"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      foSel.append(opt);
+    }
+    foSel.value = prefs.host_file_open === null || prefs.host_file_open === undefined ? "inherit" : String(prefs.host_file_open);
+    foLbl.append(foSp, foSel);
+    const logoLbl = document.createElement("label");
+    logoLbl.className = "workspace-manager-field";
+    const logoSp = document.createElement("span"); logoSp.textContent = "TUI startup logo";
+    const logoSel = document.createElement("select");
+    for (const [val, cap] of [["graphics", "Graphics"], ["ascii", "ASCII"]]) {
+      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+      logoSel.append(opt);
+    }
+    logoSel.value = prefs.startup_logo || "graphics";
+    logoLbl.append(logoSp, logoSel);
+    const prefSave = document.createElement("button");
+    prefSave.type = "button"; prefSave.className = "studio-apply-btn"; prefSave.textContent = "Save workspace preferences";
+    const prefStatus = document.createElement("p"); prefStatus.className = "studio-settings-note"; prefStatus.setAttribute("role", "status");
+    prefSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      prefSave.disabled = true;
+      prefStatus.textContent = "Saving…";
+      const values = {};
+      for (const [k, inp] of Object.entries(prefInputs)) values[k] = inp.checked;
+      if (foSel.value !== "inherit") values.host_file_open = foSel.value === "true";
+      values.startup_logo = logoSel.value;
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "preferences", values }), { priority: true });
+        prefStatus.textContent = res?.message || "Save failed.";
+      } catch { prefStatus.textContent = "Save failed."; }
+      finally { prefSave.disabled = false; }
+    });
+    prefCard.append(foLbl, logoLbl, prefSave, prefStatus);
+
+    // Card 3: Host Logging (~/.config/oc-box/config.json)
+    const logCard = makeCard("Host activity logging");
+    const [useDefLbl, useDefInp] = makeCheck("Use default private log directory", !logData.directory);
+    const dirLbl = document.createElement("label");
+    dirLbl.className = "workspace-manager-field";
+    const dirSp = document.createElement("span"); dirSp.textContent = "Private log directory";
+    const dirInp = document.createElement("input");
+    dirInp.type = "text"; dirInp.value = logData.directory || "";
+    dirInp.placeholder = logData.effective_directory || "~/.local/state/oc-box/logs";
+    dirInp.disabled = useDefInp.checked;
+    useDefInp.addEventListener("change", () => { dirInp.disabled = useDefInp.checked; });
+    dirLbl.append(dirSp, dirInp);
+    const [jLbl, jInp] = makeCheck("Mirror activity events to systemd journald", logData.journald);
+    const logSave = document.createElement("button");
+    logSave.type = "button"; logSave.className = "studio-apply-btn"; logSave.textContent = "Save host logging";
+    logSave.disabled = !logData.available;
+    const logStatus = document.createElement("p"); logStatus.className = "studio-settings-note"; logStatus.setAttribute("role", "status");
+    logSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      logSave.disabled = true;
+      logStatus.textContent = "Saving…";
+      const values = { directory: useDefInp.checked ? null : dirInp.value.trim(), journald: jInp.checked };
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "logging", values }), { priority: true });
+        logStatus.textContent = res?.message || "Save failed.";
+      } catch { logStatus.textContent = "Save failed."; }
+      finally { logSave.disabled = false; }
+    });
+    logCard.append(useDefLbl, dirLbl, jLbl, logSave, logStatus);
+
+    // Card 4: Saved Resource Limits & Auto-Scaling Ceilings
+    const limCard = makeCard("Saved limits & auto-scaling ceilings");
+    const limInfo = document.createElement("p");
+    limInfo.className = "studio-settings-note";
+    limInfo.textContent = `Saved workspace.json limits — CPUs: ${cfg.cpu_cores ?? "default"}, Memory: ${cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "default"}, PIDs: ${cfg.pids ?? "default"}, Swap: ${cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "default"}. Stop the workspace to change saved defaults via 'oc-box reset', or adjust live limits on Status.`;
+    const makeNumField = (labelText, val, step = "1") => {
+      const l = document.createElement("label"); l.className = "workspace-manager-field";
+      const s = document.createElement("span"); s.textContent = labelText;
+      const i = document.createElement("input"); i.type = "number"; i.min = "0"; i.step = step;
+      i.placeholder = "Unset"; i.value = val != null ? String(val) : "";
+      l.append(s, i);
+      return [l, i];
+    };
+    const [cCpuLbl, cCpuInp] = makeNumField("Auto-scaling CPU ceiling (cores)", ceil.cpu != null ? ceil.cpu / 1000 : null, "0.5");
+    const [cMemLbl, cMemInp] = makeNumField("Auto-scaling memory ceiling (GiB)", ceil.memory != null ? Math.round((ceil.memory / GIB) * 10) / 10 : null, "1");
+    const [cSwapLbl, cSwapInp] = makeNumField("Auto-scaling swap ceiling (GiB)", ceil.swap != null ? Math.round((ceil.swap / GIB) * 10) / 10 : null, "1");
+    const [cPidsLbl, cPidsInp] = makeNumField("Auto-scaling PIDs ceiling", ceil.tasks ?? null, "128");
+    const ceilSave = document.createElement("button");
+    ceilSave.type = "button"; ceilSave.className = "studio-apply-btn"; ceilSave.textContent = "Save auto-scaling ceilings";
+    ceilSave.disabled = !ceil.available;
+    const ceilStatus = document.createElement("p"); ceilStatus.className = "studio-settings-note"; ceilStatus.setAttribute("role", "status");
+    ceilSave.addEventListener("click", async ev => {
+      if (!ev.isTrusted) return;
+      ceilSave.disabled = true;
+      ceilStatus.textContent = "Saving…";
+      const parseOpt = (inp, mult = 1) => inp.value.trim() === "" ? null : Math.round(Number(inp.value) * mult);
+      const values = {
+        cpu: parseOpt(cCpuInp, 1000),
+        memory: parseOpt(cMemInp, GIB),
+        swap: parseOpt(cSwapInp, GIB),
+        tasks: parseOpt(cPidsInp, 1),
+      };
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "ceilings", values }), { priority: true });
+        ceilStatus.textContent = res?.message || "Save failed.";
+      } catch { ceilStatus.textContent = "Save failed."; }
+      finally { ceilSave.disabled = false; }
+    });
+    limCard.append(limInfo, cCpuLbl, cMemLbl, cSwapLbl, cPidsLbl, ceilSave, ceilStatus);
+
+    grid.append(dashCard, prefCard, logCard, limCard);
+    liveSettingsMount.replaceChildren(grid);
+  }
+
+  async function loadLiveSettings() {
+    liveSettingsMount.replaceChildren(makeSkeleton(document, 4, "cards"));
+    const showRetry = () => {
+      if (!alive()) return;
+      const box = document.createElement("div");
+      box.className = "workspace-manager-card";
+      const p = document.createElement("p");
+      p.textContent = "Workspace settings could not be loaded.";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Retry loading settings";
+      retry.addEventListener("click", ev => { if (ev.isTrusted) void loadLiveSettings(); });
+      box.append(p, retry);
+      liveSettingsMount.replaceChildren(box);
+    };
+    try {
+      const data = await runLive(8, "", { priority: true });
+      if (data && alive()) {
+        settingsLoaded = true;
+        renderLiveSettings(data);
+      } else {
+        showRetry();
+      }
+    } catch {
+      showRetry();
+    }
+  }
+
+  mainEl.insertBefore(liveStatusMount, status);
+  mainEl.insertBefore(liveSettingsMount, status);
+
+  return kind => {
+    const isStatus = kind === "status";
+    const isSettings = kind === "settings";
+    statusVisible = isStatus;
+    liveStatusMount.hidden = !isStatus;
+    liveSettingsMount.hidden = !isSettings;
+    if (isStatus) {
+      updateLiveBar();
+      syncCardStates();
+      scheduleStatusPoll(latestStatus ? 500 : 120);
+    } else {
+      stopStatusPoll();
+    }
+    if (isSettings && !settingsLoaded) {
+      void loadLiveSettings();
+    }
+    return isStatus || isSettings;
+  };
+}
+
+function fmtTokens(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive }) {
+  const hsplit = document.createElement("div");
+  hsplit.className = "studio-rail-hsplit";
+  hsplit.setAttribute("role", "separator");
+  hsplit.setAttribute("aria-orientation", "horizontal");
+  hsplit.setAttribute("aria-label", "Resize sessions and session context");
+  hsplit.title = "Drag to resize sessions list vs session sidebar (double-click to reset)";
+
+  const sidebar = document.createElement("section");
+  sidebar.id = "studio-session-sidebar";
+  sidebar.setAttribute("aria-label", "Active session sidebar");
+
+  const head = document.createElement("div");
+  head.className = "studio-sidebar-head";
+  const heading = document.createElement("p");
+  heading.className = "studio-rail-section";
+  heading.textContent = "SESSION SIDEBAR";
+  const runPill = document.createElement("span");
+  runPill.className = "studio-sidebar-state";
+  const closeSbBtn = document.createElement("button");
+  closeSbBtn.type = "button";
+  closeSbBtn.className = "studio-sidebar-close";
+  closeSbBtn.textContent = "×";
+  closeSbBtn.title = "Close sidebar";
+  closeSbBtn.setAttribute("aria-label", "Close sidebar");
+  closeSbBtn.hidden = true;
+  head.append(heading, runPill, closeSbBtn);
+
+  const body = document.createElement("div");
+  body.className = "studio-sidebar-body";
+  body.append(makeSkeleton(document, 4, "sidebar"));
+  sidebar.append(head, body);
+
+  rail.insertBefore(hsplit, beforeNode);
+  rail.insertBefore(sidebar, beforeNode);
+
+  hsplit.addEventListener("pointerdown", ev => {
+    if (!ev.isTrusted || ev.button !== 0) return;
+    ev.preventDefault();
+    const win = document.defaultView;
+    const startY = ev.clientY;
+    const startH = sidebar.getBoundingClientRect().height;
+    const onMove = me => {
+      if (!(me.buttons & 1)) { onUp(); return; }
+      const maxH = Math.max(120, Math.round(rail.clientHeight * 0.65));
+      const nextH = Math.min(maxH, Math.max(90, Math.round(startH - (me.clientY - startY))));
+      rail.style.setProperty("--studio-sidebar-h", `${nextH}px`);
+    };
+    const onUp = () => {
+      win?.removeEventListener("pointermove", onMove);
+      win?.removeEventListener("pointerup", onUp);
+      win?.removeEventListener("pointercancel", onUp);
+      win?.removeEventListener("blur", onUp);
+    };
+    win?.addEventListener("pointermove", onMove);
+    win?.addEventListener("pointerup", onUp);
+    win?.addEventListener("pointercancel", onUp);
+    win?.addEventListener("blur", onUp);
+  });
+  hsplit.addEventListener("dblclick", ev => {
+    if (ev.isTrusted) rail.style.removeProperty("--studio-sidebar-h");
+  });
+
+  const openState = new Map();
+  function sectionDetails(titleText, badgeText, openByDefault = false) {
+    const det = document.createElement("details");
+    det.className = "studio-sb-group";
+    det.open = openState.has(titleText) ? openState.get(titleText) : openByDefault;
+    det.addEventListener("toggle", () => openState.set(titleText, det.open));
+    const sum = document.createElement("summary");
+    sum.textContent = titleText;
+    if (badgeText) {
+      const b = document.createElement("span");
+      b.className = "studio-sb-badge";
+      b.textContent = badgeText;
+      sum.append(b);
+    }
+    det.append(sum);
+    return det;
+  }
+
+  function renderSidebar(data) {
+    runPill.textContent = data.running ? "● Running" : "Idle";
+    runPill.classList.toggle("is-running", Boolean(data.running));
+
+    const nodes = [];
+    // 1. Context (live context window usage + model + cost)
+    const ctx = data.context || {};
+    const tok = data.tokens || {};
+    const ctxBadge = ctx.limit > 0
+      ? `${fmtTokens(ctx.used || 0)} (${ctx.percent ?? 0}%)`
+      : `${fmtTokens(ctx.used || tok.total || 0)} tok`;
+    const ctxDet = sectionDetails("Context", ctxBadge, true);
+    const kv = document.createElement("dl");
+    kv.className = "studio-kv studio-sb-kv";
+    const rows = [
+      ...(ctx.limit > 0 ? [["Window", `${fmtTokens(ctx.used || 0)} / ${fmtTokens(ctx.limit)}`]] : []),
+      ...(data.model ? [["Model", data.model]] : []),
+      ["Input / Out", `${fmtTokens(tok.input || 0)} / ${fmtTokens(tok.output || 0)}`],
+      ...(tok.reasoning ? [["Reasoning", fmtTokens(tok.reasoning)]] : []),
+      ["Cost", `$${Number(data.cost || 0).toFixed(4)}`],
+    ];
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      kv.append(dt, dd);
+    }
+    ctxDet.append(kv);
+    nodes.push(ctxDet);
+
+    // 2. Todos (always show open when present)
+    const todos = Array.isArray(data.todos) ? data.todos : [];
+    if (todos.length > 0) {
+      const done = todos.filter(t => t.status === "completed").length;
+      const todoDet = sectionDetails("Todo", `${done}/${todos.length}`, true);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const item of todos) {
+        const li = document.createElement("li");
+        li.className = `studio-sb-todo is-${item.status}`;
+        const mark = item.status === "completed" ? "✓" : item.status === "in_progress" ? "◐" : "○";
+        li.textContent = `${mark} ${item.content}`;
+        ul.append(li);
+      }
+      todoDet.append(ul);
+      nodes.push(todoDet);
+    }
+
+    // 3. Modified files (diff)
+    const diffs = Array.isArray(data.diff) ? data.diff : [];
+    if (diffs.length > 0) {
+      const diffDet = sectionDetails("Modified files", String(diffs.length), true);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const d of diffs) {
+        const li = document.createElement("li");
+        li.className = "studio-sb-diff";
+        const f = document.createElement("span");
+        f.className = "studio-sb-file";
+        f.textContent = d.file;
+        f.title = d.file;
+        const stat = document.createElement("span");
+        stat.className = "studio-sb-stat";
+        const add = document.createElement("span");
+        add.className = "is-add"; add.textContent = `+${d.additions}`;
+        const del = document.createElement("span");
+        del.className = "is-del"; del.textContent = `-${d.deletions}`;
+        stat.append(add, document.createTextNode(" "), del);
+        li.append(f, stat);
+        ul.append(li);
+      }
+      diffDet.append(ul);
+      nodes.push(diffDet);
+    }
+
+    // 4. Jobs & Subagents (live from /api/experimental/job?sessionID=...)
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (jobs.length > 0) {
+      const runningCount = jobs.filter(j => j.running).length;
+      const badge = runningCount > 0 ? `${runningCount} running` : String(jobs.length);
+      const jDet = sectionDetails("Jobs & Subagents", badge, runningCount > 0);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const j of jobs) {
+        const li = document.createElement("li");
+        li.className = j.running ? "is-on" : "is-off";
+        li.textContent = `${j.running ? "●" : "○"} [${j.kind}] ${j.title}`;
+        li.title = `${j.id} (${j.status})`;
+        ul.append(li);
+      }
+      jDet.append(ul);
+      nodes.push(jDet);
+    }
+
+    // 5. MCP servers (separate from Plugins, matching terminal OpenCode!)
+    const mcps = Array.isArray(data.mcp) ? data.mcp : [];
+    if (mcps.length > 0) {
+      const connCount = mcps.filter(m => m.status === "connected").length;
+      const mcpBadge = connCount === mcps.length ? String(connCount) : `${connCount}/${mcps.length}`;
+      const mDet = sectionDetails("MCP", mcpBadge, connCount > 0);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const m of mcps) {
+        const li = document.createElement("li");
+        li.className = m.status === "connected" ? "is-on" : "is-off";
+        li.textContent = `${m.status === "connected" ? "●" : "○"} ${m.name} · ${m.status}`;
+        ul.append(li);
+      }
+      mDet.append(ul);
+      nodes.push(mDet);
+    }
+
+    // 6. Plugins (separate collapsed section)
+    const plugins = Array.isArray(data.plugins) ? data.plugins : [];
+    if (plugins.length > 0) {
+      const pDet = sectionDetails("Plugins", String(plugins.length), false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const p of plugins) {
+        const li = document.createElement("li");
+        li.className = p.status === "active" ? "is-on" : "is-off";
+        li.textContent = `${p.status === "active" ? "●" : "○"} ${p.id}`;
+        ul.append(li);
+      }
+      pDet.append(ul);
+      nodes.push(pDet);
+    }
+
+    // 7. oc-box Features
+    const feats = Array.isArray(data.features) ? data.features : [];
+    if (feats.length > 0) {
+      const onCount = feats.filter(f => f.enabled).length;
+      const fDet = sectionDetails("oc-box Features", `${onCount}/${feats.length}`, false);
+      const ul = document.createElement("ul");
+      ul.className = "studio-sb-list";
+      for (const f of feats) {
+        const li = document.createElement("li");
+        li.className = f.enabled ? "is-on" : "is-off";
+        li.textContent = `${f.enabled ? "●" : "○"} ${f.label}`;
+        ul.append(li);
+      }
+      fDet.append(ul);
+      nodes.push(fDet);
+    }
+
+    body.replaceChildren(...nodes);
+  }
+
+  let sbTimer = null;
+  let dockedRight = false;
+  async function refresh({ wait = false } = {}) {
+    if (!alive() || document.hidden || (!dockedRight && rail.hidden)) return;
+    try {
+      const data = await runLive(10, "", { wait });
+      if (data && alive()) renderSidebar(data);
+    } catch { /* retry on next tick */ }
+  }
+
+  function scheduleSidebar(delayMs = 3500) {
+    if (sbTimer !== null) clearTimeout(sbTimer);
+    sbTimer = null;
+    if (!alive() || document.hidden) return;
+    sbTimer = setTimeout(async () => {
+      sbTimer = null;
+      await refresh({ wait: false });
+      if (alive() && !document.hidden) scheduleSidebar(3500);
+    }, delayMs);
+  }
+
+  function setDock(mode, mainEl, onCloseRight = null) {
+    dockedRight = mode === "right";
+    closeSbBtn.hidden = !dockedRight;
+    closeSbBtn.onclick = dockedRight && onCloseRight
+      ? ev => { if (ev.isTrusted) onCloseRight(); }
+      : null;
+    if (dockedRight) {
+      hsplit.hidden = true;
+      sidebar.dataset.dock = "right";
+      mainEl.append(sidebar);
+      void refresh({ wait: false });
+    } else {
+      sidebar.dataset.dock = "rail";
+      hsplit.hidden = false;
+      rail.insertBefore(sidebar, beforeNode);
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && sbTimer !== null) {
+      clearTimeout(sbTimer);
+      sbTimer = null;
+    } else if (!document.hidden && alive()) {
+      scheduleSidebar(300);
+    }
+  });
+  scheduleSidebar(1200);
+  return Object.freeze({ refresh: () => refresh({ wait: true }), setDock });
+}
+
+// =========================================================================
+// Live Studio Transcript View — unclipped (128 KiB/msg), pure-DOM Markdown
+// (zero innerHTML / raw HTML parsing, strict http(s)-only link allowlist)
+// =========================================================================
+
+const _MD_ESCAPABLE = new Set("\\`*_{}[]()#+-.!|~<>");
+const _MD_PUNCT = /[\s([{"'.,;:!?]/u;
+const _MD_WORD = /[\p{L}\p{N}]/u;
+
+function _safeHttpUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.href;
+  } catch { /* refuse unsafe or malformed URL */ }
+  return null;
+}
+
+function _findMatchingBracket(src, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\" && i + 1 < src.length) { i++; continue; }
+    if (ch === "`") {
+      let ticks = 1;
+      while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
+      const end = src.indexOf("`".repeat(ticks), i + ticks);
+      if (end !== -1) { i = end + ticks - 1; continue; }
+    }
+    if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function _findClosingParen(src, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\" && i + 1 < src.length) { i++; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    } else if (/\s/u.test(ch) && depth === 1) {
+      // Optional title after whitespace inside [label](url "title")
+      const close = src.indexOf(")", i);
+      return close;
+    }
+  }
+  return -1;
+}
+
+function _findDelimClose(src, start, delim, boundary) {
+  const len = delim.length;
+  for (let i = start; i <= src.length - len; i++) {
+    if (src[i] === "\\" && i + 1 < src.length) { i++; continue; }
+    if (src[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
+      const end = src.indexOf("`".repeat(ticks), i + ticks);
+      if (end !== -1) { i = end + ticks - 1; continue; }
+    }
+    if (src.startsWith(delim, i)) {
+      const prev = i > 0 ? src[i - 1] : "";
+      const next = i + len < src.length ? src[i + len] : "";
+      if (prev && /\s/u.test(prev)) continue;
+      if (boundary && next && _MD_WORD.test(next)) continue;
+      // Avoid splitting "***" prematurely when looking for "*"
+      if (delim === "*" && (next === "*" || prev === "*")) continue;
+      if (delim === "_" && (next === "_" || prev === "_")) continue;
+      return i;
+    }
+  }
+  return -1;
+}
+
+function _appendInline(document, parent, src, inLink = false, depth = 0) {
+  if (!src) return;
+  if (depth > 8) {
+    parent.append(document.createTextNode(src));
+    return;
+  }
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      parent.append(document.createTextNode(buf));
+      buf = "";
+    }
+  };
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    // 1. Backslash escape
+    if (ch === "\\" && i + 1 < src.length && _MD_ESCAPABLE.has(src[i + 1])) {
+      buf += src[i + 1];
+      i += 2;
+      continue;
+    }
+    // 2. Inline code span
+    if (ch === "`") {
+      let ticks = 1;
+      while (i + ticks < src.length && src[i + ticks] === "`") ticks++;
+      const marker = "`".repeat(ticks);
+      const end = src.indexOf(marker, i + ticks);
+      if (end !== -1) {
+        flush();
+        let raw = src.slice(i + ticks, end);
+        if (raw.length >= 2 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim() !== "") {
+          raw = raw.slice(1, -1);
+        }
+        const code = document.createElement("code");
+        code.className = "studio-md-code";
+        code.textContent = raw;
+        parent.append(code);
+        i = end + ticks;
+        continue;
+      }
+    }
+    // 3. Markdown link [label](url)
+    if (ch === "[" && !inLink) {
+      const closeBracket = _findMatchingBracket(src, i);
+      if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
+        const closeParen = _findClosingParen(src, closeBracket + 1);
+        if (closeParen !== -1) {
+          const label = src.slice(i + 1, closeBracket);
+          const rawTarget = src.slice(closeBracket + 2, closeParen).trim();
+          const urlPart = rawTarget.split(/\s+/u, 1)[0].replace(/^<|>$/gu, "");
+          const safe = _safeHttpUrl(urlPart);
+          if (safe) {
+            flush();
+            const a = document.createElement("a");
+            a.className = "studio-md-link";
+            a.href = safe;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer nofollow";
+            _appendInline(document, a, label || safe, true, depth + 1);
+            parent.append(a);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+    // 4. Bare http(s) autolink
+    if (!inLink && (src.startsWith("https://", i) || src.startsWith("http://", i)) &&
+        (i === 0 || _MD_PUNCT.test(src[i - 1]))) {
+      let j = i;
+      while (j < src.length && !/[\s<>"'`]/u.test(src[j])) j++;
+      let candidate = src.slice(i, j);
+      while (/[.,;:!?]$/u.test(candidate)) candidate = candidate.slice(0, -1);
+      while (candidate.endsWith(")") &&
+             (candidate.match(/\(/gu)?.length ?? 0) < (candidate.match(/\)/gu)?.length ?? 0)) {
+        candidate = candidate.slice(0, -1);
+      }
+      const safe = _safeHttpUrl(candidate);
+      if (safe) {
+        flush();
+        const a = document.createElement("a");
+        a.className = "studio-md-link";
+        a.href = safe;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer nofollow";
+        a.textContent = candidate;
+        parent.append(a);
+        i += candidate.length;
+        continue;
+      }
+    }
+    // 5. Bold + Italic (***text***)
+    if (src.startsWith("***", i) && i + 3 < src.length && !/\s/u.test(src[i + 3])) {
+      const end = _findDelimClose(src, i + 3, "***", false);
+      if (end > i + 3) {
+        flush();
+        const strong = document.createElement("strong");
+        const em = document.createElement("em");
+        _appendInline(document, em, src.slice(i + 3, end), inLink, depth + 1);
+        strong.append(em);
+        parent.append(strong);
+        i = end + 3;
+        continue;
+      }
+    }
+    // 6. Bold (**text** or boundary-guarded __text__)
+    if (src.startsWith("**", i) && i + 2 < src.length && !/\s/u.test(src[i + 2])) {
+      const end = _findDelimClose(src, i + 2, "**", false);
+      if (end > i + 2) {
+        flush();
+        const strong = document.createElement("strong");
+        _appendInline(document, strong, src.slice(i + 2, end), inLink, depth + 1);
+        parent.append(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+    if (src.startsWith("__", i) && i + 2 < src.length && !/\s/u.test(src[i + 2]) &&
+        (i === 0 || !_MD_WORD.test(src[i - 1]))) {
+      const end = _findDelimClose(src, i + 2, "__", true);
+      if (end > i + 2) {
+        flush();
+        const strong = document.createElement("strong");
+        _appendInline(document, strong, src.slice(i + 2, end), inLink, depth + 1);
+        parent.append(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+    // 7. Strikethrough (~~text~~)
+    if (src.startsWith("~~", i) && i + 2 < src.length && !/\s/u.test(src[i + 2])) {
+      const end = _findDelimClose(src, i + 2, "~~", false);
+      if (end > i + 2) {
+        flush();
+        const del = document.createElement("del");
+        _appendInline(document, del, src.slice(i + 2, end), inLink, depth + 1);
+        parent.append(del);
+        i = end + 2;
+        continue;
+      }
+    }
+    // 8. Italic (*text* or boundary-guarded _text_)
+    if (ch === "*" && src[i + 1] !== "*" && i + 1 < src.length && !/\s/u.test(src[i + 1])) {
+      const end = _findDelimClose(src, i + 1, "*", false);
+      if (end > i + 1) {
+        flush();
+        const em = document.createElement("em");
+        _appendInline(document, em, src.slice(i + 1, end), inLink, depth + 1);
+        parent.append(em);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === "_" && src[i + 1] !== "_" && i + 1 < src.length && !/\s/u.test(src[i + 1]) &&
+        (i === 0 || !_MD_WORD.test(src[i - 1]))) {
+      const end = _findDelimClose(src, i + 1, "_", true);
+      if (end > i + 1) {
+        flush();
+        const em = document.createElement("em");
+        _appendInline(document, em, src.slice(i + 1, end), inLink, depth + 1);
+        parent.append(em);
+        i = end + 1;
+        continue;
+      }
+    }
+    buf += ch;
+    i++;
+  }
+  flush();
+}
+
+function _splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) {
+      cur += s[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "`") inCode = !inCode;
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function _isTableDelim(line) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/u.test(line) && line.includes("|");
+}
+
+function _isHr(line) {
+  return /^\s{0,3}(?:-\s*){3,}$/u.test(line) ||
+    /^\s{0,3}(?:\*\s*){3,}$/u.test(line) ||
+    /^\s{0,3}(?:_\s*){3,}$/u.test(line);
+}
+
+function _matchFence(line) {
+  return /^\s{0,3}(`{3,}|~{3,})([^`]*)$/u.exec(line);
+}
+
+function _matchHeading(line) {
+  return /^\s{0,3}(#{1,6})\s+(.*)$/u.exec(line);
+}
+
+function _matchListItem(line) {
+  return /^(\s*)(?:([-*+])|(\d{1,6})[.)])\s+(.*)$/u.exec(line);
+}
+
+function _isBlockStarter(lines, idx) {
+  const line = lines[idx];
+  if (!line.trim()) return true;
+  if (_matchFence(line) || _matchHeading(line) || _isHr(line) || /^\s{0,3}>/u.test(line)) return true;
+  if (_matchListItem(line)) return true;
+  if (idx + 1 < lines.length && line.includes("|") && _isTableDelim(lines[idx + 1])) return true;
+  return false;
+}
+
+function _renderBlocks(document, parent, lines, depth = 0) {
+  if (depth > 8) {
+    const p = document.createElement("p");
+    p.className = "studio-md-p";
+    p.textContent = lines.join("\n");
+    parent.append(p);
+    return;
+  }
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // 1. Fenced code block
+    const fence = _matchFence(line);
+    if (fence) {
+      const marker = fence[1];
+      const lang = fence[2].trim().split(/\s+/u, 1)[0];
+      const codeLines = [];
+      i++;
+      const closeRe = new RegExp(`^\\s{0,3}${marker[0]}{${marker.length},}\\s*$`, "u");
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const wrap = document.createElement("div");
+      wrap.className = "studio-md-codewrap";
+      if (lang) {
+        const head = document.createElement("div");
+        head.className = "studio-md-codehead";
+        const badge = document.createElement("span");
+        badge.className = "studio-md-lang";
+        badge.textContent = lang;
+        head.append(badge);
+        wrap.append(head);
+      }
+      const pre = document.createElement("pre");
+      pre.className = "studio-md-pre";
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      pre.append(code);
+      wrap.append(pre);
+      parent.append(wrap);
+      continue;
+    }
+
+    // 2. ATX Heading (#..######)
+    const heading = _matchHeading(line);
+    if (heading) {
+      const level = heading[1].length;
+      const tag = `h${Math.min(6, level + 2)}`;
+      const h = document.createElement(tag);
+      h.className = `studio-md-h studio-md-h${level}`;
+      const text = heading[2].replace(/\s+#+\s*$/u, "").trim();
+      _appendInline(document, h, text);
+      parent.append(h);
+      i++;
+      continue;
+    }
+
+    // 3. Horizontal rule
+    if (_isHr(line)) {
+      const hr = document.createElement("hr");
+      hr.className = "studio-md-hr";
+      parent.append(hr);
+      i++;
+      continue;
+    }
+
+    // 4. Blockquote
+    if (/^\s{0,3}>/u.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^\s{0,3}>/u.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s{0,3}>\s?/u, ""));
+        i++;
+      }
+      const bq = document.createElement("blockquote");
+      bq.className = "studio-md-quote";
+      _renderBlocks(document, bq, qLines, depth + 1);
+      parent.append(bq);
+      continue;
+    }
+
+    // 5. GFM Pipe Table
+    if (i + 1 < lines.length && line.includes("|") && _isTableDelim(lines[i + 1])) {
+      const headers = _splitTableRow(line);
+      const aligns = _splitTableRow(lines[i + 1]).map(c => {
+        if (c.startsWith(":") && c.endsWith(":")) return "center";
+        if (c.endsWith(":")) return "right";
+        return "left";
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(_splitTableRow(lines[i]));
+        i++;
+      }
+      const wrap = document.createElement("div");
+      wrap.className = "studio-md-table-wrap";
+      const table = document.createElement("table");
+      table.className = "studio-md-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      headers.forEach((cell, idx) => {
+        const th = document.createElement("th");
+        if (aligns[idx] && aligns[idx] !== "left") th.style.textAlign = aligns[idx];
+        _appendInline(document, th, cell);
+        htr.append(th);
+      });
+      thead.append(htr);
+      table.append(thead);
+      if (rows.length) {
+        const tbody = document.createElement("tbody");
+        for (const r of rows) {
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c++) {
+            const td = document.createElement("td");
+            if (aligns[c] && aligns[c] !== "left") td.style.textAlign = aligns[c];
+            _appendInline(document, td, r[c] ?? "");
+            tr.append(td);
+          }
+          tbody.append(tr);
+        }
+        table.append(tbody);
+      }
+      wrap.append(table);
+      parent.append(wrap);
+      continue;
+    }
+
+    // 6. Ordered / Unordered Lists (with recursive nesting & indented fenced blocks)
+    const firstItem = _matchListItem(line);
+    if (firstItem) {
+      const baseIndent = firstItem[1].length;
+      const ordered = firstItem[3] !== undefined;
+      const list = document.createElement(ordered ? "ol" : "ul");
+      list.className = "studio-md-list";
+      if (ordered && Number(firstItem[3]) !== 1) list.start = Number(firstItem[3]);
+      while (i < lines.length) {
+        const m = _matchListItem(lines[i]);
+        if (!m || m[1].length !== baseIndent || (m[3] !== undefined) !== ordered) break;
+        const headText = m[4];
+        i++;
+        const subLines = [];
+        let openFence = null;
+        while (i < lines.length) {
+          const next = lines[i];
+          if (openFence) {
+            subLines.push(next);
+            const stripped = next.slice(Math.min(next.length, baseIndent));
+            if (openFence.test(stripped)) openFence = null;
+            i++;
+            continue;
+          }
+          if (!next.trim()) {
+            // Keep blank line only if followed by indented continuation/sub-block
+            let k = i + 1;
+            while (k < lines.length && !lines[k].trim()) k++;
+            if (k < lines.length) {
+              const indentK = /^(\s*)/u.exec(lines[k])[1].length;
+              if (indentK > baseIndent) {
+                subLines.push("");
+                i++;
+                continue;
+              }
+            }
+            break;
+          }
+          const nextIndent = /^(\s*)/u.exec(next)[1].length;
+          const nextItem = _matchListItem(next);
+          if (nextItem && nextIndent <= baseIndent) break;
+          if (nextIndent <= baseIndent) break;
+          const stripped = next.slice(Math.min(next.length, baseIndent + 2));
+          const subFence = _matchFence(stripped);
+          if (subFence) {
+            openFence = new RegExp(`^\\s{0,3}${subFence[1][0]}{${subFence[1].length},}\\s*$`, "u");
+          }
+          subLines.push(next);
+          i++;
+        }
+        const li = document.createElement("li");
+        if (subLines.length === 0) {
+          _appendInline(document, li, headText);
+        } else {
+          const lead = document.createElement("span");
+          lead.className = "studio-md-li-lead";
+          _appendInline(document, lead, headText);
+          li.append(lead);
+          let minIndent = Infinity;
+          for (const sl of subLines) {
+            if (!sl.trim()) continue;
+            const n = /^(\s*)/u.exec(sl)[1].length;
+            if (n < minIndent) minIndent = n;
+          }
+          const cut = Number.isFinite(minIndent) ? minIndent : baseIndent + 2;
+          const dedented = subLines.map(sl => sl.trim() ? sl.slice(Math.min(sl.length, cut)) : "");
+          _renderBlocks(document, li, dedented, depth + 1);
+        }
+        list.append(li);
+        while (i < lines.length && !lines[i].trim()) {
+          const peek = lines[i + 1];
+          const pm = peek ? _matchListItem(peek) : null;
+          if (pm && pm[1].length === baseIndent && (pm[3] !== undefined) === ordered) { i++; continue; }
+          break;
+        }
+      }
+      parent.append(list);
+      continue;
+    }
+
+    // 7. Paragraph (join consecutive non-block lines)
+    const paraLines = [];
+    while (i < lines.length && !_isBlockStarter(lines, i)) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (paraLines.length === 0) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    p.className = "studio-md-p";
+    paraLines.forEach((pl, idx) => {
+      if (idx > 0) p.append(document.createElement("br"));
+      _appendInline(document, p, pl);
+    });
+    parent.append(p);
+  }
+}
+
+export function renderMarkdown(document, text) {
+  const wrap = document.createElement("div");
+  wrap.className = "studio-md";
+  wrap.setAttribute("dir", "auto");
+  const normalized = String(text ?? "").replace(/\r\n/gu, "\n").replace(/\r/gu, "\n");
+  _renderBlocks(document, wrap, normalized.split("\n"), 0);
+  return wrap;
+}
+
+const _LIVE_MOUNT_ID = "workspace-studio-transcript";
+const _LIVE_TITLE_ID = _LIVE_MOUNT_ID + "-title";
+const _LIVE_MOUNTED = new WeakSet();
+const _LIVE_SESSION_RE = /^ses[A-Za-z0-9_-]{1,125}$/u;
+const _LIVE_MSG_RE = /^msg_[A-Za-z0-9_-]{1,124}$/u;
+const _LIVE_MAX_MSGS = 3 * 24;
+const _LIVE_MAX_TITLE = 256;
+const _LIVE_MAX_TEXT = 128 * 1024;
+const _LIVE_MAX_OUTPUT = 512 * 1024;
+const _LIVE_CONTROLS = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const _LIVE_ENCODER = new TextEncoder();
+
+function _liveDataValue(record, key) {
+  const field = Object.getOwnPropertyDescriptor(record, key);
+  if (!field?.enumerable || !Object.hasOwn(field, "value")) throw new TypeError();
+  return field.value;
+}
+
+function _liveFields(record, keys) {
+  if (!record || typeof record !== "object") throw new TypeError();
+  const proto = Object.getPrototypeOf(record);
+  if ((proto !== Object.prototype && proto !== null) ||
+      Reflect.ownKeys(record).length !== keys.length) throw new TypeError();
+  return Object.fromEntries(keys.map(key => [key, _liveDataValue(record, key)]));
+}
+
+function _liveText(value, limit, multiline = false, allowEmpty = false) {
+  if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim()) ||
+      (!multiline && !allowEmpty && value !== value.trim()) ||
+      _LIVE_CONTROLS.test(multiline ? value.replace(/[\n\t]/gu, "") : value) ||
+      _LIVE_ENCODER.encode(value).byteLength > limit) throw new TypeError();
+}
+
+const _LIVE_PHASES = new Set(["thinking", "tool", "responding", "retrying", "jobs"]);
+
+function _checkedActivity(raw) {
+  if (raw == null) return null;
+  const act = _liveFields(raw, ["running", "phase", "label", "tools", "jobs"]);
+  if (typeof act.running !== "boolean" || typeof act.phase !== "string" || !_LIVE_PHASES.has(act.phase) ||
+      !Array.isArray(act.tools) || act.tools.length > 4 ||
+      !Number.isSafeInteger(act.jobs) || act.jobs < 0 || act.jobs > 64) {
+    throw new TypeError();
+  }
+  _liveText(act.label, 128, false, false);
+  const tools = act.tools.map(t => {
+    _liveText(t, 48, false, false);
+    return t;
+  });
+  return { running: act.running, phase: act.phase, label: act.label, tools, jobs: act.jobs };
+}
+
+function _checkedLiveProjection(value, expectedID) {
+  if (!value || typeof value !== "object") throw new TypeError();
+  const hasActivity = Object.hasOwn(value, "activity");
+  const checked = _liveFields(
+    value,
+    hasActivity
+      ? ["sessionID", "title", "hasEarlier", "messages", "activity"]
+      : ["sessionID", "title", "hasEarlier", "messages"],
+  );
+  const { sessionID, title, hasEarlier, messages } = checked;
+  if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
+      !Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype) {
+    throw new TypeError();
+  }
+  const { value: length } = Object.getOwnPropertyDescriptor(messages, "length");
+  if (!Number.isInteger(length) || length < 0 || length > _LIVE_MAX_MSGS ||
+      Reflect.ownKeys(messages).length !== length + 1) throw new TypeError();
+  _liveText(title, _LIVE_MAX_TITLE);
+  const seen = new Set();
+  checked.messages = [];
+  for (let i = 0; i < length; i++) {
+    const rawRow = _liveDataValue(messages, String(i));
+    if (!rawRow || typeof rawRow !== "object") throw new TypeError();
+    const hasFiles = Object.hasOwn(rawRow, "files");
+    const row = _liveFields(
+      rawRow,
+      hasFiles ? ["id", "role", "text", "truncated", "files"] : ["id", "role", "text", "truncated"],
+    );
+    if (typeof row.id !== "string" || !_LIVE_MSG_RE.test(row.id) || seen.has(row.id) ||
+        (row.role !== "user" && row.role !== "assistant") || typeof row.truncated !== "boolean") {
+      throw new TypeError();
+    }
+    let cleanFiles = null;
+    if (hasFiles) {
+      if (!Array.isArray(row.files) || row.files.length === 0 || row.files.length > 16) {
+        throw new TypeError();
+      }
+      cleanFiles = row.files.map(item => {
+        const f = _liveFields(item, ["name", "mime"]);
+        _liveText(f.name, 128, false, false);
+        _liveText(f.mime, 64, false, true);
+        return f;
+      });
+      row.files = cleanFiles;
+    }
+    _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
+    seen.add(row.id);
+    checked.messages.push(row);
+  }
+  checked.activity = hasActivity ? _checkedActivity(checked.activity) : null;
+  if (_LIVE_ENCODER.encode(JSON.stringify(checked)).byteLength > _LIVE_MAX_OUTPUT) throw new TypeError();
+  return checked;
+}
+
+function _liveEl(document, tag, className = "", copy = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (copy) node.textContent = copy;
+  return node;
+}
+
+function _liveMessage(document, row) {
+  const name = row.role === "user" ? "You" : "OpenCode";
+  const entry = _liveEl(document, "article", row.role === "user" ? "message you" : "message");
+  const by = _liveEl(document, "div", "by");
+  const badge = _liveEl(document, "span", "avatar", name[0]);
+  badge.setAttribute("aria-hidden", "true");
+  by.append(badge, _liveEl(document, "strong", "", name));
+  entry.append(by);
+  if (row.role === "assistant") {
+    entry.append(renderMarkdown(document, row.text));
+  } else {
+    if (Array.isArray(row.files) && row.files.length > 0) {
+      const tray = _liveEl(document, "div", "studio-msg-files");
+      for (const f of row.files) {
+        const chip = _liveEl(document, "span", "studio-msg-file-chip");
+        chip.textContent = f.mime ? `${f.name} (${f.mime})` : f.name;
+        tray.append(chip);
+      }
+      entry.append(tray);
+    }
+    if (row.text.trim()) {
+      const body = _liveEl(document, "p", "", row.text);
+      body.setAttribute("dir", "auto");
+      entry.append(body);
+    }
+  }
+  if (row.truncated) {
+    entry.append(_liveEl(document, "small", "transcript-notice transcript-clipped", "Message clipped."));
+  }
+  const item = _liveEl(document, "li");
+  item.append(entry);
+  return item;
+}
+
+function _liveTranscriptSection(document, projection) {
+  const section = _liveEl(document, "section");
+  section.setAttribute("aria-labelledby", _LIVE_TITLE_ID);
+  const header = _liveEl(document, "header", "chat-head");
+  const heading = _liveEl(document, "div");
+  const title = _liveEl(document, "h2", "", projection?.title ?? "Conversation unavailable");
+  title.id = _LIVE_TITLE_ID;
+  title.setAttribute("dir", "auto");
+  heading.append(_liveEl(document, "p", "eyebrow", "OpenCode / Live transcript"), title);
+  header.append(heading);
+  const body = _liveEl(document, "div", "chat-body");
+  section.append(header, body);
+  if (projection === null) {
+    body.append(_liveEl(document, "p", "transcript-notice", "Live transcript unavailable."));
+    return section;
+  }
+  if (projection.hasEarlier) {
+    body.append(_liveEl(document, "p", "transcript-notice transcript-earlier",
+      "Earlier messages in this session are not shown in this recent window."));
+  }
+  if (projection.messages.length === 0) {
+    body.append(_liveEl(document, "p", "transcript-notice",
+      "No text messages yet in this session."));
+    return section;
+  }
+  const list = _liveEl(document, "ol", "transcript");
+  list.setAttribute("role", "list");
+  list.setAttribute("aria-label", "Conversation messages");
+  for (const row of projection.messages) list.append(_liveMessage(document, row));
+  body.append(list);
+  return section;
+}
+
+export function createLiveTranscriptView(mount, readSelection) {
+  if (mount?.localName !== "div" || mount.id !== _LIVE_MOUNT_ID ||
+      mount.hasChildNodes() || _LIVE_MOUNTED.has(mount) || typeof readSelection !== "function") {
+    throw new TypeError("Live Studio transcript requires its own empty mount.");
+  }
+  _LIVE_MOUNTED.add(mount);
+  const document = mount.ownerDocument;
+  let pending = null;
+  let shown = null;
+  let lastActivityKey = "";
+
+  // Persistent flicker-free Thinking / Working indicator positioned directly
+  // below #workspace-studio-transcript (above the composer) when attached to DOM.
+  const thinkingBar = _liveEl(document, "div", "studio-thinking-bar");
+  thinkingBar.id = "studio-thinking-bar";
+  thinkingBar.setAttribute("role", "status");
+  thinkingBar.setAttribute("aria-live", "polite");
+  thinkingBar.hidden = true;
+  const wave = _liveEl(document, "span", "studio-thinking-wave");
+  wave.setAttribute("aria-hidden", "true");
+  wave.append(_liveEl(document, "span"), _liveEl(document, "span"), _liveEl(document, "span"));
+  const thinkLabel = _liveEl(document, "span", "studio-thinking-label");
+  const thinkChips = _liveEl(document, "span", "studio-thinking-chips");
+  thinkingBar.append(wave, thinkLabel, thinkChips);
+  if (typeof mount.parentNode?.insertBefore === "function") {
+    mount.parentNode.insertBefore(thinkingBar, mount.nextSibling ?? null);
+  }
+
+  function setActivity(rawActivity) {
+    let act = null;
+    if (rawActivity) {
+      try { act = _checkedActivity(rawActivity); }
+      catch { act = null; }
+    }
+    const key = act ? JSON.stringify(act) : "";
+    if (key === lastActivityKey) return;
+    lastActivityKey = key;
+    if (!act) {
+      thinkingBar.hidden = true;
+      delete thinkingBar.dataset?.phase;
+      thinkLabel.textContent = "";
+      thinkChips.replaceChildren();
+      return;
+    }
+    if (thinkingBar.dataset) thinkingBar.dataset.phase = act.phase;
+    thinkLabel.textContent = act.label;
+    const chips = [];
+    for (const tool of act.tools) {
+      chips.push(_liveEl(document, "span", "studio-thinking-chip", tool));
+    }
+    if (act.jobs > 0) {
+      chips.push(_liveEl(
+        document,
+        "span",
+        "studio-thinking-chip is-job",
+        `${act.jobs} ${act.jobs === 1 ? "task" : "tasks"}`,
+      ));
+    }
+    thinkChips.replaceChildren(...chips);
+    thinkingBar.hidden = false;
+  }
+
+  function current() {
+    try {
+      const { sessionID, generation } = readSelection() ?? {};
+      if (typeof sessionID === "string" && _LIVE_SESSION_RE.test(sessionID) &&
+          Number.isSafeInteger(generation) && generation >= 0) return { sessionID, generation };
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function clear() {
+    pending = shown = null;
+    setActivity(null);
+    mount.replaceChildren();
+  }
+
+  function start(selection, keep) {
+    const ticket = Object.freeze(selection);
+    pending = { ticket, keep };
+    return ticket;
+  }
+
+  function begin() {
+    clear();
+    const selection = current();
+    if (selection === null) return null;
+    mount.replaceChildren(makeSkeleton(document, 3, "chat"));
+    return start(selection, false);
+  }
+
+  function beginRefresh() {
+    const selection = current();
+    if (shown === null || selection?.sessionID !== shown.sessionID ||
+        selection.generation !== shown.generation) {
+      clear();
+      return null;
+    }
+    return start(selection, true);
+  }
+
+  function stillCurrent(ticket) {
+    const live = current();
+    return pending?.ticket === ticket && live?.sessionID === ticket.sessionID &&
+      live.generation === ticket.generation;
+  }
+
+  function commit(ticket, value) {
+    if (ticket === null || pending?.ticket !== ticket) return false;
+    if (!stillCurrent(ticket)) {
+      if (pending?.ticket === ticket) clear();
+      return false;
+    }
+    const keep = pending.keep;
+    let checked = null;
+    try { checked = _checkedLiveProjection(value, ticket.sessionID); }
+    catch { /* never display raw error or partial projection */ }
+    const content = checked === null && keep ? null : _liveTranscriptSection(document, checked);
+    if (!stillCurrent(ticket)) {
+      if (pending?.ticket === ticket) clear();
+      return false;
+    }
+    pending = null;
+    if (content === null) return false;
+    shown = checked === null ? null : ticket;
+    mount.replaceChildren(content);
+    setActivity(checked?.activity ?? null);
+    return checked !== null;
+  }
+
+  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity });
+}
+
+export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new TypeError("Aborted")); return; }
+    const xhr = new XMLHttpRequest();
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      try { xhr.abort(); } catch { /* ignore */ }
+      reject(new TypeError("Aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    xhr.open("POST", url, true);
+    xhr.withCredentials = false;
+    xhr.responseType = "arraybuffer";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.addEventListener("progress", ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        try { onProgress?.({ stage: "upload", loaded: ev.loaded, total: ev.total }); } catch { /* ignore */ }
+      }
+    });
+    xhr.upload.addEventListener("load", () => {
+      try { onProgress?.({ stage: "queue", loaded: body.byteLength, total: body.byteLength }); } catch { /* ignore */ }
+    });
+    xhr.addEventListener("load", () => {
+      cleanup();
+      try {
+        if (xhr.status !== 200 || xhr.responseURL !== url ||
+            xhr.getResponseHeader("cache-control") !== "no-store" ||
+            xhr.getResponseHeader("content-type") !== "application/json" ||
+            xhr.getResponseHeader("content-encoding") !== null) {
+          throw new TypeError();
+        }
+        const sizeText = xhr.getResponseHeader("content-length");
+        const size = Number(sizeText);
+        if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 || size > maxReplyBytes) {
+          throw new TypeError();
+        }
+        const bytes = new Uint8Array(xhr.response);
+        if (bytes.byteLength !== size) throw new TypeError();
+        resolve(bytes);
+      } catch {
+        reject(new TypeError("Invalid upload response."));
+      }
+    });
+    xhr.addEventListener("error", () => { cleanup(); reject(new TypeError("Upload network error.")); });
+    xhr.addEventListener("abort", () => { cleanup(); reject(new TypeError("Upload aborted.")); });
+    try { onProgress?.({ stage: "upload", loaded: 0, total: body.byteLength }); } catch { /* ignore */ }
+    xhr.send(body);
+  });
+}
+
+// =========================================================================
+// Live Studio Composer — Enter to send, Shift+Enter newline, Attach/Drop/Paste
+// =========================================================================
+
+const _COMP_MOUNT_ID = "workspace-studio-composer";
+const _COMP_MOUNTED = new WeakSet();
+const _COMP_CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u;
+const _COMP_MAX_TEXT = 4096;
+const _COMP_MAX_FILES = 4;
+const _COMP_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const _COMP_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+const _COMP_ALLOWED_MIME = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp",
+  "application/pdf", "application/json", "application/xml",
+  "application/javascript", "application/x-yaml", "application/toml",
+]);
+const _COMP_TEXT_EXT = new Map([
+  ["md", "text/markdown"], ["txt", "text/plain"], ["log", "text/plain"], ["csv", "text/csv"],
+  ["json", "application/json"], ["yaml", "application/x-yaml"], ["yml", "application/x-yaml"],
+  ["toml", "application/toml"], ["xml", "application/xml"], ["html", "text/html"],
+  ["css", "text/css"], ["js", "text/javascript"], ["mjs", "text/javascript"],
+  ["ts", "text/plain"], ["tsx", "text/plain"], ["py", "text/x-python"], ["sh", "text/x-shellscript"],
+  ["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"],
+  ["gif", "image/gif"], ["webp", "image/webp"], ["pdf", "application/pdf"],
+]);
+
+function _resolveAttachMime(file) {
+  const raw = String(file?.type || "").trim().toLowerCase().split(";", 1)[0];
+  if (_COMP_ALLOWED_MIME.has(raw) || /^text\/[a-z0-9.+-]{1,48}$/u.test(raw)) return raw;
+  const ext = String(file?.name || "").split(".").pop()?.toLowerCase() ?? "";
+  return _COMP_TEXT_EXT.get(ext) ?? null;
+}
+
+function _formatBytesShort(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function _compSvg(document, pathD) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", pathD);
+  svg.append(p);
+  return svg;
+}
+
+function _readFileBase64(file, onProgress = null) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onprogress = ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        try { onProgress?.(ev.loaded, ev.total); } catch { /* ignore */ }
+      }
+    };
+    reader.onload = () => {
+      const url = typeof reader.result === "string" ? reader.result : "";
+      const comma = url.indexOf(",");
+      if (comma < 0) reject(new TypeError("Invalid file encoding."));
+      else resolve(url.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new TypeError("Could not read file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function createLiveComposerView(mount, readSelection, send) {
+  if (mount?.localName !== "div" || mount.id !== _COMP_MOUNT_ID ||
+      mount.hasChildNodes() || _COMP_MOUNTED.has(mount) || mount.closest("form") ||
+      typeof readSelection !== "function" || typeof send !== "function") {
+    throw new TypeError("Live Studio composer requires its own empty mount.");
+  }
+  _COMP_MOUNTED.add(mount);
+  const document = mount.ownerDocument;
+  const noteID = _COMP_MOUNT_ID + "-note";
+  const compose = document.createElement("div");
+  compose.className = "compose";
+  const tray = document.createElement("div");
+  tray.className = "studio-attach-tray";
+  tray.hidden = true;
+  const uploadBar = document.createElement("div");
+  uploadBar.className = "studio-upload-bar";
+  uploadBar.setAttribute("role", "status");
+  uploadBar.setAttribute("aria-live", "polite");
+  uploadBar.hidden = true;
+  const uploadMeta = document.createElement("div");
+  uploadMeta.className = "studio-upload-meta";
+  const uploadTrack = document.createElement("div");
+  uploadTrack.className = "studio-upload-track";
+  const uploadFill = document.createElement("div");
+  uploadFill.className = "studio-upload-fill";
+  uploadTrack.append(uploadFill);
+  uploadBar.append(uploadMeta, uploadTrack);
+  const foot = document.createElement("div");
+  foot.className = "compose-foot studio-compose-foot";
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.multiple = true;
+  fileInput.hidden = true;
+  fileInput.accept = "image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.json,.py,.js,.ts,.mjs,.css,.html,.yaml,.yml,.toml,.sh,.csv,.log";
+  const attachBtn = document.createElement("button");
+  attachBtn.type = "button";
+  attachBtn.className = "studio-attach-btn";
+  attachBtn.title = "Attach images, PDFs, or text files (or drag & drop / Ctrl+V)";
+  attachBtn.append(
+    _compSvg(document, "M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 1 1-2.8-2.8l8.5-8.5"),
+    " Attach",
+  );
+  const button = document.createElement("button");
+  button.className = "send";
+  button.type = "button";
+  button.append(_compSvg(document, "M12 20V4m-6 6 6-6 6 6"), " Send");
+  foot.append(attachBtn, fileInput, button);
+  const note = document.createElement("p");
+  note.id = noteID;
+  note.className = "composition-note";
+  note.textContent = "Enter to send · Shift+Enter for newline · Attach, drop, or paste images/files (sent only on Send).";
+  const status = document.createElement("p");
+  status.className = "composition-note composition-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-atomic", "true");
+
+  let editor = null;
+  let draft = null;
+  let pending = null;
+  let composing = false;
+  let staging = false;
+
+  function setUploadProgress(info) {
+    if (!info) {
+      uploadBar.hidden = true;
+      uploadMeta.textContent = "";
+      uploadFill.classList.remove("is-indeterminate");
+      uploadFill.style.width = "0%";
+      return;
+    }
+    uploadBar.hidden = false;
+    if (info.stage === "queue") {
+      uploadMeta.textContent = info.label || "Queueing attachment in OpenCode…";
+      uploadFill.classList.add("is-indeterminate");
+      uploadFill.style.width = "40%";
+      return;
+    }
+    uploadFill.classList.remove("is-indeterminate");
+    const total = Math.max(1, Number(info.total) || 1);
+    const loaded = Math.min(total, Math.max(0, Number(info.loaded) || 0));
+    const pct = Math.min(100, Math.round((loaded / total) * 100));
+    uploadFill.style.width = `${pct}%`;
+    uploadMeta.textContent = info.label ||
+      `${info.stage === "read" ? "Reading" : "Uploading"} ${_formatBytesShort(loaded)} / ${_formatBytesShort(total)} (${pct}%)`;
+  }
+
+  function sameSel(a, b) {
+    return a !== null && b !== null && a.sessionID === b.sessionID && a.generation === b.generation;
+  }
+
+  function current() {
+    if (!mount.isConnected || mount.ownerDocument !== document || mount.closest("form")) return null;
+    try {
+      const { sessionID, generation } = readSelection() ?? {};
+      if (typeof sessionID === "string" && _LIVE_SESSION_RE.test(sessionID) &&
+          Number.isSafeInteger(generation) && generation >= 0) return { sessionID, generation };
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function stillCurrent(owner) {
+    const sel = current();
+    if (draft !== owner) return false;
+    if (sameSel(owner.selection, sel)) return true;
+    clear();
+    return false;
+  }
+
+  function renderTray() {
+    if (!draft || draft.files.length === 0) {
+      tray.hidden = true;
+      tray.replaceChildren();
+      return;
+    }
+    tray.hidden = false;
+    const owner = draft;
+    const chips = owner.files.map((item, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "studio-attach-chip";
+      const iconPath = item.mime.startsWith("image/")
+        ? "M4 5h16v14H4z M8 10a1.5 1.5 0 1 0 0-.01 M20 16l-5-5-4 4-2-2-5 5"
+        : "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6";
+      chip.append(_compSvg(document, iconPath));
+      const label = document.createElement("span");
+      label.className = "studio-attach-name";
+      label.textContent = `${item.name} (${_formatBytesShort(item.size)})`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "studio-attach-rm";
+      rm.textContent = "×";
+      rm.setAttribute("aria-label", `Remove ${item.name}`);
+      rm.addEventListener("click", ev => {
+        if (!ev.isTrusted || draft !== owner || pending !== null) return;
+        owner.files.splice(idx, 1);
+        owner.revision = {};
+        revalidate(owner);
+        render();
+      });
+      chip.append(label, rm);
+      return chip;
+    });
+    tray.replaceChildren(...chips);
+  }
+
+  function revalidate(owner) {
+    const text = owner.text;
+    const tooLong = text.length > _COMP_MAX_TEXT || _LIVE_ENCODER.encode(text).byteLength > _COMP_MAX_TEXT;
+    const invalid = _COMP_CONTROLS.test(text);
+    const hasContent = Boolean(text.trim()) || owner.files.length > 0;
+    owner.valid = !tooLong && !invalid && hasContent;
+    if (tooLong) owner.notice = "Message exceeds the 4 KiB text limit.";
+    else if (invalid) owner.notice = "Message contains unsupported control characters.";
+  }
+
+  function render() {
+    mount.hidden = draft === null;
+    if (editor) editor.disabled = draft === null;
+    attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
+    button.disabled = !draft?.valid || pending !== null || staging || composing ||
+      (editor !== null && editor.value !== draft.text);
+    renderTray();
+    const copy = draft === null ? ""
+      : staging ? "Reading attachment…"
+      : pending === null ? draft.notice
+      : pending === draft ? "Sending to native OpenCode…" : "Waiting for a previous Send to settle…";
+    if (status.textContent !== copy) status.textContent = copy;
+  }
+
+  async function stageFiles(fileList) {
+    const owner = draft;
+    if (!owner || !stillCurrent(owner) || pending !== null) return;
+    const incoming = Array.from(fileList || []).filter(f => f && typeof f.size === "number");
+    if (incoming.length === 0) return;
+    staging = true;
+    owner.notice = "";
+    render();
+    try {
+      let total = owner.files.reduce((acc, f) => acc + f.size, 0);
+      for (const file of incoming) {
+        if (draft !== owner || !stillCurrent(owner)) return;
+        if (owner.files.length >= _COMP_MAX_FILES) {
+          owner.notice = `Up to ${_COMP_MAX_FILES} attachments per message.`;
+          break;
+        }
+        const mime = _resolveAttachMime(file);
+        if (!mime) {
+          owner.notice = `Unsupported file type: ${file.name || file.type || "unknown"}.`;
+          continue;
+        }
+        if (file.size <= 0 || file.size > _COMP_MAX_FILE_BYTES) {
+          owner.notice = `${file.name || "File"} exceeds the 20 MiB per-file limit.`;
+          continue;
+        }
+        if (total + file.size > _COMP_MAX_TOTAL_BYTES) {
+          owner.notice = "Total attachments exceed the 25 MiB per-message limit.";
+          break;
+        }
+        const b64 = await _readFileBase64(file, (loaded, tot) => {
+          if (draft === owner) {
+            const pct = Math.min(100, Math.round((loaded / Math.max(1, tot)) * 100));
+            setUploadProgress({
+              stage: "read",
+              loaded,
+              total: tot,
+              label: `Reading ${file.name || "file"}… (${pct}%)`,
+            });
+          }
+        });
+        if (draft !== owner || !stillCurrent(owner)) return;
+        const name = (file.name || (mime.startsWith("image/") ? `pasted.${mime.split("/")[1]}` : "attachment"))
+          .replace(/[\\/]/gu, "_").slice(0, 120);
+        owner.files.push({ name, mime, size: file.size, data: b64 });
+        total += file.size;
+        owner.revision = {};
+      }
+      if (draft === owner) revalidate(owner);
+    } catch {
+      if (draft === owner) owner.notice = "Could not read one or more selected files.";
+    } finally {
+      staging = false;
+      setUploadProgress(null);
+      render();
+    }
+  }
+
+  async function triggerSend() {
+    const owner = draft;
+    if (owner === null || pending !== null || staging || composing ||
+        !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
+    const revision = owner.revision;
+    const text = owner.text;
+    const files = owner.files.map(({ name, mime, data }) => ({ name, mime, data }));
+    const hasFiles = files.length > 0;
+    const onProgress = hasFiles
+      ? info => { if (pending === owner) setUploadProgress(info); }
+      : null;
+    const action = Object.freeze({ ...owner.selection, text, files, onProgress });
+    pending = owner;
+    owner.notice = "";
+    if (hasFiles) {
+      const totalRaw = owner.files.reduce((acc, f) => acc + f.size, 0);
+      setUploadProgress({ stage: "upload", loaded: 0, total: Math.max(1, totalRaw) });
+    }
+    render();
+    let result;
+    try { result = await send(action); }
+    catch { result = "unconfirmed"; }
+    pending = null;
+    setUploadProgress(null);
+    const visible = draft;
+    if (visible !== null && !stillCurrent(visible)) return;
+    if (visible === owner) {
+      const code = typeof result === "string" ? result : result?.status;
+      if (code === "queued") {
+        if (owner.revision === revision && editor.value === text) {
+          editor.value = owner.text = "";
+          owner.files = [];
+          owner.valid = false;
+        }
+        owner.notice = "";
+      } else if (code === "refused") {
+        owner.notice = (typeof result === "object" && result?.message)
+          || "Not sent. Native OpenCode was not asked to queue this message.";
+      } else {
+        owner.notice = "Send unconfirmed. Check the transcript to see whether the message was queued.";
+      }
+    }
+    render();
+  }
+
+  function clear() {
+    draft = null;
+    composing = false;
+    staging = false;
+    fileInput.value = "";
+    if (editor !== null) editor.value = "";
+    editor = document.createElement("textarea");
+    editor.spellcheck = false;
+    editor.setAttribute("autocomplete", "off");
+    editor.setAttribute("autocorrect", "off");
+    editor.setAttribute("dir", "auto");
+    editor.setAttribute("aria-label", "Message");
+    editor.setAttribute("aria-describedby", noteID);
+    editor.placeholder = "Ask about the workspace… (Enter to send, Shift+Enter for newline, drop/paste images or files)";
+    editor.addEventListener("input", ev => {
+      if (!ev.isTrusted || draft === null || !stillCurrent(draft)) return;
+      const val = editor.value;
+      if (val !== draft.text) draft.revision = {};
+      if (val.length > _COMP_MAX_TEXT) {
+        editor.value = draft.text;
+        draft.notice = "Message exceeds the 4 KiB text limit.";
+      } else {
+        draft.text = val;
+        draft.notice = "";
+      }
+      revalidate(draft);
+      render();
+    });
+    editor.addEventListener("compositionstart", ev => {
+      if (!ev.isTrusted || draft === null) return;
+      composing = true;
+      render();
+    });
+    editor.addEventListener("compositionend", ev => {
+      if (!ev.isTrusted || draft === null) return;
+      composing = false;
+      render();
+    });
+    editor.addEventListener("keydown", ev => {
+      if (!ev.isTrusted || ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey ||
+          ev.isComposing || composing) return;
+      ev.preventDefault();
+      void triggerSend();
+    });
+    editor.addEventListener("paste", ev => {
+      if (!ev.isTrusted || !ev.clipboardData) return;
+      const files = [];
+      for (const item of Array.from(ev.clipboardData.items || [])) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length === 0 && ev.clipboardData.files?.length) {
+        files.push(...Array.from(ev.clipboardData.files));
+      }
+      if (files.length > 0) {
+        ev.preventDefault();
+        void stageFiles(files);
+      }
+    });
+    compose.replaceChildren(tray, uploadBar, editor, foot);
+    setUploadProgress(null);
+    render();
+  }
+
+  attachBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted || draft === null || pending !== null || staging) return;
+    fileInput.value = "";
+    fileInput.click();
+  });
+  fileInput.addEventListener("change", () => {
+    if (!fileInput.files?.length) return;
+    const picked = Array.from(fileInput.files);
+    void stageFiles(picked).finally(() => { fileInput.value = ""; });
+  });
+  let dragDepth = 0;
+  compose.addEventListener("dragenter", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+    dragDepth += 1;
+    compose.classList.add("is-drop-active");
+  });
+  compose.addEventListener("dragover", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+  });
+  compose.addEventListener("dragleave", ev => {
+    if (!ev.isTrusted) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) compose.classList.remove("is-drop-active");
+  });
+  compose.addEventListener("drop", ev => {
+    if (!ev.isTrusted) return;
+    ev.preventDefault();
+    dragDepth = 0;
+    compose.classList.remove("is-drop-active");
+    if (ev.dataTransfer?.files?.length) void stageFiles(ev.dataTransfer.files);
+  });
+  button.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    void triggerSend();
+  });
+
+  function refresh() {
+    const sel = current();
+    if (draft === null && sel === null) return;
+    if (!sameSel(draft?.selection ?? null, sel)) {
+      clear();
+      if (sel !== null) {
+        draft = { selection: sel, text: "", files: [], revision: null, valid: false, notice: "" };
+        render();
+      }
+    }
+  }
+
+  clear();
+  mount.append(compose, note, status);
+  return Object.freeze({ refresh, clear });
+}
+
+const _STUDIO_LAYOUT_NOTES = Object.freeze({
+  studio: ["Studio.", "Sessions, chat and workspace context. Drag the dividers, or focus one and use the arrow keys."],
+  focus: ["Chat focus.", "Full-width conversation without the workspace inspector."],
+  manager: ["Workspace manager.", "Full-width Status, Sessions, Logs, Storage, Terminals, and Settings."],
+});
+
+export function mountLiveStudioShell({
+  document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+  alive, runLive, listenerOptions, getSessionId, switchSession,
+}) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const icon = pathD => {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", "studio-icon");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", pathD);
+    svg.append(p);
+    return svg;
+  };
+  mainEl.dataset.studioRail = "true";
+  mainEl.dataset.layout = "studio";
+
+  const masthead = document.createElement("header");
+  masthead.id = "studio-masthead";
+  const brand = document.createElement("div");
+  brand.className = "studio-brand";
+  brand.append(icon("m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4.5-17.5 9 5"),
+    document.createTextNode("oc-box"));
+  const project = document.createElement("div");
+  project.className = "studio-project";
+  const projEyebrow = document.createElement("span");
+  projEyebrow.className = "studio-eyebrow";
+  projEyebrow.textContent = "Workspace";
+  const projName = document.createElement("bdi");
+  projName.id = "studio-workspace-name";
+  projName.textContent = "Private workspace";
+  project.append(projEyebrow, projName);
+  const guestTag = document.createElement("span");
+  guestTag.className = "studio-guest-pill";
+  guestTag.append(icon("M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-8 9v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"),
+    document.createTextNode("Live Studio"));
+  const topEnd = document.createElement("div");
+  topEnd.className = "studio-top-end";
+  const privPill = document.createElement("span");
+  privPill.className = "studio-tag";
+  const dot = document.createElement("span");
+  dot.className = "studio-dot";
+  dot.setAttribute("aria-hidden", "true");
+  privPill.append(dot, document.createTextNode("Private workspace"));
+  topEnd.append(privPill);
+  masthead.append(brand, project, guestTag, topEnd);
+
+  const reviewBar = document.createElement("div");
+  reviewBar.id = "studio-review-bar";
+  const layoutNote = document.createElement("p");
+  layoutNote.className = "studio-layout-note";
+  const layoutStrong = document.createElement("strong");
+  const layoutDesc = document.createElement("span");
+  layoutNote.append(layoutStrong, document.createTextNode(" "), layoutDesc);
+  const layoutPicker = document.createElement("nav");
+  layoutPicker.className = "studio-layout-picker";
+  layoutPicker.setAttribute("aria-label", "Workspace layout");
+  const layoutButtons = new Map();
+
+  let sessionSidebarApi = null;
+  function applyLayout(mode, rightPane = null) {
+    const next = Object.hasOwn(_STUDIO_LAYOUT_NOTES, mode) ? mode : "studio";
+    const pane = rightPane ?? (next === "focus" ? "none" : "inspector");
+    mainEl.dataset.layout = next;
+    mainEl.dataset.rightPane = pane;
+    mainEl.dataset.inspectorHidden = pane === "none" ? "true" : "false";
+    if (next !== "manager") mainEl.dataset.railHidden = "false";
+    const [lead, detail] = _STUDIO_LAYOUT_NOTES[next];
+    layoutStrong.textContent = lead;
+    layoutDesc.textContent = detail;
+    for (const [k, btn] of layoutButtons) btn.setAttribute("aria-pressed", String(k === next));
+    toggleInspector.setAttribute("aria-pressed", String(pane === "inspector"));
+    toggleSidebar.setAttribute("aria-pressed", String(pane === "sidebar"));
+    toggleRail.setAttribute("aria-pressed", String(mainEl.dataset.railHidden !== "true"));
+    rail.hidden = mainEl.dataset.railHidden === "true" || next === "manager";
+    sessionSidebarApi?.setDock(pane === "sidebar" ? "right" : "rail", mainEl, () => applyLayout("focus", "none"));
+  }
+
+  for (const [key, label] of [
+    ["studio", "Studio"],
+    ["focus", "Chat focus"],
+    ["manager", "Workspace manager"],
+  ]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.layoutOption = key;
+    if (key === "manager") {
+      btn.append(icon("M3 4h18v16H3zm7 0v16m0-10h11"), document.createTextNode(" " + label));
+    } else {
+      btn.textContent = label;
+    }
+    btn.addEventListener("click", ev => { if (ev.isTrusted) applyLayout(key); });
+    layoutButtons.set(key, btn);
+    layoutPicker.append(btn);
+  }
+  reviewBar.append(layoutNote, layoutPicker);
+
+  const rail = document.createElement("aside");
+  rail.id = "studio-sessions-rail";
+  rail.setAttribute("aria-label", "Workspace sessions");
+  const railHead = document.createElement("div");
+  railHead.className = "studio-rail-head";
+  const railHeading = document.createElement("h2");
+  railHeading.textContent = "Sessions";
+  const railLive = document.createElement("span");
+  railLive.className = "studio-sidebar-state is-running";
+  railLive.textContent = "● Live";
+  railHead.append(railHeading, railLive);
+
+  const search = document.createElement("input");
+  search.type = "search";
+  search.id = "studio-rail-search";
+  search.placeholder = "Search sessions";
+  search.setAttribute("aria-label", "Search sessions");
+  search.autocomplete = "off";
+
+  let historyOpen = null;
+  let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
+
+  const list = document.createElement("div");
+  list.className = "studio-rail-list";
+  list.append(makeSkeleton(document, 5, "rail"));
+
+  const footer = document.createElement("p");
+  footer.className = "studio-rail-footer";
+  footer.setAttribute("role", "status");
+  footer.textContent = "Loading sessions…";
+
+  const makeDivider = (id, label, kind) => {
+    const div = document.createElement("div");
+    div.id = id;
+    div.className = "studio-divider";
+    div.setAttribute("role", "separator");
+    div.setAttribute("aria-orientation", "vertical");
+    div.setAttribute("aria-label", label);
+    div.title = "Drag or focus and use Left/Right arrows; double-click or Enter to reset";
+    div.tabIndex = 0;
+    div.addEventListener("pointerdown", ev => {
+      if (!ev.isTrusted || ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const win = document.defaultView;
+      const onMove = me => {
+        if (!(me.buttons & 1)) { stopDrag(); return; }
+        const r = mainEl.getBoundingClientRect();
+        if (kind === "rail") {
+          const px = Math.min(440, Math.max(180, me.clientX - r.left - 16));
+          mainEl.style.setProperty("--studio-rail", `${Math.round(px)}px`);
+        } else {
+          const pct = Math.min(68, Math.max(22, ((r.right - me.clientX) / r.width) * 100));
+          mainEl.style.setProperty("--studio-right", `${pct.toFixed(1)}%`);
+          for (const el of document.querySelectorAll(
+            "#studio-terminal > .workspace-manager-card, #studio-terminal .workspace-manager-terminal-dock, #studio-terminal details"
+          )) {
+            if (el.style.width) el.style.width = "";
+          }
+        }
+      };
+      const stopDrag = () => {
+        win?.removeEventListener("pointermove", onMove);
+        win?.removeEventListener("pointerup", stopDrag);
+        win?.removeEventListener("pointercancel", stopDrag);
+        win?.removeEventListener("blur", stopDrag);
+      };
+      win?.addEventListener("pointermove", onMove);
+      win?.addEventListener("pointerup", stopDrag);
+      win?.addEventListener("pointercancel", stopDrag);
+      win?.addEventListener("blur", stopDrag);
+    });
+    div.addEventListener("dblclick", ev => {
+      if (!ev.isTrusted) return;
+      mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
+    });
+    div.addEventListener("keydown", ev => {
+      if (!ev.isTrusted) return;
+      if (ev.key === "Enter") {
+        mainEl.style.removeProperty(kind === "rail" ? "--studio-rail" : "--studio-right");
+        return;
+      }
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      ev.preventDefault();
+      const dir = ev.key === "ArrowRight" ? 1 : -1;
+      const win = document.defaultView;
+      if (kind === "rail") {
+        const cur = parseFloat(win?.getComputedStyle(mainEl).getPropertyValue("--studio-rail")) || 260;
+        mainEl.style.setProperty("--studio-rail", `${Math.min(440, Math.max(180, Math.round(cur + dir * 20)))}px`);
+      } else {
+        const cur = parseFloat(win?.getComputedStyle(mainEl).getPropertyValue("--studio-right")) || 38;
+        mainEl.style.setProperty("--studio-right", `${Math.min(68, Math.max(22, cur - dir * 2)).toFixed(1)}%`);
+      }
+    });
+    return div;
+  };
+  const leftDivider = makeDivider("studio-divider-left", "Resize sessions pane", "rail");
+  const rightDivider = makeDivider("studio-divider-right", "Resize workspace inspector", "right");
+
+  const inspectorHead = document.createElement("header");
+  inspectorHead.id = "studio-inspector-head";
+  const inspLeft = document.createElement("div");
+  const inspEyebrow = document.createElement("p");
+  inspEyebrow.className = "studio-eyebrow";
+  inspEyebrow.textContent = "Workspace inspector";
+  const inspTitle = document.createElement("h2");
+  inspTitle.id = "studio-inspector-title";
+  inspTitle.textContent = "Status";
+  inspLeft.append(inspEyebrow, inspTitle);
+  const inspClose = document.createElement("button");
+  inspClose.type = "button";
+  inspClose.id = "studio-inspector-close";
+  inspClose.setAttribute("aria-label", "Close inspector");
+  inspClose.textContent = "×";
+  inspClose.addEventListener("click", ev => { if (ev.isTrusted) applyLayout("focus"); });
+  inspectorHead.append(inspLeft, inspClose);
+
+  const convTitle = document.createElement("span");
+  convTitle.id = "studio-conversation-title";
+  convTitle.setAttribute("dir", "auto");
+  convTitle.textContent = "";
+
+  function makeRailRow(item, subtitle) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "studio-rail-item";
+    btn.dataset.sessionId = item.id;
+    btn.title = item.id;
+    btn.setAttribute("aria-current", String(item.id === getSessionId()));
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "studio-rail-title";
+    titleSpan.setAttribute("dir", "auto");
+    titleSpan.textContent = item.title;
+    const meta = document.createElement("small");
+    meta.textContent = subtitle;
+    btn.append(titleSpan, meta);
+    btn.addEventListener("click", ev => {
+      if (!ev.isTrusted || !alive()) return;
+      if (mainEl.dataset.layout === "manager") applyLayout("studio");
+      void switchSession(item.id, item.title);
+    });
+    return btn;
+  }
+
+  function renderRail() {
+    const query = search.value.trim().toLowerCase();
+    const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
+    const activeId = getSessionId();
+    const tabSet = new Set(railData.tuiTabs.map(it => it.id));
+    const shownTabs = railData.tuiTabs.filter(match);
+    const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
+    const shownHist = nonTabHist.filter(match);
+
+    const nodes = [];
+    if (shownTabs.length > 0) {
+      const h = document.createElement("p");
+      h.className = "studio-rail-section";
+      h.textContent = "OPEN TUI TABS";
+      nodes.push(h, ...shownTabs.map(it => makeRailRow(it, "Open TUI tab")));
+    }
+
+    if (shownHist.length > 0) {
+      const activeInHist = shownHist.some(it => it.id === activeId);
+      const det = document.createElement("details");
+      det.className = "studio-rail-history";
+      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
+      det.open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
+      det.addEventListener("toggle", () => {
+        if (!query && railData.tuiTabs.length > 0) historyOpen = det.open;
+      });
+      const sum = document.createElement("summary");
+      sum.className = "studio-rail-history-summary";
+      const label = document.createElement("span");
+      label.textContent = "Recent history";
+      const badge = document.createElement("span");
+      badge.className = "studio-sb-badge";
+      badge.textContent = String(shownHist.length);
+      sum.append(label, badge);
+      const body = document.createElement("div");
+      body.className = "studio-rail-history-list";
+      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history")));
+      det.append(sum, body);
+      nodes.push(det);
+    }
+
+    if (railData.tuiTabs.length > 0) {
+      footer.textContent = nonTabHist.length > 0
+        ? `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s) · ${shownHist.length} history.`
+        : `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s).`;
+    } else {
+      footer.textContent = `${shownHist.length} recent session(s).`;
+    }
+    list.replaceChildren(...nodes);
+    const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
+    if (cur) convTitle.textContent = cur.title;
+  }
+
+  search.addEventListener("input", () => renderRail());
+  const syncRailActive = (activeId, nextTitle = "") => {
+    for (const btn of list.querySelectorAll("button.studio-rail-item")) {
+      btn.setAttribute("aria-current", String(btn.dataset.sessionId === activeId));
+    }
+    if (nextTitle) convTitle.textContent = nextTitle;
+    else {
+      const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
+      if (cur) convTitle.textContent = cur.title;
+    }
+  };
+
+  const syncRailManagerNav = (navActions = []) => {
+    const syncSelected = () => {
+      const selected = navActions.find(a => a.button.getAttribute("aria-selected") === "true");
+      if (selected) inspTitle.textContent = selected.label;
+    };
+    for (const { button: panelBtn } of navActions) {
+      panelBtn.addEventListener("click", () => queueMicrotask(syncSelected));
+    }
+    syncSelected();
+  };
+
+  const refreshRail = async ({ wait = false } = {}) => {
+    if (!alive() || document.hidden || rail.hidden) return;
+    try {
+      const data = await runLive(5, "", { wait });
+      if (!alive() || !data || typeof data !== "object") return;
+      railData = {
+        tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
+        history: Array.isArray(data.history) ? data.history : [],
+        tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
+        workspace: typeof data.workspace === "string" ? data.workspace : "",
+      };
+      if (railData.workspace) projName.textContent = railData.workspace;
+      renderRail();
+    } catch {
+      if (alive() && !railData.tuiTabs.length && !railData.history.length) {
+        footer.textContent = "Could not load workspace sessions.";
+      }
+    }
+  };
+  let railTimer = null;
+  const scheduleRailPoll = (delayMs = 5000) => {
+    if (railTimer !== null) clearTimeout(railTimer);
+    railTimer = null;
+    if (!alive() || document.hidden) return;
+    railTimer = setTimeout(async () => {
+      railTimer = null;
+      await refreshRail({ wait: false });
+      if (alive() && !document.hidden) scheduleRailPoll(5000);
+    }, delayMs);
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && railTimer !== null) {
+      clearTimeout(railTimer);
+      railTimer = null;
+    } else if (!document.hidden && alive()) {
+      scheduleRailPoll(500);
+    }
+  }, listenerOptions);
+  scheduleRailPoll(4500);
+
+  rail.append(railHead, search, list, footer);
+
+  const toggleRail = document.createElement("button");
+  toggleRail.type = "button";
+  toggleRail.id = "studio-toggle-rail";
+  toggleRail.textContent = "Sessions";
+  toggleRail.setAttribute("aria-pressed", "true");
+  toggleRail.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    const hidden = rail.hidden = !rail.hidden;
+    mainEl.dataset.railHidden = hidden ? "true" : "false";
+    toggleRail.setAttribute("aria-pressed", String(!hidden));
+  });
+  const toggleSidebar = document.createElement("button");
+  toggleSidebar.type = "button";
+  toggleSidebar.id = "studio-toggle-sidebar";
+  toggleSidebar.textContent = "Sidebar";
+  toggleSidebar.setAttribute("aria-pressed", "false");
+  toggleSidebar.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    if (mainEl.dataset.rightPane === "sidebar") applyLayout("focus", "none");
+    else applyLayout("studio", "sidebar");
+  });
+  const toggleInspector = document.createElement("button");
+  toggleInspector.type = "button";
+  toggleInspector.id = "studio-toggle-inspector";
+  toggleInspector.textContent = "Inspector";
+  toggleInspector.setAttribute("aria-pressed", "true");
+  toggleInspector.addEventListener("click", ev => {
+    if (!ev.isTrusted) return;
+    if (mainEl.dataset.rightPane === "inspector") applyLayout("focus", "none");
+    else applyLayout("studio", "inspector");
+  });
+
+  mainEl.insertBefore(masthead, mainEl.firstChild);
+  mainEl.insertBefore(reviewBar, masthead.nextSibling);
+  mainEl.insertBefore(rail, chatChoice);
+  mainEl.insertBefore(leftDivider, chatChoice);
+  mainEl.insertBefore(rightDivider, tabs);
+  mainEl.insertBefore(inspectorHead, tabs);
+  chatChoice.insertBefore(convTitle, chatChoice.firstChild);
+  chatChoice.insertBefore(toggleRail, viewStatus);
+  chatChoice.insertBefore(toggleSidebar, viewStatus);
+  chatChoice.insertBefore(toggleInspector, viewStatus);
+  chat.hidden = true;
+  stock.hidden = true;
+  refresh.hidden = true;
+
+  const handleLivePanel = mountLiveStudioPanels({
+    document, mainEl, status, alive, runLive, listenerOptions,
+  });
+  sessionSidebarApi = mountSessionSidebar({
+    document, rail, beforeNode: footer, alive, runLive,
+  });
+  applyLayout("studio", "inspector");
+  return Object.freeze({
+    syncRailActive,
+    syncRailManagerNav,
+    refreshRail,
+    refreshSidebar: sessionSidebarApi.refresh,
+    handleLivePanel,
+  });
+}

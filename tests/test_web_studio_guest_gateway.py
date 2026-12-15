@@ -259,18 +259,20 @@ class ManagedGatewayTests(GuestOwnerFixture, unittest.TestCase):
             seen = set()
             head = relay._head
 
+            capacity = relay._workers._capacity
+
             def observe_head(use):
                 with relay._workers._lock:
                     if use not in relay._workers._workers:
                         return None
                     seen.add(use)
-                    if len(seen) == 32:
+                    if len(seen) == capacity:
                         all_charged.set()
                 return head(use)
 
             stack.enter_context(patch.object(relay, "_head", side_effect=observe_head))
             launch = stack.enter_context(patch.object(guest_exec, "_command"))
-            clients = [self.client(stack, relay) for _ in range(32)]
+            clients = [self.client(stack, relay) for _ in range(capacity)]
             self.assertTrue(all_charged.wait(5))
             extra = self.client(stack, relay)
             self.assertEqual(extra.recv(1), b"")

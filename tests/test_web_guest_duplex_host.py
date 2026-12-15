@@ -1,6 +1,7 @@
 """Exercise exact private pipes and child retirement without Podman or Gateway."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import gc
 import os
 from pathlib import Path
@@ -9,10 +10,21 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import web_guest_duplex_host as host
+from oc_box import web_guest_duplex_exec as executor
+from oc_box.web_manager_resident_terminal import NativeTerminal
+from oc_box.web_studio_guest_owner import GuestOwnerIdentity
+from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
+from oc_box.web_studio_guest_prepared_profile import PreparedScope, TerminalIntent
+from oc_box.web_studio_guest_terminal_loan import (
+    OwnerSocketClient,
+    SEAL_SIZE,
+    TerminalLoanError,
+)
 from oc_box import web_guest_duplex_worker as worker
 
 
@@ -63,6 +75,219 @@ if mode == "nonzero":
 
 
 class DuplexHostTests(unittest.TestCase):
+    def protected_resident(self, port):
+        identity = GuestOwnerIdentity(
+            "workspace",
+            "generation",
+            "container",
+            "started",
+            f"http://127.0.0.1:{port}",
+            4321,
+            "2.4.1",
+        )
+        scope = PreparedScope(
+            ("workspace", "container", "started", "generation"),
+            b"x" * SEAL_SIZE,
+            "/project",
+            "/private",
+            None,
+            terminal_intent=TerminalIntent("sesSynthetic"),
+        )
+        channel = object.__new__(OwnerSocketClient)
+        channel._seal = scope.seal
+        channel._port = port
+        foreground = SimpleNamespace()
+        custody = SimpleNamespace(
+            _held=SimpleNamespace(_scope=scope),
+            _terminal_socket_client=channel,
+            _seal=scope.seal,
+            _first_terminal=_TerminalBinding(
+                _TerminalPin(foreground, scope.terminal_intent.root),
+                NativeTerminal(
+                    identity,
+                    scope.terminal_intent.root,
+                    "ptySynthetic",
+                    scope.cwd,
+                    4322,
+                ),
+            ),
+            _terminal_uncertain=False,
+        )
+        foreground._terminal_binding = custody._first_terminal
+        owner = SimpleNamespace(
+            owner=SimpleNamespace(path=Path("/synthetic")),
+            ready=SimpleNamespace(password="synthetic"),
+            custody=custody,
+        )
+        return SimpleNamespace(
+            identity=identity,
+            owner=owner,
+            current=lambda *_, **__: identity,
+        )
+
+    def test_protected_worker_refuses_missing_or_unbound_loans_without_exec(self):
+        for mode in (
+            "missing",
+            "wrong-seal",
+            "before-bind",
+            "uncertain",
+            "no-intent",
+            "loan-refused",
+        ):
+            with self.subTest(mode=mode):
+                resident = self.protected_resident(4321)
+                custody = resident.owner.custody
+                if mode == "missing":
+                    del custody._terminal_socket_client
+                elif mode == "wrong-seal":
+                    custody._terminal_socket_client._seal = b"y" * SEAL_SIZE
+                elif mode == "before-bind":
+                    custody._first_terminal = None
+                elif mode == "uncertain":
+                    custody._terminal_uncertain = True
+                elif mode == "no-intent":
+                    custody._held._scope = replace(
+                        custody._held._scope, terminal_intent=None
+                    )
+                process = executor._DuplexProcess()
+                with (
+                    patch.object(executor, "_resident_lease", return_value=resident),
+                    patch.object(
+                        executor, "_command", side_effect=AssertionError("redial")
+                    ),
+                    patch.object(
+                        executor.workspace_control,
+                        "admission",
+                        return_value=nullcontext(),
+                    ),
+                    patch.object(
+                        executor.subprocess,
+                        "Popen",
+                        side_effect=AssertionError("spawn"),
+                    ),
+                    patch.object(
+                        OwnerSocketClient, "take", side_effect=TerminalLoanError()
+                    ) as take,
+                ):
+                    with self.assertRaises(executor.GuestExecError):
+                        process.start(
+                            resident,
+                            deadline=monotonic() + 3,
+                            current=lambda _: True,
+                            running=lambda: True,
+                        )
+                    self.assertEqual(take.call_count, int(mode == "loan-refused"))
+                    self.assertTrue(process.retire())
+
+    def test_counted_host_worker_borrows_and_retires_the_original_socket(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            connected = socket.create_connection(listener.getsockname(), timeout=3)
+            remote, _ = listener.accept()
+            with connected, remote:
+                remote.settimeout(3)
+                resident = self.protected_resident(port)
+                identity = resident.identity
+                process = executor._DuplexProcess()
+
+                def native_info():
+                    try:
+                        request = bytearray()
+                        while not request.endswith(b"\r\n\r\n") and len(request) < 4096:
+                            part = remote.recv(1024)
+                            if not part:
+                                return
+                            request.extend(part)
+                        body = (
+                            b'{"version":"2.4.1","pid":4321,"hostname":"synthetic",'
+                            + f'"urls":["{identity.endpoint}"],'.encode()
+                            + b'"paths":{"tmp":"/tmp/synthetic"},"capabilities":{"persistentPty":true}}'
+                        )
+                        remote.sendall(
+                            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n"
+                            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                            + body
+                        )
+                    except OSError:
+                        return
+
+                service = Thread(target=native_info)
+                service.start()
+
+                def adopt(*, deadline, into):
+                    return into.enter_context(connected)
+
+                try:
+                    with (
+                        patch.object(
+                            executor, "_resident_lease", return_value=resident
+                        ),
+                        patch.object(
+                            executor.workspace_control,
+                            "admission",
+                            return_value=nullcontext(),
+                        ),
+                        patch.object(
+                            executor, "_command", side_effect=AssertionError("redial")
+                        ),
+                        patch.object(
+                            OwnerSocketClient, "take", side_effect=adopt
+                        ) as take,
+                    ):
+                        tunnel = process.start(
+                            resident,
+                            deadline=monotonic() + 4,
+                            current=lambda _: True,
+                            running=lambda: True,
+                        )
+                        take.assert_called_once()
+                        self.assertIs(tunnel, process._tunnel)
+                        self.assertEqual(connected.fileno(), -1)
+                        self.assertTrue(process.retire())
+                    self.assertEqual(remote.recv(1), b"")
+                    listener.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
+                finally:
+                    if process._tunnel is not None:
+                        process._tunnel.abandon()
+                    child = process._child
+                    if child is not None:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=2)
+                        child.stdin.close()
+                        child.stdout.close()
+                    service.join(timeout=3)
+
+    def test_interrupted_host_worker_take_closes_the_registered_socket_without_spawn(
+        self,
+    ):
+        connected, peer = socket.socketpair()
+        process = executor._DuplexProcess()
+        with connected, peer:
+            peer.settimeout(2)
+
+            def interrupted(*, into, deadline):
+                into.enter_context(connected)
+                raise KeyboardInterrupt
+
+            channel = Mock()
+            channel.take.side_effect = interrupted
+            with (
+                patch.object(executor.subprocess, "Popen") as spawn,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                process._spawn_socket_worker(
+                    channel, deadline=monotonic() + 3, current=lambda _: True
+                )
+            spawn.assert_not_called()
+            self.assertFalse(process._attempted)
+            self.assertEqual(connected.fileno(), -1)
+            self.assertEqual(peer.recv(1), b"")
+
     @contextmanager
     def child(self, arguments):
         proc = subprocess.Popen(

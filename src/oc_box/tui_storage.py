@@ -49,6 +49,19 @@ WORKSPACE_PURGE_REVIEW = (
     "Another process can change state after confirmation; final CLI validation "
     "remains authoritative. Shared base images and unrelated host data remain."
 )
+STANDALONE_WORKSPACE_PURGE_REVIEW = (
+    "Delete this standalone workspace's sandbox resources and oc-box registration only. "
+    "Host project files are retained, and the matching project marker may be removed. "
+    "Standalone conversations, configuration, and authentication live ONLY in the "
+    "container's private volume and are NOT mirrored to host OpenCode; removing this "
+    "workspace permanently deletes them unless you back up the workspace first. "
+    "The owning launcher and attached clients must exit first; no forced stop "
+    "or lock bypass is offered. This review does not unlock or refresh credentials. "
+    "Owner locks and resource ownership are checked by the production CLI, not proved "
+    "by this metadata review. Another process can change state after confirmation; "
+    "final CLI validation remains authoritative. Shared base images and unrelated "
+    "host data remain."
+)
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_PENDING_PLANS = 128
 PLAN_LIFETIME_SECONDS = 600
@@ -116,6 +129,7 @@ class StorageRecord:
     state_root: Path
     record_path: Path
     source: str = "workspace"
+    standalone: bool = False
 
     @property
     def store(self):
@@ -299,6 +313,7 @@ def _row(root, path, data):
             for key in ("distro", "container", "home_volume", "image")
         )
         or ("opencode_version" in data and not _text(data["opencode_version"]))
+        or ("standalone" in data and type(data["standalone"]) is not bool)
     ):
         _fail("invalid-registration")
     return StorageRecord(
@@ -311,6 +326,7 @@ def _row(root, path, data):
         data.get("opencode_version", "unknown"),
         root,
         Path(path),
+        standalone=data.get("standalone") is True,
     )
 
 
@@ -431,7 +447,12 @@ def prepare_workspace_purge(box, workspace_id, *, read_only=False, demo=False):
     _action_mode(read_only=read_only, demo=demo)
     if not _workspace_id(workspace_id):
         _fail("invalid-workspace")
-    row, snapshot, project_state, _ = _action_record(box, workspace_id)
+    row, snapshot, project_state, data = _action_record(box, workspace_id)
+    review_text = (
+        STANDALONE_WORKSPACE_PURGE_REVIEW
+        if data.get("standalone") is True
+        else WORKSPACE_PURGE_REVIEW
+    )
     plan = RemovalPlan(
         workspace_id,
         row.project,
@@ -443,7 +464,7 @@ def prepare_workspace_purge(box, workspace_id, *, read_only=False, demo=False):
         project_state[0],
         ("purge", "--workspace", workspace_id, "--yes"),
         "DELETE WORKSPACE " + workspace_id,
-        WORKSPACE_PURGE_REVIEW,
+        review_text,
         secrets.token_urlsafe(32),
     )
     now = time.monotonic()

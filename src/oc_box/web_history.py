@@ -30,6 +30,10 @@ MAX_TITLE_BYTES = 1024
 MAX_CURSOR_BYTES = 16384
 WORKER_TIMEOUT = 4
 HOST_TIMEOUT = 6
+MANAGER_LIMIT = 16
+MANAGER_OUTPUT_BYTES = 16 * 1024
+_MANAGER_TITLE_BYTES = 160
+_MANAGER_RECENT = "--manager-recent"
 
 
 class CatalogError(ValueError):
@@ -154,7 +158,7 @@ def _scoped_row(raw, directory, *, expected=None, hidden=()):
     return {**row, "isChild": "parentID" in raw}
 
 
-def _inventory(fetch, directory, *, hidden=()):
+def _inventory(fetch, directory, *, hidden=(), retain=None, bounded=False):
     """Read a whole cursor walk or refuse. Native offers no snapshot transaction."""
     query = [
         ("directory", _directory(directory)),
@@ -164,8 +168,12 @@ def _inventory(fetch, directory, *, hidden=()):
     rows, seen, cursors = [], set(), set()
     cursor = None
     remaining = MAX_TOTAL_BYTES
-    for _ in range(MAX_PAGES):
+    page_limit = 10 if bounded else MAX_PAGES
+    row_limit = 500 if bounded else MAX_ROWS
+    for _ in range(page_limit):
         if remaining <= 0:
+            if bounded:
+                return rows
             _refuse()
         fields = query if cursor is None else [*query, ("cursor", cursor)]
         path = "/api/session?" + urlencode(fields, quote_via=quote)
@@ -179,9 +187,12 @@ def _inventory(fetch, directory, *, hidden=()):
             not isinstance(page, dict)
             or not isinstance(items := page.get("data"), list)
             or len(items) > PAGE_SIZE
-            or len(rows) + len(items) > MAX_ROWS
+            or (not bounded and len(rows) + len(items) > row_limit)
             or not isinstance(pagination := page.get("cursor"), dict)
-            or "next" not in pagination
+            or (
+                "next" not in pagination
+                and not (bounded and not items and pagination == {})
+            )
         ):
             _refuse()
         for raw in items:
@@ -190,14 +201,20 @@ def _inventory(fetch, directory, *, hidden=()):
             if ident in seen:
                 _refuse()
             seen.add(ident)
+            if retain is not None:
+                retain(raw, row)
             rows.append(row)
+            if bounded and len(rows) >= row_limit:
+                return rows
         _cursor(pagination.get("previous"))
-        cursor = _cursor(pagination["next"])
+        cursor = _cursor(pagination.get("next"))
         if cursor is None:
             return rows
         if cursor in cursors:
             _refuse()
         cursors.add(cursor)
+    if bounded:
+        return rows
     _refuse()
 
 
@@ -251,7 +268,158 @@ def _selected_row(fetch, directory, ident, *, hidden=()):
     )
 
 
-def _worker(url, directory, selected=None):
+def _manager_location(location, directory):
+    """Verify the detected native project for the exact workspace directory."""
+    if (
+        type(location) is not dict
+        or location.get("directory") != directory
+        or type(project := location.get("project")) is not dict
+        or type(ident := project.get("id")) is not str
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ident) is None
+    ):
+        _refuse()
+    for key in ("directory", "canonical"):
+        if project.get(key) != "/" or ident != "global":
+            _directory(project.get(key))
+    root = PurePosixPath(project["directory"])
+    if not (path := PurePosixPath(directory)).is_relative_to(root):
+        _refuse()
+    return (
+        ident,
+        root,
+        project["canonical"],
+        (None if path == root else str(path.relative_to(root))),
+    )
+
+
+def _manager_evidence(fetch, url, directory, version, pid):
+    info = _json(fetch("/api/info", 8192))
+    if (
+        type(info) is not dict
+        or info.get("version") != version
+        or type(info.get("pid")) is not int
+        or info["pid"] != pid
+        or info.get("urls") != [url]
+    ):
+        _refuse()
+    return _manager_location(_json(fetch("/api/location", 4096)), directory)
+
+
+def _manager_row(raw, row, project):
+    if raw["projectID"] != project[0] or raw.get("subpath") != project[3]:
+        _refuse()
+    ident, title = row["id"], row["title"]
+    # Path-like titles are not needed in this panel.
+    if "/" in title or "\\" in title:
+        title = ident
+    title = title.encode("utf-8")[:_MANAGER_TITLE_BYTES].decode("utf-8", "ignore")
+    return {
+        "id": ident,
+        "title": title.strip() or ident,
+        "archived": "archived" in row["time"],
+        "child": row["isChild"],
+    }
+
+
+def _manager_recent(fetch, url, directory, version, pid, *, hidden, retain=None):
+    """One bounded page; verify service and project around the native read."""
+
+    before = _manager_evidence(fetch, url, directory, version, pid)
+    query = urlencode(
+        (("directory", directory), ("order", "desc"), ("limit", MANAGER_LIMIT)),
+        quote_via=quote,
+    )
+    page = _json(fetch("/api/session?" + query, MAX_PAGE_BYTES))
+    if (
+        type(page) is not dict
+        or type(items := page.get("data")) is not list
+        or len(items) > MANAGER_LIMIT
+        or type(cursor := page.get("cursor")) is not dict
+        or ("next" not in cursor and not (not items and cursor == {}))
+    ):
+        _refuse()
+    _cursor(cursor.get("previous"))
+    following = _cursor(cursor.get("next"))
+    rows, seen = [], set()
+    for raw in items:
+        row = _scoped_row(raw, directory, hidden=hidden)
+        projected = _manager_row(raw, row, before)
+        if (ident := row["id"]) in seen:
+            _refuse()
+        seen.add(ident)
+        if retain is not None:
+            retain(before, raw)
+        rows.append(projected)
+    if _manager_evidence(fetch, url, directory, version, pid) != before:
+        _refuse()
+    return {
+        "sessions": rows,
+        "hasEarlier": following is not None or len(items) == MANAGER_LIMIT,
+    }
+
+
+def _manager_inventory(
+    fetch, url, directory, version, pid, *, hidden, retain, bounded=False
+):
+    """Complete one bounded native cursor walk or expose none of its rows."""
+    project = _manager_evidence(fetch, url, directory, version, pid)
+    rows = []
+
+    def collect(raw, row):
+        if bounded and (
+            raw.get("projectID") != project[0] or raw.get("subpath") != project[3]
+        ):
+            return
+        display = _manager_row(raw, row, project)
+        rows.append((display, raw.get("parentID"), retain(project, raw)))
+
+    _inventory(fetch, directory, hidden=hidden, retain=collect, bounded=bounded)
+    if _manager_evidence(fetch, url, directory, version, pid) != project:
+        _refuse()
+    seen = {row["id"] for row, _, _ in rows}
+    # A moved parent can be referenced by an in-scope child. Disclose only
+    # identities independently verified in this exact bounded inventory.
+    return project, tuple(
+        ({**row, "parent": parent if parent in seen else None}, choice)
+        for row, parent, choice in rows
+    )
+
+
+def _manager_display(payload, *, hidden):
+    if not isinstance(payload, bytes) or not 0 < len(payload) <= MANAGER_OUTPUT_BYTES:
+        _refuse()
+    value = _json(payload)
+    if (
+        type(value) is not dict
+        or value.keys() != {"sessions", "hasEarlier"}
+        or type(value["hasEarlier"]) is not bool
+        or type(rows := value["sessions"]) is not list
+        or len(rows) > MANAGER_LIMIT
+        or (len(rows) == MANAGER_LIMIT and not value["hasEarlier"])
+    ):
+        _refuse()
+    seen = set()
+    for row in rows:
+        if (
+            type(row) is not dict
+            or row.keys() != {"id", "title", "archived", "child"}
+            or not _id(ident := row["id"])
+            or ident in seen
+            or type(title := row["title"]) is not str
+            or not 0 < len(title.encode("utf-8")) <= _MANAGER_TITLE_BYTES
+            or not title.isprintable()
+            or "/" in title
+            or "\\" in title
+            or any(secret in title or secret in ident for secret in hidden)
+            or type(row["archived"]) is not bool
+            or type(row["child"]) is not bool
+        ):
+            _refuse()
+        seen.add(ident)
+    return value
+
+
+def _worker(url, directory, selected=None, *evidence):
     # Hard whole-operation budget, including trickled HTTP headers and pipe I/O.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
@@ -269,21 +437,34 @@ def _worker(url, directory, selected=None):
         return _request(port, authorization, path, budget)
 
     hidden = (password, token)
-    rows = (
-        _inventory(fetch, directory, hidden=hidden)
-        if selected is None
-        else [_selected_row(fetch, directory, selected, hidden=hidden)]
-    )
+    if selected == _MANAGER_RECENT:
+        version, pid = evidence
+        if re.fullmatch(r"[1-9][0-9]{0,9}", pid) is None or int(pid) > 2**31 - 1:
+            _refuse()
+        rows = _manager_recent(fetch, url, directory, version, int(pid), hidden=hidden)
+        limit = MANAGER_OUTPUT_BYTES
+    elif evidence:
+        _refuse()
+    else:
+        rows = (
+            _inventory(fetch, directory, hidden=hidden)
+            if selected is None
+            else [_selected_row(fetch, directory, selected, hidden=hidden)]
+        )
+        limit = MAX_OUTPUT_BYTES
     output = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(output) > MAX_OUTPUT_BYTES:
+    if len(output) > limit:
         _refuse()
     sys.stdout.buffer.write(output)
     sys.stdout.buffer.flush()
 
 
-def _read_bridge(command):
+def _read_bridge(command, *, deadline=None, limit=MAX_OUTPUT_BYTES):
     """Cap output while reading, then require clean EOF and process success."""
-    deadline = time.monotonic() + HOST_TIMEOUT
+    cap = time.monotonic() + HOST_TIMEOUT
+    deadline = cap if deadline is None else min(cap, deadline)
+    if deadline <= time.monotonic():
+        _refuse()
     process = subprocess.Popen(
         command,
         env=command.environment,
@@ -298,13 +479,11 @@ def _read_bridge(command):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
                     _refuse()
-                chunk = os.read(
-                    stream.fileno(), min(65536, MAX_OUTPUT_BYTES + 1 - len(payload))
-                )
+                chunk = os.read(stream.fileno(), min(65536, limit + 1 - len(payload)))
                 if not chunk:
                     break
                 payload.extend(chunk)
-                if len(payload) > MAX_OUTPUT_BYTES:
+                if len(payload) > limit:
                     _refuse()
         if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
             _refuse()
@@ -386,6 +565,59 @@ def _project_rows(box, data, connection, selected=None):
 
 def catalog(box, data, connection):
     return _project_rows(box, data, connection)
+
+
+def original_catalog(owner, identity, *, deadline, current):
+    """Manager-only catalog via the already approved original workspace owner."""
+    box = owner.owner.box
+    connection = owner._connection
+    try:
+        if (
+            not current()
+            or owner._identity is not identity
+            or owner.owner.connection is not connection
+            or connection["workspace"] != identity.workspace_id
+            or connection["url"] != identity.endpoint
+            or owner.data["id"] != identity.workspace_id
+        ):
+            _refuse()
+        box.workspace_service.validate_endpoint(connection)
+        password = connection["password"]
+        data = owner.pinned_data()
+        if data["container"] != identity.container_id:
+            _refuse()
+        command = box.workspace_service.client_command(
+            box,
+            data,
+            connection,
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                Path(__file__).read_text(encoding="utf-8"),
+                connection["url"],
+                _directory(box.container_project(data)),
+                _MANAGER_RECENT,
+                identity.version,
+                str(identity.native_pid),
+            ],
+        )
+        if command.environment != {**owner._engine_env, "OPENCODE_PASSWORD": password}:
+            _refuse()
+        if not current():
+            _refuse()
+        raw = _read_bridge(command, deadline=deadline, limit=MANAGER_OUTPUT_BYTES)
+        encoded = base64.b64encode(("opencode:" + password).encode("ascii")).decode(
+            "ascii"
+        )
+        result = _manager_display(raw, hidden=(password, encoded))
+        if not current():
+            _refuse()
+        return result
+    except Exception:  # no raw engine, auth, or native diagnostics
+        _refuse()
 
 
 def selection(box, data, connection, ident):

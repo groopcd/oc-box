@@ -868,6 +868,7 @@ class VaultFilesystemTests(VaultFixture):
 
     def test_symlink_or_insecure_private_directory_is_not_used(self):
         self.path.parent.mkdir(mode=0o755)
+        self.path.parent.chmod(0o755)
         with self.assertRaisesRegex(vault.VaultError, "0700"):
             with vault.locked(self.path):
                 pass

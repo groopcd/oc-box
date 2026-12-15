@@ -65,7 +65,7 @@ from smoke_session_sync_v2 import (
     seed,
     workspace_service,
 )
-from oc_box import runtime_safeguard
+from oc_box import host_archive_service, runtime_safeguard
 
 
 class SubagentProvider(BackgroundProvider):
@@ -986,12 +986,29 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
         def host_command(_data, *arguments):
             return compat.command(release, binary, arguments)
 
+        direct_replacements = []
+        real_direct_archive = host_archive_service.archive_session_direct
+
+        def spy_direct_archive(*args, **kwargs):
+            result = real_direct_archive(*args, **kwargs)
+            aid = args[3] if len(args) > 3 else kwargs.get("archive_id")
+            rep = kwargs.get("replace", args[5] if len(args) > 5 else False)
+            direct_replacements.append((aid, bool(rep)))
+            return result
+
+        spy_direct_archive.__module__ = host_archive_service.__name__
+
         stop_token = history_recovery.workspace_control.capture(path)
         snapshot_source = history_recovery.Source(data["container"], stop_token, ())
         recovery_hint = None
         with (
             patch.dict(os.environ, host_env, clear=True),
             patch.object(box, "host_command", side_effect=host_command),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                new=spy_direct_archive,
+            ),
             box.workspace_lock(path),
             history_recovery.budget(150),
             history_recovery.commands(path, snapshot_source),
@@ -1118,25 +1135,27 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 and set(state["synced"]) == expected_ids,
                 "Reader sync lost native child or independent-session progress.",
             )
+            standalone_replaced = [
+                "api",
+                "get",
+                "/api/session?parentID=" + previous_archive["info"]["id"] + "&limit=1",
+                "--standalone",
+            ] in local.host_calls and [
+                "session",
+                "delete",
+                previous_archive["info"]["id"],
+                "--standalone",
+            ] in local.host_calls
+            direct_replaced = (
+                previous_archive["info"]["id"],
+                True,
+            ) in direct_replacements and any(
+                call[:2] == ["serve", "--stdio"] for call in local.host_calls
+            )
             require(
-                [
-                    "api",
-                    "get",
-                    "/api/session?parentID="
-                    + previous_archive["info"]["id"]
-                    + "&limit=1",
-                    "--standalone",
-                ]
-                in local.host_calls
-                and [
-                    "session",
-                    "delete",
-                    previous_archive["info"]["id"],
-                    "--standalone",
-                ]
-                in local.host_calls
+                (standalone_replaced or direct_replaced)
                 and state["synced"][independent] != previous_digest,
-                "Native standalone archive inventory/replacement was not exercised.",
+                "Native standalone or direct archive inventory/replacement was not exercised.",
             )
             no_execution()
             for ident, exported in exports.items():

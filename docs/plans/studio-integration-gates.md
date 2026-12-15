@@ -5,6 +5,10 @@ design questions. The remaining gates concern who can authorize a browser
 request, what must have stopped before the launcher releases a workspace,
 and what data the host is allowed to remove.
 
+The [stock runtime contract plan](studio-stock-contracts.md) separates
+single-attachment terminal continuity from native retirement and records
+the outstanding native mutation and archive guarantees.
+
 ## One-use Studio: bind the existing gateway, do not add a new login
 
 The native pairing cookie authenticates a browser to OpenCode. It does not
@@ -77,11 +81,14 @@ after native pairing. It keeps both guest bearers in document memory,
 uses fixed catalog, selection, transcript and Send requests, and
 discards the bearers on page exit. An intercepted Chromium fixture
 checks the actual front end, including a confirmed queue reply and a
-same-conversation refresh. Its HTTP replies are synthetic. The gateway
-still has to join these routes, proof of native authentication, and
-exact retirement on the same accepted socket. In particular, verify
-that a browser's reuse of a native HTTP connection does not bypass
-first-party routing at that gateway.
+same-conversation refresh. Its HTTP replies are synthetic. The separate
+[private guest composition](web-studio-managed-gateway.md#private-studio-fixture-profile)
+joins the routes, native-cookie proof and exact retirement on the same
+accepted socket in the local Chromium/OpenCode fixture, including a lost
+Send receipt. This does not open production routes or settle the installed
+and external-host compatibility gates. In particular, verify alternate
+browser connection reuse, owner/stop behavior and idle or backpressured
+retirement on the exact candidate before enabling this profile.
 
 ## Named HTTPS: the stop fence must cover every supported writer
 
@@ -166,6 +173,10 @@ markers, or external backups. Launcher-only uninstall is a separate path
 with its own acceptance.
 
 ## Browser manager and runtime safeguard
+
+See the [functional browser manager plan](studio-browser-manager.md) for the
+future work that connects all seven tabs before enabling named sign-in. It
+does not change what the currently released manager can do.
 
 Provide live Status and Sessions only for the authorized workspace.
 Page-local Settings are not saved host policy. Host-wide Terminals, Logs,

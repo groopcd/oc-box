@@ -39,11 +39,18 @@ def _major(data, version=None):
 
 
 def policy(data, *, version=None):
+    default_mode = (
+        "none"
+        if data.get("standalone") is True
+        else "vault"
+        if _major(data, version) == 2
+        else "env"
+    )
     value = (
         data.get("credentials")
         if "credentials" in data
         else {
-            "mode": "vault" if _major(data, version) == 2 else "env",
+            "mode": default_mode,
             "env": [],
             "vault": [],
         }
@@ -51,7 +58,7 @@ def policy(data, *, version=None):
     if (
         not isinstance(value, dict)
         or set(value) != {"mode", "env", "vault"}
-        or value["mode"] not in ("env", "selected", "vault")
+        or value["mode"] not in ("none", "env", "selected", "vault")
     ):
         raise vault.VaultError(
             "Invalid workspace credential policy; use 'oc-box credentials' on the host."
@@ -66,6 +73,11 @@ def policy(data, *, version=None):
         raise vault.VaultError(
             "Global vault mode cannot contain credential selection lists. Use selected/env mode, "
             "or --clear-credentials when switching to vault mode."
+        )
+    if value["mode"] == "none" and (value["env"] or value["vault"]):
+        raise vault.VaultError(
+            "Isolated (none) credential mode cannot contain credential selection lists. "
+            "Use --clear-credentials when switching to none mode."
         )
     for source in ("env", "vault"):
         for name in value[source]:
@@ -202,6 +214,10 @@ def effective_policy(data, *, version=None):
 
 def forwarded(data, legacy):
     selected = effective_policy(data)
+    if selected["mode"] == "none":
+        return {
+            key: value for key, value in legacy.items() if key in ("COLORTERM", "LANG")
+        }
     if selected["mode"] == "env":
         result = dict(legacy)
     else:

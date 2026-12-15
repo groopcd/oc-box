@@ -45,7 +45,7 @@ if __package__:
         tui_limits,
         workspace_reset,
     )
-    from .tui_backend import plain, TerminalAttachmentError
+    from .tui_backend import DashboardError, plain, TerminalAttachmentError
     from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
         JOURNAL_LIMIT,
@@ -58,7 +58,12 @@ if __package__:
         raw_copy_text,
         sort_entries,
     )
-    from .tui_sessions import FavoriteStore, SessionCatalog
+    from .tui_sessions import (
+        FavoriteStore,
+        SessionCatalog,
+        _directory as _valid_directory,
+        _session_id as _valid_session_id,
+    )
     from .tui_notifications import FailureNotice, failure_notice
     from .tui_terminal import NativeTerminal
     from .tui_clipboard import (
@@ -70,12 +75,14 @@ if __package__:
         SelectableRichLog,
     )
     from .tui_status import (
+        BoxedCollapsible,
         HostResourceCards,
         MonitorPanel,
         PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_line_count,
         pressure_status,
     )
     from .tui_settings import (
@@ -93,7 +100,7 @@ else:
     import tui_clipboard
     import tui_limits
     import workspace_reset
-    from tui_backend import plain, TerminalAttachmentError
+    from tui_backend import DashboardError, plain, TerminalAttachmentError
     from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
         JOURNAL_LIMIT,
@@ -106,7 +113,12 @@ else:
         raw_copy_text,
         sort_entries,
     )
-    from tui_sessions import FavoriteStore, SessionCatalog
+    from tui_sessions import (
+        FavoriteStore,
+        SessionCatalog,
+        _directory as _valid_directory,
+        _session_id as _valid_session_id,
+    )
     from tui_notifications import FailureNotice, failure_notice
     from tui_terminal import NativeTerminal
     from tui_clipboard import (
@@ -118,12 +130,14 @@ else:
         SelectableRichLog,
     )
     from tui_status import (
+        BoxedCollapsible,
         HostResourceCards,
         MonitorPanel,
         PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_line_count,
         pressure_status,
     )
     from tui_settings import (
@@ -158,6 +172,12 @@ class LogRaw(_CurrentLogSelection, SelectableRichLog):
     pass
 
 
+class _StatusDashboard(VerticalScroll):
+    def on_resize(self, _event):
+        if self.app.is_running:
+            self.app._sync_status_layout()
+
+
 LIMIT_STEPS = {
     f"limit-{resource}-{action}": (resource, direction)
     for resource in ("cpu", "memory")
@@ -166,6 +186,10 @@ LIMIT_STEPS = {
 SAVED_LIMITS_UNAVAILABLE = (
     "A verified in-place limit change is unavailable for this workspace."
 )
+_TERMINAL_IDLE_INFO = (
+    "Explicit connection only. A connection may create a native session shell "
+    "and take interactive control. Ctrl-] detaches; the shell remains running."
+)
 
 
 def _matches_workspace_generation(review, item):
@@ -173,6 +197,274 @@ def _matches_workspace_generation(review, item):
         item.get(key) == getattr(review, key)
         for key in ("workspace_id", "project", "container_id", "started_at", "state")
     )
+
+
+def _session_age(updated_ms, *, now_s=None):
+    if type(updated_ms) not in (int, float) or not (0 <= updated_ms <= 2**53 - 1):
+        return "—"
+    now = time.time() if now_s is None else now_s
+    if type(now) not in (int, float) or not (0 <= now <= 2**53 - 1):
+        return "—"
+    delta = max(0, int(now - (updated_ms / 1000.0)))
+    if delta < 60:
+        return "now"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    return f"{delta // 86400}d"
+
+
+def _valid_terminal_session_id(value):
+    return _valid_session_id(value) and len(value) <= 203
+
+
+class TerminalSessionPicker(ModalScreen):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    AUTO_FOCUS = "#terminal-session-filter"
+    CSS = """
+    TerminalSessionPicker { align: center middle; }
+    TerminalSessionPicker > Vertical { width: 96; max-width: 95%; height: 80%; max-height: 36;
+      padding: 1 2; border: round $primary; background: $surface; }
+    #terminal-picker-title { height: auto; text-style: bold; margin-bottom: 1; }
+    #terminal-session-filter { margin-bottom: 1; }
+    #terminal-picker-progress { height: 1; margin-bottom: 1; }
+    #terminal-picker-spinner { width: 4; height: 1; }
+    #terminal-picker-status { width: 1fr; height: 1; color: $text-muted; }
+    #terminal-session-table { height: 1fr; margin-bottom: 1; }
+    #terminal-picker-actions { height: 3; align-horizontal: right; }
+    """
+
+    def __init__(
+        self, workspace, workspace_label, *, initial_session=None, on_cancel=None
+    ):
+        super().__init__()
+        self.workspace = workspace
+        self.workspace_label = plain(workspace_label or workspace)
+        self._initial_session = (
+            initial_session if _valid_terminal_session_id(initial_session) else None
+        )
+        self._on_cancel = on_cancel
+        self._all_sessions = []
+        self._visible = []
+        self._cancelled = False
+        self._mounted = False
+        self._pending_sessions = None
+        self._pending_error = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(
+                f"Choose workspace session ({self.workspace_label})",
+                id="terminal-picker-title",
+                markup=False,
+            )
+            yield ClipboardInput(
+                placeholder="Filter by title or session ID",
+                id="terminal-session-filter",
+            )
+            with Horizontal(id="terminal-picker-progress"):
+                yield LoadingIndicator(id="terminal-picker-spinner")
+                yield Static(
+                    "Loading live workspace sessions…",
+                    id="terminal-picker-status",
+                    markup=False,
+                )
+            yield SelectableDataTable(
+                id="terminal-session-table", cursor_type="row", zebra_stripes=True
+            )
+            with Horizontal(id="terminal-picker-actions"):
+                yield Button("Cancel", id="terminal-picker-cancel")
+                yield Button(
+                    "Select…",
+                    id="terminal-picker-select",
+                    variant="primary",
+                    disabled=True,
+                )
+
+    def on_mount(self):
+        table = self.query_one("#terminal-session-table", DataTable)
+        table.add_columns("Session", "Title", "Kind", "Updated")
+        self._mounted = True
+        if self._pending_error is not None:
+            message, self._pending_error = self._pending_error, None
+            self.set_error(message)
+        elif self._pending_sessions is not None:
+            sessions, self._pending_sessions = self._pending_sessions, None
+            self.set_sessions(sessions)
+
+    def on_unmount(self):
+        self._mounted = False
+        self._notify_cancel()
+
+    def _notify_cancel(self):
+        if not self._cancelled:
+            self._cancelled = True
+            if callable(self._on_cancel):
+                self._on_cancel()
+
+    def _can_dismiss(self):
+        return not self._cancelled and self.is_attached and self.app.screen is self
+
+    def action_cancel(self):
+        if not self._can_dismiss():
+            return
+        self._notify_cancel()
+        self.dismiss(None)
+
+    def _render_rows(self, *, select_id=None):
+        if not self._mounted or not self.is_attached:
+            return
+        query = self.query_one("#terminal-session-filter", Input).value.casefold()
+        self._visible = [
+            session
+            for session in self._all_sessions
+            if query in (session["title"] + " " + session["id"]).casefold()
+        ]
+        table = self.query_one("#terminal-session-table", DataTable)
+        table.clear(columns=False)
+        selected_index = 0
+        for index, session in enumerate(self._visible):
+            table.add_row(
+                text(session["id"]),
+                text(session["title"]),
+                text(session["kind"]),
+                text(session["updated_label"]),
+                key=session["id"],
+            )
+            if select_id is not None and session["id"] == select_id:
+                selected_index = index
+        select_button = self.query_one("#terminal-picker-select", Button)
+        select_button.disabled = not bool(self._visible)
+        if self._visible:
+            table.move_cursor(row=selected_index, column=0, animate=False)
+
+    def _sort_updated(self, session):
+        if not isinstance(session, dict):
+            return 0
+        timing = session.get("time")
+        if not isinstance(timing, dict):
+            return 0
+        updated = timing.get("updated", 0)
+        if type(updated) in (int, float) and 0 <= updated <= 2**53 - 1:
+            return updated
+        return 0
+
+    def set_sessions(self, sessions):
+        if self._cancelled:
+            return
+        if not self._mounted:
+            self._pending_sessions = list(sessions)
+            self._pending_error = None
+            return
+        if not self.is_attached:
+            return
+        self.query_one("#terminal-picker-spinner", LoadingIndicator).display = False
+        ordered = sorted(
+            (s for s in sessions if isinstance(s, dict)),
+            key=self._sort_updated,
+            reverse=True,
+        )
+        now_s = time.time()
+        self._all_sessions = []
+        seen = set()
+        for session in ordered:
+            raw_id = session.get("id")
+            if not _valid_terminal_session_id(raw_id) or raw_id in seen:
+                continue
+            seen.add(raw_id)
+            timing = (
+                session.get("time") if isinstance(session.get("time"), dict) else {}
+            )
+            kind = (
+                "archived"
+                if timing.get("archived") is not None
+                else "child"
+                if session.get("parentID")
+                else "root"
+            )
+            self._all_sessions.append(
+                {
+                    "id": raw_id,
+                    "title": plain(str(session.get("title") or "Untitled")),
+                    "kind": kind,
+                    "updated_label": _session_age(timing.get("updated"), now_s=now_s),
+                }
+            )
+        self._render_rows(select_id=self._initial_session)
+        status = self.query_one("#terminal-picker-status", Static)
+        filter_value = self.query_one("#terminal-session-filter", Input).value
+        if self._all_sessions:
+            status.update(
+                f"{len(self._all_sessions)} live session(s) · lease released after load · Esc to cancel"
+            )
+            if self._visible and not filter_value:
+                self.query_one("#terminal-session-table", DataTable).focus()
+        else:
+            status.update("No live sessions found in this workspace.")
+            self.query_one("#terminal-picker-cancel", Button).focus()
+
+    def set_error(self, message):
+        if self._cancelled:
+            return
+        if not self._mounted:
+            self._pending_error = str(message)
+            self._pending_sessions = None
+            return
+        if not self.is_attached:
+            return
+        self.query_one("#terminal-picker-spinner", LoadingIndicator).display = False
+        self._all_sessions = []
+        self._visible = []
+        self.query_one("#terminal-session-table", DataTable).clear(columns=False)
+        self.query_one("#terminal-picker-select", Button).disabled = True
+        self.query_one("#terminal-picker-status", Static).update(plain(message))
+        self.query_one("#terminal-picker-cancel", Button).focus()
+
+    def _select_session_id(self, chosen):
+        if not self._can_dismiss() or not _valid_terminal_session_id(chosen):
+            return
+        if not any(item["id"] == chosen for item in self._visible):
+            return
+        self._notify_cancel()
+        self.dismiss(chosen)
+
+    def _select_current(self):
+        if not self._can_dismiss():
+            return
+        table = self.query_one("#terminal-session-table", DataTable)
+        index = table.cursor_row
+        if not (0 <= index < len(self._visible)):
+            return
+        self._select_session_id(self._visible[index]["id"])
+
+    def on_input_changed(self, event):
+        if event.input.id == "terminal-session-filter":
+            event.stop()
+            self._render_rows()
+
+    def on_input_submitted(self, event):
+        if event.input.id == "terminal-session-filter":
+            event.stop()
+            if self._visible and self.is_attached:
+                self.query_one("#terminal-session-table", DataTable).focus()
+
+    def on_data_table_row_selected(self, event):
+        if event.data_table.id == "terminal-session-table":
+            event.stop()
+            row_key = getattr(event.row_key, "value", None)
+            if isinstance(row_key, str):
+                self._select_session_id(row_key)
+            else:
+                self._select_current()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "terminal-picker-cancel":
+            event.stop()
+            self.action_cancel()
+        elif event.button.id == "terminal-picker-select":
+            event.stop()
+            self._select_current()
 
 
 class Confirm(ModalScreen):
@@ -389,12 +681,18 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     #content, #content > ContentSwitcher, TabPane { height: 1fr; min-height: 0; }
     #content > Tabs { display: none; }
     #status-dashboard { padding: 0; }
-    #system-report { margin-bottom: 1; }
+    #system-report { margin-bottom: 0; padding: 0; }
     #overview-body { height: auto; }
+    #overview-details { height: auto; }
+    #overview-details.-stacked { layout: vertical; }
+    #overview-details.-side-by-side { layout: horizontal; }
+    #overview-details.-side-by-side > #workspace-pressure { margin-right: 1; }
+    #overview-details.-stacked > #workspace-pressure { margin-right: 0; }
+    BoxedCollapsible.-scroll-body > Contents { height: 1fr; overflow-y: auto; }
     .card { border: round $primary 25%; background: $surface; padding: 0 1; }
     .card-title { height: 1; color: $primary; text-style: bold; }
     .card-caption { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
-    #workspace-card { width: 1fr; height: 17; margin-right: 1; }
+    #workspace-card { width: 1fr; height: 16; margin-right: 1; }
     #workspace-card-header { height: 1; }
     #workspace-card-header .card-title { width: 1fr; text-wrap: nowrap;
       text-overflow: ellipsis; }
@@ -402,32 +700,33 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
       border: none; padding: 0 1; color: $primary; }
     #show-fleet-pressure.-style-default:focus, #show-fleet-pressure.-style-default:hover {
       background: $primary 22%; }
-    #workspace-inspector { width: 40%; height: auto; padding: 0;
+    #workspace-inspector { width: 48; height: auto; padding: 0;
       border: none; background: $surface; }
-    #workspace-inspector > CollapsibleTitle { display: none; }
+    #workspace-inspector > CollapsibleTitle { display: none; padding: 0 1; color: $primary; }
     #workspace-inspector > Contents { padding: 0; }
     #workspace-source-context { height: auto; color: $text-muted; padding: 0 1; }
-    #workspace-details, #workspace-pressure { padding: 0; border: none; margin: 0; }
+    #workspace-pressure-report { padding: 0; }
+    #status-summary { height: auto; padding: 0; }
     #workspace-limit-card { height: auto; layers: readings adjusters; }
-    #workspace-limit-card > #full-diagnostics { layer: readings; }
+    #workspace-limit-card > #full-diagnostics { layer: readings; padding: 0; }
     #workspace-limit-card > .limit-step-row { layer: adjusters; dock: right;
-      width: 7; height: 1; margin-right: 3; background: $surface; }
+      width: 7; height: 1; margin-right: 2; background: $surface; }
     #limit-cpu-controls { offset: 0 3; }
     #limit-memory-controls { offset: 0 6; }
     #workspace-limit-card .limit-step-row Button { width: 3; min-width: 0;
       height: 1; padding: 0; border: none; }
     #workspace-limit-card .limit-step-row Button:focus,
     #workspace-limit-card .limit-step-row Button:hover { background: $primary 30%; }
-    #workspace-limit-actions { height: 3; padding: 0 1; }
+    #workspace-limit-actions { height: 3; padding: 0; }
     #workspace-limit-actions Button { width: auto; min-width: 10; padding: 0; margin-right: 1; }
     #workspace-limit-actions #fix-pressure { min-width: 7; margin-right: 0; }
     #apply-live-limits.-style-default:disabled, #fix-apply.-style-default:disabled,
     #fix-pressure.-style-default:disabled {
       border: round $primary 35% !important;
       background: $surface !important; color: $text-muted; }
-    #activity-card { height: 8; margin-top: 1; }
-    #overview-activity { height: 4; text-wrap: nowrap; text-overflow: ellipsis; }
-    #status-summary, #settings-info, #terminal-info { height: auto; padding: 1; }
+    #activity-card { height: auto; margin-top: 0; }
+    #overview-activity { height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+    #settings-info, #terminal-info { height: auto; padding: 1; }
     MonitorPanel { height: auto; width: 1fr; padding: 0 1;
       text-wrap: nowrap; text-overflow: clip; }
     #full-diagnostics .monitor--border { color: $warning; }
@@ -484,10 +783,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     Screen.compact #log-view-tools { min-height: 4; }
     Screen.compact.settings-view ToastRack { margin-bottom: 5; }
     Screen.compact #overview-body { layout: vertical; }
-    Screen.compact #workspace-card { width: 1fr; height: 11; margin-right: 0; }
+    Screen.compact #workspace-card { width: 1fr; margin-right: 0; }
     Screen.compact #workspace-inspector { width: 1fr; }
     Screen.compact #workspace-inspector > CollapsibleTitle { display: block; }
-    Screen.compact #activity-card { display: none; }
     """
     BINDINGS = [
         Binding("f1", "clipboard_help", "Clipboard help", priority=True),
@@ -591,8 +889,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._session_favorites = set()
         self._favorites_busy = False
         self._picker_options = None
-        self._activity_revision = -1
+        self._activity_revision = (-1, 0)
+        self._activity_rows = 4
+        self._workspace_col_widths = None
+        self._status_layout_key = None
         self._compact_layout = None
+        self._wide_panel_collapsed = None
         self._catalog_generation = 0
         self.cpu_history = []
         self.ram_history = []
@@ -606,7 +908,14 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._pending_cancel = None
         self._pending_connection = None
         self._pending_generation = None
+        self._terminal_picker_lock = threading.Lock()
+        self._terminal_picker_generation = 0
+        self._terminal_picker_cancel = None
+        self._terminal_picker_connection = None
         self._session_source = ""
+        self._session_scope_explicit = False
+        self._session_scope_auto_workspace = False
+        self._session_scope_last = DEFAULT_SETTINGS["session_scope"]
         self._poll_timer = None
         self._monitoring_settings = {
             key: DEFAULT_SETTINGS[key] for key in ("auto_refresh", "interval")
@@ -659,7 +968,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 yield Static("No workspace selected.", id="nav-context", markup=False)
             with TabbedContent(id="content", initial="status"):
                 with TabPane("Status", id="status"):
-                    with VerticalScroll(id="status-dashboard"):
+                    with _StatusDashboard(id="status-dashboard"):
                         yield HostResourceCards("system", id="system-report")
                         with Horizontal(id="overview-body"):
                             with Vertical(id="workspace-card", classes="card"):
@@ -717,27 +1026,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 )
                                                 button.active_effect_duration = 0
                                                 yield button
-                                with Collapsible(
-                                    title="Resource pressure", id="workspace-pressure"
-                                ):
-                                    yield PressureDetails(
-                                        id="workspace-pressure-report"
-                                    )
                                 yield Static(
                                     "Native sessions: not connected.",
                                     id="workspace-source-context",
                                     markup=False,
                                 )
-                                with Collapsible(
-                                    title="Workspace details and mounts",
-                                    collapsed=not DEFAULT_SETTINGS["details"],
-                                    id="workspace-details",
-                                ):
-                                    yield Static(
-                                        "Select a workspace",
-                                        id="status-summary",
-                                        markup=False,
-                                    )
                                 with Horizontal(id="workspace-limit-actions"):
                                     yield Button(
                                         "Scan sizes", id="scan-storage", disabled=True
@@ -757,6 +1050,23 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                         disabled=True,
                                         tooltip="Review fixes for a warning or critical pressure reading.",
                                     )
+                        with Horizontal(id="overview-details", classes="-side-by-side"):
+                            with BoxedCollapsible(
+                                title="Resource pressure",
+                                collapsed=False,
+                                id="workspace-pressure",
+                            ):
+                                yield PressureDetails(id="workspace-pressure-report")
+                            with BoxedCollapsible(
+                                title="Workspace details and mounts",
+                                collapsed=not DEFAULT_SETTINGS["details"],
+                                id="workspace-details",
+                            ):
+                                yield Static(
+                                    "Select a workspace",
+                                    id="status-summary",
+                                    markup=False,
+                                )
                         with Vertical(id="activity-card", classes="card"):
                             yield Static("RETAINED ACTIVITY", classes="card-title")
                             yield Static(
@@ -806,7 +1116,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         id="session-table", cursor_type="row", zebra_stripes=True
                     )
                     yield Static(
-                        "Not connected. Host connect may start the native host OpenCode service. "
+                        "Not connected. Host connect reuses an existing host service or starts an ephemeral local server closed on disconnect. "
                         "Workspace connect only attaches to an existing owner.",
                         id="session-details",
                         markup=False,
@@ -824,8 +1134,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         )
                 with TabPane("Terminals", id="terminals"):
                     yield Static(
-                        "Explicit connection only. A connection may create a native session shell "
-                        "and take interactive control. Ctrl-] detaches; the shell remains running.",
+                        _TERMINAL_IDLE_INFO,
                         id="terminal-info",
                         markup=False,
                     )
@@ -836,12 +1145,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                             disabled=self.read_only,
                         )
                         yield Button(
-                            "Connect selected source…",
+                            "Choose session…",
                             id="terminal-selected",
                             disabled=self.read_only,
                         )
-                        yield Button("Detach", id="terminal-disconnect")
+                        yield Button("Detach", id="terminal-disconnect", disabled=True)
                     self._terminal_widget = NativeTerminal(id="native-terminal")
+                    self._terminal_widget.display = False
                     yield self._terminal_widget
                 with TabPane("Logs", id="logs"):
                     with Horizontal(classes="toolbar", id="log-filter-tools"):
@@ -1032,10 +1342,14 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_text(
             "#view-title", "Status / Overview" if tab == "status" else labels[tab]
         )
-        if tab == "settings":
+        if tab == "status":
+            self._sync_status_layout()
+        elif tab == "settings":
             panel = self.query_one(SettingsPanel)
             if not panel.dirty:
                 panel.load_values(self._settings_snapshot())
+        elif tab == "sessions":
+            self._sync_session_scope_default()
         elif tab == "logs":
             self._render_logs()
 
@@ -1049,11 +1363,267 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
     def _responsive_layout(self, width, height):
         compact = width < 118 or height < 32
-        if compact == self._compact_layout:
+        if compact != self._compact_layout:
+            previous = self._compact_layout
+            self._compact_layout = compact
+            self.query_one("#body").screen.set_class(compact, "compact")
+            self.query_one("#workspace-inspector", Collapsible).collapsed = compact
+            pressure = self.query_one("#workspace-pressure", Collapsible)
+            details = self.query_one("#workspace-details", Collapsible)
+            if compact:
+                if previous is False:
+                    self._wide_panel_collapsed = (pressure.collapsed, details.collapsed)
+                pressure.collapsed = True
+                details.collapsed = True
+            elif previous is True:
+                p_col, d_col = self._wide_panel_collapsed or (False, False)
+                self._wide_panel_collapsed = None
+                pressure.collapsed = p_col
+                details.collapsed = d_col
+            panel = self.query_one(SettingsPanel)
+            if not panel.dirty:
+                panel.load_values(self._settings_snapshot())
+        self._sync_status_layout()
+
+    def _handle_collapsible_toggle(self, event):
+        if event.collapsible.id in {
+            "workspace-inspector",
+            "workspace-pressure",
+            "workspace-details",
+        }:
+            self._sync_status_layout()
+
+    def on_collapsible_expanded(self, event):
+        self._handle_collapsible_toggle(event)
+
+    def on_collapsible_collapsed(self, event):
+        self._handle_collapsible_toggle(event)
+
+    def _wrapped_lines(self, value, width):
+        width = max(1, width)
+        if not value:
+            return 1
+        try:
+            return max(1, len(Text(value).wrap(self.console, width)))
+        except Exception:
+            return max(
+                1,
+                sum(
+                    max(1, (len(line) + width - 1) // width)
+                    for line in value.splitlines() or [""]
+                ),
+            )
+
+    def _sync_workspace_columns(self, table_width):
+        table = self.query_one("#workspaces", DataTable)
+        columns = table.ordered_columns
+        if len(columns) != 6:
             return
-        self._compact_layout = compact
-        self.query_one("#body").screen.set_class(compact, "compact")
-        self.query_one("#workspace-inspector", Collapsible).collapsed = compact
+        usable = table_width - 2 * table.cell_padding * len(columns)
+        widths = [14, 7, 8, 6, 8, 9]
+        trim_floors = ((0, 9), (5, 6), (4, 6), (2, 7), (1, 6), (3, 5))
+        extra_caps = (0, 1, 0, 1, 2, 1)
+        deficit = sum(widths) - usable
+        if deficit > 0:
+            for index, floor in trim_floors:
+                if deficit <= 0:
+                    break
+                cut = min(deficit, widths[index] - floor)
+                widths[index] -= cut
+                deficit -= cut
+        extra = max(0, usable - sum(widths))
+        for index, cap in enumerate(extra_caps):
+            if not extra or not cap:
+                continue
+            grant = min(extra, cap)
+            widths[index] += grant
+            extra -= grant
+        widths[0] += extra
+        target = tuple(widths)
+        if target == self._workspace_col_widths:
+            return
+        self._workspace_col_widths = target
+        for column, width in zip(columns, target):
+            column.width = width
+        table._clear_caches()
+        table._update_dimensions(())
+        table.refresh()
+
+    def _sync_status_layout(self):
+        if (
+            not self.is_running
+            or not self.is_mounted
+            or not self.query("#status-dashboard")
+            or not self.query("#content")
+            or self.query_one("#content", TabbedContent).active != "status"
+        ):
+            return
+        compact = bool(self._compact_layout)
+        dashboard = self.query_one("#status-dashboard")
+        if dashboard.size.width <= 0 or dashboard.size.height <= 0:
+            return
+        base_w = dashboard.size.width
+        viewport_h = dashboard.size.height
+
+        system = self.query_one("#system-report", MonitorPanel)
+        if system.content_size.width > 0 and system.render().plain:
+            system_h = len(system.render().plain.splitlines())
+        else:
+            system_h = 6 if base_w >= 104 else 5
+
+        item = self._workspace()
+        ws_count = len(self.report["workspaces"])
+        inspector = self.query_one("#workspace-inspector", Collapsible)
+        pressure = self.query_one("#workspace-pressure", Collapsible)
+        details = self.query_one("#workspace-details", Collapsible)
+        details_row = self.query_one("#overview-details")
+        workspace_card = self.query_one("#workspace-card")
+        activity_card = self.query_one("#activity-card")
+
+        p_open = not pressure.collapsed
+        d_open = not details.collapsed
+        summary_text = self._text_snapshots.get("#status-summary", "Select a workspace")
+        source_text = self._text_snapshots.get(
+            "#workspace-source-context", "Native sessions: not connected."
+        )
+
+        if not compact:
+            inspector_w = min(58, max(36, round(base_w * 0.42)))
+            inspector_w = min(inspector_w, max(36, base_w - 65))
+            diag_h = 12 if item else 3
+            source_h = self._wrapped_lines(source_text, max(1, inspector_w - 2))
+            overview_h = diag_h + source_h + 3
+            half_w = max(1, (base_w - 1) // 2)
+            avail_details = max(0, viewport_h - system_h - overview_h - 5)
+
+            if not p_open and not d_open:
+                side_by_side = True
+                p_h = d_h = None
+                details_h = 2
+            elif p_open and not d_open:
+                side_by_side = False
+                p_nat = pressure_line_count(item, max(1, base_w - 4)) + 2
+                p_cap = max(14, avail_details - 2)
+                p_h = p_cap if p_nat > p_cap else None
+                d_h = None
+                details_h = (p_h or p_nat) + 2
+            elif d_open and not p_open:
+                side_by_side = False
+                d_nat = self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                d_cap = max(14, avail_details - 2)
+                p_h = None
+                d_h = d_cap if d_nat > d_cap else None
+                details_h = 2 + (d_h or d_nat)
+            else:
+                p_nat_half = pressure_line_count(item, max(1, half_w - 4)) + 2
+                d_nat_half = self._wrapped_lines(summary_text, max(1, half_w - 4)) + 2
+                if p_nat_half >= 6:
+                    side_by_side = True
+                    cap = max(14, avail_details)
+                    target = min(max(p_nat_half, d_nat_half), cap)
+                    p_h = d_h = target
+                    details_h = target
+                else:
+                    side_by_side = False
+                    p_nat = pressure_line_count(item, max(1, base_w - 4)) + 2
+                    d_nat = self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                    d_cap = max(14, avail_details - p_nat)
+                    p_h = None
+                    d_h = d_cap if d_nat > d_cap else None
+                    details_h = p_nat + (d_h or d_nat)
+
+            remaining = viewport_h - system_h - overview_h - details_h
+            activity_visible = True
+            activity_h = max(5, remaining)
+            activity_rows = max(1, activity_h - 4)
+            ws_h = overview_h
+            will_scroll = system_h + overview_h + details_h + activity_h > viewport_h
+            content_w = max(1, base_w - (2 if will_scroll else 0))
+            card_w = max(1, content_w - inspector_w - 1)
+            ws_visible_rows = max(1, ws_h - 5)
+            table_w = max(1, card_w - 4 - (2 if ws_count > ws_visible_rows else 0))
+            inspector_width_style = inspector_w
+        else:
+            side_by_side = not p_open and not d_open and base_w >= 82
+            p_h = d_h = None
+            diag_h = 12 if item else 3
+            source_h = self._wrapped_lines(source_text, max(1, base_w - 2))
+            inspector_h = 1 if inspector.collapsed else (1 + diag_h + source_h + 3)
+            if not p_open and not d_open:
+                details_h = 2 if side_by_side else 4
+            else:
+                p_nat = (
+                    pressure_line_count(item, max(1, base_w - 4)) + 2 if p_open else 2
+                )
+                d_nat = (
+                    self._wrapped_lines(summary_text, max(1, base_w - 4)) + 2
+                    if d_open
+                    else 2
+                )
+                details_h = p_nat + d_nat
+            ws_natural = 5 + max(1, ws_count)
+            avail = viewport_h - system_h - inspector_h - details_h
+            if not p_open and not d_open and inspector.collapsed:
+                if avail >= 11:
+                    activity_visible = True
+                    ws_h = min(max(6, ws_natural), avail - 5)
+                    activity_h = max(5, avail - ws_h)
+                    activity_rows = max(1, activity_h - 4)
+                else:
+                    activity_visible = False
+                    ws_h = max(6, avail)
+                    activity_h = 5
+                    activity_rows = 1
+            else:
+                ws_h = min(max(6, ws_natural), 11)
+                if avail - ws_h >= 5:
+                    activity_visible = True
+                    activity_h = max(5, avail - ws_h)
+                    activity_rows = max(1, activity_h - 4)
+                else:
+                    activity_visible = False
+                    ws_h = max(ws_h, avail)
+                    activity_h = 5
+                    activity_rows = 1
+            will_scroll = (
+                system_h
+                + ws_h
+                + inspector_h
+                + details_h
+                + (activity_h if activity_visible else 0)
+                > viewport_h
+            )
+            content_w = max(1, base_w - (2 if will_scroll else 0))
+            ws_visible_rows = max(1, ws_h - 5)
+            table_w = max(1, content_w - 4 - (2 if ws_count > ws_visible_rows else 0))
+            inspector_width_style = "1fr"
+
+        layout_key = (
+            compact,
+            inspector_width_style,
+            ws_h,
+            side_by_side,
+            p_h,
+            d_h,
+            activity_visible,
+            activity_h,
+            table_w,
+        )
+        if layout_key != self._status_layout_key:
+            self._status_layout_key = layout_key
+            inspector.styles.width = inspector_width_style
+            workspace_card.styles.height = ws_h
+            details_row.set_class(side_by_side, "-side-by-side")
+            details_row.set_class(not side_by_side, "-stacked")
+            for box, height in ((pressure, p_h), (details, d_h)):
+                box.styles.height = "auto" if height is None else height
+                box.set_class(height is not None, "-scroll-body")
+            activity_card.display = activity_visible
+            activity_card.styles.height = activity_h
+            self._sync_workspace_columns(table_w)
+        if activity_rows != self._activity_rows:
+            self._activity_rows = activity_rows
+            self._render_overview_activity()
 
     def _sync_workspace_picker(self):
         choices = tuple(
@@ -1093,9 +1663,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 if self.catalog.origin == "workspace"
                 else " · process-local checks"
             )
+        previous_source = self._text_snapshots.get("#workspace-source-context")
         self._update_text("#workspace-source-context", source)
         self._update_text("#host-summary", self._host_heading())
         self._render_monitoring_state()
+        if source != previous_source:
+            self._sync_status_layout()
 
     def _host_heading(self):
         mode = " READ ONLY" if self.read_only else " DEMO" if self.demo else ""
@@ -1402,12 +1975,26 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._monitoring_settings.update(
             auto_refresh=values["auto_refresh"], interval=values["interval"]
         )
-        self.query_one("#workspace-details", Collapsible).collapsed = not values[
-            "details"
-        ]
+        details_box = self.query_one("#workspace-details", Collapsible)
+        previously_expanded = not details_box.collapsed
+        details_box.collapsed = not values["details"]
+        if (
+            self._wide_panel_collapsed is not None
+            and values["details"] != previously_expanded
+        ):
+            self._wide_panel_collapsed = (
+                self._wide_panel_collapsed[0],
+                not values["details"],
+            )
         if values["details"]:
             self.query_one("#workspace-inspector", Collapsible).collapsed = False
-        self.query_one("#session-scope", Select).value = values["session_scope"]
+        self._sync_status_layout()
+        scope_select = self.query_one("#session-scope", Select)
+        if values["session_scope"] != scope_select.value:
+            self._session_scope_explicit = True
+            self._session_scope_auto_workspace = False
+            self._session_scope_last = values["session_scope"]
+        scope_select.value = values["session_scope"]
         self.query_one("#session-search", Input).value = values["session_filter"]
         self.query_one("#log-follow", Switch).value = values["log_follow"]
         self.query_one("#log-source", Select).value = values["log_source"]
@@ -1534,11 +2121,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
         if self.selected not in {w["workspace_id"] for w in workspaces}:
             selected = workspaces[0]["workspace_id"] if workspaces else None
-            if selected != self.selected:
+            changed = selected != self.selected
+            self.selected = selected
+            if changed:
                 self._workspace_selection_revision += 1
                 self._update_text("#workspace-limits-result", "")
                 self._session_source_changed()
-            self.selected = selected
         self._sync_workspace_picker()
         pressure_counts = Counter()
         workspace_rows = []
@@ -1816,8 +2404,42 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             None,
         )
 
+    def _sync_session_scope_default(self):
+        if not self.is_mounted or self._session_scope_explicit or self._session_busy:
+            return
+        select = self.query_one("#session-scope", Select)
+        if (
+            select.value in ("global", "project", "workspace")
+            and select.value != self._session_scope_last
+        ):
+            self._session_scope_explicit = True
+            self._session_scope_auto_workspace = False
+            self._session_scope_last = select.value
+            return
+        item = self._workspace()
+        standalone = bool(item and item.get("standalone") is True)
+        if standalone:
+            if self.catalog and self.catalog.origin == "host":
+                return
+            target = "workspace"
+            auto = True
+        elif self._session_scope_auto_workspace:
+            if self.catalog and self.catalog.origin == "workspace":
+                return
+            target = DEFAULT_SETTINGS["session_scope"]
+            auto = False
+        else:
+            return
+        self._session_scope_auto_workspace = auto
+        if select.value != target:
+            with select.prevent(Select.Changed):
+                select.value = target
+            self._session_scope_last = target
+            self._render_sessions()
+
     def _render_workspace(self):
         self._render_management()
+        self._sync_session_scope_default()
         item = self._workspace()
         self._render_scan_button("#scan-storage", available=item is not None)
         self._render_context()
@@ -1835,6 +2457,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 "#settings-info",
                 "Select a registered workspace to inspect its resource settings.",
             )
+            self._sync_status_layout()
             return
         size = status_report.byte_size
         metrics, storage = item.get("metrics") or {}, item.get("storage") or {}
@@ -1891,6 +2514,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             "A CPU quota is not CPU affinity; a memory ceiling does not reserve RAM.\n"
             "No enforced workspace disk quota is configured by oc-box.",
         )
+        self._sync_status_layout()
 
     def on_data_table_row_selected(self, event):
         if not self.is_running or not event.data_table.is_attached:
@@ -1989,6 +2613,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         elif event.select.id in {"log-source", "log-level"}:
             self._render_logs()
         elif event.select.id == "session-scope":
+            if (
+                event.value in ("global", "project", "workspace")
+                and event.value != self._session_scope_last
+            ):
+                self._session_scope_explicit = True
+                self._session_scope_auto_workspace = False
+                self._session_scope_last = event.value
             self._session_source_changed()
             self._render_sessions()
 
@@ -2060,9 +2691,17 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ):
             self._copy_all_logs()
         elif action in ("terminal-owner", "terminal-selected"):
-            self._confirm_terminal(action == "terminal-selected")
+            if (
+                event.button.is_attached
+                and event.button.screen is self.screen
+                and not self._clipboard_private()
+                and not isinstance(self.screen, ModalScreen)
+                and self.query_one("#content", TabbedContent).active == "terminals"
+            ):
+                event.stop()
+                self._confirm_terminal(action == "terminal-selected")
         elif action == "terminal-disconnect":
-            self.query_one(NativeTerminal).disconnect()
+            self._detach_terminal()
 
     def _render_scan_button(self, selector, *, available):
         button = self.query_one(selector, Button)
@@ -2544,7 +3183,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if changed:
             self._log_revision += 1
         self._render_logs()
-        if reset_private or self._activity_revision != self._log_revision:
+        if reset_private or self._activity_revision != (
+            self._log_revision,
+            max(1, self._activity_rows),
+        ):
             if reset_private:
                 self._clear_log_selection(self.query_one("#overview-activity", Static))
             self._render_overview_activity()
@@ -2597,7 +3239,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         output = self.query_one("#overview-activity", Static)
         if output.text_selection is not None:
             return
-        entries = self.logs.search("", source="oc-box")[-4:]
+        limit = max(1, self._activity_rows)
+        entries = self.logs.search("", source="oc-box")[-limit:]
         rows = [
             f"{entry.timestamp[11:19] if len(entry.timestamp) >= 19 else entry.timestamp}  {entry.message}"
             for entry in entries
@@ -2605,7 +3248,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_text(
             "#overview-activity", "\n".join(rows) or "No retained oc-box activity."
         )
-        self._activity_revision = self._log_revision
+        self._activity_revision = (self._log_revision, limit)
 
     def _log_scope(self):
         source = self.query_one("#log-source", Select).value
@@ -3118,6 +3761,14 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def _session_source_changed(self):
         self._catalog_generation += 1
         self._cancel_pending_connection(reason="Source selection changed")
+        if isinstance(self.screen, TerminalSessionPicker):
+            if self.screen.workspace != self.selected:
+                self._cancel_terminal_picker()
+                self.screen.set_error(
+                    "Workspace selection changed; close and reopen Choose session… for the selected workspace."
+                )
+        else:
+            self._cancel_terminal_picker()
 
     def _cancel_pending_connection(self, *, reason=None):
         with self._pending_lock:
@@ -3462,31 +4113,210 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         finally:
             self._operation_lock.release()
 
-    def _confirm_terminal(self, selected):
-        if self.read_only or not self.selected or self.demo:
+    def _cancel_terminal_picker(self):
+        with self._terminal_picker_lock:
+            self._terminal_picker_generation += 1
+            cancel, self._terminal_picker_cancel = self._terminal_picker_cancel, None
+            connection, self._terminal_picker_connection = (
+                self._terminal_picker_connection,
+                None,
+            )
+        if cancel is not None:
+            cancel.set()
+        if connection is not None:
+            connection.close()
+
+    def _push_terminal_confirm(self, workspace, target):
+        if target is not None and not _valid_terminal_session_id(target):
             return
-        workspace, target = self.selected, None
-        if selected:
-            session = self._session()
-            if (
-                not session
-                or not self.catalog
-                or self.catalog.origin != "workspace"
-                or self.catalog.store != workspace
-            ):
-                self._message(
-                    "Select a source session from this live workspace first; host copies are not terminal targets."
-                )
-                return
-            target = session["id"]
         self.push_screen(
             Confirm(
                 f"Attach to {'session ' + target if target else 'the owner-published session'} "
                 f"of workspace {workspace}? This can create a persistent shell and take control. "
                 "No credentials are refreshed. Ctrl-] detaches without closing the shell."
             ),
-            lambda ok: self.open_terminal(workspace, target) if ok else None,
+            lambda ok: (
+                self.open_terminal(workspace, target)
+                if ok
+                and not self.read_only
+                and not self.demo
+                and not self._clipboard_private()
+                and self.selected == workspace
+                else None
+            ),
         )
+
+    def _confirm_terminal(self, selected):
+        if (
+            self.read_only
+            or not self.selected
+            or self.demo
+            or self._clipboard_private()
+            or isinstance(self.screen, ModalScreen)
+        ):
+            return
+        workspace = self.selected
+        if not selected:
+            self._push_terminal_confirm(workspace, None)
+            return
+        self._open_terminal_session_picker(workspace)
+
+    def _open_terminal_session_picker(self, workspace):
+        self._cancel_terminal_picker()
+        cancel = threading.Event()
+        with self._terminal_picker_lock:
+            generation = self._terminal_picker_generation
+            self._terminal_picker_cancel = cancel
+        item = self._workspace()
+        workspace_label = workspace
+        if isinstance(item, dict) and item.get("workspace_id") == workspace:
+            project = item.get("project")
+            if isinstance(project, str) and project:
+                workspace_label = Path(project).name or project
+        initial_session = None
+        if (
+            self.catalog
+            and self.catalog.origin == "workspace"
+            and self.catalog.store == workspace
+        ):
+            highlighted = self._session()
+            if highlighted:
+                initial_session = highlighted.get("id")
+
+        def _on_picked(session_id):
+            self._cancel_terminal_picker()
+            if (
+                not session_id
+                or self.read_only
+                or self.demo
+                or self._clipboard_private()
+            ):
+                return
+            if self.selected != workspace:
+                self._message(
+                    "Workspace selection changed; terminal attachment cancelled."
+                )
+                return
+            if not _valid_terminal_session_id(session_id):
+                return
+            self._push_terminal_confirm(workspace, session_id)
+
+        picker = TerminalSessionPicker(
+            workspace,
+            workspace_label,
+            initial_session=initial_session,
+            on_cancel=self._cancel_terminal_picker,
+        )
+        self.push_screen(picker, _on_picked)
+        self._load_terminal_picker_sessions(workspace, picker, generation, cancel)
+
+    @work(thread=True, group="terminal-picker", exit_on_error=False)
+    def _load_terminal_picker_sessions(self, workspace, picker, generation, cancel):
+        connection = None
+        worker = get_current_worker()
+
+        def cancelled():
+            with self._terminal_picker_lock:
+                current_gen = self._terminal_picker_generation
+            return (
+                cancel.is_set()
+                or generation != current_gen
+                or not self.is_running
+                or worker.is_cancelled
+            )
+
+        sessions = None
+        error_message = None
+        try:
+            if cancelled():
+                return
+            if not isinstance(workspace, str) or not workspace:
+                raise DashboardError("No live workspace is selected.")
+            _, data = self.backend.selected(workspace)
+            box_obj = getattr(self.backend, "box", None)
+            directory = (
+                box_obj.container_project(data)
+                if box_obj is not None
+                and callable(getattr(box_obj, "container_project", None))
+                else data.get("project")
+            )
+            if not _valid_directory(directory):
+                raise DashboardError(
+                    "Workspace project directory could not be verified; no workspace was started."
+                )
+            if cancelled():
+                return
+            connection = self.backend.session_connection(workspace)
+            if connection.origin != "workspace" or connection.store != workspace:
+                raise DashboardError(
+                    "Live workspace sessions unavailable; no workspace was started."
+                )
+            with self._terminal_picker_lock:
+                if (
+                    cancel.is_set()
+                    or generation != self._terminal_picker_generation
+                    or not self.is_running
+                    or worker.is_cancelled
+                ):
+                    return
+                self._terminal_picker_connection = connection
+            catalog = SessionCatalog(
+                connection.request,
+                connection.origin,
+                connection.store,
+                ownership=connection.ownership,
+            )
+            loaded = catalog.list(directory=directory, cancelled=cancelled)
+            if cancelled():
+                return
+            sessions = [
+                s for s in loaded if s.get("location", {}).get("directory") == directory
+            ]
+        except Exception as exc:
+            if not cancelled():
+                if isinstance(exc, DashboardError):
+                    error_message = str(exc)
+                else:
+                    error_message = "Live workspace sessions unavailable; ensure this OpenCode V2 workspace is running."
+        finally:
+            with self._terminal_picker_lock:
+                if self._terminal_picker_connection is connection:
+                    self._terminal_picker_connection = None
+            if connection is not None:
+                connection.close()
+        if not cancelled() and self.is_running:
+            try:
+                self.call_from_thread(
+                    self._apply_terminal_picker_result,
+                    picker,
+                    generation,
+                    cancel,
+                    sessions,
+                    error_message,
+                )
+            except RuntimeError:
+                pass
+
+    def _apply_terminal_picker_result(
+        self, picker, generation, cancel, sessions, error_message
+    ):
+        with self._terminal_picker_lock:
+            current_gen = self._terminal_picker_generation
+        if (
+            cancel.is_set()
+            or generation != current_gen
+            or picker._cancelled
+            or not self.is_running
+            or not self.is_mounted
+            or not picker.is_attached
+            or self.screen is not picker
+            or self._clipboard_private()
+        ):
+            return
+        if error_message is not None:
+            picker.set_error(error_message)
+        elif sessions is not None:
+            picker.set_sessions(sessions)
 
     @work(thread=True, group="terminal-connect", exit_on_error=False)
     def open_terminal(self, workspace, target):
@@ -3517,12 +4347,50 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         terminal = self.query_one(NativeTerminal)
         terminal.disconnect()
         self._terminal_target = (workspace, handle.session_id)
-        terminal.connect(handle.command, handle.environment, on_close=handle.close)
+        try:
+            terminal.connect(handle.command, handle.environment, on_close=handle.close)
+        except Exception:
+            if terminal.state != "connected":
+                terminal.display = False
+                self.query_one("#terminal-disconnect", Button).disabled = True
+                if terminal.state == "disconnected":
+                    self._terminal_target = None
+            raise
+        terminal.display = True
+        self.query_one("#terminal-disconnect", Button).disabled = False
         self.query_one("#terminal-info", Static).update(
             f"Workspace {workspace} · actual session {handle.session_id} · Ctrl-] detaches"
         )
         self.action_tab("terminals")
         terminal.focus()
+
+    def _detach_terminal(self):
+        terminal = self.query_one(NativeTerminal)
+        was_open = terminal.state == "connected" or terminal.display
+        terminal.disconnect()
+        terminal.blur()
+        terminal.display = False
+        self.query_one("#terminal-disconnect", Button).disabled = True
+        if was_open:
+            self._finish_terminal_detach(terminal.state, terminal.reason)
+
+    def _finish_terminal_detach(self, state, reason):
+        self.query_one("#terminal-owner", Button).focus()
+        if state == "failed":
+            detail = plain(reason) or "Native terminal client closed unexpectedly."
+            if self._terminal_target:
+                workspace, session = self._terminal_target
+                self.query_one("#terminal-info", Static).update(
+                    f"Workspace {workspace} · actual session {session} · failed\n"
+                    f"{detail} · Ctrl-] detaches the client, not the native shell."
+                )
+            self._message(detail)
+        else:
+            self._terminal_target = None
+            self.query_one("#terminal-info", Static).update(_TERMINAL_IDLE_INFO)
+            self._message(
+                "Terminal client detached; the native shell is retained. Ctrl+L searches logs."
+            )
 
     def on_unmount(self):
         workflow = getattr(self, "_embedded_operation", None)
@@ -3536,23 +4404,45 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._filter_timers.clear()
         self._catalog_generation += 1
         self._cancel_pending_connection()
+        self._cancel_terminal_picker()
         if self._terminal_widget:
             self._terminal_widget.transport.disconnect()
         if self._session_connection:
             self._session_connection.close()
 
     def on_native_terminal_detached(self, event):
-        self.query_one("#terminal-owner", Button).focus()
-        self._message(
-            "Terminal client detached; the native shell is retained. Ctrl+L searches logs."
-        )
+        terminal = self.query_one(NativeTerminal)
+        if terminal.state == "connected":
+            return
+        terminal.display = False
+        self.query_one("#terminal-disconnect", Button).disabled = True
+        self._finish_terminal_detach(terminal.state, terminal.reason)
 
     def on_native_terminal_state_changed(self, event):
-        if self._terminal_target:
+        terminal = self.query_one(NativeTerminal)
+        connected = terminal.state == "connected"
+        self.query_one("#terminal-disconnect", Button).disabled = not connected
+        terminal.display = connected
+        if (
+            not connected
+            and terminal.is_attached
+            and terminal in terminal.screen.selections
+        ):
+            terminal.screen.clear_selection()
+        if self._terminal_target and (event.state, event.reason) == (
+            terminal.state,
+            terminal.reason,
+        ):
             workspace, session = self._terminal_target
+            reason = plain(event.reason)
+            detail = (
+                f"{reason} · Ctrl-] detaches the client, not the native shell."
+                if reason
+                else "Ctrl-] detaches the client, not the native shell."
+            )
             self.query_one("#terminal-info", Static).update(
                 f"Workspace {workspace} · actual session {session} · {plain(event.state)}\n"
-                f"{plain(event.reason)} · Ctrl-] detaches the client, not the native shell."
+                f"{detail}"
             )
 
     def check_action(self, action, parameters):

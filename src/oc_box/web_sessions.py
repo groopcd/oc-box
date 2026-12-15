@@ -382,7 +382,8 @@ def _workspace_manager(name, *, named_studio=False):
   <section class="workspace-manager-card"><h3 class="workspace-eyebrow">Workspace</h3>
     <p class="workspace-manager-value"><bdi>{name}</bdi></p><small>Current private service</small></section>
   <section class="workspace-manager-card"><h3 class="workspace-eyebrow">{catalog_name}</h3>
-    <p class="workspace-manager-value" id="workspace-manager-tab-count">Unknown</p><small>{catalog_note}</small></section>
+    <p class="workspace-manager-value" id="workspace-manager-tab-count">Unknown</p><small>{catalog_note}</small>
+    <p id="workspace-manager-follow-status" role="status"{" hidden" if named_studio else ""}></p></section>
   <section class="workspace-manager-card"><h3 class="workspace-eyebrow">Browser selection</h3>
     <p class="workspace-manager-value" id="workspace-manager-selection" dir="auto">None</p><small>Not evidence of TUI focus</small></section>
 </div>
@@ -407,8 +408,8 @@ def _workspace_manager(name, *, named_studio=False):
     settings = _manager_panel(
         "settings",
         "Settings",
-        "Display preferences stay on this page and reset on reload. Host and native configuration do not change.",
-        """<div class="workspace-manager-grid">
+        "Display and refresh preferences stay on this page and reset on reload. Host and native configuration do not change.",
+        f"""<div class="workspace-manager-grid">
   <section class="workspace-manager-card"><h3>Display</h3><div class="workspace-manager-fields">
     <div class="workspace-manager-field"><label for="workspace-manager-density">Density</label>
       <select id="workspace-manager-density">
@@ -416,8 +417,19 @@ def _workspace_manager(name, *, named_studio=False):
     </select></div>
     <label class="workspace-manager-check"><input type="checkbox" id="workspace-manager-expand-details"> Expand workspace details</label>
   </div></section>
+  <section class="workspace-manager-card"{" hidden" if named_studio else ""}>
+    <h3>Status refresh</h3>
+    <div class="workspace-manager-fields">
+      <label class="workspace-manager-check"><input type="checkbox" id="workspace-manager-follow">
+        Follow TUI membership</label>
+      <div class="workspace-manager-field"><label for="workspace-manager-refresh-seconds">Interval (seconds)</label>
+        <input type="number" id="workspace-manager-refresh-seconds" min="1" max="60" step="1" value="5"
+          autocomplete="off"></div>
+    </div>
+    <p>Only checks TUI membership while Status is visible. Does not read history, host metrics or logs.</p>
+  </section>
   <section class="workspace-manager-card"><h3>Host settings</h3>
-    <p>Host settings, resource controls and automatic monitoring are not available in this browser.</p>
+    <p>Host settings and resource controls are not available in this browser.</p>
   </section>
 </div>
 <div class="workspace-manager-toolbar">
@@ -452,11 +464,15 @@ def _workspace_manager(name, *, named_studio=False):
     <label class="workspace-manager-check" id="workspace-manager-archive-filter" hidden>
       <input type="checkbox" id="workspace-manager-include-archives" checked> Include archived
     </label>
+    <label class="workspace-manager-check"{" hidden" if named_studio else ""}>
+      <input type="checkbox" id="workspace-manager-favorites-only"> Favorites only (this page)
+    </label>
     <span class="workspace-tag" id="workspace-manager-session-count" role="status"></span>
   </div>
   <div class="workspace-manager-table-scroll workspace-manager-session-table" id="workspace-manager-session-table" hidden>
     <table class="workspace-manager-table" aria-label="Workspace session results">
-      <thead><tr><th scope="col">Session</th><th scope="col">Source</th><th scope="col">TUI membership</th></tr></thead>
+      <thead><tr><th scope="col">Session</th><th scope="col">Source</th><th scope="col">TUI membership</th>
+        {"" if named_studio else '<th scope="col">Favorite</th>'}</tr></thead>
       <tbody id="workspace-manager-session-rows"></tbody>
     </table>
   </div>

@@ -1,3 +1,4 @@
+import base64
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -5,9 +6,11 @@ import os
 import socket
 from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import web_manager_native_pair as native_pair
 from oc_box import web_studio_send as studio
 
 ID = "ses_studio_send"
@@ -392,6 +395,402 @@ class StudioSendTests(unittest.TestCase):
             ):
                 self.assertIs(self.execute(grant), studio.SendResult.UNCONFIRMED)
                 self.assertEqual(grant.cleanup_confirmed, stop != "cleanup")
+
+
+class NativeTurnProofTests(unittest.TestCase):
+    def test_exact_default_reference_uses_each_native_shape(self):
+        model = {"id": "reviewed", "providerID": "selected"}
+        root = {**model, "variant": "default"}
+        self.assertTrue(studio._default_model_ref(root, model, require_variant=True))
+        self.assertFalse(studio._default_model_ref(model, model, require_variant=True))
+        self.assertTrue(studio._default_model_ref(root, model))
+        self.assertTrue(studio._default_model_ref(model, model))
+        prompt = {"modelID": "reviewed", "providerID": "selected"}
+        self.assertTrue(studio._default_model_ref(prompt, model, id_key="modelID"))
+        self.assertTrue(
+            studio._default_model_ref(
+                {**prompt, "variant": "default"}, model, id_key="modelID"
+            )
+        )
+        for invalid in (
+            {**model, "variant": None},
+            {**model, "variant": "high"},
+            {**root, "id": "other"},
+            {**root, "providerID": "wrong"},
+            {**root, "name": "Reviewed"},
+        ):
+            with self.subTest(reference=invalid):
+                self.assertFalse(studio._default_model_ref(invalid, model))
+        self.assertFalse(
+            studio._default_model_ref(
+                {**prompt, "variant": "high"}, model, id_key="modelID"
+            )
+        )
+
+    @staticmethod
+    def message_cursor(row, direction, order="asc"):
+        data = f'{{"id":"{row["id"]}","order":"{order}","direction":"{direction}"}}'
+        return (
+            base64.urlsafe_b64encode(data.encode("ascii")).decode("ascii").rstrip("=")
+        )
+
+    def message_page(self, rows):
+        cursor = (
+            {
+                "previous": self.message_cursor(rows[0], "previous"),
+                "next": self.message_cursor(rows[-1], "next"),
+            }
+            if rows
+            else {}
+        )
+        return json.dumps({"data": rows, "cursor": cursor}).encode("ascii")
+
+    def test_complete_ordered_prefix_and_tail_span_three_native_pages(self):
+        route = ROUTE + "/message"
+        turn = SimpleNamespace(profile=SimpleNamespace(detail=ROUTE.encode("ascii")))
+        # IDs run in reverse lexical order: the native stored sequence wins.
+        prior = [
+            {"id": f"msg_{index:03}", "type": "user"} for index in range(131, 0, -1)
+        ]
+        added = [
+            {"id": "msg_input", "type": "user"},
+            {"id": "msg_reply", "type": "assistant"},
+            {"id": "msg_idle", "type": "idle"},
+        ]
+
+        def walk(rows):
+            replies = {
+                f"{route}?limit=65&order=asc": self.message_page(rows[:65]),
+                f"{route}?limit=65&cursor={self.message_cursor(rows[64], 'next')}": self.message_page(
+                    rows[65:130]
+                ),
+                f"{route}?limit=63&cursor={self.message_cursor(rows[129], 'next')}": self.message_page(
+                    rows[130:]
+                ),
+            }
+            requests = []
+
+            def fetch(path, limit, *, raw):
+                self.assertIs(raw, True)
+                requests.append(path)
+                return replies[path]
+
+            result = native_pair.OriginalPairTransport._native_turn_rows(turn, fetch)
+            self.assertEqual(requests, list(replies))
+            return result
+
+        baseline = walk(prior)
+        self.assertEqual(baseline, prior)
+        digest = studio._proof_digest(baseline)
+        self.assertEqual(
+            studio._new_turn_rows(walk(prior + added), len(prior), digest), added
+        )
+        largest = prior + [
+            {"id": f"msg_tail_{index}", "type": "user"}
+            for index in range(studio._TURN_ROWS - len(prior))
+        ]
+        self.assertEqual(walk(largest), largest)
+        changed = [{**prior[0], "text": "changed"}, *prior[1:], *added]
+        with self.assertRaises(studio.SendError):
+            studio._new_turn_rows(walk(changed), len(prior), digest)
+
+    def test_empty_continuation_requires_the_same_anchor_not_a_missing_cursor_target(
+        self,
+    ):
+        route = ROUTE + "/message"
+        rows = [{"id": f"msg_row_{index}", "type": "user"} for index in range(65)]
+        replies = {
+            f"{route}?limit=65&order=asc": self.message_page(rows),
+            f"{route}?limit=65&cursor={self.message_cursor(rows[-1], 'next')}": self.message_page(
+                []
+            ),
+            f"{route}/{rows[-1]['id']}": json.dumps({"data": rows[-1]}).encode("ascii"),
+        }
+
+        def fetch(path, limit):
+            return replies[path]
+
+        self.assertEqual(studio._durable_turn_rows(route, fetch), rows)
+        replies[f"{route}/{rows[-1]['id']}"] = b'{"data":null}'
+        with self.assertRaises(studio.SendError):
+            studio._durable_turn_rows(route, fetch)
+        short = {f"{route}?limit=65&order=asc": self.message_page(rows[:-1])}
+        self.assertEqual(
+            studio._durable_turn_rows(route, lambda path, limit: short[path]), rows[:-1]
+        )
+        self.assertEqual(
+            studio._durable_turn_rows(route, lambda path, limit: self.message_page([])),
+            [],
+        )
+
+    def test_wrong_boundary_duplicate_and_row_overflow_refuse(self):
+        route = ROUTE + "/message"
+        rows = [{"id": f"msg_row_{index}", "type": "user"} for index in range(193)]
+        initial = self.message_page(rows[:65])
+        continuation = self.message_page(rows[65:130])
+        wrong_order = json.loads(initial)
+        wrong_order["cursor"]["next"] = self.message_cursor(rows[64], "next", "desc")
+        for pages in (
+            (json.dumps(wrong_order).encode("ascii"),),
+            (initial, self.message_page([rows[0]])),
+            (initial, continuation, self.message_page(rows[130:])),
+            (self.message_page([{"id": "msg_moved", "type": "location-switched"}]),),
+        ):
+            with self.subTest(count=len(pages)), self.assertRaises(studio.SendError):
+                remaining = iter(pages)
+                studio._durable_turn_rows(route, lambda path, limit: next(remaining))
+
+    def test_message_pages_share_one_raw_byte_budget(self):
+        route = ROUTE + "/message"
+        rows = [{"id": f"msg_row_{index}", "type": "user"} for index in range(66)]
+        first, next_page = self.message_page(rows[:65]), self.message_page(rows[65:])
+        limit = len(first) + len(next_page) - 1
+        replies = iter((first, next_page))
+        limits = []
+
+        def fetch(path, remaining):
+            limits.append(remaining)
+            return next(replies)
+
+        with (
+            patch.object(studio, "_TURN_BYTES", limit),
+            self.assertRaises(studio.SendError),
+        ):
+            studio._durable_turn_rows(route, fetch)
+        self.assertEqual(limits, [limit, len(next_page) - 1])
+
+    def test_unchanged_last_idle_cannot_hide_a_older_row_mutation(self):
+        user = {"id": "msg_prior", "type": "user", "text": "Stored prior text"}
+        idle = {"id": "msg_prior_idle", "type": "idle", "outcome": "succeeded"}
+        prior = [user, idle]
+        digest = studio._proof_digest(prior)
+        new = [
+            {"id": "msg_input", "type": "user"},
+            {"id": "msg_reply", "type": "assistant"},
+            {"id": "msg_idle", "type": "idle"},
+        ]
+        self.assertEqual(studio._new_turn_rows(prior + new, len(prior), digest), new)
+        for altered in ([{**user, "text": "Changed"}, idle], [idle, user], [idle]):
+            with self.subTest(altered=altered), self.assertRaises(studio.SendError):
+                studio._new_turn_rows(altered + new, len(prior), digest)
+
+    def test_only_the_stock_empty_page_needs_cursor_normalization(self):
+        self.assertEqual(
+            studio._turn_message_page({"data": [], "cursor": {}}),
+            {"data": [], "cursor": {"next": None, "previous": None}},
+        )
+        malformed = {"data": [{"id": "msg_existing"}], "cursor": {}}
+        self.assertIs(studio._turn_message_page(malformed), malformed)
+
+    def test_chat_ack_returns_only_the_checked_native_identity(self):
+        data = {
+            "id": "msg_native_assigned",
+            "sessionID": ID,
+            "type": "user",
+            "delivery": "queue",
+            "time": {"created": 4},
+            "payload": {"text": TEXT},
+        }
+        self.assertEqual(studio._acknowledged({"data": data}, ID, TEXT), data["id"])
+        with self.assertRaises(studio.SendError):
+            studio._acknowledged({"data": data}, "ses_foreign", TEXT)
+
+    def event(self, seq, kind, **data):
+        return {
+            "id": f"evt_{seq}",
+            "created": seq,
+            "type": "session." + kind,
+            "durable": {"aggregateID": ID, "seq": seq, "version": 1},
+            "data": {"sessionID": ID, **data},
+        }
+
+    def log(self, *events, high=8):
+        marker = {"type": "log.synced", "aggregateID": ID, "seq": high}
+        body = b"".join(
+            b"data: " + json.dumps(row).encode("ascii") + b"\n\n"
+            for row in (*events, marker)
+        )
+        return (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + f"{len(body):x}\r\n".encode("ascii")
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+
+    def test_exact_finite_marker_and_replay_boundaries(self):
+        self.assertEqual(
+            studio._turn_log(self.log(), ORIGIN, ID, studio._LOG_PROBE), (8, [])
+        )
+        record = self.event(8, "execution.succeeded")
+        self.assertEqual(
+            studio._turn_log(self.log(record), ORIGIN, ID, 7), (8, [record])
+        )
+        # Stock 2.4.1 runs Bus with persist=false: log.synced carries the
+        # advancing watermark with no persisted event rows.
+        self.assertEqual(studio._turn_log(self.log(high=8), ORIGIN, ID, 7), (8, []))
+        self.assertEqual(studio._turn_log(self.log(high=8), ORIGIN, ID, 8), (8, []))
+        for raw, after in (
+            (self.log(record), studio._LOG_PROBE),
+            (self.log(record), 6),  # An omitted event is not a complete replay.
+            (self.log(record, high=9), 7),
+            (self.log(high=6), 7),  # Regressing watermark must refuse.
+            (self.log() + b"x", studio._LOG_PROBE),
+            (self.log()[:-2], studio._LOG_PROBE),
+            (self.log().replace(ID.encode("ascii"), b"ses_foreign"), studio._LOG_PROBE),
+        ):
+            with (
+                self.subTest(after=after, raw=raw),
+                self.assertRaises(studio.SendError),
+            ):
+                studio._turn_log(raw, ORIGIN, ID, after)
+
+    def test_stock_absence_requires_the_scoped_native_error(self):
+        def absent(value):
+            body = json.dumps(value).encode("ascii")
+            wire = (
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            return studio._message_absent(wire, ORIGIN, ID, "msg_proposed")
+
+        positive = {
+            "_tag": "MessageNotFoundError",
+            "sessionID": ID,
+            "messageID": "msg_proposed",
+            "message": "Synthetic missing message.",
+        }
+        self.assertIsNone(absent(positive))
+        for changes in (
+            {"_tag": "SessionNotFoundError"},
+            {"sessionID": "ses_foreign"},
+            {"messageID": "msg_different"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(studio.SendError):
+                absent({**positive, **changes})
+
+    def test_only_the_exact_successful_native_turn_qualifies(self):
+        user, assistant = "msg_native_user", "msg_native_assistant"
+        model = {"id": "approved", "providerID": "native"}
+        digest = studio._text_digest(TEXT)
+        enqueue = self.event(
+            1,
+            "inbox.enqueued",
+            inboxID=user,
+            item={"type": "user", "delivery": "queue", "payload": {"text": TEXT}},
+        )
+        events = [
+            enqueue,
+            self.event(2, "execution.started"),
+            self.event(3, "instructions.updated"),
+            self.event(4, "inbox.delivered", inboxID=user),
+            self.event(5, "step.started", assistantMessageID=assistant, model=model),
+            self.event(
+                6, "text.ended", assistantMessageID=assistant, text="Durable reply"
+            ),
+            self.event(7, "step.ended", assistantMessageID=assistant, finish="stop"),
+            self.event(8, "execution.succeeded"),
+        ]
+        self.assertEqual(
+            studio._settled_turn(events, user, digest, "queue", model),
+            (assistant, "msg_8"),
+        )
+        self.assertIsNone(
+            studio._settled_turn(events[:-1], user, digest, "queue", model)
+        )
+        default = {"id": "approved", "providerID": "native", "variant": "default"}
+        started = self.event(
+            5, "step.started", assistantMessageID=assistant, model=default
+        )
+        self.assertEqual(
+            studio._settled_turn(
+                events[:4] + [started] + events[5:], user, digest, "queue", model
+            ),
+            (assistant, "msg_8"),
+        )
+        for changed in (
+            events[1:],
+            events[:4] + [enqueue] + events[4:],
+            events[:3]
+            + [self.event(4, "inbox.delivered", inboxID="msg_other")]
+            + events[4:],
+            events[:5]
+            + [self.event(6, "text.ended", assistantMessageID="msg_old", text="Other")]
+            + events[6:],
+            events[:4]
+            + [
+                self.event(
+                    5,
+                    "step.started",
+                    assistantMessageID=assistant,
+                    model={**default, "variant": "high"},
+                )
+            ]
+            + events[5:],
+        ):
+            with (
+                self.subTest(last=changed[-1]["type"]),
+                self.assertRaises(studio.SendError),
+            ):
+                studio._settled_turn(changed, user, digest, "queue", model)
+
+    def test_live_attached_preflight_allows_moved_busy_sessions_but_refuses_archived(
+        self,
+    ):
+        session = {
+            "id": ID,
+            "projectID": "other_project",
+            "subpath": None,
+            "location": {"directory": "/tmp/worktree/other"},
+            "parentID": "ses_parent",
+            "revert": {"messageID": "msg_old"},
+            "fork": {"from": "ses_base"},
+            "title": "Moved worktree session",
+            "time": {"created": 1, "updated": 2},
+        }
+        info = {"version": "2.5.1", "urls": [ORIGIN], "pid": 42}
+        loc = {
+            "directory": PROJECT,
+            "project": {
+                "id": "main_proj",
+                "directory": "/worktree/repository",
+                "canonical": "/worktree/repository",
+            },
+        }
+
+        def fake_get(path):
+            if path == "/api/info":
+                return info
+            if path == "/api/location":
+                return loc
+            if path == ROUTE:
+                return {"data": session}
+            if path.startswith(ROUTE + "/message"):
+                return {
+                    "data": [{"id": "msg_moved", "type": "location-switched"}],
+                    "cursor": {"next": None, "previous": None},
+                }
+            if path == "/api/session/active":
+                return {"data": {ID: {"type": "running"}}}
+            if path == ROUTE + "/inbox":
+                return {"data": [{"id": "msg_q1"}]}
+            raise AssertionError(path)
+
+        sc = scope(version="2.5.1")
+        # Non-live reviewed mode still refuses moved/forked/busy sessions
+        with self.assertRaises(
+            (studio.SendError, studio.web_studio_conversation.ConversationError)
+        ):
+            studio._preflight(fake_get, sc, live_attached=False)
+        # Live attached mode permits queueing into moved/worktree/busy sessions
+        self.assertEqual(
+            studio._preflight(fake_get, sc, live_attached=True),
+            ROUTE + "/prompt",
+        )
+        # Archived sessions are still refused even in live attached mode
+        session["time"]["archived"] = 3
+        with self.assertRaises(studio.SendError):
+            studio._preflight(fake_get, sc, live_attached=True)
 
 
 if __name__ == "__main__":

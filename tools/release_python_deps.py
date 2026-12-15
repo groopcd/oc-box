@@ -9,7 +9,7 @@ from pathlib import Path
 
 def requirements(project):
     extras = project["project"].get("optional-dependencies", {})
-    return (
+    raw = (
         "pip",
         "build",
         "twine",
@@ -19,6 +19,7 @@ def requirements(project):
         *extras["vault"],
         *extras.get("tui", ()),
     )
+    return tuple(dict.fromkeys(raw))
 
 
 def main():

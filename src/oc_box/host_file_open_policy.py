@@ -88,12 +88,15 @@ def _trusted_dir(fd, *, owned=False, private=False):
 @contextmanager
 def _directory(path):
     """Pin each existing ancestor without resolving redirects or broken links."""
-    fd = os.open("/", _DIR_FLAGS)
+    ancestor = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIR_FLAGS)
     try:
         _trusted_dir(fd)
-        for name in path.parts[1:]:
+        for index, name in enumerate(parts, 1):
+            flags = _DIR_FLAGS if index == len(parts) else ancestor
             try:
-                child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                child = os.open(name, flags, dir_fd=fd)
             except FileNotFoundError:
                 yield None
                 return

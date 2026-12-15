@@ -47,6 +47,9 @@ _QUIET_HISTORY_SOURCE = contextvars.ContextVar(
     "oc_box_quiet_history_source", default=None
 )
 LIFECYCLE_LOCK = contextvars.ContextVar("oc_box_owner_lifecycle_lock", default=None)
+_LIFECYCLE_ORIGIN = contextvars.ContextVar(
+    "oc_box_owner_lifecycle_origin", default=None
+)
 _NAMED_ONLY = "named-only"
 MAX_CONTROL = 16384
 PROXY = """import os,select,socket,sys
@@ -95,6 +98,42 @@ def socket_path(box, data, *, create=True):
 
 def live_connection():
     return CONNECTION.get(None)
+
+
+@contextlib.contextmanager
+def _hold_lifecycle_scope(path, stream):
+    held = (path, stream)
+    lock_token = LIFECYCLE_LOCK.set(held)
+
+    def original():
+        nonlocal origin_token
+        if LIFECYCLE_LOCK.get() is not held or _LIFECYCLE_ORIGIN.get() is not original:
+            return False
+        # A copied Context can see both values, but cannot reset a token
+        # created in the original Context. No lock or connection is replaced.
+        try:
+            _LIFECYCLE_ORIGIN.reset(origin_token)
+        except (ValueError, RuntimeError):
+            return False
+        origin_token = _LIFECYCLE_ORIGIN.set(original)
+        return True
+
+    restore_origin = _LIFECYCLE_ORIGIN.set(original)
+    try:
+        origin_token = _LIFECYCLE_ORIGIN.set(original)
+        yield
+    finally:
+        # Restoration is independent of the observation token, including an
+        # interruption between its reset and renewal.
+        try:
+            _LIFECYCLE_ORIGIN.reset(restore_origin)
+        finally:
+            LIFECYCLE_LOCK.reset(lock_token)
+
+
+def _original_lifecycle_context():
+    original = _LIFECYCLE_ORIGIN.get()
+    return original is not None and original()
 
 
 class HistorySource:
@@ -726,7 +765,7 @@ _FEATURES_SIDEBAR_ALLOWED = {
     "host_clipboard": frozenset(("active", "active_strict", "skipped", "off")),
     "host_file_open": frozenset(("armed", "active", "skipped", "unavailable", "off")),
     "image_preview": frozenset(("active", "next_owner", "off")),
-    "live_history_sync": frozenset(("active", "skipped", "off")),
+    "live_history_sync": frozenset(("active", "skipped", "off", "standalone")),
     "activity_timeline": frozenset(
         ("armed", "active", "unavailable", "owner_only", "off")
     ),
@@ -961,6 +1000,7 @@ def client_command(
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
     active_engine = getattr(guarded, "engine_env", None)
+    reviewed = getattr(guarded, "owning_engine", None)
     if active_engine is None:
         active_engine = _borrowed_device_engine(data, guarded_container)
     if engine_env is not None and (
@@ -988,7 +1028,7 @@ def client_command(
     # An embedded client has its own local PTY even when the dashboard's
     # Python stdio isn't a TTY (e.g. headless terminal protocol fixtures).
     if force_tty or (interactive and sys.stdin.isatty() and sys.stdout.isatty()):
-        command.append("-t")
+        command.extend(["-t", "--detach-keys="])
     command.extend(
         [
             "--workdir",
@@ -1094,9 +1134,14 @@ def client_command(
                     names[preview.ROOTS] = json.dumps(mounts)
 
                     def preview_host_open(kind, candidate):
-                        sources = preview.host_export_mounts(
-                            box, data, container, **engine_options
-                        )
+                        with (
+                            safeguard.reviewed_engine_scope(reviewed)
+                            if reviewed is not None
+                            else contextlib.nullcontext()
+                        ):
+                            sources = preview.host_export_mounts(
+                                box, data, container, **engine_options
+                            )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
@@ -1277,6 +1322,205 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
 
 _DEFAULT_API = api
 
+_API_POST_STDIN_MAX_BODY = 38 * 1024 * 1024
+
+_API_POST_STDIN_WORKER = r"""import base64, http.client, json, math, os, sys, time
+from urllib.parse import urlparse
+
+os.environ.clear()
+os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+os.umask(0o077)
+
+MAX_STDIN = 38 * 1024 * 1024
+MAX_REPLY = 48 * 1024 * 1024
+
+
+def emit(ok, dispatched, status=0, data=None):
+    out = {"ok": bool(ok), "dispatched": bool(dispatched), "status": int(status)}
+    if isinstance(data, dict):
+        out["data"] = {
+            k: data.get(k)
+            for k in ("id", "sessionID", "type", "delivery")
+            if k in data
+        }
+    sys.stdout.write(json.dumps(out, separators=(",", ":")))
+    sys.stdout.flush()
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if not raw or len(raw) > MAX_STDIN:
+        emit(False, False)
+        return
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        emit(False, False)
+        return
+    if not isinstance(cfg, dict):
+        emit(False, False)
+        return
+    url = cfg.get("url")
+    password = cfg.get("password")
+    path = cfg.get("path")
+    body = cfg.get("body")
+    timeout = cfg.get("timeout", 45.0)
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or not isinstance(path, str)
+        or not path.startswith("/api/")
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in path)
+        or not isinstance(body, dict)
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        emit(False, False)
+        return
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not isinstance(parsed.port, int)
+        or not 1 <= parsed.port <= 65535
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        emit(False, False)
+        return
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        emit(False, False)
+        return
+    auth = "Basic " + base64.b64encode(("opencode:" + password).encode("utf-8")).decode("ascii")
+    deadline = time.monotonic() + min(float(timeout), 60.0)
+    conn = None
+    dispatched = False
+    try:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            emit(False, False)
+            return
+        conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=min(10.0, left))
+        conn.connect()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            emit(False, False)
+            return
+        if conn.sock is not None:
+            conn.sock.settimeout(left)
+        dispatched = True
+        conn.request(
+            "POST",
+            path,
+            body=encoded,
+            headers={
+                "Authorization": auth,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        chunks = []
+        total = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                emit(False, dispatched, resp.status)
+                return
+            if conn.sock is not None:
+                conn.sock.settimeout(min(10.0, left))
+            chunk = resp.read(min(65536, MAX_REPLY + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_REPLY:
+                emit(False, dispatched, resp.status)
+                return
+            chunks.append(chunk)
+        if resp.status != 200:
+            emit(False, dispatched, resp.status)
+            return
+        parsed_reply = json.loads(b"".join(chunks).decode("utf-8"))
+        admitted = parsed_reply.get("data") if isinstance(parsed_reply, dict) else None
+        emit(isinstance(admitted, dict), dispatched, resp.status, admitted)
+    except Exception:
+        emit(False, dispatched)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+main()
+"""
+
+
+def api_post_stdin(box, data, connection, target, value, *, timeout=60):
+    """POST large JSON payloads over private stdin (never argv or container env)."""
+    url = connection.get("url") if isinstance(connection, dict) else None
+    password = connection.get("password") if isinstance(connection, dict) else None
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or not isinstance(target, str)
+        or not target.startswith("/api/")
+        or not isinstance(value, dict)
+    ):
+        return {"ok": False, "dispatched": False, "status": 0}
+    bounded_timeout = min(max(float(timeout), 5.0), 60.0)
+    worker_timeout = max(2.0, bounded_timeout - 2.0)
+    payload = json.dumps(
+        {
+            "url": url,
+            "password": password,
+            "path": target,
+            "body": value,
+            "timeout": worker_timeout,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > _API_POST_STDIN_MAX_BODY:
+        return {"ok": False, "dispatched": False, "status": 0}
+    cmd = history_worker_command(box, data, connection, _API_POST_STDIN_WORKER)
+    try:
+        result = subprocess.run(
+            list(cmd),
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=cmd.environment,
+            timeout=bounded_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "dispatched": True, "status": 0}
+    except OSError:
+        return {"ok": False, "dispatched": False, "status": 0}
+    if result.returncode != 0 or not result.stdout or len(result.stdout) > MAX_CONTROL:
+        return {"ok": False, "dispatched": True, "status": 0}
+    try:
+        parsed = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"ok": False, "dispatched": True, "status": 0}
+    if not isinstance(parsed, dict):
+        return {"ok": False, "dispatched": True, "status": 0}
+    return parsed
+
+
 _EXIT_JOB_CANCEL_WORKER = r"""import base64, http.client, json, math, os, re, socket, sys, time
 from urllib.parse import quote, urlparse
 
@@ -1288,13 +1532,19 @@ MAX_STDIN = 16384
 MAX_JOBS_BODY = 4 * 1024 * 1024
 MAX_CANCEL_BODY = 65536
 MAX_JOBS = 128
+MAX_SESSIONS = 128
 ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,252}")
 
 
-def emit(supported, cancelled):
+def emit(supported, cancelled, interrupted=0):
     sys.stdout.write(
         json.dumps(
-            {"supported": bool(supported), "cancelled": int(cancelled)},
+            {
+                "supported": bool(supported),
+                "cancelled": int(cancelled),
+                "interrupted": int(interrupted),
+            },
             separators=(",", ":"),
         )
         + "\n"
@@ -1440,82 +1690,204 @@ def main():
             close_conn()
             raise
 
+    def request_with_retry(method, path, limit):
+        reused = conn is not None
+        try:
+            return request(method, path, limit)
+        except (
+            http.client.RemoteDisconnected,
+            http.client.CannotSendRequest,
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+        ):
+            if not reused or time.monotonic() >= deadline:
+                raise
+            return request(method, path, limit)
+
     try:
-        try:
-            status, body = request("GET", "/api/experimental/job", MAX_JOBS_BODY)
-        except Exception:
-            emit(False, 0)
-            return
-        if status != 200:
-            emit(False, 0)
-            return
-        try:
-            payload = json.loads(body.decode("utf-8")) if body else None
-        except Exception:
-            emit(False, 0)
-            return
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            emit(False, 0)
-            return
+        # 1. Best-effort capability-checked interrupt of active foreground sessions
+        #    so in-flight turns stop cleanly before cancelling background jobs.
+        interrupted = 0
+        active_supported = False
+        auth_failed = False
+        seen_any_interrupt = False
+        attempted_sids = set()
 
-        job_ids = []
-        seen = set()
-        for item in payload["data"]:
-            if len(job_ids) >= MAX_JOBS:
-                break
-            if not isinstance(item, dict):
-                continue
-            if item.get("status") != "running":
-                continue
-            jid = item.get("id")
+        def interrupt_active_sessions(*, skip_attempted=False):
+            nonlocal interrupted, active_supported, auth_failed, seen_any_interrupt
             if (
-                not isinstance(jid, str)
-                or jid in (".", "..")
-                or ID_RE.fullmatch(jid) is None
-                or jid in seen
+                auth_failed
+                or time.monotonic() >= deadline
+                or len(attempted_sids) >= MAX_SESSIONS
             ):
-                continue
-            seen.add(jid)
-            job_ids.append(jid)
-
-        cancelled = 0
-        supported = True
-        for jid in job_ids:
-            if time.monotonic() >= deadline:
-                break
-            path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
-            reused = conn is not None
+                return
             try:
-                status, _ = request("POST", path, MAX_CANCEL_BODY)
-            except (
-                http.client.RemoteDisconnected,
-                http.client.CannotSendRequest,
-                BrokenPipeError,
-                ConnectionResetError,
-                ConnectionAbortedError,
+                act_status, act_body = request_with_retry(
+                    "GET", "/api/session/active", MAX_JOBS_BODY
+                )
+            except Exception:
+                act_status, act_body = None, b""
+            if act_status in (401, 403):
+                auth_failed = True
+                return
+            if act_status != 200:
+                return
+            try:
+                act_payload = (
+                    json.loads(act_body.decode("utf-8")) if act_body else None
+                )
+            except Exception:
+                act_payload = None
+            if not (
+                isinstance(act_payload, dict)
+                and isinstance(act_payload.get("data"), dict)
             ):
-                if not reused or time.monotonic() >= deadline:
+                return
+            active_supported = True
+            session_ids = []
+            seen_sids = set()
+            remaining_cap = MAX_SESSIONS - len(attempted_sids)
+            for sid in act_payload["data"]:
+                if len(session_ids) >= remaining_cap:
                     break
+                if (
+                    not isinstance(sid, str)
+                    or sid in (".", "..")
+                    or SESSION_ID_RE.fullmatch(sid) is None
+                    or sid in seen_sids
+                    or (skip_attempted and sid in attempted_sids)
+                ):
+                    continue
+                seen_sids.add(sid)
+                session_ids.append(sid)
+            for sid in session_ids:
+                if (
+                    time.monotonic() >= deadline
+                    or len(attempted_sids) >= MAX_SESSIONS
+                ):
+                    break
+                attempted_sids.add(sid)
+                path = "/api/session/" + quote(sid, safe="") + "/interrupt"
                 try:
-                    status, _ = request("POST", path, MAX_CANCEL_BODY)
+                    istatus, ibody = request_with_retry(
+                        "POST", path, MAX_CANCEL_BODY
+                    )
                 except Exception:
                     break
-            except Exception:
-                break
-            if status in (405, 501):
-                if cancelled == 0:
-                    supported = False
-                break
-            if status == 404:
-                if cancelled == 0:
-                    supported = False
+                if istatus in (405, 501):
+                    if not seen_any_interrupt:
+                        active_supported = False
                     break
-                continue
+                if istatus == 404:
+                    if not seen_any_interrupt:
+                        active_supported = False
+                        break
+                    continue
+                if istatus in (401, 403):
+                    auth_failed = True
+                    break
+                if istatus in (200, 204):
+                    seen_any_interrupt = True
+                    did_interrupt = True
+                    if istatus == 200 and ibody:
+                        try:
+                            ireply = json.loads(ibody.decode("utf-8"))
+                            if (
+                                isinstance(ireply, dict)
+                                and ireply.get("interrupted") is False
+                            ):
+                                did_interrupt = False
+                        except Exception:
+                            pass
+                    if did_interrupt:
+                        interrupted += 1
+
+        interrupt_active_sessions()
+
+        # 2. Best-effort capability-checked cancellation of running background jobs.
+        cancelled = 0
+        jobs_supported = False
+        if not auth_failed and time.monotonic() < deadline:
+            try:
+                status, body = request_with_retry(
+                    "GET", "/api/experimental/job", MAX_JOBS_BODY
+                )
+            except Exception:
+                status, body = None, b""
             if status in (401, 403):
-                break
-            if status in (200, 204):
-                cancelled += 1
-        emit(supported, cancelled)
+                auth_failed = True
+            elif status == 200:
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else None
+                except Exception:
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    jobs_supported = True
+                    job_ids = []
+                    seen = set()
+                    for item in payload["data"]:
+                        if len(job_ids) >= MAX_JOBS:
+                            break
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("status") != "running":
+                            continue
+                        jid = item.get("id")
+                        if (
+                            not isinstance(jid, str)
+                            or jid in (".", "..")
+                            or ID_RE.fullmatch(jid) is None
+                            or jid in seen
+                        ):
+                            continue
+                        seen.add(jid)
+                        job_ids.append(jid)
+
+                    for jid in job_ids:
+                        if time.monotonic() >= deadline:
+                            break
+                        path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
+                        try:
+                            status, _ = request_with_retry(
+                                "POST", path, MAX_CANCEL_BODY
+                            )
+                        except Exception:
+                            break
+                        if status in (405, 501):
+                            if cancelled == 0:
+                                jobs_supported = False
+                            break
+                        if status == 404:
+                            if cancelled == 0:
+                                jobs_supported = False
+                                break
+                            continue
+                        if status in (401, 403):
+                            auth_failed = True
+                            break
+                        if status in (200, 204):
+                            cancelled += 1
+
+        # 3. Bounded second-pass foreground interrupt if Step 2 cancelled any
+        #    background jobs: catches newly-woken parent sessions without re-posting
+        #    to sessions already interrupted in Step 1.
+        if (
+            cancelled > 0
+            and active_supported
+            and not auth_failed
+            and len(attempted_sids) < MAX_SESSIONS
+        ):
+            left = deadline - time.monotonic()
+            if left > 0.35:
+                time.sleep(min(0.15, left * 0.25))
+                interrupt_active_sessions(skip_attempted=True)
+
+        emit(
+            jobs_supported or active_supported,
+            cancelled if jobs_supported else 0,
+            interrupted if active_supported else 0,
+        )
     finally:
         close_conn()
 
@@ -1525,7 +1897,9 @@ if __name__ == "__main__":
 """
 
 
-def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
+def cancel_background_jobs_on_exit(
+    box, data, connection, *, timeout=8.0, status_out=None
+):
     """Best-effort capability-checked cancellation of live V2 background jobs on exit.
 
     Only called by the owning shutdown path after all attached clients have
@@ -1626,31 +2000,88 @@ def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
         ).encode("utf-8")
         if len(payload) > MAX_CONTROL:
             return 0
-        result = subprocess.run(
-            command,
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            timeout=bounded_timeout,
-            check=False,
-        )
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                command,
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=bounded_timeout,
+                check=False,
+            )
+        except Exception:
+            duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
+            with contextlib.suppress(Exception):
+                lifecycle_output.record(
+                    "history.cancel",
+                    level="debug",
+                    stage="history-cancel",
+                    outcome="failure",
+                    duration_ms=duration_ms,
+                )
+            return 0
+        duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
         if (
             result.returncode != 0
             or not result.stdout
             or len(result.stdout) > MAX_CONTROL
         ):
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
             return 0
-        parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        try:
+            parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        except Exception:
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
+            return 0
         if (
             not isinstance(parsed_reply, dict)
-            or set(parsed_reply) != {"supported", "cancelled"}
+            or set(parsed_reply) != {"supported", "cancelled", "interrupted"}
             or type(parsed_reply["supported"]) is not bool
             or type(parsed_reply["cancelled"]) is not int
+            or type(parsed_reply["interrupted"]) is not int
             or not 0 <= parsed_reply["cancelled"] <= 128
+            or not 0 <= parsed_reply["interrupted"] <= 128
         ):
+            lifecycle_output.record(
+                "history.cancel",
+                level="debug",
+                stage="history-cancel",
+                outcome="failure",
+                duration_ms=duration_ms,
+            )
             return 0
-        return parsed_reply["cancelled"] if parsed_reply["supported"] else 0
+        if isinstance(status_out, dict):
+            status_out["supported"] = parsed_reply["supported"]
+            status_out["cancelled"] = parsed_reply["cancelled"]
+            status_out["interrupted"] = parsed_reply["interrupted"]
+        lifecycle_output.record(
+            "history.cancel",
+            level="debug",
+            stage="history-cancel",
+            outcome="success" if parsed_reply["supported"] else "unavailable",
+            duration_ms=duration_ms,
+            metrics={
+                "jobs_cancelled": parsed_reply["cancelled"],
+                "interrupted": parsed_reply["interrupted"],
+            },
+        )
+        if not parsed_reply["supported"]:
+            return 0
+        return parsed_reply["cancelled"] + parsed_reply["interrupted"]
     except Exception:
         return 0
 
@@ -1669,7 +2100,9 @@ def confirm_guarded_owner(box, data, connection, expected, deadline):
         )
 
 
-def wait_history(box, data, connection, *, timeout=30, interval=0.2):
+def wait_history(
+    box, data, connection, *, timeout=30, interval=0.2, after_exit_cancel=False
+):
     """Boundedly wait for this private server's drains and job notices to settle.
 
     Native active sessions cover foreground drains, not background tools. The
@@ -1701,7 +2134,12 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         else:
             import live_history_sync
         live_history_sync.probe_activity_worker(
-            box, data, connection, timeout=timeout, interval=interval
+            box,
+            data,
+            connection,
+            timeout=timeout,
+            interval=interval,
+            **({"after_exit_cancel": True} if after_exit_cancel else {}),
         )
         return
 
@@ -1966,6 +2404,9 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         return value
 
     quiet = 0
+    last_static_sig = None
+    static_pairs = 0
+    static_since = None
     while True:
         active = request("/api/session/active")
         if active is None:
@@ -2018,6 +2459,35 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         quiet = quiet + 1 if not active and not jobs else 0
         if quiet == 2:
             return
+        if after_exit_cancel and (active or jobs):
+            sig = (
+                frozenset(active.keys()),
+                frozenset((job["id"], job["kind"], job["status"]) for job in jobs),
+            )
+            if sig == last_static_sig:
+                static_pairs += 1
+            else:
+                last_static_sig = sig
+                static_pairs = 1
+                static_since = last_complete
+            static_elapsed = last_complete - static_since
+            if (
+                not active
+                and job_pairs >= 10
+                and static_pairs >= 10
+                and static_elapsed >= 2.0
+            ) or (
+                active
+                and foreground_pairs >= 15
+                and static_pairs >= 15
+                and static_elapsed >= 3.0
+            ):
+                phase = "poll-delay"
+                fail("activity-timeout")
+        elif after_exit_cancel:
+            last_static_sig = None
+            static_pairs = 0
+            static_since = None
         phase = "poll-delay"
         time.sleep(min(interval, remaining()))
 
@@ -2052,11 +2522,19 @@ class Owner:
         self._named_control = None
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
+        self._retained_studio = None
         self._engine_env = None
+        self._reviewed_engine = None
         self._live_worker_token = None
 
     def __enter__(self):
         box = self.box
+        if self._retained_studio is not None:
+            self._retained_studio._require_held()
+            if self._retained_studio._resident_requested:
+                raise box.BoxError(
+                    "Studio retains the prepared resident attempt; ordinary startup is unavailable."
+                )
         # The caller owns the lifecycle lock. A refused connection is stale;
         # a live controller must never be replaced by a new server.
         named = self._named_stop_token is not None
@@ -2065,8 +2543,9 @@ class Owner:
         guarded = safeguard.current() if safeguard else None
         pinned = getattr(guarded, "engine_env", None)
         # Request threads do not inherit Admission. Keep only the verified
-        # Podman environment on this owner, never in the lease reply.
+        # Podman environment and optional reviewed binding, never in a reply.
         self._engine_env = pinned.copy() if pinned is not None else None
+        self._reviewed_engine = getattr(guarded, "owning_engine", None)
         if named and guarded:
             # These startup envelopes were verified separately. Do not waive
             # either exact readiness check to let one masquerade as the other.
@@ -2183,6 +2662,7 @@ class Owner:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
+                    **getattr(command, "engine_spawn_options", {}),
                 )
             assert self.child.stdout is not None
             output = bytearray()
@@ -2253,6 +2733,11 @@ class Owner:
                 )
             self.connection["workspace"] = self.data["id"]
             self.connection["image_preview"] = self.image_preview
+            if guest:
+                # The managed Gateway is the only external guest admission.
+                # An ordinary info/attach reply (or an ambient CONNECTION)
+                # could retain this password past any counted client lifetime.
+                return self
             self.connection["live_history_sync"] = False
             if guarded:
                 self.connection["_runtime_container"] = guarded.record.container
@@ -2292,7 +2777,9 @@ class Owner:
             self.thread.start()
             return self
         except BaseException:
-            self.shutdown()
+            if self._retained_studio is None:
+                self.shutdown()
+            # The explicit scope owns even a partially prepared retained owner.
             raise
 
     def set_live_history_sync(self, enabled):
@@ -2313,6 +2800,8 @@ class Owner:
         if self._guest_proof is not None:
             try:
                 self._guest_proof.before_publish()
+                if self._retained_studio is not None:
+                    self._retained_studio._pin_publication(self)
             except (
                 self.box.BoxError,
                 OSError,
@@ -2350,7 +2839,12 @@ class Owner:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             )
-            with history_recovery.budget(4):
+            with (
+                history_recovery.budget(4),
+                self.box.runtime_safeguard.reviewed_engine_scope(self._reviewed_engine)
+                if self._reviewed_engine is not None
+                else contextlib.nullcontext(),
+            ):
                 snapshot = native_tabs.inspect(
                     self.box, self.data, connection=self.connection, **engine_options
                 )
@@ -2392,6 +2886,10 @@ class Owner:
         assert self.child is not None
         held = False
         with stream:
+            if self._guest_stop_token is not None or self._guest_proof is not None:
+                # Also refuse stale/already accepted legacy streams, before
+                # admitting a hold, native metadata I/O or replying.
+                return
             try:
                 _, uid, _ = struct.unpack(
                     "3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -2458,8 +2956,33 @@ class Owner:
                         self.clients -= 1
                         self.condition.notify_all()
 
+    def _guest_control_withheld(self, proof):
+        """Only an original guest with no ordinary endpoint publication."""
+        with self.condition:
+            return (
+                proof is not None
+                and self._guest_proof is proof
+                and self._guest_stop_token is not None
+                and self._guest_stop_token == proof.stop_token
+                and self._named_stop_token is None
+                and self._named_control is None
+                and self.listener is None
+                and not self.bound
+                and not hasattr(self, "token")
+                and self.clients == 0
+                and not self.closing
+                and live_connection() is None
+                and not os.path.lexists(self.address)
+            )
+
     def wait_clients(self):
+        if self._retained_studio is not None:
+            raise self.box.BoxError(
+                "Studio retains this workspace owner; use its explicit foreground release."
+            )
         assert self.child is not None
+        if self._guest_stop_token is not None or self._guest_proof is not None:
+            raise self.box.BoxError("Studio guest requires its original work fence.")
         with self.condition:
             if self.clients:
                 if lifecycle_output.concise():
@@ -2482,12 +3005,32 @@ class Owner:
                 self.condition.wait(timeout=0.2)
             self.closing = True
 
-    def shutdown(self):
+    def shutdown(self, *, _studio_scope=None):
+        if self._guest_proof is not None and self._guest_proof._resident_claimed:
+            raise self.box.BoxError(
+                "Studio guest requires its original resident custody."
+            )
+        studio = self._retained_studio
+        if (
+            self._guest_proof is not None
+            and not self._guest_proof.studio_release_ready()
+        ):
+            raise self.box.BoxError(
+                "Studio browser cleanup is not verified; retain the original workspace owner."
+            )
+        if (studio is not None and not studio._may_shutdown(self, _studio_scope)) or (
+            studio is None and _studio_scope is not None
+        ):
+            raise self.box.BoxError(
+                "Studio retains this workspace owner; use its explicit foreground release."
+            )
         self.closing = True
         guest_retired = True
         if self._guest_proof is not None:
             self._guest_proof.retire()
-        if self.listener:
+        if studio is not None:
+            studio._retire_controller()
+        elif self.listener:
             self.listener.close()
             if hasattr(self, "thread"):
                 self.thread.join(timeout=2)
@@ -2499,7 +3042,10 @@ class Owner:
                 try:
                     self._guest_proof.retire_worker(self.child)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
+                    if studio is not None:
+                        raise self.box.BoxError(
+                            "Studio guest native owner retirement could not be verified."
+                        ) from None
                 else:
                     guest_retired = True
             else:
@@ -2624,10 +3170,38 @@ def _legacy_attachment(box, data, stream):
     return connection
 
 
+_ATTACH_STREAM = contextvars.ContextVar("oc_box_attach_stream", default=None)
+_STUDIO_LAUNCH_CONTEXT = contextvars.ContextVar("oc_box_studio_launch", default=None)
+
+
+def current_attach_stream():
+    return _ATTACH_STREAM.get()
+
+
+@contextlib.contextmanager
+def studio_launch_context(*, path, owning=False, owner=None, control_socket=None):
+    token = _STUDIO_LAUNCH_CONTEXT.set(
+        {
+            "path": path,
+            "owning": owning,
+            "owner": owner,
+            "control_socket": control_socket,
+        }
+    )
+    try:
+        yield
+    finally:
+        _STUDIO_LAUNCH_CONTEXT.reset(token)
+
+
 @contextlib.contextmanager
 def attach(box, path, data):
     with _attach_control(box, path, data) as attached:
-        yield attached.connection
+        token = _ATTACH_STREAM.set(attached.stream)
+        try:
+            yield attached.connection
+        finally:
+            _ATTACH_STREAM.reset(token)
 
 
 def relay_command(box, data, port, *, engine_env=None, container=None):
@@ -2770,6 +3344,23 @@ def _gateway_socket_identity(listener):
     return fd, info.st_dev, info.st_ino
 
 
+def _close_exact_gateway_socket(listener, identity):
+    """Close only the pinned local descriptor; this is not worker drain."""
+    if listener.fileno() < 0:
+        return False
+    try:
+        original = _gateway_socket_identity(listener) == identity
+    except (OSError, ValueError):
+        original = False
+    if original:
+        listener.close()
+        return listener.fileno() < 0
+    # Do not let a Python finalizer close a descriptor now owned by a
+    # different socket (or another object entirely).
+    listener.detach()
+    return False
+
+
 class _GatewayListenerProof:
     """Listener evidence only; never an owner lease or worker drain verdict."""
 
@@ -2843,23 +3434,9 @@ class _GatewayListenerProof:
         )
 
     def _close_original(self):
-        # Never close a different socket that replaced the descriptor.
-        # This confirms only the local close, not acceptor or worker drain.
         with self._lock:
             self._retired = True
-            if self._listener.fileno() < 0:
-                return False
-            try:
-                original = _gateway_socket_identity(self._listener) == self._identity
-            except (OSError, ValueError):
-                original = False
-            if original:
-                self._listener.close()
-                return self._listener.fileno() < 0
-            # Fail closed without leaving a Python finalizer that could
-            # later close a descriptor now owned by a different socket.
-            self._listener.detach()
-            return False
+            return _close_exact_gateway_socket(self._listener, self._identity)
 
 
 class Gateway:
@@ -3016,20 +3593,6 @@ class Gateway:
                     headers.extend(data)
                 if b"\r\n\r\n" not in headers:
                     return
-                if self.attachments:
-                    if __package__:
-                        from . import web_attachments
-                    else:
-                        import web_attachments
-                    if web_attachments.matches(headers):
-                        web_attachments.serve(stream, headers, child, self.url)
-                        return
-                if __package__:
-                    from . import web_sessions
-                else:
-                    import web_sessions
-                if web_sessions.respond(self, stream, child, bytes(headers)):
-                    return
                 response = NativeResponseHeaders(
                     self.session_route
                     if bytes(headers).startswith(b"GET /auth/connect/")
@@ -3076,12 +3639,10 @@ class Gateway:
                 self.capacity.release()
 
     def session_route(self):
-        # Native browser tabs are client-local, not the native TUI's open tabs.
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        return web_sessions.INDEX
+        override = self.connection.get("web_session_override")
+        if override:
+            return self.native_session_route(override)
+        return "/"
 
     def native_session_route(self, ident):
         """A selected native row, never the default chooser/entry route."""
@@ -3127,21 +3688,6 @@ def open_web_session(box, data, connection, args):
     else:
         import ui_state
     options = {"selection_snapshot_reader": ui_state.read_snapshot}
-    if getattr(args, "attachments", False):
-        if __package__:
-            from . import web_attachments
-        else:
-            import web_attachments
-        version = connection.get("version")
-        if not web_attachments.supports_release(version):
-            raise box.BoxError(web_attachments.UNVERIFIED_RELEASE)
-        info = api(box, data, connection, "GET", "/api/info")
-        if not isinstance(info, dict) or info.get("version") != version:
-            raise box.BoxError(
-                "Browser attachment adapter native version verification failed."
-            )
-        options["attachments"] = True
-        options["shell_addon_scripts"] = (web_attachments.SCRIPT,)
     override = getattr(args, "web_session", None)
     if override is not None:
         if __package__:
@@ -3195,6 +3741,51 @@ def open_web_session(box, data, connection, args):
 
 
 def web_session(box, data, connection, args):
+    launch_ctx = _STUDIO_LAUNCH_CONTEXT.get()
+    if launch_ctx is not None:
+        live = live_connection()
+        if connection.get("web_mode") == _NAMED_ONLY or (
+            live is not None
+            and live.get("workspace") == data["id"]
+            and live.get("web_mode") == _NAMED_ONLY
+        ):
+            raise box.BoxError(
+                "The one-use link is unavailable on a named-only workspace owner."
+            )
+        if __package__:
+            from . import web_studio_attach
+        else:
+            import web_studio_attach
+        try:
+            code, pending_backup = web_studio_attach.run_live_studio(
+                box,
+                launch_ctx["path"],
+                data,
+                connection,
+                owning=launch_ctx["owning"],
+                owner=launch_ctx["owner"],
+                control_socket=launch_ctx["control_socket"],
+                requested_session=getattr(args, "web_session", None)
+                or connection.get("session"),
+                port=getattr(args, "port", 0),
+                no_open=getattr(args, "no_open", False),
+                read_only=getattr(args, "web_read_only", False),
+                send_only=getattr(args, "web_send_only", False),
+                ssh_mode=getattr(args, "web_ssh", False),
+                port_hints=getattr(args, "_web_ssh_port_hints", None),
+                ssh_nonce=getattr(args, "_web_ssh_nonce", None),
+                ssl_mode=getattr(args, "web_ssl", False),
+                ssl_ca_mode=getattr(args, "web_ssl_ca_mode", "ephemeral-ca"),
+            )
+        except web_studio_attach.AttachedStudioError as exc:
+            raise box.BoxError(str(exc)) from exc
+        if launch_ctx["owning"]:
+            args._pending_owned_backup = pending_backup
+        return code
+    if getattr(args, "web_ssl", False):
+        raise box.BoxError(
+            "'oc-box web --ssl' requires a Studio launch context and cannot fall back to plain HTTP."
+        )
     with open_web_session(box, data, connection, args) as gateway:
         try:
             opener = build_opener(ProxyHandler({}))
@@ -3224,18 +3815,29 @@ def preflight_port(port):
 
 
 def web_parser():
-    if __package__:
-        from .log_config import add_launch_arguments
-    else:
-        from log_config import add_launch_arguments
-
     result = argparse.ArgumentParser(
         prog="oc-box web",
-        description="Open Studio around the native web UI on the private V2 workspace service; attach to a running session or own a new foreground lease.",
+        description=(
+            "Open oc-box Studio for this workspace: attach directly to a running "
+            "OpenCode 2.x workspace session or start a foreground V2 owner."
+        ),
         epilog=(
             "Run on the host with OpenCode 2.x. Keep the command open while using "
-            "the loopback browser relay. Sign in with the native one-use link."
+            "Studio. When a workspace is already running (for example from 'oc-box'), "
+            "'oc-box web' attaches directly via a counted client lease without unlocking "
+            "the vault or stopping the running owner."
         ),
+    )
+    mode = result.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--read-only",
+        action="store_true",
+        help="open Studio in read-only mode without Send or browser mutations",
+    )
+    mode.add_argument(
+        "--send-only",
+        action="store_true",
+        help="open Studio with text Send only; composer changes and manager writes stay unavailable",
     )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
@@ -3247,31 +3849,86 @@ def web_parser():
     result.add_argument(
         "--session",
         metavar="ID",
-        help="explicit existing private-service conversation ID; overrides the launcher selection",
+        help="explicit existing root session ID in the workspace; overrides automatic selection",
     )
+
+    if __package__:
+        from .log_config import add_launch_arguments
+    else:
+        from log_config import add_launch_arguments
+
     result.add_argument(
         "--port",
         type=int,
         metavar="N",
         default=0,
-        help="host loopback browser relay port, 1..65535; 0 (default) selects a free port",
+        help="host loopback Studio manager port, 1..65535; 0 (default) selects a free port",
     )
     result.add_argument(
         "--no-open",
         action="store_true",
-        help="print the pairing link without opening a browser; keep the relay running",
+        help="print the one-use Studio link without opening a browser; keep Studio running",
     )
     result.add_argument(
-        "--attachments",
+        "--ssl",
         action="store_true",
-        help="opt in to browser File attachments on tested native releases only; no automatic Send",
+        help=(
+            "serve Studio over HTTPS/WSS using a fresh per-run certificate (defaults locally to a "
+            "burn-after-signing ephemeral .localhost session CA auto-trusted in Brave/Chromium/Firefox "
+            "and auto-removed on exit with zero password prompts; warns and falls back to same-tab "
+            "self-signed HTTPS if certutil/NSS DBs are missing; compatible with --ssh and --ssh-host)"
+        ),
     )
-    # Keep scripts using the previous explicit opt-in working. There is only
-    # one public browser shell now; this compatibility flag selects nothing.
-    result.add_argument(
-        "--workspace-layout",
+    ssl_mode_group = result.add_mutually_exclusive_group()
+    ssl_mode_group.add_argument(
+        "--ssl-persistent-ca",
         action="store_true",
-        help="compatibility flag; Studio is now the only browser workspace layout on launch",
+        help=(
+            "with --ssl (local only): sign using the persistent passphrase-encrypted local Studio CA "
+            "installed via --ssl-install-ca instead of the default ephemeral session CA"
+        ),
+    )
+    ssl_mode_group.add_argument(
+        "--ssl-self-signed",
+        action="store_true",
+        help=(
+            "with --ssl: skip browser NSS trust completely and serve a transient self-signed "
+            "certificate with an automatic same-tab sibling bounce"
+        ),
+    )
+    ssl_ca_group = result.add_mutually_exclusive_group()
+    ssl_ca_group.add_argument(
+        "--ssl-install-ca",
+        action="store_true",
+        help=(
+            "host-only one-time setup: create a persistent passphrase-encrypted (PKCS#8 Scrypt+AES-256), "
+            ".localhost-constrained local Studio CA (1-year validity) and (after typed confirmation) "
+            "trust it in user browser NSS databases for use with 'oc-box web --ssl --ssl-persistent-ca'"
+        ),
+    )
+    ssl_ca_group.add_argument(
+        "--ssl-remove-ca",
+        action="store_true",
+        help=(
+            "host-only cleanup: remove the persistent local Studio CA (and any orphaned session CAs) "
+            "from user browser NSS databases and delete ~/.local/share/oc-box/web-tls/studio-ca"
+        ),
+    )
+    ssh_group = result.add_mutually_exclusive_group()
+    ssh_group.add_argument(
+        "--ssh",
+        action="store_true",
+        help="prepare Studio for SSH port forwarding from another machine (implies --no-open and prints the exact two-port ssh -L command)",
+    )
+    ssh_group.add_argument(
+        "--ssh-host",
+        metavar="DEST",
+        help="connect to a remote host over SSH, forward Studio's two loopback ports automatically, and open Studio locally (no local Podman or OpenCode required)",
+    )
+    result.add_argument(
+        "--remote-oc-box",
+        metavar="PATH",
+        help="with --ssh-host, override the remote oc-box executable path (default: search remote PATH and standard user install locations)",
     )
     result.add_argument(
         "--no-vault",
@@ -3312,3 +3969,7 @@ def web_parser():
     )
     add_launch_arguments(result)
     return result
+
+
+def parse_web_args(arguments):
+    return web_parser().parse_args(arguments)

@@ -935,3 +935,463 @@ print('APPROVAL_RESULT=' + json.dumps(result), flush=True)
                     attachments.approve(Path("/synthetic/image.png"), SESSION)
                 )
         self.assertIn("request expired", output.getvalue())
+
+
+class DirectQueueCapabilityProbeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="attach-probe-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def _make_fake_binary(
+        self,
+        name,
+        *,
+        mode="pass",
+        reported_version="2.5.1",
+        exit_code=0,
+        log_path=None,
+    ):
+        script = self.root / name
+        log_literal = json.dumps(str(log_path) if log_path is not None else "")
+        body = f"""#!{sys.executable}
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+import sys
+import threading
+import time
+
+MODE = {mode!r}
+REPORTED_VERSION = {reported_version!r}
+EXIT_CODE = {exit_code!r}
+LOG_PATH = {log_literal}
+
+if LOG_PATH:
+    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{
+            "argv": sys.argv[1:],
+            "home": os.environ.get("HOME"),
+            "xdg_data": os.environ.get("XDG_DATA_HOME"),
+            "xdg_config": os.environ.get("XDG_CONFIG_HOME"),
+            "xdg_state": os.environ.get("XDG_STATE_HOME"),
+            "xdg_cache": os.environ.get("XDG_CACHE_HOME"),
+            "has_secret": "HOST_PROBE_SENTINEL_SECRET" in os.environ,
+            "config_content": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+            "disable_autoupdate": os.environ.get("OPENCODE_DISABLE_AUTOUPDATE"),
+        }}) + "\\n")
+
+password = os.environ.get("OPENCODE_PASSWORD", "")
+expected_auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+state = {{"session": None, "inbox": [], "context": [], "active": {{}}}}
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def _send(self, code, payload):
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def _check_auth(self):
+        if self.headers.get("Authorization") != expected_auth:
+            self._send(401, {{"error": "unauthorized"}})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._check_auth():
+            return
+        if self.path == "/api/info":
+            self._send(200, {{"version": REPORTED_VERSION}})
+            return
+        if self.path == "/api/experimental/migration/v1":
+            self._send(200, {{"status": "completed"}})
+            return
+        if self.path == "/api/session/active":
+            self._send(200, {{"data": state["active"]}})
+            return
+        sid = state["session"]
+        if sid and self.path == f"/api/session/{{sid}}/inbox":
+            self._send(200, {{"data": state["inbox"]}})
+            return
+        if sid and self.path == f"/api/session/{{sid}}/context":
+            self._send(200, {{"data": state["context"]}})
+            return
+        self._send(404, {{"error": "not-found"}})
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length)) if length else {{}}
+        if self.path == "/api/session":
+            sid = "ses_probe_mock_1"
+            state["session"] = sid
+            self._send(200, {{"data": {{"id": sid, "location": body.get("location", {{}})}}}})
+            return
+        sid = state["session"]
+        if sid and self.path == f"/api/session/{{sid}}/prompt":
+            if MODE == "prompt-500":
+                self._send(500, {{"error": "failed"}})
+                return
+            uri = body["files"][0]["uri"]
+            _, _, encoded = uri.partition(";base64,")
+            item = {{
+                "id": body["id"],
+                "sessionID": sid,
+                "type": "user",
+                "delivery": body["delivery"],
+                "payload": {{
+                    "text": body["text"],
+                    "files": [{{
+                        "mime": "image/png",
+                        "name": body["files"][0]["name"],
+                        "source": body["files"][0]["source"],
+                        "data": encoded,
+                    }}],
+                }},
+            }}
+            if MODE == "activate-on-resume-false":
+                state["active"][sid] = {{"type": "running"}}
+                state["inbox"].append(item)
+            elif MODE == "drain-to-context":
+                state["context"].append({{"id": body["id"], "type": "user"}})
+                state["inbox"].append(item)
+            elif MODE == "empty-inbox":
+                pass
+            else:
+                state["inbox"].append(item)
+            self._send(200, {{"data": item}})
+            return
+        self._send(404, {{"error": "not-found"}})
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+sys.stdout.write(json.dumps({{"url": f"http://127.0.0.1:{{server.server_port}}"}}) + "\\n")
+sys.stdout.flush()
+try:
+    sys.stdin.buffer.read()
+except Exception:
+    pass
+if MODE == "hang-on-eof":
+    time.sleep(30)
+server.shutdown()
+server.server_close()
+sys.exit(EXIT_CODE)
+"""
+        script.write_text(body, encoding="utf-8")
+        script.chmod(0o700)
+        return script
+
+    def test_direct_releases_preserved_and_attachment_io_stays_stdlib_only(self):
+        import ast
+
+        self.assertEqual(
+            attachment_io.DIRECT_RELEASES,
+            frozenset(("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.0", "2.4.1")),
+        )
+        tree = ast.parse(Path(attachment_io.__file__).read_text(encoding="utf-8"))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
+            elif isinstance(stmt, ast.ImportFrom):
+                self.assertEqual(stmt.level, 0)
+                self.assertIn(stmt.module.split(".")[0], sys.stdlib_module_names)
+
+    def test_probe_passes_isolated_mock_and_caches_positive_result_by_identity(self):
+        log = self.root / "spawns.jsonl"
+        fake = self._make_fake_binary(
+            "opencode-pass", mode="pass", reported_version="2.5.1", log_path=log
+        )
+        cache = {}
+        with patch.dict(
+            os.environ, {"HOST_PROBE_SENTINEL_SECRET": "never-forward-this"}
+        ):
+            self.assertTrue(
+                attachment_io.probe_direct_queue_capability(
+                    fake, version="2.5.1", timeout=10.0, cache=cache
+                )
+            )
+            self.assertTrue(
+                attachment_io.probe_direct_queue_capability(
+                    fake, version="2.5.1", timeout=10.0, cache=cache
+                )
+            )
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(entries), 1)
+        record = entries[0]
+        self.assertEqual(
+            record["argv"],
+            [
+                "serve",
+                "--stdio",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--log-level",
+                "none",
+            ],
+        )
+        self.assertFalse(record["has_secret"])
+        self.assertEqual(record["disable_autoupdate"], "1")
+        # Isolated temp directories are cleaned up after the probe exits.
+        for key in ("home", "xdg_data", "xdg_config", "xdg_state", "xdg_cache"):
+            self.assertNotEqual(record[key], os.environ.get("HOME"))
+            self.assertFalse(Path(record[key]).exists())
+        cfg = json.loads(record["config_content"])
+        self.assertEqual(cfg["update"], "disable")
+        self.assertEqual(
+            cfg["policies"],
+            [
+                {"action": a, "resource": "*", "effect": "deny"}
+                for a in ("plugin.use", "provider.use", "tool.use")
+            ],
+        )
+        # Cache key has exact 6-tuple shape: (dev, ino, size, mtime_ns, sha256, version).
+        self.assertEqual(len(cache), 1)
+        key = next(iter(cache))
+        self.assertEqual(len(key), 6)
+        st = os.stat(fake)
+        expected_sha = hashlib.sha256(fake.read_bytes()).hexdigest()
+        self.assertEqual(
+            key,
+            (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, expected_sha, "2.5.1"),
+        )
+        # Also supports set cache and version=None.
+        set_cache = set()
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                fake, version=None, timeout=10.0, cache=set_cache
+            )
+        )
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                fake, version=None, timeout=10.0, cache=set_cache
+            )
+        )
+        self.assertEqual(len(set_cache), 1)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+    def test_probe_refuses_broken_resume_false_semantics_and_never_caches_negatives(
+        self,
+    ):
+        cases = (
+            ("activate-on-resume-false", "2.5.1", 0, "2.5.1"),
+            ("drain-to-context", "2.5.1", 0, "2.5.1"),
+            ("prompt-500", "2.5.1", 0, "2.5.1"),
+            ("empty-inbox", "2.5.1", 0, "2.5.1"),
+            ("pass", "2.5.2", 0, "2.5.1"),
+            ("pass", "2.5.1-rc.1", 0, None),
+            ("pass", "2.5.1", 2, "2.5.1"),
+        )
+        for mode, reported, code, requested in cases:
+            with self.subTest(
+                mode=mode, reported=reported, code=code, requested=requested
+            ):
+                fake = self._make_fake_binary(
+                    f"opencode-{mode}-{code}",
+                    mode=mode,
+                    reported_version=reported,
+                    exit_code=code,
+                )
+                cache = {}
+                self.assertFalse(
+                    attachment_io.probe_direct_queue_capability(
+                        fake, version=requested, timeout=10.0, cache=cache
+                    )
+                )
+                self.assertEqual(cache, {})
+
+    def test_probe_kills_hanging_server_and_refuses_unclean_retirement(self):
+        fake = self._make_fake_binary(
+            "opencode-hang", mode="hang-on-eof", reported_version="2.5.1"
+        )
+        cache = {}
+        self.assertFalse(
+            attachment_io.probe_direct_queue_capability(
+                fake, version="2.5.1", timeout=2.0, cache=cache
+            )
+        )
+        self.assertEqual(cache, {})
+
+    def test_probe_refuses_non_canonical_versions_bare_path_and_invalid_args_without_spawn(
+        self,
+    ):
+        log = self.root / "never-spawned.jsonl"
+        fake = self._make_fake_binary(
+            "opencode-unused", mode="pass", reported_version="2.5.1", log_path=log
+        )
+        cache = {}
+        for bad_version in (
+            "1.19.5",
+            "2.5.1-rc.1",
+            "2.5.1+local",
+            "2.05.1",
+            "3.0.0",
+            "",
+            123,
+        ):
+            with self.subTest(bad_version=bad_version):
+                self.assertFalse(
+                    attachment_io.probe_direct_queue_capability(
+                        fake, version=bad_version, timeout=5.0, cache=cache
+                    )
+                )
+        # Bare PATH name must be refused without PATH lookup or caching.
+        self.assertFalse(
+            attachment_io.probe_direct_queue_capability(
+                "opencode", version="2.5.1", timeout=5.0, cache=cache
+            )
+        )
+        for bad_timeout in (0, -1, float("nan"), float("inf")):
+            with self.subTest(bad_timeout=bad_timeout):
+                self.assertFalse(
+                    attachment_io.probe_direct_queue_capability(
+                        fake, version="2.5.1", timeout=bad_timeout, cache=cache
+                    )
+                )
+        self.assertFalse(log.exists())
+        self.assertEqual(cache, {})
+
+    def test_probe_invalidates_cache_on_binary_change_and_symlink_retarget(self):
+        log = self.root / "retarget.jsonl"
+        good_a = self._make_fake_binary(
+            "opencode-a", mode="pass", reported_version="2.5.1", log_path=log
+        )
+        bad_b = self._make_fake_binary(
+            "opencode-b",
+            mode="activate-on-resume-false",
+            reported_version="2.5.1",
+            log_path=log,
+        )
+        link = self.root / "opencode-link"
+        link.symlink_to(good_a)
+        cache = {}
+
+        # First run populates cache; second hits cache without re-spawning.
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                link, version="2.5.1", timeout=10.0, cache=cache
+            )
+        )
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                link, version="2.5.1", timeout=10.0, cache=cache
+            )
+        )
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+        # Retarget symlink to a broken binary -> cache misses immediately and refuses!
+        link.unlink()
+        link.symlink_to(bad_b)
+        self.assertFalse(
+            attachment_io.probe_direct_queue_capability(
+                link, version="2.5.1", timeout=10.0, cache=cache
+            )
+        )
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+        # Mutate binary in-place (different bytes / sha256) -> cache invalidates!
+        good_a.write_text(
+            good_a.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8"
+        )
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                good_a, version="2.5.1", timeout=10.0, cache=cache
+            )
+        )
+        self.assertEqual(len(log.read_text().splitlines()), 3)
+        self.assertEqual(len(cache), 2)
+        # Repeat with modified binary hits the new cache entry.
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                good_a, version="2.5.1", timeout=10.0, cache=cache
+            )
+        )
+        self.assertEqual(len(log.read_text().splitlines()), 3)
+
+    def test_probe_hardening_grandchild_eof_etc_opencode_and_non_elf_global_cache(self):
+        # 1. Surviving grandchild holding stdout open must NOT hang _retire_probe_child,
+        #    must return False, and must SIGKILL the process group.
+        pid_file = self.root / "grandchild.pid"
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                    f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+                    "sys.stdin.read()"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        wait_dl = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < wait_dl:
+            time.sleep(0.02)
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        started = time.monotonic()
+        retired = attachment_io._retire_probe_child(child, time.monotonic() + 5.0)
+        elapsed = time.monotonic() - started
+        self.assertFalse(retired)
+        self.assertLess(elapsed, 3.0)
+        # Process group must be gone after SIGKILL cleanup.
+        kill_dl = time.monotonic() + 2.0
+        while time.monotonic() < kill_dl:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+        # 2. If host /etc/opencode exists or cannot be verified absent, probe refuses without spawning.
+        log = self.root / "etc-check.jsonl"
+        fake = self._make_fake_binary(
+            "opencode-etc", mode="pass", reported_version="2.5.1", log_path=log
+        )
+        real_lstat = os.lstat
+        for side_effect in (
+            lambda p, *a, **kw: (
+                real_lstat(fake) if p == "/etc/opencode" else real_lstat(p, *a, **kw)
+            ),
+            lambda p, *a, **kw: (
+                (_ for _ in ()).throw(PermissionError("denied"))
+                if p == "/etc/opencode"
+                else real_lstat(p, *a, **kw)
+            ),
+        ):
+            with patch.object(attachment_io.os, "lstat", side_effect=side_effect):
+                self.assertFalse(
+                    attachment_io.probe_direct_queue_capability(
+                        fake, version="2.5.1", timeout=5.0, cache={}
+                    )
+                )
+        self.assertFalse(log.exists())
+
+        # 3. Non-ELF script succeeds when isolated probe passes, but is NOT cached in
+        #    the process-wide global cache when cache=None.
+        with attachment_io._DIRECT_QUEUE_PROBE_LOCK:
+            attachment_io._DIRECT_QUEUE_PROBE_CACHE.clear()
+        self.assertTrue(
+            attachment_io.probe_direct_queue_capability(
+                fake, version="2.5.1", timeout=10.0, cache=None
+            )
+        )
+        with attachment_io._DIRECT_QUEUE_PROBE_LOCK:
+            self.assertEqual(attachment_io._DIRECT_QUEUE_PROBE_CACHE, {})

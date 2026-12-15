@@ -61,15 +61,33 @@ def _verified_bootstrap_checkout(version, commit):
 def main(argv=None):
     try:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument(
+        vault_group = parser.add_mutually_exclusive_group()
+        vault_group.add_argument(
             "--with-vault",
+            dest="with_vault",
             action="store_true",
-            help="install optional cryptography into a private per-release runtime (no system/user-site packages)",
+            default=True,
+            help="install cryptography into a private per-release runtime (default; no system/user-site packages)",
         )
-        parser.add_argument(
+        vault_group.add_argument(
+            "--no-vault",
+            dest="with_vault",
+            action="store_false",
+            help="skip vault cryptography runtime installation",
+        )
+        tui_group = parser.add_mutually_exclusive_group()
+        tui_group.add_argument(
             "--with-tui",
+            dest="with_tui",
             action="store_true",
-            help="install optional TUI dependencies into this immutable release's private runtime",
+            default=True,
+            help="install TUI dependencies into this immutable release's private runtime (default)",
+        )
+        tui_group.add_argument(
+            "--no-tui",
+            dest="with_tui",
+            action="store_false",
+            help="skip TUI dependency runtime installation",
         )
         channels = parser.add_mutually_exclusive_group()
         channels.add_argument(

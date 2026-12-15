@@ -720,6 +720,9 @@ class NetworkAndEntryTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as work,
             patch.dict(os.environ, env, clear=True),
             patch.object(social.GitHub, "release", return_value=release),
+            patch.object(
+                social.check_release, "publication_policy", return_value="legacy"
+            ),
             patch.object(social.check_release, "validate", return_value=identity),
             patch.object(
                 social.release_card,
@@ -804,6 +807,9 @@ class EnabledEntryGateTests(unittest.TestCase):
         self.validate = patch.object(
             social.check_release, "validate", side_effect=validate
         ).start()
+        self.policy = patch.object(
+            social.check_release, "publication_policy", return_value="legacy"
+        ).start()
         self.pypi = patch.object(social, "verify_pypi", side_effect=published).start()
         patch.object(social, "GitHub", return_value=self.github).start()
         patch.object(social, "Buffer", return_value=self.buffer).start()
@@ -824,6 +830,18 @@ class EnabledEntryGateTests(unittest.TestCase):
         self.assertEqual(self.events[:3], ["source", "pypi", "asset"])
         self.assertIn("create", self.events)
         self.buffer.create.assert_called_once()
+
+    def test_studio_release_refuses_all_tagged_actions_before_github_or_buffer(self):
+        self.policy.return_value = "studio"
+        for action, extra in (
+            ("preview", ()),
+            ("announce", ()),
+            ("reconcile", ("--post-id", "post_123")),
+        ):
+            self.assertEqual(self.run_main(action, *extra), 1)
+        self.github.release.assert_not_called()
+        self.validate.assert_not_called()
+        self.buffer.create.assert_not_called()
 
     def test_cli_devel_review_hashes_are_required_and_validated_before_writes(self):
         self.identity, self.release = fixture("devel")

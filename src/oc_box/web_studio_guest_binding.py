@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from threading import Event
+from time import monotonic
 
 if __package__:
     from . import (
@@ -9,6 +10,7 @@ if __package__:
         web_studio_guest,
         web_studio_guest_native,
         web_studio_guest_owner,
+        web_studio_guest_resident_producer,
         workspace_service,
     )
 else:
@@ -16,6 +18,7 @@ else:
     import web_studio_guest
     import web_studio_guest_native
     import web_studio_guest_owner
+    import web_studio_guest_resident_producer
     import workspace_service
 
 
@@ -25,10 +28,32 @@ class GuestBindingError(ValueError):
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _ResidentLease:
+    """Explicit, private read-only witness shared by the Gateway and its workers."""
+
+    gateway: object
+    owner: web_studio_guest_resident_producer.HeldResidentOwner
+    identity: web_studio_guest_owner.GuestOwnerIdentity
+
+    def current(self, deadline, *, inspect=False):
+        if (
+            self.gateway._resident_lease is not self
+            or self.gateway._owner is not self.owner
+        ):
+            return None
+        return self.owner._borrow(
+            self.gateway, self.identity, deadline, inspect=inspect
+        )
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _OriginalBinding:
     gateway: workspace_service.Gateway
     listener: workspace_service._GatewayListenerProof
-    owner: web_studio_guest_owner.GuestOwnerProof
+    owner: (
+        web_studio_guest_owner.GuestOwnerProof
+        | web_studio_guest_resident_producer.HeldResidentOwner
+    )
     identity: web_studio_guest_owner.GuestOwnerIdentity
     native: web_studio_guest_native.GuestNativeScope
     _retired: Event
@@ -54,7 +79,14 @@ class _OriginalBinding:
             self._retired.set()
         return False
 
-    def current(self):
+    def _owner_current(self, deadline):
+        return (
+            self.owner.current()
+            if deadline is None
+            else self.owner.current(deadline=deadline)
+        )
+
+    def current(self, *, deadline=None):
         """Recheck the exact pair in its expected phase."""
         if self._stopping() or self._retired.is_set():
             return None
@@ -63,7 +95,7 @@ class _OriginalBinding:
                 return None
             if not (
                 _same_owner(self.gateway, self.owner)
-                and self.owner.current() is self.identity
+                and self._owner_current(deadline) is self.identity
                 and _same_owner(self.gateway, self.owner)
             ):
                 self._retired.set()
@@ -98,13 +130,26 @@ class _ManagedBinding(_OriginalBinding):
     """The same exact handoff shape, on a private managed listener only."""
 
     _workers: web_guest_worker_drain.AcceptedWorkers = field(kw_only=True)
+    _resident: _ResidentLease | None = field(default=None, kw_only=True)
 
     def accepts_registry(self, workers):
         return self.listener._managed_binding is self and self._workers is workers
 
-    def current(self):
+    def _owner_current(self, deadline):
+        if self._resident is None:
+            return _OriginalBinding._owner_current(self, deadline)
+        if (
+            self._resident.owner is self.owner
+            and self._resident.identity is self.identity
+        ):
+            return self._resident.current(
+                monotonic() + 2 if deadline is None else deadline
+            )
+        return None
+
+    def current(self, *, deadline=None):
         if self.accepts_registry(self._workers):
-            return _OriginalBinding.current(self)
+            return _OriginalBinding.current(self, deadline=deadline)
         return None
 
     def listener_current(self):
@@ -124,7 +169,7 @@ class _ManagedBinding(_OriginalBinding):
         try:
             checked = (
                 _same_owner(self.gateway, self.owner)
-                and self.owner.current() is self.identity
+                and self._owner_current(None) is self.identity
                 and _same_owner(self.gateway, self.owner)
                 and not self._retired.is_set()
             )
@@ -135,9 +180,14 @@ class _ManagedBinding(_OriginalBinding):
 
 
 def _same_owner(gateway, owner):
+    connection = (
+        owner._producer._gateway_connection
+        if type(owner) is web_studio_guest_resident_producer.HeldResidentOwner
+        else owner.owner.connection
+    )
     return (
         gateway.box is owner.owner.box
-        and gateway.connection is owner.owner.connection
+        and gateway.connection is connection
         and gateway.data == owner.pinned_data()
     )
 
@@ -159,22 +209,39 @@ def bind_unserved(gateway, listener, owner):
     return _bind(gateway, listener, owner, fenced=None)
 
 
-def _bind_managed(gateway, listener, owner, *, fenced, workers):
+def _bind_managed(gateway, listener, owner, *, fenced, workers, resident=None):
     if (
         type(fenced) is not Event
         or fenced.is_set()
         or type(workers) is not web_guest_worker_drain.AcceptedWorkers
     ):
         raise GuestBindingError()
-    return _bind(gateway, listener, owner, fenced=fenced, workers=workers)
+    return _bind(
+        gateway, listener, owner, fenced=fenced, workers=workers, resident=resident
+    )
 
 
-def _bind(gateway, listener, owner, *, fenced, workers=None):
+def _bind(gateway, listener, owner, *, fenced, workers=None, resident=None):
     managed = fenced is not None
+    if resident is not None:
+        if not (
+            managed
+            and type(resident) is _ResidentLease
+            and type(owner) is web_studio_guest_resident_producer.HeldResidentOwner
+            and resident.owner is owner
+            and resident.identity is owner.identity
+            and resident.gateway._gateway is gateway
+            and resident.gateway._listener is listener
+            and resident.gateway._workers is workers
+            and resident.gateway._fenced is fenced
+            and resident.gateway._resident_ready is resident.identity
+        ):
+            raise GuestBindingError()
+    elif type(owner) is not web_studio_guest_owner.GuestOwnerProof:
+        raise GuestBindingError()
     if (
         type(gateway) is not workspace_service.Gateway
         or type(listener) is not workspace_service._GatewayListenerProof
-        or type(owner) is not web_studio_guest_owner.GuestOwnerProof
         or listener._managed is not managed
         or listener._probe_only is managed
         or (managed and not owner._in_original_scope())
@@ -182,13 +249,13 @@ def _bind(gateway, listener, owner, *, fenced, workers=None):
         or (origin := listener.origin(gateway, listening=False)) is None
     ):
         raise GuestBindingError()
-    identity = owner.current()
+    identity = owner.current() if resident is None else resident.identity
     if identity is None or not _same_owner(gateway, owner):
         raise GuestBindingError()
     # Spend the original owner's handoff, not a flag on one reservation.
     # An interrupted or stale first claim cannot be tried on a second socket.
     if (
-        not owner.claim_gateway(identity)
+        (resident is None and not owner.claim_gateway(identity))
         or not _same_owner(gateway, owner)
         or listener.origin(gateway, listening=False) != origin
     ):
@@ -202,7 +269,15 @@ def _bind(gateway, listener, owner, *, fenced, workers=None):
     if not managed:
         return _UnservedBinding(gateway, listener, owner, identity, native, Event())
     binding = _ManagedBinding(
-        gateway, listener, owner, identity, native, Event(), fenced, _workers=workers
+        gateway,
+        listener,
+        owner,
+        identity,
+        native,
+        Event(),
+        fenced,
+        _workers=workers,
+        _resident=resident,
     )
     listener._managed_binding = binding
     return binding

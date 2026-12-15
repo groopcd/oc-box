@@ -32,8 +32,9 @@ _WORKSPACES = frozenset(
 )
 _MAX_ITEMS = 512
 # The flat installer records a compatibility link for each runtime module.
-# Keep the exact list reviewable for ordinary home paths, with a fixed cap.
-_MAX_TEXT = 32 * 1024
+# Keep the exact list reviewable for ordinary home paths, with a fixed cap
+# independent of the item-count and per-path limits.
+_MAX_TEXT = 64 * 1024
 
 
 class UninstallReviewError(ValueError):

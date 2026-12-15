@@ -243,8 +243,8 @@ class NamedStudioCatalog:
         if (
             type(ingress) is not web_app_ingress.NamedAppIngress
             or ingress._binding is not owner.binding
-            or ingress._native_version != studio.NATIVE_VERSION
-            or lease.identity.version != studio.NATIVE_VERSION
+            or not studio._is_studio_version(ingress._native_version)
+            or lease.identity.version != ingress._native_version
             or ingress._endpoint != lease.identity.endpoint
         ):
             _refuse()

@@ -13,6 +13,13 @@ include src/oc_box/features_sidebar_state.mjs
 include src/oc_box/inline_timestamps.mjs src/oc_box/inline_timestamps_tui.mjs
 include src/oc_box/web_sessions.css
 include src/oc_box/web_studio_shell.css src/oc_box/web_studio_shell.mjs
+include src/oc_box/web_manager_read_panels.mjs src/oc_box/web_manager_operation_panels.mjs
+include src/oc_box/web_manager_session_panel.mjs
+include src/oc_box/web_manager_settings_panel.mjs
+include src/oc_box/web_manager_bootstrap.mjs src/oc_box/web_manager_live_panels.mjs src/oc_box/web_manager_studio.css
+include src/oc_box/web_manager_frame_bootstrap.mjs
+include src/oc_box/web_manager_terminal_panel.mjs
+include src/oc_box/web_manager_terminal_viewport.mjs
 include src/oc_box/web_studio_transcript.css src/oc_box/web_studio_transcript.mjs
 include src/oc_box/web_studio_composer.css src/oc_box/web_studio_composer.mjs
 include src/oc_box/web_named_login.html src/oc_box/web_named_login.css src/oc_box/web_named_login.mjs
@@ -21,7 +28,11 @@ include src/oc_box/web_named_studio_client.mjs
 include src/oc_box/web_named_studio_entry.mjs
 include src/oc_box/oc-box-mark.svg src/oc_box/oc-box-mark.png
 recursive-include tests *.py *.mjs
+include tests/studio_mutter_record_area_peer.c tests/studio_xorg_click_classifier.c
+include tests/studio_pipewire_area_peer.c
+include tests/studio_area_snapshot_peer.c
 include tools/host_sandbox.js
 recursive-include tools/native_plugins *.js
 recursive-include tools *.py
+recursive-include tools/studio_installed_fixture *.c *.h
 global-exclude *.py[cod]

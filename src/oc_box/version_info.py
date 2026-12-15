@@ -9,12 +9,12 @@ if __package__:
 else:
     from paths import source_root
 
-VERSION_SERIES = "1.8"
+VERSION_SERIES = "2.0"
 # A source-controlled identity, never an environment/build-time override.
 RELEASE_CHANNEL = "stable"
 # Retain the original stable patch-count baseline across minor-series changes.
 # Absolute counts still order upgrades from installed 0.1/1.0-series launchers.
-VERSION_BASE_COMMIT_COUNT = 29
+VERSION_BASE_COMMIT_COUNT = 1795
 AUTHOR_NAME = "Paulo Dias"
 AUTHOR_EMAIL = "paulo.miguel.dias@gmail.com"
 AI_CONTRIBUTION = "OpenAI coding assistant via OpenCode: implementation, debugging, tests, and documentation."

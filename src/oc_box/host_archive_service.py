@@ -53,8 +53,10 @@ _CHILDREN = "/api/session?parentID={target}&limit=1"
 _DEFAULT_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_BYTES = _DEFAULT_MIN_ARCHIVE_BYTES
 MIN_DYNAMIC_ARCHIVE_BYTES = 16 * 1024 * 1024
-MAX_DYNAMIC_ARCHIVE_BYTES = 256 * 1024 * 1024
+_BASE_DYNAMIC_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_DYNAMIC_ARCHIVE_BYTES = 512 * 1024 * 1024
 _DYNAMIC_RAM_DIVISOR = 8
+_HIGH_DYNAMIC_RAM_DIVISOR = 16
 _READBACK_HEADROOM_BYTES = 16 * 1024 * 1024
 _MAX_HEADER = 8192
 _MAX_REPLY = 65536
@@ -112,11 +114,12 @@ def _host_mem_available_bytes():
 def direct_archive_limit(max_bytes=None):
     """Compute the direct-HTTP archive byte bound from live host free memory.
 
-    Uses 1/8 of live ``MemAvailable`` clamped to ``[16 MiB, 256 MiB]`` so low-RAM
-    hosts shrink the in-memory direct buffer and spill large transcripts to the
-    CLI path, while hosts with headroom keep large sessions on the fast direct
-    path. Falls back to ``MAX_ARCHIVE_BYTES`` (64 MiB) if ``/proc/meminfo`` is
-    unavailable, and honors any explicitly lowered ``MAX_ARCHIVE_BYTES``.
+    Uses 1/8 of live ``MemAvailable`` up to 256 MiB, and 1/16 above 256 MiB up
+    to 512 MiB (clamped to ``[16 MiB, 512 MiB]``), so low/medium-RAM hosts keep
+    in-memory buffers conservative while high-RAM hosts (>= 8 GiB available)
+    keep 256–512 MiB sessions on the fast direct path. Falls back to
+    ``MAX_ARCHIVE_BYTES`` (64 MiB) if ``/proc/meminfo`` is unavailable, and
+    honors any explicitly lowered ``MAX_ARCHIVE_BYTES``.
     """
     if max_bytes is not None:
         if type(max_bytes) is not int or max_bytes < 1:
@@ -132,6 +135,11 @@ def direct_archive_limit(max_bytes=None):
     if type(available) is not int or available <= 0:
         return min(configured, ceiling)
     dynamic = available // _DYNAMIC_RAM_DIVISOR
+    if dynamic > _BASE_DYNAMIC_ARCHIVE_BYTES:
+        dynamic = max(
+            _BASE_DYNAMIC_ARCHIVE_BYTES,
+            available // _HIGH_DYNAMIC_RAM_DIVISOR,
+        )
     return max(MIN_DYNAMIC_ARCHIVE_BYTES, min(ceiling, dynamic))
 
 
@@ -283,10 +291,116 @@ def _resolve_executable(executable, env, *, operation="archive"):
         raise DirectArchiveError("binding", operation=operation) from None
 
 
+_FORBIDDEN_INFO_KEYS = frozenset(
+    {"parentID", "permission", "permissions", "fork", "revert"}
+)
+
+
+def _extract_archive_parts(archive_id, archive, *, operation="write"):
+    if (
+        type(archive) is not dict
+        or type(info := archive.get("info")) is not dict
+        or type(info.get("id")) is not str
+        or info.get("id") != archive_id
+        or any(type(key) is not str for key in info)
+        or bool(info.keys() & _FORBIDDEN_INFO_KEYS)
+        or type(messages := archive.get("messages")) is not list
+    ):
+        raise DirectArchiveError("binding", operation=operation)
+    return info, messages
+
+
+def _encode_import_body(info, messages, cwd_str, limit, *, operation="write"):
+    dumps = json.dumps
+    body = bytearray()
+
+    def append_bytes(chunk):
+        if len(chunk) > limit - len(body):
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
+        body.extend(chunk)
+
+    try:
+        prefix = (
+            '{"location":'
+            + dumps(
+                {"directory": cwd_str},
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + ',"info":'
+            + dumps(info, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+            + ',"messages":['
+        ).encode("utf-8")
+        append_bytes(prefix)
+        for idx, msg in enumerate(messages):
+            encoded = dumps(
+                msg, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            if idx:
+                append_bytes(b",")
+            append_bytes(encoded)
+        append_bytes(b"]}")
+    except DirectArchiveError:
+        raise
+    except (ValueError, TypeError, RecursionError):
+        raise DirectArchiveError("binding", operation=operation) from None
+    return body
+
+
+def _assert_str_dict_keys(root, *, operation="write"):
+    active = set()
+    verified = set()
+    stack = [(root, False)]
+    while stack:
+        current, leaving = stack.pop()
+        obj_id = id(current)
+        if leaving:
+            active.discard(obj_id)
+            verified.add(obj_id)
+            continue
+        if obj_id in verified:
+            continue
+        if isinstance(current, dict):
+            if obj_id in active:
+                raise DirectArchiveError("binding", operation=operation)
+            active.add(obj_id)
+            stack.append((current, True))
+            for key, value in current.items():
+                if type(key) is not str:
+                    raise DirectArchiveError("binding", operation=operation)
+                if isinstance(value, (dict, list, tuple)):
+                    stack.append((value, False))
+        elif isinstance(current, (list, tuple)):
+            if obj_id in active:
+                raise DirectArchiveError("binding", operation=operation)
+            active.add(obj_id)
+            stack.append((current, True))
+            for item in current:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, False))
+
+
+def _prepare_import_body_from_dict(
+    archive_id, archive, cwd_str, *, max_bytes=None, operation="write"
+):
+    if not _valid_archive_id(archive_id) or type(cwd_str) is not str:
+        raise DirectArchiveError("binding", operation=operation)
+    limit = direct_archive_limit(max_bytes)
+    info, messages = _extract_archive_parts(archive_id, archive, operation=operation)
+    _assert_str_dict_keys(info, operation=operation)
+    _assert_str_dict_keys(messages, operation=operation)
+    del archive
+    try:
+        return _encode_import_body(info, messages, cwd_str, limit, operation=operation)
+    finally:
+        del info, messages
+
+
 def _prepare_import_body(
     archive_id, payload_bytes, cwd_str, *, max_bytes=None, operation="write"
 ):
-    if not _valid_archive_id(archive_id):
+    if not _valid_archive_id(archive_id) or type(cwd_str) is not str:
         raise DirectArchiveError("binding", operation=operation)
     if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
         raise DirectArchiveError("binding", operation=operation)
@@ -308,40 +422,12 @@ def _prepare_import_body(
     except (ValueError, RecursionError):
         raise DirectArchiveError("binding", operation=operation) from None
     del raw
-    if (
-        type(archive) is not dict
-        or type(info := archive.get("info")) is not dict
-        or info.get("id") != archive_id
-        or bool(
-            info.keys() & {"parentID", "permission", "permissions", "fork", "revert"}
-        )
-        or type(messages := archive.get("messages")) is not list
-    ):
-        raise DirectArchiveError("binding", operation=operation)
+    info, messages = _extract_archive_parts(archive_id, archive, operation=operation)
     del archive
-    payload = {
-        "location": {"directory": cwd_str},
-        "info": info,
-        "messages": messages,
-    }
-    del info, messages
     try:
-        encoder = json.JSONEncoder(
-            allow_nan=False, ensure_ascii=False, separators=(",", ":")
-        )
-        body = bytearray()
-        for part in encoder.iterencode(payload):
-            encoded = part.encode("utf-8")
-            if len(encoded) > limit - len(body):
-                raise DirectArchiveError("oversize", mutated=False, operation=operation)
-            body.extend(encoded)
-    except DirectArchiveError:
-        raise
-    except (ValueError, TypeError, RecursionError):
-        raise DirectArchiveError("binding", operation=operation) from None
+        return _encode_import_body(info, messages, cwd_str, limit, operation=operation)
     finally:
-        del payload
-    return body
+        del info, messages
 
 
 def _readable(*fds, timeout=0):
@@ -679,7 +765,7 @@ class _Exchange:
             raise DirectArchiveError("request", operation=self.operation)
         size = int(length)
         while len(body) < size:
-            chunk = self._read(min(65536, size - len(body)))
+            chunk = self._read(min(262144, size - len(body)))
             if not chunk:
                 raise DirectArchiveError("request", operation=self.operation)
             body.extend(chunk)
@@ -858,9 +944,18 @@ def _run_write(
                             cwd_str, cwd_fd, expected_exe_sig, is_elf, host_binary
                         )
                         child.own_socket(port, peer, deadline)
+                        del_header = exchange.header(
+                            "DELETE",
+                            _SESSION.format(target=quoted),
+                            authenticated=True,
+                            close=False,
+                        )
                         category = "request"
                         mutated = True
-                        del_code, _, _ = exchange.delete(_SESSION.format(target=quoted))
+                        exchange.send(del_header)
+                    del_code, _, _ = exchange.receive(
+                        close=False, allow_empty_status=(200, 204)
+                    )
                     if del_code not in (200, 204, 404):
                         raise DirectArchiveError(
                             "request", mutated=mutated, operation=operation
@@ -927,6 +1022,9 @@ def _run_write(
 
     if isinstance(error, (KeyboardInterrupt, SystemExit)):
         error.history_destination_cleanup_failed = not clean
+        if mutated:
+            with contextlib.suppress(AttributeError, TypeError):
+                error.mutated = True
         raise error from None
     if error is not None or not clean:
         raise DirectArchiveError(
@@ -1101,23 +1199,28 @@ def archive_session_direct(
     env,
     cwd,
     archive_id,
-    payload_bytes,
+    payload_bytes=None,
     *,
+    archive_dict=None,
     replace=False,
     expected_version=None,
     fence_version=None,
     gate=contextlib.nullcontext,
     deadline=None,
     max_bytes=None,
+    before_readback=None,
 ):
     """Archive one session via two sequential, positively retired stdio servers.
 
-    ``S_write`` performs optional child-cascade check + delete (when
-    ``replace=True``) and ``POST /api/experimental/session/import``, then
-    positively retires before ``S_read`` starts to perform independent
+    Pass either encoded ``payload_bytes`` or an already-parsed ``archive_dict``
+    (never both or neither). ``S_write`` performs optional child-cascade check +
+    delete (when ``replace=True``) and ``POST /api/experimental/session/import``,
+    then positively retires before ``S_read`` starts to perform independent
     ``GET /api/experimental/session/<archive_id>/export`` readback.
     """
     if type(replace) is not bool:
+        raise DirectArchiveError("binding", operation="archive")
+    if before_readback is not None and not callable(before_readback):
         raise DirectArchiveError("binding", operation="archive")
     exec_path, exe_sig, is_elf, host_binary, fenced, cwd_str, deadline = (
         _validate_common(
@@ -1133,9 +1236,17 @@ def archive_session_direct(
         )
     )
     limit = direct_archive_limit(max_bytes)
-    body = _prepare_import_body(
-        archive_id, payload_bytes, cwd_str, max_bytes=limit, operation="write"
-    )
+    if (payload_bytes is None) == (archive_dict is None):
+        raise DirectArchiveError("binding", operation="write")
+    if archive_dict is not None:
+        body = _prepare_import_body_from_dict(
+            archive_id, archive_dict, cwd_str, max_bytes=limit, operation="write"
+        )
+    else:
+        body = _prepare_import_body(
+            archive_id, payload_bytes, cwd_str, max_bytes=limit, operation="write"
+        )
+    del payload_bytes, archive_dict
     body_len = len(body)
     try:
         _run_write(
@@ -1165,6 +1276,8 @@ def archive_session_direct(
             max(limit, body_len) + headroom,
         )
     try:
+        if before_readback is not None:
+            before_readback()
         return _run_readback(
             exec_path,
             exe_sig,
@@ -1180,6 +1293,10 @@ def archive_session_direct(
         )
     except DirectArchiveError as exc:
         exc.mutated = True
+        raise
+    except BaseException as exc:
+        with contextlib.suppress(AttributeError, TypeError):
+            exc.mutated = True
         raise
 
 

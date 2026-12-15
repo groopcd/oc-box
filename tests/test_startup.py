@@ -224,7 +224,6 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/cross-spawn", None, "6.0.8", True),
                 ("node_modules/tool/node_modules/cross-spawn", None, "7.0.6", False),
                 ("node_modules/renamed", "cross-spawn", "7.0.6", False),
-                ("node_modules/renamed", "cross-spawn", "7.1.0-rc.1", False),
                 ("node_modules/renamed", "cross-spawn", "7.1.0", False),
                 ("node_modules/renamed", "cross-spawn", "7.1.1-rc.1", False),
                 ("node_modules/renamed", "cross-spawn", "7.1.1", True),

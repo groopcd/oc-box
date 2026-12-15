@@ -444,8 +444,7 @@ class TransportTest(HistoryTestCase):
             [sys.executable, "-I", "-S", "-c", "import os; os.write(1, b'x' * 8192)"],
             {},
         )
-        with patch.object(history, "MAX_OUTPUT_BYTES", 32):
-            self.assert_refused(lambda: history._read_bridge(command))
+        self.assert_refused(lambda: history._read_bridge(command, limit=32))
         command = box.ContainerCommand(
             [sys.executable, "-I", "-S", "-c", "print('[]'); raise SystemExit(2)"], {}
         )

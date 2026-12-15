@@ -57,32 +57,31 @@ see [private-output troubleshooting](cli.md#private-output-capture-and-uv-python
 
 ## Recommended first install
 
-**First installation — GitHub path with vault and TUI for a published stable 1.8 target:**
+**First installation — GitHub path (installs `web`, `vault`, and `tui` by default):**
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh -s -- --stable --with-vault --with-tui
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh
 oc-box --version
 oc-box doctor
 ```
 
-Stable `1.8` and development `1.9` support the dashboard. Older stable `1.6`
-targets do not support `--with-tui`. Dependencies stay private to the GitHub
-installation. This does not initialize or unlock a vault, change credential
-policy, launch the dashboard or start a workspace. The command downloads and
+Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web`, `vault`,
+and `tui` by default** on both GitHub (`install.sh` / `install.py`) and PyPI
+(`pipx install oc-box` / `uv tool install oc-box`). Pass `--no-vault` or
+`--no-tui` to `install.sh` / `install.py` if you prefer a minimal CLI install
+without them (`--with-vault` and `--with-tui` remain accepted for backwards
+compatibility). Dependencies stay private to the installation and load lazily on
+demand. Installing does not initialize or unlock a vault, change credential
+policy, launch the dashboard, or start a workspace. The command downloads and
 runs the public installer; review it first if preferred.
 
-For a verified fresh installation the current development bootstrap sets a
-default for [Ctrl-click host opening](cli.md#experimental-ctrl-click-host-file-opening).
-Reinstalling or upgrading an unmarked installation does not set that default.
-Ordinary PyPI installs and older bootstraps do not establish it.
-
-**Already installed?** Use the existing installation, without rerunning curl:
+**Already installed?** Upgrade through your existing installation owner
+(upgrading to `2.0`+ installs `web`, `vault`, and `tui` by default):
 
 ```sh
-oc-box upgrade --vault --tui  # Add both extras on the saved channel
-# Or request either extra independently:
-oc-box upgrade --vault
-oc-box upgrade --tui
+oc-box upgrade                # Update on the saved channel (stable by default)
+oc-box upgrade --devel        # Switch to the 2.1.x development channel
+oc-box upgrade --vault --tui  # Backwards-compatible explicit extras request
 ```
 
 These upgrade flags require a launcher release that supports them and a
@@ -243,11 +242,11 @@ CLI or creates a competing launcher. Editable source installations must update
 their checkout separately. Package auto-update stays disabled.
 
 If more than one method is installed, check `command -v oc-box`.
-The current public versions are stable `1.8.N` and development `1.9.N.dev0`;
+The current public versions are stable `2.0.N` and development `2.1.N.dev0`;
 `oc-box --version` also records
 `+gHASH` for provenance. Ordinary package installs select stable unless
-prereleases are explicitly requested. PyPI releases are separate from ordinary
-GitHub commits.
+prereleases are explicitly requested, and include `web`, `vault`, and `tui` by
+default. PyPI releases are separate from ordinary GitHub commits.
 
 ### GitHub installations
 
@@ -302,8 +301,10 @@ oc-box upgrade --devel --vault --tui   # Both
 
 These work from stable or development installations without switching owners.
 Use `oc-box upgrade --vault` or `oc-box upgrade --tui` to follow the saved channel.
-Both `1.8` and `1.9` support the dashboard, but older stable `1.6` targets refuse
-an explicit `--tui` request. Selecting a channel alone does not request new extras.
+Starting with `2.0` (`master`) and `2.1` (`devel`), `web`, `vault`, and `tui`
+are installed by default (with `--vault` / `--tui` kept backwards-compatible);
+earlier `1.8`/`1.9` required opt-in, and older stable `1.6` targets refuse an
+explicit `--tui` request. Selecting a channel alone does not remove saved extras.
 Existing extras remain requested, but only supported extras are installed in each target.
 
 No newer release is required to add an extra to the selected release. A repeated

@@ -21,6 +21,7 @@ if __package__:
         runtime_safeguard,
         runtime_slot,
         uninstall_tty,
+        web_studio_guest_durable_fence as guest_fence,
         workspace_control,
         workspace_identity,
         workspace_podman,
@@ -35,6 +36,7 @@ else:
     import runtime_safeguard
     import runtime_slot
     import uninstall_tty
+    import web_studio_guest_durable_fence as guest_fence
     import workspace_control
     import workspace_identity
     import workspace_podman
@@ -56,6 +58,10 @@ _MUTATION_SECONDS = 180
 _PROFILE = "6.2.0"
 _CONFIG_FILES = podman_config_layers.FILES
 _PREEXEC_MARKER = "/etc/containers/podman_preexec_hooks.txt"
+_STUDIO_UNRESOLVED = (
+    "Managed Studio custody is unresolved or could not be verified. "
+    "Keep the original workspace and its recovery evidence."
+)
 _NAMESPACE_PROBE = """\
 import json, os, re, stat, sys
 stamps = []
@@ -81,6 +87,10 @@ sys.stdout.buffer.write(json.dumps(stamps).encode("ascii") + b"\\n" + mountinfo)
 
 class Refused(ValueError):
     """Fixed diagnostic only."""
+
+
+class _StudioSpawnRefused(RuntimeError):
+    """Keep custody refusal distinct from a Podman transport failure."""
 
 
 def _require(condition, message):
@@ -1678,6 +1688,31 @@ def _registered(box, path, ident):
     return registration, data, guard
 
 
+def _require_studio_absent(path, ident, *, directory=None):
+    """A managed fence, including a torn slot, is not a discard authority."""
+    try:
+        if directory is not None:
+            # The stale cleanup caller has the exclusive lifecycle and
+            # directory locks, and an independently pinned registration.
+            guest_fence._require_absent(directory)
+        else:
+            _require(
+                guest_fence.lookup(path, ident).status is guest_fence.Status.ABSENT,
+                _STUDIO_UNRESOLVED,
+            )
+    except (OSError, guest_fence.GuestFenceError):
+        raise Refused(_STUDIO_UNRESOLVED) from None
+
+
+@contextlib.contextmanager
+def _ordinary_studio_disposal(path, ident, data):
+    try:
+        with guest_fence.ordinary_route(path, ident, registration=data) as recheck:
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise Refused(_STUDIO_UNRESOLVED) from None
+
+
 @dataclass(frozen=True)
 class Resources:
     scope: tuple
@@ -2001,20 +2036,40 @@ def discard(box, ident):
             "Guarded disposal requires the full workspace ID.",
         )
         path = box.state_root() / "workspaces" / ident / "workspace.json"
-        registration, _, _ = _registered(box, path, ident)
+        _require_studio_absent(path, ident)
+        registration, data, _ = _registered(box, path, ident)
         with (
             _workspace_lock(path, registration) as check_lock,
+            _ordinary_studio_disposal(path, ident, data) as check_studio,
             workspace_control.disposal_admission(path) as observe,
-            Engine(box) as engine,
+            contextlib.ExitStack() as stack,
         ):
 
-            def check(*, reviewed=None):
+            def check_scope():
                 check_lock()
+                check_studio()
+
+            check_scope()
+            engine = stack.enter_context(Engine(box))
+
+            def check(*, reviewed=None):
+                check_scope()
                 plan = _plan(
                     box, path, ident, engine, observe=observe, reviewed=reviewed
                 )
-                check_lock()
+                check_scope()
                 return plan
+
+            @contextlib.contextmanager
+            def spawn_removal():
+                nonlocal attempted
+                try:
+                    check_scope()
+                except guest_fence.GuestFenceError:
+                    # The pinned transport translates ValueError to a transport error.
+                    raise _StudioSpawnRefused(_STUDIO_UNRESOLVED) from None
+                attempted = True
+                yield
 
             reviewed = check()
             if not uninstall_tty.confirm_review(_review(reviewed), f"DISCARD {ident}"):
@@ -2049,8 +2104,7 @@ def discard(box, ident):
                     check(reviewed=reviewed) == expected,
                     "The reviewed disposal scope changed; no further removal was attempted.",
                 )
-                attempted = True
-                engine.remove(kind, target)
+                engine.remove(kind, target, spawn_gate=spawn_removal)
                 expected = replace(expected, **{field_name: None})
                 _require(
                     check(reviewed=reviewed) == expected,
@@ -2068,7 +2122,7 @@ def discard(box, ident):
                 file=sys.stderr,
             )
         raise
-    except Refused as exc:
+    except (Refused, _StudioSpawnRefused) as exc:
         detail = (
             " The result may be partial; inspect what remains before taking further action."
             if attempted

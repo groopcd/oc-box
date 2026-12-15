@@ -26,6 +26,9 @@ _POLL_SECONDS = 0.5
 _WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
 _REGISTRATION_BYTES = 1024 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_ANCESTOR_FLAGS = (
+    getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+)
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
@@ -141,10 +144,12 @@ def _bounded_read(directory, name, maximum, *, private=False):
 def _open_registry_root(root):
     # The journal's raw configured state path must not be resolved. Open every
     # ancestor from / without following links, keeping only the current fd.
-    directory = os.open("/", _DIRECTORY_FLAGS)
+    parts = root.parts[1:]
+    directory = os.open("/", _ANCESTOR_FLAGS if parts else _DIRECTORY_FLAGS)
     try:
-        for component in root.parts[1:]:
-            child = os.open(component, _DIRECTORY_FLAGS, dir_fd=directory)
+        for index, component in enumerate(parts, 1):
+            flags = _DIRECTORY_FLAGS if index == len(parts) else _ANCESTOR_FLAGS
+            child = os.open(component, flags, dir_fd=directory)
             os.close(directory)
             directory = child
     except BaseException:

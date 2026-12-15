@@ -246,7 +246,7 @@ class SessionSyncTests(unittest.TestCase):
         next_expected = (json.dumps(changed, indent=2) + "\n").encode()
         checksum = hashlib.sha256(expected).hexdigest()
         next_checksum = hashlib.sha256(next_expected).hexdigest()
-        for cap, changed_encodings in ((1024 * 1024, 1), (1024, 2)):
+        for cap, changed_encodings in ((1024 * 1024, 1), (1024, 1)):
             with (
                 self.subTest(cap=cap),
                 patch.object(box, "_HISTORY_ARCHIVE_BUFFER", cap),
@@ -263,6 +263,7 @@ class SessionSyncTests(unittest.TestCase):
                 self.assertEqual(private.stat().st_ino, previous_inode)
                 self.assertEqual(encode.call_count, 1)
                 self.assertEqual(private.read_bytes(), expected)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
 
                 encode.reset_mock()
                 self.assertEqual(
@@ -271,6 +272,7 @@ class SessionSyncTests(unittest.TestCase):
                 )
                 self.assertEqual(encode.call_count, changed_encodings)
                 self.assertEqual(private.read_bytes(), next_expected)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
 
                 # Even same-size corruption needs repair; the previously
                 # verified host checkpoint is still the freshly computed hash.
@@ -280,6 +282,58 @@ class SessionSyncTests(unittest.TestCase):
                     next_checksum,
                 )
                 self.assertEqual(private.read_bytes(), next_expected)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+                # Failed before_replace cleans up any oversized staging file.
+                with self.assertRaises(RuntimeError):
+                    box._write_history_archive(
+                        private,
+                        original,
+                        next_checksum,
+                        before_replace=lambda: (_ for _ in ()).throw(
+                            RuntimeError("stop")
+                        ),
+                    )
+                self.assertEqual(private.read_bytes(), next_expected)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_json_byte_chunks_fast_archive_path_matches_json_dumps_byte_for_byte(self):
+        cases = [
+            {"info": {"id": "ses_1", "nested": {}}, "messages": []},
+            {
+                "info": {"id": "ses_2", "title": 'línea \\ 🧪\n"quoted"'},
+                "messages": [
+                    {"id": "msg_1", "type": "user", "text": "hello\nworld"},
+                    {
+                        "id": "msg_2",
+                        "type": "assistant",
+                        "content": [
+                            {"type": "text", "text": "line1\nline2"},
+                            {
+                                "empty_dict": {},
+                                "empty_list": [],
+                                "vals": [True, False, None, 1.5],
+                            },
+                        ],
+                    },
+                ],
+            },
+            {
+                "info": {"id": "ses_3"},
+                "messages": [{"id": "msg_1", "text": "x" * 70000}],
+                "oc_box_interrupted": {"assistant": 2},
+            },
+            {
+                "messages": [{"a": 1}, {"b": [2, 3]}],
+                "info": {"id": "ses_4"},
+            },
+            {"non_archive": [1, 2, 3]},
+        ]
+        for idx, sample in enumerate(cases):
+            with self.subTest(case=idx):
+                expected = (json.dumps(sample, indent=2) + "\n").encode("utf-8")
+                actual = b"".join(box._json_byte_chunks(sample))
+                self.assertEqual(actual, expected)
 
     def test_sync_archive_fast_copy_preserves_native_payload_and_bytes(self):
         ident = "ses_root"

@@ -1,0 +1,11 @@
+{
+  "name": "@oc-box/studio-provider",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./provider.mjs",
+  "dependencies": {
+    "@opencode/ai": "2.4.1",
+    "effect": "4.1.0"
+  }
+}

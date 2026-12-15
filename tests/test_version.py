@@ -57,9 +57,12 @@ class ReleaseVersionPolicyTests(unittest.TestCase):
                         )
 
                     with (
-                        self.subTest(name=name, dirty=dirty, series=series, channel=channel),
+                        self.subTest(
+                            name=name, dirty=dirty, series=series, channel=channel
+                        ),
                         patch.object(version.subprocess, "run", side_effect=git),
                         patch.object(version, "VERSION_SERIES", series),
+                        patch.object(version, "VERSION_BASE_COMMIT_COUNT", 29),
                         patch.object(version, "RELEASE_CHANNEL", channel),
                     ):
                         self.assertEqual(
@@ -229,7 +232,9 @@ class VersionTests(unittest.TestCase):
                 patch.object(version, "VERSION_SERIES", series),
             ):
                 with patch.object(version, "RELEASE_CHANNEL", channel):
-                    self.assertEqual(version.source_version(100), f"{series}.100{suffix}")
+                    self.assertEqual(
+                        version.source_version(100), f"{series}.100{suffix}"
+                    )
 
     def test_channel_is_not_an_environment_override_and_unknown_source_fails(self):
         for channel in ("stable", "devel"):
@@ -262,7 +267,7 @@ class VersionTests(unittest.TestCase):
         ):
             from oc_box.install import main as install_main
 
-            self.assertEqual(install_main([]), 0)
+            self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
         installed = home / ".local/share/oc-box"
         self.assertEqual(version.get_version_info(installed), expected)
         self.assertEqual(

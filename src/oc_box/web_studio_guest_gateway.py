@@ -1,5 +1,6 @@
 """Private owning-only managed Gateway, with a separate Studio opt-in."""
 
+from enum import Enum
 import re
 import socket
 from threading import Event, Lock, Thread, current_thread
@@ -14,6 +15,8 @@ if __package__:
         web_studio_guest_binding,
         web_studio_guest_http,
         web_studio_guest_owner,
+        web_studio_guest_resident_producer,
+        workspace_control,
         workspace_service,
     )
 else:
@@ -24,6 +27,8 @@ else:
     import web_studio_guest_binding
     import web_studio_guest_http
     import web_studio_guest_owner
+    import web_studio_guest_resident_producer
+    import workspace_control
     import workspace_service
 
 
@@ -44,7 +49,11 @@ class _ManagedGateway:
 
     def __init__(self, owner, *, port=0, studio=False):
         if (
-            type(owner) is not web_studio_guest_owner.GuestOwnerProof
+            type(owner)
+            not in (
+                web_studio_guest_owner.GuestOwnerProof,
+                web_studio_guest_resident_producer.HeldResidentOwner,
+            )
             or not owner._in_original_scope()
             or type(port) is not int
             or not 0 <= port <= 65535
@@ -57,6 +66,7 @@ class _ManagedGateway:
         self._gateway = self._listener = self._binding = self._acceptor = None
         self._studio_requested = studio
         self._studio = None
+        self._resident_lease = self._resident_ready = None
         self._retained_result = None
         self._workers = web_guest_worker_drain.AcceptedWorkers(activities_per_worker=1)
         self._relays_lock = Lock()
@@ -67,6 +77,11 @@ class _ManagedGateway:
         self._start_attempted = self._started = self._accept_finished = False
         self._listener_closed = False
         self._pending_accept = None
+        if (
+            type(owner) is web_studio_guest_resident_producer.HeldResidentOwner
+            and not owner._reserve_gateway(self)
+        ):
+            raise web_studio_guest_binding.GuestBindingError()
 
     @property
     def binding(self):
@@ -92,12 +107,31 @@ class _ManagedGateway:
         started = False
         try:
             owner = self._owner
+            if type(owner) is web_studio_guest_resident_producer.HeldResidentOwner:
+                self._resident_lease = web_studio_guest_binding._ResidentLease(
+                    self, owner, owner.identity
+                )
+                self._resident_ready = self._probe_resident(
+                    deadline=monotonic() + _EXEC_SECONDS,
+                )
+                if self._resident_ready is not owner.identity:
+                    return False
             gateway = self._gateway = workspace_service.Gateway(
-                owner.owner.box, owner.pinned_data(), owner.owner.connection, self._port
+                owner.owner.box,
+                owner.pinned_data(),
+                owner.owner.connection
+                if self._resident_lease is None
+                else owner._producer._gateway_connection,
+                self._port,
             )
             proof = self._listener = gateway._reserve_listener(managed=True)
             binding = self._binding = web_studio_guest_binding._bind_managed(
-                gateway, proof, owner, fenced=self._fenced, workers=self._workers
+                gateway,
+                proof,
+                owner,
+                fenced=self._fenced,
+                workers=self._workers,
+                resident=self._resident_lease,
             )
             if proof.origin(gateway, listening=False) != binding.native.binding.origin:
                 return False
@@ -130,6 +164,42 @@ class _ManagedGateway:
             finally:
                 self._start_done.set()
 
+    def _probe_resident(self, *, deadline):
+        """One fixed foreground worker, counted before any possible spawn."""
+        lease = self._resident_lease
+        if (
+            lease is None
+            or current_thread() is not self._foreground
+            or not lease.owner._control_withheld()
+        ):
+            return None
+
+        def current(until):
+            return (
+                lease.owner._control_withheld()
+                and lease.current(until) is lease.identity
+            )
+
+        process = web_guest_duplex_exec._DuplexProcess()
+        with self._relays_lock:
+            self._relays.add(process)
+        try:
+            process.start(
+                lease,
+                deadline=deadline,
+                current=current,
+                running=lease.owner._in_original_scope,
+            )
+        finally:
+            if process.retire() is not True:
+                self._failed.set()
+            else:
+                with self._relays_lock:
+                    self._relays.remove(process)
+        if not self._failed.is_set() and current(deadline):
+            return lease.identity
+        return None
+
     def _fence(self):
         self._fenced.set()
         try:
@@ -157,6 +227,13 @@ class _ManagedGateway:
             while not self._fenced.is_set():
                 if monotonic() >= checked_until:
                     if self._binding.current() is not self._binding.native.binding:
+                        break
+                    if self._resident_lease is not None and (
+                        self._resident_lease.current(
+                            monotonic() + _OBSERVE_INTERVAL, inspect=True
+                        )
+                        is not self._binding.identity
+                    ):
                         break
                     if self._studio is not None:
                         self._studio.expire()
@@ -248,7 +325,12 @@ class _ManagedGateway:
                 else None
             )
             web_guest_duplex_host.pump_worker(
-                self._workers, use, tunnel, initial, pairing_path=pairing
+                self._workers,
+                use,
+                tunnel,
+                initial,
+                pairing_path=pairing,
+                identity=self._binding.identity,
             )
         except (OSError, ValueError):
             pass
@@ -323,6 +405,14 @@ class _ManagedGateway:
 _NOT_CAPTURED = object()
 
 
+class _PostDrainReview(Enum):
+    REFUSED = "refused"
+    WAITING = "waiting"
+    UNCONFIRMED = "unconfirmed"
+    REVOKED = "revoked"
+    OWNER_VERIFIED = "owner-verified"
+
+
 class _RetainedRunResult:
     """Unserved foreground result; owning scope and exact handle must stay held.
 
@@ -340,16 +430,74 @@ class _RetainedRunResult:
         ):
             raise web_studio_guest_binding.GuestBindingError()
         self._gateway = gateway
+        self._owner = gateway._owner
+        self._thread = gateway._foreground
+        self._lock = workspace_service.LIFECYCLE_LOCK.get()
+        self._stop_token = self._owner.stop_token
         self._raw = _NOT_CAPTURED
         self._verdict = None
+        self._drain_binding = None
+        self._drain_acceptor = None
+        self._drain_child = None
+        self._drain_studio = None
+        self._post_drain_failure = None
         gateway._retained_result = self
 
+    def _in_scope(self):
+        return (
+            current_thread() is self._thread
+            and self._gateway._foreground is self._thread
+            and self._gateway._retained_result is self
+            and self._gateway._owner is self._owner
+            and workspace_service.LIFECYCLE_LOCK.get() is self._lock
+            and self._owner.stop_token == self._stop_token
+            and self._owner._in_original_scope()
+        )
+
     def _foreground(self):
-        if (
-            self._gateway._foreground is not current_thread()
-            or not self._gateway._owner._in_original_scope()
-        ):
+        if not self._in_scope():
             raise web_studio_guest_binding.GuestBindingError()
+
+    def _binding_matches(self):
+        gateway, binding = self._gateway, self._drain_binding
+        owner = self._owner
+        if type(owner) is web_studio_guest_resident_producer.HeldResidentOwner:
+            original_child = (
+                owner._same_custody()
+                and (
+                    self._drain_child is owner.custody._child
+                    and owner.owner.child is None
+                    and gateway._resident_lease is binding._resident
+                    and gateway._resident_ready is owner.identity is binding.identity
+                )
+                if type(binding) is web_studio_guest_binding._ManagedBinding
+                else False
+            )
+        else:
+            original_child = owner._child is self._drain_child is owner.owner.child
+        return (
+            type(binding) is web_studio_guest_binding._ManagedBinding
+            and gateway._binding is binding
+            and binding.owner is self._owner
+            and binding.gateway is gateway._gateway
+            and web_studio_guest_binding._same_owner(binding.gateway, self._owner)
+            and binding.listener is gateway._listener
+            and binding.gateway._listener_proof is binding.listener
+            and binding.gateway.listener is binding.listener._listener
+            and self._drain_acceptor is not None
+            and gateway._acceptor is self._drain_acceptor
+            and not self._drain_acceptor.is_alive()
+            and gateway._accept_finished
+            and gateway._pending_accept is None
+            and gateway._listener_closed
+            and binding.listener._listener.fileno() < 0
+            and gateway._studio is self._drain_studio
+            and binding._fenced is gateway._fenced
+            and binding._fenced.is_set()
+            and binding.accepts_registry(gateway._workers)
+            and self._drain_child is not None
+            and original_child
+        )
 
     def capture(self, raw):
         """Capture a raw nonzero/signal result or explicit unknown exactly once."""
@@ -373,11 +521,118 @@ class _RetainedRunResult:
         verdict = web_guest_worker_drain.DrainReview
         if self._verdict in (verdict.VERIFIED, verdict.UNCONFIRMED):
             return self._verdict
+        if self._verdict is None:
+            self._drain_binding = self._gateway._binding
+            self._drain_acceptor = self._gateway._acceptor
+            if type(self._owner) is web_studio_guest_owner.GuestOwnerProof:
+                self._drain_child = self._owner._child
+            else:
+                self._drain_child = self._owner.custody._child
+            self._drain_studio = self._gateway._studio
         self._verdict = verdict.UNCONFIRMED
         try:
             result = self._gateway.drain_review(join_timeout=join_timeout)
+            if result is verdict.VERIFIED and not (
+                self._in_scope() and self._binding_matches()
+            ):
+                return self._verdict
         except (KeyboardInterrupt, Exception):
             return self._verdict
         if type(result) is verdict:
             self._verdict = result
         return self._verdict
+
+    def _work_drained(self):
+        """Recheck the original registered holder census; never drain again."""
+        gateway = self._gateway
+        if (
+            self._verdict is not web_guest_worker_drain.DrainReview.VERIFIED
+            or not self._in_scope()
+            or not self._binding_matches()
+            or gateway._failed.is_set()
+            or not gateway._workers.drained()
+        ):
+            return False
+        with gateway._relays_lock:
+            relays_drained = not gateway._relays
+        return relays_drained and (
+            self._drain_studio is None or self._drain_studio.drained()
+        )
+
+    def _stop_current(self):
+        unchanged = workspace_control.unchanged(self._lock[0], self._stop_token)
+        if unchanged is False:
+            self._post_drain_failure = _PostDrainReview.REVOKED
+        return unchanged is True
+
+    def review_post_drain(self, *, deadline=None):
+        """Review scope for a later read-only native check, never for teardown.
+
+        OWNER_VERIFIED is fresh owner observation only. It is not a native
+        settlement receipt, durable lifecycle admission, or a successful exit.
+        No branch calls shutdown, sends EOF, writes control, syncs, or stops.
+        """
+        review, drain = _PostDrainReview, web_guest_worker_drain.DrainReview
+        if current_thread() is not self._thread:
+            return review.REFUSED
+        if self._post_drain_failure is not None:
+            return self._post_drain_failure
+        if not self._in_scope():
+            self._post_drain_failure = review.REFUSED
+            return self._post_drain_failure
+        if self._raw is _NOT_CAPTURED or self._verdict is None:
+            return review.REFUSED
+        if self._verdict is drain.WAITING:
+            return review.WAITING
+
+        self._post_drain_failure = review.UNCONFIRMED
+        try:
+            if (
+                self._verdict is not drain.VERIFIED
+                or self._raw is None
+                or self._gateway._failed.is_set()
+            ):
+                return self._post_drain_failure
+            if not self._binding_matches():
+                self._post_drain_failure = review.REFUSED
+                return self._post_drain_failure
+            if not self._stop_current():
+                return self._post_drain_failure
+            same_lease = self._drain_binding.lease_current()
+            # A stop can be published during inspect. Only an observed token
+            # change is a revocation; unreadable or uncertain state is not.
+            if not self._stop_current():
+                return self._post_drain_failure
+            if not self._in_scope() or not self._binding_matches():
+                self._post_drain_failure = review.REFUSED
+                return self._post_drain_failure
+            if same_lease is not True:
+                return self._post_drain_failure
+            if self._gateway._resident_lease is not None and (
+                self._gateway._probe_resident(
+                    deadline=monotonic() + _EXEC_SECONDS
+                    if deadline is None
+                    else deadline
+                )
+                is not self._owner.identity
+            ):
+                self._stop_current()  # Classify a positively observed revocation.
+                return self._post_drain_failure
+            if self._gateway._resident_lease is not None and (
+                not self._in_scope()
+                or not self._stop_current()
+                or not self._binding_matches()
+            ):
+                return self._post_drain_failure
+            if not self._gateway._failed.is_set():
+                self._post_drain_failure = None
+                return review.OWNER_VERIFIED
+        except (KeyboardInterrupt, Exception):
+            if self._gateway._resident_lease is not None:
+                # The read-only native probe can observe token loss while
+                # its exact helper is being retired.
+                try:
+                    self._stop_current()
+                except Exception:
+                    pass
+        return self._post_drain_failure

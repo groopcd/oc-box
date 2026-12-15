@@ -7,7 +7,9 @@ import argparse
 import contextlib
 from contextvars import ContextVar
 import fcntl
+import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -23,7 +25,11 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 import uuid
+
+_SUBPROCESS_POPEN = subprocess.Popen
 
 # Older auto-updaters can exec this flat script directly, without the
 # installed wrapper's -B. Keep a pinned install immutable in both cases.
@@ -50,6 +56,7 @@ if __package__:
         startup_output,
         sync_config,
         vault,
+        web_studio_compat,
         workspace_control,
         workspace_identity,
         workspace_reset,
@@ -74,6 +81,7 @@ else:
     import startup_output
     import sync_config
     import vault
+    import web_studio_compat
     import workspace_control
     import workspace_identity
     import workspace_reset
@@ -81,6 +89,8 @@ else:
 
 PACKAGE = Path(__file__).resolve().parent
 APP = paths.source_root(PACKAGE)
+_DEFAULT_WAIT_HISTORY = workspace_service.wait_history
+_DEFAULT_CANCEL_BACKGROUND_JOBS = workspace_service.cancel_background_jobs_on_exit
 LABEL = "io.oc-box.workspace"
 MARKER = ".oc-box-id"
 CONTAINER_OPENCODE = "/opt/oc-box/runtime/bin/opencode"
@@ -507,6 +517,7 @@ def run_tui(command, *, file_drops=None):
     return relay(
         command,
         env=getattr(command, "environment", None),
+        **getattr(command, "engine_spawn_options", {}),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
     )
@@ -590,7 +601,7 @@ def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
                 # a version probe ahead of ordinary credential validation.
                 if version is None:
                     validate_host_drop()
-                    version = detect_opencode_release()
+                    version = resolve_workspace_version(data, args)
                     args._opencode_release = version
                 validate_host_drop(version)
                 enabled = True
@@ -714,11 +725,18 @@ def configure_live_history_sync(path, data, args, version, *, saved=None, persis
         raise BoxError("Invalid live history sync preference.")
     if sidebar is not None and type(sidebar) is not bool:
         raise BoxError("Invalid live history sync sidebar preference.")
+    if is_standalone(data):
+        if requested is not None or sidebar is not None:
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
+        args._live_history_sync_enabled = False
+        args._live_history_sync_sidebar_enabled = False
+        args._live_history_sync_resolved = True
+        return
     if requested is not None or sidebar is not None:
         if version is None:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
         if opencode_compat.major(version) != 2:
             if requested is not None:
@@ -816,9 +834,7 @@ def configure_features_sidebar(path, data, args, version, *, saved=None, persist
         raise BoxError("Invalid features sidebar preference.")
     if requested is not None:
         if version is None:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
         if opencode_compat.major(version) != 2:
             raise BoxError(
@@ -912,7 +928,9 @@ def _client_features_sidebar_payload(
     else:
         image_preview_state = "off"
 
-    if ui_owner:
+    if is_standalone(data):
+        live_sync_state = "standalone"
+    elif ui_owner:
         if live_sync_active:
             live_sync_state = "active"
         elif effective_live_history_sync(args):
@@ -1064,10 +1082,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
                 # Automatic unsupported clients must not add version/helper
                 # probes ahead of ordinary credential validation.
                 validate_host_drop()
-                version = (
-                    getattr(args, "_opencode_release", None)
-                    or detect_opencode_release()
-                )
+                version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             configure_host_clipboard(args, version)
         except BoxError as error:
@@ -1206,6 +1221,33 @@ def state_root():
 
 def _json_byte_chunks(value):
     """Keep the original archive bytes without hashing every JSON token."""
+    if (
+        type(value) is dict
+        and "messages" in value
+        and type(value["messages"]) is list
+        and value["messages"]
+        and all(type(key) is str for key in value)
+    ):
+        dumps = json.dumps
+        items = list(value.items())
+        last_item = len(items) - 1
+        yield b"{\n"
+        for idx, (key, item_value) in enumerate(items):
+            comma = ",\n" if idx < last_item else "\n"
+            key_prefix = "  " + dumps(key) + ": "
+            if key == "messages":
+                yield (key_prefix + "[\n").encode("utf-8")
+                last_msg = len(item_value) - 1
+                for m_idx, msg in enumerate(item_value):
+                    rendered = "    " + dumps(msg, indent=2).replace("\n", "\n    ")
+                    yield (
+                        rendered + (",\n" if m_idx < last_msg else "\n  ]" + comma)
+                    ).encode("utf-8")
+            else:
+                rendered = dumps(item_value, indent=2).replace("\n", "\n  ")
+                yield (key_prefix + rendered + comma).encode("utf-8")
+        yield b"}\n"
+        return
     fragments = json.JSONEncoder(indent=2).iterencode(value)
     parts, size = [], 0
     for fragment in fragments:
@@ -1445,6 +1487,11 @@ def run(
             else subprocess.run
         )
         guarded = runtime_safeguard.current()
+        guarded = runtime_safeguard.current()
+        reviewed_engine = runtime_safeguard.reviewed_engine()
+        command_engine = getattr(argv, "reviewed_engine", None)
+        if command_engine is not None and command_engine is not reviewed_engine:
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
         if action_deadline is not None:
             if history_recovery.FENCE.get() is None or guarded is not None:
                 raise history_recovery.RecoveryError("invalid-command-scope")
@@ -1457,7 +1504,26 @@ def run(
             raise BoxError(
                 "Ambient Podman is not available during guarded purge history."
             )
-        if (
+        if reviewed_engine is not None and (
+            command[:1] == ["podman"] or command_engine is not None
+        ):
+            box = sys.modules[__name__]
+            if kwargs.get("cwd") not in (None, "/") or "executable" in kwargs:
+                raise BoxError("Conflicting reviewed Podman engine selection.")
+            if isinstance(argv, ContainerCommand):
+                if command_engine is None:
+                    raise BoxError("Guarded Podman command lost its reviewed engine.")
+                kwargs.update(argv.engine_spawn_options)
+                environment = kwargs.get("env") or {}
+                if any(
+                    environment.get(key) != value
+                    for key, value in reviewed_engine.environment
+                ):
+                    raise BoxError("Guarded Podman command lost its local environment.")
+            else:
+                command = reviewed_engine.command(box, command)
+                kwargs.update(cwd="/", env=dict(reviewed_engine.environment))
+        elif (
             guarded
             and guarded.engine_env is not None
             and command
@@ -1492,6 +1558,25 @@ def run(
                 return history_recovery.run_admitted(
                     command, lambda: guarded.spawn(sys.modules[__name__]), **options
                 )
+
+        if (
+            command
+            and Path(command[0]).name == "podman"
+            and os.geteuid() != 0
+            and not any(arg.startswith("--root=") for arg in command[1:])
+        ):
+            src_env = os.environ if kwargs.get("env") is None else kwargs["env"]
+            s_conf = src_env.get("CONTAINERS_STORAGE_CONF")
+            if s_conf:
+                xdg = src_env.get("XDG_CONFIG_HOME") or (
+                    os.path.join(src_env["HOME"], ".config")
+                    if src_env.get("HOME")
+                    else ""
+                )
+                if xdg and s_conf == os.path.join(xdg, "containers", "storage.conf"):
+                    cleaned = dict(src_env)
+                    cleaned.pop("CONTAINERS_STORAGE_CONF", None)
+                    kwargs["env"] = cleaned
 
         if capture:
             # Mainline OpenCode can truncate large exports when stdout is a
@@ -1728,6 +1813,21 @@ def validate_project(path):
     return project
 
 
+class _InvalidWorkspaceRegistration(BoxError):
+    def __init__(self, path):
+        self.path = path
+        super().__init__("The selected workspace registration is invalid.")
+
+
+def _read_workspace_selection(path, *, require_project=False):
+    data = read_json(path)
+    if type(data) is not dict or (
+        require_project and type(data.get("project")) is not str
+    ):
+        raise _InvalidWorkspaceRegistration(path)
+    return data
+
+
 def find_workspace(project=None, workspace_id=None, *, allow_identity_change=False):
     if workspace_id:
         if not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
@@ -1735,7 +1835,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
         path = state_root() / "workspaces" / workspace_id / "workspace.json"
         if not path.exists():
             raise BoxError(f"Workspace not found: {workspace_id}")
-        return path, read_json(path)
+        return path, _read_workspace_selection(path)
     project = Path(project or Path.cwd()).resolve()
     marker = project / MARKER
     if marker.is_symlink():
@@ -1760,7 +1860,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
             f"Workspace marker has no matching host registry at {path}. "
             "Restore the registry or check OC_BOX_STATE_HOME/XDG_STATE_HOME before creating a new workspace."
         )
-    data = read_json(path)
+    data = _read_workspace_selection(path, require_project=True)
     if data["project"] != str(project):
         raise BoxError(
             "Workspace marker belongs to another directory; copied markers cannot authorize mounts."
@@ -1787,8 +1887,14 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
 
 def create_workspace(project, distro, *, extra=None):
     ident = uuid.uuid4().hex
-    folder = state_root() / "workspaces" / ident
-    folder.mkdir(parents=True, mode=0o700)
+    root = state_root()
+    if not root.exists():
+        root.mkdir(parents=True, mode=0o700)
+    workspaces_dir = root / "workspaces"
+    if not workspaces_dir.exists():
+        workspaces_dir.mkdir(mode=0o700)
+    folder = workspaces_dir / ident
+    folder.mkdir(mode=0o700)
     (folder / "controller").mkdir(mode=0o700)
     data = {
         "version": 2,
@@ -1828,11 +1934,8 @@ def workspace_lock(path):
             raise BoxError(
                 "This workspace already has an active oc-box process. Exit it before changing its environment."
             ) from exc
-        held = workspace_service.LIFECYCLE_LOCK.set((path, stream))
-        try:
+        with workspace_service._hold_lifecycle_scope(path, stream):
             yield
-        finally:
-            workspace_service.LIFECYCLE_LOCK.reset(held)
 
 
 def repair_workspace(path, data):
@@ -2530,7 +2633,106 @@ def host_cli_env(path):
     return env
 
 
+_STANDALONE_NPM_LATEST_URL = "https://registry.npmjs.org/@opencode/cli/latest"
+_STANDALONE_NPM_MAX_BYTES = 1024 * 1024
+_STANDALONE_VERSION_RE = re.compile(
+    r"^[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$", re.ASCII
+)
+
+
+def is_standalone(data):
+    """True only when workspace metadata explicitly enables standalone isolation."""
+    return isinstance(data, dict) and data.get("standalone") is True
+
+
+def validate_standalone_version(value):
+    """Require an exact canonical 1.x or 2.x release string; reject tags/URLs."""
+    if not isinstance(value, str):
+        raise BoxError(
+            "--opencode-version must be a canonical OpenCode release such as 2.5.1 or 1.19.5."
+        )
+    text = value.strip().removeprefix("v")
+    if not _STANDALONE_VERSION_RE.fullmatch(text):
+        raise BoxError(
+            f"Unsupported --opencode-version {value!r}; use a canonical 1.x or 2.x release such as 2.5.1."
+        )
+    return opencode_compat.version(text)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "Redirects are not permitted.", headers, fp
+        )
+
+
+def resolve_standalone_opencode_version(*, timeout=15):
+    """Resolve the latest stable OpenCode 2.x release anonymously via stdlib HTTPS."""
+    request = urllib.request.Request(
+        _STANDALONE_NPM_LATEST_URL,
+        headers={"User-Agent": "oc-box", "Accept": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise BoxError(
+                    "Unexpected npm registry HTTP status; specify --opencode-version X.Y.Z."
+                )
+            raw = response.read(_STANDALONE_NPM_MAX_BYTES + 1)
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        raise BoxError(
+            "Could not resolve the latest stable OpenCode release from npm. "
+            "Check network connectivity or specify --opencode-version X.Y.Z."
+        ) from exc
+    if len(raw) > _STANDALONE_NPM_MAX_BYTES:
+        raise BoxError(
+            "npm registry metadata exceeded the safety limit; specify --opencode-version X.Y.Z."
+        )
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BoxError(
+            "Invalid npm registry metadata; specify --opencode-version X.Y.Z."
+        ) from exc
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if (
+        not isinstance(version, str)
+        or not _STANDALONE_VERSION_RE.fullmatch(version)
+        or not version.startswith("2.")
+    ):
+        raise BoxError(
+            "Could not verify a stable OpenCode 2.x version from npm; specify --opencode-version X.Y.Z."
+        )
+    return version
+
+
+def resolve_workspace_version(data, args=None, *, isolated=False):
+    """Return the pinned standalone version without probing host OpenCode, or probe host."""
+    if is_standalone(data):
+        cached = getattr(args, "_opencode_release", None) if args is not None else None
+        pinned = cached if cached is not None else data.get("opencode_version")
+        if not isinstance(pinned, str) or not pinned:
+            raise BoxError(
+                "Standalone workspace is missing its pinned opencode_version. "
+                "Set one explicitly with 'oc-box reset --opencode-version X.Y.Z'."
+            )
+        return validate_standalone_version(pinned)
+    cached = getattr(args, "_opencode_release", None) if args is not None else None
+    if cached is not None:
+        return cached
+    return detect_opencode_release(isolated=isolated)
+
+
 def host_command(data, *arguments):
+    if is_standalone(data):
+        raise BoxError("Standalone workspaces never execute host OpenCode commands.")
     release = data.get("opencode_version", "1.0.0")
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
@@ -2555,6 +2757,10 @@ def detect_opencode_release(*, isolated=False):
 
 
 def private_host_env(path, data):
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces never access host OpenCode data or databases."
+        )
     env = host_cli_env(path)
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
@@ -2649,6 +2855,8 @@ def container_build_plugin(release="1.0.0"):
 
 def container_env(data):
     home = data["home"]
+    mode = credentials.effective_policy(data)["mode"]
+    isolated_env = is_standalone(data) or mode == "none"
     env = {
         "HOME": home,
         "XDG_CONFIG_HOME": home + "/.config",
@@ -2662,41 +2870,53 @@ def container_env(data):
         "OPENCODE_CONFIG": home + "/.config/opencode/oc-box-profile.json",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "TERM": os.environ.get("TERM", "xterm-256color"),
-        "LEMONADE_BASE_URL": "http://host.containers.internal:13305/api/v1",
+        **(
+            {}
+            if isolated_env
+            else {"LEMONADE_BASE_URL": "http://host.containers.internal:13305/api/v1"}
+        ),
     }
     # Pass provider/MCP credentials and explicit settings, never host PATH,
     # loader settings, Unix agent/engine sockets, or sandbox proxy variables.
     forwarded = {}
-    global_vault = credentials.effective_policy(data)["mode"] == "vault"
-    for key, value in os.environ.items():
-        if global_vault and key not in ("COLORTERM", "LANG", "LEMONADE_BASE_URL"):
-            continue
-        if (
-            key.endswith(("_API_KEY", "_TOKEN"))
-            or key
-            in (
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "BRAVE_API_KEY",
-                "GITHUB_TOKEN",
-                "GH_TOKEN",
-                "COLORTERM",
-                "LANG",
-                "LEMONADE_BASE_URL",
-            )
-        ) and "\0" not in value:
-            forwarded[key] = value
-    settings = (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "oc-box/config.json"
-    )
-    if not global_vault and settings.is_file():
-        extra = read_json(settings).get("pass_env", [])
-        for key in extra:
-            if not isinstance(key, str) or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key):
-                raise BoxError("Invalid pass_env entry in oc-box/config.json")
-            if key in os.environ:
-                forwarded[key] = os.environ[key]
+    global_vault = mode == "vault"
+    if mode == "none":
+        for key in ("COLORTERM", "LANG"):
+            value = os.environ.get(key)
+            if isinstance(value, str) and "\0" not in value:
+                forwarded[key] = value
+    else:
+        for key, value in os.environ.items():
+            if global_vault and key not in ("COLORTERM", "LANG", "LEMONADE_BASE_URL"):
+                continue
+            if (
+                key.endswith(("_API_KEY", "_TOKEN"))
+                or key
+                in (
+                    "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "BRAVE_API_KEY",
+                    "GITHUB_TOKEN",
+                    "GH_TOKEN",
+                    "COLORTERM",
+                    "LANG",
+                    "LEMONADE_BASE_URL",
+                )
+            ) and "\0" not in value:
+                forwarded[key] = value
+        settings = (
+            Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+            / "oc-box/config.json"
+        )
+        if not global_vault and settings.is_file():
+            extra = read_json(settings).get("pass_env", [])
+            for key in extra:
+                if not isinstance(key, str) or not re.fullmatch(
+                    r"[A-Z_][A-Z_0-9]*", key
+                ):
+                    raise BoxError("Invalid pass_env entry in oc-box/config.json")
+                if key in os.environ:
+                    forwarded[key] = os.environ[key]
     env.update(credentials.forwarded(data, forwarded))
     # Apply after project/agent files, without lifting Plan or subagent rules.
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
@@ -2714,8 +2934,47 @@ class ContainerCommand(list):
     """Keep forwarded values out of argv/process listings and error messages."""
 
     def __init__(self, arguments, environment):
+        self.reviewed_engine = runtime_safeguard.reviewed_engine()
+        if self.reviewed_engine is not None:
+            if arguments[:2] != ["podman", "--remote=false"] or any(
+                environment.get(key) != value
+                for key, value in self.reviewed_engine.environment
+            ):
+                raise BoxError("Guarded Podman command lost its reviewed engine.")
+            arguments = self.reviewed_engine.command(sys.modules[__name__], arguments)
         super().__init__(arguments)
+        if (
+            self.reviewed_engine is None
+            and os.geteuid() != 0
+            and not any(arg.startswith("--root=") for arg in arguments[1:])
+            and isinstance(environment, dict)
+            and environment.get("CONTAINERS_STORAGE_CONF")
+        ):
+            xdg = environment.get("XDG_CONFIG_HOME") or (
+                os.path.join(environment["HOME"], ".config")
+                if environment.get("HOME")
+                else ""
+            )
+            if xdg and environment["CONTAINERS_STORAGE_CONF"] == os.path.join(
+                xdg, "containers", "storage.conf"
+            ):
+                environment = dict(environment)
+                environment.pop("CONTAINERS_STORAGE_CONF", None)
         self.environment = environment
+
+    @property
+    def engine_spawn_options(self):
+        if self.reviewed_engine is None:
+            return {}
+        if self.reviewed_engine is not runtime_safeguard.reviewed_engine():
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
+        prefix = self.reviewed_engine.prefix(sys.modules[__name__])
+        if tuple(self[: len(prefix)]) != prefix or any(
+            self.environment.get(key) != value
+            for key, value in self.reviewed_engine.environment
+        ):
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
+        return {"cwd": "/"}
 
 
 def maintenance_host_env():
@@ -2768,6 +3027,7 @@ def maintenance_command(data):
             "exec",
             "-i",
             "-t",
+            "--detach-keys=",
             "--workdir",
             container_project(data),
             data["container"],
@@ -2909,7 +3169,7 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         environment,
     )
     if interactive and sys.stdin.isatty() and sys.stdout.isatty():
-        result.append("-t")
+        result.extend(["-t", "--detach-keys="])
     result.extend(["--workdir", container_project(data)])
     # Keep container HOME/XDG/config settings from changing the host Podman
     # process's storage/config discovery. Only these non-secret settings belong
@@ -2935,7 +3195,7 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         if key in _CONTAINER_ONLY_EXEC_ENV:
             result.extend(["--env", f"{key}={value}"])
         else:
-            environment[key] = value
+            result.environment[key] = value
             result.extend(["--env", key])
     if command and command[0] == CONTAINER_OPENCODE:
         command = (
@@ -3143,8 +3403,12 @@ def config_archive(
     history_only=False,
     activity_timeline=False,
     inline_timestamps=False,
+    standalone=None,
+    seed_host_config=False,
 ):
     """Snapshot user config as bytes. Extracted only inside the container."""
+    is_isolated = is_standalone(data) if standalone is None else bool(standalone)
+    include_host = (not is_isolated) or bool(seed_host_config)
     source = (
         Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
         / "opencode"
@@ -3160,11 +3424,14 @@ def config_archive(
     if image_preview:
         if not v2:
             raise BoxError("--image-preview requires native OpenCode 2.x.")
-        preview_config = (
-            image_preview_cli_config()
-            if image_preview_snapshot is None
-            else image_preview_snapshot
-        )
+        if not include_host:
+            preview_config = b'{"$schema": "https://opencode.ai/v2/cli.json"}\n'
+        else:
+            preview_config = (
+                image_preview_cli_config()
+                if image_preview_snapshot is None
+                else image_preview_snapshot
+            )
     local_plugins = {}
     replacements = {}
     sandbox_version = None
@@ -3174,13 +3441,14 @@ def config_archive(
             from . import ui_state
         else:
             import ui_state
-        if (source / "plugins/oc-box-ui-state").exists() or (
-            source / "plugins/oc-box-ui-state"
-        ).is_symlink():
+        if include_host and (
+            (source / "plugins/oc-box-ui-state").exists()
+            or (source / "plugins/oc-box-ui-state").is_symlink()
+        ):
             raise BoxError(
                 "Generated UI-state helper conflicts with an existing host plugin."
             )
-    if v2 and source.is_dir():
+    if include_host and v2 and source.is_dir():
         candidates = set()
         configured = {}
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
@@ -3240,15 +3508,19 @@ def config_archive(
                     if local == file:
                         replacements[target] = config_home + "/" + str(directory)
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
 
         def add_bytes(name, content, mode=0o600):
             info = tarfile.TarInfo(name)
             info.size = len(content)
             info.mode = mode
+            info.mtime = 0
             archive.addfile(info, io.BytesIO(content))
 
-        for file in sorted(_config_archive_paths(source)):
+        for file in sorted(_config_archive_paths(source)) if include_host else ():
             relative = file.relative_to(source)
             if (
                 (image_preview and relative.parts[0] == "cli.json")
@@ -3350,17 +3622,18 @@ def config_archive(
         )
         original = (
             (source / "AGENTS.md").read_text()
-            if (source / "AGENTS.md").is_file()
+            if include_host and (source / "AGENTS.md").is_file()
             else ""
         )
         add_bytes("AGENTS.md", (original + note).encode())
         # A final local-scope overlay enables native integrations only when
         # omitted, and selects the container shell, without changing user files.
         merged = {}
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
-            file = source / filename
-            if file.is_file():
-                merged.update(parse_jsonc(file.read_text()))
+        if include_host:
+            for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+                file = source / filename
+                if file.is_file():
+                    merged.update(parse_jsonc(file.read_text()))
         if v2 and (local_plugins or sandbox_version):
             provider_config = rewrite_config(
                 {key: merged[key] for key in ("provider", "providers") if key in merged}
@@ -3402,9 +3675,90 @@ def config_archive(
     return buffer.getvalue()
 
 
-def ensure_opencode_version(data, version):
-    """Use exactly the host release, including downgrades; never fall back."""
+def verify_standalone_official_digest(version, *, musl=False):
+    """Fetch and verify the official OpenCode 2.x ELF SHA-256 via stdlib HTTPS."""
+    version = validate_standalone_version(version)
+    if opencode_compat.major(version) != 2:
+        raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+    if __package__:
+        from . import native_preflight
+    else:
+        import native_preflight
+    error = (
+        f"Cannot verify official OpenCode {version} artifact from npm. "
+        "Check registry access or disable --verify-runtime."
+    )
+    try:
+        with loading_stage(
+            f"Verifying official OpenCode {version} artifact", stage="version"
+        ):
+            result = run(
+                [
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    native_preflight.ARTIFACT_SOURCE,
+                    version,
+                    *(("--musl",) if musl else ()),
+                ],
+                cwd="/",
+                env={"PATH": runtime_safeguard._HOST_PROBE_PATH, "LANG": "C.UTF-8"},
+                stdin=subprocess.DEVNULL,
+                timeout=120,
+                capture=True,
+                private=True,
+                check=False,
+            )
+    except (OSError, ValueError, BoxError):
+        raise BoxError(error) from None
+    digest = result.stdout.strip() if result.returncode == 0 else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BoxError(error)
+    return digest
+
+
+def _standalone_container_digest(data, *, materialize=None):
+    """Fingerprint or materialize /opt/oc-box/runtime inside a standalone container."""
+    if __package__:
+        from . import native_preflight
+    else:
+        import native_preflight
+    options = (
+        () if materialize is None else ("--materialize", materialize[0], materialize[1])
+    )
+    try:
+        result = podman(
+            "exec",
+            "--workdir",
+            "/",
+            data["container"],
+            *runtime_safeguard.SYSTEM_HELPER,
+            "-c",
+            native_preflight.FINGERPRINT_SOURCE,
+            runtime_safeguard.PREFIX,
+            *options,
+            capture=True,
+            private=True,
+            check=False,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    except (BoxError, OSError, UnicodeError, ValueError):
+        return None
+    digest = result.stdout.strip()
+    return (
+        digest
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", digest)
+        else None
+    )
+
+
+def ensure_opencode_version(data, version, *, path=None):
+    """Use exactly the pinned/host release; verify artifact SHA-256 when enabled."""
     guarded = runtime_safeguard.current()
+    verified_standalone = (
+        not guarded and is_standalone(data) and data.get("verify_runtime") is True
+    )
+    expected_digest = None
     if guarded:
         digest = runtime_safeguard.container_digest(sys.modules[__name__], data)
         install = digest != guarded.record.digest
@@ -3426,6 +3780,34 @@ def ensure_opencode_version(data, version):
                 "The installed OpenCode artifact changed in a guarded workspace; "
                 "no replacement runtime was started."
             )
+    elif verified_standalone:
+        if opencode_compat.major(version) != 2:
+            raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+        has_pinned = False
+        if "runtime_digest" in data:
+            pinned_digest = data.get("runtime_digest")
+            if not (
+                isinstance(pinned_digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", pinned_digest) is not None
+            ):
+                raise BoxError(
+                    "Saved standalone runtime_digest metadata is invalid; "
+                    "refusing to launch. Run 'oc-box reset --recreate' to rebuild cleanly."
+                )
+            if data.get("opencode_version") == version:
+                has_pinned = True
+                expected_digest = pinned_digest
+        if not has_pinned:
+            expected_digest = verify_standalone_official_digest(
+                version, musl=(data.get("distro") == "alpine")
+            )
+        observed = _standalone_container_digest(data)
+        install = observed != expected_digest
+        if install and has_pinned:
+            raise BoxError(
+                "The installed standalone OpenCode binary did not match its pinned SHA-256 digest; "
+                "refusing to launch. Run 'oc-box reset --recreate' to rebuild cleanly."
+            )
     else:
         current = run(
             exec_command(data, [CONTAINER_OPENCODE, "--version"]),
@@ -3439,6 +3821,38 @@ def ensure_opencode_version(data, version):
     if install:
         if guarded:
             runtime_safeguard.install_container(sys.modules[__name__], data)
+        elif verified_standalone:
+            install_command = ContainerCommand(
+                [
+                    "podman",
+                    "exec",
+                    "--workdir",
+                    "/",
+                    data["container"],
+                    *runtime_safeguard.SYSTEM_HELPER,
+                    "-c",
+                    runtime_safeguard._INSTALL_SOURCE,
+                    runtime_safeguard.PREFIX,
+                    version,
+                ],
+                maintenance_host_env(),
+            )
+            run(
+                install_command,
+                stdin=subprocess.DEVNULL,
+                timeout=600,
+                preparation="native-cli-install",
+                detail_step="npm-cli-install",
+            )
+            materialized = _standalone_container_digest(
+                data, materialize=(version, expected_digest)
+            )
+            verified = _standalone_container_digest(data)
+            if materialized != expected_digest or verified != expected_digest:
+                raise BoxError(
+                    f"Installed standalone OpenCode {version} failed SHA-256 artifact verification; "
+                    "refusing to launch."
+                )
         else:
             run(
                 exec_command(
@@ -3459,7 +3873,7 @@ def ensure_opencode_version(data, version):
                 preparation="native-cli-install",
                 detail_step="npm-cli-install",
             )
-    if install or guarded:
+    if install or guarded or verified_standalone:
         installed = run(
             exec_command(data, [CONTAINER_OPENCODE, "--version"]),
             capture=True,
@@ -3470,13 +3884,28 @@ def ensure_opencode_version(data, version):
                 raise BoxError(
                     "The live OpenCode version did not match the guarded runtime."
                 )
+            if is_standalone(data):
+                raise BoxError(
+                    f"OpenCode version mismatch: standalone workspace pins {version}, container reports {installed!r}. Refusing to launch a different version."
+                )
             raise BoxError(
                 f"OpenCode version mismatch: host is {version}, container reports {installed!r}. Refusing to launch a different version."
             )
+    if verified_standalone and expected_digest is not None:
+        if data.get("runtime_digest") != expected_digest:
+            data["runtime_digest"] = expected_digest
+            if path is not None:
+                atomic_json(path, data, durable=True)
     if not lifecycle_output.concise():
-        startup_output.line(
-            f"oc-box: OpenCode {version} matches the host version.", flush=True
-        )
+        if is_standalone(data):
+            startup_output.line(
+                f"oc-box: Standalone OpenCode {version} is ready inside the container.",
+                flush=True,
+            )
+        else:
+            startup_output.line(
+                f"oc-box: OpenCode {version} matches the host version.", flush=True
+            )
 
 
 def prepare_runtime(
@@ -3489,16 +3918,22 @@ def prepare_runtime(
     history_only=False,
     activity_timeline=False,
     inline_timestamps=False,
+    seed_host_config=False,
 ):
     # Owning launches carry the preflight bytes past credential prompts/reset;
     # never reopen that CLI input after resource removal.
     if image_preview and opencode_compat.major(version) != 2:
         raise BoxError("--image-preview requires native OpenCode 2.x.")
+    standalone = is_standalone(data)
     archive_options = {"history_only": True} if history_only else {}
     if activity_timeline and not history_only:
         archive_options["activity_timeline"] = True
     if inline_timestamps and not history_only:
         archive_options["inline_timestamps"] = True
+    if standalone:
+        archive_options["standalone"] = True
+        if seed_host_config:
+            archive_options["seed_host_config"] = True
     archive = (
         config_archive(
             data,
@@ -3509,9 +3944,9 @@ def prepare_runtime(
         if image_preview
         else None
     )
-    # Install the unmodified upstream version currently installed on the host.
+    # Install the exact upstream version (pinned standalone or host-matched).
     # Node/npm/uv are also used by the user's ordinary MCP/LSP setup.
-    ensure_opencode_version(data, version)
+    ensure_opencode_version(data, version, path=path)
     v2 = opencode_compat.major(version) == 2
     if v2:
         # Seed the V2-only database from a consistent SQLite snapshot once.
@@ -3525,7 +3960,10 @@ def prepare_runtime(
     if archive is None:
         archive = config_archive(data, **archive_options)
     unpack = (PACKAGE / "sync_config.py").read_text()
-    copy_command = exec_command(data, ["python3", "-c", unpack, version])
+    copy_command = exec_command(
+        data,
+        ["python3", "-c", unpack, version, *(["--standalone"] if standalone else [])],
+    )
     # binary input requires the binary subprocess mode here.
     try:
         guarded = runtime_safeguard.current()
@@ -3535,6 +3973,7 @@ def prepare_runtime(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "timeout": 60,
+            **getattr(copy_command, "engine_spawn_options", {}),
         }
         proc = (
             history_recovery.run_admitted(
@@ -3659,69 +4098,72 @@ def prepare_runtime(
                         "Installed OpenCode plugin dependencies did not match "
                         "their verified npm lock."
                     )
-    auth = (
-        Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
-        / "opencode/auth.json"
-    )
-    auth_content = None
-    if not v2:
-        auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
-            auth.read_text() if auth.is_file() else None
+    if not standalone:
+        auth = (
+            Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+            / "opencode/auth.json"
         )
-    if auth_content:
-        json.loads(auth_content)
-        target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
-        run(
-            exec_command(data, ["python3", "-c", target]),
-            input=auth_content,
-            capture=True,
-            timeout=30,
-        )
-    mcp_auth = auth.with_name("mcp-auth.json")
-    if not v2 and mcp_auth.is_file():
-        target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
-        run(
-            exec_command(data, ["python3", "-c", target]),
-            input=json.dumps(rewrite_config(read_json(mcp_auth))),
-            capture=True,
-            timeout=30,
-        )
-    if v2:
-        # Credential values move through supported export/import commands and
-        # private in-memory capture/stdin, never argv or a host plaintext file.
-        exported = run(
-            host_command(data, "auth", "export"),
-            env=private_host_env(path, data),
-            cwd=path.parent / "controller",
-            capture=True,
-            private=True,
-            timeout=120,
-        )
-        entries = json.loads(exported.stdout)
-        if not isinstance(entries, list):
-            raise BoxError("Invalid OpenCode 2.x credential export.")
-        # Native saved/OAuth credentials remain independent of env forwarding.
-        # A vault-first launch must not reintroduce an ambient legacy env blob.
-        if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
-            "OPENCODE_AUTH_CONTENT"
-        ):
-            overrides = opencode_compat.legacy_credentials(
-                os.environ["OPENCODE_AUTH_CONTENT"]
+        auth_content = None
+        if not v2:
+            auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
+                auth.read_text() if auth.is_file() else None
             )
-            replaced = {entry["integrationID"] for entry in overrides}
-            entries = [
-                entry for entry in entries if entry.get("integrationID") not in replaced
-            ] + overrides
-        if entries:
+        if auth_content:
+            json.loads(auth_content)
+            target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
             run(
-                exec_command(
-                    data, ["python3", "-c", bridge, "auth", CONTAINER_OPENCODE]
-                ),
-                input=json.dumps(entries),
+                exec_command(data, ["python3", "-c", target]),
+                input=auth_content,
+                capture=True,
+                timeout=30,
+            )
+        mcp_auth = auth.with_name("mcp-auth.json")
+        if not v2 and mcp_auth.is_file():
+            target = "import os,pathlib,sys; p=pathlib.Path(os.environ['XDG_DATA_HOME'])/'opencode/mcp-auth.json'; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(sys.stdin.read()); p.chmod(0o600)"
+            run(
+                exec_command(data, ["python3", "-c", target]),
+                input=json.dumps(rewrite_config(read_json(mcp_auth))),
+                capture=True,
+                timeout=30,
+            )
+        if v2:
+            # Credential values move through supported export/import commands and
+            # private in-memory capture/stdin, never argv or a host plaintext file.
+            exported = run(
+                host_command(data, "auth", "export"),
+                env=private_host_env(path, data),
+                cwd=path.parent / "controller",
                 capture=True,
                 private=True,
-                timeout=240,
+                timeout=120,
             )
+            entries = json.loads(exported.stdout)
+            if not isinstance(entries, list):
+                raise BoxError("Invalid OpenCode 2.x credential export.")
+            # Native saved/OAuth credentials remain independent of env forwarding.
+            # A vault-first launch must not reintroduce an ambient legacy env blob.
+            if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
+                "OPENCODE_AUTH_CONTENT"
+            ):
+                overrides = opencode_compat.legacy_credentials(
+                    os.environ["OPENCODE_AUTH_CONTENT"]
+                )
+                replaced = {entry["integrationID"] for entry in overrides}
+                entries = [
+                    entry
+                    for entry in entries
+                    if entry.get("integrationID") not in replaced
+                ] + overrides
+            if entries:
+                run(
+                    exec_command(
+                        data, ["python3", "-c", bridge, "auth", CONTAINER_OPENCODE]
+                    ),
+                    input=json.dumps(entries),
+                    capture=True,
+                    private=True,
+                    timeout=240,
+                )
     if not reused and not v2:
         # Native config/plugin initialization resolves the SDK and enabled local
         # plugins. Run before terminal takeover so cold downloads have visible
@@ -3820,12 +4262,6 @@ def run_v2_history(data, action, **settings):
         if result.returncode:
             failed(result, "The sealed guarded history request was refused.")
         return result
-    stream = history_reader.EXPORTS.get()
-    if stream is not None:
-        result = stream.run(data, action, settings)
-        if result.returncode:
-            failed(result, "OpenCode 2.x history export helper failed.")
-        return result
     live = workspace_service.live_connection()
     endpoint = (
         {key: live[key] for key in ("url", "password")}
@@ -3833,6 +4269,59 @@ def run_v2_history(data, action, **settings):
         else None
     )
     reader = history_reader.current()
+    worker = _LIVE_EXPORT_WORKER.get()
+    recovery_worker = (
+        worker is not None
+        and reader is not None
+        and action in ("sessions", "export")
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=None
+        )
+    )
+    if recovery_worker:
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        rem = float(reader.remaining())
+        if rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        try:
+            run_kwargs = {
+                "session": settings.get("session"),
+                "wire": action == "export",
+                "timeout": min(180.0, rem),
+            }
+            if action == "export" and settings.get("if_not_match") is not None:
+                run_kwargs["if_not_match"] = settings["if_not_match"]
+            result = worker.run(action, **run_kwargs)
+        except live_history_sync.LiveWorkerError as exc:
+            if not exc.history_source_cleanup_failed and float(reader.remaining()) <= 0:
+                raise history_recovery.RecoveryError("deadline") from None
+            text = (
+                opencode_v2_io.HISTORY_TRANSPORT
+                if exc.category == "transport"
+                else "OpenCode 2.x history worker timed out."
+                if exc.category == "timeout"
+                else "OpenCode 2.x history worker failed."
+            )
+            error = BoxError(text)
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
+            if exc.history_source_cleanup_failed:
+                error.history_source_cleanup_failed = True
+            raise error from None
+        if float(reader.remaining()) <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        if result.returncode:
+            failed(result, "OpenCode 2.x history export helper failed.")
+        return result
+    stream = history_reader.EXPORTS.get()
+    if stream is not None:
+        result = stream.run(data, action, settings)
+        if result.returncode:
+            failed(result, "OpenCode 2.x history export helper failed.")
+        return result
     source_is_live = bool(endpoint) and reader is None
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
@@ -4233,12 +4722,31 @@ def _export_digest_entry(data, ident, host_id, checkpoint, export_sha256, target
 
 
 def _eligible_export_digest(
-    data, state, ident, archives, *, allow_background=False, verified_archives=None
+    data,
+    state,
+    ident,
+    archives,
+    *,
+    allow_background=False,
+    verified_archives=None,
+    verified_archive_keys=None,
 ):
+    reader = history_reader.current()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    live = workspace_service.live_connection()
+    recovery_ok = (
+        reader is not None
+        and _LIVE_EXPORT_WORKER.get() is not None
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=guarded_purge
+        )
+    )
     if (
-        history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
-        or history_recovery.FENCE.get() is not None
+        (
+            not recovery_ok
+            and (reader is not None or history_recovery.FENCE.get() is not None)
+        )
+        or guarded_purge is not None
         or runtime_safeguard.current() is not None
         or (not allow_background and _LIVE_EXPORT_WORKER.get() is None)
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
@@ -4259,6 +4767,10 @@ def _eligible_export_digest(
     ):
         return None
     target = archives / (host_id + ".json")
+    if verified_archive_keys is not None:
+        cache_key = (target, checkpoint, entry["size"])
+        if cache_key in verified_archive_keys:
+            return entry["sha256"] if verified_archive_keys[cache_key] is True else None
     if verified_archives is not None and ident in verified_archives:
         if verified_archives[ident] is not True:
             return None
@@ -4337,6 +4849,112 @@ def _db_hash_entry(
     }
 
 
+def _db_hashes_commitment(db_hashes, inventory_sids, ineligible):
+    """Cryptographically commit to all non-ineligible db_hashes entries."""
+    h = hashlib.sha256(b"oc-box-db-hashes-v1\0")
+    for sid in sorted(inventory_sids):
+        if sid in ineligible:
+            continue
+        entry = db_hashes.get(sid)
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"sha256", "ctx", "size"}
+            or not _valid_sha256(entry.get("sha256"))
+            or not _valid_sha256(entry.get("ctx"))
+            or type(entry.get("size")) is not int
+            or entry["size"] <= 0
+        ):
+            return None
+        h.update(sid.encode("utf-8"))
+        h.update(b"\0")
+        h.update(entry["sha256"].encode("ascii"))
+        h.update(b"\0")
+        h.update(entry["ctx"].encode("ascii"))
+        h.update(b"\0")
+        h.update(str(entry["size"]).encode("ascii"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _db_snapshot_stamp_context(
+    data,
+    disk_state_sha256,
+    schema_sha256,
+    inventory_sids_sha256,
+    ineligible_sorted,
+    db_hashes_sha256,
+):
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "v": 2,
+                "workspace_id": data.get("id"),
+                "project": data.get("project"),
+                "container_project": container_project(data),
+                "opencode_version": data.get("opencode_version"),
+                "disk_state_sha256": disk_state_sha256,
+                "schema_sha256": schema_sha256,
+                "inventory_sids_sha256": inventory_sids_sha256,
+                "ineligible": ineligible_sorted,
+                "db_hashes_sha256": db_hashes_sha256,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _inventory_sids_sha256(sids):
+    return hashlib.sha256(
+        json.dumps(sorted(sids), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _eligible_db_snapshot_stamp(data, state, inventory_sids):
+    """Return validated whole-DB disk-state stamp when safe to short-circuit a zero-write DB."""
+    if not inventory_sids or any(not valid_session_id(sid) for sid in inventory_sids):
+        return None
+    stamp = state.get("db_snapshot_stamp")
+    db_hashes = state.get("db_hashes")
+    if (
+        not isinstance(stamp, dict)
+        or set(stamp) != {"disk_state_sha256", "schema_sha256", "ctx", "ineligible"}
+        or not _valid_sha256(stamp.get("disk_state_sha256"))
+        or not _valid_sha256(stamp.get("schema_sha256"))
+        or not _valid_sha256(stamp.get("ctx"))
+        or not isinstance(stamp.get("ineligible"), list)
+        or not isinstance(db_hashes, dict)
+    ):
+        return None
+    inv_set = set(inventory_sids)
+    inelig = set()
+    for sid in stamp["ineligible"]:
+        if not valid_session_id(sid) or sid not in inv_set:
+            return None
+        inelig.add(sid)
+    inelig_sorted = sorted(inelig)
+    if stamp["ineligible"] != inelig_sorted:
+        return None
+    hashes_commit = _db_hashes_commitment(db_hashes, inventory_sids, inelig)
+    if hashes_commit is None:
+        return None
+    expected_ctx = _db_snapshot_stamp_context(
+        data,
+        stamp["disk_state_sha256"],
+        stamp["schema_sha256"],
+        _inventory_sids_sha256(inventory_sids),
+        inelig_sorted,
+        hashes_commit,
+    )
+    if stamp["ctx"] != expected_ctx:
+        return None
+    return {
+        "disk_state_sha256": stamp["disk_state_sha256"],
+        "schema_sha256": stamp["schema_sha256"],
+        "ineligible": frozenset(inelig),
+    }
+
+
 def _db_hash_candidate(state, ident, archives, inventory_by_sid):
     checkpoint = state.get("synced", {}).get(ident)
     host_id = state.get("host_sessions", {}).get(ident)
@@ -4360,6 +4978,93 @@ def _db_hash_candidate(state, ident, archives, inventory_by_sid):
     return (host_id, checkpoint, inv_sha, entry, archives / (host_id + ".json"))
 
 
+def _recovery_reader_eligible(data, reader, live, *, audited=False, guarded_purge=None):
+    """True only for a live, non-audited, fenced post-stop Reader matching this workspace."""
+    reader_cls = getattr(history_reader, "Reader", None)
+    fence = history_recovery.FENCE.get()
+    ws_id = data.get("id")
+    container_id = data.get("container")
+    return (
+        isinstance(ws_id, str)
+        and bool(ws_id)
+        and isinstance(container_id, str)
+        and bool(container_id)
+        and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and not audited
+        and guarded_purge is None
+        and _GUARDED_PURGE_HISTORY.get() is None
+        and runtime_safeguard.current() is None
+        and _QUIET_SYNC_BINDING.get() is None
+        and workspace_service.quiet_history_source() is None
+        and isinstance(reader_cls, type)
+        and isinstance(reader, reader_cls)
+        and getattr(reader, "audited_host", None) is None
+        and not getattr(reader, "audited_startup", False)
+        and getattr(reader, "_runtime_digest", None) is None
+        and isinstance(fence, tuple)
+        and len(fence) == 2
+        and isinstance(fence[1], history_recovery.Source)
+        and fence[1].container_id == container_id
+        and fence[1].runtime_digest is None
+        and isinstance(reader.child, _SUBPROCESS_POPEN)
+        and reader.child.poll() is None
+        and isinstance(getattr(reader, "data", None), dict)
+        and reader.data.get("id") == ws_id
+        and reader.data.get("container") == container_id
+        and reader.data.get("home") == data.get("home")
+        and container_project(reader.data) == container_project(data)
+        and reader.data.get("opencode_version") == data.get("opencode_version")
+        and isinstance(getattr(reader, "connection", None), dict)
+        and isinstance(live, dict)
+        and live.get("workspace") == ws_id
+        and {k: reader.connection.get(k) for k in ("url", "password")}
+        == {k: live.get(k) for k in ("url", "password")}
+    )
+
+
+def _quiet_sync_source_eligible(
+    data, worker, live, *, audited=False, guarded_purge=None
+):
+    """True only for an exact, verified quiet-source manual sync matching this container."""
+    binding = _QUIET_SYNC_BINDING.get()
+    quiet_source = workspace_service.quiet_history_source()
+    ws_id = data.get("id")
+    container_id = data.get("container")
+    return (
+        isinstance(ws_id, str)
+        and bool(ws_id)
+        and isinstance(container_id, str)
+        and bool(container_id)
+        and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and not audited
+        and guarded_purge is None
+        and runtime_safeguard.current() is None
+        and history_reader.current() is None
+        and history_recovery.FENCE.get() is None
+        and isinstance(binding, _QuietSyncBinding)
+        and binding.start_verified is True
+        and container_id == binding.container
+        and isinstance(quiet_source, workspace_service.HistorySource)
+        and getattr(quiet_source, "exact", False) is True
+        and getattr(quiet_source, "stopped_source", False) is True
+        and workspace_service.LIFECYCLE_LOCK.get() is not None
+        and getattr(quiet_source, "_lifecycle_lock", None)
+        is workspace_service.LIFECYCLE_LOCK.get()
+        and isinstance(getattr(quiet_source, "data", None), dict)
+        and quiet_source.data.get("id") == ws_id
+        and quiet_source.data.get("container") == container_id
+        and quiet_source.data.get("home") == data.get("home")
+        and quiet_source.data.get("opencode_version") == data.get("opencode_version")
+        and isinstance(getattr(quiet_source, "child", None), _SUBPROCESS_POPEN)
+        and quiet_source.child.poll() is None
+        and live is not None
+        and live is getattr(quiet_source, "connection", None)
+        and live.get("workspace") == ws_id
+        and worker is not None
+        and callable(getattr(worker, "db_session_hashes", None))
+    )
+
+
 def _eligible_db_hash(
     data,
     state,
@@ -4372,17 +5077,29 @@ def _eligible_db_hash(
     verified_archives=None,
 ):
     live = workspace_service.live_connection()
+    reader = history_reader.current()
+    worker = _LIVE_EXPORT_WORKER.get()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    ordinary_quit_ok = (
+        reader is None
+        and guarded_purge is None
+        and history_recovery.FENCE.get() is None
+        and runtime_safeguard.current() is None
+        and _QUIET_SYNC_BINDING.get() is None
+        and workspace_service.quiet_history_source() is None
+        and worker is not None
+        and live is not None
+        and live.get("workspace") == data.get("id")
+        and live is _QUIT_EXPORT_CONNECTION.get()
+    )
+    recovery_ok = _recovery_reader_eligible(
+        data, reader, live, audited=False, guarded_purge=guarded_purge
+    )
+    quiet_sync_ok = _quiet_sync_source_eligible(
+        data, worker, live, audited=False, guarded_purge=guarded_purge
+    )
     if (
-        history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
-        or history_recovery.FENCE.get() is not None
-        or runtime_safeguard.current() is not None
-        or _QUIET_SYNC_BINDING.get() is not None
-        or workspace_service.quiet_history_source() is not None
-        or _LIVE_EXPORT_WORKER.get() is None
-        or live is None
-        or live.get("workspace") != data.get("id")
-        or live is not _QUIT_EXPORT_CONNECTION.get()
+        not (ordinary_quit_ok or recovery_ok or quiet_sync_ok)
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
         or ident in force_full
         or not isinstance(db_snapshot, dict)
@@ -4842,10 +5559,21 @@ _DEFAULT_VERIFY_HOST_ARCHIVE = verify_host_archive
 
 
 def _direct_host_archive_eligible(data):
+    reader = history_reader.current()
+    fence = history_recovery.FENCE.get()
+    in_recovery = reader is not None or fence is not None
+    if in_recovery:
+        live = workspace_service.live_connection()
+        if not _recovery_reader_eligible(
+            data,
+            reader,
+            live,
+            audited=getattr(reader, "audited_host", None) is not None,
+            guarded_purge=_GUARDED_PURGE_HISTORY.get(),
+        ):
+            return False
     if (
-        history_reader.current() is not None
-        or history_recovery.FENCE.get() is not None
-        or runtime_safeguard.current() is not None
+        runtime_safeguard.current() is not None
         or _GUARDED_PURGE_HISTORY.get() is not None
         or run is not _DEFAULT_RUN
         or _run_host_archive is not _DEFAULT_RUN_HOST_ARCHIVE
@@ -4861,19 +5589,29 @@ def _direct_host_archive_eligible(data):
 
 
 @contextlib.contextmanager
-def _acquired_host_archive_lock():
+def _acquired_host_archive_lock(*, deadline=None):
     """Acquire the host archive flock, mapping only lock-acquisition OSError."""
     if __package__:
         from . import live_history_sync
     else:
         import live_history_sync
-    cm = live_history_sync.host_archive_lock(state_root(), blocking=True)
+    lock_kwargs = {"blocking": True}
+    if deadline is not None:
+        lock_kwargs["deadline"] = deadline
+    cm = live_history_sync.host_archive_lock(state_root(), **lock_kwargs)
     try:
-        cm.__enter__()
+        acquired = cm.__enter__()
     except OSError:
         raise BoxError(
             "Cannot acquire host archive lock; history sync remains pending."
         ) from None
+    if not acquired:
+        cm.__exit__(None, None, None)
+        if history_recovery.FENCE.get() is not None:
+            raise history_recovery.RecoveryError("deadline")
+        raise BoxError(
+            "Cannot acquire host archive lock; history sync remains pending."
+        )
     try:
         yield
     finally:
@@ -4903,39 +5641,108 @@ def _archive_host_session_direct(
         import host_archive_service
 
     executable = host_command(data)[0]
-    env = private_host_env(path, data)
+    recovery_fenced = history_recovery.FENCE.get() is not None
+    env = None if recovery_fenced else private_host_env(path, data)
     cwd = path.parent / "controller"
     archive_id = archived["info"]["id"]
     direct_limit = host_archive_service.direct_archive_limit()
     direct_cap = max(0, direct_limit - 8192)
+    target_size = None
     if target is not None:
         try:
-            if Path(target).stat().st_size > direct_cap:
+            target_size = Path(target).stat().st_size
+            # Private archive JSON uses indent=2 (~1.3x compact wire JSON); allow
+            # up to 1.5x before pre-rejecting and let _encode_import_body enforce
+            # the exact compact direct_archive_limit() pre-mutation.
+            if target_size > int(direct_cap * 1.5):
                 return False
         except OSError:
-            pass
-    payload_bytes = json.dumps(archived, separators=(",", ":")).encode("utf-8")
-    payload_len = len(payload_bytes)
-    if payload_len > direct_cap:
-        del payload_bytes
-        return False
+            target_size = None
+    direct_fn = host_archive_service.archive_session_direct
+    use_dict_fastpath = (
+        target_size is not None
+        and getattr(direct_fn, "__module__", "") == host_archive_service.__name__
+    )
+    payload_bytes = None
+    if use_dict_fastpath:
+        payload_len = target_size if target_size is not None else 0
+    else:
+        payload_bytes = json.dumps(archived, separators=(",", ":")).encode("utf-8")
+        payload_len = len(payload_bytes)
+        if payload_len > direct_cap:
+            del payload_bytes
+            return False
     version = data.get("opencode_version")
     live_active = workspace_service.live_connection() is not None
     expected_version = version if live_active else None
     write_timeout = host_archive_service.scaled_archive_timeout(payload_len)
-    with _acquired_host_archive_lock():
+    deadline = time.monotonic() + write_timeout
+    gate_kwargs = {}
+    captured_gate_exc = [None]
+    lock_deadline = None
+    if recovery_fenced:
+        rem = history_recovery.remaining()
+        if rem is None or rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        deadline = min(deadline, time.monotonic() + float(rem))
+        lock_deadline = deadline
+
+        @contextlib.contextmanager
+        def _capturing_admit():
+            try:
+                with history_recovery.admit():
+                    yield
+            except (
+                history_recovery.RecoveryError,
+                workspace_control.ControlError,
+            ) as exc:
+                if captured_gate_exc[0] is None:
+                    captured_gate_exc[0] = exc
+                raise
+
+        write_completed = [False]
+
+        def _before_readback():
+            write_completed[0] = True
+            return private_host_env(path, data)
+
+        gate_kwargs["gate"] = _capturing_admit
+        gate_kwargs["before_readback"] = _before_readback
+    else:
+        write_completed = [False]
+    with _acquired_host_archive_lock(
+        **({"deadline": lock_deadline} if lock_deadline is not None else {})
+    ):
+        if env is None:
+            env = private_host_env(path, data)
         try:
-            readback = host_archive_service.archive_session_direct(
-                executable,
-                env,
-                cwd,
-                archive_id,
-                payload_bytes,
-                replace=replace,
-                expected_version=expected_version,
-                fence_version=version,
-                deadline=time.monotonic() + write_timeout,
-            )
+            if use_dict_fastpath:
+                readback = direct_fn(
+                    executable,
+                    env,
+                    cwd,
+                    archive_id,
+                    payload_bytes=None,
+                    archive_dict=archived,
+                    replace=replace,
+                    expected_version=expected_version,
+                    fence_version=version,
+                    deadline=deadline,
+                    **gate_kwargs,
+                )
+            else:
+                readback = direct_fn(
+                    executable,
+                    env,
+                    cwd,
+                    archive_id,
+                    payload_bytes,
+                    replace=replace,
+                    expected_version=expected_version,
+                    fence_version=version,
+                    deadline=deadline,
+                    **gate_kwargs,
+                )
         except host_archive_service.DirectArchiveError as exc:
             if (
                 exc.category in ("unsupported", "oversize")
@@ -4945,8 +5752,22 @@ def _archive_host_session_direct(
                 return False
             if exc.mutated and not replace and state is not None and ident is not None:
                 state.setdefault("host_sessions", {})[ident] = archive_id
-                with contextlib.suppress(OSError):
-                    atomic_json(session_file(path), state)
+                with contextlib.suppress(
+                    OSError,
+                    history_recovery.RecoveryError,
+                    workspace_control.ControlError,
+                ):
+                    with (
+                        history_recovery.admit()
+                        if recovery_fenced
+                        else contextlib.nullcontext()
+                    ):
+                        atomic_json(session_file(path), state)
+            if recovery_fenced and not exc.history_destination_cleanup_failed:
+                if captured_gate_exc[0] is not None:
+                    raise captured_gate_exc[0] from None
+                if exc.category == "deadline":
+                    raise history_recovery.RecoveryError("deadline") from None
             if exc.category == "child-sessions":
                 error = BoxError(
                     "Host archive has linked child sessions; refusing recursive replacement. "
@@ -4963,6 +5784,26 @@ def _archive_host_session_direct(
             if exc.history_destination_cleanup_failed:
                 error.history_destination_cleanup_failed = True
             raise error from None
+        except BaseException as exc:
+            if (
+                (write_completed[0] or getattr(exc, "mutated", False))
+                and not replace
+                and state is not None
+                and ident is not None
+            ):
+                state.setdefault("host_sessions", {})[ident] = archive_id
+                with contextlib.suppress(
+                    OSError,
+                    history_recovery.RecoveryError,
+                    workspace_control.ControlError,
+                ):
+                    with (
+                        history_recovery.admit()
+                        if recovery_fenced
+                        else contextlib.nullcontext()
+                    ):
+                        atomic_json(session_file(path), state)
+            raise
         finally:
             del payload_bytes
     if report is not None:
@@ -4972,24 +5813,42 @@ def _archive_host_session_direct(
     except BaseException:
         if not replace and state is not None and ident is not None:
             state.setdefault("host_sessions", {})[ident] = archive_id
-            with contextlib.suppress(OSError):
-                atomic_json(session_file(path), state)
+            with contextlib.suppress(
+                OSError,
+                history_recovery.RecoveryError,
+                workspace_control.ControlError,
+            ):
+                with (
+                    history_recovery.admit()
+                    if recovery_fenced
+                    else contextlib.nullcontext()
+                ):
+                    atomic_json(session_file(path), state)
         raise
     return True
 
 
 @contextlib.contextmanager
 def _live_export_pass(data):
-    """Hold one pass-local persistent container worker for live V2 sync_sessions."""
+    """Hold one pass-local persistent container worker for live/recovery V2 sync_sessions."""
     live = workspace_service.live_connection()
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
-    if (
+    reader = history_reader.current()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    recovery_live = (
+        reader is not None
+        and run is _DEFAULT_RUN
+        and _recovery_reader_eligible(
+            data, reader, live, audited=False, guarded_purge=guarded_purge
+        )
+    )
+    if not recovery_live and (
         live is None
         or live.get("workspace") != data.get("id")
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
-        or history_reader.current() is not None
-        or _GUARDED_PURGE_HISTORY.get() is not None
+        or reader is not None
+        or guarded_purge is not None
         or runtime_safeguard.current() is not None
         or history_recovery.FENCE.get() is not None
         or run is not _DEFAULT_RUN
@@ -4997,19 +5856,21 @@ def _live_export_pass(data):
         yield
         return
     ordinary_live = (
-        workspace_service.live_worker_eligible(live)
+        not recovery_live
+        and workspace_service.live_worker_eligible(live)
         and binding is None
         and quiet_source is None
     )
     quiet_live = (
-        binding is not None
+        not recovery_live
+        and binding is not None
         and quiet_source is not None
         and quiet_source.exact
         and binding.start_verified
         and data.get("container") == binding.container
-        and isinstance(quiet_source.child, subprocess.Popen)
+        and isinstance(quiet_source.child, _SUBPROCESS_POPEN)
     )
-    if not ordinary_live and not quiet_live:
+    if not ordinary_live and not quiet_live and not recovery_live:
         yield
         return
     if __package__:
@@ -5017,11 +5878,39 @@ def _live_export_pass(data):
     else:
         import live_history_sync
 
-    if quiet_live:
+    if recovery_live:
+        rem = float(reader.remaining())
+        if rem <= 0:
+            raise history_recovery.RecoveryError("deadline")
+        command = reader.command(
+            [
+                "python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                live_history_sync.WORKER_SCRIPT,
+            ]
+        )
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            data=data,
+            command=list(command),
+            command_env=command.environment,
+            version=data.get("opencode_version"),
+            worker_timeout=min(live_history_sync._MAX_WORKER_TIMEOUT, rem + 5.0),
+            action_timeout=min(180.0, rem),
+            startup_timeout=min(45.0, rem),
+            gate=history_recovery.admit,
+            spawn_options=getattr(command, "engine_spawn_options", None),
+        )
+    elif quiet_live:
         command = quiet_source.worker_command(data, live_history_sync.WORKER_SCRIPT)
         worker = live_history_sync.LiveExportWorker(
             {key: live[key] for key in ("url", "password")},
             container_project(data),
+            data=data,
             command=list(command),
             command_env=command.environment,
             version=data.get("opencode_version"),
@@ -5041,6 +5930,12 @@ def _live_export_pass(data):
         try:
             worker.start()
         except live_history_sync.LiveWorkerError as exc:
+            if (
+                recovery_live
+                and not exc.history_source_cleanup_failed
+                and float(reader.remaining()) <= 0
+            ):
+                raise history_recovery.RecoveryError("deadline") from None
             error = BoxError(
                 opencode_v2_io.HISTORY_TRANSPORT
                 if exc.category == "transport"
@@ -5061,15 +5956,30 @@ def _live_export_pass(data):
         _LIVE_EXPORT_WORKER.reset(token)
         try:
             worker.close()
-        except live_history_sync.LiveWorkerError:
-            if caught is not None:
-                caught.history_source_cleanup_failed = True
+        except BaseException as cleanup:
+            if isinstance(cleanup, live_history_sync.LiveWorkerError):
+                if caught is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        caught.history_source_cleanup_failed = True
+                    if isinstance(caught, SystemExit) and caught.code in (None, 0):
+                        caught.code = 1
+                else:
+                    cleanup_err = BoxError(
+                        "OpenCode 2.x history worker cleanup could not be verified."
+                    )
+                    cleanup_err.history_source_cleanup_failed = True
+                    raise cleanup_err from None
             else:
-                cleanup_err = BoxError(
-                    "OpenCode 2.x history worker cleanup could not be verified."
-                )
-                cleanup_err.history_source_cleanup_failed = True
-                raise cleanup_err from None
+                if caught is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        caught.history_source_cleanup_failed = True
+                    if isinstance(caught, SystemExit) and caught.code in (None, 0):
+                        caught.code = 1
+                with contextlib.suppress(AttributeError, TypeError):
+                    cleanup.history_source_cleanup_failed = True
+                if isinstance(cleanup, SystemExit) and cleanup.code in (None, 0):
+                    cleanup.code = 1
+                raise
 
 
 def _verify_host_projection(path, archived, imported, *, guarded_purge=False):
@@ -5203,6 +6113,10 @@ def _require_resolved_history_write(path, data):
 
 
 def sync_sessions(path, data, *, announce=True):
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces keep conversations inside the container volume and do not sync to host OpenCode."
+        )
     started = time.monotonic()
     source_mode = (
         "post-stop-reader"
@@ -5214,6 +6128,7 @@ def sync_sessions(path, data, *, announce=True):
     counts = dict.fromkeys(
         ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"), 0
     )
+    timings = {}
     report = history_recovery.REPORT.get()
     reason = None
     if report is not None:
@@ -5224,7 +6139,9 @@ def sync_sessions(path, data, *, announce=True):
             history_reader.export_pass(sys.modules[__name__], data),
             _live_export_pass(data),
         ):
-            populated = _sync_sessions(path, data, started, source_mode, counts)
+            populated = _sync_sessions(
+                path, data, started, source_mode, counts, timings=timings
+            )
     except BaseException as exc:
         reason = _history_failure_reason(exc)
         if report is not None and reason == "cleanup-unverified":
@@ -5242,6 +6159,10 @@ def sync_sessions(path, data, *, announce=True):
             report.pending_sessions = counts["pending"]
             report.updated_sessions = counts["updated"]
             report.unchanged_sessions = counts["unchanged"]
+        metrics = {key: min(count, 9999) for key, count in counts.items()}
+        for key, value in timings.items():
+            if type(value) is int and value >= 0:
+                metrics[key] = min(value, 9999999)
         lifecycle_output.record(
             "history.pass",
             level="debug",
@@ -5249,7 +6170,7 @@ def sync_sessions(path, data, *, announce=True):
             reason=history_recovery.journal_reason(reason),
             outcome="success" if reason is None else "failure",
             duration_ms=int(max(0, min(time.monotonic() - started, 9999)) * 1000),
-            metrics={key: min(count, 9999) for key, count in counts.items()},
+            metrics=metrics,
         )
     if report is None and populated and announce and not lifecycle_output.concise():
         _announce_history_synced()
@@ -5311,58 +6232,102 @@ def _write_history_archive(
     """Return the digest without replacing a verified unchanged private copy."""
     if not isinstance(checkpoint, str) and publish_gate is None:
         return atomic_json(path, archived, checksum=True)
+    target = Path(path)
     digest, size, buffered = hashlib.sha256(), 0, []
-    for chunk in _json_byte_chunks(archived):
-        digest.update(chunk)
-        size += len(chunk)
-        if buffered is not None:
-            if size > _HISTORY_ARCHIVE_BUFFER:
+    tmp = None
+    stream = None
+    try:
+        for chunk in _json_byte_chunks(archived):
+            digest.update(chunk)
+            size += len(chunk)
+            if stream is not None:
+                stream.write(chunk)
+            elif size > _HISTORY_ARCHIVE_BUFFER:
+                # Spill large archives directly to a private staging file so we
+                # never pay a second full encode pass while keeping RAM bounded.
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                candidate = target.with_name(
+                    target.name + "." + uuid.uuid4().hex + ".tmp"
+                )
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                )
+                tmp = candidate
+                try:
+                    os.fchmod(fd, 0o600)
+                    stream = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                stream.writelines(buffered)
                 buffered = None
+                stream.write(chunk)
             else:
                 buffered.append(chunk)
-    verified = digest.hexdigest()
-    if verified == checkpoint and _archive_matches_checkpoint(path, verified, size):
+        if stream is not None:
+            stream.close()
+            stream = None
+        verified = digest.hexdigest()
+        if verified == checkpoint and _archive_matches_checkpoint(
+            target, verified, size
+        ):
+            return verified
+        if before_replace is not None:
+            before_replace()
+        if tmp is not None:
+            if publish_gate is None:
+                tmp.replace(target)
+            else:
+                with publish_gate():
+                    tmp.replace(target)
+            tmp = None
+            return verified
+        with _atomic_json_file(target, binary=True, publish_gate=publish_gate) as out:
+            out.writelines(buffered)
         return verified
-    if before_replace is not None:
-        before_replace()
-    if buffered is None and publish_gate is None:
-        # Bound extra memory even for very large transcripts. Only a changed
-        # or damaged oversized archive needs the second encoder pass.
-        return atomic_json(path, archived, checksum=True)
-    with _atomic_json_file(path, binary=True, publish_gate=publish_gate) as stream:
-        stream.writelines(_json_byte_chunks(archived) if buffered is None else buffered)
-    return verified
+    finally:
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
-def _sync_sessions(path, data, started, source_mode, counts):
-    report = history_recovery.REPORT.get()
-    if report is not None:
-        report.phase = "source inventory"
-    detailed = not lifecycle_output.concise()
-    phase = time.monotonic() if detailed else None
-    guarded_purge = _GUARDED_PURGE_HISTORY.get()
-    audited = getattr(history_reader.current(), "audited_host", None) is not None
-    worker = _LIVE_EXPORT_WORKER.get()
-    live = workspace_service.live_connection()
-    use_digest_fastpath = (
+_PREFETCH_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+_PREFETCH_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_PREFETCH_MIN_SESSIONS = 4
+_PREFETCH_MAX_WORKERS = 3
+
+
+def _select_quit_fastpath(
+    data, worker, live, *, force_full_all, audited, guarded_purge
+):
+    """Select the highest verified V2 sync fast path without weakening integrity.
+
+    Hierarchy:
+    1. Future native server digest endpoint (capability hook; unused until
+       upstream OpenCode ships a verified server-side digest contract).
+    2. Pinned read-only SQLite ``db_session_hashes`` (ordinary clean Quit,
+       verified quiet ``oc-box sync``, or non-audited post-stop ``history_recovery``).
+    3. Checked HTTP ``export_digests`` (``if_not_match``).
+    4. Full serial export.
+    """
+    reader = history_reader.current()
+    use_digest = (
         opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
         and worker is not None
         and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
         and not audited
-        and history_reader.current() is None
+        and reader is None
         and guarded_purge is None
         and history_recovery.FENCE.get() is None
         and runtime_safeguard.current() is None
     )
-    raw_force_full = _QUIT_FORCE_FULL_SESSIONS.get()
-    force_full_all = raw_force_full is _QUIT_FORCE_ALL
-    force_full = (
-        frozenset(raw_force_full)
-        if isinstance(raw_force_full, (set, frozenset, list, tuple))
-        else frozenset()
-    )
-    use_db_hash_fastpath = (
-        use_digest_fastpath
+    ordinary_db_hash = (
+        use_digest
         and not force_full_all
         and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
         and live is not None
@@ -5372,340 +6337,986 @@ def _sync_sessions(path, data, started, source_mode, counts):
         and workspace_service.quiet_history_source() is None
         and callable(getattr(worker, "db_session_hashes", None))
     )
-    inventory_items = [] if use_db_hash_fastpath else None
-    state = (
-        guarded_purge.inventory(path, data)
-        if guarded_purge is not None
-        else refresh_sessions(path, data, _inventory_out=inventory_items)
-        if inventory_items is not None
-        else refresh_sessions(path, data)
+    quiet_sync_db_hash = (
+        use_digest
+        and not force_full_all
+        and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
+        and _quiet_sync_source_eligible(
+            data, worker, live, audited=audited, guarded_purge=guarded_purge
+        )
     )
-    inventory_by_sid = (
-        {
-            item["id"]: _inventory_item_sha256(item)
-            for item in inventory_items
-            if isinstance(item, dict) and valid_session_id(item.get("id"))
-        }
-        if inventory_items is not None
-        else None
+    recovery_db_hash = (
+        not force_full_all
+        and run is _DEFAULT_RUN
+        and refresh_sessions is _DEFAULT_REFRESH_SESSIONS
+        and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
+        and _recovery_reader_eligible(
+            data, reader, live, audited=audited, guarded_purge=guarded_purge
+        )
     )
-    inventory_seconds = time.monotonic() - phase if detailed else 0
-    source_seconds = archive_seconds = destination_seconds = 0
-    counts["sessions"] = len(state.get("sessions", []))
-    archives = path.parent / "history"
-    archives.mkdir(exist_ok=True, mode=0o700)
-    pending = []
+    if ordinary_db_hash or quiet_sync_db_hash:
+        return "db-hashes", True, True
+    if recovery_db_hash:
+        return "db-hashes", worker is not None, True
+    if use_digest:
+        return "export-digests", True, False
+    return "full", False, False
 
-    @contextlib.contextmanager
-    def publish_archive():
-        private_host_env(path, data)
-        with history_recovery.admit():
-            yield
 
-    pending_reasons = (
-        {}
-        if detailed
-        and report is not None
-        and report.manual
-        and not report.recovery_attempted
-        else None
-    )
-    digests_seeded = False
-    db_snapshot = None
-    db_ineligible = frozenset()
-    db_fastpath_hits = 0
-    db_fastpath_reason = None
-    verified_archives = {}
-    if use_db_hash_fastpath and state.get("sessions"):
-        candidates = {}
-        for sid in state.get("sessions", []):
-            if not valid_session_id(sid) or sid in force_full:
-                continue
-            cand = _db_hash_candidate(state, sid, archives, inventory_by_sid)
-            if cand is not None:
-                candidates[sid] = cand
-        db_phase = time.monotonic() if detailed else None
-        if report is not None:
-            report.phase = "source export"
+def _prefetch_small_exports(data, live, items):
+    """Concurrently prefetch read-only checked exports for small missed sessions."""
+    if len(items) < _PREFETCH_MIN_SESSIONS:
+        return {}
+    if __package__:
+        from . import live_history_sync
+    else:
+        import live_history_sync
+    import concurrent.futures
+    import contextvars
+    import queue
 
-        def _parse_db_snapshot(raw_snapshot):
-            if (
-                isinstance(raw_snapshot, dict)
-                and raw_snapshot.get("ok") is True
-                and raw_snapshot.get("available") is True
-                and _valid_sha256(raw_snapshot.get("schema_sha256"))
-                and isinstance(raw_snapshot.get("hashes"), dict)
-                and isinstance(raw_snapshot.get("ineligible"), list)
-            ):
-                inelig = frozenset(raw_snapshot["ineligible"])
-                return (
-                    {
-                        "ok": True,
-                        "available": True,
-                        "schema_sha256": raw_snapshot["schema_sha256"],
-                        "hashes": raw_snapshot["hashes"],
-                        "ineligible": inelig,
-                    },
-                    inelig,
-                    None,
-                )
-            if __package__:
-                from . import live_history_sync
-            else:
-                import live_history_sync
-            reason = (
-                raw_snapshot.get("reason") if isinstance(raw_snapshot, dict) else None
-            )
-            if (
-                not isinstance(reason, str)
-                or reason not in live_history_sync.DB_HASH_UNAVAILABLE_REASONS
-            ):
-                reason = "unavailable"
-            return None, frozenset(), reason
+    worker_count = min(_PREFETCH_MAX_WORKERS, max(1, len(items) // 2))
+    endpoint = {key: live[key] for key in ("url", "password")}
+    directory = container_project(data)
+    version = data.get("opencode_version")
+    work_queue = queue.Queue()
+    for entry in items:
+        work_queue.put(entry)
+    results = {}
+    results_lock = threading.Lock()
+    total_prefetched_bytes = [0]
+    abort_event = threading.Event()
 
-        def _call_db_hashes():
-            if __package__:
-                from . import live_history_sync
-            else:
-                import live_history_sync
-            for attempt in range(2):
+    def _run_worker():
+        aux = live_history_sync.LiveExportWorker(
+            endpoint,
+            directory,
+            box=sys.modules[__name__],
+            data=data,
+            connection=live,
+            version=version,
+            abort_event=abort_event,
+        )
+        try:
+            aux.start()
+        except Exception:
+            # Propagate cleanup failure if aux.close() cannot verify retirement.
+            aux.close()
+            return
+        try:
+            while not abort_event.is_set():
                 try:
-                    raw_snapshot = worker.db_session_hashes(timeout=60.0)
+                    ident, if_not_match = work_queue.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    body, sha256, unchanged, interrupted = aux.export_checked(
+                        ident,
+                        wire=True,
+                        if_not_match=if_not_match,
+                        timeout=180,
+                    )
+                except live_history_sync.LiveWorkerError:
+                    # Fall back to the primary worker on main thread so all
+                    # pending/transport/retry semantics stay authoritative.
+                    return
+                if unchanged:
+                    if if_not_match is None or sha256 != if_not_match:
+                        return
+                    outcome = ("unchanged", sha256, bool(interrupted))
+                    with results_lock:
+                        results[ident] = outcome
+                else:
+                    body_len = len(body) if isinstance(body, (bytes, bytearray)) else 0
+                    if body_len <= 0 or body_len > _PREFETCH_MAX_ARCHIVE_BYTES:
+                        continue
+                    with results_lock:
+                        if (
+                            total_prefetched_bytes[0] + body_len
+                            > _PREFETCH_MAX_TOTAL_BYTES
+                        ):
+                            return
+                        total_prefetched_bytes[0] += body_len
+                    try:
+                        decoded = json.loads(body)
+                        if not isinstance(decoded, dict) or set(decoded) != {"data"}:
+                            return
+                        exported = decoded["data"]
+                        validate_session_export(exported, ident)
+                        if opencode_compat.directory(exported) != directory:
+                            return
+                    except Exception:
+                        return
+                    outcome = ("exported", exported, sha256, bool(interrupted))
+                    with results_lock:
+                        results[ident] = outcome
+        finally:
+            aux.close()
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=worker_count, thread_name_prefix="oc-box-export-prefetch"
+    ) as pool:
+        cleanup_err = None
+        try:
+            futs = [
+                pool.submit(contextvars.copy_context().run, _run_worker)
+                for _ in range(worker_count)
+            ]
+            for fut in futs:
+                try:
+                    fut.result()
                 except live_history_sync.LiveWorkerError as exc:
-                    text = (
-                        opencode_v2_io.HISTORY_TRANSPORT
-                        if exc.category == "transport"
-                        else "OpenCode 2.x history worker timed out."
-                        if exc.category == "timeout"
-                        else "OpenCode 2.x history worker failed."
-                    )
-                    error = BoxError(text)
-                    if exc.category in ("timeout", "transport"):
-                        error.history_source_read_failed = True
-                    if exc.history_source_cleanup_failed:
-                        error.history_source_cleanup_failed = True
-                    raise error from None
-                if getattr(worker, "_failed", False) is True:
-                    raise BoxError("OpenCode 2.x history worker failed.")
-                if (
-                    attempt == 0
-                    and isinstance(raw_snapshot, dict)
-                    and raw_snapshot.get("ok") is True
-                    and raw_snapshot.get("available") is False
-                    and raw_snapshot.get("reason")
-                    in ("pre-mid-mismatch", "mid-post-mismatch")
-                ):
-                    time.sleep(0.2)
+                    if exc.history_source_cleanup_failed and cleanup_err is None:
+                        cleanup_err = exc
+        except BaseException:
+            abort_event.set()
+            raise
+        if cleanup_err is not None:
+            error = BoxError(
+                "OpenCode 2.x history worker cleanup could not be verified."
+            )
+            error.history_source_cleanup_failed = True
+            raise error from None
+    return results
+
+
+def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
+    report = history_recovery.REPORT.get()
+    if report is not None:
+        report.phase = "source inventory"
+    detailed = not lifecycle_output.concise()
+    phase = time.monotonic()
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
+    audited = getattr(history_reader.current(), "audited_host", None) is not None
+    worker = _LIVE_EXPORT_WORKER.get()
+    live = workspace_service.live_connection()
+    raw_force_full = _QUIT_FORCE_FULL_SESSIONS.get()
+    force_full_all = raw_force_full is _QUIT_FORCE_ALL
+    force_full = (
+        frozenset(raw_force_full)
+        if isinstance(raw_force_full, (set, frozenset, list, tuple))
+        else frozenset()
+    )
+    fastpath_mode, use_digest_fastpath, use_db_hash_fastpath = _select_quit_fastpath(
+        data,
+        worker,
+        live,
+        force_full_all=force_full_all,
+        audited=audited,
+        guarded_purge=guarded_purge,
+    )
+    inventory_seconds = 0.0
+    db_hash_seconds = 0.0
+    archive_check_seconds = 0.0
+    export_seconds = 0.0
+    source_seconds = 0.0
+    archive_seconds = 0.0
+    destination_seconds = 0.0
+    db_fastpath_hits = 0
+
+    def _record_timings():
+        if isinstance(timings, dict):
+            timings["inventory_ms"] = int(max(0.0, inventory_seconds) * 1000)
+            timings["db_hash_ms"] = int(max(0.0, db_hash_seconds) * 1000)
+            timings["archive_check_ms"] = int(max(0.0, archive_check_seconds) * 1000)
+            timings["export_ms"] = int(max(0.0, export_seconds) * 1000)
+            timings["archive_ms"] = int(max(0.0, archive_seconds) * 1000)
+            timings["destination_ms"] = int(max(0.0, destination_seconds) * 1000)
+            timings["db_fastpath_hits"] = min(max(0, int(db_fastpath_hits)), 9999)
+
+    try:
+        inventory_items = [] if use_db_hash_fastpath else None
+        state = (
+            guarded_purge.inventory(path, data)
+            if guarded_purge is not None
+            else refresh_sessions(path, data, _inventory_out=inventory_items)
+            if inventory_items is not None
+            else refresh_sessions(path, data)
+        )
+        inventory_by_sid = (
+            {
+                item["id"]: _inventory_item_sha256(item)
+                for item in inventory_items
+                if isinstance(item, dict) and valid_session_id(item.get("id"))
+            }
+            if inventory_items is not None
+            else None
+        )
+        inventory_seconds = time.monotonic() - phase
+        counts["sessions"] = len(state.get("sessions", []))
+        archives = path.parent / "history"
+        archives.mkdir(exist_ok=True, mode=0o700)
+        pending = []
+
+        @contextlib.contextmanager
+        def publish_archive():
+            private_host_env(path, data)
+            with history_recovery.admit():
+                yield
+
+        pending_reasons = (
+            {}
+            if detailed
+            and report is not None
+            and report.manual
+            and not report.recovery_attempted
+            else None
+        )
+        digests_seeded = False
+        db_snapshot = None
+        db_ineligible = frozenset()
+        db_fastpath_reason = None
+        verified_archives = {}
+        verified_archive_keys = {}
+        if use_db_hash_fastpath and state.get("sessions"):
+            candidates = {}
+            archive_jobs = {}
+            export_digests_map = state.get("export_digests")
+            synced_map = state.get("synced", {})
+            host_sessions_map = state.get("host_sessions", {})
+            for sid in state.get("sessions", []):
+                if not valid_session_id(sid):
                     continue
-                return raw_snapshot
+                if sid not in force_full:
+                    cand = _db_hash_candidate(state, sid, archives, inventory_by_sid)
+                    if cand is not None:
+                        candidates[sid] = cand
+                        archive_jobs.setdefault(
+                            (cand[4], cand[1], cand[3]["size"]), None
+                        )
+                if isinstance(export_digests_map, dict):
+                    ed_entry = export_digests_map.get(sid)
+                    checkpoint = synced_map.get(sid)
+                    host_id = host_sessions_map.get(sid)
+                    if (
+                        isinstance(ed_entry, dict)
+                        and _valid_sha256(checkpoint)
+                        and valid_session_id(host_id)
+                        and _valid_sha256(ed_entry.get("sha256"))
+                        and type(ed_entry.get("size")) is int
+                        and ed_entry["size"] > 0
+                        and ed_entry.get("ctx")
+                        == _export_digest_context(data, sid, host_id, checkpoint)
+                    ):
+                        archive_jobs.setdefault(
+                            (
+                                archives / (host_id + ".json"),
+                                checkpoint,
+                                ed_entry["size"],
+                            ),
+                            None,
+                        )
+            eligible_stamp = (
+                _eligible_db_snapshot_stamp(
+                    data, state, list(state.get("sessions", []))
+                )
+                if not audited and guarded_purge is None
+                else None
+            )
+            disk_state_hint = (
+                eligible_stamp["disk_state_sha256"]
+                if eligible_stamp is not None
+                else None
+            )
+            db_phase = time.monotonic()
+            if report is not None:
+                report.phase = "source export"
 
-        if candidates:
-            import concurrent.futures
-
-            max_workers = min(8, max(1, os.cpu_count() or 4), len(candidates))
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=max_workers, thread_name_prefix="oc-box-archive-check"
-            ) as pool:
-                futures = {
-                    sid: pool.submit(
-                        _archive_matches_checkpoint, cand[4], cand[1], cand[3]["size"]
+            def _parse_db_snapshot(raw_snapshot):
+                if (
+                    isinstance(raw_snapshot, dict)
+                    and raw_snapshot.get("ok") is True
+                    and raw_snapshot.get("available") is True
+                    and raw_snapshot.get("disk_unchanged") is True
+                    and eligible_stamp is not None
+                    and raw_snapshot.get("disk_state_sha256")
+                    == eligible_stamp["disk_state_sha256"]
+                ):
+                    inelig = eligible_stamp["ineligible"]
+                    db_hashes_map = state.get("db_hashes") or {}
+                    rebuilt = {
+                        sid: db_hashes_map[sid]["sha256"]
+                        for sid in state.get("sessions", [])
+                        if sid not in inelig
+                        and isinstance(db_hashes_map.get(sid), dict)
+                        and _valid_sha256(db_hashes_map[sid].get("sha256"))
+                    }
+                    return (
+                        {
+                            "ok": True,
+                            "available": True,
+                            "schema_sha256": eligible_stamp["schema_sha256"],
+                            "hashes": rebuilt,
+                            "ineligible": inelig,
+                            "disk_state_sha256": eligible_stamp["disk_state_sha256"],
+                        },
+                        inelig,
+                        None,
                     )
-                    for sid, cand in candidates.items()
-                }
+                if (
+                    isinstance(raw_snapshot, dict)
+                    and raw_snapshot.get("ok") is True
+                    and raw_snapshot.get("available") is True
+                    and _valid_sha256(raw_snapshot.get("schema_sha256"))
+                    and isinstance(raw_snapshot.get("hashes"), dict)
+                    and isinstance(raw_snapshot.get("ineligible"), list)
+                ):
+                    inelig = frozenset(raw_snapshot["ineligible"])
+                    disk_sha = raw_snapshot.get("disk_state_sha256")
+                    return (
+                        {
+                            "ok": True,
+                            "available": True,
+                            "schema_sha256": raw_snapshot["schema_sha256"],
+                            "hashes": raw_snapshot["hashes"],
+                            "ineligible": inelig,
+                            **(
+                                {"disk_state_sha256": disk_sha}
+                                if _valid_sha256(disk_sha)
+                                else {}
+                            ),
+                        },
+                        inelig,
+                        None,
+                    )
+                if __package__:
+                    from . import live_history_sync
+                else:
+                    import live_history_sync
+                reason = (
+                    raw_snapshot.get("reason")
+                    if isinstance(raw_snapshot, dict)
+                    else None
+                )
+                if (
+                    not isinstance(reason, str)
+                    or reason not in live_history_sync.DB_HASH_UNAVAILABLE_REASONS
+                ):
+                    reason = "unavailable"
+                return None, frozenset(), reason
+
+            def _call_db_hashes():
+                if __package__:
+                    from . import live_history_sync
+                else:
+                    import live_history_sync
+
+                def _invoke_db_hashes(target_worker, *, timeout):
+                    if (
+                        disk_state_hint is not None
+                        and isinstance(
+                            target_worker, live_history_sync.LiveExportWorker
+                        )
+                        and getattr(
+                            getattr(target_worker, "db_session_hashes", None),
+                            "__func__",
+                            None,
+                        )
+                        is live_history_sync.LiveExportWorker.db_session_hashes
+                    ):
+                        return target_worker.db_session_hashes(
+                            timeout=timeout,
+                            if_unchanged_disk_state=disk_state_hint,
+                        )
+                    return target_worker.db_session_hashes(timeout=timeout)
+
+                if worker is None:
+                    reader = history_reader.current()
+                    if not _recovery_reader_eligible(
+                        data, reader, live, audited=audited, guarded_purge=guarded_purge
+                    ):
+                        return None
+                    rem = float(reader.remaining())
+                    if rem <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    reader_timeout = min(60.0, rem)
+                    call_deadline = time.monotonic() + reader_timeout
+                    cmd = reader.command(
+                        [
+                            "python3",
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            live_history_sync.WORKER_SCRIPT,
+                        ]
+                    )
+                    reader_worker = live_history_sync.LiveExportWorker(
+                        {key: live[key] for key in ("url", "password")},
+                        container_project(data),
+                        data=data,
+                        command=list(cmd),
+                        command_env=cmd.environment,
+                        version=data.get("opencode_version"),
+                        worker_timeout=min(120.0, reader_timeout + 5.0),
+                        action_timeout=reader_timeout,
+                        startup_timeout=min(30.0, reader_timeout),
+                        gate=history_recovery.admit,
+                        spawn_options=getattr(cmd, "engine_spawn_options", None),
+                    )
+                    active_exc = None
+                    try:
+                        reader_worker.start()
+                        left = min(
+                            call_deadline - time.monotonic(), float(reader.remaining())
+                        )
+                        if left <= 0:
+                            raise history_recovery.RecoveryError("deadline")
+                        result = _invoke_db_hashes(reader_worker, timeout=left)
+                        if float(reader.remaining()) <= 0:
+                            raise history_recovery.RecoveryError("deadline")
+                        return result
+                    except live_history_sync.LiveWorkerError as exc:
+                        if exc.history_source_cleanup_failed:
+                            error = BoxError(
+                                "OpenCode 2.x history worker cleanup could not be verified."
+                            )
+                            error.history_source_cleanup_failed = True
+                            active_exc = error
+                            raise error from None
+                        if float(reader.remaining()) <= 0:
+                            err = history_recovery.RecoveryError("deadline")
+                            active_exc = err
+                            raise err from None
+                        return None
+                    except BaseException as exc:
+                        active_exc = exc
+                        raise
+                    finally:
+                        try:
+                            reader_worker.close()
+                        except live_history_sync.LiveWorkerError as exc:
+                            if exc.history_source_cleanup_failed:
+                                if active_exc is not None:
+                                    with contextlib.suppress(AttributeError, TypeError):
+                                        active_exc.history_source_cleanup_failed = True
+                                else:
+                                    error = BoxError(
+                                        "OpenCode 2.x history worker cleanup could not be verified."
+                                    )
+                                    error.history_source_cleanup_failed = True
+                                    raise error from None
+                reader = history_reader.current()
+                if worker is not None and reader is not None:
+                    if not _recovery_reader_eligible(
+                        data, reader, live, audited=audited, guarded_purge=guarded_purge
+                    ):
+                        return None
+                    rem = float(reader.remaining())
+                    if rem <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    try:
+                        raw_snapshot = _invoke_db_hashes(worker, timeout=min(60.0, rem))
+                    except live_history_sync.LiveWorkerError as exc:
+                        if (
+                            not exc.history_source_cleanup_failed
+                            and float(reader.remaining()) <= 0
+                        ):
+                            raise history_recovery.RecoveryError("deadline") from None
+                        text = (
+                            opencode_v2_io.HISTORY_TRANSPORT
+                            if exc.category == "transport"
+                            else "OpenCode 2.x history worker timed out."
+                            if exc.category == "timeout"
+                            else "OpenCode 2.x history worker failed."
+                        )
+                        error = BoxError(text)
+                        if exc.category in ("timeout", "transport"):
+                            error.history_source_read_failed = True
+                        if exc.history_source_cleanup_failed:
+                            error.history_source_cleanup_failed = True
+                        raise error from None
+                    if float(reader.remaining()) <= 0:
+                        raise history_recovery.RecoveryError("deadline")
+                    if getattr(worker, "_failed", False) is True:
+                        raise BoxError("OpenCode 2.x history worker failed.")
+                    return raw_snapshot
+                for attempt in range(2):
+                    try:
+                        raw_snapshot = _invoke_db_hashes(worker, timeout=60.0)
+                    except live_history_sync.LiveWorkerError as exc:
+                        text = (
+                            opencode_v2_io.HISTORY_TRANSPORT
+                            if exc.category == "transport"
+                            else "OpenCode 2.x history worker timed out."
+                            if exc.category == "timeout"
+                            else "OpenCode 2.x history worker failed."
+                        )
+                        error = BoxError(text)
+                        if exc.category in ("timeout", "transport"):
+                            error.history_source_read_failed = True
+                        if exc.history_source_cleanup_failed:
+                            error.history_source_cleanup_failed = True
+                        raise error from None
+                    if getattr(worker, "_failed", False) is True:
+                        raise BoxError("OpenCode 2.x history worker failed.")
+                    if (
+                        attempt == 0
+                        and isinstance(raw_snapshot, dict)
+                        and raw_snapshot.get("ok") is True
+                        and raw_snapshot.get("available") is False
+                        and raw_snapshot.get("reason")
+                        in ("pre-mid-mismatch", "mid-post-mismatch")
+                    ):
+                        time.sleep(0.2)
+                        continue
+                    return raw_snapshot
+
+            if archive_jobs:
+                import concurrent.futures
+
+                max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
+                arch_started = time.monotonic()
+
+                def _timed_archive_check(key):
+                    ok = bool(_archive_matches_checkpoint(*key))
+                    return ok, time.monotonic()
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers, thread_name_prefix="oc-box-archive-check"
+                ) as pool:
+                    futures = {
+                        key: pool.submit(_timed_archive_check, key)
+                        for key in archive_jobs
+                    }
+                    db_started = time.monotonic()
+                    try:
+                        raw_snapshot = _call_db_hashes()
+                    except BaseException:
+                        for fut in futures.values():
+                            fut.cancel()
+                        raise
+                    db_hash_seconds = time.monotonic() - db_started
+                    db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
+                        raw_snapshot
+                    )
+                    arch_finished = arch_started
+                    if db_snapshot is None and not use_digest_fastpath:
+                        for fut in futures.values():
+                            fut.cancel()
+                    else:
+                        for key, fut in futures.items():
+                            try:
+                                ok, ended = fut.result()
+                                verified_archive_keys[key] = ok
+                                if ended > arch_finished:
+                                    arch_finished = ended
+                            except Exception:
+                                verified_archive_keys[key] = False
+                    archive_check_seconds = max(0.0, arch_finished - arch_started)
+                    for sid, cand in candidates.items():
+                        verified_archives[sid] = bool(
+                            verified_archive_keys.get(
+                                (cand[4], cand[1], cand[3]["size"]), False
+                            )
+                        )
+            else:
+                db_started = time.monotonic()
                 raw_snapshot = _call_db_hashes()
+                db_hash_seconds = time.monotonic() - db_started
                 db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
                     raw_snapshot
                 )
-                for sid, fut in futures.items():
-                    try:
-                        verified_archives[sid] = bool(fut.result())
-                    except Exception:
-                        verified_archives[sid] = False
-        else:
-            raw_snapshot = _call_db_hashes()
-            db_snapshot, db_ineligible, db_fastpath_reason = _parse_db_snapshot(
-                raw_snapshot
-            )
-        if detailed and db_phase is not None:
             source_seconds += time.monotonic() - db_phase
 
-    def _update_db_hash(sid, host_id, checkpoint, target, *, interrupted, updated):
-        nonlocal digests_seeded
-        if (
-            db_snapshot is not None
-            and not interrupted
-            and not audited
-            and guarded_purge is None
-            and sid not in db_ineligible
-            and sid in db_snapshot["hashes"]
-            and inventory_by_sid is not None
-            and sid in inventory_by_sid
-        ):
-            db_entry = _db_hash_entry(
-                data,
-                sid,
-                host_id,
-                checkpoint,
-                db_snapshot["hashes"][sid],
-                db_snapshot["schema_sha256"],
-                inventory_by_sid[sid],
-                target,
-            )
-            if db_entry is not None:
-                existing_db = state.get("db_hashes")
-                if (
-                    not isinstance(existing_db, dict)
-                    or existing_db.get(sid) != db_entry
-                ):
-                    if not isinstance(existing_db, dict):
-                        state["db_hashes"] = {}
-                    state["db_hashes"][sid] = db_entry
-                    digests_seeded = True
-                return
-        if updated or interrupted or (db_snapshot is not None):
-            existing_db = state.get("db_hashes")
-            if isinstance(existing_db, dict) and sid in existing_db:
-                existing_db.pop(sid, None)
-                digests_seeded = True
-
-    for ident in state.get("sessions", []):
-        if not valid_session_id(ident):
-            raise BoxError("Invalid stored session ID")
-        if db_snapshot is not None and _eligible_db_hash(
-            data,
-            state,
-            ident,
-            archives,
-            db_snapshot=db_snapshot,
-            inventory_by_sid=inventory_by_sid,
-            force_full=force_full,
-            verified_archives=verified_archives,
-        ):
-            db_fastpath_hits += 1
-            counts["unchanged"] += 1
-            continue
-        phase = time.monotonic() if detailed else None
-        if report is not None:
-            report.phase = "source export"
-        digest_out = {} if use_digest_fastpath else None
-        if_not_match = (
-            _eligible_export_digest(
-                data, state, ident, archives, verified_archives=verified_archives
-            )
-            if use_digest_fastpath
-            else None
-        )
-        try:
-            if use_digest_fastpath:
-                exported = export_container_session(
-                    data, ident, if_not_match=if_not_match, digest_out=digest_out
-                )
-            else:
-                exported = export_container_session(data, ident)
-        except HistoryPending as exc:
-            # Keep this session's last good archives and continue with the rest.
+        def _update_db_hash(sid, host_id, checkpoint, target, *, interrupted, updated):
+            nonlocal digests_seeded
             if (
-                not audited
+                db_snapshot is not None
+                and not interrupted
+                and not audited
                 and guarded_purge is None
-                and isinstance(state.get("db_hashes"), dict)
-                and ident in state["db_hashes"]
+                and sid not in db_ineligible
+                and sid in db_snapshot["hashes"]
+                and inventory_by_sid is not None
+                and sid in inventory_by_sid
             ):
-                state["db_hashes"].pop(ident, None)
-                digests_seeded = True
-            pending.append(str(exc))
-            reason = getattr(exc, "history_pending_reason", None)
-            if (
-                reason == "assistant-tail"
-                and re.fullmatch(
-                    r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
-                    str(data.get("opencode_version") or ""),
-                )
-                is not None
-                and data.get("ready") is True
-                and report is not None
-                and report.manual
-                and not report.recovery_attempted
-                and runtime_safeguard.current() is None
-            ):
-                report.review_interrupted = True
-            if pending_reasons is not None:
-                if (
-                    type(reason) is not str
-                    or reason not in opencode_v2_io.PENDING_REASONS
-                ):
-                    reason = "unavailable"
-                pending_reasons[reason] = pending_reasons.get(reason, 0) + 1
-            counts["pending"] += 1
-            continue
-        finally:
-            if detailed:
-                source_seconds += time.monotonic() - phase
-        counts["exported"] += 1
-        if digest_out is not None and digest_out.get("unchanged") is True:
-            was_interrupted = bool(digest_out.get("interrupted"))
-            counts["interrupted"] += was_interrupted
-            host_id = state.get("host_sessions", {}).get(ident)
-            checkpoint = state.get("synced", {}).get(ident)
-            if valid_session_id(host_id) and _valid_sha256(checkpoint):
-                _update_db_hash(
-                    ident,
+                db_entry = _db_hash_entry(
+                    data,
+                    sid,
                     host_id,
                     checkpoint,
-                    archives / (host_id + ".json"),
-                    interrupted=was_interrupted,
-                    updated=False,
+                    db_snapshot["hashes"][sid],
+                    db_snapshot["schema_sha256"],
+                    inventory_by_sid[sid],
+                    target,
                 )
-            counts["unchanged"] += 1
-            continue
-        if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
-            raise BoxError(
-                "Guarded purge cannot discard history omitted by native export."
-            )
-        exported_interrupted = bool(exported.get(opencode_v2_io.INTERRUPTED))
-        counts["interrupted"] += exported_interrupted
-        if report is not None:
-            report.phase = "private archive"
-        phase = time.monotonic() if detailed else None
-        # This freshly decoded export is private to the synchronous archive
-        # step; untouched payload fields need not be deep-copied.
-        archived = archive_session(exported, data, copy_payload=False)
-        del exported
-        target = archives / (archived["info"]["id"] + ".json")
-        checkpoint = state.setdefault("synced", {}).get(ident)
-        if guarded_purge is not None:
-            guarded_purge.check_archive(ident, archived, target, checkpoint, state)
-        digest = _write_history_archive(
-            target,
-            archived,
-            checkpoint,
-            **(
-                {
-                    "before_replace": lambda: guarded_purge.attest_replacement(
-                        ident, target, checkpoint
+                if db_entry is not None:
+                    existing_db = state.get("db_hashes")
+                    if (
+                        not isinstance(existing_db, dict)
+                        or existing_db.get(sid) != db_entry
+                    ):
+                        if not isinstance(existing_db, dict):
+                            state["db_hashes"] = {}
+                        state["db_hashes"][sid] = db_entry
+                        digests_seeded = True
+                    return
+            if updated or interrupted or (db_snapshot is not None):
+                existing_db = state.get("db_hashes")
+                if isinstance(existing_db, dict) and sid in existing_db:
+                    existing_db.pop(sid, None)
+                    digests_seeded = True
+
+        prefetched_exports = {}
+        if (
+            fastpath_mode in ("db-hashes", "export-digests")
+            and worker is not None
+            and not getattr(worker, "_local", False)
+            and getattr(worker, "_box", None) is not None
+            and live is not None
+            and live.get("workspace") == data.get("id")
+            and guarded_purge is None
+            and not audited
+            and history_reader.current() is None
+            and history_recovery.FENCE.get() is None
+            and _QUIET_SYNC_BINDING.get() is None
+            and workspace_service.quiet_history_source() is None
+            and runtime_safeguard.current() is None
+            and run is _DEFAULT_RUN
+            and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
+            and state.get("sessions")
+        ):
+            small_missed = []
+            ed_map = state.get("export_digests")
+            host_map = state.get("host_sessions", {})
+            for sid in state.get("sessions", []):
+                if not valid_session_id(sid):
+                    continue
+                if db_snapshot is not None and _eligible_db_hash(
+                    data,
+                    state,
+                    sid,
+                    archives,
+                    db_snapshot=db_snapshot,
+                    inventory_by_sid=inventory_by_sid,
+                    force_full=force_full,
+                    verified_archives=verified_archives,
+                ):
+                    continue
+                known_size = None
+                if isinstance(ed_map, dict) and isinstance(ed_map.get(sid), dict):
+                    sz = ed_map[sid].get("size")
+                    if type(sz) is int and sz > 0:
+                        known_size = sz
+                if known_size is None:
+                    hid = host_map.get(sid)
+                    if valid_session_id(hid):
+                        with contextlib.suppress(OSError):
+                            known_size = (archives / (hid + ".json")).stat().st_size
+                if known_size is not None and known_size <= _PREFETCH_MAX_ARCHIVE_BYTES:
+                    inm = _eligible_export_digest(
+                        data,
+                        state,
+                        sid,
+                        archives,
+                        verified_archives=verified_archives,
+                        verified_archive_keys=verified_archive_keys,
                     )
-                }
-                if guarded_purge is not None and checkpoint is not None
-                else {"publish_gate": publish_archive}
-                if audited
-                else {}
-            ),
-        )
-        if detailed:
+                    small_missed.append((sid, inm))
+            if len(small_missed) >= _PREFETCH_MIN_SESSIONS:
+                pf_started = time.monotonic()
+                prefetched_exports = _prefetch_small_exports(data, live, small_missed)
+                pf_elapsed = time.monotonic() - pf_started
+                export_seconds += pf_elapsed
+                source_seconds += pf_elapsed
+
+        for ident in state.get("sessions", []):
+            if not valid_session_id(ident):
+                raise BoxError("Invalid stored session ID")
+            if db_snapshot is not None and _eligible_db_hash(
+                data,
+                state,
+                ident,
+                archives,
+                db_snapshot=db_snapshot,
+                inventory_by_sid=inventory_by_sid,
+                force_full=force_full,
+                verified_archives=verified_archives,
+            ):
+                db_fastpath_hits += 1
+                counts["unchanged"] += 1
+                continue
+            phase = time.monotonic()
+            if report is not None:
+                report.phase = "source export"
+            digest_out = {} if use_digest_fastpath else None
+            prefetched = prefetched_exports.pop(ident, None)
+            if prefetched is not None:
+                if prefetched[0] == "unchanged":
+                    digest_out["unchanged"] = True
+                    digest_out["sha256"] = prefetched[1]
+                    digest_out["interrupted"] = prefetched[2]
+                    exported = None
+                else:
+                    exported = prefetched[1]
+                    if _valid_sha256(prefetched[2]):
+                        digest_out["sha256"] = prefetched[2]
+            else:
+                if_not_match = (
+                    _eligible_export_digest(
+                        data,
+                        state,
+                        ident,
+                        archives,
+                        verified_archives=verified_archives,
+                        verified_archive_keys=verified_archive_keys,
+                    )
+                    if use_digest_fastpath
+                    else None
+                )
+                try:
+                    if use_digest_fastpath:
+                        exported = export_container_session(
+                            data,
+                            ident,
+                            if_not_match=if_not_match,
+                            digest_out=digest_out,
+                        )
+                    else:
+                        exported = export_container_session(data, ident)
+                except HistoryPending as exc:
+                    # Keep this session's last good archives and continue with the rest.
+                    if (
+                        not audited
+                        and guarded_purge is None
+                        and isinstance(state.get("db_hashes"), dict)
+                        and ident in state["db_hashes"]
+                    ):
+                        state["db_hashes"].pop(ident, None)
+                        digests_seeded = True
+                    pending.append(str(exc))
+                    reason = getattr(exc, "history_pending_reason", None)
+                    if (
+                        reason == "assistant-tail"
+                        and re.fullmatch(
+                            r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                            str(data.get("opencode_version") or ""),
+                        )
+                        is not None
+                        and data.get("ready") is True
+                        and report is not None
+                        and (not report.manual or not report.recovery_attempted)
+                        and runtime_safeguard.current() is None
+                    ):
+                        report.review_interrupted = True
+                    if pending_reasons is not None:
+                        if (
+                            type(reason) is not str
+                            or reason not in opencode_v2_io.PENDING_REASONS
+                        ):
+                            reason = "unavailable"
+                        pending_reasons[reason] = pending_reasons.get(reason, 0) + 1
+                    counts["pending"] += 1
+                    continue
+                finally:
+                    dt = time.monotonic() - phase
+                    export_seconds += dt
+                    source_seconds += dt
+            counts["exported"] += 1
+            if digest_out is not None and digest_out.get("unchanged") is True:
+                was_interrupted = bool(digest_out.get("interrupted"))
+                counts["interrupted"] += was_interrupted
+                host_id = state.get("host_sessions", {}).get(ident)
+                checkpoint = state.get("synced", {}).get(ident)
+                if valid_session_id(host_id) and _valid_sha256(checkpoint):
+                    _update_db_hash(
+                        ident,
+                        host_id,
+                        checkpoint,
+                        archives / (host_id + ".json"),
+                        interrupted=was_interrupted,
+                        updated=False,
+                    )
+                counts["unchanged"] += 1
+                continue
+            if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
+                raise BoxError(
+                    "Guarded purge cannot discard history omitted by native export."
+                )
+            exported_interrupted = bool(exported.get(opencode_v2_io.INTERRUPTED))
+            counts["interrupted"] += exported_interrupted
+            if report is not None:
+                report.phase = "private archive"
+            phase = time.monotonic()
+            # This freshly decoded export is private to the synchronous archive
+            # step; untouched payload fields need not be deep-copied.
+            archived = archive_session(exported, data, copy_payload=False)
+            del exported
+            target = archives / (archived["info"]["id"] + ".json")
+            checkpoint = state.setdefault("synced", {}).get(ident)
+            if guarded_purge is not None:
+                guarded_purge.check_archive(ident, archived, target, checkpoint, state)
+            digest = _write_history_archive(
+                target,
+                archived,
+                checkpoint,
+                **(
+                    {
+                        "before_replace": lambda: guarded_purge.attest_replacement(
+                            ident, target, checkpoint
+                        )
+                    }
+                    if guarded_purge is not None and checkpoint is not None
+                    else {"publish_gate": publish_archive}
+                    if audited
+                    else {}
+                ),
+            )
             now = time.monotonic()
             archive_seconds += now - phase
             phase = now
-        if checkpoint == digest:
-            if audited or guarded_purge is not None:
-                # A matching private JSON is not proof of the native host copy.
-                if report is not None:
-                    report.phase = "host archive verification"
-                verify_host_archive(path, data, archived)
-            if guarded_purge is not None:
-                guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
+            if checkpoint == digest:
+                if audited or guarded_purge is not None:
+                    # A matching private JSON is not proof of the native host copy.
+                    if report is not None:
+                        report.phase = "host archive verification"
+                    verify_host_archive(path, data, archived)
+                if guarded_purge is not None:
+                    guarded_purge.verified_archive(
+                        ident, archived["info"]["id"], digest
+                    )
+                if (
+                    digest_out is not None
+                    and _valid_sha256(digest_out.get("sha256"))
+                    and state.get("host_sessions", {}).get(ident)
+                    == archived["info"]["id"]
+                ):
+                    entry = _export_digest_entry(
+                        data,
+                        ident,
+                        archived["info"]["id"],
+                        digest,
+                        digest_out["sha256"],
+                        target,
+                    )
+                    existing_digests = state.get("export_digests")
+                    if entry is not None and (
+                        not isinstance(existing_digests, dict)
+                        or existing_digests.get(ident) != entry
+                    ):
+                        if not isinstance(existing_digests, dict):
+                            state["export_digests"] = {}
+                        state["export_digests"][ident] = entry
+                        digests_seeded = True
+                if (
+                    not audited
+                    and guarded_purge is None
+                    and state.get("host_sessions", {}).get(ident)
+                    == archived["info"]["id"]
+                ):
+                    _update_db_hash(
+                        ident,
+                        archived["info"]["id"],
+                        digest,
+                        target,
+                        interrupted=exported_interrupted,
+                        updated=False,
+                    )
+                counts["unchanged"] += 1
+                continue
+            if report is not None:
+                report.phase = "host archive replacement"
+            replace = ident in state.get("host_sessions", {})
+            direct_handled = False
+            if (
+                opencode_compat.native(archived)
+                and guarded_purge is None
+                and not audited
+                and _direct_host_archive_eligible(data)
+            ):
+                direct_handled = _archive_host_session_direct(
+                    path,
+                    data,
+                    archived,
+                    replace=replace,
+                    state=state,
+                    ident=ident,
+                    report=report,
+                    target=target,
+                )
+            if not direct_handled:
+                fallback_timeout = 60
+                if not audited and guarded_purge is None:
+                    try:
+                        target_size = target.stat().st_size
+                    except OSError:
+                        target_size = 0
+                    if target_size > 16 * 1024 * 1024:
+                        if __package__:
+                            from . import host_archive_service
+                        else:
+                            import host_archive_service
+
+                        fallback_timeout = host_archive_service.scaled_archive_timeout(
+                            target_size
+                        )
+                serialize_fallback = (
+                    opencode_compat.native(archived)
+                    and guarded_purge is None
+                    and not audited
+                    and history_reader.current() is None
+                    and history_recovery.FENCE.get() is None
+                    and runtime_safeguard.current() is None
+                    and run is _DEFAULT_RUN
+                )
+                fallback_lock = (
+                    _acquired_host_archive_lock()
+                    if serialize_fallback
+                    else contextlib.nullcontext()
+                )
+                with fallback_lock:
+                    if replace:
+                        if guarded_purge is not None:
+                            guarded_purge.attest_delete(ident, archived["info"]["id"])
+                        elif opencode_compat.native(archived):
+                            guard_host_archive_children(
+                                path, data, archived["info"]["id"]
+                            )
+                        # Mainline import appends new messages but does not update existing
+                        # parts or metadata. Replace only this namespaced archive copy.
+                        _run_host_archive(
+                            path,
+                            data,
+                            "--pure",
+                            "session",
+                            "delete",
+                            archived["info"]["id"],
+                            check=False,
+                            **({"private": True} if guarded_purge is not None else {}),
+                        )
+                    _run_host_archive(
+                        path,
+                        data,
+                        "--pure",
+                        "import",
+                        str(target),
+                        **({"private": True} if guarded_purge is not None else {}),
+                        **(
+                            {"timeout": fallback_timeout}
+                            if fallback_timeout != 60
+                            else {}
+                        ),
+                    )
+                    if opencode_compat.native(archived):
+                        if report is not None:
+                            report.phase = "host archive verification"
+                        if fallback_timeout != 60:
+                            verify_host_archive(
+                                path, data, archived, timeout=fallback_timeout
+                            )
+                        else:
+                            verify_host_archive(path, data, archived)
+            if report is not None:
+                report.phase = "verified checkpoint write"
+            state["synced"][ident] = digest
+            state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
+            entry = None
             if (
                 digest_out is not None
                 and _valid_sha256(digest_out.get("sha256"))
-                and state.get("host_sessions", {}).get(ident) == archived["info"]["id"]
+                and not audited
+                and guarded_purge is None
             ):
                 entry = _export_digest_entry(
                     data,
@@ -5715,206 +7326,152 @@ def _sync_sessions(path, data, started, source_mode, counts):
                     digest_out["sha256"],
                     target,
                 )
-                existing_digests = state.get("export_digests")
-                if entry is not None and (
-                    not isinstance(existing_digests, dict)
-                    or existing_digests.get(ident) != entry
-                ):
-                    if not isinstance(existing_digests, dict):
-                        state["export_digests"] = {}
-                    state["export_digests"][ident] = entry
-                    digests_seeded = True
-            if (
-                not audited
-                and guarded_purge is None
-                and state.get("host_sessions", {}).get(ident) == archived["info"]["id"]
-            ):
+            if entry is not None:
+                if not isinstance(state.get("export_digests"), dict):
+                    state["export_digests"] = {}
+                state["export_digests"][ident] = entry
+            elif isinstance(state.get("export_digests"), dict):
+                state["export_digests"].pop(ident, None)
+            if not audited and guarded_purge is None:
                 _update_db_hash(
                     ident,
                     archived["info"]["id"],
                     digest,
                     target,
                     interrupted=exported_interrupted,
-                    updated=False,
+                    updated=True,
                 )
-            counts["unchanged"] += 1
-            continue
-        if report is not None:
-            report.phase = "host archive replacement"
-        replace = ident in state.get("host_sessions", {})
-        direct_handled = False
-        if (
-            opencode_compat.native(archived)
-            and guarded_purge is None
-            and not audited
-            and _direct_host_archive_eligible(data)
-        ):
-            direct_handled = _archive_host_session_direct(
-                path,
-                data,
-                archived,
-                replace=replace,
-                state=state,
-                ident=ident,
-                report=report,
-                target=target,
-            )
-        if not direct_handled:
-            fallback_timeout = 60
-            if not audited and guarded_purge is None:
-                try:
-                    target_size = target.stat().st_size
-                except OSError:
-                    target_size = 0
-                if target_size > 16 * 1024 * 1024:
-                    if __package__:
-                        from . import host_archive_service
-                    else:
-                        import host_archive_service
-
-                    fallback_timeout = host_archive_service.scaled_archive_timeout(
-                        target_size
-                    )
-            serialize_fallback = (
-                opencode_compat.native(archived)
-                and guarded_purge is None
-                and not audited
-                and history_reader.current() is None
-                and history_recovery.FENCE.get() is None
-                and runtime_safeguard.current() is None
-                and run is _DEFAULT_RUN
-            )
-            fallback_lock = (
-                _acquired_host_archive_lock()
-                if serialize_fallback
-                else contextlib.nullcontext()
-            )
-            with fallback_lock:
-                if replace:
-                    if guarded_purge is not None:
-                        guarded_purge.attest_delete(ident, archived["info"]["id"])
-                    elif opencode_compat.native(archived):
-                        guard_host_archive_children(path, data, archived["info"]["id"])
-                    # Mainline import appends new messages but does not update existing
-                    # parts or metadata. Replace only this namespaced archive copy.
-                    _run_host_archive(
-                        path,
-                        data,
-                        "--pure",
-                        "session",
-                        "delete",
-                        archived["info"]["id"],
-                        check=False,
-                        **({"private": True} if guarded_purge is not None else {}),
-                    )
-                _run_host_archive(
-                    path,
-                    data,
-                    "--pure",
-                    "import",
-                    str(target),
-                    **({"private": True} if guarded_purge is not None else {}),
-                    **({"timeout": fallback_timeout} if fallback_timeout != 60 else {}),
+            elif isinstance(state.get("db_hashes"), dict):
+                state["db_hashes"].pop(ident, None)
+            if (
+                audited
+                or guarded_purge is not None
+                or db_snapshot is None
+                or (
+                    isinstance(state.get("db_snapshot_stamp"), dict)
+                    and state["db_snapshot_stamp"].get("disk_state_sha256")
+                    != db_snapshot.get("disk_state_sha256")
                 )
-                if opencode_compat.native(archived):
-                    if report is not None:
-                        report.phase = "host archive verification"
-                    if fallback_timeout != 60:
-                        verify_host_archive(
-                            path, data, archived, timeout=fallback_timeout
-                        )
-                    else:
-                        verify_host_archive(path, data, archived)
-        if report is not None:
-            report.phase = "verified checkpoint write"
-        state["synced"][ident] = digest
-        state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
-        entry = None
-        if (
-            digest_out is not None
-            and _valid_sha256(digest_out.get("sha256"))
-            and not audited
-            and guarded_purge is None
-        ):
-            entry = _export_digest_entry(
-                data,
-                ident,
-                archived["info"]["id"],
-                digest,
-                digest_out["sha256"],
-                target,
-            )
-        if entry is not None:
-            if not isinstance(state.get("export_digests"), dict):
-                state["export_digests"] = {}
-            state["export_digests"][ident] = entry
-        elif isinstance(state.get("export_digests"), dict):
-            state["export_digests"].pop(ident, None)
-        if not audited and guarded_purge is None:
-            _update_db_hash(
-                ident,
-                archived["info"]["id"],
-                digest,
-                target,
-                interrupted=exported_interrupted,
-                updated=True,
-            )
-        elif isinstance(state.get("db_hashes"), dict):
-            state["db_hashes"].pop(ident, None)
-        with history_recovery.admit() if audited else contextlib.nullcontext():
-            atomic_json(session_file(path), state)
-        digests_seeded = False
-        if guarded_purge is not None:
-            guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
-        counts["updated"] += 1
-        if detailed:
+            ):
+                state.pop("db_snapshot_stamp", None)
+            with history_recovery.admit() if audited else contextlib.nullcontext():
+                atomic_json(session_file(path), state)
+            digests_seeded = False
+            if guarded_purge is not None:
+                guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
+            counts["updated"] += 1
             destination_seconds += time.monotonic() - phase
-    if digests_seeded and not audited and guarded_purge is None:
-        atomic_json(session_file(path), state)
-    if detailed:
-        if source_mode == "private-endpoint":
-            if not use_db_hash_fastpath:
-                db_fastpath_field = ", db_fastpath=off"
-            elif db_snapshot is not None:
-                db_fastpath_field = f", db_fastpath={db_fastpath_hits}"
-            elif not state.get("sessions"):
-                db_fastpath_field = ", db_fastpath=0"
-            else:
-                db_fastpath_field = (
-                    f", db_fastpath=0({db_fastpath_reason or 'unavailable'})"
+        if (
+            not audited
+            and guarded_purge is None
+            and not pending
+            and db_snapshot is not None
+            and _valid_sha256(db_snapshot.get("disk_state_sha256"))
+            and state.get("sessions")
+        ):
+            cur_sids = list(state.get("sessions", []))
+            db_h_map = state.get("db_hashes")
+            stamp_inelig = sorted(
+                (
+                    db_ineligible
+                    | {
+                        sid
+                        for sid in cur_sids
+                        if not isinstance(db_h_map, dict)
+                        or not isinstance(db_h_map.get(sid), dict)
+                        or set(db_h_map[sid]) != {"sha256", "ctx", "size"}
+                        or not _valid_sha256(db_h_map[sid].get("sha256"))
+                        or not _valid_sha256(db_h_map[sid].get("ctx"))
+                        or type(db_h_map[sid].get("size")) is not int
+                        or db_h_map[sid]["size"] <= 0
+                    }
                 )
-        else:
-            db_fastpath_field = ""
-        startup_output.line(
-            f"oc-box: History sync summary: source={source_mode}, "
-            f"sessions={counts['sessions']}, exported={counts['exported']}, "
-            f"unchanged={counts['unchanged']}, updated={counts['updated']}, "
-            f"pending={counts['pending']}{db_fastpath_field}, "
-            f"elapsed={time.monotonic() - started:.1f}s.",
-            flush=True,
-        )
-        startup_output.line(
-            "oc-box: History phase timing: "
-            f"inventory={inventory_seconds:.1f}s, exports={source_seconds:.1f}s, "
-            f"private archives={archive_seconds:.1f}s, host verification and checkpoint={destination_seconds:.1f}s.",
-            flush=True,
-        )
-    if counts["interrupted"] and not lifecycle_output.concise():
-        startup_output.line(
-            f"oc-box: {counts['interrupted']} session(s) contain interrupted unfinished assistant "
-            "messages that native OpenCode omits from its export; their archives mirror "
-            "that export and record the omitted count.",
-            flush=True,
-        )
-    if pending:
-        if pending_reasons:
-            report.pending_reasons = pending_reasons
-        raise HistoryPending(
-            f"{len(pending)} session(s) not settled yet: "
-            + "; ".join(dict.fromkeys(pending))
-            + " Their last archives are retained and other sessions were synchronized."
-        )
-    return bool(state.get("sessions"))
+                & set(cur_sids)
+            )
+            hashes_commit = (
+                _db_hashes_commitment(db_h_map, cur_sids, set(stamp_inelig))
+                if isinstance(db_h_map, dict)
+                else None
+            )
+            if hashes_commit is not None:
+                new_stamp = {
+                    "disk_state_sha256": db_snapshot["disk_state_sha256"],
+                    "schema_sha256": db_snapshot["schema_sha256"],
+                    "ctx": _db_snapshot_stamp_context(
+                        data,
+                        db_snapshot["disk_state_sha256"],
+                        db_snapshot["schema_sha256"],
+                        _inventory_sids_sha256(cur_sids),
+                        stamp_inelig,
+                        hashes_commit,
+                    ),
+                    "ineligible": stamp_inelig,
+                }
+                if state.get("db_snapshot_stamp") != new_stamp:
+                    state["db_snapshot_stamp"] = new_stamp
+                    digests_seeded = True
+            elif "db_snapshot_stamp" in state:
+                state.pop("db_snapshot_stamp", None)
+                digests_seeded = True
+        elif "db_snapshot_stamp" in state:
+            state.pop("db_snapshot_stamp", None)
+            if not audited and guarded_purge is None:
+                digests_seeded = True
+        if digests_seeded and not audited and guarded_purge is None:
+            with (
+                history_recovery.admit()
+                if history_recovery.FENCE.get() is not None
+                else contextlib.nullcontext()
+            ):
+                atomic_json(session_file(path), state)
+        if detailed:
+            if source_mode in ("private-endpoint", "post-stop-reader"):
+                if not use_db_hash_fastpath:
+                    db_fastpath_field = (
+                        ", db_fastpath=off" if source_mode == "private-endpoint" else ""
+                    )
+                elif db_snapshot is not None:
+                    db_fastpath_field = f", db_fastpath={db_fastpath_hits}"
+                elif not state.get("sessions"):
+                    db_fastpath_field = ", db_fastpath=0"
+                else:
+                    db_fastpath_field = (
+                        f", db_fastpath=0({db_fastpath_reason or 'unavailable'})"
+                    )
+            else:
+                db_fastpath_field = ""
+            startup_output.line(
+                f"oc-box: History sync summary: source={source_mode}, "
+                f"sessions={counts['sessions']}, exported={counts['exported']}, "
+                f"unchanged={counts['unchanged']}, updated={counts['updated']}, "
+                f"pending={counts['pending']}{db_fastpath_field}, "
+                f"elapsed={time.monotonic() - started:.1f}s.",
+                flush=True,
+            )
+            startup_output.line(
+                "oc-box: History phase timing: "
+                f"inventory={inventory_seconds:.1f}s, exports={source_seconds:.1f}s, "
+                f"private archives={archive_seconds:.1f}s, host verification and checkpoint={destination_seconds:.1f}s.",
+                flush=True,
+            )
+        if counts["interrupted"] and not lifecycle_output.concise():
+            startup_output.line(
+                f"oc-box: {counts['interrupted']} session(s) contain interrupted unfinished assistant "
+                "messages that native OpenCode omits from its export; their archives mirror "
+                "that export and record the omitted count.",
+                flush=True,
+            )
+        if pending:
+            if pending_reasons:
+                report.pending_reasons = pending_reasons
+            raise HistoryPending(
+                f"{len(pending)} session(s) not settled yet: "
+                + "; ".join(dict.fromkeys(pending))
+                + " Their last archives are retained and other sessions were synchronized."
+            )
+        return bool(state.get("sessions"))
+    finally:
+        _record_timings()
 
 
 def _history_compatibility_refusal(error):
@@ -6011,6 +7568,11 @@ def _report_history_result(report, *, recovered, error):
         and source_refusal in _HISTORY_SOURCE_INSPECT_FIRST
     )
     interruption = " Interrupted work may be incomplete." if report.interrupted else ""
+    cleared_note = (
+        f" Cleared {report.orphaned_jobs_cleared} orphaned background job row(s) after shutdown."
+        if report.orphaned_jobs_cleared > 0
+        else ""
+    )
     if reason == "cleanup-unverified":
         level, outcome = "error", "failure"
         retry = (
@@ -6031,7 +7593,7 @@ def _report_history_result(report, *, recovered, error):
             else "Persisted history synced. Earlier interrupted work may be incomplete."
             if report.manual
             else "Available history synced. Interrupted work may be incomplete."
-        )
+        ) + cleared_note
     elif reason is not None:
         level = "warn" if report.verified or reason == "cancelled" else "error"
         outcome = (
@@ -6069,7 +7631,7 @@ def _report_history_result(report, *, recovered, error):
             )
             message = (
                 f"{status}: the private history source refused ({source_refusal}). "
-                f"Container data retained; standalone export was not retried. {next_step}"
+                f"Container data retained; standalone export was not retried.{cleared_note} {next_step}"
             )
         elif reason == "pending" and report.manual:
             if report.recovery_attempted:
@@ -6098,17 +7660,42 @@ def _report_history_result(report, *, recovered, error):
                 f"Newly verified: {report.updated_sessions}; "
                 f"already checkpointed: {report.unchanged_sessions}; "
                 f"pending: {report.pending_sessions}. "
-                f"Container data and prior archives retained. {pending_guidance}"
+                f"Container data and prior archives retained.{cleared_note} {pending_guidance}"
+            )
+        elif reason == "pending":
+            pending_guidance = (
+                "Sync does not settle unfinished work; resolve it in OpenCode."
+            )
+            if report.review_interrupted:
+                if report.orphaned_jobs_checked:
+                    pending_guidance += (
+                        " To review interrupted subagent runs, reopen this workspace and run "
+                        "'oc-box sync --repair-interrupted' in a second host terminal."
+                    )
+                else:
+                    pending_guidance += (
+                        " To review interrupted runs, reopen this workspace and run "
+                        "'oc-box sync --repair-interrupted' in a second host terminal "
+                        "(or run it while stopped to clear stale job rows)."
+                    )
+            counts_summary = (
+                f" Pending: {report.pending_sessions}."
+                if report.pending_sessions
+                else ""
+            )
+            message = (
+                f"{status}: {detail}.{guidance}{counts_summary} "
+                f"Container data and prior archives retained.{cleared_note} {pending_guidance}"
             )
         elif report.manual and report.recovery_attempted:
             message = (
                 f"{status}: {detail}.{guidance} "
-                "Container data retained; ordinary startup was not attempted."
+                f"Container data retained; ordinary startup was not attempted.{cleared_note}"
             )
         else:
             message = (
                 f"{status}: {detail}.{guidance} "
-                "Container data retained; retry with 'oc-box sync'."
+                f"Container data retained; retry with 'oc-box sync'.{cleared_note}"
             )
     elif report.populated is not None:
         level, outcome = "info", "success"
@@ -6116,6 +7703,7 @@ def _report_history_result(report, *, recovered, error):
         message = "History synced." if report.populated else "No history to sync."
         if report.populated and report.omitted_interrupted_assistants:
             message += " Native export omitted interrupted assistant messages."
+        message += cleared_note
     else:
         return
     lifecycle_output.record(
@@ -6175,7 +7763,7 @@ def launch_credentials(data, args):
     ):
         if version is None:
             with loading_stage("Checking OpenCode version", stage="version"):
-                version = detect_opencode_release()
+                version = resolve_workspace_version(data, args)
             args._opencode_release = version
     try:
         if not active and (
@@ -6204,7 +7792,7 @@ def launch(path, data, args, *, image_preview_snapshot=None):
         else {}
     )
     if getattr(args, "host_drop", None) is True or effective_host_clipboard(args):
-        release = getattr(args, "_opencode_release", None) or detect_opencode_release()
+        release = resolve_workspace_version(data, args)
         if getattr(args, "host_drop", None) is True:
             validate_host_drop(release)
         configure_host_clipboard(args, release)
@@ -6222,6 +7810,10 @@ def launch(path, data, args, *, image_preview_snapshot=None):
 
 def _launch_persisted_sync(path, data, version):
     """Run exactly one verified snapshot; never fall back to ordinary startup."""
+    if is_standalone(data):
+        raise BoxError(
+            "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode."
+        )
     check_private_output()
     box = sys.modules[__name__]
     source = history_recovery.stopped_source(
@@ -6384,6 +7976,80 @@ def _workspace_mounts_verified(data, info):
     return project_matches == 1 and home_matches == 1
 
 
+_AUTO_CLEAR_SAFE_REASONS = frozenset((None, "pending", "timeout", "sync-failed"))
+
+
+def _maybe_auto_clear_stopped_orphaned_jobs(
+    path, data, report, *, version=None, owner=None, error=None
+):
+    """Best-effort post-stop cleanup of verified dead main.job rows (zero data loss)."""
+    if (
+        report is None
+        or isinstance(error, (KeyboardInterrupt, SystemExit))
+        or report.reason not in _AUTO_CLEAR_SAFE_REASONS
+        or (report.manual and report.recovery_attempted)
+        or runtime_safeguard.current() is not None
+        or not isinstance(data, dict)
+        or data.get("ready") is not True
+        or data.get("restore_incomplete")
+        or data.get("slot_volume")
+    ):
+        return
+    if owner is not None:
+        clients = getattr(owner, "clients", None)
+        owner_child = getattr(owner, "child", None)
+        owner_code = getattr(owner_child, "returncode", None) if owner_child else 0
+        if (
+            type(clients) is not int
+            or clients != 0
+            or type(owner_code) is not int
+            or owner_code != 0
+        ):
+            return
+    effective_version = version or data.get("opencode_version")
+    try:
+        if opencode_compat.major(str(effective_version or "")) != 2:
+            return
+    except ValueError:
+        return
+    exit_cancelled = (
+        getattr(owner, "_exit_jobs_cancelled", 0) if owner is not None else 0
+    )
+    if not (
+        report.recovery_attempted
+        or report.reason == "pending"
+        or report.interrupted
+        or (type(exit_cancelled) is int and exit_cancelled > 0)
+    ):
+        return
+    try:
+        engine_env = None
+        if data.get("devices"):
+            engine_env = runtime_safeguard.client_engine(
+                sys.modules[__name__], path, data
+            )
+        if __package__:
+            from . import interrupted_repair_jobs
+        else:
+            import interrupted_repair_jobs
+        outcome = interrupted_repair_jobs.auto_clear_stopped_orphaned_jobs(
+            sys.modules[__name__],
+            path,
+            data,
+            engine_env=engine_env,
+            lock_held=True,
+        )
+    except (BoxError, OSError, ValueError, subprocess.SubprocessError):
+        return
+    if isinstance(outcome, dict) and outcome.get("ok") is True:
+        cleared = outcome.get("cleared", 0)
+        if type(cleared) is int and cleared > 0:
+            report.orphaned_jobs_cleared = cleared
+        remaining = outcome.get("remaining_orphans")
+        if type(remaining) is int and remaining == 0:
+            report.orphaned_jobs_checked = True
+
+
 def _interrupted_repair_hint_stopped(data, initial_info):
     if runtime_safeguard.current() is not None or (
         isinstance(data, dict) and data.get("slot_volume")
@@ -6473,10 +8139,16 @@ def _stop_quiet_sync_source(data):
 
 
 def launch_environment(path, data, args, *, image_preview_snapshot=None):
+    standalone = is_standalone(data)
     version = getattr(args, "_opencode_release", None)
     if version is None:
         with loading_stage("Checking OpenCode version", stage="version"):
-            version = detect_opencode_release()
+            version = resolve_workspace_version(data, args)
+    if standalone and args.command == "sync":
+        raise BoxError(
+            "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+            "Use 'oc-box backup' to export this workspace."
+        )
     if args.command == "sync" and getattr(args, "persisted", False):
         return _launch_persisted_sync(path, data, version)
     validate_host_file_open(args, version, data)
@@ -6490,13 +8162,14 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             )
         if opencode_compat.major(version) != 2:
             raise BoxError("--image-preview requires native OpenCode 2.x.")
-        if image_preview_snapshot is None:
+        if image_preview_snapshot is None and not standalone:
             image_preview_snapshot = validate_image_preview(version)
     if opencode_compat.major(version) == 2 or credentials.has_unlocked_values():
         check_private_output()
     guarded = runtime_safeguard.current()
     quiet_24_candidate = (
         args.command == "sync"
+        and not standalone
         and not guarded
         and opencode_v2_io.history_source_2x(version)
         and data.get("opencode_version") == version
@@ -6518,6 +8191,10 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
         atomic_json(path, data)
     exported = None
     if args.import_session:
+        if standalone:
+            raise BoxError(
+                "--import-session reads host OpenCode history and cannot be used on a standalone workspace."
+            )
         with loading_stage("Exporting host session", stage="session"):
             exported = export_host_session(path, data, args.import_session)
     code = 1
@@ -6641,7 +8318,24 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                     if effective_image_preview(args)
                     else {}
                 ),
+                **(
+                    {"seed_host_config": True}
+                    if getattr(args, "_create_seed_config", False)
+                    else {}
+                ),
             )
+        if getattr(args, "_create_no_start", False):
+            mode_note = (
+                f"Standalone workspace created ({data['id']}, OpenCode {version}).\n"
+                "Conversations, config, and auth stay inside the container volume (no host OpenCode sync).\n"
+                f"Start with: oc-box --project {shlex.quote(data['project'])}\n"
+                f"Backup with: oc-box backup --workspace {data['id']} --output workspace.ocbox"
+                if standalone
+                else f"Workspace created ({data['id']}, OpenCode {version}).\n"
+                f"Start with: oc-box --project {shlex.quote(data['project'])}"
+            )
+            print(mode_note)
+            return 0
         if args.command == "sync":
             history_started = True
             report.attempted = True
@@ -6687,34 +8381,37 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             if owner:
                 if guarded:
                     guarded.ready(sys.modules[__name__], data)
-                refusals = []
-                source = history_recovery.capture(
-                    sys.modules[__name__],
-                    data,
-                    initial_info,
-                    stop_token,
-                    refusal=refusals.append,
-                    runtime_digest=guarded.record.digest if guarded else None,
-                    runtime_layout=getattr(
-                        guarded.record,
-                        "layout",
-                        runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                if not standalone:
+                    refusals = []
+                    source = history_recovery.capture(
+                        sys.modules[__name__],
+                        data,
+                        initial_info,
+                        stop_token,
+                        refusal=refusals.append,
+                        runtime_digest=guarded.record.digest if guarded else None,
+                        runtime_layout=getattr(
+                            guarded.record,
+                            "layout",
+                            runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                        )
+                        if guarded
+                        else None,
                     )
-                    if guarded
-                    else None,
-                )
-                owner._history_source = source
-                owner._stop_token = stop_token
-                owner._history_source_refusal = (
-                    control_refusal
-                    if stop_token is None
-                    else refusals[0]
-                    if refusals
-                    else "source-unavailable"
-                )
-                if history_reader.snapshot_profile(version) is None:
-                    history_recovery.report_compatibility_refusal("unsupported-version")
-            history_started = True
+                    owner._history_source = source
+                    owner._stop_token = stop_token
+                    owner._history_source_refusal = (
+                        control_refusal
+                        if stop_token is None
+                        else refusals[0]
+                        if refusals
+                        else "source-unavailable"
+                    )
+                    if history_reader.snapshot_profile(version) is None:
+                        history_recovery.report_compatibility_refusal(
+                            "unsupported-version"
+                        )
+            history_started = not standalone
             if pressure_monitor is not None:
                 pressure_monitor.owner = owner
                 pressure_monitor.active.set()
@@ -6877,6 +8574,15 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                             message = "oc-box: Container data retained. Retry with 'oc-box sync'."
                         startup_output.line(message, file=sys.stderr)
                     raise
+                else:
+                    _maybe_auto_clear_stopped_orphaned_jobs(
+                        path,
+                        data,
+                        report,
+                        version=version,
+                        owner=owner,
+                        error=error,
+                    )
             elif cleanup_data is not data:
                 try:
                     with (
@@ -6907,6 +8613,15 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                     ):
                         error = exc
                         raise
+                else:
+                    _maybe_auto_clear_stopped_orphaned_jobs(
+                        path,
+                        data,
+                        report,
+                        version=version,
+                        owner=owner,
+                        error=error,
+                    )
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
             try:
@@ -6972,13 +8687,23 @@ def launch_client(path, data, args, version, exported, owner=None):
     allow_creation, created_session = True, False
     explicit_web = getattr(args, "web_session", None) if args.command == "web" else None
     if owner and explicit_web is not None:
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        web_sessions.explicit_session(
-            sys.modules[__name__], data, owner.connection, explicit_web
+        detail = workspace_service.api(
+            sys.modules[__name__],
+            data,
+            owner.connection,
+            "GET",
+            "/api/session/" + explicit_web,
         )
+        if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
+            detail = detail["data"]
+        if (
+            not isinstance(detail, dict)
+            or detail.get("id") != explicit_web
+            or detail.get("parentID")
+        ):
+            raise BoxError(
+                f"Session {explicit_web} is not an active root session in this workspace."
+            )
         selected_session, allow_creation = explicit_web, False
     if (
         owner
@@ -6991,6 +8716,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         selected_session, allow_creation = native_tab_selection(
             data, selected_session, owner.connection
         )
+    mutated_selected = False
     if owner:
         selected_model = opencode_compat.model(args.model) if args.model else None
         if not selected_session and allow_creation:
@@ -7009,6 +8735,7 @@ def launch_client(path, data, args, version, exported, owner=None):
             if not valid_session_id(selected_session):
                 raise BoxError("Invalid OpenCode 2.x session creation response.")
             created_session = True
+            mutated_selected = True
         elif selected_model:
             workspace_service.api(
                 sys.modules[__name__],
@@ -7018,8 +8745,9 @@ def launch_client(path, data, args, version, exported, owner=None):
                 "/api/session/" + selected_session + "/model",
                 {"model": selected_model},
             )
+            mutated_selected = True
         owner.publish(selected_session)
-    if valid_session_id(selected_session):
+    if mutated_selected and valid_session_id(selected_session):
         force_full_sids.add(selected_session)
     command = opencode_compat.tui(
         version,
@@ -7048,9 +8776,11 @@ def launch_client(path, data, args, version, exported, owner=None):
             f"oc-box: {data['distro']} | {data['project']} | {selection}", flush=True
         )
     report = history_recovery.REPORT.get()
+    standalone = is_standalone(data)
     live_sync = None
     if (
-        owner is not None
+        not standalone
+        and owner is not None
         and type(owner) is workspace_service.Owner
         and args.command in ("start", "reset", "web")
         and effective_live_history_sync(args)
@@ -7084,12 +8814,19 @@ def launch_client(path, data, args, version, exported, owner=None):
     try:
         if args.command == "web":
             assert owner is not None
-            code = workspace_service.web_session(
-                sys.modules[__name__],
-                data,
-                {**owner.connection, "session": selected_session, "version": version},
-                args,
-            )
+            with workspace_service.studio_launch_context(
+                path=path, owning=True, owner=owner
+            ):
+                code = workspace_service.web_session(
+                    sys.modules[__name__],
+                    data,
+                    {
+                        **owner.connection,
+                        "session": selected_session,
+                        "version": version,
+                    },
+                    args,
+                )
         else:
             if not lifecycle_output.concise():
                 startup_output.line(
@@ -7173,11 +8910,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                 ),
             )
     except (KeyboardInterrupt, SystemExit):
-        if report is not None:
+        if report is not None and not standalone:
             report.attempted = True
         raise
     else:
-        if report is not None:
+        if report is not None and not standalone:
             report.attempted = True
     finally:
         if live_sync is not None:
@@ -7210,6 +8947,7 @@ def launch_client(path, data, args, version, exported, owner=None):
             )
         if owner:
             owner_child = getattr(owner, "child", None)
+            cancel_status = {}
             if (
                 getattr(owner, "closing", False) is True
                 and type(getattr(owner, "clients", None)) is int
@@ -7217,16 +8955,45 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
-                workspace_service.cancel_background_jobs_on_exit(
-                    sys.modules[__name__], data, owner.connection
+                if (
+                    workspace_service.cancel_background_jobs_on_exit
+                    is _DEFAULT_CANCEL_BACKGROUND_JOBS
+                ):
+                    exit_cancelled = workspace_service.cancel_background_jobs_on_exit(
+                        sys.modules[__name__],
+                        data,
+                        owner.connection,
+                        status_out=cancel_status,
+                    )
+                else:
+                    exit_cancelled = workspace_service.cancel_background_jobs_on_exit(
+                        sys.modules[__name__], data, owner.connection
+                    )
+                owner._exit_jobs_cancelled = int(
+                    cancel_status.get("cancelled", exit_cancelled or 0)
                 )
+            allow_fast_fail = (
+                not standalone
+                and getattr(owner, "_history_source", None) is not None
+                and cancel_status.get("supported") is True
+                and workspace_service.wait_history is _DEFAULT_WAIT_HISTORY
+            )
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"
             ):
                 workspace_service.wait_history(
-                    sys.modules[__name__], data, owner.connection
+                    sys.modules[__name__],
+                    data,
+                    owner.connection,
+                    **({"after_exit_cancel": True} if allow_fast_fail else {}),
                 )
             source_ready = True
+        if standalone:
+            # Standalone workspaces keep all conversations inside the container
+            # volume; update only local workspace session pointers (last/sessions).
+            with loading_stage("Recording workspace session state", stage="session"):
+                refresh_sessions(path, data)
+            return code
         with loading_stage("Syncing session history", stage="history-sync"):
             # Only select the output representation of the existing serial
             # export. The normal owner, checks and helper lifecycle still apply.
@@ -7278,6 +9045,20 @@ def launch_client(path, data, args, version, exported, owner=None):
                 _QUIT_EXPORT_CONNECTION.reset(token)
     except (BoxError, ValueError, KeyError) as exc:
         concise = lifecycle_output.concise()
+        if standalone:
+            if isinstance(exc, HistoryWaitTimeout):
+                startup_output.line(
+                    "oc-box: OpenCode activity did not settle before shutdown; "
+                    "interrupted work may be incomplete. Container data retained inside the standalone workspace volume.",
+                    file=sys.stderr,
+                )
+            else:
+                startup_output.line(
+                    f"oc-box: Standalone session state update skipped ({exc}); "
+                    "container data retained inside the workspace volume.",
+                    file=sys.stderr,
+                )
+            return code or 1
         if report is not None:
             report.reason = _history_failure_reason(exc)
             report.interrupted = getattr(exc, "interrupted_foreground", False)
@@ -7443,7 +9224,7 @@ _GUARDED_PURGE_RESELECT = (
 )
 
 
-def purge(path, data, args):
+def purge(path, data, args, *, before_effects=None):
     # This legacy removal path is only for unguarded workspaces. In particular
     # a caller must never use it after a successful guarded history read.
     if (
@@ -7452,13 +9233,35 @@ def purge(path, data, args):
         or runtime_safeguard.entrypoint_migration.durable_registry(data)
     ):
         raise BoxError(_GUARDED_PURGE_RESELECT)
+    if before_effects is None:
+        catalog = _bulk_purge_route(path) if args.all else contextlib.nullcontext()
+        with (
+            catalog as check_catalog,
+            _ordinary_workspace_route(path, data, "purge") as check_route,
+        ):
+
+            def recheck():
+                check_route()
+                if check_catalog is not None:
+                    check_catalog()
+
+            return purge(path, data, args, before_effects=recheck)
+    standalone = is_standalone(data)
+    if standalone and args.delete_sessions:
+        raise BoxError(
+            "--delete-sessions applies only to host-synced workspaces. "
+            "Standalone conversations exist only inside the container volume and are removed with plain 'oc-box purge'."
+        )
     uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
-    skip_history = bool(data.get("restore_incomplete")) or uninitialized_slot
+    skip_history = (
+        standalone or bool(data.get("restore_incomplete")) or uninitialized_slot
+    )
     if not skip_history or args.all or args.delete_sessions:
-        try:
-            dependencies.require("history")
-        except dependencies.DependencyError as exc:
-            raise BoxError(str(exc)) from exc
+        if not standalone:
+            try:
+                dependencies.require("history")
+            except dependencies.DependencyError as exc:
+                raise BoxError(str(exc)) from exc
     project = Path(data["project"])
     marker = project / MARKER
     same = (
@@ -7478,7 +9281,7 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    if not skip_history or args.all or args.delete_sessions:
+    if not standalone and (not skip_history or args.all or args.delete_sessions):
         release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
@@ -7488,18 +9291,26 @@ def purge(path, data, args):
             )
     if not args.yes:
         summary = "sandbox resources and oc-box metadata"
-        if args.delete_sessions or args.all:
+        if standalone:
+            summary += (
+                ", AND ALL STANDALONE CONVERSATIONS, CONFIG, AND AUTH IN THE CONTAINER VOLUME "
+                "(not mirrored to host OpenCode; run 'oc-box backup' first to keep them)"
+            )
+        elif args.delete_sessions or args.all:
             summary += ", associated OpenCode conversations"
         if args.all:
             summary += f", AND ALL FILES IN {data['project']}"
         answer = input(f"Delete {summary}? Type {data['id'][:8]} to confirm: ")
         if answer != data["id"][:8]:
             raise BoxError("Purge cancelled.")
+    # Refusal here must not enter the ordinary stop in the finally below.
+    before_effects()
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
         if (
-            not (args.delete_sessions or args.all)
+            not standalone
+            and not (args.delete_sessions or args.all)
             and not skip_history
             and inspect_owned(data)
             and Path(data["project"]).is_dir()
@@ -7510,19 +9321,20 @@ def purge(path, data, args):
             sync_sessions(path, data)
     finally:
         stop_container(data)
-    if args.delete_sessions or args.all:
-        recorded = session_state(path)
-        for ident in recorded.get("host_sessions", {}).values():
-            if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
-                raise BoxError("Invalid stored session ID.")
-            run(
-                host_command(data, "--pure", "session", "delete", ident),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                timeout=60,
-            )
-    else:
-        retain_archive_provenance(path, data)
+    if not standalone:
+        if args.delete_sessions or args.all:
+            recorded = session_state(path)
+            for ident in recorded.get("host_sessions", {}).values():
+                if not re.fullmatch(r"ses[A-Za-z0-9_-]+", ident):
+                    raise BoxError("Invalid stored session ID.")
+                run(
+                    host_command(data, "--pure", "session", "delete", ident),
+                    env=private_host_env(path, data),
+                    cwd=path.parent / "controller",
+                    timeout=60,
+                )
+        else:
+            retain_archive_provenance(path, data)
     remove_resources(data)
     same = (
         project.is_dir()
@@ -7548,7 +9360,9 @@ def purge(path, data, args):
     print(
         "Workspace purged."
         + (
-            " Project files and OpenCode history retained."
+            " Project files retained (standalone container conversations removed)."
+            if standalone and not args.all
+            else " Project files and OpenCode history retained."
             if not args.all and not args.delete_sessions
             else ""
         )
@@ -7564,6 +9378,7 @@ def parser():
         "command",
         nargs="?",
         choices=(
+            "create",
             "start",
             "stop",
             "sync",
@@ -7704,6 +9519,45 @@ def parser():
         "--distro",
         help="distribution for a new environment; see 'oc-box reset --help' to switch",
     )
+    result.add_argument(
+        "--standalone",
+        action="store_true",
+        help="with create, keep OpenCode binary, config, auth, and DB strictly inside the container (no host OpenCode required)",
+    )
+    result.add_argument(
+        "--opencode-version",
+        dest="opencode_version",
+        metavar="VERSION",
+        help="with create --standalone or reset on a standalone workspace, pin an exact OpenCode 1.x/2.x release (e.g. 2.5.1)",
+    )
+    result.add_argument(
+        "--seed-config",
+        dest="seed_config",
+        action="store_true",
+        help="with create --standalone, make a one-time initial copy of host ~/.config/opencode into the container",
+    )
+    result.add_argument(
+        "--no-start",
+        dest="no_start",
+        action="store_true",
+        help="with create, initialize the workspace and container without launching OpenCode",
+    )
+    verify_rt_choice = result.add_mutually_exclusive_group()
+    verify_rt_choice.add_argument(
+        "--verify-runtime",
+        dest="verify_runtime",
+        action="store_const",
+        const=True,
+        default=None,
+        help="with create --standalone or reset on standalone V2, verify the installed OpenCode ELF SHA-256 against the official npm tarball and pin it",
+    )
+    verify_rt_choice.add_argument(
+        "--no-verify-runtime",
+        dest="verify_runtime",
+        action="store_const",
+        const=False,
+        help="with reset on standalone V2, disable standalone OpenCode runtime SHA-256 verification",
+    )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
         "--new",
@@ -7804,8 +9658,8 @@ def parser():
     )
     result.add_argument(
         "--credential-mode",
-        choices=("env", "selected", "vault"),
-        help="with credentials, select env forwarding, explicit names, or the V2 global vault",
+        choices=("none", "env", "selected", "vault"),
+        help="with credentials, select isolated (none), env forwarding, explicit names, or the V2 global vault",
     )
     result.add_argument(
         "--no-vault",
@@ -8144,7 +9998,9 @@ def completion_parser():
     return result
 
 
-_LOGGING_COMMANDS = frozenset({"start", "reset", "stop", "sync", "terminal", "web"})
+_LOGGING_COMMANDS = frozenset(
+    {"create", "start", "reset", "stop", "sync", "terminal", "web"}
+)
 _LOGGING_FLAGS = (
     "--log-dir",
     "--journald",
@@ -8153,10 +10009,15 @@ _LOGGING_FLAGS = (
     "--capture-preparation",
     "--verbose",
 )
-_LOGGING_SCOPE_ERROR = "Launcher logging options apply only to start, reset, stop, sync, terminal, and web."
+_LOGGING_SCOPE_ERROR = "Launcher logging options apply only to create, start, reset, stop, sync, terminal, and web."
 _WEB_ORDER_ERROR = (
     "Use 'oc-box web' first, followed by --project/--workspace/--port/--no-open."
 )
+
+
+def _journal_command_name(command):
+    """Map create onto start in activity_log so older launchers keep reading journals."""
+    return "start" if command == "create" else command
 
 
 def _logging_options_requested(args):
@@ -8181,6 +10042,7 @@ _STATUS_TABLE_ERROR = (
 )
 _JOURNALED_COMMANDS = frozenset(
     {
+        "create",
         "start",
         "stop",
         "sync",
@@ -8210,11 +10072,11 @@ def _validate_table_options(args):
 
 def _validate_logging_options(args):
     if getattr(args, "capture_preparation", False) and (
-        args.command not in ("start", "reset", "sync", "web")
+        args.command not in ("create", "start", "reset", "sync", "web")
         or _informational_request(args)
     ):
         raise BoxError(
-            "--capture-preparation applies only to start, reset, sync, and web."
+            "--capture-preparation applies only to create, start, reset, sync, and web."
         )
     if _logging_options_requested(args) and (
         args.command not in _LOGGING_COMMANDS or _informational_request(args)
@@ -8265,6 +10127,98 @@ def _has_launcher_logging_flag(arguments):
         ):
             return True
     return False
+
+
+def _review_web_studio(web):
+    # An ID lookup alone does not check the project marker or VFS identity.
+    # Bind both selectors to the original registration, never a new workspace.
+    requested = web.workspace
+    if requested is not None and not re.fullmatch(r"[a-f0-9]{32}", requested):
+        raise ValueError
+    original = find_workspace(workspace_id=requested) if requested is not None else None
+    project = validate_project(
+        original[1]["project"] if original is not None else web.project or Path.cwd()
+    )
+
+    def select_project():
+        if not stat.S_ISREG((project / MARKER).lstat().st_mode):
+            raise ValueError
+        return find_workspace(project)
+
+    selected = select_project()
+    if original is not None and original != selected:
+        raise ValueError
+    path, data = original if original is not None else selected
+    if (
+        path is None
+        or type(data) is not dict
+        or type(data.get("version")) is not int
+        or data["version"] != 2
+        or data.get("id") != path.parent.name
+    ):
+        raise ValueError
+    reviewed_stop = workspace_control.observe(path)
+    if reviewed_stop is None:
+        # A partial control directory also reports missing-control; do not
+        # pass it on as reviewed absence. The owner rechecks under its gate.
+        try:
+            path.with_name(workspace_control._DIRECTORY).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError
+    if select_project() != (path, data):
+        raise ValueError
+    return path, data, reviewed_stop
+
+
+def _web_studio(web):
+    if __package__:
+        from . import studio_init_offer, web_studio_installed, web_studio_guest_owner
+        from .web_manager_stock_session import valid_session
+    else:
+        import studio_init_offer
+        import web_studio_installed
+        import web_studio_guest_owner
+        from web_manager_stock_session import valid_session
+
+    if not valid_session(web.session):
+        raise BoxError("--session must be a valid native root session ID.")
+    step = web_studio_installed.Step
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or not web_studio_guest_owner._regular_host()
+    ):
+        raise BoxError(step.FOREGROUND_REQUIRED.value)
+    try:
+        with studio_init_offer.terminal() as foreground:
+            if foreground is None:
+                raise BoxError(step.FOREGROUND_REQUIRED.value)
+            try:
+                path, data, reviewed_stop = _review_web_studio(web)
+            except (
+                BoxError,
+                OSError,
+                ValueError,
+                TypeError,
+                LookupError,
+                RuntimeError,
+            ):
+                raise BoxError(step.SCOPE_UNVERIFIED.value) from None
+            foreground.check()
+    except (OSError, ValueError):
+        raise BoxError(step.FOREGROUND_REQUIRED.value) from None
+    result = web_studio_installed.run_workspace(
+        sys.modules[__name__],
+        path,
+        data,
+        web.session,
+        reviewed_stop=reviewed_stop,
+        read_only=web.read_only,
+        send_only=web.send_only,
+    )
+    print(f"oc-box: {result.diagnostic}", file=sys.stderr)
+    return result.exit_code
 
 
 def main(argv=None):
@@ -8331,32 +10285,179 @@ def main(argv=None):
     if arguments and arguments[0] == "secrets":
         return secrets_command(arguments[1:])
     if arguments and arguments[0] == "web":
-        web = workspace_service.web_parser().parse_args(arguments[1:])
+        web = workspace_service.parse_web_args(arguments[1:])
         if os.environ.get("OC_BOX_CONTAINER") == "1":
             raise BoxError(
                 "Run 'oc-box web' from a host terminal; host workspace services are not exposed inside containers."
+            )
+        if web.ssl_install_ca or web.ssl_remove_ca:
+            disallowed = (
+                web.ssl
+                or web.ssl_persistent_ca
+                or web.ssl_self_signed
+                or web.ssh
+                or web.ssh_host is not None
+                or web.remote_oc_box is not None
+                or web.project is not None
+                or web.workspace is not None
+                or web.session is not None
+                or web.port != 0
+                or web.no_open
+                or web.read_only
+                or web.send_only
+                or web.no_vault
+                or web.live_history_sync is not None
+                or web.live_history_sync_sidebar is not None
+            )
+            if disallowed:
+                raise BoxError(
+                    "--ssl-install-ca and --ssl-remove-ca are standalone host commands and "
+                    "cannot be combined with Studio launch or SSH options."
+                )
+            if __package__:
+                from . import web_ssl
+            else:
+                import web_ssl
+            try:
+                if web.ssl_install_ca:
+                    web_ssl.ensure_not_registered_project(
+                        sys.modules[__name__], web_ssl.studio_ca_dir().parent
+                    )
+                    res = web_ssl.install_local_ca()
+                    verb = "Created" if res.created else "Verified existing"
+                    print(
+                        f"{verb} passphrase-encrypted, .localhost-constrained local Studio CA: "
+                        f"{res.ca_cert_path}"
+                    )
+                    if res.trusted_stores:
+                        print(
+                            f"Installed CA trust into {len(res.trusted_stores)} browser NSS database(s)."
+                        )
+                        print(
+                            "Run 'oc-box web --ssl --ssl-persistent-ca' to use this persistent CA "
+                            "(restart your browser if needed)."
+                        )
+                    elif not res.certutil_available:
+                        hint = web_ssl.missing_tools_hint(["certutil"])
+                        print(
+                            "WARNING: System 'certutil' was not found on PATH, so browser NSS "
+                            f"databases were not modified automatically. {hint}"
+                        )
+                        print(
+                            f"Import {res.ca_cert_path} into your browser Authorities settings "
+                            "(or install certutil and re-run 'oc-box web --ssl-install-ca')."
+                        )
+                    else:
+                        print(
+                            "WARNING: No initialized Chromium/Brave/Firefox NSS databases were found under your home directory."
+                        )
+                        print(
+                            f"Open your browser once and re-run 'oc-box web --ssl-install-ca', or "
+                            f"import {res.ca_cert_path} into your browser Authorities settings."
+                        )
+                else:
+                    res = web_ssl.remove_local_ca()
+                    if not res.removed_ca:
+                        print("No persistent local Studio CA was installed.")
+                        if not res.certutil_available:
+                            hint = web_ssl.missing_tools_hint(["certutil"])
+                            print(
+                                f"WARNING: System 'certutil' was not found on PATH; could not check browser NSS stores. {hint}"
+                            )
+                    else:
+                        print("Removed private local Studio CA files.")
+                        if res.untrusted_stores:
+                            print(
+                                f"Removed CA trust from {len(res.untrusted_stores)} browser NSS database(s)."
+                            )
+                        elif not res.certutil_available:
+                            hint = web_ssl.missing_tools_hint(["certutil"])
+                            print(
+                                "WARNING: System 'certutil' was not found on PATH; remove "
+                                f"'oc-box Studio Local CA' manually in browser settings or install certutil ({hint})."
+                            )
+            except web_ssl.WebSSLError as exc:
+                raise BoxError(str(exc)) from None
+            return 0
+        if (web.ssl_persistent_ca or web.ssl_self_signed) and not web.ssl:
+            raise BoxError(
+                "--ssl-persistent-ca and --ssl-self-signed apply only with '--ssl'."
+            )
+        if web.ssl_persistent_ca and (web.ssh or web.ssh_host is not None):
+            raise BoxError(
+                "--ssl-persistent-ca applies only to local 'oc-box web --ssl' launches."
             )
         if not 0 <= web.port <= 65535:
             raise BoxError("--port must be 0 (automatic) or 1..65535.")
         if web.session is not None and not valid_session_id(web.session):
             raise BoxError("--session must be a valid native session ID.")
+        if web.remote_oc_box is not None and web.ssh_host is None:
+            raise BoxError(
+                "--remote-oc-box applies only with 'oc-box web --ssh-host DEST'."
+            )
+        if web.ssh_host is not None:
+            if __package__:
+                from . import web_ssh
+            else:
+                import web_ssh
+            try:
+                return web_ssh.run_ssh_web(sys.modules[__name__], web)
+            except web_ssh.WebSSHError as exc:
+                raise BoxError(str(exc)) from None
+        raw_port_hints = os.environ.pop("OC_BOX_SSH_PORT_HINTS", None)
+        raw_ssh_nonce = os.environ.pop("OC_BOX_SSH_NONCE", None)
+        port_hints = None
+        ssh_nonce = None
+        if web.ssh and (raw_port_hints or raw_ssh_nonce):
+            if __package__:
+                from . import web_ssh
+            else:
+                import web_ssh
+            if raw_port_hints:
+                port_hints = web_ssh.parse_port_hints(raw_port_hints)
+            if raw_ssh_nonce:
+                ssh_nonce = web_ssh.parse_nonce(raw_ssh_nonce)
         selectors = (
             ["--workspace", web.workspace]
             if web.workspace
             else ["--project", str(web.project or Path.cwd())]
         )
         args = parser().parse_args(["start", *selectors])
-        args.command, args.port, args.no_open = "web", web.port, web.no_open
+        args.command, args.port = "web", web.port
+        args.no_open = web.no_open or web.ssh
+        args.web_ssh = web.ssh
+        args.web_ssl = web.ssl
+        args.web_ssl_ca_mode = (
+            "self-signed"
+            if (web.ssl_self_signed or web.ssh)
+            else "persistent-ca"
+            if web.ssl_persistent_ca
+            else "ephemeral-ca"
+        )
+        args._web_ssh_port_hints = port_hints
+        args._web_ssh_nonce = ssh_nonce
         args.web_session = web.session
+        args.web_read_only = web.read_only
+        args.web_send_only = web.send_only
         args.no_vault = web.no_vault
         args.live_history_sync = web.live_history_sync
         args.live_history_sync_sidebar = web.live_history_sync_sidebar
-        args.attachments = web.attachments
         args.log_dir = web.log_dir
         args.journald = web.journald
         args.lifecycle_diagnostics = web.lifecycle_diagnostics
         args.capture_preparation = web.capture_preparation
         args.verbose = web.verbose
+        if web.ssl:
+            if __package__:
+                from . import web_ssl
+            else:
+                import web_ssl
+            try:
+                web_ssl.require_openssl(
+                    also_check_certutil=(args.web_ssl_ca_mode == "ephemeral-ca")
+                )
+            except web_ssl.WebSSLError as error:
+                raise BoxError(str(error)) from None
         workspace_service.preflight_port(web.port)
     else:
         args = parser().parse_args(argv)
@@ -8368,7 +10469,7 @@ def main(argv=None):
             with (
                 log_config.overrides(directory=args.log_dir, journald=args.journald),
                 lifecycle_output.invocation(
-                    args.command,
+                    _journal_command_name(args.command),
                     verbose=args.lifecycle_diagnostics,
                     console_level=args.verbose,
                     capture_preparation=args.capture_preparation,
@@ -8383,13 +10484,14 @@ def _validate_web_release(args, version):
         raise BoxError(
             "'oc-box web' requires OpenCode 2.x; use the native TUI with 1.x."
         )
-    if getattr(args, "attachments", False):
-        if __package__:
-            from . import web_attachments
-        else:
-            import web_attachments
-        if not web_attachments.supports_release(version):
-            raise BoxError(web_attachments.UNVERIFIED_RELEASE)
+    if __package__:
+        from . import web_studio_compat
+    else:
+        import web_studio_compat
+    if not web_studio_compat.is_supported_studio_version(version):
+        raise BoxError(
+            "'oc-box web' requires a canonical stable OpenCode 2.x release for Studio."
+        )
 
 
 def _stop_guard_binding(path, data):
@@ -8413,6 +10515,8 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
         and _stop_guard_binding(path, current) != guard_binding
     ):
         raise BoxError(changed)
+    if migration.graceful_pending(current) is True:
+        raise BoxError(migration.GRACEFUL_PENDING)
     if migration.FIELD in current:
         raise BoxError(migration.PENDING)
     data = current
@@ -8485,7 +10589,101 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
         stop_container(data)
 
 
-def _stop_v2(path, data):
+@contextlib.contextmanager
+def _ordinary_registry_route(
+    path, workspace_id, command, *, registration=None, selected=None, read_only=False
+):
+    if __package__:
+        from . import web_studio_guest_durable_fence as guest_fence
+    else:
+        import web_studio_guest_durable_fence as guest_fence
+
+    def refusal():
+        route = "start/stop" if command in ("start", "stop") else command
+        return BoxError(
+            f"Ordinary {route} refused: the managed Studio guest fence is "
+            "present or workspace identity could not be verified. "
+            "Keep the original owner and state; inspect the workspace on the host."
+        )
+
+    try:
+        with guest_fence.ordinary_route(
+            path,
+            workspace_id,
+            registration=registration,
+            allow_equal_registration_replacement=(
+                command == "stop" and registration is not None
+            ),
+            read_only=read_only,
+        ) as check_route:
+            if selected is not None and selected() is not True:
+                raise guest_fence.GuestFenceError()
+
+            def recheck():
+                try:
+                    check_route()
+                except guest_fence.GuestFenceError:
+                    raise refusal() from None
+
+            recheck()
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise refusal() from None
+
+
+def _ordinary_workspace_route(path, data, command, *, read_only=False):
+    return _ordinary_registry_route(
+        path, data.get("id"), command, registration=data, read_only=read_only
+    )
+
+
+@contextlib.contextmanager
+def _bulk_purge_route(path):
+    if __package__:
+        from . import web_studio_guest_durable_fence as guest_fence
+    else:
+        import web_studio_guest_durable_fence as guest_fence
+
+    def require_selected_registry():
+        if path.parent.parent != state_root() / "workspaces":
+            raise guest_fence.GuestFenceError()
+
+    try:
+        require_selected_registry()
+        with guest_fence.bulk_purge_route(path) as check_catalog:
+
+            def recheck():
+                try:
+                    require_selected_registry()
+                    check_catalog()
+                except guest_fence.GuestFenceError:
+                    raise _bulk_purge_refusal() from None
+
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise _bulk_purge_refusal() from None
+
+
+def _bulk_purge_refusal():
+    return BoxError(
+        "Ordinary purge refused: --all requires a verified registry with no "
+        "managed Studio guest fence. Keep the original owner and state; "
+        "inspect the workspaces on the host."
+    )
+
+
+def _same_invalid_registration(path, select):
+    try:
+        select()
+    except _InvalidWorkspaceRegistration as error:
+        return error.path == path
+    return False
+
+
+def _stop_v2(path, data, *, before_effects=None):
+    if before_effects is None:
+        with _ordinary_workspace_route(path, data, "stop") as recheck:
+            return _stop_v2(path, data, before_effects=recheck)
     binding = _stop_guard_binding(path, data)
     guarded = bool(binding[0]) or binding[1] is not None
     if not guarded:
@@ -8495,14 +10693,17 @@ def _stop_v2(path, data):
     try:
         # Publish before reading the independent runtime sidecar. A pending
         # replacement must never cancel a stop request.
+        before_effects()
         workspace_control.request_stop(path)
         with workspace_control.admission(path, timeout=45):
+            before_effects()
             _stop_selected(path, data, admitted=True, guard_binding=binding)
             stopped = True
             workspace_control.require_certain(path)
     except workspace_control.ControlError as exc:
         # Best effort remains available only for a still-ordinary target.
         if not stopped and not guarded:
+            before_effects()
             _stop_selected(path, data, guard_binding=binding)
         raise BoxError(str(exc)) from None
 
@@ -8511,6 +10712,11 @@ def _reset_request(path, data, args):
     box = sys.modules[__name__]
     if data.get("version") != 2:
         raise BoxError("Reset requires a supported workspace registration.")
+    if is_standalone(data) and (
+        getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
+    ):
+        raise BoxError("Standalone workspaces do not sync session history to the host.")
     if data.get("restore_incomplete"):
         raise BoxError(
             "This workspace restore did not finish. Preserve its recovery staging before retrying into a new destination."
@@ -8589,6 +10795,19 @@ def _reset_without_launch(path, data, args, request):
     if request.mode == "policy":
         workspace_reset.save_policy(box, path, request)
         return 0
+    if request.mode == "opencode-version":
+        with workspace_lock(path):
+            selected, data = find_workspace(None, data["id"])
+            if selected != path or not data:
+                raise BoxError(
+                    "The workspace registration changed; retry with the intended workspace."
+                )
+            rechecked, _ = _reset_request(path, data, args)
+            if request != rechecked:
+                raise BoxError(
+                    "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+                )
+            return workspace_reset.apply_opencode_version(box, path, data, request)
     with workspace_lock(path):
         selected, data = find_workspace(None, data["id"])
         if selected != path or not data:
@@ -8603,8 +10822,105 @@ def _reset_without_launch(path, data, args, request):
         return workspace_reset.apply_fixed(box, path, data, request, intent)
 
 
+def _validate_standalone_options(args):
+    standalone = bool(getattr(args, "standalone", False))
+    seed_config = bool(getattr(args, "seed_config", False))
+    no_start = bool(getattr(args, "no_start", False))
+    opencode_version = getattr(args, "opencode_version", None)
+    verify_runtime = getattr(args, "verify_runtime", None)
+    if (standalone or seed_config or no_start) and args.command != "create":
+        raise BoxError(
+            "--standalone, --seed-config, and --no-start apply only to 'oc-box create'."
+        )
+    if seed_config and not standalone:
+        raise BoxError("--seed-config applies only to 'oc-box create --standalone'.")
+    if verify_runtime is not None:
+        if args.command == "create":
+            if not standalone or verify_runtime is False:
+                raise BoxError(
+                    "--verify-runtime applies only to 'oc-box create --standalone' (use --no-verify-runtime with 'oc-box reset')."
+                )
+        elif args.command != "reset":
+            raise BoxError(
+                "--verify-runtime/--no-verify-runtime apply only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
+            )
+    if opencode_version is not None:
+        if args.command == "create":
+            if not standalone:
+                raise BoxError(
+                    "--opencode-version applies only to standalone workspaces ('oc-box create --standalone')."
+                )
+        elif args.command != "reset":
+            raise BoxError(
+                "--opencode-version applies only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
+            )
+        args.opencode_version = validate_standalone_version(opencode_version)
+        if verify_runtime is True and opencode_compat.major(args.opencode_version) != 2:
+            raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+    if args.command != "create":
+        return
+    if any(
+        (
+            args.status,
+            args.about,
+            args.version,
+            args.json,
+            getattr(args, "table", False),
+            args.workspace,
+            args.resume,
+            args.import_session,
+            args.all,
+            args.delete_sessions,
+            args.yes,
+            args.maintenance,
+            args.persisted,
+            getattr(args, "repair_interrupted", False),
+            getattr(args, "repair_private_home", False),
+            getattr(args, "cleanup", False),
+            getattr(args, "discard_guarded", False),
+            args.check,
+            args.upgrade_force,
+            args.upgrade_rollback,
+            args.auto_update is not None,
+            args.update_channel is not None,
+            args.upgrade_vault,
+            args.upgrade_tui,
+            args.credential_mode,
+            args.env_secret,
+            args.vault_secret,
+            args.clear_credentials,
+        )
+    ):
+        raise BoxError("Unsupported option for 'create'; see 'oc-box create --help'.")
+    if standalone:
+        if any(
+            (
+                getattr(args, "runtime_guard", False),
+                getattr(args, "runtime_slots", False),
+                getattr(args, "convert_legacy_container", False),
+                getattr(args, "rebuild_legacy_container", False),
+            )
+        ):
+            raise BoxError(
+                "Standalone workspaces manage their own in-container OpenCode runtime and cannot use --runtime-guard or --runtime-slots."
+            )
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            or getattr(args, "live_history_sync_sidebar", None) is not None
+        ):
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
+    args._create_only = True
+    args._create_standalone = standalone
+    args._create_seed_config = seed_config
+    args._create_no_start = no_start
+    args.command = "start"
+
+
 def _main_command(args, argv):
     _validate_reset_options(args)
+    _validate_standalone_options(args)
     if getattr(args, "repair_interrupted", False):
         _validate_interrupted_repair_options(args)
         if __package__:
@@ -9145,11 +11461,16 @@ def _main_command(args, argv):
 
         headers = ("WORKSPACE ID", "DISTRO", "PROJECT", "STATUS", "SESSION ID")
         rows = []
+        raw_conditions = []
         for path in workspace_paths():
             data = read_json(path)
             exists, _ = project_condition(data)
+            status_label = f"{exists} (standalone)" if is_standalone(data) else exists
             latest = session_state(path).get("last") or "none"
-            rows.append((data["id"], data["distro"], data["project"], exists, latest))
+            rows.append(
+                (data["id"], data["distro"], data["project"], status_label, latest)
+            )
+            raw_conditions.append((data["id"], data["project"], exists))
         widths = [
             max(len(row[column]) for row in [headers, *rows])
             for column in range(len(headers))
@@ -9160,8 +11481,7 @@ def _main_command(args, argv):
                     value.ljust(width) for value, width in zip(row, widths)
                 ).rstrip()
             )
-        for row in rows:
-            ident, _, project, condition, _ = row
+        for ident, project, condition in raw_conditions:
             if condition in ("identity changed", "marker missing"):
                 print(
                     f"oc-box: {ident}: {condition}. Exit/stop its launcher, then use 'oc-box repair --workspace {ident}' to retain its environment and history.",
@@ -9175,22 +11495,123 @@ def _main_command(args, argv):
         return 0
     if args.command != "purge" and (args.all or args.delete_sessions or args.yes):
         raise BoxError("--all, --delete-sessions, and --yes apply only to purge.")
+    with contextlib.ExitStack() as routing:
+        return _workspace_command(
+            args, argv, routing, owning_start_option=owning_start_option
+        )
+
+
+def _workspace_command(args, argv, routing, *, owning_start_option):
+    supervised = runtime_safeguard.studio_supervised() is True
+    selection = None
     reset_selection = None
     backend_checked = False
+    recheck_route = None
+    recheck_bulk = None
+    invalid_registration = None
+    bulk = args.command == "purge" and args.all
+    gated = args.command in (
+        "start",
+        "stop",
+        "web",
+        "reset",
+        "terminal",
+        "sync",
+        "purge",
+        "repair",
+    )
+    if gated:
+
+        def select():
+            if args.command == "repair":
+                return find_workspace(
+                    args.project, args.workspace, allow_identity_change=True
+                )
+            return find_workspace(args.project, args.workspace)
+
+        try:
+            selection = select()
+            path, data = selection
+        except _InvalidWorkspaceRegistration as error:
+            if bulk:
+                # The single-record diagnostic exception cannot certify
+                # the whole registry for recursive project removal.
+                raise _bulk_purge_refusal() from None
+            if args.command == "reset" and args.reset_plan:
+                raise
+            # Keep the existing backend diagnostic order for an identified
+            # malformed legacy row only after proving this exact registry has
+            # no managed fence. It is not a candidate for update or launch.
+            invalid_registration, path = error, error.path
+            recheck_route = routing.enter_context(
+                _ordinary_registry_route(
+                    path,
+                    path.parent.name,
+                    args.command,
+                    selected=lambda: _same_invalid_registration(path, select),
+                )
+            )
+            if args.command == "web":
+                raise
+        else:
+            if data is not None:
+                if bulk:
+                    recheck_bulk = routing.enter_context(_bulk_purge_route(path))
+                if args.command != "reset":
+                    recheck_route = routing.enter_context(
+                        _ordinary_workspace_route(path, data, args.command)
+                    )
+            elif bulk:
+                raise BoxError(
+                    "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
+                )
+    if supervised and (
+        args.command != "start"
+        or selection is None
+        or not selection[1]
+        or is_standalone(selection[1])
+        or selection[1].get("ready") is not True
+        or not web_studio_compat.is_supported_studio_version(
+            selection[1].get("opencode_version")
+        )
+    ):
+        raise BoxError(
+            "Studio conversion supervision requires an eligible owning start."
+        )
+    if args.command in ("start", "reset"):
+        startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "reset":
-        # Preserve early launch-dependency diagnostics for the legacy invocation.
+        # Keep legacy launch diagnostics after the exact registry has been
+        # checked for a managed Studio fence.
         if not args.reset_plan and workspace_reset.legacy(args):
-            startup_output.configure(lambda: _startup_logo_choice(args))
+            if selection is not None and selection[1] is not None:
+                recheck_route = routing.enter_context(
+                    _ordinary_workspace_route(*selection, args.command)
+                )
+            if recheck_route is not None:
+                recheck_route()
+            reset_feature = (
+                "launch-standalone"
+                if selection is not None and is_standalone(selection[1])
+                else "launch"
+            )
             with loading_stage("Checking rootless Podman", stage="backend"):
-                check_backend(feature="launch")
+                check_backend(feature=reset_feature)
             backend_checked = True
-        reset_selection = find_workspace(args.project, args.workspace)
+        if invalid_registration is not None:
+            recheck_route()
+            raise invalid_registration
+        reset_selection = selection
         path, data = reset_selection
         if not data:
             raise BoxError(
                 "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
             )
-        request, intent = _reset_request(path, data, args)
+        with _ordinary_workspace_route(
+            path, data, args.command, read_only=True
+        ) as check_preview:
+            request, intent = _reset_request(path, data, args)
+            check_preview()
         if args.reset_plan:
             return workspace_reset.preview(request, intent)
         if request.mode == "recreate-required":
@@ -9202,16 +11623,24 @@ def _main_command(args, argv):
                 "Requested creation settings already match the registration; no rebuild."
             )
             return 0
-        if request.mode in ("preferences", "policy", "fixed"):
+        if recheck_route is None:
+            recheck_route = routing.enter_context(
+                _ordinary_workspace_route(path, data, args.command)
+            )
+        if request.mode in ("preferences", "policy", "fixed", "opencode-version"):
+            recheck_route()
             return _reset_without_launch(path, data, args, request)
         args._reset_request = request
         validate_host_file_open(args, data=data)
         if args.host_drop is True:
             validate_host_drop()
         configure_host_clipboard(args)
-    if args.command in ("start", "reset") and not backend_checked:
-        startup_output.configure(lambda: _startup_logo_choice(args))
-    if args.command == "start" and os.environ.get("OC_BOX_CONTAINER") != "1":
+    if (
+        args.command == "start"
+        and not supervised
+        and invalid_registration is None
+        and os.environ.get("OC_BOX_CONTAINER") != "1"
+    ):
         if __package__:
             from .updater import UpdateError, automatic_upgrade
         else:
@@ -9224,44 +11653,90 @@ def _main_command(args, argv):
                 f"oc-box: automatic update unavailable: {str(exc).rstrip('.')}; continuing with the installed version.",
                 file=sys.stderr,
             )
-    web_selection = None
     web_attach_only = False
-    stop_selection = None
-    stop_v2 = False
-    purge_selection = None
-    if args.command == "purge":
-        purge_selection = find_workspace(args.project, args.workspace)
-        purge_path, selected = purge_selection
+    if args.command == "purge" and selection is not None:
+        purge_path, selected = selection
         if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
             # The separately locked route never queries an ambient engine or
             # reuses the ordinary label-wide purge.
+            if recheck_route is not None:
+                recheck_route()
             if __package__:
                 from . import guarded_purge
             else:
                 import guarded_purge
 
             return guarded_purge.purge(
-                sys.modules[__name__], purge_path, selected, args
+                sys.modules[__name__],
+                purge_path,
+                selected,
+                args,
+                before_effects=recheck_route,
             )
-    if args.command == "stop":
-        stop_selection = find_workspace(args.project, args.workspace)
-        _, selected = stop_selection
+    stop_v2 = False
+    if args.command == "stop" and selection is not None:
+        _, selected = selection
         stop_v2 = bool(
             selected
             and opencode_compat.major(selected.get("opencode_version", "1.0.0")) == 2
         )
+    selected_data = selection[1] if selection is not None else None
+    if getattr(args, "_create_only", False) and selected_data is not None:
+        raise BoxError(
+            f"A workspace ({selected_data['id']}) is already registered for {selected_data['project']}. "
+            "Use 'oc-box start' to launch it or 'oc-box reset' to change it."
+        )
+    standalone_selected = is_standalone(selected_data) or bool(
+        getattr(args, "_create_standalone", False)
+    )
+    if standalone_selected:
+        if args.command == "sync":
+            raise BoxError(
+                "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+                "Use 'oc-box backup' to export this workspace."
+            )
+        if args.import_session:
+            raise BoxError(
+                "--import-session reads host OpenCode history and cannot be used on a standalone workspace."
+            )
+        if any(
+            (
+                getattr(args, "runtime_guard", False),
+                getattr(args, "runtime_slots", False),
+                getattr(args, "convert_legacy_container", False),
+                getattr(args, "rebuild_legacy_container", False),
+            )
+        ):
+            raise BoxError(
+                "Standalone workspaces manage their own in-container OpenCode runtime and cannot use host-binary runtime safeguards."
+            )
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            or getattr(args, "live_history_sync_sidebar", None) is not None
+        ):
+            raise BoxError(
+                "Standalone workspaces do not sync session history to the host."
+            )
     if args.command == "web":
-        web_selection = find_workspace(args.project, args.workspace)
-        _, selected = web_selection
+        _, selected = selection
         web_attach_only = bool(
             selected
             and opencode_compat.major(selected.get("opencode_version", "1.0.0")) == 2
             and workspace_service.controller_running(sys.modules[__name__], selected)
         )
         if not web_attach_only:
-            args._opencode_release = detect_opencode_release(isolated=True)
+            if recheck_route is not None:
+                recheck_route()
+            args._opencode_release = resolve_workspace_version(
+                selected, args, isolated=True
+            )
             _validate_web_release(args, args._opencode_release)
+    if recheck_route is not None:
+        recheck_route()
+    if recheck_bulk is not None:
+        recheck_bulk()
     if not args.repair_private_home and not stop_v2 and not backend_checked:
+        launch_feature = "launch-standalone" if standalone_selected else "launch"
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
                 **(
@@ -9270,23 +11745,20 @@ def _main_command(args, argv):
                     else {}
                 ),
                 **(
-                    {"feature": "launch"}
+                    {"feature": launch_feature}
                     if args.command in ("start", "reset", "sync", "web")
                     else {}
                 ),
             )
+    if invalid_registration is not None:
+        recheck_route()
+        raise invalid_registration
     image_preview_snapshot = None
     if not getattr(args, "persisted", False):
         state_root().mkdir(parents=True, exist_ok=True, mode=0o700)
     path, data = (
-        reset_selection
-        if reset_selection is not None
-        else web_selection
-        if web_selection is not None
-        else stop_selection
-        if stop_selection is not None
-        else purge_selection
-        if purge_selection is not None
+        selection
+        if selection is not None
         else find_workspace(
             args.project, args.workspace, allow_identity_change=args.command == "repair"
         )
@@ -9303,10 +11775,21 @@ def _main_command(args, argv):
         if args.resume:
             raise BoxError("No workspace/session exists here to resume.")
         project = validate_project(args.project)
+        creating_standalone = bool(getattr(args, "_create_standalone", False))
         version = getattr(args, "_opencode_release", None)
         if version is None:
-            with loading_stage("Checking OpenCode version", stage="version"):
-                version = detect_opencode_release(isolated=args.command == "web")
+            if creating_standalone:
+                requested_version = getattr(args, "opencode_version", None)
+                if requested_version is not None:
+                    version = validate_standalone_version(requested_version)
+                else:
+                    with loading_stage(
+                        "Resolving latest OpenCode release", stage="version"
+                    ):
+                        version = resolve_standalone_opencode_version()
+            else:
+                with loading_stage("Checking OpenCode version", stage="version"):
+                    version = detect_opencode_release(isolated=args.command == "web")
         if args.command == "web":
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
@@ -9330,7 +11813,10 @@ def _main_command(args, argv):
                 "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
             )
         if args.image_preview:
-            image_preview_snapshot = validate_image_preview(version)
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--image-preview requires native OpenCode 2.x.")
+            if not creating_standalone:
+                image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
         if args.host_drop is True:
             validate_host_drop(version)
@@ -9369,8 +11855,36 @@ def _main_command(args, argv):
                 return updates
 
             path, data = create_workspace(project, chosen_distro, extra=_slot_extra)
+        elif creating_standalone:
+            if (
+                getattr(args, "verify_runtime", None) is True
+                and opencode_compat.major(version) != 2
+            ):
+                raise BoxError("--verify-runtime requires native OpenCode 2.x.")
+            path, data = create_workspace(
+                project,
+                chosen_distro,
+                extra={
+                    "standalone": True,
+                    "opencode_version": version,
+                    "credentials": {"mode": "none", "env": [], "vault": []},
+                    **(
+                        {"verify_runtime": True}
+                        if getattr(args, "verify_runtime", None) is True
+                        else {}
+                    ),
+                },
+            )
         else:
             path, data = create_workspace(project, chosen_distro)
+    if gated and recheck_route is None:
+        # A fresh registration still needs the same gate before launch.
+        # Do not rescan and switch to another workspace after preflight.
+        recheck_route = routing.enter_context(
+            _ordinary_workspace_route(path, data, args.command)
+        )
+    if recheck_route is not None:
+        recheck_route()
     if data.get("version") != 2:
         raise BoxError(
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
@@ -9387,9 +11901,10 @@ def _main_command(args, argv):
     # never auto-restart a stopped container; the running TUI can then be exited.
     if args.command == "stop":
         if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 1:
+            recheck_route()
             _stop_selected(path, data)
         else:
-            _stop_v2(path, data)
+            _stop_v2(path, data, before_effects=recheck_route)
         print("Container stopped; files, packages, and conversations retained.")
         return 0
     if (
@@ -9401,6 +11916,7 @@ def _main_command(args, argv):
         and not runtime_safeguard.entrypoint_migration.in_progress(data)
     ):
         if args.command == "terminal" and not args.maintenance:
+            recheck_route()
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
@@ -9439,6 +11955,11 @@ def _main_command(args, argv):
         if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
+            if supervised:
+                raise BoxError(
+                    "Studio conversion supervision requires an eligible owning start."
+                )
+            recheck_route()
             if any(
                 (
                     args.new,
@@ -9549,13 +12070,11 @@ def _main_command(args, argv):
                         else {}
                     ),
                 )
-        if args.command == "web" and (
-            web_attach_only
-            or workspace_service.controller_running(sys.modules[__name__], data)
-        ):
+        if args.command == "web" and web_attach_only:
             # A request that observed an existing controller is attach-only.
             # Losing it before the actual attach must not turn this request
             # into an owner launch, native probe or vault unlock.
+            recheck_route()
             if args.no_vault:
                 raise BoxError(
                     "An attached web client cannot change vault use; exit the owning launcher before a --no-vault launch."
@@ -9571,26 +12090,77 @@ def _main_command(args, argv):
                 sys.modules[__name__], path, data
             ) as connection:
                 _validate_web_release(args, connection["version"])
-                return workspace_service.web_session(
-                    sys.modules[__name__], data, connection, args
-                )
+                with workspace_service.studio_launch_context(
+                    path=path,
+                    owning=False,
+                    control_socket=workspace_service.current_attach_stream(),
+                ):
+                    return workspace_service.web_session(
+                        sys.modules[__name__], data, connection, args
+                    )
+    if recheck_route is not None:
+        recheck_route()
     with workspace_lock(path), contextlib.ExitStack() as launch_context:
-        rechecked_path, data = find_workspace(None, data["id"])
-        if rechecked_path != path or not data or data.get("version") != 2:
-            raise BoxError(
-                "The workspace registration changed; retry with the intended workspace."
+        if recheck_route is not None:
+            recheck_route()
+        elif args.command != "repair":
+            rechecked_path, data = find_workspace(None, data["id"])
+            if rechecked_path != path or not data or data.get("version") != 2:
+                raise BoxError(
+                    "The workspace registration changed; retry with the intended workspace."
+                )
+        if args.command == "purge":
+
+            def before_purge():
+                recheck_route()
+                if recheck_bulk is not None:
+                    recheck_bulk()
+
+            before_purge()
+            return _locked_workspace_command(
+                path,
+                data,
+                args,
+                launch_context,
+                image_preview_snapshot,
+                before_purge=before_purge,
             )
-        return _locked_workspace_command(
+        result = _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
+    pending_backup = getattr(args, "_pending_owned_backup", None)
+    if pending_backup is not None and result == 0:
+        if __package__:
+            from . import backups
+        else:
+            import backups
+        backup_args = argparse.Namespace(
+            project=None,
+            workspace=pending_backup.workspace_id,
+            output=pending_backup.output,
+            portable=pending_backup.portable,
+            recipient=[],
+            host=False,
+            opencode_auth_export=None,
+            min_passphrase_length=None,
+        )
+        try:
+            backups.make_backup(sys.modules[__name__], backup_args)
+        except backups.BackupError as exc:
+            raise BoxError(str(exc)) from exc
+    return result
 
 
-def _locked_workspace_command(path, data, args, launch_context, image_preview_snapshot):
+def _locked_workspace_command(
+    path, data, args, launch_context, image_preview_snapshot, *, before_purge=None
+):
     if data.get("restore_incomplete") and args.command != "purge":
         raise BoxError(
             "This workspace restore did not finish. Do not start it; inspect backup recovery staging and use plain purge by ID before retrying into a new destination."
         )
     migration = runtime_safeguard.entrypoint_migration
+    if migration.graceful_pending(data) is True:
+        raise BoxError(migration.GRACEFUL_PENDING)
     pending = migration.FIELD in data
     explicit = getattr(args, "convert_legacy_container", False) or getattr(
         args, "rebuild_legacy_container", False
@@ -9621,6 +12191,14 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         "purge",
     ) and workspace_reset.pending(sys.modules[__name__], path, data):
         raise BoxError(workspace_reset.PENDING_MESSAGE)
+    if is_standalone(data):
+        if args.command == "sync":
+            raise BoxError(
+                "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
+                "Use 'oc-box backup' to export this workspace."
+            )
+        if data.get("slot_volume"):
+            raise BoxError("Standalone workspaces cannot use host digest-slot volumes.")
     if args.command == "sync" and getattr(args, "persisted", False):
         if migration.RECEIPT in data and record is None:
             raise BoxError(
@@ -9741,6 +12319,31 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             and args.command in ("start", "reset", "sync", "web", "terminal", "purge")
         )
     )
+    studio_options = {}
+    if (
+        not guard
+        and not is_standalone(data)
+        and args.command == "start"
+        and data.get("ready") is True
+        and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
+    ):
+        if __package__:
+            from . import studio_init_offer
+        else:
+            import studio_init_offer
+
+        review = launch_context.enter_context(
+            studio_init_offer.owning_review(sys.modules[__name__], path, data, args)
+        )
+        if review is not None:
+            studio_review, studio_engine = review
+            studio_options = {
+                "studio_review": studio_review,
+                "engine_env": studio_engine,
+            }
+            guard = True
+    if runtime_safeguard.studio_supervised() is True and not studio_options:
+        raise BoxError("Studio conversion supervision requires an accepted review.")
     credentials_open = False
 
     def open_credentials():
@@ -9762,12 +12365,20 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                 args,
                 record,
                 prepare_replacement=open_credentials,
+                **studio_options,
             )
         )
+    if (
+        is_standalone(data)
+        and reset is not None
+        and reset.mode == "recreate"
+        and "opencode_version" in reset.settings
+    ):
+        args._opencode_release = validate_standalone_version(
+            reset.settings["opencode_version"]
+        )
     if args.command == "web":
-        args._opencode_release = getattr(
-            args, "_opencode_release", None
-        ) or detect_opencode_release(isolated=True)
+        args._opencode_release = resolve_workspace_version(data, args, isolated=True)
         _validate_web_release(args, args._opencode_release)
     if (
         args.image_preview
@@ -9778,9 +12389,12 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         or getattr(args, "live_history_sync_sidebar", None) is not None
         or getattr(args, "features_sidebar", None) is not None
     ):
-        version = getattr(args, "_opencode_release", None) or detect_opencode_release()
-        if args.image_preview and image_preview_snapshot is None:
-            image_preview_snapshot = validate_image_preview(version)
+        version = resolve_workspace_version(data, args)
+        if args.image_preview:
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--image-preview requires native OpenCode 2.x.")
+            if image_preview_snapshot is None and not is_standalone(data):
+                image_preview_snapshot = validate_image_preview(version)
         if (
             getattr(args, "live_history_sync", None) is not None
             and opencode_compat.major(version) != 2
@@ -9820,10 +12434,11 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             version = getattr(args, "_opencode_release", None)
             if version is None:
                 with loading_stage("Checking OpenCode version", stage="version"):
-                    version = detect_opencode_release()
+                    version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             if opencode_compat.major(version) == 2:
-                image_preview_snapshot = validate_image_preview(version)
+                if not is_standalone(data):
+                    image_preview_snapshot = validate_image_preview(version)
                 args._image_preview_enabled = True
             else:
                 startup_output.line(
@@ -9868,9 +12483,7 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         )
     if reset is not None and reset.mode == "client":
         if args.no_vault:
-            version = (
-                getattr(args, "_opencode_release", None) or detect_opencode_release()
-            )
+            version = resolve_workspace_version(data, args)
             args._opencode_release = version
             if opencode_compat.major(version) != 2:
                 raise BoxError("--no-vault requires native OpenCode 2.x.")
@@ -9918,15 +12531,21 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         elif reset.mode == "recreate":
             # Identity and credential validation take precedence; validate
             # CLI compatibility before deleting a working container.
-            if (
-                getattr(args, "_opencode_release", None) is not None
-                and detect_opencode_release() != args._opencode_release
-            ):
-                raise BoxError(
-                    "The host OpenCode release changed during credential preparation; reset was not performed. Retry with the intended executable."
+            if is_standalone(data):
+                target_release = reset.settings.get(
+                    "opencode_version", data.get("opencode_version")
                 )
-            if getattr(args, "_opencode_release", None) is None:
-                args._opencode_release = detect_opencode_release()
+                args._opencode_release = validate_standalone_version(target_release)
+            else:
+                if (
+                    getattr(args, "_opencode_release", None) is not None
+                    and detect_opencode_release() != args._opencode_release
+                ):
+                    raise BoxError(
+                        "The host OpenCode release changed during credential preparation; reset was not performed. Retry with the intended executable."
+                    )
+                if getattr(args, "_opencode_release", None) is None:
+                    args._opencode_release = detect_opencode_release()
             if (
                 opencode_compat.major(args._opencode_release) == 2
                 or credentials.has_unlocked_values()
@@ -9992,7 +12611,10 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             ),
         )
     if args.command == "purge":
-        purge(path, data, args)
+        if before_purge is None:
+            purge(path, data, args)
+        else:
+            purge(path, data, args, before_effects=before_purge)
     return 0
 
 
@@ -10027,7 +12649,7 @@ def entrypoint():
     launch_options = None
     try:
         if command == "web":
-            launch_options = workspace_service.web_parser().parse_args(arguments[1:])
+            launch_options = workspace_service.parse_web_args(arguments[1:])
             launch_options.command = command
         elif command in _LOGGING_COMMANDS:
             # A selector-first command may be read-only. Use the actual parser
@@ -10091,7 +12713,8 @@ def entrypoint():
             return
         try:
             fields = dict(
-                command=lifecycle_output.command_name() or command,
+                command=lifecycle_output.command_name()
+                or _journal_command_name(command),
                 workspace=lifecycle_output.workspace(),
                 exit_code=code,
                 duration_ms=int((time.monotonic() - started) * 1000),
@@ -10114,7 +12737,7 @@ def entrypoint():
 
     reporting = (
         lifecycle_output.invocation(
-            command,
+            _journal_command_name(command),
             verbose=launch_options.lifecycle_diagnostics,
             console_level=launch_options.verbose,
             capture_preparation=launch_options.capture_preparation,

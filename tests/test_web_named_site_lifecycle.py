@@ -535,9 +535,23 @@ class NamedSiteLifecycleTests(unittest.TestCase):
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
         self.assertIn(b"Content-Type: text/javascript; charset=utf-8", head)
         self.assertIn(b"createNamedStudioController", script)
+        shell_asset = "/oc-box/studio/web_sessions.js"
+        shell_request = {"fetch_mode": "no-cors", "fetch_dest": "script"}
+        self.assertEqual(
+            self.exchange("workspace", shell_asset, **shell_request), (b"", b"")
+        )
+        head, shell = self.exchange(
+            "workspace", shell_asset, cookie=cookie, **shell_request
+        )
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+        self.assertIn(b"Content-Type: text/javascript; charset=utf-8", head)
+        self.assertGreater(len(shell), wire._DOCUMENT_LIMIT)
+        self.assertEqual(shell, (assets._SOURCE_ROOT / "web_sessions.js").read_bytes())
         for path, mode in (
             (asset, "no-cors"),
             (asset + "?reload=1", "cors"),
+            (shell_asset, "cors"),
+            (shell_asset + "?reload=1", "no-cors"),
             ("/api/provider", "cors"),
         ):
             with self.subTest(path=path, mode=mode):

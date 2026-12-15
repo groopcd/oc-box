@@ -16,8 +16,9 @@ class HostClipboardPreferenceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="host-clipboard-preferences-")
         self.addCleanup(temporary.cleanup)
         self.ident = "a" * 32
-        self.path = Path(temporary.name) / self.ident / "workspace.json"
-        self.path.parent.mkdir(mode=0o700)
+        self.state = Path(temporary.name)
+        self.path = self.state / "workspaces" / self.ident / "workspace.json"
+        self.path.parent.mkdir(mode=0o700, parents=True)
         self.data = {
             "id": self.ident,
             "version": 2,
@@ -226,9 +227,7 @@ class HostClipboardPreferenceTests(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(box.os.environ, {"OC_BOX_CONTAINER": "1"}))
         stack.enter_context(patch.object(box, "check_backend"))
-        stack.enter_context(
-            patch.object(box, "state_root", return_value=self.path.parent.parent)
-        )
+        stack.enter_context(patch.object(box, "state_root", return_value=self.state))
         stack.enter_context(
             patch.object(box, "find_workspace", return_value=(self.path, self.data))
         )
@@ -425,7 +424,7 @@ class HostClipboardPreferenceTests(unittest.TestCase):
             patch.object(
                 box,
                 "find_workspace",
-                side_effect=[(None, None), (self.path, self.data)],
+                return_value=(None, None),
             )
         )
         project = Path(self.data["project"])

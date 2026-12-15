@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Offline native OpenCode 2.x Studio live attach & full-panel smoke.
+
+Starts one unmodified native OpenCode 2.x server in isolated temporary storage,
+binds `AttachedStudioOwner` + `OriginalPairTransport` over a local loopback
+relay (no Podman), completes Studio's cryptographic dual-origin enrollment
+handshake, verifies Chat transcript, Original OpenCode entry, Status/Sessions/
+Logs/Storage reads, Session archive/unarchive, Settings availability, and
+honest stopped-only backup/purge refusal.
+"""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from oc_box import (  # noqa: E402
+    oc_box as box,
+    web_guest_duplex_exec as duplex_exec,
+    web_guest_duplex_worker as duplex_worker,
+    web_manager_access as access,
+    web_manager_native_pair as pairing,
+    web_manager_operations as operations,
+    web_manager_reservations as ports,
+    web_named_protocol,
+    web_studio_attach as attach,
+    workspace_control,
+    workspace_service as service,
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def b64u(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def b64u_dec(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sign(key, domain, *parts):
+    return hmac.digest(key, domain + b"".join(parts), "sha256")
+
+
+def http_req(host, port, method, path, *, headers=None, body=None, timeout=15):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    hdrs = {"Host": host}
+    if headers:
+        hdrs.update(headers)
+    try:
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def start_native_server(opencode_bin, home, project):
+    password = secrets.token_urlsafe(32)
+    env = {
+        "PATH": f"{Path(opencode_bin).parent}:/usr/bin:/bin",
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "OPENCODE_PASSWORD": password,
+        "OPENCODE_DISABLE_AUTOUPDATE": "true",
+        "OPENCODE_CONFIG_CONTENT": json.dumps(
+            {"update": "disable", "automations": False, "snapshots": False}
+        ),
+    }
+    proc = subprocess.Popen(
+        [opencode_bin, "serve", "--stdio", "--port", "0"],
+        cwd=str(project),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 20
+    address = None
+    while time.monotonic() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("Native OpenCode server exited before announcing URL.")
+        text = line.decode("utf-8", errors="replace").strip()
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("url"), str):
+            address = payload["url"]
+            break
+    require(address is not None, "Timed out waiting for native OpenCode serve URL.")
+    return proc, address, password
+
+
+def native_api(url, password, method, path, payload=None):
+    parsed = urlsplit(url)
+    auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    headers = {"Authorization": auth, "Accept": "application/json"}
+    body = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    status, _, raw = http_req(
+        parsed.netloc, parsed.port, method, path, headers=headers, body=body
+    )
+    require(200 <= status < 300, f"Native API {method} {path} failed: HTTP {status}")
+    return json.loads(raw.decode("utf-8")) if raw else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--opencode", required=True)
+    args = parser.parse_args()
+    opencode_bin = str(Path(args.opencode).resolve())
+    require(os.access(opencode_bin, os.X_OK), f"Not executable: {opencode_bin}")
+
+    with tempfile.TemporaryDirectory(prefix="oc-box-studio-live-v2-") as td:
+        root = Path(td)
+        home = root / "home"
+        project = root / "project"
+        state = root / "state"
+        for d in (home, project, state):
+            d.mkdir(parents=True)
+
+        proc, native_url, password = start_native_server(opencode_bin, home, project)
+        try:
+            info = native_api(native_url, password, "GET", "/api/info")
+            version = info["version"]
+            created = native_api(
+                native_url,
+                password,
+                "POST",
+                "/api/session",
+                {"location": {"directory": str(project)}},
+            )
+            session_id = created["data"]["id"]
+            require(
+                session_id.startswith("ses"), f"Unexpected session ID: {session_id}"
+            )
+
+            with patch.dict(
+                os.environ, {"OC_BOX_STATE_HOME": str(state), "OC_BOX_CONTAINER": ""}
+            ):
+                ws_path, ws_data = box.create_workspace(project, "tumbleweed")
+                ws_data.update(ready=True, opencode_version=version)
+                box.atomic_json(ws_path, ws_data)
+                workspace_control.capture(ws_path)
+
+                connection = {
+                    "url": native_url,
+                    "password": password,
+                    "workspace": ws_data["id"],
+                    "version": version,
+                    "session": session_id,
+                }
+                cid = "a" * 64
+                started_at = "2026-12-13T00:00:00Z"
+
+                def local_api(_box, _data, conn, method, path, payload=None):
+                    return native_api(
+                        conn["url"], conn["password"], method, path, payload
+                    )
+
+                def local_duplex_command(binding):
+                    port = urlsplit(binding.identity.endpoint).port
+                    source = Path(duplex_worker.__file__).read_text(encoding="utf-8")
+                    return box.ContainerCommand(
+                        [sys.executable, "-I", "-S", "-B", "-c", source, str(port)],
+                        {"PATH": "/usr/bin:/bin"},
+                    )
+
+                with (
+                    patch.object(
+                        web_named_protocol,
+                        "_running_instance",
+                        return_value=(cid, started_at),
+                    ),
+                    patch.object(service, "api", side_effect=local_api),
+                    patch.object(
+                        duplex_exec, "_command", side_effect=local_duplex_command
+                    ),
+                ):
+                    attached = attach.AttachedStudioOwner(
+                        box, ws_path, ws_data, connection, owning=False
+                    )
+                    require(
+                        attached.resolve_session(session_id) == session_id,
+                        "Explicit session lookup failed on real OpenCode envelope.",
+                    )
+                    require(
+                        attached.resolve_session(None) == session_id,
+                        "Auto-resolved session did not match active root.",
+                    )
+                    allocation = ports.DualReservations()
+                    pair = allocation.take()
+                    transport = pairing.OriginalPairTransport(
+                        attached, allocation, pair
+                    )
+                    attached._reviewed_gateway = transport
+                    state_obj = transport.bind(
+                        before_mount=True,
+                        stock_mount=True,
+                        stock_events=True,
+                        stock_session=session_id,
+                        stock_send=True,
+                        stock_composer=True,
+                        manager_page=True,
+                        manager_workspace_reads=True,
+                        manager_settings=True,
+                        chat=True,
+                        manager_terminal=True,
+                        auto_panels=True,
+                        single_lifetime_terminal=False,
+                        grant_seconds=attach.LIVE_GRANT_SECONDS,
+                    )
+                    try:
+                        require(
+                            state_obj.coordinator.start(),
+                            "Studio coordinator failed to start.",
+                        )
+                        invite = state_obj.take_invitation()
+                        require(invite is not None, "Missing Studio invitation.")
+
+                        mgr_host = pair.manager.authority
+                        mgr_port = pair.manager.address[1]
+                        mgr_origin = pair.manager.origin
+                        nat_host = pair.native.authority
+                        nat_port = pair.native.address[1]
+                        nat_origin = pair.native.origin
+
+                        # 1. Fetch manager document and verify auto-panels + reattach markers
+                        st, _, html = http_req(mgr_host, mgr_port, "GET", "/studio")
+                        require(st == 200, f"GET /studio -> {st}")
+                        require(
+                            b'data-auto-panels="true"' in html
+                            and b'data-reattach="true"' in html
+                            and b'data-live-operations="true"' in html,
+                            "Manager HTML missing live Studio markers.",
+                        )
+
+                        # 2. Complete exact browser cryptographic enrollment & cross-origin pairing
+                        seed = secrets.token_bytes(32)
+                        st, _, slot_raw = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/studio",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"invite={b64u(invite)}&key={b64u(seed)}".encode(),
+                        )
+                        require(st == 200, f"POST /studio enroll -> {st}")
+                        slot_str = slot_raw.decode("ascii")
+                        slot = b64u_dec(slot_str)
+
+                        # Frame document + commitment + PIN + REDEEM + before-mount
+                        st, _, _ = http_req(
+                            nat_host, nat_port, "GET", "/oc-box/studio/frame"
+                        )
+                        require(st == 200, f"GET native frame -> {st}")
+                        st, _, _ = http_req(
+                            nat_host,
+                            nat_port,
+                            "GET",
+                            "/oc-box/studio/frame-bootstrap.mjs",
+                        )
+                        require(st == 200, f"GET frame bootstrap -> {st}")
+
+                        opening = secrets.token_bytes(32)
+                        commitment = hashlib.sha256(
+                            b"studio-tab-fixture/v1/frame\0" + slot + opening
+                        ).digest()
+                        pin = sign(
+                            seed, b"studio-tab-fixture/v1/pin\0", slot, commitment
+                        )
+                        st, _, binding_raw = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/studio",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"slot={slot_str}&commitment={b64u(commitment)}&proof={b64u(pin)}".encode(),
+                        )
+                        require(st == 200, f"POST /studio pin -> {st}")
+                        binding_str = binding_raw.decode("ascii")
+
+                        st, hdrs, _ = http_req(
+                            nat_host,
+                            nat_port,
+                            "POST",
+                            "/oc-box/studio/frame",
+                            headers={
+                                "Origin": nat_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"binding={binding_str}&opening={b64u(opening)}".encode(),
+                        )
+                        require(st == 302, f"POST native redeem -> {st}")
+                        set_cookie = next(
+                            (v for k, v in hdrs.items() if k.lower() == "set-cookie"),
+                            None,
+                        )
+                        require(
+                            set_cookie is not None, "Native redeem issued no cookie."
+                        )
+                        cookie_pair = set_cookie.split(";", 1)[0]
+
+                        # before-mount challenge & confirm
+                        st, _, mc_raw = http_req(
+                            nat_host,
+                            nat_port,
+                            "POST",
+                            "/oc-box/studio/before-mount/challenge",
+                            headers={
+                                "Origin": nat_origin,
+                                "Cookie": cookie_pair,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"slot={slot_str}".encode(),
+                        )
+                        require(st == 200, f"before-mount challenge -> {st}")
+                        mc_str = mc_raw.decode("ascii")
+                        mc_proof = sign(
+                            opening,
+                            b"oc-box/studio-manager/before-mount/v1\0",
+                            slot,
+                            b64u_dec(mc_str),
+                        )
+                        st, _, _ = http_req(
+                            nat_host,
+                            nat_port,
+                            "POST",
+                            "/oc-box/studio/before-mount/confirm",
+                            headers={
+                                "Origin": nat_origin,
+                                "Cookie": cookie_pair,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"challenge={mc_str}&proof={b64u(mc_proof)}".encode(),
+                        )
+                        require(st == 204, f"before-mount confirm -> {st}")
+
+                        # Document challenge & proof
+                        doc_key = sign(
+                            seed, b"oc-box/studio-manager/document-key/v1\0", slot
+                        )
+                        read_key = sign(
+                            seed, b"oc-box/studio-manager/read-key/v1\0", slot
+                        )
+                        chat_key = sign(
+                            seed, b"oc-box/studio-manager/chat-key/v1\0", slot
+                        )
+                        settings_key = sign(
+                            seed, b"oc-box/studio-manager/settings-key/v1\0", slot
+                        )
+
+                        st, _, dc_raw = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/document",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"slot={slot_str}".encode(),
+                        )
+                        require(st == 200, f"document challenge -> {st}")
+                        dc_str = dc_raw.decode("ascii")
+                        dp = sign(
+                            doc_key,
+                            b"oc-box/studio-manager/document-proof/v1\0",
+                            b64u_dec(dc_str),
+                        )
+                        st, _, _ = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/document",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"challenge={dc_str}&proof={b64u(dp)}".encode(),
+                        )
+                        require(st == 204, f"document proof -> {st}")
+
+                        # 3. Auto-approve read capabilities + arm all panels immediately
+                        grant = state_obj.approve_manager_reads(
+                            attach._LIVE_CAPABILITIES,
+                            confirm_local=lambda review, **_: review,
+                            grant_seconds=attach.LIVE_GRANT_SECONDS,
+                        )
+                        require(grant is not None, "Auto-approval returned None.")
+                        session_actions = state_obj._reads.arm_session_actions(grant)
+                        settings_broker = attach._auto_arm_settings(state_obj, grant)
+                        require(
+                            session_actions is not None and settings_broker is not None,
+                            "Failed to arm full Studio brokers.",
+                        )
+
+                        # 4. Signed approval discovery reports capabilities without Backup/Restore workspaceActions
+                        st, _, ac_raw = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/read/challenge/approval",
+                            headers={"Origin": mgr_origin, "Content-Length": "0"},
+                        )
+                        require(st == 200, f"approval challenge -> {st}")
+                        ac_str = ac_raw.decode("ascii")
+                        ap = sign(
+                            read_key,
+                            b"oc-box/studio-manager/read-proof/v1\0approval\0",
+                            b64u_dec(ac_str),
+                        )
+                        st, _, approval_body = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/read/confirm/approval",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"challenge={ac_str}&proof={b64u(ap)}".encode(),
+                        )
+                        require(st == 200, f"approval -> {st}")
+                        approved_json = json.loads(approval_body.decode("ascii"))
+                        require(
+                            "workspaceActions" not in approved_json
+                            and set(approved_json["capabilities"])
+                            == {
+                                "logs",
+                                "sessions",
+                                "status",
+                                "storage",
+                                "storage-measure",
+                            },
+                            f"Unexpected approval payload: {approved_json}",
+                        )
+
+                        # 5. Settings availability returns verified HMAC immediately
+                        snonce = secrets.token_bytes(32)
+                        sproof = sign(
+                            settings_key,
+                            b"oc-box/studio-manager/settings-availability-request/v1\0",
+                            snonce,
+                        )
+                        st, _, savail = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/settings/availability",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"challenge={b64u(snonce)}&proof={b64u(sproof)}".encode(),
+                        )
+                        require(st == 200, f"settings availability -> {st}")
+                        expected_stag = sign(
+                            settings_key,
+                            b"oc-box/studio-manager/settings-availability-armed/v1\0",
+                            snonce,
+                        )
+                        require(
+                            hmac.compare_digest(
+                                b64u_dec(savail.decode("ascii")), expected_stag
+                            ),
+                            "Settings availability HMAC mismatch.",
+                        )
+
+                        # 6. Signed Sessions read returns seeded session + archive/tree/delete/backup reviews
+                        st, _, sc_raw = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/read/challenge/sessions",
+                            headers={"Origin": mgr_origin, "Content-Length": "0"},
+                        )
+                        require(st == 200, f"sessions challenge -> {st}")
+                        sc_str = sc_raw.decode("ascii")
+                        sp = sign(
+                            read_key,
+                            b"oc-box/studio-manager/read-proof/v1\0sessions\0",
+                            b64u_dec(sc_str),
+                        )
+                        st, _, sessions_body = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/read/confirm/sessions",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            body=f"challenge={sc_str}&proof={b64u(sp)}".encode(),
+                        )
+                        require(st == 200, f"sessions read -> {st}")
+                        sess_json = json.loads(sessions_body.decode("utf-8"))
+                        ids = [row["id"] for row in sess_json["sessions"]]
+                        require(
+                            session_id in ids
+                            and "archiveReview" in sess_json
+                            and "treeReview" in sess_json
+                            and "deleteReview" in sess_json
+                            and "sessionBackupReview" not in sess_json,
+                            f"Sessions payload missing expected reviews: {sess_json}",
+                        )
+
+                        # 7. Signed Chat read returns native conversation for the active session
+                        prefix = (1).to_bytes(4, "big") + b"\x01"
+                        cproof = sign(
+                            chat_key,
+                            b"oc-box/studio-manager/chat-action/v1\0",
+                            prefix,
+                            b"",
+                        )
+                        st, _, chat_body = http_req(
+                            mgr_host,
+                            mgr_port,
+                            "POST",
+                            "/oc-box/studio/chat",
+                            headers={
+                                "Origin": mgr_origin,
+                                "Content-Type": "application/octet-stream",
+                            },
+                            body=prefix + cproof,
+                        )
+                        require(st == 200, f"chat read -> {st}")
+                        chat_json = json.loads(chat_body.decode("utf-8"))
+                        require(
+                            chat_json.get("sessionID") == session_id
+                            and chat_json.get("messages") == [],
+                            f"Unexpected chat payload: {chat_json}",
+                        )
+
+                        # 7b. Live terminal challenge works without workspace-only ceremony
+                        terminal_broker = attach.AttachedTerminalBroker(
+                            attached, transport, state_obj._reads, grant, session_id
+                        )
+                        state_obj._terminal_broker = terminal_broker
+                        try:
+                            tproof = sign(
+                                read_key,
+                                b"oc-box/studio-manager/terminal-challenge/v1\0",
+                            )
+                            st, _, tnonce = http_req(
+                                mgr_host,
+                                mgr_port,
+                                "POST",
+                                "/oc-box/studio/terminal/challenge",
+                                headers={
+                                    "Origin": mgr_origin,
+                                    "Content-Type": "application/octet-stream",
+                                },
+                                body=tproof,
+                            )
+                            require(
+                                st == 200
+                                and len(b64u_dec(tnonce.decode("ascii"))) == 32,
+                                f"terminal challenge failed: HTTP {st}",
+                            )
+                        finally:
+                            terminal_broker.close()
+
+                        print(
+                            f"PASS native {version}: live attached Studio enrollment, "
+                            "auto-panels (without Backup/Restore), Settings availability, "
+                            "paginated Sessions (archive/tree/delete reviews), live Chat read, "
+                            "and terminal challenge."
+                        )
+                    finally:
+                        state_obj.close()
+                        allocation.close()
+                        attached.close()
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    main()

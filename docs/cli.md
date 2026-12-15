@@ -7,6 +7,7 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 ## Synopsis
 
 ```text
+oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
@@ -26,7 +27,8 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--read-only | --send-only] [--port N] [--no-open] [--ssl [--ssl-persistent-ca | --ssl-self-signed]] [--ssh | --ssh-host DEST [--remote-oc-box PATH]] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web --ssl-install-ca | --ssl-remove-ca
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
 oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -54,23 +56,27 @@ oc-box COMMAND --help
 ```
 
 The command defaults to `start`. For the shared launcher commands, such as
-`start`, `reset`, `stop`, `sync` and `terminal`, options may appear before or
+`create`, `start`, `reset`, `stop`, `sync` and `terminal`, options may appear before or
 after the command. Put dedicated commands (`addon`, `attach`, `backup`, `backup-info`,
 `completion`, `doctor`, `logs`, `preferences`, `restore`, `secrets`, `share`,
 `tui` and `web`) first. Run the launcher on the host as your regular user,
 without sudo. It manages rootless Podman; container root is mapped to the
 unprivileged host user.
 
-`START-OPTIONS` cover session selection, model, container setup, native TUI
-features and credential delivery. `RESET-OPTIONS` use the corresponding reset
-options but do not import a host session. See [start](#start) and [reset](#reset)
-for their effects, or `oc-box start --help` and `oc-box reset --help` for the
+`CREATE-OPTIONS` cover container setup, initial model, native TUI features, and
+vault/history choices for a brand-new workspace. `START-OPTIONS` cover session
+selection, model, container setup, native TUI features and credential delivery.
+`RESET-OPTIONS` use the corresponding reset options (plus `--opencode-version`
+for standalone workspaces) but do not import a host session. See
+[create](#create), [start](#start) and [reset](#reset) for their effects, or
+`oc-box create --help`, `oc-box start --help` and `oc-box reset --help` for the
 scoped flags. `CREDENTIAL-OPTIONS` are `--credential-mode`, `--env-secret`,
 `--vault-secret` and `--clear-credentials`; see [credentials](#credentials).
 
 `LIFECYCLE-LOG-OPTIONS` are `[--journald | --no-journald] [--log-dir PATH]
-[--lifecycle-diagnostics] [--verbose[=LEVEL]]`. They apply only to the current invocation; see
-the [activity journal settings](#dashboard-state-and-activity-journal).
+[--lifecycle-diagnostics] [--verbose[=LEVEL]]`. They apply only to the current
+invocation and are not accepted with `sync --repair-interrupted`.
+See the [activity journal settings](#dashboard-state-and-activity-journal).
 
 ## Description
 
@@ -252,7 +258,7 @@ oc-box doctor --feature backup-info --json
 oc-box doctor --feature backup-info --table
 ```
 
-Feature selectors: `launch`, `private-output`, `maintenance`, `history`, `backup`, `backup-info`, `restore`,
+Feature selectors: `launch`, `launch-standalone`, `private-output`, `maintenance`, `history`, `backup`, `backup-info`, `restore`,
 `vault`, `github-upgrade`, `bootstrap`, `storage`, `overlay`, `manuals`, and
 `docs-build`. Without selectors all are reported, but exit status checks only
 core `launch` prerequisites. With selectors, exit 0 means every selected
@@ -264,6 +270,12 @@ commands, and notes. Missing optional features never disable unrelated commands.
 in columns, without changing the checks or exit status.
 Feature commands check their prerequisites before secret prompts or destructive
 workspace changes and include OS-specific fixes.
+
+`launch-standalone` checks the rootless Podman workspace creation prerequisites
+(`linux`, `python`, `podman`, `newuidmap`, `newgidmap`, `pasta`, `catatonit`,
+`conmon`, and `oci-runtime`) without requiring a host OpenCode binary. Use
+`oc-box doctor --feature launch-standalone` on hosts where OpenCode runs only
+inside standalone workspaces created with `oc-box create --standalone`.
 
 This checks installed prerequisites, not full runtime certification. Podman
 still checks rootless mode, subordinate IDs, controller delegation, and mounts;
@@ -297,6 +309,58 @@ not enroll or change any workspace. A pass does not certify every workspace,
 credential backend, platform, or future OpenCode integration. The console
 prints one result line; `oc-box logs --tail` shows the staging, offline probe,
 and cleanup outcomes and timings. Raw native and installer output is not saved.
+
+### create
+
+Create and register a new workspace for an unregistered project directory
+(defaulting to the current directory unless `--project PATH` is given), then
+launch OpenCode unless `--no-start` is passed. `create` refuses an already
+registered workspace and rejects `--workspace`, `--resume`, and
+`--import-session`.
+
+Without `--standalone`, `create` prepares a standard host-linked workspace
+matching the installed host OpenCode version. Pass `--standalone` to create a
+self-contained workspace that does **not** require OpenCode to be installed on
+the host:
+
+* OpenCode is installed inside the container at the pinned canonical 1.x or 2.x
+  release specified by `--opencode-version VERSION` (for example `2.5.1`). When
+  `--opencode-version` is omitted, oc-box queries npm anonymously for the latest
+  stable OpenCode 2.x release and pins that version in the workspace metadata.
+* Conversations, OpenCode configuration, and provider authentication stay
+  strictly inside the container's private home volume. Host OpenCode config and
+  auth are not copied automatically, and conversation history is never mirrored
+  to the host OpenCode database (so `sync` and `--import-session` do not apply,
+  and the right-sidebar live sync indicator reports `Local only`).
+* Credential forwarding defaults to mode `none`: no host environment tokens or
+  vault entries are forwarded (only non-secret `COLORTERM`/`LANG` and container
+  runtime settings pass through), and the host vault is not unlocked unless you
+  explicitly change the policy later with `oc-box credentials`.
+* Pass `--verify-runtime` with `--standalone` on OpenCode 2.x to verify the
+  installed container OpenCode ELF SHA-256 against the official npm tarball
+  (using stdlib HTTPS and `--ignore-scripts`, with zero host OpenCode required)
+  and pin that digest in workspace metadata for offline tamper detection on
+  subsequent launches and full restores. Toggle later on a stopped standalone
+  workspace with `oc-box reset --verify-runtime` / `--no-verify-runtime`.
+* Pass `--seed-config` with `--standalone` to make a one-time initial copy of
+  host `~/.config/opencode` into the private container home during creation;
+  later launches do not re-sync host configuration automatically.
+* Pass `--no-start` to create and prepare the container and leave it stopped
+  without opening the OpenCode TUI.
+* To change a standalone workspace's pinned OpenCode release later, stop it and
+  run `oc-box reset --project PATH --opencode-version VERSION`.
+* Because standalone conversations, config, and auth are not mirrored to host
+  OpenCode, `oc-box purge` permanently removes them along with the container's
+  private volume (while retaining host project files unless `--all` is given).
+  Create an encrypted archive with `oc-box backup` first if you need to keep
+  them.
+
+```sh
+mkdir -p ~/devel/demo
+oc-box create --project ~/devel/demo --standalone
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
+oc-box create --project ~/devel/demo --standalone --no-start
+```
 
 ### start
 
@@ -478,6 +542,21 @@ process limits rather than replaying values observed after the old container
 booted. An explicit Podman `--ulimit` on the source makes it ineligible.
 Containers changed outside oc-box (for example with `podman update --ulimit`)
 are not supported migration sources; those changes are not always detectable.
+
+For an eligible stopped OpenCode 2.4.1 workspace that positively lacks a
+container init, a foreground owning `oc-box start` can also offer preparation
+for Web Studio. The single `Convert now? [y/N]` review identifies the existing
+container, explains what is retained, and approves the same safeguard's
+snapshot-and-replacement transaction. `N` or Enter continues the normal start
+without recording a preference, so the next eligible start can ask again.
+There is no offer for attached clients, non-interactive starts, an already
+enrolled runtime floor, or an unverified local init or store.
+
+The Studio replacement briefly starts the staged container, verifies access
+to the original project and private home, and proves it stops on one `TERM`
+without escalation before retiring the parked original. It does not open a
+browser. The legacy rebuild option cannot adopt an incomplete Studio
+conversion; preserve the resources if the outcome is uncertain.
 
 If Podman confirms that the OS snapshot failed before the name switch and
 oc-box can still verify the original resources, you may separately approve
@@ -1008,222 +1087,132 @@ its client lease before using normal Quit in the owner. The normal owner exit
 handles archival. The guide shows a command for one ordinary `oc-box sync` if
 exit-time sync does not finish. Run it only after the owner has exited.
 
-### web — browser interface
+### web — Studio browser interface
 
-Open Studio around the native OpenCode 2.x browser UI for a workspace. If its
-TUI or web owner is running, attach to that private service without waiting for it
-to exit or unlocking/refreshing credentials. Otherwise perform a normal V2
-startup (including global or selected vault unlock) and own a foreground web lease.
-New projects can be created using the host's default distro. Requires host
-OpenCode 2.x; 1.x has no web command through this launcher.
+`oc-box web` opens **oc-box Studio** for a workspace. If the workspace's
+OpenCode 2.x owner is already running (for example from `oc-box` in another
+terminal), `oc-box web` attaches directly to that running workspace session
+using a counted client lease without acquiring the lifecycle lock, unlocking
+the vault, refreshing credentials, or stopping the owner. Otherwise it performs
+a normal V2 startup (creating a new workspace if unregistered, unlocking the
+vault unless `--no-vault` is given, and starting a foreground V2 owner) and
+serves Studio against it. Requires host OpenCode 2.x; 1.x has no web command
+through this launcher.
 
 ```sh
 oc-box --project ~/devel/demo
-# While it runs, use another host terminal:
+# While it runs, attach Studio from another host terminal:
 oc-box web --project ~/devel/demo
 oc-box web --project ~/devel/demo --session SESSION_ID
 oc-box terminal --project ~/devel/demo
 ```
 
-The browser uses upstream's short-lived one-use pairing link and opens an
-authenticated common web shell at `/auth/oc-box-sessions`. This first-party
-`/auth/` path bypasses native's service-worker navigation fallback without
-changing or disabling that worker. Mirrored TUI tabs are eligible on any
-canonical stable native `2.x.y` release, including `2.3.2`; prereleases and
-noncanonical versions are not eligible. The release number permits a check,
-not a guarantee: the native reporting APIs and private saved-tab layout can
-change within 2.x, and not every release has been tested.
+Studio binds two isolated host-loopback `.localhost` origins
+(`http://manager.<id>.localhost:<port>` and
+`http://native.<id>.localhost:<port>`) with a one-use URL-fragment invitation,
+non-extractable HMAC-SHA256 subkeys, commit-and-reveal cross-origin iframe
+pairing, and strict Content-Security-Policy and Origin checks. No container port
+is published, no LAN listener is opened, and native credentials never leave the
+host process to browser JavaScript or storage.
 
-Studio replaces the compact session index. Studio, Dashboard and Chat focus
-change the layout, not the selected native conversation. Studio shows the
-workspace name, a neutral guest label, a sessions rail and a closable workspace
-inspector; wide Studio panes resize by dragging or with the divider arrow keys.
-The rail and the separate no-chat workspace manager distinguish verified open
-TUI tabs from on-demand, metadata-only history for the registered workspace
-project. **Archived** filters that history; it does not read host archives.
-The browser manager offers seven no-chat views. Status and Sessions show
-workspace metadata; Settings changes display preferences for the current page
-only. Terminals, Logs, Storage and Backup/restore provide host-side guidance,
-not browser access to those operations. Use Left/Right, Home/End, or 1–7 on
-the manager tabs. Opening a view never fetches history or starts monitoring.
-The browser manager is not the offline demo's Full TUI or the local
-`oc-box tui` manager.
+In default interactive mode, Studio automatically activates all workspace views
+and panels after cryptographic enrollment completes:
 
-The one-use link is the only browser sign-in method and the HTTP relay binds
-to `127.0.0.1` only. Vault unlock supplies workspace credentials, not browser
-authentication. Named sign-in, LAN binding, and HTTPS/CA setup are deferred.
+- **Chat** and **Original OpenCode** views for the active session (with full
+  agent/model composer switching in default mode; `--session ID` overrides
+  automatic selection of the running owner's active or most recent root
+  session).
+- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
+  unarchive, tree inspection, session-tree delete with host-TTY confirmation,
+  and `.ocsession` backup), **Logs** (private activity and preparation rings),
+  and **Storage** (with explicit measurement).
+- **Terminals** (persistent native session shell PTY with resize, pop-out,
+  docking, detach, and reconnect).
+- **Settings** (host-reviewed saves of the five future-client workspace
+  preference booleans in `ui-preferences.json`).
+- **Backup/Restore** (live read-only `.ocbox`/`.ocsession` inspection, live
+  `.ocsession` backup/restore, and new-directory workspace restore).
 
-The index lists all verified open native TUI tabs in this private service,
-including idle sessions, in native order in one outer tabstrip. Click a tab to
-show that conversation in the single unmodified native app iframe and update
-the selected highlight/URL. Refresh TUI tabs updates membership without reloading
-the iframe or discarding a loaded draft. A selected conversation closed in the
-TUI stays visible as a browser selection outside the TUI-open count.
-Native browser tabs and controls inside the iframe remain client-local and
-are **not** automatically seeded or synchronized with TUI tabs. Already-open
-archived sessions, moved/worktree locations and saved child IDs are not silently
-filtered: each listed ID must belong to a fresh native TUI report, or the
-verified saved-membership fallback, and pass an identity-matching GET from this
-same private service. Unopened history and
-missing/deleted IDs are not listed. Native normally groups child navigation
-under its root tab; the index does not invent a family tab.
-Global TUI tab scope does not combine private workspace services or host history.
-For restored workspaces, the saved scope uses the retained internal launch path;
-sessions within that scope may legitimately have other directories.
-Without a usable fresh report, the shell may use the known private `tabs.json`
-layout for saved membership only, never current focus. It checks the pinned
-state and verifies each displayed ID through the same private service. An empty
-saved scope stays empty. Missing or incompatible state keeps the existing
-unavailable/retry behavior; the shell does not search for other state paths,
-invent tabs or list historical sessions.
-The chooser always offers **Open native OpenCode Home**, including when there
-are no TUI tabs, saved membership is missing, or an authenticated index query
-fails. This explicit link opens the unmodified native Home at `/`, where you can
-create or open a browser session without first running a TUI. It does not choose
-historical sessions, add fake TUI rows, or create a session by itself. Browser-only
-tabs remain native-client local and do not populate this TUI membership list.
-`--session ID` explicitly selects an existing ID in this same private DB, even
-when it is not a TUI-open member, and does not add a fake open tab or create a
-session. It wins initial selection. Without it, a URL-selected ID is verified;
-otherwise a fresh report from the container-native TUI supplies the exact current
-conversation and ordered open roots. A routed child stays the exact iframe
-conversation while its separately verified root is highlighted in the tabstrip.
-Native read-only child views remain read-only: return to an editable root
-conversation to compose or add attachments; oc-box does not add a child composer.
+Stopped-only mutations remain strictly enforced: **Workspace backup**
+(`full`/`portable`) and **Workspace purge** never stop or mutate an externally
+owned running workspace. When attached to a running owner, workspace backup and
+purge refuse and direct you to stop the owner first. When `oc-box web` owns the
+launch, an approved workspace backup disconnects Studio, waits for attached
+clients, syncs host history, stops the container, and runs `oc-box backup` on
+the positively verified stopped workspace. Destructive confirmations, archive
+host paths, and encryption passphrases stay on the host controlling terminal
+and never cross browser DOM or HTTP/WebSocket payloads.
 
-Normal owning preparation on an eligible native release installs a small
-public-SDK helper inside the container. Reporting requires a compatible
-protocol handshake and a fresh snapshot verified against the same private
-service. A fresh report from the owning TUI is preferred, even when
-blurred; opening a browser naturally blurs its terminal. If it is gone, exactly
-one fresh alternate TUI may supply the selection. Multiple alternates, expired,
-missing or invalid reports require explicit selection: no first-tab, timestamp,
-foreground-activity or old owner-declaration guess is used. Reports are bounded
-cooperative UI metadata, not client attestation or host-file authorization.
-Selection is verified at snapshot time, not continuously followed.
+Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
+limit Studio to read-only browsing or text-Send-only access without composer
+setters, terminals, or manager writes. `--no-open` prints the one-use Studio
+link without launching a host browser, and `--port N` selects the manager
+loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
+terminal) to disconnect Studio cleanly.
 
-An already running owner does not acquire the helper on attach. Compatible
-saved membership can work immediately without it; choose a displayed tab, use
-`--session ID`, or open native Home. A subsequent normal owning startup can
-enable reporting. Attach never installs the helper, refreshes
-configuration/credentials or unlocks the vault. Project/managed plugin policy
-may disable reporting without preventing explicit browsing. See
-[the reporting lifetime and limits](ui-state.md).
+**Accessing Studio over SSH**
 
-Standard same-origin iframe URL observation tracks native SPA
-navigation only after identity verification; Home/drafts/foreign server views
-assert no selected TUI session. Whole-page reloads and explicit conversation
-changes can navigate native content; draft persistence across those actions is
-the native client's responsibility. See [the common-shell contract](web-shell.md).
-This version policy applies only to reporting and saved membership for mirrored
-web tabs. Tab-based automatic owner startup/default-session selection keeps its
-`2.2.6`/`2.2.7`/`2.3.0` allowlist and eligible-root policy. History sync and
-recovery, browser attachments, host sharing and native authentication retain
-their separate compatibility and validation rules.
+Because Studio binds two loopback origins on `127.0.0.1` (`manager` and
+`native`) with exact `Host`/`Origin` port checks, both ports must be forwarded
+1:1. Two workflows are supported.
 
-A host relay binds only `127.0.0.1`, forwards
-HTTP/streaming/WebSocket bytes through Podman exec to container loopback, and
-does not publish a container port, allow LAN access, or join the host OpenCode
-service. Links grant access to the workspace service; do not share or log them.
-`--no-open` prints the link without launching a browser. `--port` defaults to 0
-(choose a free loopback port). Keep the web command open; Ctrl-C closes that
-relay. Browser commands use a sanitized host environment without provider/vault
-values; the server retains the owning launch's credential snapshot.
+From your local machine (one command, automatic forwarding -- no local Podman
+or OpenCode needed):
 
-Native HTTP replies force `Connection: close` after each final non-upgrade
-response, so compliant browsers use a fresh connection when returning to oc-box
-routes after pairing or a native page. Response bodies, including streaming
-events and downloads, remain streamed unchanged; WebSocket `101` upgrades stay
-bidirectional tunnels. The relay is not a general per-request HTTP dispatcher:
-pipelining and clients that ignore the close policy are unsupported. Subsequent
-requests on such a socket remain native tunnel traffic, not host-route dispatch;
-reserved oc-box routes then reach native handling rather than gaining host access.
+```sh
+# Open or attach to a remote project's Studio in your local browser:
+oc-box web --ssh-host user@devbox --project /work/demo
+
+# Attach read-only using an existing remote workspace ID (or ~/.ssh/config alias):
+oc-box web --ssh-host devbox --workspace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --read-only
+
+# Forward both ports automatically without opening a browser, using a custom remote binary:
+oc-box web --ssh-host user@devbox --project /work/demo --no-open --remote-oc-box /opt/oc-box/bin/oc-box
+```
+
+Local `oc-box` opens one multiplexed SSH session, forwards both exact remote
+loopback ports to local `127.0.0.1`, and opens Studio locally once both tunnels
+are active. Remote vault unlocks, backup passphrases, and confirmations remain
+on that interactive SSH terminal.
+
+From inside an existing SSH session on the remote host:
+
+```sh
+# On the remote host:
+oc-box web --ssh --project ~/devel/demo
+```
+
+This implies `--no-open`, extends the initial one-use pairing window to 5
+minutes, and prints step-by-step local instructions with the exact two-port
+`ssh -N -L` command and Studio URL:
+
+```text
+SSH ports: manager=41234 native=41235
+http://manager.<32-hex>.localhost:41234/studio#<one-use-token>
+
+To open Studio from your local machine:
+  1. Run this tunnel in a local terminal (replace <remote-host> with user@host
+     or an ~/.ssh/config alias; ssh -N stays silent with no prompt -- leave it open):
+       ssh -N -L 127.0.0.1:41234:127.0.0.1:41234 -L 127.0.0.1:41235:127.0.0.1:41235 <remote-host>
+  2. Within 5 minutes, paste the full URL above (including #...) into Chromium
+     or Brave on that local machine.
+  3. When finished, press Enter or Ctrl-C here (and Ctrl-C on the local ssh tunnel).
+```
 
 The owner keeps the lifecycle lock and waits for attached terminal/web/TUI
 clients before final history sync and container stop. Closing one attached
 client does not stop the others. `oc-box stop` from another host terminal stops
-the whole workspace and disconnects all clients. Backup/reset/purge continue to
-require the lifecycle lock. Run normal `oc-box start --project PATH` to join a
-running web-owned session with the full TUI. Additional clients accept selectors
-(and start's `--resume`) only; change model/session/configuration when no owner
-is active. The owning foreground command is needed for web access; closing the
-browser tab alone does not close its relay or terminate the owner.
+the whole workspace and disconnects all clients. Run normal
+`oc-box start --project PATH` to join a running web-owned session with the full
+TUI. Additional clients accept selectors (and start's `--resume`) only; change
+model/session/configuration when no owner is active. The owning foreground
+command is needed for web access; closing the browser tab alone does not close
+Studio or terminate the owner.
 
-For browser-provided screenshot/image/PDF attachments, opt in explicitly:
-
-```sh
-oc-box web --project ~/devel/demo --attachments
-```
-
-Pairing opens the same common shell described above: **one outer tabstrip and
-one unmodified native app iframe**. The optional addon adds visible attachment
-controls to that shell; it does not create another wrapper, tabstrip or iframe,
-seed native browser stores, or change the common selection/focus rules. Use the
-outer tabs or `--session ID` to select an existing private conversation. It also
-follows native SPA navigation only after the common shell verifies that same
-private ID. During an unverified route, Home, draft or foreign-server view,
-attachment forwarding refuses instead of guessing another target.
-Native Home and the shell's direct native fallback links remain available;
-those separate direct views do not load this addon.
-The addon uses only the existing loopback relay and native pairing/authentication.
-The adapter is available only on native releases with verified browser draft
-and no-automatic-Send behavior: 2.2.6, 2.2.7, 2.3.0, 2.3.2, and 2.4.1.
-An unverified composer, failed browser authentication, or unavailable native
-service is reported explicitly. Omit the option for the common shell with no
-attachment addon, or use the native TUI's host import on a supported terminal.
-Its fixed authenticated script is `/auth/oc-box-attachments.js`; the earlier
-independent `/auth/oc-box-attachments?session=...` wrapper is retired.
-
-Wait for the native composer to load, then drag the screenshot from Spectacle
-into it (or use the shell addon's drop area/file chooser). Actual browser `File`
-objects are copied and forwarded as a file-only standard DOM drop. This avoids
-native's competing `text/plain` `file:` flavor turning an actual file drop into
-a path mention. There is no model tool request, per-image host approval, private
-widget lookup or native source/binary patch. **No prompt/inference Send happens
-automatically**: check native thumbnails, edit the native prompt and press native
-Send yourself. Native may stage attachment bytes into its container temporary
-directory before Send, especially when using its file/path fallback. "Draft"
-does not mean the bytes remain exclusively in the host browser.
-The adapter cannot acknowledge native draft admission through a public API, so
-its forwarding notice is not proof of a thumbnail or successful model input.
-Do not drop while changing sessions. Every common-shell selection event and
-iframe load invalidates an in-progress file read, including explicit
-away-and-back changes to the same ID and metadata-refresh events. The addon
-also checks the actual same-origin iframe URL, exact selected route, document
-and original drop target immediately before forwarding. Pending SPA verification,
-changed documents and detached original targets refuse without automatic retry.
-This is not an atomic navigation/inactivity guarantee: a native SPA excursion
-away and back entirely between public observations may be unobserved. No native
-history methods or private widgets are patched to manufacture stronger evidence.
-Addon resources use native's existing `/auth/` service-worker navigation exclusion;
-native assets and its service worker remain unchanged.
-
-The adapter accepts signature-recognizable **PNG, JPEG, GIF, WebP and PDF** only:
-20 MiB per file, eight files and 40 MiB per drop. Signature checks are not a full
-document decoder, malware scan or guarantee of provider support. The selected
-native model must advertise image/PDF input for inline model delivery; native
-otherwise uses its normal container temporary-file/path route. No DOCX support,
-document conversion or arbitrary-file ingestion is promised by this adapter.
-The direct native link retains upstream's other attachment behaviors.
-
-Spectacle/browser/Wayland/X11/portal combinations can expose a temporary file as
-an actual browser file, URL-only text, or another MIME payload. **Only actual
-browser files work here**; the addon does not resolve host paths, dereference
-`file:`/web URLs or offer a host file server. Its own drop area rejects URL/text-
-only input. Non-file drops inside the native iframe retain native defaults
-(including workspace path mentions), not host-file access. Native paste of a
-clipboard image remains available when the browser exposes a file item; copying
-an image's path is not copying image bytes. No clipboard polling is added.
-
-Native browser draft storage, including **IndexedDB**, still stores attachment
-data. Sending can retain it in container history and disclose it to the selected
-provider; ordinary history synchronization still applies. Removal/detach is not
-guaranteed erasure or recall. Pairing/session cookies remain governed by native
-authentication; the adapter does not put the controller password into a URL,
-HTML, JavaScript, files or browser storage. Standard browser file authorization
-or desktop portal UI may still be required by the browser/desktop itself.
-Synthetic DOM/API checks are not an interactive Spectacle/browser or live
-rootless-Podman acceptance claim.
+The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
+`--attachments`, and `--workspace-layout` flags have been removed. Browser-side
+Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
+Firefox support remains deferred for a follow-up release.
 
 After the last client exits, V2 final sync waits up to 30 seconds for the same
 private server's foreground sessions and unconsumed background jobs to settle.
@@ -1508,14 +1497,17 @@ exemption. Recovery evidence and release-validation requirements are documented 
 `--no-vault` is accepted only when web becomes a new V2 owner; an attached web
 client rejects it and never changes the owner's credential snapshot.
 
-### tui — experimental workspace manager
+### tui — workspace manager dashboard
 
-Open the optional Textual workspace dashboard, separate from the native OpenCode
-conversation TUI launched by `start`. It is available on stable `1.8` and
-development `1.9`; older stable `1.6` has no dashboard. Check
-`oc-box tui --help` for your installed build. It requires optional dashboard dependencies, a regular
-unprivileged Linux host user, and real TTY input/output. Normal CLI commands
-retain their stdlib-only baseline.
+Open the Textual workspace dashboard, separate from the native OpenCode
+conversation TUI launched by `start`. Starting with stable `2.0` and
+development `2.1`, dashboard (`tui`) and `vault` dependencies are installed by
+default across GitHub (`install.sh` / `install.py`) and PyPI (`pipx` / `uv` /
+`pip`) installations; earlier `1.8`/`1.9` releases required explicit opt-in and
+older `1.6` has no dashboard. Check `oc-box tui --help` for your installed
+build. It requires a regular unprivileged Linux host user and real TTY
+input/output. Ordinary CLI commands keep imports lazy and stdlib-only until
+needed.
 
 For an existing installation with a launcher release supporting upgrade extras,
 request the dependencies through the verified existing owner:
@@ -1628,9 +1620,10 @@ selected workspace. Short CPU/RAM histories use fixed 0–100% scales, not
 auto-scaled sparklines. Workspace CPU
 numbers retain 100% = one core; the meter uses observed CPU quota when known.
 Unknown/unlimited capacity and unavailable readings are not shown as fake zeros.
-Raw report data and totals are unchanged. Full details/mounts remain in an
-expandable section, initially collapsed. Host readings and monitoring settings
-remain available with no current workspace.
+Raw report data and totals are unchanged. **Resource pressure** and full
+**Workspace details and mounts** appear in collapsible sections that are open by
+default on wide layouts and auto-collapsed on compact layouts. Host readings and
+monitoring settings remain available with no current workspace.
 
 For a selected running workspace, **−** / **+** by the CPU and RAM readings
 stage limit changes in half-core and 1 GiB steps. A bracketed value is the staged
@@ -1659,8 +1652,8 @@ The workspace table uses only supplied project/state/CPU/RAM data and explicit
 private-home scan results. Stopped/unknown readings are not fabricated zeros.
 The top **Workspaces** card summarizes pressure for every running workspace,
 including unavailable observations. The inventory **Monitor** column and
-**Pressure details** cover the same running workspaces. In **Selected
-workspace**, expand **Resource pressure** for live and saved limits, headroom,
+**Pressure details** cover the same running workspaces. **Resource pressure**
+(open by default on wide layouts) shows live and saved limits, headroom,
 peaks, denials, policy ceilings, and the last update outcome. Pausing the
 dashboard does not pause monitoring. Usage at or above 75% of the applicable
 limit is a warning and at or above 90% is critical. Kernel denials, sustained
@@ -1711,7 +1704,7 @@ connection), Logs (follow/source/severity/search),
 and read-only Safety/terminals (CLI-selected mode). **Reset to defaults** fills
 the form with factory dashboard preferences; click Apply to activate them, or
 Revert/Escape to discard the reset. Defaults include one-second automatic refresh,
-the `oc-box-navy` theme, collapsed details, global session scope, followed logs from all
+the `oc-box-navy` theme, expanded details, global session scope, followed logs from all
 loaded sources, and empty search filters. It never resets containers, history,
 favorites, retained logs or the CLI-selected safety mode. Revert/Escape discards edits;
 Apply changes only allowlisted dashboard preferences **for this session**, with
@@ -1754,8 +1747,11 @@ to a different source. Loading external Podman logs remains separately explicit.
 The Sessions tab uses manual Connect/refresh. Host global discovery consumes the
 complete paginated native V2 API across projects, children and archived sessions. Host
 project views include controller archive associations only where provenance is
-verified. Explicit host Connect uses normal native CLI discovery and **may start
-the native host service**, even when session actions are read-only; visiting the
+verified. Explicit host Connect reuses an already-running host OpenCode service
+when `service*.json` is present, and otherwise runs an ephemeral local
+`serve --stdio` server with isolated `XDG_STATE_HOME` that is closed and reaped
+on Disconnect or dashboard exit (without leaving a persistent host service
+running), even when session actions are read-only; visiting the
 tab alone does not. Workspace connections lease only an existing ready private
 V2 owner, never the host service. The lease is held until Disconnect or dashboard
 exit and visibly keeps owner shutdown waiting. Favorites live in private UI
@@ -1983,6 +1979,7 @@ effect and does not resolve a workspace.
 | **Save only** | `--auto-pids-max`, `--auto-cpus-max`, `--auto-memory-max`, and `--auto-swap-max` set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. |
 | **Open a client using the existing container** | `--new`, `--resume`, `--model`, `--no-vault`, live history sync switches, and host file-open and image-preview switches use the corresponding `start` semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. |
 | **Apply fixed limits in place** | `--cpus`, `--memory`, `--swap`, and `--pids-limit` apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. |
+| **Update standalone OpenCode version** | For a standalone workspace only, `--opencode-version VERSION` verifies that the container is **stopped** and updates the pinned canonical 1.x or 2.x release in workspace metadata without rebuilding the container OS. The next launch installs and activates that release inside the container. Change it separately from other reset options unless `--recreate` is also passed. Refused on ordinary host-linked workspaces. |
 | **Recreate and launch** | Plain `reset` (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require `--recreate`. Use that flag when you deliberately want to rebuild while changing other settings. |
 
 Save automatic ceilings separately from other reset changes. Apply fixed limits
@@ -2000,6 +1997,7 @@ Guarded workspaces retain their existing reset refusals.
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
+oc-box reset --project ~/devel/demo --opencode-version 2.5.1
 oc-box reset --project ~/devel/demo --plan --distro ubuntu
 oc-box reset --project ~/devel/demo --recreate --distro ubuntu
 oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
@@ -2054,6 +2052,8 @@ and restores a missing marker; project
 files, container OS,
 private home, sessions, and saved settings are retained. It does not start or
 reset the container. An already matching identity needs no change.
+An unresolved Studio lifetime also refuses repair; retain the registration
+and marker evidence until that lifetime can be verified.
 
 ```sh
 oc-box repair --project ~/devel/demo
@@ -2092,7 +2092,13 @@ resources are retained; cleanup does not use a global prune.
 Default purge retains project files and host archive conversations. It attempts
 a final history sync while the project and container exist. If that sync fails,
 the private volume is retained for recovery. If the project was already deleted,
-there is no final sync; the last host archives remain.
+there is no final sync; the last host archives remain. For a **standalone**
+workspace, conversations, configuration, and authentication live only in the
+container's private home volume and are not mirrored to host OpenCode: purge
+skips host history sync and permanently deletes that container-local state
+while retaining host project files (unless `--all` is given). Back up a
+standalone workspace with `oc-box backup` before purging it if you want to
+preserve its conversations, configuration, or auth.
 
 Before removing the active registry, plain purge also retains its verified
 archive JSON files and minimal workspace/project provenance privately under
@@ -2102,15 +2108,16 @@ that still names the old controller directory to be imported later. They may
 contain private conversation content, just like host archives. The explicit
 `--delete-sessions` and `--all` variants do not create this recovery copy.
 
-For a runtime-guarded workspace, plain purge is history-preserving only. It
-requires the original stopped container and private home on the verified
-local rootless Podman 6.2.0 overlay/SQLite profile. The native runtime must
-be ready, use the canonical CLI layout, and be a canonical stable OpenCode 2.x
-(`>= 2.4.0`) release that passes the audited closed-world SQLite schema,
-startup-work, wire, and projection capability checks (unrecognized tables,
-virtual/shadow tables, unsafe `space`/`blob_v2`/`blobs` state, pending
-migrations, or unsupported layouts fail closed before removal). Device mappings,
-extra Podman options, and uncertain transitions are not admitted. No runtime is
+For a runtime-guarded workspace, plain purge is history-preserving only and
+rejects `--all` and `--delete-sessions`. It requires the original stopped
+container and private home on the verified local rootless Podman 6.2.0
+overlay/SQLite profile. The native runtime must be ready, use the canonical CLI
+layout, and be a canonical stable OpenCode 2.x (`>= 2.4.0`) release that passes
+the audited closed-world SQLite schema, startup-work, wire, and projection
+capability checks (unrecognized tables, virtual/shadow tables, unsafe
+`space`/`blob_v2`/`blobs` state, pending migrations, or unsupported layouts fail
+closed before removal). Device mappings, extra Podman options, and uncertain
+transitions are not admitted. No runtime is
 installed and no vault or provider credentials are refreshed.
 
 The guarded path uses one verified Podman store throughout the final history
@@ -2160,6 +2167,12 @@ is rejected before deleting any history or resources. Extra externally supplied
 mounts/volumes are not owned resources unless they bear this workspace's
 ownership label.
 
+Because `--all` recursively deletes project files, it first verifies the
+selected registry as a whole (up to 128 workspace entries). An unverifiable
+registry or any retained managed Studio guest record in it refuses the entire
+operation before backend work, even if the entry appears to be unrelated.
+`--yes` does not bypass this check.
+
 For a host-wide review of stale registrations, use:
 
 ```sh
@@ -2184,15 +2197,16 @@ metadata-only retirement; this does not prove absence in another store.
 
 Podman verification uses the local rootless Podman 6.2.0 overlay/SQLite profile
 and host Python 3.11 or later with SQLite support. Standard configuration
-layers and drop-ins are supported when the native store and effective options can be
-verified; cleanup does not change those files. The store must already be
-initialized for the current host boot. Active or ambiguous workspaces,
-incomplete restores or conversions, and guarded workspaces with surviving resources are
-skipped. Additional labeled volumes and networks require individual inspection;
-images, shared caches and unrelated resources are never pruned. An unconfirmed
-removal stops the pass and keeps the remaining registration and resources for
-inspection. Do not change the reviewed resources with other Podman or filesystem
-commands during cleanup.
+layers and drop-ins are supported when the native store and effective options
+can be verified; cleanup does not change those files. The store must already
+be initialized for the current host boot. Cleanup skips workspaces that are
+active or ambiguous, have unresolved Studio custody or an incomplete restore
+or conversion, or are guarded with surviving resources. Additional labeled
+volumes and networks require individual inspection; images, shared caches and
+unrelated resources are never pruned. An unconfirmed removal stops the pass
+and keeps the remaining registration and resources for inspection. Do not
+change the reviewed resources with other Podman or filesystem commands during
+cleanup.
 
 To deliberately discard a guarded or fenced workspace without attempting
 startup or final history sync, use:
@@ -2225,8 +2239,9 @@ identify the local store. An empty
 store alone cannot establish that the resources were removed.
 
 Active, mounted, shared, or changed resources, pending conversions or restores,
-and unverified replies stop the operation without retries. If removal is
-interrupted or only partly verified, inspect the remaining resources; a surviving
+unresolved Studio custody, and unverified replies stop the operation without
+retries. If removal is interrupted or only partly verified, inspect the remaining
+resources; a surviving
 home without an original volume receipt may not be verifiable on a new invocation.
 
 Do not run other Podman or storage-changing commands against this workspace
@@ -2441,11 +2456,12 @@ Channel selection alone does not request new extras, and optional defaults are
 unchanged. These flags do not change workspace credential policy, initialize or
 unlock a vault, launch the dashboard or start a workspace.
 
-Requests are additive: omitted extras are not removed. Only extras supported
-by the target are installed, but inherited requests remain saved for later
-supporting releases. Older stable 1.6 has no dashboard; stable 1.8 and devel 1.9
-support it. Explicitly requesting an unavailable extra, such
-as `--stable --tui` against that target, refuses rather than ignoring it.
+Requests are additive: omitted extras are not removed. Starting with stable
+`2.0` and development `2.1`, `web`, `vault`, and `tui` are installed by default
+(with `--vault` and `--tui` retained as backwards-compatible flags). Older
+stable `1.6` has no dashboard; `1.8`, `1.9`, `2.0`, and `2.1` support it.
+Explicitly requesting an unavailable extra, such as `--stable --tui` against an
+older unsupported target, refuses rather than ignoring it.
 
 The same selected release can gain extras even when no newer release is
 available. Repeating a satisfied request is a no-op. `--check` validates requested
@@ -2644,10 +2660,12 @@ registration or selection. Values are entered only in masked prompts; do not
 put secret values in OpenCode or oc-box JSON. Configuration can reference their
 names using the published V2 shapes under Configuration and environment.
 
-For GitHub/source installations, `python3 install.py --with-vault` stages the
-optional crypto wheels privately in that release (using a temporary venv), not
-in system/user-site Python. The curl bootstrap accepts `sh -s -- --with-vault`
-when piped to a shell. Future GitHub upgrades preserve that opt-in. The source
+For GitHub/source installations, `install.sh` and `python3 install.py` install
+`vault` (`cryptography`) and `tui` (`textual`, `pyte`) privately in that
+immutable release by default (using a temporary venv), not in system/user-site
+Python; pass `--no-vault` or `--no-tui` to opt out, or `--with-vault` /
+`--with-tui` for explicit backwards compatibility. Future GitHub upgrades keep
+`vault` and `tui` installed by default. The source
 can also use a host Python with a distro-provided cryptography package. A
 missing dependency yields guidance, not a fallback to weak/custom encryption.
 No desktop keyring, external password manager, cloud service, or daemon is used.
@@ -2707,15 +2725,17 @@ an agent can still print, save, or transmit a credential it has received.
 ### credentials
 
 View or change **names-only** forwarding policy for an existing workspace.
-Accepted modes are `env`, `selected`, and `vault`. Without an explicit saved
-policy, V1 defaults to legacy `env`; V2 defaults to global vault-first, including
-existing workspaces that have no policy. Existing explicit env/selected policies
-remain intentional overrides; an upgrade does not replace them.
+Accepted modes are `none`, `env`, `selected`, and `vault`. Without an explicit
+saved policy, standalone workspaces default to `none`, V1 defaults to legacy
+`env`, and host-linked V2 defaults to global vault-first, including existing
+workspaces that have no policy. Existing explicit policies remain intentional
+overrides; an upgrade does not replace them.
 With no selection options, print mode and selected names without unlocking the
 vault, revealing values, starting a container, or refreshing config/auth.
 
 ```sh
 oc-box credentials --project ~/devel/demo
+oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
 oc-box credentials --workspace WORKSPACE_ID --credential-mode selected \
   --env-secret GITHUB_TOKEN --vault-secret PERSONAL_GITHUB_TOKEN
 ```
@@ -2728,6 +2748,13 @@ it, exit, then configure **overrides** if needed. Default global vault use alrea
 works on that first V2 launch without this command. Use only selectors and
 credential options; session, device, resource, deletion, or update options are
 refused.
+
+In `none` mode (the default for standalone workspaces), oc-box forwards no host
+environment credentials or vault entries and never unlocks the host vault; only
+non-secret terminal display preferences (`COLORTERM`, `LANG`) and fixed
+container runtime settings pass through. Like `vault` mode, `none` mode refuses
+nonempty per-name `--env-secret` or `--vault-secret` selections; pass
+`--clear-credentials` when switching from named selections.
 
 In `vault` mode on V2, all current global encrypted entries are selected
 dynamically each time a new owner starts. No automatic list of names is frozen
@@ -2923,7 +2950,10 @@ container image code. Metadata itself may contain private paths/session names.
 Host-only inspection reports the archive type and version, not filenames from
 the host profile, setting values, or credential records.
 Use `--table` for a bounded field/value view of supported archive metadata.
-It omits raw Podman values and unknown manifest fields.
+It omits raw Podman values and unknown manifest fields. For a standalone
+workspace archive, JSON includes `configuration.standalone: true` and the
+pinned `configuration.opencode_version`, and `--table` prints
+`Mode: standalone (OpenCode VERSION)` above the metadata table.
 
 ```sh
 oc-box backup-info /backup/demo.ocbox
@@ -2986,7 +3016,12 @@ sync from a restored workspace uses fresh namespaced archive IDs and the new
 host project. Old host archive associations are not reused/deleted.
 
 Normal startup still copies the current host config/auth and checks the exact
-host OpenCode version. The archive's device/extra Podman settings are recorded
+host OpenCode version for standard workspaces. Standalone workspace archives
+preserve `standalone: true` and their pinned `opencode_version` on restore
+without requiring host OpenCode: on a full standalone restore the container OS
+and private home are restored directly; on a portable standalone restore the
+first normal start installs the pinned OpenCode release inside the container
+without needing host OpenCode. The archive's device/extra Podman settings are recorded
 as requirements but **not automatically activated**. The restored image's
 environment and declared volumes are cleared, image healthchecks are disabled,
 and a fixed entrypoint is used;
@@ -3130,12 +3165,17 @@ the existing maintenance shell.
 
 ### --read-only
 
-Tui-only. Disable session changes, terminal attachment/control, backup
+With `tui`, disable session changes, terminal attachment/control, backup
 creation/restore, workspace removal and host logging saves. The dashboard
 does not delete archive files in any mode. Inspection
-and refresh remain available. Explicit native host Connect may still start
-the normal host service; this flag is not an offline/service-free mode. Opening
+and refresh remain available. Explicit native host Connect reuses an existing
+host service or runs a temporary local server closed on Disconnect; this flag
+is not an offline/service-free mode. Opening
 the dashboard itself does not start a workspace or unlock credentials.
+
+With `web`, open Studio in read-only mode without Send, composer setters,
+terminals, or browser-initiated manager mutations. Mutually exclusive with
+`--send-only`.
 
 ### --demo
 
@@ -3146,22 +3186,178 @@ interactive terminal. It is not live host acceptance.
 
 ### --port N
 
-Web-only. Select the host-loopback relay port: 0 (default) chooses a free port;
-explicit ports are 1..65535. Binding failure is reported without replacing an
-existing listener. The container service's own random loopback port stays private.
+Web only. Select the host-loopback Studio manager port: 0 (default) chooses a
+free port; explicit ports are 1..65535. Binding failure is reported without
+replacing an existing listener. The sibling native origin and container service
+loopback ports stay ephemeral and private.
 
 ### --no-open
 
-Web-only. Print the native one-use browser pairing link instead of invoking the
-host browser. The foreground relay still runs until Ctrl-C or workspace stop.
+Web only. Print the one-use Studio browser link instead of invoking the host
+browser. Studio still runs until Ctrl-C or workspace stop.
+
+### --ssl
+
+Web only. Serve Studio over HTTPS/WSS using a fresh per-run ECDSA P-256 leaf
+certificate generated via system `openssl` and loaded directly into SNI-isolated
+in-memory `ssl.SSLContext` objects (all temporary key files are unlinked before
+serving begins). Works identically with both host-linked and `--standalone`
+workspaces because Studio HTTPS always terminates on the host loopback.
+
+- **Default local mode (burn-after-signing ephemeral session CA):** Mints an
+  ephemeral `.localhost`-constrained ECDSA P-256 root CA (`nameConstraints =
+  critical,permitted;DNS:.localhost,excluded;IP:...`, 1-day validity), signs the
+  single per-run dual-origin leaf certificate, and **immediately destroys the CA
+  private key before serving or touching browser trust**. Imports only the
+  public CA certificate into verified Brave/Chromium (`~/.pki/nssdb`, Flatpak)
+  and Firefox NSS databases via `certutil` under an `flock`-backed session lease
+  (zero password prompts, zero browser warnings in already-open Brave and
+  Firefox), automatically removes it on exit, and sweeps stale entries from any
+  previously killed sessions without disturbing live concurrent Studio sessions.
+- **Explicit warnings & automatic fallback (never silent):** If `openssl` is
+  missing, fails closed with the exact install command for your Linux
+  distribution. If `certutil` or initialized browser NSS databases are missing
+  locally, prints an explicit warning with your distribution's `certutil`
+  install command and falls back to transient self-signed HTTPS with an
+  automatic **same-tab redirect bounce** (`manager` → `native
+  /oc-box/studio/tls-bounce` `303` → `manager`, 5-minute pairing window).
+- **Over `--ssh` / `--ssh-host`:** Uses transient self-signed HTTPS with
+  automatic same-tab bounce (refusing any plain `http://` downgrade).
+
+```sh
+# Local HTTPS Studio (default burn-after-signing ephemeral session CA; 0 prompts, 0 warnings):
+oc-box web --project ~/devel/demo --ssl
+
+# Local HTTPS Studio using your persistent encrypted CA (--ssl-install-ca):
+oc-box web --project ~/devel/demo --ssl --ssl-persistent-ca
+
+# Local HTTPS Studio skipping browser NSS completely (transient self-signed + same-tab bounce):
+oc-box web --project ~/devel/demo --ssl --ssl-self-signed
+
+# Remote SSH-forwarded transient HTTPS Studio in one command:
+oc-box web --ssh-host user@devbox --project /work/demo --ssl
+
+# Inside an existing remote SSH session:
+oc-box web --ssh --ssl --project ~/devel/demo
+```
+
+### --ssl-persistent-ca
+
+Web only (requires `--ssl`; mutually exclusive with `--ssl-self-signed`; local
+launches only). Signs the ephemeral per-run leaf certificate using the
+persistent passphrase-encrypted `.localhost`-constrained CA previously created
+with `oc-box web --ssl-install-ca` (prompts independently on `/dev/tty` for the
+Studio CA passphrase, strictly separate from `credentials/vault.json`).
+
+### --ssl-self-signed
+
+Web only (requires `--ssl`; mutually exclusive with `--ssl-persistent-ca`).
+Skips browser NSS trust databases completely and serves a transient self-signed
+certificate with an automatic same-tab redirect bounce (`manager` → `native
+/oc-box/studio/tls-bounce` `303` → `manager`).
+
+### --ssl-install-ca
+
+Web host-only standalone command (cannot be combined with Studio launch or SSH
+options; never starts, unlocks, or mutates workspaces). Creates a persistent
+private local ECDSA P-256 root CA under `~/.local/share/oc-box/web-tls/studio-ca/`
+(mode `0700`, excluded from container mounts) for use with
+`oc-box web --ssl --ssl-persistent-ca`:
+
+- **Critical X.509 `nameConstraints`** (`permitted;DNS:.localhost` and excluded
+  IPv4/IPv6 ranges) and 1-year validity, so browsers cryptographically refuse
+  any certificate signed by this CA for public internet domains or IP addresses.
+- **Passphrase-encrypted PKCS#8 private key (`ca-key.pem`):** Key generation is
+  piped directly from `openssl genpkey` into `openssl pkcs8 -topk8 -v2
+  aes-256-cbc -scrypt` via a kernel pipe using a dedicated Studio CA passphrase
+  prompted on `/dev/tty` (strictly independent from `credentials/vault.json`; no
+  plaintext CA private key is ever written to disk, and no `cryptography`
+  package is required).
+
+After explicit typed controlling-TTY confirmation (`TRUST LOCAL CA`), installs
+only the public CA certificate into verified Chromium/Brave/Chrome (including
+Flatpak) and Firefox user NSS trust stores via system `certutil` (with
+post-approval TOCTOU and `pkcs11.txt` checks). If `certutil` is unavailable,
+warns with your distribution's install command and prints the `ca.pem` path for
+manual browser import.
+
+```sh
+oc-box web --ssl-install-ca
+```
+
+### --ssl-remove-ca
+
+Web host-only standalone command (mutually exclusive with `--ssl-install-ca`;
+cannot be combined with Studio launch or SSH options). Removes the persistent
+local Studio CA (and any orphaned ephemeral session CA entries) from verified
+user Chromium/Brave/Firefox NSS trust stores via system `certutil` and deletes
+`~/.local/share/oc-box/web-tls/studio-ca/`.
+
+```sh
+oc-box web --ssl-remove-ca
+```
+
+### --ssh
+
+Web only (mutually exclusive with `--ssh-host`). Run on a remote host inside an
+SSH session to prepare Studio for SSH port forwarding: implies `--no-open`,
+keeps both Studio origins bound strictly to `127.0.0.1`, extends the initial
+one-use pairing window to 5 minutes, and prints step-by-step instructions with
+both bound browser loopback ports (`manager` and `native`), a ready-to-copy
+two-port `ssh -N -L` command, the one-use Studio URL, and a one-command
+`--ssh-host` tip while keeping the internal container service port private.
+
+```sh
+# On the remote host:
+oc-box web --ssh --project ~/devel/demo
+
+# Fix the manager port (the sibling native port is still printed for you):
+oc-box web --ssh --project ~/devel/demo --port 18080
+```
+
+### --ssh-host DEST
+
+Web only (mutually exclusive with `--ssh`). Run on your local machine to open a
+remote host's Studio in your local browser in one command without needing local
+Podman or local OpenCode. Requires an explicit `--project REMOTE_PATH` or
+`--workspace ID` so remote `$HOME` is not selected implicitly. Uses OpenSSH
+multiplexing with a private `0700` `ControlPath`, `ForwardAgent=no`,
+`ForwardX11=no`, `ClearAllForwardings=yes`, `GatewayPorts=no`, and
+`ExitOnForwardFailure=yes`, locates remote `oc-box` on remote `PATH` or standard
+user install directories (`~/.local/bin/oc-box`,
+`~/.local/share/oc-box/bin/oc-box`, `/usr/local/bin/oc-box`), forwards both
+remote Studio loopback ports 1:1 on `127.0.0.1`, and opens the Studio link
+locally once both tunnels are active (unless `--no-open` is passed). Remote
+vault, backup, and confirmation prompts remain on the interactive SSH terminal.
+
+```sh
+# Standard remote project launch (opens local Chromium/Brave automatically):
+oc-box web --ssh-host user@devbox --project /work/demo
+
+# Using an ~/.ssh/config host alias and an existing remote workspace ID:
+oc-box web --ssh-host devbox --workspace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+# Read-only inspection without auto-opening a browser window:
+oc-box web --ssh-host user@devbox --project /work/demo --read-only --no-open
+```
+
+### --remote-oc-box PATH
+
+Web only (requires `--ssh-host`). Override the remote `oc-box` executable name
+or path (`/...`, `~/...`, or command name) instead of searching remote `PATH`
+and standard user install locations.
+
+```sh
+oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box ~/.local/bin/oc-box
+oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-box/bin/oc-box
+```
 
 ### --session ID
 
-With `web`, explicitly display an existing native session from this same private
-workspace service. It overrides URL-selected and reported TUI initial selection,
-never creates a session or adds a fake open tab, and is not itself proof of TUI
-focus. A selected child retains its exact conversation route; its verified root
-is highlighted separately. See `web` for membership and unavailable-report rules.
+With `web`, explicitly open an existing native root session from this same
+private workspace service. When omitted, Studio automatically selects the
+running owner's active session or most recent root session (falling back to
+native Home if empty).
 
 With `attach`, required in both direct and broker modes. Select the exact native
 target session, for example `--session ses_example`, at the running workspace's
@@ -3303,10 +3499,10 @@ It requires `--tail` and cannot be combined with `--journald` or `--path`.
 
 ### --journald
 
-For `start` (including when the command is omitted), `reset`, `stop`, `sync`,
-`terminal` and `web`, enable best-effort system journal mirroring for this
-invocation, overriding the saved `logs.journald` choice. The private journal
-remains primary. Do not combine with `--no-journald`.
+For `create`, `start` (including when the command is omitted), `reset`, `stop`,
+`sync`, `terminal` and ordinary `web`, enable best-effort system journal
+mirroring for this invocation, overriding the saved `logs.journald` choice. The
+private journal remains primary. Do not combine with `--no-journald`.
 
 For `logs`, read this user's mirrored activity events from the local system
 journal instead of the private file. Requires a usable local `journalctl` and
@@ -3321,9 +3517,9 @@ private journaling or change the saved choice. It does not apply to `logs`.
 
 ### --log-dir PATH
 
-Override the saved `logs.directory` for this invocation of `start` (including
-when the command is omitted), `reset`, `stop`, `sync`, `terminal`, `web`
-or private `logs`. `PATH` is a directory, not a logfile. It must be absolute
+Override the saved `logs.directory` for this invocation of `create`, `start`
+(including when the command is omitted), `reset`, `stop`, `sync`, `terminal`,
+ordinary `web` or private `logs`. `PATH` is a directory, not a logfile. It must be absolute
 after `~` expansion and cannot be `/` or include a `..` path component. An
 append may create the directory privately; a read, including `logs --path`,
 never does. Old logs are not moved or deleted. Do not combine with
@@ -3332,20 +3528,22 @@ never does. Old logs are not moved or deleted. Do not combine with
 ### --lifecycle-diagnostics
 
 Show expanded launcher stage messages and fixed-category diagnostics for this
-invocation of `start` (including when the command is omitted), `reset`,
-`stop`, `sync`, `terminal` or `web`. Quiet output is the default and there is
-no saved diagnostic setting. This option does not change native OpenCode output,
-journaling or lifecycle results. See [Launcher diagnostics](#launcher-diagnostics).
+invocation of `create`, `start` (including when the command is omitted),
+`reset`, `stop`, `sync`, `terminal` or ordinary `web`. Quiet output is the default and
+there is no saved diagnostic setting. This option does not change native
+OpenCode output, journaling or lifecycle results. See
+[Launcher diagnostics](#launcher-diagnostics).
 
 ### --capture-preparation
 
-For `start` (including when omitted), `reset`, `sync` and `web`, save extra
-structured diagnostics from the preparation tasks that run during this
-invocation. Capture is off by default. It records allowlisted npm error codes
-from selected quiet npm installers and explicit results from instrumented
-native preparation checks. Unrecognized npm lines can contribute to
-aggregate omission counts. The detail journal stores structured fields
-rather than raw output or redacted copies of installer lines.
+For `create`, `start` (including when omitted), `reset`, `sync` and ordinary
+`web`, save extra structured diagnostics from the preparation tasks that run during this
+invocation. `sync --repair-interrupted` does not accept this option. Capture is
+off by default. It records allowlisted npm error codes from selected quiet npm
+installers and explicit results from instrumented native preparation checks.
+Unrecognized npm lines can contribute to aggregate omission counts. The detail
+journal stores structured fields rather than raw output or redacted copies of
+installer lines.
 
 Bare `--verbose` and `--verbose=ALL` keep the original live installer streams
 on the console. With `--capture-preparation`, the launcher skips npm stream
@@ -3356,9 +3554,9 @@ warns and continues the original preparation. Read retained details with
 
 ### --verbose[=LEVEL]
 
-For `start` (including when omitted), `reset`, `stop`, `sync`, `terminal` and
-`web`, emit validated activity diagnostics on stderr at the selected minimum
-severity: `debug`, `info`, `warn`, or `error`. Levels are case-insensitive.
+For `create`, `start` (including when omitted), `reset`, `stop`, `sync`,
+`terminal` and ordinary `web`, emit validated activity diagnostics on stderr at the selected
+minimum severity: `debug`, `info`, `warn`, or `error`. Levels are case-insensitive.
 Activity diagnostics are buffered and may appear at command exit.
 Bare `--verbose` means `--verbose=ALL`; both include every severity. With
 `info`, `debug`, or `ALL`, the native TUI startup
@@ -3393,27 +3591,27 @@ workspace is required. Use alone, without lifecycle selectors/options.
 ### --version
 
 Print oc-box's commit-derived version and exit without Podman. Stable releases
-use `1.8.N+gHASH`; development builds use `1.9.N.dev0+gHASH`. N is the
-full-history commit count minus 29 (the original 1.0.0
-baseline). Each later commit advances N; shallow history cannot supply a release
-identity. Tracked uncommitted changes add `.dirty`. Untracked files do not. Installed
-copies retain their installation-time identity in `build-info.json`; reinstall
-to update it. This is separate from the host OpenCode version matched inside
+use `2.0.N+gHASH` (even minor on `master`); development builds use
+`2.1.N.dev0+gHASH` (odd minor on `devel`). N is the full-history commit count
+minus `VERSION_BASE_COMMIT_COUNT` (reset cleanly at the `2.0.0` / `2.1.0.dev0`
+launch commits; earlier `1.x` series used baseline `29`). Each later commit
+advances N; shallow history cannot supply a release identity. Tracked
+uncommitted changes add `.dirty`. Untracked files do not. Installed copies
+retain their installation-time identity in `build-info.json`; reinstall to
+update it. This is separate from the host OpenCode version matched inside
 containers. Use alone, for example: `oc-box --version`.
 
-The OpenCode V2-compatible 1.5 series, 1.6 refactoring series and 1.7 manager/sharing
-series retain the same commit-derived patch count; a first published patch is
-not required to be zero. Installed older copies keep their original
-0.1/1.0/1.5/1.6/1.7 identity.
-PyPI distribution metadata uses `1.8.N` for stable releases and `1.9.N.dev0`
+Earlier `0.1`/`1.0`/`1.5`/`1.6`/`1.7`/`1.8`/`1.9` installations retain their
+original embedded identity until upgraded.
+PyPI distribution metadata uses `2.0.N` for stable releases and `2.1.N.dev0`
 for development releases, because public PyPI versions
 cannot contain the local `+gHASH` suffix. Its packaged build-info still includes
 the full source identity displayed by this command, so the exact Git commit is
 retained even in a wheel/source distribution installed without Git.
-Existing 0.1/1.0 installations retain their original embedded identity until
-upgraded through their usual channel. The absolute commit count remains in
-metadata for upgrade ordering; no workspace reset or database migration is
-required for the version-series transition.
+Existing `1.x` installations retain their original embedded identity until
+upgraded through their usual channel. The full monotonic Git `commit_count`
+remains in metadata for upgrade ordering; no workspace reset or database
+migration is required for the `2.0`/`2.1` transition.
 
 ### --distro NAME
 
@@ -3427,6 +3625,58 @@ Changing an existing workspace requires `reset --recreate --distro NAME`.
 oc-box --project ~/devel/demo --distro tumbleweed
 oc-box reset --project ~/devel/demo --recreate --distro debian
 ```
+
+### --standalone
+
+With `create` only, create an isolated standalone workspace whose OpenCode
+binary, configuration, provider authentication, and session database stay
+strictly inside the container's private home volume. No host OpenCode
+installation is required, host history mirroring is disabled, and credential
+forwarding defaults to mode `none`. Incompatible with `--runtime-guard`,
+`--runtime-slots`, `--live-history-sync`, and `--no-live-history-sync`.
+See [create](#create).
+
+### --opencode-version VERSION
+
+With `create --standalone`, pin an exact canonical OpenCode 1.x or 2.x release
+(such as `2.5.1` or `1.19.5`) instead of resolving the latest stable 2.x
+release from npm. With `reset` on a **stopped standalone workspace**, update
+the saved pinned OpenCode release without rebuilding the container OS; the next
+launch installs and activates that release inside the container. Refused on
+non-standalone workspaces.
+
+```sh
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1
+oc-box reset --project ~/devel/demo --opencode-version 2.5.1
+```
+
+### --verify-runtime, --no-verify-runtime
+
+With `create --standalone` (OpenCode 2.x only), `--verify-runtime` verifies the
+container's installed OpenCode ELF binary SHA-256 against the official
+`@opencode/cli` npm platform tarball (checking npm `dist.integrity` SHA-512 over
+anonymous stdlib HTTPS, installing with `--ignore-scripts`, and materializing the
+verified ELF) without needing host OpenCode or host `npm`. The verified SHA-256
+is pinned in workspace metadata so subsequent launches and full-backup restores
+detect binary tampering offline. Use `oc-box reset --verify-runtime` or
+`--no-verify-runtime` on a **stopped standalone workspace** to enable or disable
+verification later. Refused on non-standalone workspaces and OpenCode 1.x.
+
+```sh
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --verify-runtime
+oc-box reset --project ~/devel/demo --no-verify-runtime
+```
+
+### --seed-config
+
+With `create --standalone` only, make a one-time initial copy of host
+`~/.config/opencode` into the new standalone container's private home during
+creation. Later launches do not re-sync host configuration automatically.
+
+### --no-start
+
+With `create` only, register and initialize the workspace and container, then
+leave the container stopped instead of launching OpenCode.
 
 ### --check
 
@@ -4027,32 +4277,33 @@ oc-box --project ~/devel/demo
 oc-box preferences --project ~/devel/demo --host-clipboard-symlinks on
 ```
 
-### --credential-mode env|selected|vault
+### --credential-mode none|env|selected|vault
 
-With `credentials`, save an explicit forwarding mode for that workspace. `env`
+With `credentials`, save an explicit forwarding mode for that workspace. `none`
+is the default for standalone workspaces and forwards no host environment
+credentials or vault entries (keeping only non-secret `COLORTERM`/`LANG` and
+container runtime settings) without unlocking the vault; nonempty per-name
+selections are refused. `env`
 retains legacy suffix/pass_env forwarding, optionally supplemented with selected
 vault names. `selected` forwards only configured credential names, plus fixed
 runtime/nonsecret routing settings. `vault` uses all current global entries on
 each new V2 owner, not a frozen name list; nonempty per-name selections are
-refused. Without a saved policy, V1 defaults to env and V2 to global vault-first.
-Explicit env/selected policies remain overrides. V1 with saved vault mode uses
+refused. Without a saved policy, standalone workspaces default to `none`, V1
+defaults to `env`, and host-linked V2 defaults to global vault-first.
+Explicit policies remain overrides. V1 with saved vault mode uses
 legacy env forwarding without all-global unlock. Changes apply on the next
 owner, not to an active client. To replace an existing selection:
 
 ```sh
+oc-box credentials --project ~/devel/demo --credential-mode none --clear-credentials
 oc-box credentials --project ~/devel/demo --credential-mode vault --clear-credentials
 ```
 
-### --attachments
+### --send-only
 
-Web only: explicitly select the visible, compatibility-verified browser File-drop
-adapter described under `web`. Keeps the native app and its draft/Send controls
-unchanged. No automatic prompt admission or host-path/URL reading.
-
-### --workspace-layout
-
-Web only: accepted for compatibility with earlier 1.8/1.9 commands. Studio
-opens with or without this flag. The old compact session index is not served.
+Web only. Open Studio with text Send enabled while keeping composer setters,
+terminals, and manager write panels disabled. Mutually exclusive with
+`--read-only`.
 
 ### --runtime-guard
 
@@ -4587,7 +4838,8 @@ Python combination may need an OS upgrade rather than a package reinstall.
 
 | Feature | Host dependencies |
 | --- | --- |
-| Launch/reset/sync | Linux, running Python 3.10+, Podman, pasta (`passt`), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x |
+| Launch/reset/sync (`launch`) | Linux, running Python 3.10+, Podman, pasta (`passt`), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x |
+| Standalone launch/reset (`launch-standalone`) | Linux, running Python 3.10+, Podman, pasta (`passt`), newuidmap/newgidmap, catatonit, conmon, crun or runc (no host OpenCode required) |
 | Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers; history preservation/deletion additionally uses host OpenCode |
 | Full/portable backup | Linux, Python, rootless Podman/UID helpers, age/age-keygen (both from `age`), memfd support |
 | Backup inspection | Linux, Python, age/age-keygen, memfd; no Podman/OpenCode/vault extra |
@@ -4821,6 +5073,9 @@ associations. Suspicious/missing projects are not scanned for storage usage.
 `Host archive: not recorded` means this workspace has not recorded a successful
 sync of its selected session yet; the live volume/session remains intact. Exit
 normally or, after the launcher exits, run `sync` to create the host archive.
+Standalone workspaces instead display `Mode: standalone (OpenCode VERSION)` and
+`History: local container volume only` (with `standalone` and
+`opencode_version` fields included in JSON and `--table` output).
 
 Storage is split into writable OS layer, private home volume, and project.
 The rootfs size including shared image layers is separate. Filesystem used/free
@@ -5595,9 +5850,12 @@ From a source checkout, `source completions/oc-box` works directly in Bash.
 Completion suggests commands, context-appropriate options, vault actions,
 distros/aliases, doctor features, auto-update and credential-mode choices.
 Credential modes include `env`, `selected`, and `vault`; `--no-vault` is offered
-for start/reset/web only (including the default start context). Completion does
-not inspect the OpenCode major version or whether a service is already active;
-the command itself rejects V1 or attached-client use of `--no-vault`.
+for default/start/reset and `web` only. Completion does not inspect the
+OpenCode major version or whether a service is already active; the command
+itself rejects V1 or attached-client use of `--no-vault`.
+For `web`, completion offers workspace selectors, `--session`, `--read-only`,
+`--send-only`, `--port`, `--no-open`, `--no-vault`, live history sync flags,
+preparation capture, and lifecycle logging options.
 `--host-drop` and `--no-host-drop` startup flags are offered only for
 default/start/reset TUI clients, not web, terminal or the separate dashboard.
 The clipboard enable/disable and symlink startup flags use the same command
@@ -5709,16 +5967,14 @@ curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/
 sh install-oc-box.sh
 ```
 
-For a reviewed installer containing the experimental dashboard, enable its
-optional dependencies with `sh install.sh --devel --with-tui`, or
-`sh install.sh --devel --with-vault --with-tui` to include vault support. Use
-the actual downloaded filename (`install-oc-box.sh` above). A piped bootstrap
-accepts `sh -s -- --devel --with-tui` or
-`sh -s -- --devel --with-vault --with-tui`. Dependencies are installed privately
-in the immutable release; no system/user-site pip is used.
-GitHub updates retain these opt-ins while existing launchers remain pinned to
-their earlier release. Python-package installations instead use their extras
-and owning package manager.
+Starting with stable `2.0` and development `2.1`, `install.sh` and `install.py`
+install `web`, `vault`, and `tui` by default privately in the immutable release
+(no system/user-site pip is used). Pass `--devel` for the `2.1.x` development
+channel, or `--no-vault` / `--no-tui` to opt out (`--with-vault` and
+`--with-tui` remain accepted as backwards-compatible flags). Use the actual
+downloaded filename (`install-oc-box.sh` above); a piped bootstrap accepts
+`sh -s -- --devel` or `sh -s -- --no-tui`. Python-package installations
+(`pipx` / `uv tool` / `pip`) also install `web`, `vault`, and `tui` by default.
 
 These are first-install/bootstrap options, not a requirement to rerun curl when
 enabling extras later. On a launcher release supporting upgrade extras, use

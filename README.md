@@ -17,11 +17,11 @@ as [legacy, with its own guide](docs/legacy/README.md).
 [Command reference](docs/cli.md) · [Security](SECURITY.md) ·
 [Contributing](CONTRIBUTING.md)
 
-> **Release channels:** stable is the default. Stable `1.8` and development `1.9`
-> start with the same features, including the optional Textual dashboard and browser
-> workspace layout. Older stable `1.6` releases do not include the dashboard.
+> **Release channels:** stable is the default. Stable `2.0` (`master`) and
+> development `2.1` (`devel`) start from the same codebase and install **`web`,
+> `vault`, and `tui` by default** across both GitHub and PyPI installations.
 > Use a published release that supports the feature; branch HEAD is not an update.
-> [What changed in 1.8 and 1.9](docs/releases/1.8-1.9.md) ·
+> [What changed in 2.0 and 2.1](docs/releases/2.0-2.1.md) ·
 > [Choose a channel](docs/update-channels.md)
 
 <!-- readme-hero -->
@@ -34,10 +34,10 @@ compositor with synthetic read-only data. [Read the TUI guide](docs/tui.md#tui-g
 
 ![Live oc-box web Studio interface showing open TUI session tabs, collapsible recent history, Markdown chat with attachments, session sidebar, and live workspace resource cards with synthetic data](docs/assets/readme-web-studio.png)
 
-*The live 3-pane browser Studio (`oc-box web`, available on the `devel` `1.9` channel),
-captured from the real interface with unmodified OpenCode 2.5.1 and synthetic `orbit-web`
-data — no host data, credentials, or live provider inference.
-[Web interface reference](docs/cli.md#web--browser-interface) ·
+*The live 3-pane browser Studio (`oc-box web`, included in stable `2.0` and
+development `2.1`), captured from the real interface with unmodified OpenCode
+2.5.1 and synthetic `orbit-web` data — no host data, credentials, or live
+provider inference. [Web interface reference](docs/cli.md#web--browser-interface) ·
 [See the earlier Dashboard capture](docs/assets/readme-web-interface.md).*
 
 ## Why oc-box?
@@ -69,46 +69,41 @@ oc-box and not with sudo.
 
 ### 1. Install
 
-You need Python 3.10+, host OpenCode **2.x**, Git, curl, rootless Podman with pasta
-networking and delegated CPU/memory/process cgroup controllers. Initial setup
-needs network access. See [installation and prerequisites](docs/installation.md)
-for all methods.
+You need Python 3.10+, Git, curl, rootless Podman with pasta networking and
+delegated CPU/memory/process cgroup controllers. Standard workspaces match your
+host OpenCode **2.x** binary; or use `--standalone` below to run without a host
+OpenCode installation. Initial setup needs network access. See
+[installation and prerequisites](docs/installation.md) for all methods.
 
-**First installation — GitHub path with vault and TUI for a published stable 1.8 target:**
+**First installation — GitHub path (installs `web`, `vault`, and `tui` by default):**
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh -s -- --stable --with-vault --with-tui
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh
 oc-box --version
 oc-box doctor
 ```
 
-Stable `1.8` supports the dashboard; older `1.6` targets do not. Dependencies
-stay private to the GitHub installation. This does not initialize or unlock a vault, change credential
-policy, launch the dashboard or start a workspace. The command downloads and
-runs the public installer; review it first if preferred. Only the verified fresh
-development bootstrap enrolls the
-[Ctrl-click host opening default](docs/cli.md#experimental-ctrl-click-host-file-opening).
+Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web`, `vault`,
+and `tui` by default** on both GitHub (`install.sh` / `install.py`) and PyPI
+(`pipx install oc-box` / `uv tool install oc-box`). Dependencies stay private to
+the installation and load lazily on demand; pass `--no-vault` or `--no-tui` to
+`install.sh` / `install.py` if you want a minimal CLI install without them.
+Installing does not initialize or unlock a vault, change credential policy,
+launch the dashboard, or start a workspace. The command downloads and runs the
+public installer; review it first if preferred.
 
-**Already installed?** Use the existing installation, without rerunning curl:
+**Already installed?** Upgrade in place through your existing installation owner
+(upgrading to `2.0`+ also includes `web`, `vault`, and `tui` by default):
 
 ```sh
-oc-box upgrade --vault --tui  # Add both extras on the saved channel
-# Or request either extra independently:
-oc-box upgrade --vault
-oc-box upgrade --tui
+oc-box upgrade                # Update on the saved channel (stable by default)
+oc-box upgrade --devel        # Switch to the 2.1.x development channel
+oc-box upgrade --rollback     # Roll back a GitHub install to the previous release
 ```
 
-These upgrade flags require a launcher release that supports them and a
-published target supporting the requested extras. On an older channel-aware
-launcher, upgrade normally first, then request extras. A source merge does not
-make that release available. Requests are additive: omitted extras are not
-removed, the same release can gain extras, and repeating a satisfied request is
-a no-op. The command uses the verified existing installation owner; it does not
-create a second copy.
-
-Prefer a minimal install without the dashboard, or a Python tool manager? See the
-[installation alternatives](docs/installation.md). Do not install a second copy
-just to enable optional features. Genuinely pre-channel launchers have a separate
+Prefer a Python tool manager (`pipx` / `uv tool` / `pip`) or minimal install?
+See [installation alternatives](docs/installation.md). Do not install a second
+copy just to enable features. Genuinely pre-channel launchers have a separate
 [bootstrap compatibility route](docs/update-channels.md#bootstrap-and-older-installations).
 
 ### 2. Choose how to supply credentials
@@ -163,15 +158,61 @@ reading activity logs. Help does not need or change a workspace.
 | --- | --- |
 | Resume the current project | `oc-box` |
 | Start another conversation in the same environment | `oc-box --new` |
+| Create a standalone workspace (no host OpenCode needed) | `oc-box create --project ~/devel/demo --standalone` |
 | List workspaces | `oc-box list` |
 | Read resource and workspace status | `oc-box --status` |
 | Stop a workspace | `oc-box stop --project ~/devel/demo` |
 | Open the existing V2 session shell | `oc-box terminal --project ~/devel/demo` |
 | Open the live browser workspace in Studio | `oc-box web --project ~/devel/demo` |
-| Inspect workspaces in the optional dashboard | `oc-box tui --read-only` |
+| Open Studio over local HTTPS (`--ssl`) | `oc-box web --project ~/devel/demo --ssl` |
+| Install an optional persistent encrypted Studio CA | `oc-box web --ssl-install-ca` |
+| Open a remote host's Studio locally over SSH | `oc-box web --ssh-host user@devbox --project /work/demo` |
+| Prepare a remote Studio for manual SSH port forwarding | `oc-box web --ssh --project ~/devel/demo` |
+| Inspect workspaces in the Textual dashboard | `oc-box tui --read-only` |
 | Read fixed startup/preparation metadata | `oc-box logs --tail` |
 | Import history, repair identity or rebuild the OS | [Manage workspaces](docs/guides/workspaces.md) |
 | Protect a workspace before changing it | [Back up and restore](docs/guides/backups.md) |
+
+### New 2.0 modes: Studio HTTPS (`--ssl`), Remote SSH (`--ssh` / `--ssh-host`), and Standalone (`--standalone`)
+
+**Browser Studio over HTTPS (`--ssl`):**
+
+```sh
+# Default local HTTPS (burn-after-signing ephemeral .localhost CA; zero prompts, zero browser warnings):
+oc-box web --project ~/devel/demo --ssl
+
+# Optional persistent passphrase-encrypted local Studio CA:
+oc-box web --ssl-install-ca
+oc-box web --project ~/devel/demo --ssl --ssl-persistent-ca
+oc-box web --ssl-remove-ca
+
+# Transient self-signed HTTPS without touching browser NSS trust stores (automatic same-tab redirect bounce):
+oc-box web --project ~/devel/demo --ssl --ssl-self-signed
+```
+
+**Remote Studio over SSH (`--ssh-host` and `--ssh`):**
+
+```sh
+# One-command remote Studio from your local machine (no local Podman or OpenCode needed):
+oc-box web --ssh-host user@devbox --project /work/demo
+oc-box web --ssh-host user@devbox --project /work/demo --ssl
+
+# Manual two-step workflow inside an existing remote SSH session (prints the exact ssh -N -L tunnel command):
+oc-box web --ssh --project ~/devel/demo
+oc-box web --ssh --ssl --project ~/devel/demo
+```
+
+**Standalone workspaces (`--standalone` — no host OpenCode required):**
+
+```sh
+# Verify host prerequisites for standalone workspaces (no host OpenCode binary needed):
+oc-box doctor --feature launch-standalone
+
+# Create a self-contained workspace with OpenCode installed directly inside the container:
+oc-box create --project ~/devel/demo --standalone
+oc-box create --project ~/devel/demo --standalone --opencode-version 2.5.1 --seed-config
+oc-box create --project ~/devel/demo --standalone --verify-runtime --no-start
+```
 
 `--status` does not start or stop containers. Normal 2.x terminal attachment
 requires an existing owner; `--maintenance` opens a restricted maintenance shell.
@@ -189,8 +230,9 @@ Reset/purge have different preservation rules—read the
 
 ## Explore workspace features
 
-Stable `1.8` and devel `1.9` include these features with separate prerequisites,
-opt-ins, and validation scopes. Older releases do not necessarily include them.
+Stable `2.0` and development `2.1` include these features out of the box (`web`,
+`vault`, and `tui` are installed by default), with explicit consent rules and
+validation scopes. Older `1.x` releases do not necessarily include all of them.
 
 | Feature | Start here |
 | --- | --- |

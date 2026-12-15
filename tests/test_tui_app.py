@@ -8,13 +8,14 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from oc_box import activity_log
 from oc_box import oc_box as box
 from oc_box.tui import DemoBackend
 from oc_box.tui_backend import (
     DashboardBackend,
+    DashboardError,
     SessionConnection,
     TerminalAttachmentError,
     TerminalHandle,
@@ -23,7 +24,12 @@ from oc_box.tui_logs import LogEntry
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
-    from oc_box.tui_app import DashboardApp, Confirm
+    from oc_box.tui_app import (
+        DashboardApp,
+        Confirm,
+        TerminalSessionPicker,
+        _session_age,
+    )
     from textual.geometry import Offset
     from textual.screen import ModalScreen
     from textual.selection import Selection
@@ -550,6 +556,156 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             widget.disconnect()
             callback.assert_called_once()
 
+    async def test_terminal_detach_button_and_ctrl_bracket_close_tty_pane_cleanly(self):
+        app = DashboardApp(DemoBackend())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self.settle(app, pilot)
+            app.action_tab("terminals")
+            await pilot.pause()
+            widget = app._terminal_widget
+            detach_btn = app.query_one("#terminal-disconnect", Button)
+            info = app.query_one("#terminal-info", Static)
+
+            # Disconnected by default: TTY pane hidden and Detach button disabled.
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+
+            for trigger in ("button", "ctrl+]"):
+                with self.subTest(trigger=trigger):
+                    closed = Mock()
+                    handle = TerminalHandle(
+                        [
+                            sys.executable,
+                            "-u",
+                            "-c",
+                            "import os,time; os.write(1, b'PRIVATE_SHELL_LINE'); time.sleep(20)",
+                        ],
+                        {},
+                        closed,
+                        "ses_demo",
+                    )
+                    app._attach_terminal(handle, "a" * 32)
+                    await pilot.pause()
+                    self.assertTrue(widget.display)
+                    self.assertFalse(detach_btn.disabled)
+                    for _ in range(100):
+                        if "PRIVATE_SHELL_LINE" in widget.emulator.screen.display[0]:
+                            break
+                        await pilot.pause(0.02)
+                    self.assertIn(
+                        "PRIVATE_SHELL_LINE", widget.emulator.screen.display[0]
+                    )
+
+                    if trigger == "button":
+                        await pilot.click("#terminal-disconnect")
+                    else:
+                        widget.focus()
+                        await pilot.press("ctrl+right_square_bracket")
+                    await pilot.pause()
+
+                    closed.assert_called_once_with()
+                    self.assertEqual(widget.state, "disconnected")
+                    self.assertFalse(widget.display)
+                    self.assertTrue(detach_btn.disabled)
+                    self.assertNotIn(
+                        "PRIVATE_SHELL_LINE", "\n".join(widget.emulator.screen.display)
+                    )
+                    self.assertIsNone(app._terminal_target)
+                    self.assertIn("Explicit connection only.", str(info.render()))
+                    self.assertTrue(app.query_one("#terminal-owner", Button).has_focus)
+
+            # Lease release failure on detach closes the TTY pane and shows the exact reason
+            # without claiming disconnected or leaving stale output.
+            for trigger in ("button", "ctrl+]"):
+                with self.subTest(lease_failure=trigger):
+                    failing = Mock(side_effect=RuntimeError("PRIVATE_LEASE_ERR"))
+                    handle = TerminalHandle(
+                        [
+                            sys.executable,
+                            "-u",
+                            "-c",
+                            "import os,time; os.write(1, b'SECRET_OUT'); time.sleep(20)",
+                        ],
+                        {},
+                        failing,
+                        "ses_demo",
+                    )
+                    app._attach_terminal(handle, "a" * 32)
+                    await pilot.pause()
+                    for _ in range(100):
+                        if "SECRET_OUT" in widget.emulator.screen.display[0]:
+                            break
+                        await pilot.pause(0.02)
+                    if trigger == "button":
+                        await pilot.click("#terminal-disconnect")
+                    else:
+                        widget.focus()
+                        await pilot.press("ctrl+right_square_bracket")
+                    await pilot.pause()
+                    self.assertFalse(widget.display)
+                    self.assertTrue(detach_btn.disabled)
+                    self.assertNotIn(
+                        "SECRET_OUT", "\n".join(widget.emulator.screen.display)
+                    )
+                    self.assertIn("failed", str(info.render()))
+                    self.assertIn("Terminal lease release failed.", str(info.render()))
+                    self.assertNotIn("PRIVATE_LEASE_ERR", str(info.render()))
+
+            # Clean client exit hides pane, disables Detach, clears terminal selection,
+            # and omits stray leading separators when reason is empty.
+            exited = Mock()
+            exit_handle = TerminalHandle(
+                [sys.executable, "-u", "-c", "import os; os.write(1, b'BYE')"],
+                {},
+                exited,
+                "ses_exit",
+            )
+            app._attach_terminal(exit_handle, "a" * 32)
+            app.screen.selections = {widget: Selection(Offset(0, 0), Offset(3, 0))}
+            for _ in range(100):
+                if widget.state == "exited" and not widget.display:
+                    break
+                await pilot.pause(0.02)
+            self.assertEqual(widget.state, "exited")
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+            self.assertNotIn(widget, app.screen.selections)
+            info_text = str(info.render())
+            self.assertIn("exited", info_text)
+            self.assertNotIn("\n · ", info_text)
+
+            # Stale queued Detached message must not hide a newly connected terminal.
+            live_close = Mock()
+            live_handle = TerminalHandle(
+                [sys.executable, "-u", "-c", "import time; time.sleep(20)"],
+                {},
+                live_close,
+                "ses_live",
+            )
+            app._attach_terminal(live_handle, "a" * 32)
+            await pilot.pause()
+            app.on_native_terminal_detached(widget.Detached())
+            self.assertTrue(widget.display)
+            self.assertFalse(detach_btn.disabled)
+            await pilot.click("#terminal-disconnect")
+            await pilot.pause()
+            live_close.assert_called_once_with()
+
+            # Failed connect leaves pane hidden and Detach disabled.
+            bad_close = Mock()
+            bad_handle = TerminalHandle(
+                ["/nonexistent/oc-box-terminal-test"],
+                {},
+                bad_close,
+                "ses_bad",
+            )
+            with self.assertRaises(Exception):
+                app._attach_terminal(bad_handle, "a" * 32)
+            await pilot.pause()
+            self.assertFalse(widget.display)
+            self.assertTrue(detach_btn.disabled)
+            bad_close.assert_called_once_with()
+
     async def test_settings_shortcuts_navigate_inline_topics_and_apply_without_backend_actions(
         self,
     ):
@@ -570,7 +726,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             app.screen.query_one("#pref-interval", Input).value = "17"
             app.screen.query_one("#pref-auto-refresh", Switch).value = False
             app.screen.query_one("#pref-log-follow", Switch).value = False
-            app.screen.query_one("#pref-details", Switch).value = True
+            app.screen.query_one("#pref-details", Switch).value = False
             app.screen.query_one("#pref-log-query", Input).value = "ready"
             app.screen.query_one("#pref-session-filter", Input).value = "example"
             await pilot.click("#preferences-apply")
@@ -580,7 +736,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app._settings_snapshot()["auto_refresh"])
             self.assertFalse(panel.dirty)
             self.assertFalse(app.query_one("#log-follow", Switch).value)
-            self.assertFalse(app.query_one("#workspace-details", Collapsible).collapsed)
+            self.assertTrue(app.query_one("#workspace-details", Collapsible).collapsed)
             self.assertEqual(app.log_query, "ready")
             self.assertEqual(app.query_one("#session-search", Input).value, "example")
             self.assertTrue(app.read_only)
@@ -700,7 +856,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(interval.type, "integer")
             panel.query_one("#pref-session-filter", Input).value = "retained draft"
             panel.query_one("#pref-auto-refresh", Switch).value = False
-            panel.query_one("#pref-details", Switch).value = True
+            panel.query_one("#pref-details", Switch).value = False
             panel.query_one("#pref-log-follow", Switch).value = False
             panel.query_one("#pref-log-query", Input).value = "retained log draft"
             applied = app._settings_snapshot()
@@ -915,7 +1071,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 "interval": 59,
                 "auto_refresh": False,
-                "details": True,
+                "details": False,
                 "session_scope": "project",
                 "session_filter": "example",
                 "log_follow": False,
@@ -941,7 +1097,7 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
                     app.screen.query_one("#pref-theme", Select).value,
                     DEFAULT_SETTINGS["theme"],
                 )
-                self.assertFalse(app.screen.query_one("#pref-details", Switch).value)
+                self.assertTrue(app.screen.query_one("#pref-details", Switch).value)
                 self.assertEqual(
                     app.screen.query_one("#pref-session-scope", Select).value, "global"
                 )
@@ -1223,8 +1379,10 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
             app.action_tab("terminals")
             await pilot.pause()
             terminal = app._terminal_widget
+            terminal.display = True
             terminal.transport.state = "connected"
             terminal.emulator.feed(b"READY")
+            await pilot.pause()
             terminal.focus()
             app.screen.selections = {terminal: Selection(Offset(0, 0), Offset(5, 0))}
             await pilot.pause()
@@ -1243,6 +1401,300 @@ class DashboardInteractionTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(send.call_args.args[0], b"copied\rcommand")
                 self.assertTrue(terminal.has_focus)
+
+    async def test_choose_session_picker_loads_releases_lease_filters_and_confirms(
+        self,
+    ):
+        class PickerBackend(SessionDemo):
+            def __init__(self):
+                super().__init__()
+                self.fail_mode = None
+                self.project_override = "/home/demo/projects/example"
+                self.records = {
+                    "ses_alpha": {
+                        "id": "ses_alpha",
+                        "projectID": "project_fixture",
+                        "location": {"directory": "/home/demo/projects/example"},
+                        "time": {"created": 1000, "updated": 2000},
+                        "title": "Fix [/etc/hosts] [@click=app.quit]API refactor[/]",
+                    },
+                    "ses_beta": {
+                        "id": "ses_beta",
+                        "projectID": "project_fixture",
+                        "location": {"directory": "/home/demo/projects/example"},
+                        "time": {"created": 2000, "updated": 5000},
+                        "title": "Investigate CI flake",
+                    },
+                    "ses_foreign": {
+                        "id": "ses_foreign",
+                        "projectID": "project_other",
+                        "location": {"directory": "/home/demo/projects/foreign"},
+                        "time": {"created": 3000, "updated": 9000},
+                        "title": "Foreign project session",
+                    },
+                }
+
+            def selected(self, workspace):
+                return (
+                    Path("/private/workspace.json"),
+                    {"id": workspace, "project": self.project_override},
+                )
+
+            def session_connection(self, workspace=None):
+                if self.fail_mode == "dashboard":
+                    raise DashboardError(
+                        "Live workspace API unavailable; no workspace was started."
+                    )
+                if self.fail_mode == "raw":
+                    raise RuntimeError("PRIVATE_SECRET_NEVER_LEAK")
+                if self.fail_mode == "wrong-origin":
+                    return SessionConnection(
+                        "host",
+                        "fixture-host",
+                        lambda *a: {},
+                        lambda *a: None,
+                        lambda: setattr(self, "closed", self.closed + 1),
+                    )
+                base = super().session_connection(workspace)
+
+                def scoped_request(method, target, body=None):
+                    parsed = urlparse(target)
+                    if parsed.path == "/api/session":
+                        self.calls.append((method, target, body))
+                        wanted_dir = (
+                            parse_qs(parsed.query).get("directory") or [None]
+                        )[0]
+                        items = [
+                            copy.deepcopy(v)
+                            for v in self.records.values()
+                            if wanted_dir is None
+                            or v["location"]["directory"] == wanted_dir
+                        ]
+                        return {"data": items, "cursor": {"next": None}}
+                    return base.request(method, target, body)
+
+                return SessionConnection(
+                    "workspace",
+                    workspace or "fixture-ws",
+                    scoped_request,
+                    base.ownership,
+                    base.close,
+                )
+
+        # Pure helper safety: NaN, inf, negatives, bool, and huge integers (>= 10**309) return "—".
+        for bad_ts in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1,
+            True,
+            None,
+            2**53,
+            10**400,
+        ):
+            self.assertEqual(_session_age(bad_ts, now_s=1000.0), "—")
+        self.assertEqual(_session_age(1000, now_s=10**400), "—")
+        self.assertEqual(_session_age(900_000, now_s=1000.0), "1m")
+
+        backend = PickerBackend()
+        app = DashboardApp(backend, read_only=False, demo=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self.settle(app, pilot)
+            app.action_tab("terminals")
+            await pilot.pause()
+
+            choose_btn = app.query_one("#terminal-selected", Button)
+            self.assertEqual(choose_btn.label.plain, "Choose session…")
+
+            # 1. Open picker -> loads only in-scope sessions, sanitizes Rich markup / @click,
+            #    displays project basename in title, & releases lease immediately!
+            with patch.object(app, "open_terminal") as open_term:
+                await pilot.click("#terminal-selected")
+                for _ in range(50):
+                    await pilot.pause(0.02)
+                    if (
+                        isinstance(app.screen, TerminalSessionPicker)
+                        and not app.screen.query_one(
+                            "#terminal-picker-select", Button
+                        ).disabled
+                    ):
+                        break
+                self.assertIsInstance(app.screen, TerminalSessionPicker)
+                self.assertEqual(backend.closed, 1)
+                picker = app.screen
+                self.assertIn("example", picker.workspace_label)
+                table = picker.query_one("#terminal-session-table", DataTable)
+                self.assertEqual(
+                    [s["id"] for s in picker._visible], ["ses_beta", "ses_alpha"]
+                )
+                self.assertEqual(table.row_count, 2)
+                alpha_cell = table.get_cell("ses_alpha", list(table.columns)[1])
+                self.assertEqual(alpha_cell.spans, [])
+                self.assertIn("[/etc/hosts]", alpha_cell.plain)
+
+                # Guard against duplicate/invalid session IDs and time=None without crashing.
+                picker.set_sessions(
+                    [
+                        {
+                            "id": "ses_alpha",
+                            "title": "API refactor",
+                            "time": None,
+                        },
+                        {
+                            "id": "ses_alpha",
+                            "title": "Duplicate",
+                            "time": {"updated": float("nan")},
+                        },
+                        {
+                            "id": "ses_huge",
+                            "title": "Huge timestamp",
+                            "time": {"updated": 10**400},
+                        },
+                        {
+                            "id": "bad id!",
+                            "title": "Invalid ID",
+                            "time": {"updated": 1},
+                        },
+                        {
+                            "id": "ses_beta",
+                            "title": "Investigate CI flake",
+                            "time": {"updated": 5000},
+                        },
+                    ]
+                )
+                await pilot.pause()
+                self.assertEqual(
+                    [s["id"] for s in picker._visible],
+                    ["ses_beta", "ses_alpha", "ses_huge"],
+                )
+
+                # Filter down to ses_alpha; Enter on filter moves focus to table without dismissing.
+                flt = picker.query_one("#terminal-session-filter", Input)
+                flt.value = "refactor"
+                await pilot.pause()
+                self.assertEqual([s["id"] for s in picker._visible], ["ses_alpha"])
+                flt.focus()
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, TerminalSessionPicker)
+                self.assertTrue(table.has_focus)
+
+                # Double-clicking Select… or pressing Escape twice must never raise ScreenStackError!
+                await pilot.click("#terminal-picker-select")
+                picker._select_current()
+                picker.action_cancel()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, Confirm)
+                self.assertIn("ses_alpha", app.screen.message)
+                open_term.assert_not_called()
+
+                # Confirming calls open_terminal with the exact chosen session ID.
+                await pilot.click("#confirm")
+                await pilot.pause()
+                open_term.assert_called_once_with(app.selected, "ses_alpha")
+
+            # 2. Rapid duplicate click on #terminal-selected does not stack zombie pickers.
+            await pilot.click("#terminal-selected")
+            app._confirm_terminal(True)
+            await pilot.pause()
+            pickers_on_stack = [
+                s for s in app.screen_stack if isinstance(s, TerminalSessionPicker)
+            ]
+            self.assertEqual(len(pickers_on_stack), 1)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, TerminalSessionPicker)
+
+            # 3. Missing/None project directory fails closed (never queries without directory!).
+            backend.project_override = None
+            await pilot.click("#terminal-selected")
+            for _ in range(50):
+                await pilot.pause(0.02)
+                if isinstance(app.screen, TerminalSessionPicker):
+                    status_text = str(
+                        app.screen.query_one("#terminal-picker-status", Static).render()
+                    )
+                    if "could not be verified" in status_text.lower():
+                        break
+            self.assertTrue(
+                app.screen.query_one("#terminal-picker-select", Button).disabled
+            )
+            await pilot.click("#terminal-picker-cancel")
+            await pilot.pause()
+            backend.project_override = "/home/demo/projects/example"
+
+            # 4. Non-workspace connection origin fails closed & closes its connection cleanly.
+            closed_before = backend.closed
+            backend.fail_mode = "wrong-origin"
+            await pilot.click("#terminal-selected")
+            for _ in range(50):
+                await pilot.pause(0.02)
+                if isinstance(app.screen, TerminalSessionPicker):
+                    status_text = str(
+                        app.screen.query_one("#terminal-picker-status", Static).render()
+                    )
+                    if "unavailable" in status_text.lower():
+                        break
+            self.assertEqual(backend.closed, closed_before + 1)
+            await pilot.click("#terminal-picker-cancel")
+            await pilot.pause()
+
+            # 5. Raw non-DashboardError exception is sanitized (never leaks PRIVATE_SECRET_NEVER_LEAK).
+            backend.fail_mode = "raw"
+            await pilot.click("#terminal-selected")
+            for _ in range(50):
+                await pilot.pause(0.02)
+                if isinstance(app.screen, TerminalSessionPicker):
+                    status_text = str(
+                        app.screen.query_one("#terminal-picker-status", Static).render()
+                    )
+                    if "unavailable" in status_text.lower():
+                        break
+            rendered_status = str(
+                app.screen.query_one("#terminal-picker-status", Static).render()
+            )
+            self.assertNotIn("PRIVATE_SECRET_NEVER_LEAK", rendered_status)
+            self.assertTrue(
+                app.screen.query_one("#terminal-picker-select", Button).disabled
+            )
+            await pilot.click("#terminal-picker-cancel")
+            await pilot.pause()
+
+            # 6. Background report removing selected workspace updates open picker with error (never spins forever).
+            backend.fail_mode = None
+            await pilot.click("#terminal-selected")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, TerminalSessionPicker)
+            app._apply_report({"workspaces": [], "host": {}}, False)
+            await pilot.pause()
+            self.assertIn(
+                "workspace selection changed",
+                str(
+                    app.screen.query_one("#terminal-picker-status", Static).render()
+                ).lower(),
+            )
+            self.assertTrue(
+                app.screen.query_one("#terminal-picker-select", Button).disabled
+            )
+            await pilot.click("#terminal-picker-cancel")
+            await pilot.pause()
+
+            # 7. Private input shield blocks opening the picker.
+            with patch.object(app, "_clipboard_private", return_value=True):
+                app._confirm_terminal(True)
+                await pilot.pause()
+            self.assertNotIsInstance(app.screen, TerminalSessionPicker)
+
+        # 8. Read-only mode keeps #terminal-selected disabled and never opens picker.
+        ro_app = DashboardApp(PickerBackend(), read_only=True, demo=False)
+        async with ro_app.run_test(size=(120, 40)) as pilot:
+            await self.settle(ro_app, pilot)
+            ro_app.action_tab("terminals")
+            await pilot.pause()
+            self.assertTrue(ro_app.query_one("#terminal-selected", Button).disabled)
+            ro_app._confirm_terminal(True)
+            await pilot.pause()
+            self.assertNotIsInstance(ro_app.screen, TerminalSessionPicker)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,12 @@ RUNTIME_FILES = (
     "runtime_safeguard.py",
     "runtime_slot.py",
     "entrypoint_migration.py",
+    "studio_init_offer.py",
+    "studio_approval.py",
+    "studio_session_provenance.py",
+    "studio_stopped_projection.py",
+    "studio_stopped_restore.py",
+    "studio_stopped_writer.py",
     "guarded_discard.py",
     "guarded_purge.py",
     "purge_projection.py",
@@ -35,11 +41,63 @@ RUNTIME_FILES = (
     "stale_cleanup.py",
     "guarded_devices.py",
     "workspace_service.py",
-    "web_attachments.py",
-    "web_attachments.js",
     "web_sessions.py",
     "web_sessions.js",
     "web_sessions.css",
+    "web_studio_attach.py",
+    "web_ssh.py",
+    "web_ssl.py",
+    "web_manager_access.py",
+    "web_manager_join.py",
+    "web_manager_data.py",
+    "web_manager_document_reads.py",
+    "web_manager_operations.py",
+    "web_manager_settings.py",
+    "web_manager_settings_proposals.py",
+    "web_manager_settings_panel.mjs",
+    "web_manager_backup_review.py",
+    "web_manager_workspace_actions.py",
+    "web_manager_archive_receiver.py",
+    "web_manager_workspace_proposals.py",
+    "web_manager_session_actions.py",
+    "web_manager_resident_sessions.py",
+    "web_manager_tree_preflight.py",
+    "web_manager_session_proposals.py",
+    "web_manager_reservations.py",
+    "web_manager_acceptors.py",
+    "web_manager_owner.py",
+    "web_manager_foreground.py",
+    "web_manager_foreground_settings.py",
+    "web_manager_retained.py",
+    "web_manager_ingress.py",
+    "web_manager_page.py",
+    "web_manager_possession.py",
+    "web_manager_native_pair.py",
+    "web_manager_native_events.py",
+    "web_manager_stock_session.py",
+    "web_manager_stock_send.py",
+    "web_manager_stock_composer.py",
+    "web_manager_reads.py",
+    "web_manager_read_panels.mjs",
+    "web_manager_logs_copy.mjs",
+    "web_manager_session_panel.mjs",
+    "web_manager_bootstrap.mjs",
+    "web_manager_live_panels.mjs",
+    "web_manager_studio.css",
+    "web_manager_frame_bootstrap.mjs",
+    "web_manager_operation_panels.mjs",
+    "web_manager_terminal.py",
+    "web_manager_terminal_view.py",
+    "web_manager_terminal_frames.py",
+    "web_manager_terminal_commands.py",
+    "web_manager_terminal_stream.py",
+    "web_manager_terminal_browser.py",
+    "web_manager_resident_terminal.py",
+    "web_manager_terminal_selection.py",
+    "web_manager_terminal_panel.mjs",
+    "web_manager_terminal_handoff.mjs",
+    "web_manager_terminal_window.mjs",
+    "web_manager_terminal_viewport.mjs",
     "web_studio_shell.css",
     "web_studio_shell.mjs",
     "web_studio_transcript.css",
@@ -62,7 +120,53 @@ RUNTIME_FILES = (
     "web_studio_guest_http.py",
     "web_studio_guest_ingress.py",
     "web_studio_guest_native.py",
+    "web_studio_guest_durable_fence.py",
+    "web_studio_guest_live_history.py",
+    "web_studio_guest_restore_delta.py",
+    "web_studio_guest_restore_apply.py",
+    "web_studio_guest_host_history.py",
+    "web_studio_guest_passive_stop.py",
+    "web_studio_installed.py",
+    "web_studio_host_static_config.py",
+    "web_studio_provider_metadata.py",
+    "web_studio_provider_endpoint.py",
+    "web_studio_provider_https.py",
+    "web_studio_guest_startup_inputs.py",
+    "web_studio_guest_static_config.py",
+    "web_studio_guest_native_control.py",
+    "web_studio_guest_native_entry.py",
+    "web_studio_guest_native_host.py",
+    "web_studio_guest_native_retirement.py",
+    "web_studio_guest_native_startup.py",
+    "web_studio_compat.py",
     "web_studio_guest_owner.py",
+    "web_studio_guest_owner_coordinator.py",
+    "web_studio_guest_resident_producer.py",
+    "web_studio_guest_resident_carrier.py",
+    "web_studio_guest_resident_authority.py",
+    "web_studio_guest_resident_supervisor.py",
+    "web_studio_guest_prepared_profile.py",
+    "web_studio_guest_prepared_supervisor.py",
+    "web_studio_guest_prepared_terminal.py",
+    "web_studio_guest_prepared_wire.py",
+    "web_studio_guest_prepared_work.py",
+    "web_studio_guest_root_preflight.py",
+    "web_studio_guest_prepared_carrier.py",
+    "web_studio_guest_terminal_attachment.py",
+    "web_studio_guest_terminal_authority.py",
+    "web_studio_guest_terminal_carrier.py",
+    "web_studio_guest_terminal_exit.py",
+    "web_studio_guest_terminal_loan.py",
+    "web_studio_guest_terminal_oci.py",
+    "web_studio_guest_terminal_oci_load.py",
+    "web_studio_guest_crun_trace.py",
+    "web_studio_guest_terminal_issuer.py",
+    "web_studio_guest_terminal_peer.py",
+    "web_studio_guest_terminal_sibling.py",
+    "studio_terminal_first_exec.py",
+    "studio_terminal_shell_view.py",
+    "studio_terminal_placement.py",
+    "studio_terminal_size.py",
     "web_studio_guest_read.py",
     "web_studio_guest_selection.py",
     "web_studio_guest_send.py",
@@ -116,6 +220,12 @@ RUNTIME_FILES = (
     "oc-box-mark.png",
     "workspace_control.py",
     "process_identity.py",
+    "history_overlap_domains.py",
+    "history_overlap_engine.py",
+    "history_overlap_engine_config.py",
+    "history_overlap_io.py",
+    "history_overlap_order.py",
+    "history_overlap_remote.py",
     "history_overlap_writer.py",
     "host_archive_service.py",
     "live_history_sync.py",
@@ -509,11 +619,7 @@ def _legacy_release_in_use(release_path, *, uid):
             continue
         except OSError:
             return True
-        if (
-            needle_slash in cmdline
-            or needle_nul in cmdline
-            or cmdline.endswith(needle)
-        ):
+        if needle_slash in cmdline or needle_nul in cmdline or cmdline.endswith(needle):
             return True
     return False
 
@@ -540,9 +646,7 @@ def _rmtree_dir_fd(dir_fd, *, root_dev, uid, skip=frozenset(), depth=0):
                     or child_info.st_uid != uid
                 ):
                     raise OSError("Directory changed during release prune.")
-                _rmtree_dir_fd(
-                    child_fd, root_dev=root_dev, uid=uid, depth=depth + 1
-                )
+                _rmtree_dir_fd(child_fd, root_dev=root_dev, uid=uid, depth=depth + 1)
             finally:
                 os.close(child_fd)
             os.rmdir(name, dir_fd=dir_fd)
@@ -586,9 +690,7 @@ def prune_old_releases(
             except OSError:
                 continue
             try:
-                stamp = _is_verified_release_dir(
-                    cand_fd, root_dev=root_dev, uid=uid
-                )
+                stamp = _is_verified_release_dir(cand_fd, root_dev=root_dev, uid=uid)
             finally:
                 os.close(cand_fd)
             if stamp is not None:
@@ -643,9 +745,7 @@ def prune_old_releases(
                     os.close(lock_fd)
                     lock_fd = None
                 else:
-                    if _legacy_release_in_use(
-                        Path(releases_dir) / name, uid=uid
-                    ):
+                    if _legacy_release_in_use(Path(releases_dir) / name, uid=uid):
                         continue
                     _rmtree_dir_fd(cand_fd, root_dev=root_dev, uid=uid)
                 os.close(cand_fd)
@@ -964,6 +1064,7 @@ def rollback_release(home, *, active_release, check=False):
             return chosen, chosen_build
     finally:
         os.close(target_fd)
+
 
 def install(
     source,

@@ -30,14 +30,16 @@ EXPORTS = contextvars.ContextVar("oc_box_history_exports", default=None)
 # No profile waives live readiness or establishes whole-container acceptance.
 SNAPSHOT_24 = "2.4"
 SNAPSHOT_25 = "2.5"
-SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25))
-SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25))
+SNAPSHOT_2X = "2.x"
+SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25, "2.x"))
+SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25, "2.x"))
 _SHELL_SUBAGENT = frozenset(("shell", "subagent"))
 SNAPSHOT_JOB_KINDS = {
     "2.2": frozenset(("shell",)),
     "2.3": _SHELL_SUBAGENT,
     SNAPSHOT_24: _SHELL_SUBAGENT,
     SNAPSHOT_25: _SHELL_SUBAGENT,
+    SNAPSHOT_2X: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
 MAX_DONE_AUTOMATIONS = 10000
@@ -140,7 +142,7 @@ def snapshot_profile(version):
     Only canonical stable versions qualify; prereleases, build suffixes and
     unknown minor/major series must not inherit an audited contract.
     """
-    if not isinstance(version, str):
+    if type(version) is not str:
         return None
     if re.fullmatch(r"2\.3\.(?:0|[1-9][0-9]*)", version):
         return "2.3"
@@ -150,6 +152,9 @@ def snapshot_profile(version):
         return SNAPSHOT_24
     if re.fullmatch(r"2\.5\.(?:0|[1-9][0-9]*)", version):
         return SNAPSHOT_25
+    match = re.fullmatch(r"2\.(0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", version)
+    if match is not None and int(match[1]) >= 6:
+        return SNAPSHOT_2X
     return None
 
 
@@ -1339,19 +1344,7 @@ def _check_scheduler(connection, profile):
     return table
 
 
-def _check_jobs(connection, deadline):
-    """Validate bounded shell/subagent metadata, never outputs or transcripts.
-
-    All known statuses remain historical metadata, not proof of completion. The
-    unregistered native profile must preserve these rows, including execution
-    claims/inbox state; this guard never edits, acknowledges or resumes anything.
-    """
-
-    def budget():
-        if time.monotonic() >= deadline:
-            raise Refusal("deadline")
-
-    budget()
+def _check_job_tables(connection):
     _table_schema(
         connection,
         "job",
@@ -1382,6 +1375,22 @@ def _check_jobs(connection, deadline):
         },
         "job-schema",
     )
+
+
+def _check_jobs(connection, deadline):
+    """Validate bounded shell/subagent metadata, never outputs or transcripts.
+
+    All known statuses remain historical metadata, not proof of completion. The
+    unregistered native profile must preserve these rows, including execution
+    claims/inbox state; this guard never edits, acknowledges or resumes anything.
+    """
+
+    def budget():
+        if time.monotonic() >= deadline:
+            raise Refusal("deadline")
+
+    budget()
+    _check_job_tables(connection)
     if connection.execute(
         "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
     ).fetchone():
@@ -1690,15 +1699,26 @@ def _native_directory(root, deadline, category, *, owner=True):
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
         raise Refusal(category)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    ancestor_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = root.parts[1:]
     try:
-        fd = os.open(root.anchor, flags)
+        fd = os.open(root.anchor, ancestor_flags if parts else leaf_flags)
         try:
-            for part in root.parts[1:]:
+            for index, part in enumerate(parts, 1):
                 if time.monotonic() >= deadline:
                     raise Refusal("deadline")
                 try:
-                    child = os.open(part, flags, dir_fd=fd)
+                    child = os.open(
+                        part,
+                        leaf_flags if index == len(parts) else ancestor_flags,
+                        dir_fd=fd,
+                    )
                 except FileNotFoundError:
                     yield None
                     return
@@ -1948,9 +1968,9 @@ def _check_database(
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
                 _check_24_state(connection)
-            if capability_2x or profile == SNAPSHOT_25:
+            if capability_2x or profile in (SNAPSHOT_25, SNAPSHOT_2X):
                 names = _check_2x_capability_tables(connection)
-                if profile == SNAPSHOT_25 and "blob_v2" not in names:
+                if profile in (SNAPSHOT_25, SNAPSHOT_2X) and "blob_v2" not in names:
                     if startup_projects is not None:
                         raise Refusal("blob-schema")
                     _check_pre_25_blob_admission(
@@ -1959,7 +1979,7 @@ def _check_database(
                         deadline,
                         blobs_root=blobs_root,
                     )
-                if profile == SNAPSHOT_25 and (
+                if profile in (SNAPSHOT_25, SNAPSHOT_2X) and (
                     "session_inbox" in names or startup_projects is not None
                 ):
                     _check_25_inbox(connection, allow_pre_25=startup_projects is None)
@@ -2601,6 +2621,7 @@ class _Exports:
                 stdout=subprocess.PIPE,
                 stderr=self.error_file,
                 start_new_session=True,
+                **getattr(command, "engine_spawn_options", {}),
             )
         os.set_blocking(self.child.stdin.fileno(), False)
         os.set_blocking(self.child.stdout.fileno(), False)
@@ -2901,9 +2922,24 @@ class Reader:
                     and args[5] == "history-worker"
                     and args[6] == self.box.CONTAINER_OPENCODE
                 )
+                or (
+                    self.audited_host is None
+                    and not self.audited_startup
+                    and self._runtime_digest is None
+                    and len(args) == 6
+                    and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
+                    and args[5] == self._live_worker_script()
+                )
             ):
                 raise _boxed(self.box, "client-command")
         return self._helper_command("command", args)
+
+    def _live_worker_script(self):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        return live_history_sync.WORKER_SCRIPT
 
     def _container_command(self, arguments):
         # Lease and worker spawns bypass box.run, so build the same engine-bound
@@ -3076,6 +3112,7 @@ class Reader:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
+                    **getattr(command, "engine_spawn_options", {}),
                 )
             payload = (
                 json.dumps(

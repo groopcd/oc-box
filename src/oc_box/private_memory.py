@@ -48,32 +48,38 @@ def create(name: str, *, allow_sealing: bool = False) -> int:
     return fd
 
 
-def _file_seals():
+# These commands and masks are fixed by the Linux UAPI (linux/fcntl.h).
+# Some Python builds provide fcntl() without exporting the seal names.
+_F_ADD_SEALS = 1024 + 9
+_F_GET_SEALS = 1024 + 10
+_RESIZE_SEALS = 0x0002 | 0x0004  # F_SEAL_SHRINK | F_SEAL_GROW
+_IMMUTABLE_SEALS = _RESIZE_SEALS | 0x0001 | 0x0008  # plus F_SEAL_SEAL | F_SEAL_WRITE
+
+
+def _seal_fcntl(fd: int, command: int, argument: int = 0) -> int:
     if sys.platform != "linux":
         raise OSError(errno.ENOSYS, "Linux file sealing is unavailable.")
     import fcntl
 
-    # Some Python builds omit these names. The Linux UAPI (linux/fcntl.h)
-    # fixes ADD/GET at F_LINUX_SPECIFIC_BASE (1024) + 9/+10 and the bits below.
-    required = (
-        getattr(fcntl, "F_SEAL_SEAL", 0x0001)
-        | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
-        | getattr(fcntl, "F_SEAL_GROW", 0x0004)
-        | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
-    )
-    return fcntl, required
+    return fcntl.fcntl(fd, command, argument)
 
 
 def seal(fd: int) -> None:
     """Prevent writes, resizing and further seal changes; propagate kernel errors."""
-    fcntl, required = _file_seals()
-    fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), required)
+    _seal_fcntl(fd, _F_ADD_SEALS, _IMMUTABLE_SEALS)
 
 
-def is_sealed(fd: int) -> bool:
-    """Check all four required seals; propagate kernel errors."""
-    fcntl, required = _file_seals()
-    return fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034)) & required == required
+def seal_size(fd: int) -> None:
+    """Prevent resizing while still allowing writes within the existing size."""
+    _seal_fcntl(fd, _F_ADD_SEALS, _RESIZE_SEALS)
+
+
+def is_sealed(fd: int, *, exact: bool = False) -> bool:
+    """Check all four required seals, optionally rejecting any extra seals."""
+    seals = _seal_fcntl(fd, _F_GET_SEALS)
+    if exact:
+        return seals == _IMMUTABLE_SEALS
+    return seals & _IMMUTABLE_SEALS == _IMMUTABLE_SEALS
 
 
 def check() -> None:

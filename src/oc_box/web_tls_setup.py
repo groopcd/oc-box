@@ -101,18 +101,27 @@ def _directory_stat(info, *, root_only=False, private=False):
 
 @contextmanager
 def _open_directory(path, *, create=False, root_only=False):
-    current = os.open("/", _DIRECTORY_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    current = os.open("/", ancestor if parts else _DIRECTORY_FLAGS)
     try:
         _directory_stat(os.fstat(current), root_only=root_only)
-        for index, part in enumerate(path.parts[1:], 2):
+        for index, part in enumerate(parts, 2):
+            is_leaf = index == len(path.parts)
+            flags = _DIRECTORY_FLAGS if is_leaf else ancestor
             # A competing entry at a previously missing setup root is not
             # authority to use or mutate it in the already-approved attempt.
-            if create and index == len(path.parts):
+            if create and is_leaf:
                 os.mkdir(part, 0o700, dir_fd=current)
             try:
-                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=current)
+                child = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
-                if not create or index == len(path.parts):
+                if not create or is_leaf:
                     raise
                 try:
                     os.mkdir(part, 0o700, dir_fd=current)

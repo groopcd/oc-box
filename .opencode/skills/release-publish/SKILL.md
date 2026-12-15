@@ -1,0 +1,128 @@
+---
+name: Release and Publish
+description: Prepare, tag, build, and publish oc-box stable or development releases to GitHub Immutable Releases and PyPI, configure maintainer push identity, and verify published artifacts.
+---
+
+# Release and publication workflow
+
+**Mandatory approval gate (unless explicitly pre-authorized):** Always ask the
+user and receive explicit approval before merging or fast-forwarding
+`devel`/`master`, tagging, creating or publishing GitHub releases, or publishing
+to PyPI. If the user explicitly authorizes those actions up front (for example,
+*"work to completion, publish when ready"*), proceed without re-asking once all
+pre-freeze checks, draft-first immutable upload rules, identity hooks, and token
+boundaries are satisfied. (Automatic pushes of reviewed commits on an active
+working branch to an explicitly configured upstream remain authorized per
+`AGENTS.md`.)
+
+Use this skill when pushing maintainer releases, tagging `devel` or `master`,
+running `.github/workflows/publish.yml` or `tools/studio_release.py`, or
+verifying published GitHub/PyPI artifacts. Read
+`CONTRIBUTING.md#release-gate-and-publication-checklist` and
+`docs/update-channels.md` alongside this checklist.
+
+## 1. Maintainer identity and GitHub credentials
+
+- **Pre-push identity hook:** Install `tools/check_push_identity.py` in the
+  clone's shared Git hooks directory. It compares raw author and committer
+  emails on outgoing commits against the clone-local `ocbox.pushIdentityEmail`
+  allowlist, independently of `user.email` or per-command identity overrides:
+
+  ```bash
+  git config --local --add ocbox.pushIdentityEmail 'maintainer@example.invalid'
+  install -m 755 tools/check_push_identity.py "$(git rev-parse --git-path hooks/pre-push)"
+  ```
+
+  Replace the example with the approved GitHub-linked address. Preserve and
+  integrate any existing hook instead of overwriting it. Never bypass identity
+  refusals; approve legitimate contributor addresses explicitly before pushing.
+
+- **Public upstream and token boundary:**
+  - Upstream is `https://github.com/groopcd/oc-box.git`.
+  - Use **only** the explicit `PERSONAL_GITHUB_TOKEN` for publication and
+    repository management. Inherited `GITHUB_TOKEN` and `GH_TOKEN` belong to a
+    separate Microsoft/Copilot account and must never be used for pushes or
+    releases.
+  - Give publishing subprocesses an isolated GitHub CLI config directory
+    (`GH_CONFIG_DIR`) and set their subprocess-local `GH_TOKEN` from
+    `PERSONAL_GITHUB_TOKEN` without modifying the parent environment.
+  - Verify `gh api user` reports `groopcd` before publishing.
+  - Pass Git credential helpers per command rather than storing tokens in Git
+    URLs, config, source files, or command-line arguments.
+
+## 2. Version parity, channels, and branches
+
+- **Even/odd minor series (starting with 1.8):**
+  - Stable finals use an **even** minor (`1.8`, `2.0`, `2.2`) on `master`.
+  - Development prereleases use an **odd** minor (`1.9`, `2.1`, `2.3`) on
+    `devel`.
+  - Current series are `2.0.N+gHASH` (stable `master`, starting at `v2.0.0`) and
+    `2.1.N.dev0+gHASH` (development `devel`, starting at `v2.1.0.dev0`), where
+    `N = commit_count - VERSION_BASE_COMMIT_COUNT` (earlier `1.x` series keep
+    baseline `29`; never rewrite historical embedded identities). Parity does
+    not retroactively reclassify previously published versions.
+  - Keep the absolute `commit_count` for old updater compatibility and require
+    full Git history.
+  - Fast-forward tested development releases into `devel`, never `master`.
+    Stable final releases remain on `master`.
+- **Distribution packaging:**
+  - The installer embeds the source identity in its private `build-info.json`.
+  - Original project code and documentation are GPL-3.0-or-later; retain
+    `LICENSE` and `NOTICE` in every distribution and installation.
+  - PyPI publishes the public version (e.g., `2.0.0` or `2.1.N.dev0`); retain the
+    full `+gHASH` identity inside package resources. Starting at `2.0` / `2.1`,
+    `web`, `vault`, and `tui` are installed by default while keeping lazy CLI
+    imports and backwards-compatible `[vault]`/`[tui]` extras.
+  - Python-package installations upgrade through `pipx`/`uv`/`pip`, never the
+    GitHub self-updater. Preserve the curl/GitHub update path in parallel.
+- **Channel semantics:**
+  - Development is a release channel, not an installation method.
+  - Select immutable published releases and verify source/tag/version/branch
+    membership. Persist successful explicit selections per verified installation
+    owner; previews never mutate preferences.
+  - Keep updater downloads anonymous, sanitized, and stdlib-only; package
+    upgrades delegated only to verified owners; GitHub auto-update opt-in and
+    package auto-update disabled. Preserve optional TUI/vault extras only when
+    supported by the target. A launcher downgrade never rolls back workspace or
+    session state.
+
+## 3. GitHub Immutable Releases and PyPI Trusted Publishing
+
+- **Pre-freeze checks:**
+  - If CLI behavior changed, update `docs/cli.md` and regenerate committed
+    manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`).
+  - Run required source, package, native, and distro checks on the exact clean
+    candidate. Do not add a merge or evidence commit between validation and
+    tagging.
+  - For Studio-marked candidates (`.github/studio-release-policy`), follow the
+    exact-byte approval procedure in
+    `CONTRIBUTING.md#studio-exact-byte-publication` using
+    `tools/studio_release.py` and the `STUDIO_RELEASE_APPROVAL` Actions
+    variable.
+- **Draft-first immutable upload (mandatory):**
+  - GitHub Immutable Releases are enabled on `groopcd/oc-box` and required by
+    `tools/studio_release.py` and `.github/workflows/publish.yml`.
+  - Always create the GitHub release as a **draft** first.
+  - Upload **all** release assets (`wheel`, `sdist`, `SHA256SUMS`,
+    `validated-identity.json`, and any other attachments) to the draft before
+    publishing.
+  - **Then** publish the draft. Once published, GitHub locks the tag and assets;
+    post-publish asset uploads or tag moves fail.
+- **Trusted Publishing and verification:**
+  - The Trusted Publishing workflow must bind and recheck source and exact
+    artifacts, verify existing release assets by checksum before reuse, and
+    transfer only validated wheel/sdist bytes. Never start a second upload.
+  - After publication, anonymously download the public GitHub and PyPI files and
+    compare SHA-256 digests against the approved assets.
+  - Run `tools/check_package.py DISTDIR --with-vault --with-tui`, verify the
+    isolated installed CLI's full identity and commit/count, and confirm tag,
+    prerelease/final flag, and branch membership.
+  - State provenance boundaries and any unfinished validation limitations
+    honestly in release notes; never publish raw private evidence or credential
+    material.
+
+## References
+
+- `CONTRIBUTING.md#release-gate-and-publication-checklist`
+- `docs/update-channels.md`
+- `docs/release-announcements.md`

@@ -183,8 +183,10 @@ class StudioReadTests(unittest.TestCase):
         self.write.assert_not_called()
 
     def test_owner_lost_unverified_control_and_unsupported_version_refuse(self):
+        bad_owner = replace(self.owner)
+        object.__setattr__(bad_owner, "version", "1.19.5")
         with self.assertRaises(read.ReadError):
-            replace(self.scope, owner=replace(self.owner, version="2.3.2"))
+            replace(self.scope, owner=bad_owner)
         self.live_owner = replace(self.owner, generation="e" * 32)
         self.refused()
         self.live_owner = self.owner

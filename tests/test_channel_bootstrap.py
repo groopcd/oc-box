@@ -304,7 +304,10 @@ class ChannelBootstrapTests(unittest.TestCase):
         result = self.run_bootstrap()
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = json.loads(self.installed.read_text())
-        self.assertEqual(installed["argv"], ["--stable", "--release-version", "1.6.51"])
+        self.assertEqual(
+            installed["argv"],
+            ["--stable", "--release-version", "1.6.51", "--with-vault"],
+        )
         self.assertEqual(installed["commit"], self.stable_commit)
         self.assertEqual(installed["identity"], "stable-published")
         self.assertEqual(installed["head"], "HEAD")
@@ -367,7 +370,14 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = json.loads(self.installed.read_text())
         self.assertEqual(
-            installed["argv"], ["--devel", "--release-version", "1.7.52.dev0"]
+            installed["argv"],
+            [
+                "--devel",
+                "--release-version",
+                "1.7.52.dev0",
+                "--with-vault",
+                "--with-tui",
+            ],
         )
         self.assertEqual(installed["commit"], self.devel_commit)
         self.assertEqual(json.loads(target.read_text())["pass_env"], ["SETTING"])
@@ -488,6 +498,7 @@ class ChannelBootstrapTests(unittest.TestCase):
                 "1.7.53.dev0",
                 "--verified-release-commit",
                 commit,
+                "--with-vault",
             ],
         )
         self.assertEqual(installed["commit"], commit)
@@ -520,7 +531,7 @@ class ChannelBootstrapTests(unittest.TestCase):
         installed = json.loads(self.installed.read_text())
         self.assertEqual(
             installed["argv"],
-            ["--stable", "--release-version", "1.7.52", "--with-tui"],
+            ["--stable", "--release-version", "1.7.52", "--with-vault", "--with-tui"],
         )
         self.assertEqual(installed["commit"], self.devel_commit)
 
@@ -534,7 +545,21 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(self.installed.read_text())["argv"],
-            ["--stable", "--release-version", "1.7.53", "--with-tui"],
+            ["--stable", "--release-version", "1.7.53", "--with-vault", "--with-tui"],
+        )
+
+    def test_explicit_no_vault_and_no_tui_opt_outs(self):
+        self.git("merge", "--quiet", "--ff-only", self.devel_commit)
+        with (self.remote / "src/oc_box/install.py").open("a") as installer:
+            installer.write('OPT_OUTS = ("--no-vault", "--no-tui")\n')
+        self.git("commit", "--quiet", "-am", "Support opt-out flags")
+        self.git("tag", "v2.0.0")
+        self.discovery["latest"] = release("v2.0.0")
+        result = self.run_bootstrap("--stable", "--no-vault", "--no-tui")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(self.installed.read_text())["argv"],
+            ["--stable", "--release-version", "2.0.0", "--no-vault", "--no-tui"],
         )
 
     def test_devel_tui_checks_package_installer_not_root_or_channel(self):

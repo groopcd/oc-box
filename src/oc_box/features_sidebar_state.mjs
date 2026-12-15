@@ -25,7 +25,7 @@ const ALLOWED_STATES = Object.freeze({
   host_clipboard: new Set(["active", "active_strict", "skipped", "off"]),
   host_file_open: new Set(["armed", "active", "skipped", "unavailable", "off"]),
   image_preview: new Set(["active", "next_owner", "off"]),
-  live_history_sync: new Set(["active", "skipped", "off"]),
+  live_history_sync: new Set(["active", "skipped", "standalone", "off"]),
   activity_timeline: new Set(["armed", "active", "unavailable", "owner_only", "off"]),
   inline_timestamps: new Set(["armed", "active", "unavailable", "owner_only", "off"]),
 })
@@ -86,6 +86,13 @@ const STATE_VIEW = Object.freeze({
     icon: "●",
     statusText: "Next launch",
     iconTone: "warning",
+    statusTone: "muted",
+    group: 1,
+  }),
+  standalone: Object.freeze({
+    icon: "●",
+    statusText: "Local only",
+    iconTone: "muted",
     statusTone: "muted",
     group: 1,
   }),

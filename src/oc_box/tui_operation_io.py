@@ -106,6 +106,7 @@ _TEXT_FIELDS = frozenset(
         "project",
         "container_project",
         "distro",
+        "opencode_version",
         "source_origin",
         "source_store",
         "source_session",
@@ -132,9 +133,14 @@ _BOOL_FIELDS = frozenset(
         "restore_host",
         "restore_opencode",
         "host_completion_uncertain",
+        "standalone",
     }
 )
-_HOST_FIELDS = _BOOL_FIELDS | {
+_WORKSPACE_ONLY_FIELDS = frozenset({"standalone", "opencode_version"})
+_OPENCODE_VERSION = re.compile(
+    r"[12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", re.ASCII
+)
+_HOST_FIELDS = (_BOOL_FIELDS - {"standalone"}) | {
     "host_files",
     "host_file_links",
     "host_directories_created",
@@ -175,6 +181,7 @@ def metadata(value):
     if (
         format not in {"workspace", "session", "host"}
         or (format == "session" and _HOST_FIELDS.intersection(value))
+        or (format != "workspace" and _WORKSPACE_ONLY_FIELDS.intersection(value))
         or (format == "host" and value.get("kind") != "host")
         or (
             {"host_failure_category", "host_lock_files_created"}.intersection(value)
@@ -216,6 +223,8 @@ def metadata(value):
             if key in {"workspace_id", "source_workspace_id"} and not re.fullmatch(
                 r"[0-9a-f]{32}", item
             ):
+                _fail()
+            if key == "opencode_version" and _OPENCODE_VERSION.fullmatch(item) is None:
                 _fail()
         elif key in _COUNT_FIELDS:
             if type(item) is not int or not 0 <= item <= 100000:

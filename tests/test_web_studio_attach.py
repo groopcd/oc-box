@@ -1,0 +1,932 @@
+"""Unit tests for direct live Studio attachment, full mode, and honest stopped-only boundaries."""
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from oc_box import (
+    oc_box as box,
+    web_manager_access as access,
+    web_manager_native_pair as pairing,
+    web_manager_operations as operations,
+    web_manager_owner as owners,
+    web_manager_page as page,
+    web_manager_reservations as ports,
+    web_manager_workspace_proposals as workspace_proposals,
+    web_named_protocol,
+    web_studio_attach as attach,
+    web_studio_guest_owner as guest,
+    workspace_service as service,
+)
+from oc_box.web_manager_operations import Operation, State
+from oc_box.web_manager_stock_session import selected_session
+
+
+def _fake_terminal(answers=()):
+    queue = list(answers)
+    written = []
+
+    class FakeTTY:
+        interactive = True
+
+        def check(self):
+            return None
+
+        def discard_typeahead(self):
+            return None
+
+        def write(self, text, *, deadline=None):
+            written.append(text)
+
+        def line(self, *, deadline, cancelled=lambda: False):
+            if queue:
+                return queue.pop(0)
+            return None
+
+    return FakeTTY(), written
+
+
+class AttachedStudioOwnerTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(
+            patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root / "state")})
+        )
+        self.project = root / "project"
+        self.project.mkdir()
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.data.update(ready=True, opencode_version="2.5.1")
+        box.atomic_json(self.path, self.data)
+        self.connection = {
+            "url": "http://127.0.0.1:41234",
+            "password": "P" * 32,
+            "workspace": self.data["id"],
+            "version": "2.5.1",
+            "session": "ses_active_root",
+        }
+        self.cid = "c" * 64
+        self.started_at = "2026-12-13T00:00:00Z"
+
+    def _make_owner(self, *, owning=False, control_socket=None, api_side_effect=None):
+        default_api = lambda _b, _d, _c, method, path, payload=None: (
+            {"pid": 4242, "version": "2.5.1"}
+            if path == "/api/info"
+            else {"id": "ses_active_root"}
+        )
+        with (
+            patch.object(
+                web_named_protocol,
+                "_running_instance",
+                return_value=(self.cid, self.started_at),
+            ),
+            patch.object(service, "api", side_effect=api_side_effect or default_api),
+        ):
+            return attach.AttachedStudioOwner(
+                box,
+                self.path,
+                self.data,
+                self.connection,
+                owning=owning,
+                control_socket=control_socket,
+            )
+
+    def test_owner_pins_identity_and_tracks_control_socket_liveness(self):
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+
+        owner = self._make_owner(owning=False, control_socket=left)
+        self.assertTrue(owners._is_attached(owner))
+        self.assertEqual(owner.identity.workspace_id, self.data["id"])
+        self.assertEqual(owner.identity.container_id, self.cid)
+        self.assertEqual(owner.identity.native_pid, 4242)
+        self.assertEqual(owner.identity.version, "2.5.1")
+        self.assertIs(owner.current(deadline=monotonic() + 5), owner.identity)
+        self.assertTrue(owner.claim_gateway(owner.identity))
+        self.assertFalse(owner.claim_gateway(owner.identity))
+
+        # Closing the peer side of the owner control socket drops liveness immediately.
+        right.close()
+        self.assertFalse(owner._in_original_scope())
+        self.assertIsNone(owner.current(deadline=monotonic() + 5))
+
+    def test_resolve_session_prefers_explicit_then_owner_then_latest_active_root(self):
+        owner = self._make_owner()
+
+        def api_explicit(_b, _d, _c, method, path, payload=None):
+            if path == "/api/session/ses_explicit":
+                return {"data": {"id": "ses_explicit"}}
+            if path == "/api/session/ses_child":
+                return {"data": {"id": "ses_child", "parentID": "ses_explicit"}}
+            if path.startswith("/api/session?"):
+                return {
+                    "data": [
+                        {"id": "ses_archived", "time": {"archived": 1}},
+                        {"id": "ses_fresh_root", "time": {}},
+                    ]
+                }
+            raise box.BoxError("not found")
+
+        with patch.object(service, "api", side_effect=api_explicit):
+            self.assertEqual(owner.resolve_session("ses_explicit"), "ses_explicit")
+            with self.assertRaises(attach.AttachedStudioError):
+                owner.resolve_session("ses_child")
+            # Active connection session missing -> falls back to latest non-archived root.
+            self.assertEqual(owner.resolve_session(None), "ses_fresh_root")
+
+    def test_live_studio_omits_backup_restore_brokers(self):
+        self.assertFalse(hasattr(attach, "AttachedWorkspaceActions"))
+        self.assertFalse(hasattr(attach, "PendingOwnedBackup"))
+
+    def test_dual_reservations_supports_explicit_manager_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        allocation = ports.DualReservations(manager_port=port)
+        try:
+            pair = allocation.take()
+            self.assertIsNotNone(pair)
+            self.assertEqual(pair.manager.address[1], port)
+            self.assertNotEqual(pair.native.address[1], port)
+        finally:
+            allocation.close()
+
+    def test_page_load_emits_auto_panels_reattach_and_live_operations_markers(self):
+        allocation = ports.DualReservations()
+        try:
+            pair = allocation.take()
+            selected = selected_session(pair.native.origin, "ses_live_root", "/project")
+            loaded = page.load(
+                pair,
+                settings=True,
+                selected=selected,
+                chat=True,
+                terminal=True,
+                auto_panels=True,
+                single_lifetime_terminal=False,
+                live_operations=True,
+            )
+            self.assertTrue(loaded.live_terminal)
+            self.assertIn(b'data-auto-panels="true"', loaded.html)
+            self.assertIn(b'data-reattach="true"', loaded.html)
+            self.assertIn(b'data-live-operations="true"', loaded.html)
+            self.assertIn(b"style-src 'self';", loaded.html)
+            self.assertIn(b"/oc-box/studio/web_manager_studio.css", loaded.html)
+            self.assertIn(b"/oc-box/studio/web_studio_transcript.css", loaded.html)
+            self.assertIn(b"/oc-box/studio/web_studio_composer.css", loaded.html)
+            self.assertIsNotNone(loaded.studio_style)
+            self.assertIsNotNone(loaded.chat_transcript_style)
+            self.assertIsNotNone(loaded.chat_composer_style)
+            self.assertIsNotNone(loaded.terminal_assets)
+            self.assertIsNotNone(loaded.settings_panel)
+            self.assertIsNotNone(loaded.chat_composer)
+        finally:
+            allocation.close()
+
+    def test_run_live_studio_real_controlling_pty_enter_and_eof(self):
+        import fcntl
+        import os
+        import pty
+        import select
+        import subprocess
+        import sys
+        import termios
+        from pathlib import Path
+
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        child_script = f"""
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from time import monotonic
+
+sys.path.insert(0, {repo_src!r})
+import oc_box.web_studio_attach as attach
+import oc_box.web_manager_owner as owners
+
+class FakeCoordinator:
+    def start(self):
+        return True
+    def _live(self):
+        return True
+
+class FakeState:
+    def __init__(self):
+        self.coordinator = FakeCoordinator()
+        self._expires = monotonic() + 30
+        self._reads = SimpleNamespace(
+            expect_attached_review=lambda: True,
+            finish_attached_review=lambda _g: True,
+        )
+    def take_invitation(self):
+        return b"1234567890abcdef"
+    def _review_ready(self):
+        return False
+    def _chat_ready(self):
+        return False
+    def close(self):
+        pass
+
+class FakeTransport:
+    def __init__(self, owner, alloc, pair):
+        pass
+    def bind(self, **kwargs):
+        return FakeState()
+
+class FakeAttached:
+    def __init__(self, *args, **kwargs):
+        self.data = {{"id": "w1", "project": "/tmp/demo"}}
+        self.owning = False
+    def resolve_session(self, requested):
+        return "ses_pty_test"
+    def close(self):
+        pass
+
+with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
+     patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
+     patch.object(owners, "_foreground", return_value=True):
+    code, handoff = attach.run_live_studio(
+        SimpleNamespace(), Path("/tmp/w1"), {{"id": "w1"}}, {{"url": "http://127.0.0.1:1"}},
+        owning=False, no_open=True,
+    )
+    assert code == 0 and handoff is None, (code, handoff)
+"""
+        for label, send_bytes in (("enter", b"\n"), ("eof", b"\x04")):
+            with self.subTest(disconnect=label):
+                master, slave = pty.openpty()
+
+                def preexec():
+                    os.setsid()
+                    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+                env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", child_script],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    env=env,
+                    preexec_fn=preexec,
+                    close_fds=True,
+                )
+                os.close(slave)
+                output = bytearray()
+                sent = False
+                try:
+                    deadline = monotonic() + 15
+                    while monotonic() < deadline:
+                        r, _, _ = select.select([master], [], [], 0.1)
+                        if r:
+                            try:
+                                chunk = os.read(master, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                            if (
+                                not sent
+                                and b"Press Enter or Ctrl-C to disconnect." in output
+                            ):
+                                os.write(master, send_bytes)
+                                sent = True
+                        if proc.poll() is not None:
+                            break
+                    rc = proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    os.close(master)
+                text = output.decode("utf-8", errors="replace")
+                self.assertEqual(rc, 0, text)
+                self.assertTrue(sent, text)
+                self.assertIn(
+                    "oc-box Studio (attached, workspace w1, session ses_pty_test):",
+                    text,
+                )
+                self.assertIn("/studio#", text)
+                self.assertNotIn("Traceback", text)
+
+    def test_stdlib_terminal_fallback_works_without_pyte(self):
+        from oc_box import tui_terminal, web_manager_terminal_view as tv
+
+        emu = tv._StdlibTerminalEmulator(20, 4)
+        emu.feed(b"\x1b[32mhello\x1b[0m \x1b[1mworld\x1b[0m\r\nline2\x1b[K")
+        row0 = "".join(emu.screen.buffer[0][c].data for c in range(11))
+        row1 = "".join(emu.screen.buffer[1][c].data for c in range(5))
+        self.assertEqual(row0, "hello world")
+        self.assertEqual(row1, "line2")
+        emu.feed(b"\x1b[?1049hALT")
+        self.assertIs(emu.screen, emu.alternate)
+        self.assertEqual("".join(emu.screen.buffer[0][c].data for c in range(3)), "ALT")
+        emu.feed(b"\x1b[?1049l")
+        self.assertIs(emu.screen, emu.main)
+        emu.resize(30, 6)
+        self.assertEqual((emu.screen.columns, emu.screen.lines), (30, 6))
+        self.assertEqual(
+            "".join(emu.screen.buffer[0][c].data for c in range(11)), "hello world"
+        )
+
+        with patch.object(tui_terminal, "TerminalEmulator", None):
+            from oc_box import tui_backend, web_manager_terminal as wmt
+
+            worker = wmt.ManagerTerminal(
+                "a" * 32,
+                "ses_fallback",
+                approved=True,
+                current=lambda: True,
+                attach=lambda *a, **kw: tui_backend.TerminalHandle(
+                    ["true"], {}, lambda: None, "ses_fallback", existing_only=True
+                ),
+            )
+            with self.assertRaises(tv.TerminalViewError):
+                tv.ManagerTerminalView(worker, columns=20, rows=4)
+            view = tv.ManagerTerminalView(
+                worker, columns=20, rows=4, allow_stdlib_fallback=True
+            )
+            self.assertIsInstance(view._emulator, tv._StdlibTerminalEmulator)
+            view.close()
+            worker.detach()
+
+    def test_terminal_upgrade_accepts_brave_privacy_and_client_hint_headers(self):
+        import base64
+        from oc_box import web_manager_terminal_browser as tb
+
+        host = f"manager.{'a' * 32}.localhost:41234".encode("ascii")
+        origin = b"http://" + host
+        proof_word = b".".join(
+            base64.urlsafe_b64encode(value).rstrip(b"=")
+            for value in (b"n" * 32, b"p" * 32)
+        )
+        head = b"\r\n".join(
+            (
+                b"GET " + tb.PATH + b" HTTP/1.1",
+                b"Host: " + host,
+                b"Origin: " + origin,
+                b"Connection: Upgrade",
+                b"Upgrade: websocket",
+                b"Sec-WebSocket-Version: 13",
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                b"Sec-WebSocket-Protocol: "
+                + tb.PROTOCOL
+                + b", oc-box.proof."
+                + proof_word,
+                b"Sec-GPC: 1",
+                b"DNT: 1",
+                b"Priority: u=1, i",
+                b'Sec-CH-UA: "Brave";v="137", "Chromium";v="137"',
+                b"Sec-CH-UA-Mobile: ?0",
+                b'Sec-CH-UA-Platform: "Linux"',
+            )
+        )
+        upgrade = tb.parse_upgrade(head, authority=host, origin=origin)
+        self.assertEqual(upgrade.origin, origin.decode("ascii"))
+        with self.assertRaises(tb.TerminalBrowserError):
+            tb.parse_upgrade(
+                head + b"\r\nCookie: foo=bar", authority=host, origin=origin
+            )
+
+    def test_live_session_rail_groups_tui_tabs_history_and_archived(self):
+        fake = object.__new__(attach.AttachedStudioOwner)
+        fake._connection = {"workspace": "a" * 32}
+        fake.owner = SimpleNamespace(
+            box=SimpleNamespace(container_project=lambda d: "/proj/demo")
+        )
+        fake.data = {"id": "a" * 32, "container": "c1", "project": "/proj/demo"}
+        fake._open_tui_tabs = lambda: (
+            ["ses_tab1", "ses_tab2", "ses_tab3"],
+            "valid",
+            "ses_tab1",
+        )
+        rows = [
+            {
+                "id": "ses_tab1",
+                "title": "web studio",
+                "time": {"created": 1, "updated": 3},
+            },
+            {
+                "id": "ses_tab2",
+                "title": "! history read ahead",
+                "time": {"created": 1, "updated": 2},
+            },
+            {"id": "ses_hist", "title": "Older", "time": {"created": 1, "updated": 1}},
+            {
+                "id": "ses_arch",
+                "title": "Archived one",
+                "time": {"created": 1, "updated": 1, "archived": 99},
+            },
+        ]
+
+        def fake_api(method, path, value=None):
+            if path.startswith("/api/session?"):
+                return {"data": rows}
+            if path == "/api/session/ses_tab3":
+                return {
+                    "data": {
+                        "id": "ses_tab3",
+                        "title": "Agents.md",
+                        "time": {"created": 1, "updated": 4},
+                    }
+                }
+            return {}
+
+        fake.api_request = fake_api
+        rail = fake.live_session_rail(active_session="ses_tab1")
+        self.assertEqual(rail["workspace"], "demo")
+        self.assertEqual(rail["tuiStatus"], "valid")
+        self.assertEqual(
+            [t["id"] for t in rail["tuiTabs"]], ["ses_tab1", "ses_tab2", "ses_tab3"]
+        )
+        self.assertEqual(rail["tuiTabs"][2]["title"], "Agents.md")
+        self.assertEqual(
+            [h["id"] for h in rail["history"]], ["ses_tab1", "ses_tab2", "ses_hist"]
+        )
+        self.assertEqual([a["id"] for a in rail["archived"]], ["ses_arch"])
+
+    def test_live_status_and_settings_read_write_contracts(self):
+        with tempfile.TemporaryDirectory(prefix="studio-live-settings-") as td:
+            root = Path(td)
+            state = root / "state"
+            proj = root / "demo"
+            state.mkdir(mode=0o700)
+            proj.mkdir(mode=0o700)
+            with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(state)}):
+                ws_path, ws_data = box.create_workspace(proj, "tumbleweed")
+                ws_data["opencode_version"] = "2.5.1"
+                box.atomic_json(ws_path, ws_data)
+                fake = object.__new__(attach.AttachedStudioOwner)
+                fake._host_sampler = None
+                fake._engine_env = {}
+                fake._identity = SimpleNamespace(container_id="b" * 64)
+                fake._connection = {"workspace": ws_data["id"]}
+                fake.data = ws_data
+                fake.owner = SimpleNamespace(box=box, path=ws_path)
+
+                def fake_podman(*args, **kwargs):
+                    if args[:2] == ("container", "inspect"):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(
+                                [
+                                    {
+                                        "Id": "b" * 64,
+                                        "Config": {
+                                            "Labels": {
+                                                "io.oc-box.workspace": ws_data["id"]
+                                            }
+                                        },
+                                        "State": {
+                                            "Status": "running",
+                                            "Running": True,
+                                            "StartedAt": "2026-12-13T20:00:00Z",
+                                            "OOMKilled": False,
+                                            "ExitCode": 0,
+                                        },
+                                        "RestartCount": 0,
+                                        "HostConfig": {
+                                            "NanoCpus": 4_000_000_000,
+                                            "Memory": 8 * 1024**3,
+                                            "PidsLimit": 4096,
+                                        },
+                                        "Mounts": [],
+                                    }
+                                ]
+                            ),
+                            stderr="",
+                        )
+                    if args[:1] == ("stats",):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps(
+                                {
+                                    "ContainerID": "b" * 64,
+                                    "CPU": 42.5,
+                                    "MemUsage": 2 * 1024**3,
+                                    "MemLimit": 8 * 1024**3,
+                                    "MemPerc": 25.0,
+                                    "PIDs": 77,
+                                    "BlockInput": 1234567,
+                                    "BlockOutput": 7654321,
+                                }
+                            )
+                            + "\n",
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+                with patch.object(box, "podman", side_effect=fake_podman):
+                    snap = fake.live_status_snapshot()
+                self.assertIn("host", snap)
+                self.assertIn("workspace", snap)
+                self.assertEqual(snap["workspace"]["name"], "demo")
+                self.assertEqual(snap["workspace"]["metrics"]["cpu_percent"], 42.5)
+                self.assertEqual(
+                    snap["workspace"]["metrics"]["memory_bytes"], 2 * 1024**3
+                )
+                self.assertEqual(snap["workspace"]["metrics"]["pids"], 77)
+                self.assertEqual(
+                    snap["workspace"]["effective_limits"]["cpu_cores"], 4.0
+                )
+                self.assertEqual(
+                    snap["workspace"]["effective_limits"]["memory_bytes"], 8 * 1024**3
+                )
+                self.assertEqual(snap["workspace"]["effective_limits"]["pids"], 4096)
+
+                settings = fake.live_settings_read()
+                self.assertIn("preferences", settings)
+                self.assertEqual(settings["preferences"]["host_drop"], True)
+                self.assertEqual(settings["preferences"]["activity_timeline"], False)
+
+                saved = fake.live_settings_write(
+                    {
+                        "section": "preferences",
+                        "values": {
+                            "host_drop": False,
+                            "activity_timeline": True,
+                            "inline_timestamps": True,
+                            "startup_logo": "ascii",
+                        },
+                    }
+                )
+                self.assertTrue(saved["ok"], saved)
+                self.assertFalse(saved["settings"]["preferences"]["host_drop"])
+                self.assertTrue(saved["settings"]["preferences"]["activity_timeline"])
+                self.assertTrue(saved["settings"]["preferences"]["inline_timestamps"])
+                self.assertEqual(
+                    saved["settings"]["preferences"]["startup_logo"], "ascii"
+                )
+
+                def fake_sb_api(method, path, value=None):
+                    if path == "/api/session/active":
+                        return {
+                            "data": {
+                                "ses_sb1": {"type": "running"},
+                                "ses_sb_child": {"type": "running"},
+                            }
+                        }
+                    if path == "/api/session/ses_sb1":
+                        return {
+                            "data": {
+                                "id": "ses_sb1",
+                                "title": "Sidebar test",
+                                "cost": 0.1234,
+                                "tokens": {
+                                    "input": 1200,
+                                    "output": 450,
+                                    "reasoning": 100,
+                                    "cache": {"read": 300, "write": 50},
+                                },
+                            }
+                        }
+                    if path == "/api/session/ses_sb1/diff":
+                        return {
+                            "data": [
+                                {"file": "src/app.py", "additions": 14, "deletions": 2}
+                            ]
+                        }
+                    if path == "/api/experimental/session/ses_sb1/context/usage":
+                        return {
+                            "data": {
+                                "estimatedTotal": 42000,
+                                "window": {"measured": 42000, "limit": 200000},
+                            }
+                        }
+                    if path == "/api/experimental/job?sessionID=ses_sb1":
+                        return {
+                            "data": [
+                                {
+                                    "id": "job_1",
+                                    "kind": "subagent",
+                                    "sessionID": "ses_sb1",
+                                    "childSessionID": "ses_sb_child",
+                                    "title": "Explorer",
+                                    "status": "running",
+                                }
+                            ]
+                        }
+                    if path == "/api/session/ses_sb1/context":
+                        return {
+                            "data": [
+                                {
+                                    "type": "assistant",
+                                    "model": {
+                                        "providerID": "copilot",
+                                        "modelID": "gemini-4",
+                                    },
+                                    "content": [
+                                        {
+                                            "type": "tool",
+                                            "name": "todowrite",
+                                            "state": {
+                                                "status": "completed",
+                                                "input": {
+                                                    "todos": [
+                                                        {
+                                                            "content": "Step one",
+                                                            "status": "completed",
+                                                        },
+                                                        {
+                                                            "content": "Step two",
+                                                            "status": "in_progress",
+                                                        },
+                                                    ]
+                                                },
+                                            },
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    if path.startswith("/api/mcp"):
+                        return {
+                            "data": [
+                                {"name": "exa", "status": {"status": "connected"}},
+                                {
+                                    "name": "duckduckgo",
+                                    "status": {"status": "connected"},
+                                },
+                                {
+                                    "name": "brave-search",
+                                    "status": {"status": "connected"},
+                                },
+                                {
+                                    "name": "disabled-one",
+                                    "status": {"status": "disabled"},
+                                },
+                            ]
+                        }
+                    if path.startswith("/api/plugin"):
+                        return {
+                            "data": [
+                                {"id": "oc-box.ui-state", "state": {"status": "active"}}
+                            ]
+                        }
+                    return {}
+
+                fake.api_request = fake_sb_api
+                sb = fake.live_session_sidebar("ses_sb1")
+                self.assertTrue(sb["running"])
+                self.assertEqual(sb["model"], "copilot/gemini-4")
+                self.assertEqual(sb["context"]["used"], 42000)
+                self.assertEqual(sb["context"]["limit"], 200000)
+                self.assertEqual(sb["context"]["percent"], 21.0)
+                self.assertEqual(len(sb["todos"]), 2)
+                self.assertEqual(sb["diff"][0]["file"], "src/app.py")
+                self.assertEqual(sb["jobs"][0]["id"], "job_1")
+                self.assertTrue(sb["jobs"][0]["running"])
+                self.assertEqual(
+                    [(m["name"], m["status"]) for m in sb["mcp"][:3]],
+                    [
+                        ("brave-search", "connected"),
+                        ("duckduckgo", "connected"),
+                        ("exa", "connected"),
+                    ],
+                )
+                self.assertEqual(sb["plugins"][0]["id"], "oc-box.ui-state")
+                self.assertTrue(len(sb["features"]) >= 5)
+
+                # Live attachment send validates MIME, base64, and posts inline files
+                import base64
+
+                posted = []
+
+                def fake_send_api(method, path, body=None):
+                    if method == "GET" and path == "/api/session/ses_sb1":
+                        return {
+                            "data": {
+                                "id": "ses_sb1",
+                                "time": {"created": 1, "updated": 2},
+                            }
+                        }
+                    if method == "POST" and path == "/api/session/ses_sb1/prompt":
+                        posted.append(body)
+                        return {
+                            "data": {
+                                "id": "msg_att1",
+                                "sessionID": "ses_sb1",
+                                "type": "user",
+                                "delivery": "queue",
+                            }
+                        }
+                    return {}
+
+                fake.api_request = fake_send_api
+                png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode("ascii")
+                ok = fake.live_send_with_files(
+                    "ses_sb1",
+                    {
+                        "text": "check image",
+                        "files": [
+                            {
+                                "name": "../shot.png",
+                                "mime": "image/png",
+                                "data": png_b64,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(ok["status"], "queued")
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(posted[0]["files"][0]["name"], "shot.png")
+                self.assertTrue(
+                    posted[0]["files"][0]["uri"].startswith("data:image/png;base64,")
+                )
+                bad_mime = fake.live_send_with_files(
+                    "ses_sb1",
+                    {
+                        "text": "bad",
+                        "files": [
+                            {
+                                "name": "a.bin",
+                                "mime": "application/octet-stream",
+                                "data": png_b64,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(bad_mime["status"], "refused")
+
+    def test_api_post_stdin_delivers_large_payload_without_argv_e2big_or_leaks(self):
+        import base64
+        import http.server
+        import socket
+        import sys
+        import threading
+
+        from oc_box import workspace_service as ws
+
+        received = []
+
+        class EchoPrompt(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                received.append((self.path, self.headers.get("Authorization"), body))
+                reply = json.dumps(
+                    {
+                        "data": {
+                            "id": "msg_large1",
+                            "sessionID": "ses_large1",
+                            "type": "user",
+                            "delivery": "queue",
+                            "payload": body,
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), EchoPrompt)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            seen_argv = []
+
+            def local_exec(_data, args):
+                seen_argv.append(list(args))
+                return box.ContainerCommand(
+                    [sys.executable, *args[1:]], {"PATH": "/usr/bin:/bin"}
+                )
+
+            # 220 KiB raw -> ~293 KiB base64 JSON (>2x Linux 128 KiB MAX_ARG_STRLEN)
+            big_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"Z" * 225_000).decode(
+                "ascii"
+            )
+            payload = {
+                "text": "large screenshot test",
+                "files": [
+                    {
+                        "uri": "data:image/png;base64," + big_b64,
+                        "name": "image.png",
+                        "source": {"type": "inline"},
+                    }
+                ],
+                "delivery": "queue",
+                "resume": True,
+            }
+            conn = {"url": f"http://127.0.0.1:{port}", "password": "secret-pw-value"}
+            with patch.object(box, "exec_command", side_effect=local_exec):
+                res = ws.api_post_stdin(
+                    box,
+                    {"id": "a" * 32, "container": "c"},
+                    conn,
+                    "/api/session/ses_large1/prompt",
+                    payload,
+                )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["dispatched"], res)
+            self.assertEqual(res["data"]["id"], "msg_large1")
+            self.assertEqual(res["data"]["sessionID"], "ses_large1")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][0], "/api/session/ses_large1/prompt")
+            self.assertEqual(
+                len(received[0][2]["files"][0]["uri"]),
+                len("data:image/png;base64,") + len(big_b64),
+            )
+            flat_argv = " ".join(seen_argv[0])
+            self.assertNotIn("secret-pw-value", flat_argv)
+            self.assertNotIn("large screenshot test", flat_argv)
+            self.assertNotIn(big_b64[:64], flat_argv)
+
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                dead_port = s.getsockname()[1]
+            with patch.object(box, "exec_command", side_effect=local_exec):
+                dead = ws.api_post_stdin(
+                    box,
+                    {"id": "a" * 32, "container": "c"},
+                    {
+                        "url": f"http://127.0.0.1:{dead_port}",
+                        "password": "secret-pw-value",
+                    },
+                    "/api/session/ses_large1/prompt",
+                    payload,
+                )
+            self.assertFalse(dead["ok"])
+            self.assertFalse(dead["dispatched"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_live_sidebar_ignores_stale_subagent_and_live_reads_survive_expired_nonce(
+        self,
+    ):
+        from time import monotonic
+        from oc_box import web_manager_document_reads as doc_reads
+
+        # 1. Stale/cancelled subagent row in /api/experimental/job must not show as running
+        fake = object.__new__(attach.AttachedStudioOwner)
+        fake.data = {"id": "a" * 32, "distro": "tumbleweed", "project": "/tmp"}
+        fake.owner = type("O", (), {"path": Path("/tmp"), "box": box})()
+
+        def fake_api(method, path, body=None):
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/experimental/job"):
+                return {
+                    "data": [
+                        {
+                            "id": "job_old_sub",
+                            "kind": "subagent",
+                            "sessionID": "ses_s1",
+                            "childSessionID": "ses_dead_child",
+                            "title": "Old cancelled review",
+                            "status": "running",
+                        },
+                        {
+                            "id": "job_foreign",
+                            "kind": "shell",
+                            "sessionID": "ses_other",
+                            "title": "Other tab job",
+                            "status": "running",
+                        },
+                    ]
+                }
+            return {"data": []}
+
+        fake.api_request = fake_api
+        sb = fake.live_session_sidebar("ses_s1")
+        self.assertEqual(len(sb["jobs"]), 1)
+        self.assertFalse(sb["jobs"][0]["running"])
+        self.assertEqual(sb["jobs"][0]["status"], "settled")
+
+        # 2. Live attached DocumentReads clears an expired pending nonce instead of closing grant
+        reads_obj = object.__new__(doc_reads._DocumentReads)
+        reads_obj._owner = fake
+        reads_obj._coordinator = type("C", (), {"_live": lambda self: True})()
+        reads_obj._grant = doc_reads.ReadGrant(None, frozenset(), monotonic() + 3600)
+        reads_obj._pending = doc_reads._PendingRead(
+            b"x" * 32, None, monotonic() - 10, None
+        )
+        reads_obj._closed = type("E", (), {"set": lambda self: None})()
+        closed_called = []
+        reads_obj._close_locked = lambda: closed_called.append(True)
+        self.assertTrue(reads_obj._live())
+        self.assertIsNone(reads_obj._pending)
+        self.assertEqual(closed_called, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

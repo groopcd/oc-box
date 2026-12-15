@@ -17,6 +17,7 @@ process racing host-state rename/unlink operations.
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -68,11 +69,27 @@ INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 UNSAFE_STORAGE = "Workspace preference storage is unsafe or unavailable."
 BUSY = "Workspace preferences are busy; retry the command."
 SAVE_UNVERIFIED = "Workspace preference saving could not be verified; read preferences before retrying."
+STALE_REVIEW = "Workspace preferences or their target changed; review them again."
 HOST_ONLY = "Run 'oc-box preferences' on the host, not inside a development container."
+
+BOOLEAN_FIELDS = (
+    "host_drop",
+    "host_clipboard",
+    "host_clipboard_symlinks",
+    "host_file_open",
+    "image_preview",
+)
 
 
 class PreferenceError(ValueError):
     """Fixed explanations only; never include private state or native errors."""
+
+
+class ReviewedSaveUnverified(PreferenceError):
+    """Publication was attempted or temporary-file cleanup was unconfirmed."""
+
+    def __init__(self):
+        super().__init__(SAVE_UNVERIFIED)
 
 
 class _SnapshotReplaced(PreferenceError):
@@ -159,10 +176,18 @@ def _file_info(info, *, private, maximum, allow_retired=False):
 
 def _open_directory(path):
     """Pin each absolute component without following a symlink."""
-    fd = os.open("/", _DIRECTORY_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIRECTORY_FLAGS)
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+        for index, component in enumerate(parts, 1):
+            flags = _DIRECTORY_FLAGS if index == len(parts) else ancestor
+            child = os.open(component, flags, dir_fd=fd)
             _close(fd)
             fd = child
         _directory_info(os.fstat(fd))
@@ -189,7 +214,7 @@ class _Directory:
             _close(current)
 
     def registration(self):
-        raw, _ = _read_file(
+        raw, info = _read_file(
             self, "workspace.json", private=False, maximum=MAX_REGISTRY_BYTES
         )
         if raw is None:
@@ -197,6 +222,7 @@ class _Directory:
         value = _decode(raw)
         if not isinstance(value, dict) or value.get("id") != self.workspace_id:
             raise PreferenceError(INVALID_WORKSPACE)
+        return raw, info
 
 
 @contextmanager
@@ -367,7 +393,7 @@ def _bounded_tree(value):
 def _preferences(directory):
     raw, info = _read_file(directory, FILE_NAME, private=True, maximum=MAX_BYTES)
     if raw is None:
-        return {"host_drop": DEFAULT_HOST_DROP}, None
+        return {"host_drop": DEFAULT_HOST_DROP}, None, None
     value = _decode(raw)
     addons = value.get("addons", {}) if isinstance(value, dict) else None
     if (
@@ -384,10 +410,7 @@ def _preferences(directory):
         or any(
             name in value and type(value[name]) is not bool
             for name in (
-                "host_clipboard",
-                "host_clipboard_symlinks",
-                "host_file_open",
-                "image_preview",
+                *BOOLEAN_FIELDS,
                 "live_history_sync",
                 "live_history_sync_sidebar",
                 "features_sidebar",
@@ -396,7 +419,7 @@ def _preferences(directory):
     ):
         raise PreferenceError(INVALID_DATA)
     _bounded_tree(value)
-    return value, info
+    return value, info, raw
 
 
 def read(workspace_path, workspace_id):
@@ -406,7 +429,7 @@ def read(workspace_path, workspace_id):
     future fields. No file, lock, directory or runtime operation is created.
     """
     with _directory(workspace_path, workspace_id) as directory:
-        value, _ = _preferences(directory)
+        value, _, _ = _preferences(directory)
         directory.check()
         return value
 
@@ -582,11 +605,13 @@ def _write(
     name=FILE_NAME,
     lock_name=LOCK_NAME,
     durable=True,
+    before_replace=None,
 ):
     raw = _encode(value)
     temporary = "." + name.removesuffix(".json") + "-" + secrets.token_hex(16) + ".tmp"
     fd = None
     identity = None
+    replacing = False
     try:
         fd = os.open(
             temporary,
@@ -608,13 +633,19 @@ def _write(
         _file_info(info, private=True, maximum=MAX_BYTES)
         if info.st_size != len(raw):
             raise PreferenceError(SAVE_UNVERIFIED)
-        directory.check()
-        directory.registration()
+        if before_replace is None:
+            directory.check()
+            directory.registration()
+        else:
+            # The reviewed path checks the same pinned directory and exact
+            # registration, after its final host authority probe.
+            before_replace()
         _check_lock(directory, lock_fd, lock_name)
         _unchanged(directory, previous, name)
         entry = os.stat(temporary, dir_fd=directory.fd, follow_symlinks=False)
         if _stamp(entry) != _stamp(info):
             raise PreferenceError(UNSAFE_STORAGE)
+        replacing = True
         os.replace(temporary, name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
         if durable:
             os.fsync(directory.fd)
@@ -623,19 +654,161 @@ def _write(
         _file_info(saved, private=True, maximum=MAX_BYTES)
         if _stamp(saved) != _stamp(os.fstat(fd)):
             raise PreferenceError(SAVE_UNVERIFIED)
+        return _stamp(saved)
     except OSError:
+        if before_replace is not None:
+            if replacing:
+                raise ReviewedSaveUnverified() from None
+            raise PreferenceError(UNSAFE_STORAGE) from None
         raise PreferenceError(SAVE_UNVERIFIED) from None
+    except PreferenceError:
+        if before_replace is not None and replacing:
+            raise ReviewedSaveUnverified() from None
+        raise
     finally:
         _close(fd)
         if identity is not None:
             try:
                 directory.check()
-                current = os.stat(temporary, dir_fd=directory.fd, follow_symlinks=False)
-                _file_info(current, private=True, maximum=MAX_BYTES)
-                if _identity(current) == identity:
-                    os.unlink(temporary, dir_fd=directory.fd)
+                try:
+                    current = os.stat(
+                        temporary, dir_fd=directory.fd, follow_symlinks=False
+                    )
+                except FileNotFoundError:
+                    current = None
+                if current is not None:
+                    _file_info(current, private=True, maximum=MAX_BYTES)
+                    if _identity(current) == identity:
+                        os.unlink(temporary, dir_fd=directory.fd)
+                    elif before_replace is not None:
+                        raise PreferenceError(UNSAFE_STORAGE)
             except (OSError, PreferenceError):
-                pass
+                if before_replace is not None:
+                    raise ReviewedSaveUnverified() from None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class BooleanSnapshot:
+    """Host-local review material; do not serialize revisions or paths."""
+
+    workspace_path: Path
+    workspace_id: str
+    directory_identity: tuple[int, int]
+    registration_identity: tuple[int, ...]
+    registration_fingerprint: str
+    preference_revision: tuple | None
+    saved: tuple[tuple[str, bool | None], ...]
+
+
+def boolean_changes(changes):
+    """Canonicalize only a nonempty patch of existing boolean preferences."""
+    if (
+        type(changes) is not dict
+        or not 1 <= len(changes) <= len(BOOLEAN_FIELDS)
+        or any(
+            type(name) is not str
+            or name not in BOOLEAN_FIELDS
+            or type(value) is not bool
+            for name, value in changes.items()
+        )
+    ):
+        raise PreferenceError(INVALID_DATA)
+    return tuple((name, changes[name]) for name in BOOLEAN_FIELDS if name in changes)
+
+
+def _registration_revision(directory):
+    raw, info = directory.registration()
+    return (
+        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+        hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def _preference_revision(info, raw):
+    return None if info is None else (_stamp(info), hashlib.sha256(raw).digest())
+
+
+def read_boolean_snapshot(workspace_path, workspace_id):
+    """Read finite saved choices (None means inherited) and exact revisions."""
+    with _directory(workspace_path, workspace_id) as directory:
+        identity, fingerprint = _registration_revision(directory)
+        value, info, raw = _preferences(directory)
+        directory.check()
+        return BooleanSnapshot(
+            directory.path / "workspace.json",
+            workspace_id,
+            directory.identity,
+            identity,
+            fingerprint,
+            _preference_revision(info, raw),
+            tuple(
+                (name, value.get(name) if info is not None else None)
+                for name in BOOLEAN_FIELDS
+            ),
+        )
+
+
+def save_reviewed_booleans(reviewed, changes, *, authorize):
+    """Compare exact state under the ordinary preference lock, publish and reread.
+
+    Only the finite boolean patch is admitted. ``authorize`` is a trusted,
+    bounded, read-only host recheck just before publication, not a confirmation
+    prompt. The lock serializes cooperating preference writers, not lifecycle
+    registry updates or grant revocation. A final positive check admits this
+    publication; a later revoke cannot undo it. Registry/namespace changes
+    cannot be made atomic with the separate preference name; detect observed
+    target changes near publication and turn post-publication drift into an
+    unverified result rather than guessing or rolling back.
+    """
+    updates = dict(boolean_changes(changes))
+    if type(reviewed) is not BooleanSnapshot or not callable(authorize):
+        raise PreferenceError(INVALID_DATA)
+
+    def require_target(directory):
+        directory.check()
+        if directory.identity != reviewed.directory_identity or _registration_revision(
+            directory
+        ) != (reviewed.registration_identity, reviewed.registration_fingerprint):
+            raise PreferenceError(STALE_REVIEW)
+
+    def read_expected(directory):
+        require_target(directory)
+        value, info, raw = _preferences(directory)
+        if _preference_revision(info, raw) != reviewed.preference_revision:
+            raise PreferenceError(STALE_REVIEW)
+        return value, info
+
+    with _directory(reviewed.workspace_path, reviewed.workspace_id) as directory:
+        # Refuse known stale or invalid storage before creating even the lock.
+        initial, _ = read_expected(directory)
+        _encode(
+            {**initial, "version": 1, "workspace": reviewed.workspace_id, **updates}
+        )
+        with _locked(directory) as lock_fd:
+            current, previous = read_expected(directory)
+            value = {
+                **current,
+                "version": 1,
+                "workspace": reviewed.workspace_id,
+                **updates,
+            }
+            expected = _encode(value)
+
+            def admit():
+                if authorize() is not True:
+                    raise PreferenceError(STALE_REVIEW)
+                require_target(directory)
+
+            saved = _write(directory, lock_fd, value, previous, before_replace=admit)
+            try:
+                _, info, raw = _preferences(directory)
+                require_target(directory)
+                _check_lock(directory, lock_fd)
+                _unchanged(directory, info)
+                if info is None or _stamp(info) != saved or raw != expected:
+                    raise ReviewedSaveUnverified()
+            except (OSError, PreferenceError):
+                raise ReviewedSaveUnverified() from None
 
 
 def set_host_drop(workspace_path, workspace_id, enabled):
@@ -705,11 +878,11 @@ def set_preferences(
 
     with _directory(workspace_path, workspace_id) as directory:
         # Refuse pre-existing unsafe/corrupt state before creating even the lock.
-        initial, _ = _preferences(directory)
+        initial, _, _ = _preferences(directory)
         _encode(apply(initial))
         with _locked(directory) as lock_fd:
             directory.registration()
-            current, previous = _preferences(directory)
+            current, previous, _ = _preferences(directory)
             value = apply(current)
             _write(directory, lock_fd, value, previous)
             return value

@@ -5,6 +5,7 @@ from enum import Enum
 import errno
 import os
 import socket
+import ssl
 import stat
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
@@ -66,6 +67,27 @@ class WorkerActivity:
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _TerminalActivity(WorkerActivity):
+    call: object
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _NativeTerminalExit:
+    """Verified native exit zero on this exact, locally reaped minted attempt."""
+
+    attempt: object
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _PendingTerminal:
+    """Local worker closure can expose this record, never resolve it."""
+
+    call: object
+    attempt: object
+    native_exit: _NativeTerminalExit | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _Notification:
     wake: object
 
@@ -97,7 +119,7 @@ class AcceptedWorkers:
     verified listener. This is not listener/owner or peer-origin proof.
     """
 
-    def __init__(self, *, capacity=32, activities_per_worker=8):
+    def __init__(self, *, capacity=64, activities_per_worker=8):
         if (
             type(capacity) is not int
             or not 1 <= capacity <= 128
@@ -112,6 +134,8 @@ class AcceptedWorkers:
         self._notifications: set[_Notification] = set()
         self._closed = False
         self._failed = False
+        self._terminal_activity = None
+        self._pending_terminal = None
 
     def dispatch(self, stream, run):
         """Register the original connected stream and worker, then start once.
@@ -119,7 +143,7 @@ class AcceptedWorkers:
         The callback runs as ``run(AcceptedWorker)``. Do not close, detach,
         duplicate, transfer, or retain the borrowed stream beyond the worker.
         """
-        if type(stream) is not socket.socket or not callable(run):
+        if type(stream) not in (socket.socket, ssl.SSLSocket) or not callable(run):
             return False
         try:
             stamp = _stamp(stream)
@@ -220,6 +244,16 @@ class AcceptedWorkers:
             return row
         return None
 
+    def retains(self, stream):
+        """Check exact registry ownership after an exceptional dispatch."""
+        with self._lock:
+            return any(use.stream is stream for use in self._workers)
+
+    @property
+    def failed(self):
+        with self._lock:
+            return self._failed
+
     def current(self, use):
         """Validate the worker's exact stream and fence before dispatch or I/O."""
         pending = []
@@ -267,6 +301,15 @@ class AcceptedWorkers:
         It must honor cancellation before and during startup, even if called
         after the work has retired. Check the fence again before launch.
         """
+        return self._admit(use, WorkerActivity(), wake=wake)
+
+    def _admit_terminal(self, use, *, call, wake):
+        """One private reservation on the dedicated single-lifetime stream."""
+        if call is None:
+            raise WorkerDrainError()
+        return self._admit(use, _TerminalActivity(call), wake=wake)
+
+    def _admit(self, use, activity, *, wake):
         if not callable(wake):
             raise WorkerDrainError()
         pending = []
@@ -281,7 +324,14 @@ class AcceptedWorkers:
                     return None
                 if len(row.activities) >= self._activity_limit:
                     return None
-                activity = WorkerActivity()
+                if type(activity) is _TerminalActivity:
+                    if (
+                        self._terminal_activity is not None
+                        or row.activities
+                        or row.retirement is not None
+                    ):
+                        return None
+                    self._terminal_activity = activity
                 row.activities[activity] = _Activity(_Notification(wake))
                 return activity
         finally:
@@ -297,6 +347,60 @@ class AcceptedWorkers:
         """
         if type(use) is not AcceptedWorker or type(activity) is not WorkerActivity:
             return False
+        return self._complete(use, activity, confirmed=confirmed)
+
+    def _finish_terminal(self, use, activity, *, attempted, attempt, native_exit=None):
+        """Retain a locally reaped terminal as a whole-owner stop obligation.
+
+        ``attempt`` is the resident's exact native attempt correlation and is
+        supplied only after the terminal's local I/O and direct exec ended.
+        A native exit receipt must be bound to that very attempt.
+        No attach attempt can return a successful activity completion here.
+        """
+        if (
+            type(use) is not AcceptedWorker
+            or type(activity) is not _TerminalActivity
+            or activity is not self._terminal_activity
+        ):
+            return False
+        if native_exit is not None and (
+            type(native_exit) is not _NativeTerminalExit
+            or attempt is None
+            or native_exit.attempt is not attempt
+        ):
+            return self._complete(use, activity, confirmed=False)
+        if attempt is None:
+            return self._complete(use, activity, confirmed=attempted is False)
+        pending = []
+        try:
+            with self._lock:
+                row = self._workers.get(use)
+                if (
+                    attempted is True
+                    and not self._failed
+                    and self._pending_terminal is None
+                    and row is not None
+                    and not row.ended
+                    and row.thread is current_thread()
+                    and len(row.activities) == 1
+                    and activity in row.activities
+                    and not row.activities[activity].uncertain
+                    and row.retirement is None
+                    and _same(use.stream, row.stamp, disown=True)
+                ):
+                    self._pending_terminal = _PendingTerminal(
+                        activity.call, attempt, native_exit
+                    )
+                    del row.activities[activity]
+                    self._cancel(use, row, pending)
+                    if self._failed:
+                        self._fence(pending)
+                    return False
+        finally:
+            self._notify(pending)
+        return self._complete(use, activity, confirmed=False)
+
+    def _complete(self, use, activity, *, confirmed):
         pending = []
         try:
             with self._lock:
@@ -332,7 +436,7 @@ class AcceptedWorkers:
         use._cancelled.set()
         if same and not row.closed:
             try:
-                use.stream.shutdown(socket.SHUT_RDWR)
+                socket.socket.shutdown(use.stream, socket.SHUT_RDWR)
             except OSError as error:
                 if error.errno != errno.ENOTCONN:
                     self._failed = True
@@ -410,6 +514,35 @@ class AcceptedWorkers:
         """Fence and bounded-join; a timeout can recheck only this same drain."""
         return self.close_review(timeout=timeout) is DrainReview.VERIFIED
 
+    def drained(self):
+        """Observe an already verified empty, permanently fenced registry."""
+        with self._lock:
+            return self._locally_drained() and self._pending_terminal is None
+
+    def _locally_drained(self):
+        # Caller holds the lock. Only the dedicated terminal can leave any
+        # native obligation outside _workers; all other activities must end.
+        return (
+            self._closed
+            and not self._failed
+            and not self._workers
+            and not self._notifications
+        )
+
+    def _terminal_after_local_drain(self, *, call, attempt, native_exit=None):
+        """Observe the exact terminal only after permanent fence and joins."""
+        with self._lock:
+            pending = self._pending_terminal
+            if (
+                pending is not None
+                and pending.call is call
+                and pending.attempt is attempt
+                and pending.native_exit is native_exit
+                and self._locally_drained()
+            ):
+                return pending
+        return None
+
     def close_review(self, *, timeout=5.0):
         """Distinguish a known in-flight join from lost lifetime evidence."""
         if type(timeout) not in (int, float) or not 0 <= timeout <= 30:
@@ -442,4 +575,6 @@ class AcceptedWorkers:
                 row.thread.is_alive() for row in self._workers.values()
             ):
                 return DrainReview.WAITING
-            return DrainReview.UNCONFIRMED if self._workers else DrainReview.VERIFIED
+            if self._workers or self._pending_terminal is not None:
+                return DrainReview.UNCONFIRMED
+            return DrainReview.VERIFIED

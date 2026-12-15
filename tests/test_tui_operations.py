@@ -1232,6 +1232,133 @@ class OperationTests(unittest.TestCase):
         )
         self.assertEqual(self.forbidden["run"].call_count, 2)
 
+    def test_ephemeral_host_import_uses_server_flag_isolated_env_and_pins_pid(self):
+        payload = self.import_payload(large=True)
+        info_reply = {"data": {"pid": 77, "version": "2.5.1"}}
+        fake_service = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=77,
+            request=Mock(side_effect=lambda *_a, **_k: dict(info_reply)),
+            cli_env=lambda *, include_password=False: (
+                {
+                    "XDG_STATE_HOME": "/tmp/isolated-state",
+                    "OPENCODE_PASSWORD": "PRIVATE_EPHEMERAL_PW",
+                }
+                if include_password
+                else {"XDG_STATE_HOME": "/tmp/isolated-state"}
+            ),
+        )
+        seen_cmds = []
+
+        def fake_run(command, **kwargs):
+            seen_cmds.append((command, kwargs))
+            self.assertNotIn("PRIVATE_EPHEMERAL_PW", json.dumps(command))
+            if command[1:] == ["--version"]:
+                self.assertNotIn("OPENCODE_PASSWORD", kwargs["env"])
+                return SimpleNamespace(stdout="opencode 2.5.1\n")
+            self.assertEqual(
+                command,
+                [
+                    "/opt/oc-box/runtime/bin/opencode",
+                    "session",
+                    "import",
+                    "/proc/self/fd/0",
+                    "--directory",
+                    str(self.project),
+                    "--server",
+                    "http://127.0.0.1:41234",
+                ],
+            )
+            self.assertEqual(kwargs["env"]["OPENCODE_PASSWORD"], "PRIVATE_EPHEMERAL_PW")
+            self.assertEqual(kwargs["env"]["XDG_STATE_HOME"], "/tmp/isolated-state")
+            self.assertEqual(json.loads(kwargs["input"]), payload)
+            self.assertTrue(kwargs["private"])
+            return SimpleNamespace(stdout="Imported session: ses_restored\n")
+
+        self.forbidden["run"].side_effect = fake_run
+        op_backend = operations._OperationBackend(box)
+        self.assertIsNone(
+            op_backend._ephemeral_host_connection_request(
+                fake_service, "POST", "/api/experimental/session/import", payload
+            )
+        )
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(fake_service.request.call_count, 2)
+        self.assertEqual(op_backend._expected_host_pid, 77)
+
+        # Version mismatch refuses before running import.
+        self.forbidden["run"].side_effect = [SimpleNamespace(stdout="opencode 2.4.0\n")]
+        self.refusal(
+            "native-version-mismatch",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            fake_service,
+            "POST",
+            "/api/experimental/session/import",
+            payload,
+        )
+
+        # Missing/invalid service.url refuses BEFORE invoking session import.
+        for bad_url in (None, "https://127.0.0.1:41234", "http://example.com:41234"):
+            bad_svc = SimpleNamespace(
+                executable="/opt/oc-box/runtime/bin/opencode",
+                url=bad_url,
+                pid=77,
+                request=Mock(),
+                cli_env=fake_service.cli_env,
+            )
+            self.refusal(
+                "native-service-unverified",
+                operations._OperationBackend(box)._ephemeral_host_connection_request,
+                bad_svc,
+                "POST",
+                "/api/experimental/session/import",
+                payload,
+            )
+            bad_svc.request.assert_not_called()
+
+        # Mismatched pid vs service.pid on GET /api/info refuses native-service-unverified.
+        wrong_pid_svc = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=99,
+            request=Mock(return_value={"data": {"pid": 77, "version": "2.5.1"}}),
+            cli_env=fake_service.cli_env,
+        )
+        self.refusal(
+            "native-service-unverified",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            wrong_pid_svc,
+            "GET",
+            "/api/info",
+        )
+
+        # Changed PID on post-import check raises source-changed.
+        pids = iter([77, 78])
+        fake_service_changed = SimpleNamespace(
+            executable="/opt/oc-box/runtime/bin/opencode",
+            url="http://127.0.0.1:41234",
+            pid=None,
+            request=Mock(
+                side_effect=lambda *_a, **_k: {
+                    "data": {"pid": next(pids), "version": "2.5.1"}
+                }
+            ),
+            cli_env=fake_service.cli_env,
+        )
+        self.forbidden["run"].side_effect = [
+            SimpleNamespace(stdout="opencode 2.5.1\n"),
+            SimpleNamespace(stdout="Imported session: ses_restored\n"),
+        ]
+        self.refusal(
+            "source-changed",
+            operations._OperationBackend(box)._ephemeral_host_connection_request,
+            fake_service_changed,
+            "POST",
+            "/api/experimental/session/import",
+            payload,
+        )
+
     def test_cancelled_operation_review_is_not_reusable(self):
         plan = self.plan(workspace=self.ident)
         self.controller.cancel(plan)
@@ -1333,10 +1460,75 @@ class OperationTests(unittest.TestCase):
                 self.assertEqual(restore.call_count, int(imported))
                 if imported:
                     self.assertIs(restore.call_args.args[1], restore_plan)
-                self.assertEqual(
-                    prepare.call_args.args[1:], (str(self.output), str(self.project))
+                prepare.assert_called_once_with(
+                    ANY,
+                    str(self.output),
+                    str(self.project),
+                    identities=request["identities"],
+                    reviewed_parent=request["bindings"]["backup_parent"],
+                    reviewed_file=request["bindings"]["backup_file"],
                 )
                 restore_plan.close.assert_called_once()
+                connection.close.assert_called_once()
+
+    def test_session_restore_refuses_archive_substitution_after_child_recheck(self):
+        from oc_box import backup_crypto, session_backups
+
+        entries = ("key.age", "manifest.age", "sessions.age")
+        for change in ("parent", "file"):
+            with self.subTest(change=change):
+                parent = self.root / change
+                parent.mkdir()
+                archive = self.archive(parent / "synthetic.ocsession", names=entries)
+                plan = self.controller.prepare(
+                    "session-restore",
+                    backup=archive,
+                    origin="host",
+                    store="/synthetic/native.db",
+                    destination=self.project,
+                )
+                request = self.controller.confirm(plan, "")
+                connection = SimpleNamespace(
+                    origin="host",
+                    store="/synthetic/native.db",
+                    close=Mock(),
+                    ownership=Mock(),
+                    request=lambda *args: {"data": [], "cursor": {"next": None}},
+                )
+
+                def connect(_workspace):
+                    # Swap the target after child revalidation, before the read.
+                    if change == "parent":
+                        parent.rename(parent.with_name("previous-parent"))
+                        parent.mkdir()
+                    else:
+                        archive.rename(archive.with_name("previous.ocsession"))
+                        self.archive(archive, names=entries)
+                    return connection
+
+                backend = SimpleNamespace(
+                    session_connection=connect, associations=Mock(return_value=[])
+                )
+                interaction = Mock()
+                with (
+                    patch.object(operations, "_OperationBackend", return_value=backend),
+                    patch.object(
+                        session_backups,
+                        "_unpack",
+                        side_effect=AssertionError("unexpected ciphertext read"),
+                    ) as unpack,
+                    patch.object(backup_crypto, "tools") as tools,
+                    patch.object(backup_crypto, "load_key") as unlock,
+                    patch.object(session_backups, "restore") as restore,
+                    self.assertRaises(session_backups.SessionBackupError) as caught,
+                ):
+                    operations.execute(box, request, interaction=interaction)
+                self.assertEqual(caught.exception.reason, "selection-changed")
+                unpack.assert_not_called()
+                tools.assert_not_called()
+                unlock.assert_not_called()
+                interaction.review.assert_not_called()
+                restore.assert_not_called()
                 connection.close.assert_called_once()
 
     def test_partial_session_restore_reports_only_fresh_recovery_ids(self):

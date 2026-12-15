@@ -226,7 +226,18 @@ class PackagingTests(unittest.TestCase):
                 for directory in ("src", "tests", "tools", "docs")
                 for path in (APP / directory).rglob("*")
                 if path.suffix
-                in (".py", ".js", ".tsx", ".mjs", ".md", ".1", ".texi", ".info")
+                in (
+                    ".py",
+                    ".js",
+                    ".tsx",
+                    ".mjs",
+                    ".md",
+                    ".1",
+                    ".texi",
+                    ".info",
+                    ".c",
+                    ".h",
+                )
             ),
         }
         cases = (
@@ -242,8 +253,6 @@ class PackagingTests(unittest.TestCase):
                     "guarded_purge.py",
                     "purge_projection.py",
                     "workspace_service.py",
-                    "web_attachments.py",
-                    "web_attachments.js",
                     *check_package._WEB_RUNTIME_FILES,
                     "oc-box-mark.png",
                     "version_info.py",
@@ -314,19 +323,11 @@ class PackagingTests(unittest.TestCase):
                     "src/oc_box/oc-box-mark.svg",
                     "src/oc_box/oc-box-mark.png",
                     "tests/test_session_sync.py",
-                    "tests/test_web_attachments.py",
-                    "tests/web_attachments_browser.mjs",
-                    "tests/web_attachments_shell_dom.mjs",
-                    "tests/smoke_web_attachments_v2.py",
-                    "tests/smoke_web_attachments_browser.py",
+                    "tests/test_web_studio_attach.py",
+                    "tests/smoke_web_studio_live_v2.py",
                     "tests/test_native_tabs.py",
                     "tests/test_native_tab_routing.py",
-                    "tests/test_web_sessions.py",
-                    "tests/web_sessions_dom.mjs",
-                    "tests/smoke_web_sessions_v2.py",
-                    "tests/test_web_layout_runtime.mjs",
                     "tests/web_studio_dom_fixture.mjs",
-                    "tests/smoke_web_layout_browser.py",
                     "docs/mockups/web-manager.html",
                     *(
                         "src/oc_box/" + name
@@ -455,6 +456,9 @@ class PackagingTests(unittest.TestCase):
                             f"oc_box-{version}.dist-info/METADATA",
                             f"Name: oc-box\nVersion: {version}\nRequires-Python: >=3.10\n"
                             "License-Expression: GPL-3.0-or-later\n"
+                            "Requires-Dist: cryptography>=44\n"
+                            "Requires-Dist: textual<9,>=8.2.8\n"
+                            "Requires-Dist: pyte<0.9,>=0.8.2\n"
                             'Requires-Dist: cryptography>=44; extra == "vault"\n'
                             'Requires-Dist: textual<9,>=8.2.8; extra == "tui"\n'
                             'Requires-Dist: pyte<0.9,>=0.8.2; extra == "tui"\n',

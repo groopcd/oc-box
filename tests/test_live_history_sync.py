@@ -1834,6 +1834,96 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             finally:
                 sync._close_worker()
 
+    def test_cold_start_db_hash_seeding_graceful_fallback_on_unavailable_or_error(self):
+        self.srv.add_session("ses_fb", title="Fallback", updated=500)
+        raw = {
+            "info": self.srv.sessions["ses_fb"]["info"],
+            "messages": self.srv.sessions["ses_fb"]["messages"],
+        }
+        archived = box.archive_session(raw, self.data, copy_payload=True)
+        aid = archived["info"]["id"]
+        target = self.ws_dir / "history" / (aid + ".json")
+        digest = box._write_history_archive(target, archived, None)
+        size = target.stat().st_size
+        box.atomic_json(
+            box.session_file(self.ws_path),
+            {
+                "sessions": ["ses_fb"],
+                "synced": {"ses_fb": digest},
+                "host_sessions": {"ses_fb": aid},
+                "db_hashes": {
+                    "ses_fb": {"sha256": "a" * 64, "ctx": "b" * 64, "size": size}
+                },
+            },
+        )
+
+        for label, behavior in (
+            (
+                "available-false",
+                lambda timeout=30.0: {
+                    "ok": True,
+                    "available": False,
+                    "reason": "missing-db",
+                },
+            ),
+            (
+                "non-fatal-exception",
+                lambda timeout=30.0: (_ for _ in ()).throw(RuntimeError("db-boom")),
+            ),
+        ):
+            with self.subTest(case=label):
+                seed_calls = []
+
+                def make_factory(fn):
+                    def factory(abort_event):
+                        w = lhs.LiveExportWorker(
+                            self.srv.endpoint,
+                            str(self.project_dir),
+                            local=True,
+                            worker_timeout=None,
+                            abort_event=abort_event,
+                            version="2.5.0",
+                        )
+
+                        def stub_db(timeout=30.0, **kw):
+                            seed_calls.append(timeout)
+                            return fn(timeout=timeout)
+
+                        w.db_session_hashes = stub_db
+                        return w
+
+                    return factory
+
+                with patch.object(
+                    host_archive_service,
+                    "archive_session_direct",
+                    side_effect=self._fake_archive_direct,
+                ):
+                    sync = self._make_sync(
+                        cooldown_polls=1,
+                        max_sessions_per_cycle=2,
+                        worker_factory=make_factory(behavior),
+                    )
+                    try:
+                        self.srv.request_log.clear()
+                        sync._cycle()
+                        # Cold-start seeding attempted once, failed silently (0 errors),
+                        # and fell back cleanly to normal export verification!
+                        self.assertEqual(len(seed_calls), 1)
+                        self.assertEqual(sync.metrics()["errors"], 0)
+                        self.assertIn("ses_fb", sync._clean_watermarks)
+                        exports = [
+                            p for p in self.srv.request_log if p.endswith("/export")
+                        ]
+                        self.assertEqual(
+                            exports, ["/api/experimental/session/ses_fb/export"]
+                        )
+                        # Second cycle does NOT re-attempt DB seeding!
+                        sync._cycle()
+                        self.assertEqual(len(seed_calls), 1)
+                    finally:
+                        sync._close_worker()
+
 
 class ProbeActivityWorkerTests(unittest.TestCase):
     def setUp(self):

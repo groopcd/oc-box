@@ -515,6 +515,328 @@ class ConversationTests(unittest.TestCase):
                     )
                     connection.close.assert_called_once()
 
+    def test_opencode_25x_live_session_media_running_data_empty_tool_and_mutable_counters(
+        self,
+    ):
+        fixture = Fixture()
+        fixture.info["version"] = "2.5.1"
+        user_msg = {
+            "id": "msg_u251",
+            "type": "user",
+            "time": {"created": 10},
+            "text": "Check the screenshot",
+            "files": [
+                {
+                    "uri": "file:///tmp/shot.png",
+                    "mime": "image/png",
+                    "source": "drop",
+                    "bytes": 1024,
+                    "width": 800,
+                    "height": 600,
+                }
+            ],
+        }
+        assistant_msg = {
+            "id": "msg_a251",
+            "type": "assistant",
+            "time": {"created": 20, "completed": 25},
+            "rawFinish": "stop",
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "call_run",
+                    "name": "shell",
+                    "state": {
+                        "status": "running",
+                        "input": {"command": "ls"},
+                        "metadata": {},
+                        "data": {"lines": 3},
+                    },
+                },
+                {
+                    "type": "tool",
+                    "id": "call_done",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "true"},
+                        "metadata": {},
+                        "content": [],
+                    },
+                },
+                {"type": "text", "text": "Verified cleanly."},
+            ],
+        }
+        idle_msg = {
+            "id": "msg_idle251",
+            "type": "idle",
+            "time": {"created": 30},
+            "outcome": "succeeded",
+        }
+        fixture.pages = {None: page([idle_msg, assistant_msg, user_msg])}
+        mutated_session = {
+            **fixture.session,
+            "time": {"created": 1, "updated": 999, "viewed": 1000},
+            "tokens": {"input": 42, "output": 10},
+            "cost": 0.01,
+        }
+        fixture.after[ROUTE] = {"data": mutated_session}
+
+        result = studio._conversation(
+            fixture.request, ORIGIN, DIRECTORY, ID, (), expected_version="2.5.1"
+        )
+        self.assertEqual(
+            result["messages"],
+            [
+                {
+                    "id": "msg_u251",
+                    "role": "user",
+                    "text": "Check the screenshot",
+                    "truncated": False,
+                },
+                {
+                    "id": "msg_a251",
+                    "role": "assistant",
+                    "text": "Verified cleanly.",
+                    "truncated": False,
+                },
+            ],
+        )
+
+    def test_live_attached_conversation_allows_moved_fork_revert_and_global(self):
+        fixture = Fixture()
+        fixture.info["version"] = "2.5.1"
+        fixture.location["project"] = {
+            "id": "global",
+            "directory": "/",
+            "canonical": "/",
+        }
+        fixture.session["projectID"] = "global"
+        fixture.session["subpath"] = None
+        fixture.session["fork"] = {"from": "ses_parent"}
+        fixture.session["revert"] = {"messageID": "msg_old"}
+        moved = {
+            "id": "msg_moved",
+            "type": "location-switched",
+            "time": {"created": 5},
+            "location": {"directory": "/tmp/other"},
+        }
+        u = user(ident="msg_u_live", text="Hello live")
+        a = assistant([{"type": "text", "text": "Hi live"}], ident="msg_a_live")
+        fixture.pages = {None: page([a, u, moved])}
+        fixture.moved = page([moved])
+        result = studio._conversation(
+            fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(
+            [m["id"] for m in result["messages"]], ["msg_u_live", "msg_a_live"]
+        )
+
+    def test_live_attached_lifts_per_message_clipping_while_reviewed_stays_4k(self):
+        long_text = "### Heading\n" + ("Line with `code` and **bold** text.\n" * 350)
+        self.assertGreater(len(long_text.encode("utf-8")), 10_000)
+
+        live_fixture = Fixture()
+        live_fixture.info["version"] = "2.5.1"
+        a_live = assistant([{"type": "text", "text": long_text}], ident="msg_a_big")
+        live_fixture.pages = {None: page([a_live])}
+        live_res = studio._conversation(
+            live_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(len(live_res["messages"]), 1)
+        self.assertFalse(live_res["messages"][0]["truncated"])
+        self.assertEqual(live_res["messages"][0]["text"], long_text)
+
+        rev_fixture = Fixture()
+        a_rev = assistant([{"type": "text", "text": long_text}], ident="msg_a_rev")
+        rev_fixture.pages = {None: page([a_rev])}
+        rev_res = studio._conversation(
+            rev_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            live_attached=False,
+        )
+        self.assertEqual(len(rev_res["messages"]), 1)
+        self.assertTrue(rev_res["messages"][0]["truncated"])
+        self.assertLessEqual(
+            len(rev_res["messages"][0]["text"].encode("utf-8")), studio.MAX_TEXT_BYTES
+        )
+
+    def test_live_attached_projects_user_file_attachments_even_when_text_empty(self):
+        live_fixture = Fixture()
+        live_fixture.info["version"] = "2.5.1"
+        u_img = user(
+            ident="msg_u_img",
+            text="",
+            files=[{"name": "shot.png", "mime": "image/png", "data": "AAAA"}],
+        )
+        live_fixture.pages = {None: page([u_img])}
+        res = studio._conversation(
+            live_fixture.request,
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(len(res["messages"]), 1)
+        self.assertEqual(
+            res["messages"][0]["files"],
+            [{"name": "shot.png", "mime": "image/png"}],
+        )
+
+    def test_live_attached_reports_thinking_tool_and_job_activity_while_reviewed_omits_it(
+        self,
+    ):
+        base = Fixture()
+        base.info["version"] = "2.5.1"
+        a_tool = assistant(
+            [
+                {"type": "reasoning", "text": "planning"},
+                {
+                    "type": "tool",
+                    "id": "t1",
+                    "name": "shell",
+                    "state": {"status": "running", "input": {}},
+                },
+            ],
+            ident="msg_a_tool",
+        )
+        base.pages = {None: page([a_tool])}
+
+        def req_with_state(active_data, jobs_data):
+            def _req(target, limit):
+                if target == "/api/session/active":
+                    return encode({"data": active_data})
+                if target.startswith("/api/experimental/job"):
+                    return encode({"data": jobs_data})
+                return base.request(target, limit)
+
+            return _req
+
+        # 1. Active running tool -> phase="tool", tools=["shell"]
+        res_tool = studio._conversation(
+            req_with_state({ID: {"type": "running"}}, []),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_tool["activity"]["phase"], "tool")
+        self.assertEqual(res_tool["activity"]["tools"], ["shell"])
+        self.assertTrue(res_tool["activity"]["running"])
+
+        # 2. Running without tools (reasoning only) -> phase="thinking"
+        base.pages = {
+            None: page(
+                [
+                    assistant(
+                        [{"type": "reasoning", "text": "thinking"}], ident="msg_a_th"
+                    )
+                ]
+            )
+        }
+        res_think = studio._conversation(
+            req_with_state(
+                {ID: {"type": "running"}}, [{"id": "j1", "status": "running"}]
+            ),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_think["activity"]["phase"], "thinking")
+        self.assertEqual(res_think["activity"]["jobs"], 1)
+
+        # 3. Idle session with 2 running background jobs -> phase="jobs"
+        res_jobs = studio._conversation(
+            req_with_state(
+                {},
+                [{"id": "j1", "status": "running"}, {"id": "j2", "status": "running"}],
+            ),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_jobs["activity"]["phase"], "jobs")
+        self.assertEqual(res_jobs["activity"]["jobs"], 2)
+        self.assertIn("2 background tasks", res_jobs["activity"]["label"])
+
+        # 4. Completely idle -> no "activity" field
+        res_idle = studio._conversation(
+            req_with_state({}, []),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertNotIn("activity", res_idle)
+
+        # 5. Stale/cancelled subagent row (status="running" in DB, child NOT in /api/session/active)
+        #    and foreign-session jobs must NOT trigger phantom "1 background task running…"
+        stale_jobs = [
+            {
+                "id": "job_stale_sub",
+                "kind": "subagent",
+                "sessionID": ID,
+                "childSessionID": "ses_cancelled_child",
+                "status": "running",
+            },
+            {
+                "id": "job_other_tab",
+                "kind": "shell",
+                "sessionID": "ses_other_tab",
+                "status": "running",
+            },
+        ]
+        res_stale = studio._conversation(
+            req_with_state({}, stale_jobs),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertNotIn("activity", res_stale)
+
+        # 6. Truly active subagent whose childSessionID IS in /api/session/active DOES show up
+        res_live_sub = studio._conversation(
+            req_with_state({"ses_cancelled_child": {"type": "running"}}, stale_jobs),
+            ORIGIN,
+            DIRECTORY,
+            ID,
+            (),
+            expected_version="2.5.1",
+            live_attached=True,
+        )
+        self.assertEqual(res_live_sub["activity"]["phase"], "jobs")
+        self.assertEqual(res_live_sub["activity"]["jobs"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,8 +75,14 @@ class _MockJobServer:
         get_status=200,
         get_body=None,
         get_headers=None,
+        active_status=200,
+        active_body=None,
+        active_headers=None,
         cancel_statuses=None,
         default_cancel_status=204,
+        interrupt_statuses=None,
+        default_interrupt_status=200,
+        interrupt_replies=None,
         delay_get=0.0,
         delay_cancel=0.0,
         drop_before_first_post=False,
@@ -91,8 +97,18 @@ class _MockJobServer:
             json.dumps({"data": []}).encode("utf-8") if get_body is None else get_body
         )
         self.get_headers = dict(get_headers or {})
+        self.active_status = active_status
+        self.active_body = (
+            json.dumps({"data": {}}).encode("utf-8")
+            if active_body is None
+            else active_body
+        )
+        self.active_headers = dict(active_headers or {})
         self.cancel_statuses = dict(cancel_statuses or {})
         self.default_cancel_status = default_cancel_status
+        self.interrupt_statuses = dict(interrupt_statuses or {})
+        self.default_interrupt_status = default_interrupt_status
+        self.interrupt_replies = dict(interrupt_replies or {})
         self.delay_get = delay_get
         self.delay_cancel = delay_cancel
         self.drop_before_first_post = drop_before_first_post
@@ -128,18 +144,32 @@ class _MockJobServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                body = outer.get_body
-                self.send_response(outer.get_status)
-                for key, val in outer.get_headers.items():
+                if self.path == "/api/session/active":
+                    body = outer.active_body
+                    resp_status = outer.active_status
+                    resp_headers = outer.active_headers
+                else:
+                    body = outer.get_body
+                    resp_status = outer.get_status
+                    resp_headers = outer.get_headers
+                self.send_response(resp_status)
+                for key, val in resp_headers.items():
                     self.send_header(key, val)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
-                if outer.drop_before_first_post:
+                if (
+                    outer.drop_before_first_post
+                    and self.path == "/api/experimental/job"
+                ):
                     self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
-                if outer.drop_before_first_post and not outer.dropped_once:
+                if (
+                    outer.drop_before_first_post
+                    and self.path == "/api/experimental/job"
+                    and not outer.dropped_once
+                ):
                     outer.dropped_once = True
                     self.close_connection = True
 
@@ -155,15 +185,29 @@ class _MockJobServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                prefix = "/api/experimental/job/"
-                suffix = "/cancel"
-                job_id = (
-                    self.path[len(prefix) : -len(suffix)]
-                    if self.path.startswith(prefix) and self.path.endswith(suffix)
-                    else ""
-                )
-                status = outer.cancel_statuses.get(job_id, outer.default_cancel_status)
-                body = b'{"ok":true}' if status == 200 else b""
+                if self.path.startswith("/api/session/") and self.path.endswith(
+                    "/interrupt"
+                ):
+                    sid = self.path[len("/api/session/") : -len("/interrupt")]
+                    status = outer.interrupt_statuses.get(
+                        sid, outer.default_interrupt_status
+                    )
+                    reply_obj = outer.interrupt_replies.get(sid, {"interrupted": True})
+                    body = (
+                        json.dumps(reply_obj).encode("utf-8") if status == 200 else b""
+                    )
+                else:
+                    prefix = "/api/experimental/job/"
+                    suffix = "/cancel"
+                    job_id = (
+                        self.path[len(prefix) : -len(suffix)]
+                        if self.path.startswith(prefix) and self.path.endswith(suffix)
+                        else ""
+                    )
+                    status = outer.cancel_statuses.get(
+                        job_id, outer.default_cancel_status
+                    )
+                    body = b'{"ok":true}' if status == 200 else b""
                 self.send_response(status)
                 if status != 204:
                     self.send_header("Content-Type", "application/json")
@@ -333,10 +377,13 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                             box, self.data, srv.connection(), timeout=5.0
                         )
                     self.assertEqual(cancelled, 0)
-                    # Only the single GET should have been made (never follow redirects or POST).
+                    # Only the two GETs should have been made (never follow redirects or POST).
                     self.assertEqual(
                         [(m, p) for m, p, *_ in srv.requests],
-                        [("GET", "/api/experimental/job")],
+                        [
+                            ("GET", "/api/session/active"),
+                            ("GET", "/api/experimental/job"),
+                        ],
                     )
 
     def test_stops_immediately_when_cancel_endpoint_returns_404_405_or_501(self):
@@ -532,8 +579,345 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0)
                 self.assertEqual(
                     json.loads(proc.stdout.decode("utf-8")),
-                    {"supported": False, "cancelled": 0},
+                    {"supported": False, "cancelled": 0, "interrupted": 0},
                 )
+
+    def test_interrupts_active_foreground_sessions_before_cancelling_jobs_with_validation_and_caps(
+        self,
+    ):
+        active_data = {
+            "ses_fg_1": {"type": "running"},
+            "ses_fg_already_idle": {"type": "running"},
+            "../escape": {"type": "running"},
+            "not_a_session": {"type": "running"},
+            "ses_fg_2": {"type": "running"},
+        }
+        jobs = [
+            {"id": "sh_run_1", "kind": "shell", "status": "running"},
+            {"id": "sh_done_2", "kind": "shell", "status": "completed"},
+        ]
+        with _MockJobServer(
+            active_body=json.dumps({"data": active_data}).encode("utf-8"),
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+            interrupt_replies={
+                "ses_fg_1": {"interrupted": True},
+                "ses_fg_already_idle": {"interrupted": False},
+                "ses_fg_2": {"interrupted": True},
+            },
+        ) as srv:
+            with patch.object(
+                service.subprocess, "run", side_effect=_run_podman_worker_locally()
+            ):
+                stopped = service.cancel_background_jobs_on_exit(
+                    box, self.data, srv.connection(), timeout=5.0
+                )
+            # 2 actually interrupted foreground sessions + 1 cancelled running job = 3.
+            self.assertEqual(stopped, 3)
+            # Interrupts MUST precede job cancellations; invalid session IDs skipped!
+            posts = [p for m, p, *_ in srv.requests if m == "POST"]
+            self.assertEqual(
+                posts,
+                [
+                    "/api/session/ses_fg_1/interrupt",
+                    "/api/session/ses_fg_already_idle/interrupt",
+                    "/api/session/ses_fg_2/interrupt",
+                    "/api/experimental/job/sh_run_1/cancel",
+                ],
+            )
+
+        # Unsupported /api/session/active or /interrupt MUST still cancel background jobs!
+        for act_status, int_status in ((404, 200), (500, 200), (200, 405), (200, 404)):
+            with self.subTest(act_status=act_status, int_status=int_status):
+                with _MockJobServer(
+                    active_status=act_status,
+                    active_body=json.dumps(
+                        {"data": {"ses_fg_x": {"type": "running"}}}
+                    ).encode("utf-8"),
+                    default_interrupt_status=int_status,
+                    get_body=json.dumps({"data": jobs}).encode("utf-8"),
+                ) as srv:
+                    with patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ):
+                        stopped = service.cancel_background_jobs_on_exit(
+                            box, self.data, srv.connection(), timeout=5.0
+                        )
+                    self.assertEqual(stopped, 1)
+
+        # Caps interrupted foreground sessions at 128.
+        many = {f"ses_cap_{i:04d}": {"type": "running"} for i in range(140)}
+        with _MockJobServer(
+            active_body=json.dumps({"data": many}).encode("utf-8"),
+            get_body=json.dumps({"data": []}).encode("utf-8"),
+        ) as srv:
+            with patch.object(
+                service.subprocess, "run", side_effect=_run_podman_worker_locally()
+            ):
+                stopped = service.cancel_background_jobs_on_exit(
+                    box, self.data, srv.connection(), timeout=8.0
+                )
+            self.assertEqual(stopped, 128)
+            posts = [p for m, p, *_ in srv.requests if m == "POST"]
+            self.assertEqual(len(posts), 128)
+
+        # Keep-alive drop right after GET /api/session/active MUST still reconnect and cancel jobs!
+        with _MockJobServer(
+            active_body=json.dumps({"data": {}}).encode("utf-8"),
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+        ) as srv:
+            # Close the persistent socket immediately after /api/session/active
+            orig_do_get = srv.server.RequestHandlerClass.do_GET
+
+            def _drop_after_active(handler_self):
+                orig_do_get(handler_self)
+                if handler_self.path == "/api/session/active":
+                    handler_self.close_connection = True
+
+            with (
+                patch.object(
+                    srv.server.RequestHandlerClass, "do_GET", _drop_after_active
+                ),
+                patch.object(
+                    service.subprocess, "run", side_effect=_run_podman_worker_locally()
+                ),
+            ):
+                stopped = service.cancel_background_jobs_on_exit(
+                    box, self.data, srv.connection(), timeout=5.0
+                )
+            self.assertEqual(stopped, 1)
+
+    def test_second_pass_interrupts_parent_woken_by_job_cancel_and_records_journal(
+        self,
+    ):
+        from oc_box import activity_log, lifecycle_output
+
+        jobs = [
+            {
+                "id": "job_sub_wake_1",
+                "sessionID": "ses_parent_wake_1",
+                "kind": "subagent",
+                "status": "running",
+            }
+        ]
+        # Before job cancel, only ses_child_1 is active; once job cancel POST runs,
+        # ses_parent_wake_1 wakes up in /api/session/active!
+        cancelled_flag = [False]
+        with _MockJobServer(
+            active_body=json.dumps(
+                {"data": {"ses_child_1": {"type": "running"}}}
+            ).encode("utf-8"),
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+        ) as srv:
+            orig_do_get = srv.server.RequestHandlerClass.do_GET
+            orig_do_post = srv.server.RequestHandlerClass.do_POST
+
+            def _dynamic_get(handler_self):
+                if handler_self.path == "/api/session/active" and cancelled_flag[0]:
+                    body = json.dumps(
+                        {
+                            "data": {
+                                "ses_child_1": {"type": "running"},
+                                "ses_parent_wake_1": {"type": "running"},
+                            }
+                        }
+                    ).encode("utf-8")
+                    srv.requests.append(("GET", handler_self.path, None))
+                    handler_self.send_response(200)
+                    handler_self.send_header("Content-Type", "application/json")
+                    handler_self.send_header("Content-Length", str(len(body)))
+                    handler_self.end_headers()
+                    handler_self.wfile.write(body)
+                    return
+                orig_do_get(handler_self)
+
+            def _track_cancel(handler_self):
+                if handler_self.path.endswith("/cancel"):
+                    cancelled_flag[0] = True
+                orig_do_post(handler_self)
+
+            with tempfile.TemporaryDirectory() as tmp_root:
+                root = Path(tmp_root)
+                with (
+                    patch.object(
+                        srv.server.RequestHandlerClass, "do_GET", _dynamic_get
+                    ),
+                    patch.object(
+                        srv.server.RequestHandlerClass, "do_POST", _track_cancel
+                    ),
+                    patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ),
+                    lifecycle_output.invocation("start", root, verbose=False),
+                ):
+                    lifecycle_output.bind_workspace(self.data["id"])
+                    stopped = service.cancel_background_jobs_on_exit(
+                        box, self.data, srv.connection(), timeout=6.0
+                    )
+                # 1 child interrupt (Pass 1) + 1 job cancel + 1 woken parent interrupt (Pass 2) = 3!
+                # And ses_child_1 MUST NOT be double-interrupted in Pass 2!
+                self.assertEqual(stopped, 3)
+                int_posts = [
+                    p
+                    for m, p, *_ in srv.requests
+                    if m == "POST" and p.endswith("/interrupt")
+                ]
+                self.assertEqual(
+                    int_posts,
+                    [
+                        "/api/session/ses_child_1/interrupt",
+                        "/api/session/ses_parent_wake_1/interrupt",
+                    ],
+                )
+                events = [
+                    ev
+                    for ev in activity_log.read_events(root)
+                    if ev.get("event") == "history.cancel"
+                ]
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["stage"], "history-cancel")
+                self.assertEqual(events[0]["outcome"], "success")
+                self.assertEqual(
+                    events[0]["metrics"], {"jobs_cancelled": 1, "interrupted": 2}
+                )
+
+    def test_wait_history_after_exit_cancel_fast_fails_on_static_retained_jobs_and_foreground(
+        self,
+    ):
+        from oc_box import live_history_sync
+
+        retained_jobs = [
+            {
+                "id": "job_retained_1",
+                "sessionID": "ses_retained_1",
+                "kind": "subagent",
+                "status": "running",
+            }
+        ]
+
+        class _StaticWorker:
+            def __init__(self, active_data, jobs_data):
+                self._active = active_data
+                self._jobs = jobs_data
+                self.calls = 0
+
+            def start(self):
+                pass
+
+            def activity(self, *, timeout=60.0):
+                self.calls += 1
+                return {
+                    "active": {"data": self._active},
+                    "jobs": {"data": self._jobs},
+                    "foreground_s": 0.001,
+                    "background_s": 0.001,
+                }
+
+            def close(self):
+                pass
+
+        # 1. Retained subagent jobs with foreground=0 and after_exit_cancel=True
+        #    MUST fail fast in ~2s instead of waiting 30s, keeping recovery_eligible=True!
+        w_jobs = _StaticWorker({}, retained_jobs)
+        t0 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout) as exc_jobs:
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_jobs,
+                after_exit_cancel=True,
+            )
+        elapsed_jobs = time.monotonic() - t0
+        self.assertGreaterEqual(w_jobs.calls, 10)
+        self.assertLess(elapsed_jobs, 5.0)
+        self.assertTrue(exc_jobs.exception.recovery_eligible)
+        self.assertFalse(exc_jobs.exception.interrupted_foreground)
+
+        # 2. Stubborn active foreground + retained jobs with after_exit_cancel=True
+        #    MUST fail fast in ~3s with recovery_eligible=True and interrupted_foreground=True!
+        w_fg = _StaticWorker({"ses_stuck_1": {"type": "running"}}, retained_jobs)
+        t1 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout) as exc_fg:
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_fg,
+                after_exit_cancel=True,
+            )
+        elapsed_fg = time.monotonic() - t1
+        self.assertGreaterEqual(w_fg.calls, 15)
+        self.assertLess(elapsed_fg, 6.0)
+        self.assertTrue(exc_fg.exception.recovery_eligible)
+        self.assertTrue(exc_fg.exception.interrupted_foreground)
+
+        # 3. Default after_exit_cancel=False MUST NOT fast-fail early!
+        w_default = _StaticWorker({}, retained_jobs)
+        t2 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout):
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=2.6,
+                interval=0.2,
+                worker_factory=lambda: w_default,
+                after_exit_cancel=False,
+            )
+        self.assertGreaterEqual(time.monotonic() - t2, 2.5)
+
+        # 4. Bug 4 regression: a quiet pair resets static_since/static_pairs so
+        #    a reappearing job does NOT immediately trigger fast-fail!
+        class _QuietResetWorker:
+            def __init__(self):
+                self.calls = 0
+
+            def start(self):
+                pass
+
+            def activity(self, *, timeout=60.0):
+                self.calls += 1
+                if self.calls == 9:
+                    # Single quiet pair right before 10th poll -> MUST reset static clock!
+                    return {
+                        "active": {"data": {}},
+                        "jobs": {"data": []},
+                        "foreground_s": 0.001,
+                        "background_s": 0.001,
+                    }
+                return {
+                    "active": {"data": {}},
+                    "jobs": {"data": retained_jobs},
+                    "foreground_s": 0.001,
+                    "background_s": 0.001,
+                }
+
+            def close(self):
+                pass
+
+        w_reset = _QuietResetWorker()
+        t3 = time.monotonic()
+        with self.assertRaises(box.HistoryWaitTimeout):
+            live_history_sync.probe_activity_worker(
+                box,
+                self.data,
+                {"url": "http://127.0.0.1:42424", "password": "p" * 32},
+                timeout=30.0,
+                interval=0.2,
+                worker_factory=lambda: w_reset,
+                after_exit_cancel=True,
+            )
+        # Must run >= 9 (pre-quiet) + 10 (post-quiet) = 19 polls and >= 3.4s!
+        self.assertGreaterEqual(w_reset.calls, 19)
+        self.assertGreaterEqual(time.monotonic() - t3, 3.3)
 
 
 class ExitJobCancelGuardAndWiringTests(unittest.TestCase):
@@ -615,7 +999,7 @@ class ExitJobCancelGuardAndWiringTests(unittest.TestCase):
 
     def test_uses_pinned_safeguard_engine_env_or_maintenance_host_env(self):
         fake_reply = subprocess.CompletedProcess(
-            [], 0, b'{"supported":true,"cancelled":2}\n', b""
+            [], 0, b'{"supported":true,"cancelled":2,"interrupted":0}\n', b""
         )
         # Ordinary unguarded launch: uses box.maintenance_host_env(), no --remote=false.
         maint = {"PATH": "/usr/bin", "HOME": "/home/host"}
@@ -1259,6 +1643,212 @@ class ExitJobCancelLiveOpenCodeTests(unittest.TestCase):
                 if srv.stdout is not None:
                     srv.stdout.close()
                 provider.close()
+
+    def test_real_stock_opencode_v251_interrupts_live_foreground_turn_and_settles_immediately(
+        self,
+    ):
+        release = (
+            subprocess.check_output(
+                [str(STOCK_OPENCODE), "--version"], text=True, timeout=10
+            )
+            .strip()
+            .splitlines()[-1]
+            .strip()
+        )
+        hold_release = threading.Event()
+        entered = threading.Event()
+
+        class _HoldingForegroundHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                entered.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    self.wfile.write(
+                        b'data: {"id":"chatcmpl-hold","object":"chat.completion.chunk",'
+                        b'"created":1,"model":"gpt-hold",'
+                        b'"choices":[{"index":0,"delta":{"role":"assistant","content":"working..."},"finish_reason":null}]}\n\n'
+                    )
+                    self.wfile.flush()
+                    # Hold the foreground LLM turn open until released or client disconnects.
+                    hold_release.wait(timeout=30.0)
+                except OSError:
+                    pass
+
+        provider_srv = _QuietThreadingHTTPServer(
+            ("127.0.0.1", 0), _HoldingForegroundHandler
+        )
+        provider_srv.daemon_threads = True
+        provider_thread = threading.Thread(
+            target=provider_srv.serve_forever, daemon=True
+        )
+        provider_thread.start()
+        provider_url = f"http://127.0.0.1:{provider_srv.server_port}/v1"
+
+        with tempfile.TemporaryDirectory(prefix="oc-box-live-fg-int-") as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            config = {
+                "snapshots": False,
+                "formatter": False,
+                "update": "disable",
+                "plugins": [],
+                "default_agent": "build",
+                "model": "fixture/gpt-hold",
+                "providers": {
+                    "fixture": {
+                        "package": "aisdk:@ai-sdk/openai-compatible",
+                        "settings": {
+                            "baseURL": provider_url,
+                            "apiKey": "synthetic-not-a-credential",
+                        },
+                        "models": {
+                            "gpt-hold": {
+                                "name": "gpt-hold",
+                                "limit": {"context": 32000, "output": 2000},
+                            }
+                        },
+                    }
+                },
+                "policies": [
+                    {"action": "plugin.use", "resource": "*", "effect": "deny"},
+                    {"action": "provider.use", "resource": "*", "effect": "deny"},
+                    {
+                        "action": "provider.use",
+                        "resource": "fixture",
+                        "effect": "allow",
+                    },
+                ],
+            }
+            password = "live-opencode-fg-interrupt-password-0123456789abcdef"
+            srv, url, env = _start_real_opencode_serve(root, password, config=config)
+            run_proc = None
+            try:
+                data = {
+                    "id": "d" * 32,
+                    "container": "oc-box-live-fg-test",
+                    "opencode_version": release,
+                    "project": str(project),
+                    "home": env["HOME"],
+                }
+                connection = {"url": url, "password": password}
+                status, created = _loopback_json(
+                    url,
+                    password,
+                    "POST",
+                    "/api/session",
+                    {"location": {"directory": str(project)}},
+                )
+                self.assertEqual(status, 200)
+                session_id = created["data"]["id"]
+
+                run_proc = subprocess.Popen(
+                    [
+                        str(STOCK_OPENCODE),
+                        "run",
+                        "--auto",
+                        "--server",
+                        url,
+                        "--session",
+                        session_id,
+                        "--model",
+                        "fixture/gpt-hold",
+                        "--agent",
+                        "build",
+                        "Hold foreground turn open",
+                    ],
+                    env=env,
+                    cwd=str(project),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+                deadline = time.monotonic() + 15.0
+                active_seen = False
+                while time.monotonic() < deadline:
+                    if entered.is_set():
+                        _, active = _loopback_json(
+                            url, password, "GET", "/api/session/active"
+                        )
+                        if session_id in active.get("data", {}):
+                            active_seen = True
+                            break
+                    time.sleep(0.1)
+                self.assertTrue(
+                    active_seen,
+                    "Expected stock OpenCode to report an active foreground session.",
+                )
+
+                # Interrupt via production cancel_background_jobs_on_exit worker!
+                started_int = time.monotonic()
+                with patch.object(
+                    service.subprocess,
+                    "run",
+                    side_effect=_run_podman_worker_locally(),
+                ):
+                    stopped = service.cancel_background_jobs_on_exit(
+                        box, data, connection, timeout=8.0
+                    )
+                self.assertGreaterEqual(stopped, 1)
+
+                # Live server MUST settle cleanly to two quiet pairs in < 5s (not 30s timeout!).
+                settle_deadline = time.monotonic() + 8.0
+                quiet_pairs = 0
+                while time.monotonic() < settle_deadline:
+                    _, active = _loopback_json(
+                        url, password, "GET", "/api/session/active"
+                    )
+                    _, jobs = _loopback_json(
+                        url, password, "GET", "/api/experimental/job"
+                    )
+                    if active["data"] == {} and jobs["data"] == []:
+                        quiet_pairs += 1
+                        if quiet_pairs >= 2:
+                            break
+                    else:
+                        quiet_pairs = 0
+                    time.sleep(0.1)
+                self.assertGreaterEqual(
+                    quiet_pairs,
+                    2,
+                    "Stock OpenCode server did not settle after foreground session interrupt.",
+                )
+                self.assertLess(time.monotonic() - started_int, 5.0)
+            finally:
+                hold_release.set()
+                for proc in (run_proc, srv):
+                    if proc is None:
+                        continue
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            proc.wait(timeout=5)
+                if srv.stdout is not None:
+                    srv.stdout.close()
+                provider_srv.shutdown()
+                provider_srv.server_close()
 
 
 if __name__ == "__main__":

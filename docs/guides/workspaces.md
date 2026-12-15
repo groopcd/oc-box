@@ -9,10 +9,11 @@ Use this guide to resume work, change the environment, recover a directory
 registration, or remove only the data you intend to delete.
 
 **Prerequisites:** a configured [installation](../installation.md) and a project
-directory. Ordinary lifecycle commands are available in stable `1.6.94`. The
-optional dashboard and the integrated exit-history recovery in this guide are
-shared by the initial `1.8` and `1.9` source. See [channels](../update-channels.md)
-and the native version limits before choosing a published release.
+directory. Stable `2.0` and development `2.1` include the Textual dashboard,
+live browser Studio, `--standalone` workspaces, and integrated exit-history
+recovery out of the box (earlier `1.8`/`1.9` releases also include the dashboard
+and recovery). See [channels](../update-channels.md) and the native version
+limits before choosing a published release.
 
 **Contents:** [everyday commands](#inspect-and-resume-work),
 [persistence and deletion](#choose-reset-or-purge),

@@ -158,7 +158,8 @@ class NamedStudioChat:
             type(ingress) is not web_app_ingress.NamedAppIngress
             or ingress._binding is not owner.binding
             or ingress._endpoint != lease.identity.endpoint
-            or ingress._native_version != web_studio_conversation.NATIVE_VERSION
+            or not web_studio_conversation._is_studio_version(ingress._native_version)
+            or ingress._native_version != lease.identity.version
             or selections._owner is not lease.identity
             or selections._admission is not ingress._admission
         ):

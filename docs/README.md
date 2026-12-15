@@ -17,10 +17,11 @@ Legacy does **not** mean unsupported or removed. Version-specific runtime
 behavior, compatibility checks and regression coverage remain in place. Shared
 security/reference material and historical reports still describe both lines.
 
-> **Choose the right release:** stable is the default. The initial `1.8` and
-> `1.9` releases share their features, but older stable releases do not include
-> all of them. Documentation at branch HEAD may describe unpublished changes.
-> Read [what changed in 1.8 and 1.9](releases/1.8-1.9.md) and [update channels](update-channels.md).
+> **Choose the right release:** stable is the default. Stable `2.0` (`master`)
+> and development `2.1` (`devel`) start from the same codebase and install
+> `web`, `vault`, and `tui` by default; older `1.x` releases do not include all
+> features. Documentation at branch HEAD may describe unpublished changes.
+> Read [what changed in 2.0 and 2.1](releases/2.0-2.1.md) and [update channels](update-channels.md).
 
 ## Start here
 
@@ -67,6 +68,8 @@ commands or broader security guarantees.
 
 - [Core concepts](concepts.md): storage, configuration, permissions and the
   host/container boundary.
+- [Architecture and subsystem invariants](architecture-invariants.md): detailed
+  per-module invariants and security boundaries for contributors.
 - [Native TUI selection reporting](ui-state.md): freshness, ownership and
   exact-session routing.
 - [Common web shell](web-shell.md): native iframe/tab integration and addon

@@ -20,16 +20,29 @@ import unicodedata
 from urllib.parse import urlencode
 
 NATIVE_VERSION = "2.4.1"
+_CANONICAL_STUDIO_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+
+
+def _is_studio_version(version):
+    if type(version) is not str:
+        return False
+    m = _CANONICAL_STUDIO_V2.fullmatch(version)
+    return m is not None and (2, int(m.group(1)), int(m.group(2))) >= (2, 0, 0)
+
+
 PAGE_SIZE = 24
 MAX_PAGES = 3
-MAX_NATIVE_BYTES = 2 * 1024 * 1024
-MAX_REPLY_BYTES = 512 * 1024
+MAX_NATIVE_BYTES = 24 * 1024 * 1024
+MAX_REPLY_BYTES = 8 * 1024 * 1024
+LIVE_MAX_NATIVE_BYTES = 64 * 1024 * 1024
+LIVE_MAX_REPLY_BYTES = 48 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 MAX_TITLE_BYTES = 256
 MAX_TEXT_BYTES = 4096
-MAX_PARTS = 64
-WORKER_TIMEOUT = 4
-HOST_TIMEOUT = 6
+LIVE_MAX_TEXT_BYTES = 128 * 1024
+MAX_PARTS = 512
+WORKER_TIMEOUT = 12
+HOST_TIMEOUT = 14
 
 _MANAGED_ARG = "--managed-read"
 _START_READ = b"R"
@@ -76,13 +89,24 @@ _ASSISTANT_FIELDS = {
     "tool": {"type", "id", "name", "executed", "native", "state", "time"},
 }
 _USER_ATTACHMENTS = {
-    "files": {"data", "mime", "source", "name", "description", "mention"},
+    "files": {
+        "data",
+        "mime",
+        "source",
+        "name",
+        "description",
+        "mention",
+        "uri",
+        "bytes",
+        "width",
+        "height",
+    },
     "agents": {"name", "mention"},
     "skills": {"id", "name", "text", "mention"},
 }
 _TOOL_STATE_FIELDS = {
     "streaming": {"status", "input"},
-    "running": {"status", "input", "metadata"},
+    "running": {"status", "input", "metadata", "data"},
     "completed": {"status", "input", "metadata", "content"},
     "error": {"status", "input", "error", "metadata", "content"},
 }
@@ -164,11 +188,21 @@ def _data(reply):
     return reply["data"]
 
 
-def _snapshot(fetch, origin, directory, route, ident):
+def _snapshot(
+    fetch,
+    origin,
+    directory,
+    route,
+    ident,
+    expected_version=NATIVE_VERSION,
+    *,
+    live_attached=False,
+):
     info = fetch("/api/info")
     if (
         not isinstance(info, dict)
-        or info.get("version") != NATIVE_VERSION
+        or not _is_studio_version(expected_version)
+        or info.get("version") != expected_version
         or info.get("urls") != [origin]
         or type(pid := info.get("pid")) is not int
         or not 0 < pid <= 2**53 - 1
@@ -183,22 +217,36 @@ def _snapshot(fetch, origin, directory, route, ident):
         or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id) is None
     ):
         _refuse()
-    project_dir = _directory(project.get("directory"))
-    canonical = _directory(project.get("canonical"))
-    path = PurePosixPath(directory)
-    if not path.is_relative_to(project_dir):
-        _refuse()
-    relative = path.relative_to(project_dir)
-    subpath = None if relative == PurePosixPath(".") else str(relative)
+    if project_id == "global" and project.get("directory") == "/":
+        project_dir = "/"
+        canonical = (
+            "/"
+            if project.get("canonical") == "/"
+            else _directory(project.get("canonical"))
+        )
+        subpath = None
+    else:
+        project_dir = _directory(project.get("directory"))
+        canonical = _directory(project.get("canonical"))
+        path = PurePosixPath(directory)
+        if not path.is_relative_to(project_dir):
+            _refuse()
+        relative = path.relative_to(project_dir)
+        subpath = None if relative == PurePosixPath(".") else str(relative)
     session = _data(fetch(route))
     if (
         not isinstance(session, dict)
         or session.get("id") != ident
-        or session.get("location") != {"directory": directory}
-        or session.get("projectID") != project_id
-        or session.get("subpath") != subpath
-        or "revert" in session
-        or "fork" in session
+        or (
+            not live_attached
+            and (
+                session.get("location") != {"directory": directory}
+                or session.get("projectID") != project_id
+                or session.get("subpath") != subpath
+                or "revert" in session
+                or "fork" in session
+            )
+        )
         or not isinstance(times := session.get("time"), dict)
         or not all(_timestamp(times.get(key)) for key in ("created", "updated"))
         or (
@@ -283,7 +331,7 @@ def _check_tool(part):
             _refuse()
         return
     items = state["content"]
-    if not isinstance(items, list) or not 0 < len(items) <= MAX_PARTS:
+    if not isinstance(items, list) or len(items) > MAX_PARTS:
         _refuse()
     for item in items:
         if not isinstance(item, dict):
@@ -355,14 +403,140 @@ def _project_message(raw, seen, hidden):
     return {"id": ident, "role": kind, "text": text, "truncated": clipped}
 
 
-def _conversation(request, origin, directory, ident, hidden):
+def _snapshot_scope(snapshot):
+    pid, project_dir, canonical, project_id, session = snapshot
+    return (
+        pid,
+        project_dir,
+        canonical,
+        project_id,
+        session.get("id"),
+        session.get("location"),
+        session.get("projectID"),
+        session.get("subpath"),
+        session.get("parentID"),
+        session.get("title"),
+        "revert" in session,
+        "fork" in session,
+    )
+
+
+def _project_live_message(raw, seen, hidden):
+    """Project verified user/assistant text on a live attached Studio workspace."""
+    if (
+        not isinstance(raw, dict)
+        or not _message_id(ident := raw.get("id"))
+        or ident in seen
+        or not isinstance(kind := raw.get("type"), str)
+        or not isinstance(times := raw.get("time"), dict)
+        or not _timestamp(times.get("created"))
+    ):
+        _refuse()
+    seen.add(ident)
+    files_meta = []
+    if kind == "user":
+        text = raw.get("text")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            return None
+        raw_files = raw.get("files")
+        if isinstance(raw_files, list):
+            for item in raw_files[:16]:
+                if not isinstance(item, dict):
+                    continue
+                fname, _ = _plain(
+                    str(item.get("name") or item.get("filename") or "attachment"),
+                    128,
+                    hidden,
+                )
+                fmime, _ = _plain(
+                    str(item.get("mime") or ""),
+                    64,
+                    hidden,
+                )
+                if fname.strip():
+                    files_meta.append({"name": fname.strip(), "mime": fmime.strip()})
+    elif kind == "assistant":
+        parts = raw.get("content")
+        if not isinstance(parts, list):
+            return None
+        text_parts = []
+        for part in parts[:MAX_PARTS]:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                text_parts.append(part["text"])
+        text = "\n\n".join(text_parts)
+    else:
+        return None
+    text, clipped = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
+    if any(secret in ident for secret in hidden):
+        _refuse()
+    if not text.strip() and not files_meta:
+        return None
+    row = {"id": ident, "role": kind, "text": text, "truncated": clipped}
+    if files_meta:
+        row["files"] = files_meta
+    return row
+
+
+def _job_is_live_running(job, session_id, active_sessions):
+    """Return True only if an OpenCode job is genuinely running for `session_id`."""
+    if not isinstance(job, dict) or job.get("status") != "running":
+        return False
+    job_sid = job.get("sessionID")
+    if isinstance(job_sid, str) and job_sid and job_sid != session_id:
+        return False
+    if job.get("kind") == "subagent":
+        if not isinstance(active_sessions, dict) or not active_sessions:
+            return False
+        child_sid = None
+        for key in ("childSessionID", "child_session_id"):
+            val = job.get(key)
+            if isinstance(val, str) and val:
+                child_sid = val
+                break
+        if child_sid is None:
+            rec = job.get("recovery")
+            if isinstance(rec, dict) and isinstance(rec.get("childSessionID"), str):
+                child_sid = rec["childSessionID"]
+        if child_sid is None:
+            meta = job.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("sessionID"), str):
+                child_sid = meta["sessionID"]
+        if child_sid is None:
+            jid = job.get("id")
+            if isinstance(jid, str) and jid.startswith("ses"):
+                child_sid = jid
+        if child_sid is not None:
+            return child_sid in active_sessions
+        # Subagent job with no identifiable child ID cannot be verified as active
+        # unless at least one non-parent session is actively running.
+        return any(k != session_id for k in active_sessions)
+    return True
+
+
+def _conversation(
+    request,
+    origin,
+    directory,
+    ident,
+    hidden,
+    expected_version=NATIVE_VERSION,
+    *,
+    live_attached=False,
+):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
-    remaining = MAX_NATIVE_BYTES
+    remaining = LIVE_MAX_NATIVE_BYTES if live_attached else MAX_NATIVE_BYTES
+    reply_cap = LIVE_MAX_REPLY_BYTES if live_attached else MAX_REPLY_BYTES
 
     def fetch(path):
         nonlocal remaining
-        limit = min(MAX_REPLY_BYTES, remaining)
+        limit = min(reply_cap, remaining)
         if limit <= 0:
             _refuse()
         payload = request(path, limit)
@@ -373,37 +547,182 @@ def _conversation(request, origin, directory, ident, hidden):
 
     route = "/api/session/" + ident
     messages = route + "/message"
-    before = _snapshot(fetch, origin, directory, route, ident)
-    _require_unmoved(fetch, messages)
-    title, _ = _plain(before[-1].get("title", ident), MAX_TITLE_BYTES, hidden)
+    before = _snapshot(
+        fetch,
+        origin,
+        directory,
+        route,
+        ident,
+        expected_version=expected_version,
+        live_attached=live_attached,
+    )
+    if not live_attached:
+        _require_unmoved(fetch, messages)
+    raw_title = before[-1].get("title")
+    title, _ = _plain(
+        ident if raw_title is None else raw_title, MAX_TITLE_BYTES, hidden
+    )
     rows, seen, cursors = [], set(), set()
+    active_tools = []
+    has_live_reasoning = False
+    has_live_text = False
+    saw_newest_turn = False
     cursor = None
-    for _ in range(MAX_PAGES):
+    for page_idx in range(MAX_PAGES):
         query = {"limit": PAGE_SIZE}
         query.update({"order": "desc"} if cursor is None else {"cursor": cursor})
         items, cursor = _page(fetch(messages + "?" + urlencode(query)), PAGE_SIZE)
         for raw in items:
-            row = _project_message(raw, seen, hidden)
+            if (
+                live_attached
+                and page_idx == 0
+                and not saw_newest_turn
+                and isinstance(raw, dict)
+            ):
+                rkind = raw.get("type")
+                if rkind == "idle":
+                    saw_newest_turn = True
+                elif rkind == "assistant":
+                    saw_newest_turn = True
+                    parts = raw.get("content")
+                    if isinstance(parts, list):
+                        for part in parts[:MAX_PARTS]:
+                            if not isinstance(part, dict):
+                                continue
+                            pkind = part.get("type")
+                            if pkind == "tool":
+                                st = part.get("state")
+                                if isinstance(st, dict) and st.get("status") in (
+                                    "streaming",
+                                    "running",
+                                ):
+                                    tname = part.get("name")
+                                    if isinstance(tname, str) and tname.strip():
+                                        clean_name, _ = _plain(
+                                            tname.strip(), 48, hidden
+                                        )
+                                        if (
+                                            clean_name
+                                            and clean_name not in active_tools
+                                            and len(active_tools) < 4
+                                        ):
+                                            active_tools.append(clean_name)
+                            elif pkind == "reasoning":
+                                has_live_reasoning = True
+                            elif (
+                                pkind == "text"
+                                and isinstance(part.get("text"), str)
+                                and part["text"].strip()
+                            ):
+                                has_live_text = True
+            row = (
+                _project_live_message(raw, seen, hidden)
+                if live_attached
+                else _project_message(raw, seen, hidden)
+            )
             if row is not None:
-                # List rows do not echo the session ID. Cross-check each row
-                # that will be disclosed via the native session+message route.
-                if _data(fetch(messages + "/" + row["id"])) != raw:
-                    _refuse()
+                if not live_attached:
+                    # List rows do not echo the session ID. Cross-check each row
+                    # that will be disclosed via the native session+message route.
+                    if _data(fetch(messages + "/" + row["id"])) != raw:
+                        _refuse()
                 rows.append(row)
         if cursor is None:
             break
         if cursor in cursors:
             _refuse()
         cursors.add(cursor)
-    _require_unmoved(fetch, messages)
-    if _snapshot(fetch, origin, directory, route, ident) != before:
+    if not live_attached:
+        _require_unmoved(fetch, messages)
+    after = _snapshot(
+        fetch,
+        origin,
+        directory,
+        route,
+        ident,
+        expected_version=expected_version,
+        live_attached=live_attached,
+    )
+    if _snapshot_scope(after) != _snapshot_scope(before):
         _refuse()
-    return {
+    ordered = rows[::-1]  # Native's descending walk, presented oldest first.
+    has_earlier = cursor is not None
+    result = {
         "sessionID": ident,
         "title": title.strip() or ident,
-        "messages": rows[::-1],  # Native's descending walk, presented oldest first.
-        "hasEarlier": cursor is not None,
+        "messages": ordered,
+        "hasEarlier": has_earlier,
     }
+    if live_attached:
+        # Best-effort live activity signal strictly AFTER required snapshot checks
+        # so an unavailable optional endpoint never aborts transcript reads.
+        running = False
+        active_state_type = ""
+        active_map = {}
+        running_jobs = 0
+        try:
+            raw_active = _data(fetch("/api/session/active"))
+            if isinstance(raw_active, dict):
+                active_map = raw_active
+                if ident in raw_active:
+                    running = True
+                    entry = raw_active.get(ident)
+                    if isinstance(entry, dict) and isinstance(entry.get("type"), str):
+                        active_state_type = entry["type"].strip().lower()
+        except Exception:
+            pass
+        try:
+            raw_jobs = _data(
+                fetch("/api/experimental/job?" + urlencode({"sessionID": ident}))
+            )
+            if isinstance(raw_jobs, list):
+                running_jobs = sum(
+                    1
+                    for j in raw_jobs[:64]
+                    if _job_is_live_running(j, ident, active_map)
+                )
+        except Exception:
+            pass
+        if not running:
+            active_tools = []
+        if running or active_tools or running_jobs > 0:
+            if active_tools:
+                phase = "tool"
+                shown = ", ".join(active_tools[:2])
+                more = f" (+{len(active_tools) - 2})" if len(active_tools) > 2 else ""
+                label = f"Running {shown}{more}…"
+            elif active_state_type == "retry":
+                phase = "retrying"
+                label = "Retrying request…"
+            elif running and (has_live_reasoning or not has_live_text):
+                phase = "thinking"
+                label = "Thinking…"
+            elif running:
+                phase = "responding"
+                label = "Responding…"
+            else:
+                phase = "jobs"
+                noun = "task" if running_jobs == 1 else "tasks"
+                label = f"{running_jobs} background {noun} running…"
+            result["activity"] = {
+                "running": running,
+                "phase": phase,
+                "label": label,
+                "tools": active_tools,
+                "jobs": running_jobs,
+            }
+        while (
+            len(
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
+            > MAX_OUTPUT_BYTES
+            and ordered
+        ):
+            ordered.pop(0)
+            result["hasEarlier"] = True
+    return result
 
 
 def _request(port, authorization, path, budget):
@@ -430,7 +749,10 @@ def _request(port, authorization, path, budget):
                 or response.headers.get_all("Content-Encoding", [])
                 not in ([], ["identity"])
                 or len(sizes) != 1
-                or re.fullmatch(r"[1-9][0-9]{0,6}", sizes[0]) is None
+                or re.fullmatch(
+                    r"[1-9][0-9]{0," + str(len(str(budget)) - 1) + r"}", sizes[0]
+                )
+                is None
                 or not 0 < (size := int(sizes[0])) <= budget
             ):
                 _refuse()
@@ -449,7 +771,7 @@ def _arm_worker():
     signal.setitimer(signal.ITIMER_REAL, WORKER_TIMEOUT)
 
 
-def _worker_output(url, directory, ident, check):
+def _worker_output(url, directory, ident, expected_version=NATIVE_VERSION, *, check):
     origin, port = _endpoint(url)
     if os.getcwd() != _directory(directory):
         _refuse()
@@ -462,7 +784,14 @@ def _worker_output(url, directory, ident, check):
         check()
         return _request(port, "Basic " + token, path, limit)
 
-    value = _conversation(request, origin, directory, ident, (password, token))
+    value = _conversation(
+        request,
+        origin,
+        directory,
+        ident,
+        (password, token),
+        expected_version=expected_version,
+    )
     output = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )
@@ -610,8 +939,8 @@ def _read_conversation(
             or not isinstance(workspace := data.get("id"), str)
             or not workspace
             or connection.get("workspace") != workspace
-            or data.get("opencode_version") != NATIVE_VERSION
-            or connection.get("version") != NATIVE_VERSION
+            or not _is_studio_version(data.get("opencode_version"))
+            or connection.get("version") != data.get("opencode_version")
             or not _session_id(ident)
         ):
             _refuse()
@@ -641,6 +970,11 @@ def _read_conversation(
                 url,
                 directory,
                 ident,
+                *(
+                    ()
+                    if data["opencode_version"] == NATIVE_VERSION
+                    else (data["opencode_version"],)
+                ),
             ],
         )
         value = _display_value(bridge(command, end), ident, hidden)

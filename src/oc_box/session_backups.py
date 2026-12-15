@@ -15,6 +15,7 @@ review plan in the same process, and create fresh unprivileged native IDs only.
 
 import contextlib
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -163,6 +164,10 @@ def _unchanged(catalog, selected):
 
 
 def _export(catalog, ident):
+    return _export_readback(catalog.request, ident)
+
+
+def _export_readback(native_request, ident):
     # checked_export intentionally preserves native's count-only interrupted
     # history annotation. Bound its transport and refuse incomplete pagination,
     # including empty pages with a non-null cursor (which older bridges stop at).
@@ -170,10 +175,10 @@ def _export(catalog, ident):
 
     def request(method, path, body=None):
         nonlocal pages, projected_bytes, projected_count
-        value = _domain(sessions._call, catalog.request, method, path, body)
+        value = _domain(sessions._call, native_request, method, path, body)
         if urlsplit(path).path.endswith("/message"):
             pages += 1
-            if (
+            if not sessions._stock_terminal_page(value) and (
                 not isinstance(value, dict)
                 or not isinstance(value.get("data"), list)
                 or not isinstance(value.get("cursor"), dict)
@@ -217,7 +222,7 @@ def _directory(value):
     )
 
 
-def _validate_tree(payload):
+def _validate_tree(payload, *, require_order=True):
     if (
         not isinstance(payload, dict)
         or set(payload) != {"source", "sessions"}
@@ -301,7 +306,7 @@ def _validate_tree(payload):
             if total_messages > MAX_MESSAGES:
                 _fail("history-limit")
     ordered = _domain(sessions._descendants, infos, source["id"])
-    if ordered != infos:
+    if len(ordered) != len(infos) or (require_order and ordered != infos):
         _fail("invalid-session-tree")
     return infos
 
@@ -330,12 +335,20 @@ def _parent(path, *, writing=False):
     if ".." in path.parts or path.name in ("", ".", ".."):
         _fail("unsafe-path")
     descriptor = None
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_CLOEXEC
+        | os.O_NOFOLLOW
+    )
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    parts = path.parent.parts[1:]
     try:
-        descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        for component in path.parent.parts[1:]:
+        descriptor = os.open("/", ancestor if parts else leaf_flags)
+        for index, component in enumerate(parts, 1):
             child = os.open(
                 component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                leaf_flags if index == len(parts) else ancestor,
                 dir_fd=descriptor,
             )
             os.close(descriptor)
@@ -494,7 +507,50 @@ def _unpack(source, directory):
         _fail("invalid-envelope")
 
 
-def _load(path, identities):
+class _CiphertextReader:
+    """Measure the very bytes unpacked, without a second pathname read."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        chunk = self.stream.read(size)
+        self.size += len(chunk)
+        self.digest.update(chunk)
+        return chunk
+
+    def identity(self):
+        return _VerifiedStudioCiphertext(self.size, self.digest.hexdigest())
+
+
+def _recheck_studio_input(path, parent, reviewed_file):
+    with _parent(path) as (reopened, canonical):
+        named = os.stat(canonical, dir_fd=reopened, follow_symlinks=False)
+        if (
+            not os.path.samestat(os.fstat(parent), os.fstat(reopened))
+            or list(_crypto_module()._file_stamp(named)) != reviewed_file
+        ):
+            _fail("selection-changed")
+
+
+def _load(
+    path,
+    identities,
+    *,
+    reviewed_parent=None,
+    reviewed_file=None,
+    verify_ciphertext=None,
+):
+    if verify_ciphertext is not None and (
+        type(reviewed_parent) is not list
+        or len(reviewed_parent) != 2
+        or type(reviewed_file) is not list
+        or len(reviewed_file) != 5
+        or any(type(value) is not int for value in (*reviewed_parent, *reviewed_file))
+    ):
+        _fail("selection-changed")
     crypto = _crypto_module()
 
     with (
@@ -503,6 +559,10 @@ def _load(path, identities):
     ):
         directory = Path(temporary)
         try:
+            if reviewed_parent is not None:
+                parent_info = os.fstat(parent)
+                if [parent_info.st_dev, parent_info.st_ino] != reviewed_parent:
+                    _fail("selection-changed")
             fd = os.open(
                 name,
                 os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -518,7 +578,29 @@ def _load(path, identities):
                     or info.st_size > MAX_ENVELOPE
                 ):
                     _fail("unsafe-input")
-                _unpack(source, directory)
+                if (
+                    reviewed_file is not None
+                    and list(crypto._file_stamp(info)) != reviewed_file
+                ):
+                    _fail("selection-changed")
+                reader = (
+                    source if verify_ciphertext is None else _CiphertextReader(source)
+                )
+                _unpack(reader, directory)
+                if (
+                    reviewed_file is not None
+                    and list(crypto._file_stamp(os.fstat(source.fileno())))
+                    != reviewed_file
+                ):
+                    _fail("selection-changed")
+                if verify_ciphertext is not None:
+                    if (
+                        stat.S_IMODE(info.st_mode) != 0o600
+                        or reader.size != info.st_size
+                    ):
+                        _fail("selection-changed")
+                    _recheck_studio_input(path, parent, reviewed_file)
+                    verify_ciphertext(reader.identity())
         except OSError:
             _fail("file-operation-failed")
         _crypto(crypto.tools)
@@ -542,7 +624,152 @@ def _load(path, identities):
         payload = _decode(_decrypt(directory / "sessions.age", private, MAX_HISTORY))
         if _review(payload) != manifest["review"]:
             _fail("manifest-mismatch")
+        if verify_ciphertext is not None:
+            try:
+                _recheck_studio_input(path, parent, reviewed_file)
+            except OSError:
+                _fail("selection-changed")
         return payload
+
+
+def _stage_tree(directory, payload, review, recipients, minimum, *, protect=None):
+    crypto = _crypto_module()
+    _, recipient = _crypto(
+        crypto.generate_key,
+        tuple(recipients),
+        directory / "key.age",
+        minimum=minimum,
+        **({"protect": protect} if protect is not None else {}),
+    )
+    _crypto(crypto.encrypt_bytes, _json(payload), recipient, directory / "sessions.age")
+    manifest = {
+        "format": FORMAT,
+        "format_version": VERSION,
+        "review": review,
+        "components": {
+            entry: crypto.digest(directory / entry)
+            for entry in ("key.age", "sessions.age")
+        },
+    }
+    _crypto(
+        crypto.encrypt_bytes,
+        _json(manifest, MAX_METADATA // 2),
+        recipient,
+        directory / "manifest.age",
+    )
+
+
+class _PackedCiphertext:
+    """Measure the bounded tar bytes accepted by the unnamed output."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        count = len(data)
+        if self.size + count > MAX_ENVELOPE:
+            _fail("envelope-limit")
+        if self.stream.write(data) != count:
+            _fail("file-operation-failed")
+        self.size += count
+        self.digest.update(data)
+        return count
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _VerifiedStudioCiphertext:
+    size: int
+    sha256: str
+
+
+def _verify_studio_archive(output, parent, fd, size, digest):
+    stamp = _crypto_module()._file_stamp
+    named_fd = os.open(
+        output.name,
+        os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=parent,
+    )
+    try:
+        info = os.fstat(named_fd)
+        if (
+            not os.path.samestat(info, os.fstat(fd))
+            or not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_size != size
+        ):
+            _fail("publication-unconfirmed")
+        actual = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = os.read(named_fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                _fail("publication-unconfirmed")
+            actual.update(chunk)
+            remaining -= len(chunk)
+        if os.read(named_fd, 1) or actual.digest() != digest:
+            _fail("publication-unconfirmed")
+
+        with _parent(output, writing=True) as (reopened, name):
+            if not os.path.samestat(os.fstat(parent), os.fstat(reopened)):
+                _fail("publication-unconfirmed")
+            named = os.stat(name, dir_fd=reopened, follow_symlinks=False)
+            current = os.fstat(named_fd)
+            expected = stamp(info)
+            if (
+                stamp(named) != expected
+                or stamp(current) != expected
+                or current.st_mode != info.st_mode
+                or current.st_uid != info.st_uid
+                or current.st_nlink != info.st_nlink
+            ):
+                _fail("publication-unconfirmed")
+    finally:
+        os.close(named_fd)
+
+
+def _publish_studio_tree(output, parent_identity, payload, *, protect):
+    """Encrypted, exact-output publication for the verified retained writer."""
+    if __package__:
+        from . import backups
+    else:
+        import backups
+
+    review = _review(payload)
+    with _parent(output, writing=True) as (parent, name):
+        info = os.fstat(parent)
+        if (info.st_dev, info.st_ino) != parent_identity:
+            _fail("selection-changed")
+        _absent(parent, name)
+        with backups._unnamed_archive(parent) as fd:
+            os.fchmod(fd, 0o600)
+            with tempfile.TemporaryDirectory(
+                prefix="oc-box-encrypted-sessions-"
+            ) as temporary:
+                directory = Path(temporary)
+                _stage_tree(directory, payload, review, (), None, protect=protect)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    packed = _PackedCiphertext(stream)
+                    _pack(directory, packed)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            if not 0 < packed.size == os.fstat(fd).st_size:
+                _fail("file-operation-failed")
+            digest = packed.digest.digest()
+            with _parent(output, writing=True) as (reopened, _):
+                if not os.path.samestat(info, os.fstat(reopened)):
+                    _fail("selection-changed")
+            backups._link_archive(fd, parent, name)
+            # A failed check after linking cannot take back the published name.
+            try:
+                os.fsync(parent)
+                _verify_studio_archive(output, parent, fd, packed.size, digest)
+            except (OSError, SessionBackupError):
+                _fail("publication-unconfirmed")
+            return _VerifiedStudioCiphertext(packed.size, digest.hex())
 
 
 def backup(
@@ -602,7 +829,6 @@ def backup(
             _fail("snapshot-changed")
         _unchanged(catalog, selected)
         review = _review(payload)
-        crypto = _crypto_module()
 
         temporary_name = ".ocsession-" + secrets.token_hex(16)
         created = False
@@ -611,33 +837,7 @@ def backup(
                 prefix="oc-box-encrypted-sessions-"
             ) as temporary:
                 directory = Path(temporary)
-                private, recipient = _crypto(
-                    crypto.generate_key,
-                    tuple(recipients),
-                    directory / "key.age",
-                    minimum=minimum,
-                )
-                _crypto(
-                    crypto.encrypt_bytes,
-                    _json(payload),
-                    recipient,
-                    directory / "sessions.age",
-                )
-                manifest = {
-                    "format": FORMAT,
-                    "format_version": VERSION,
-                    "review": review,
-                    "components": {
-                        entry: crypto.digest(directory / entry)
-                        for entry in ("key.age", "sessions.age")
-                    },
-                }
-                _crypto(
-                    crypto.encrypt_bytes,
-                    _json(manifest, MAX_METADATA // 2),
-                    recipient,
-                    directory / "manifest.age",
-                )
+                _stage_tree(directory, payload, review, recipients, minimum)
                 descriptor = os.open(
                     temporary_name,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -660,7 +860,6 @@ def backup(
                     follow_symlinks=False,
                 )
                 os.fsync(parent)
-                del private
         except FileExistsError:
             _fail("output-exists")
         except OSError:
@@ -676,10 +875,24 @@ def backup(
     }
 
 
-def inspect(input, *, identities=(), read_only=False, demo=False):
-    """Return allowlisted review metadata only, never decrypted messages."""
+def inspect(
+    input,
+    *,
+    identities=(),
+    read_only=False,
+    demo=False,
+    reviewed_parent=None,
+    reviewed_file=None,
+):
+    """Return only review metadata, enforcing any supplied pins on the actual read."""
     _gate(read_only=read_only, demo=demo, inspect_only=True)
-    return _review(_load(input, tuple(identities)))
+    payload = _load(
+        input,
+        tuple(identities),
+        reviewed_parent=reviewed_parent,
+        reviewed_file=reviewed_file,
+    )
+    return _review(payload)
 
 
 class RestorePlan:
@@ -729,7 +942,34 @@ def _fresh(prefix, used):
     _fail("identity-collision")
 
 
-def _imports(payload, directory, used):
+def _studio_fresh_id(prefix, ident):
+    return type(ident) is str and re.fullmatch(prefix + r"_[0-9a-f]{32}", ident)
+
+
+def _require_studio_inline_history(message):
+    # Stock 2.4.1 import may externalize user files or tool file results
+    # into additional native blob tables. The current delta proof does not
+    # admit those effects. Keep the archive intact and refuse instead.
+    if "files" in message and message["files"] != []:
+        _fail("native-restore-media-unverified")
+    content = message.get("content")
+    if type(content) is not list:
+        return
+    for part in content:
+        if type(part) is dict and part.get("type") == "tool":
+            state = part.get("state")
+            items = state.get("content") if type(state) is dict else None
+            if items is not None and (
+                type(items) is not list
+                or any(
+                    type(item) is not dict or item.get("type") == "file"
+                    for item in items
+                )
+            ):
+                _fail("native-restore-media-unverified")
+
+
+def _imports(payload, directory, used, *, project_id="global"):
     # Fresh also means different from the source even when restoring into an
     # otherwise empty, unrelated store.
     used.update(item["info"]["id"] for item in payload["sessions"])
@@ -758,7 +998,7 @@ def _imports(payload, directory, used):
         # fork/revert, permissions, arbitrary metadata or subpath is reactivated.
         info = {
             "id": session_ids[old["id"]],
-            "projectID": "global",
+            "projectID": project_id,
             "location": {"directory": directory},
             "title": old.get("title", "Session"),
             "time": {
@@ -801,11 +1041,157 @@ def _imports(payload, directory, used):
     return result
 
 
+def _validate_studio_root_requests(requests, *, workspace, project, directory):
+    """Bind the host's prepared request grammar to the independently read scope."""
+    location = {"directory": directory}
+    fixed_info = {
+        "projectID": project,
+        "location": location,
+        "permissions": [],
+        "cost": 0,
+        "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache": {"read": 0, "write": 0},
+        },
+    }
+
+    def require(condition):
+        if not condition:
+            _fail("invalid-restore-requests")
+
+    require(
+        type(requests) is list
+        and 1 <= len(requests) <= MAX_SESSIONS
+        and type(workspace) is str
+        and re.fullmatch(r"[0-9a-f]{32}", workspace)
+        and type(project) is str
+        and project != "global"
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project)
+        and _directory(directory)
+    )
+    originals, targets, parts = set(), set(), []
+    for request in requests:
+        require(
+            type(request) is dict
+            and request.keys() == {"info", "messages", "location"}
+            and request["location"] == location
+            and type(info := request["info"]) is dict
+            and type(request["messages"]) is list
+        )
+        permitted = fixed_info.keys() | {"id", "title", "time", "metadata"}
+        if targets:
+            permitted |= {"parentID"}
+        require(
+            info.keys() == permitted
+            and _studio_fresh_id("ses", ident := info["id"])
+            and ident not in targets
+            and (
+                not targets
+                or (
+                    _studio_fresh_id("ses", info["parentID"])
+                    and info["parentID"] in targets
+                )
+            )
+            and _json({key: info[key] for key in fixed_info}) == _json(fixed_info)
+            and type(times := info["time"]) is dict
+            and times.keys()
+            in ({"created", "updated"}, {"created", "updated", "archived"})
+            and type(metadata := info["metadata"]) is dict
+            and metadata.keys() == {"oc-box.session-backup"}
+            and type(provenance := metadata["oc-box.session-backup"]) is dict
+            and provenance.keys()
+            in ({"version", "source"}, {"version", "source", "interrupted"})
+            and type(provenance.get("version")) is int
+            and provenance["version"] == VERSION
+            and type(source := provenance.get("source")) is dict
+            and source.keys() == {"origin", "store", "id"}
+            and source["origin"] == "workspace"
+            and source["store"] == workspace
+            and type(old_id := source["id"]) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", old_id)
+            and old_id not in originals
+        )
+        part = {"info": info, "messages": request["messages"]}
+        if "interrupted" in provenance:
+            part[bridge.INTERRUPTED] = provenance["interrupted"]
+        parts.append(part)
+        targets.add(ident)
+        originals.add(old_id)
+    require(targets.isdisjoint(originals))
+    _validate_tree(
+        {
+            "source": {
+                "origin": "workspace",
+                "store": workspace,
+                "id": parts[0]["info"]["id"],
+            },
+            "sessions": parts,
+        },
+        require_order=False,
+    )
+    message_ids = {message["id"] for part in parts for message in part["messages"]}
+    for part in parts:
+        for message in part["messages"]:
+            require(
+                _studio_fresh_id("msg", message["id"])
+                and message.get("sessionID", part["info"]["id"]) == part["info"]["id"]
+            )
+            _require_studio_inline_history(message)
+            metadata = message.get("metadata")
+            if (
+                message["type"] == "compaction"
+                and type(metadata) is dict
+                and "keepID" in metadata
+            ):
+                keep = metadata["keepID"]
+                require(type(keep) is str and keep in message_ids)
+
+
+def _decode_studio_root_requests(
+    payload, *, member_count, workspace, project, directory
+):
+    """Decode just one canonical prepared batch inside the retained frame limit."""
+    if __package__:
+        from .web_studio_guest_prepared_wire import RESTORE_LIMIT
+    else:
+        from web_studio_guest_prepared_wire import RESTORE_LIMIT
+
+    if (
+        type(payload) is not bytes
+        or not 1 <= len(payload) <= RESTORE_LIMIT
+        or type(member_count) is not int
+        or not 1 <= member_count <= MAX_SESSIONS
+    ):
+        _fail("invalid-restore-requests")
+    requests = _decode(payload)
+    if (
+        type(requests) is not list
+        or len(requests) != member_count
+        or _json(requests, RESTORE_LIMIT) != payload
+    ):
+        _fail("invalid-restore-requests")
+    _validate_studio_root_requests(
+        requests, workspace=workspace, project=project, directory=directory
+    )
+    return requests
+
+
 def prepare_restore(
-    catalog, input, directory, *, identities=(), read_only=False, demo=False
+    catalog,
+    input,
+    directory,
+    *,
+    identities=(),
+    read_only=False,
+    demo=False,
+    reviewed_parent=None,
+    reviewed_file=None,
 ):
     """Decrypt/validate first, then bind a metadata-only review to a quiet target.
 
+    Enforce supplied archive identities on the descriptor-based read before unlock.
     No import occurs here. Keep this object only in the foreground child and
     pass it to restore after the user confirms its review, or close on cancel.
     """
@@ -814,7 +1200,12 @@ def prepare_restore(
     if not _directory(directory):
         _fail("invalid-directory")
     directory = "/" + "/".join(part for part in directory.split("/") if part)
-    payload = _load(input, tuple(identities))
+    payload = _load(
+        input,
+        tuple(identities),
+        reviewed_parent=reviewed_parent,
+        reviewed_file=reviewed_file,
+    )
     review = _review(payload)
     inventory = _inventory(catalog)
     ownership = _quiet(catalog, [item["id"] for item in inventory])
@@ -836,18 +1227,69 @@ def prepare_restore(
     return RestorePlan(catalog, inventory, ownership, imports, review)
 
 
-def _verify(catalog, expected):
+def _verify(catalog, expected, *, exact_project=False):
+    return _verify_readback(catalog.request, expected, exact_project=exact_project)
+
+
+def _studio_root_info(info):
+    """Keep immutable restore metadata, excluding only the native update stamp."""
+    required = {
+        "id",
+        "projectID",
+        "location",
+        "title",
+        "permissions",
+        "metadata",
+        "cost",
+        "tokens",
+        "time",
+    }
+    if (
+        type(info) is not dict
+        or info.keys() not in (required, required | {"parentID"})
+        or type(times := info["time"]) is not dict
+        or times.keys()
+        not in ({"created", "updated"}, {"created", "updated", "archived"})
+        or any(
+            type(value) not in (int, float) or not 0 <= value <= 2**53 - 1
+            for value in times.values()
+        )
+        or type(info["cost"]) not in (int, float)
+        or info["cost"] != 0
+    ):
+        _fail("import-verification-failed")
+    return {
+        **info,
+        "cost": 0,
+        "time": {
+            name: float(value) for name, value in times.items() if name != "updated"
+        },
+    }
+
+
+def _verify_readback(request, expected, *, exact_project=False):
     ident = expected["info"]["id"]
     info = _domain(
-        sessions._call, catalog.request, "GET", "/api/session/" + quote(ident, safe="")
+        sessions._call, request, "GET", "/api/session/" + quote(ident, safe="")
     )
     info = info.get("data") if isinstance(info, dict) else None
     if not isinstance(info, dict):
         _fail("import-verification-failed")
-    actual = _export(catalog, ident)
+    actual = _export_readback(request, ident)
+    if exact_project:
+        reviewed = _json(_studio_root_info(expected["info"]))
     for observed in (info, actual.get("info", {})):
         if not isinstance(observed, dict):
             _fail("import-verification-failed")
+        if exact_project:
+            if (
+                observed.get("projectID") != expected["info"]["projectID"]
+                or "workspaceID" in observed
+            ):
+                _fail("native-scope-unverified")
+            if _json(_studio_root_info(observed)) != reviewed:
+                _fail("import-verification-failed")
+            continue
         for key in ("id", "location", "title", "permissions", "metadata", "parentID"):
             if observed.get(key) != expected["info"].get(key):
                 _fail("import-verification-failed")
@@ -870,6 +1312,110 @@ def _verify(catalog, expected):
             _fail("import-verification-failed")
     if actual.get("messages") != expected["messages"] or bridge.INTERRUPTED in actual:
         _fail("import-verification-failed")
+
+
+def _studio_inventory(request, *, project=None, directory=None):
+    pages = 0
+    scope_query = (
+        "" if project is None else "&project=" + quote(project, safe="") + "&subpath="
+    )
+
+    def bounded_inventory(method, route):
+        nonlocal pages
+        pages += 1
+        if method != "GET" or pages > 32:
+            _fail("history-limit")
+        page = _domain(sessions._call, request, method, route + scope_query)
+        _json(page, 192 * 1024)
+        if (
+            type(page) is not dict
+            or page.keys() != {"data", "cursor"}
+            or type(rows := page["data"]) is not list
+            or len(rows) > 100
+        ):
+            _fail("native-scope-unverified")
+        if project is not None and not all(
+            type(row) is dict
+            and row.get("projectID") == project
+            and row.get("location") == {"directory": directory}
+            and "subpath" not in row
+            and "workspaceID" not in row
+            for row in rows
+        ):
+            _fail("native-scope-unverified")
+        return page
+
+    try:
+        return sessions.list_sessions(bounded_inventory)
+    except sessions.CatalogError:
+        _fail("native-scope-unverified")
+
+
+def verify_studio_fresh_ids(catalog, ids):
+    """Require absence in the complete, unfiltered original private inventory."""
+    _catalog(catalog)
+    if catalog.origin != "workspace":
+        _fail("native-scope-unverified")
+    _verify_studio_fresh_ids(catalog.request, ids)
+
+
+def _verify_studio_fresh_ids(request, ids):
+    if (
+        type(ids) is not tuple
+        or not 1 <= len(ids) <= MAX_SESSIONS
+        or not all(_studio_fresh_id("ses", ident) for ident in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        _fail("native-scope-unverified")
+    if set(ids).intersection(row["id"] for row in _studio_inventory(request)):
+        _fail("identity-collision")
+
+
+def verify_studio_root_imports(catalog, expected):
+    """Verify root scope and transcripts on a borrowed, pinned native endpoint.
+
+    The positive project/empty-subpath inventory complements GET/export, which
+    both omit ``subpath`` for SQL NULL and empty text. This performs only reads;
+    it supplies neither an import grant nor the required durable delta check.
+    """
+    _catalog(catalog)
+    if catalog.origin != "workspace":
+        _fail("native-scope-unverified")
+    _verify_studio_root_imports(catalog.request, expected)
+
+
+def _verify_studio_root_imports(request, expected):
+    if type(expected) is not list or not 1 <= len(expected) <= MAX_SESSIONS:
+        _fail("native-scope-unverified")
+    try:
+        info = expected[0]["info"]
+        project, directory = info["projectID"], info["location"]["directory"]
+        ids = {item["info"]["id"] for item in expected}
+        in_scope = len(ids) == len(expected) and all(
+            item["info"]["projectID"] == project
+            and item["info"]["location"] == {"directory": directory}
+            and item["location"] == {"directory": directory}
+            and "subpath" not in item["info"]
+            and "workspaceID" not in item["info"]
+            for item in expected
+        )
+    except (KeyError, TypeError):
+        _fail("native-scope-unverified")
+    if (
+        not in_scope
+        or not all(_studio_fresh_id("ses", ident) for ident in ids)
+        or type(project) is not str
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project) is None
+        or project == "global"
+        or not _directory(directory)
+    ):
+        _fail("native-scope-unverified")
+
+    observed = _studio_inventory(request, project=project, directory=directory)
+    if not ids <= {row["id"] for row in observed}:
+        _fail("native-scope-unverified")
+    for item in expected:
+        _verify_readback(request, item, exact_project=True)
 
 
 def restore(catalog, plan, *, read_only=False, demo=False):

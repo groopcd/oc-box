@@ -2,168 +2,24 @@
 
 from contextlib import contextmanager
 import json
-import re
 import socket
 from socketserver import BaseRequestHandler, TCPServer
 from threading import Thread, local
 from time import monotonic, sleep
 from unittest.mock import patch
 
-from oc_box import web_studio_conversation, web_studio_send
-
-
-SEND_TEXT = "Synthetic Studio browser Send: café <literal>"
-REPLY_TEXT = "Synthetic browser Send received."
-MODEL = "gpt-studio-browser-fixture"
-_KEY = "synthetic-not-a-credential"
-_ROUTE = "/v1/chat/completions"
-_BODY_LIMIT = 128 * 1024
-_HEAD_LIMIT = 16 * 1024
-_REFUSAL = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-
-
-class FixtureRefusal(ValueError):
-    pass
-
-
-def require(ok, message):
-    if not ok:
-        raise FixtureRefusal(message)
-
-
-def _read_request(socket_, authority, end):
-    def recv(size):
-        wait = end - monotonic()
-        require(wait > 0, "Synthetic provider request deadline expired.")
-        socket_.settimeout(wait)
-        data = socket_.recv(size)
-        require(data, "Synthetic provider request ended before its declared length.")
-        return data
-
-    pending = bytearray()
-    while (boundary := pending.find(b"\r\n\r\n")) < 0:
-        require(len(pending) < _HEAD_LIMIT, "Synthetic provider headers exceed limit.")
-        pending.extend(recv(min(4096, _HEAD_LIMIT - len(pending))))
-    start, *lines = bytes(pending[:boundary]).split(b"\r\n")
-    require(
-        start == f"POST {_ROUTE} HTTP/1.1".encode("ascii") and len(lines) <= 48,
-        "Synthetic provider received an unexpected method or route.",
-    )
-    fields = {}
-    for line in lines:
-        key, colon, value = line.partition(b":")
-        key = key.lower()
-        require(
-            colon and re.fullmatch(rb"[a-z0-9-]{1,64}", key) and key not in fields,
-            "Synthetic provider received ambiguous headers.",
-        )
-        fields[key] = value.strip(b" ")
-    length = fields.get(b"content-length", b"")
-    require(
-        fields.get(b"host") == authority.encode("ascii")
-        and fields.get(b"authorization") == ("Bearer " + _KEY).encode("ascii")
-        and fields.get(b"content-type") == b"application/json"
-        and not {b"transfer-encoding", b"content-encoding", b"upgrade", b"expect"}
-        & fields.keys()
-        and re.fullmatch(rb"[1-9][0-9]{0,5}", length)
-        and 0 < (size := int(length)) <= _BODY_LIMIT,
-        "Synthetic provider request framing or scope changed.",
-    )
-    body = pending[boundary + 4 :]
-    require(len(body) <= size, "Synthetic provider received surplus bytes.")
-    while len(body) < size:
-        body.extend(recv(min(4096, size - len(body))))
-    return web_studio_conversation._json(bytes(body))
-
-
-def _user_text(message):
-    text = message.get("content")
-    if type(text) is str:
-        return text
-    require(
-        type(text) is list
-        and all(
-            type(part) is dict
-            and part.get("type") == "text"
-            and type(part.get("text")) is str
-            for part in text
-        ),
-        "Synthetic provider received non-text user input.",
-    )
-    return "".join(part["text"] for part in text)
-
-
-def _validate_prompt(value, seed_text):
-    require(
-        type(value) is dict
-        and value.get("model") == MODEL
-        and value.get("stream") is True,
-        "Synthetic provider received an unexpected model or stream profile.",
-    )
-    # Native 2.4.1 may advertise built-in schemas even for a no-tools model
-    # with a tool-deny policy. Accept only the bounded declarations; this
-    # provider cannot issue a tool call and refuses any incoming tool result.
-    tools = value.get("tools", [])
-    require(
-        type(tools) is list
-        and len(tools) <= 64
-        and all(
-            type(item) is dict and item.get("type") == "function" for item in tools
-        ),
-        "Synthetic provider received an unexpected tool declaration.",
-    )
-    require(
-        value.get("tool_choice") in (None, "none", "auto"),
-        "Synthetic provider received a specific tool choice.",
-    )
-    messages = value.get("messages")
-    require(
-        type(messages) is list
-        and 1 <= len(messages) <= 16
-        and all(
-            type(msg) is dict and msg.get("role") in ("system", "user")
-            for msg in messages
-        )
-        and messages[-1].get("role") == "user",
-        "Synthetic provider received an unexpected turn shape.",
-    )
-    texts = [_user_text(msg) for msg in messages if msg["role"] == "user"]
-    require(
-        texts == [seed_text, SEND_TEXT],
-        "Synthetic provider did not receive exactly the selected fixture's two user messages.",
-    )
-
-
-def _reply_wire():
-    chunks = []
-    for delta, finish in (
-        ({"role": "assistant", "content": REPLY_TEXT}, None),
-        ({}, "stop"),
-    ):
-        chunks.append(
-            "data: "
-            + json.dumps(
-                {
-                    "id": "chatcmpl-studio-browser-fixture",
-                    "object": "chat.completion.chunk",
-                    "model": MODEL,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-                    "usage": {
-                        "prompt_tokens": 1,
-                        "completion_tokens": 1,
-                        "total_tokens": 2,
-                    },
-                },
-                separators=(",", ":"),
-            )
-            + "\n\n"
-        )
-    payload = ("".join(chunks) + "data: [DONE]\n\n").encode("ascii")
-    return (
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
-        + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
-        + payload
-    )
+from oc_box import web_studio_send
+from studio_fixture_provider import (
+    MODEL,
+    REPLY_TEXT,
+    SEND_TEXT,
+    FixtureRefusal,
+    ReplyUnconfirmed,
+    answer,
+    provider_config,
+    refuse,
+    require,
+)
 
 
 class Provider(TCPServer):
@@ -186,37 +42,7 @@ class Provider(TCPServer):
         return f"127.0.0.1:{self.server_address[1]}"
 
     def config(self, base):
-        return base | {
-            "model": "fixture/" + MODEL,
-            "warming": False,
-            "lsp": False,
-            "providers": {
-                "fixture": {
-                    "package": "@opencode/ai/providers/openai-compatible",
-                    "settings": {
-                        "baseURL": f"http://{self.authority}/v1",
-                        "apiKey": _KEY,
-                    },
-                    "models": {
-                        MODEL: {
-                            "name": "Synthetic Studio browser Send",
-                            "limit": {"context": 32000, "output": 2000},
-                            "capabilities": {
-                                "tools": False,
-                                "input": ["text"],
-                                "output": ["text"],
-                            },
-                        }
-                    },
-                }
-            },
-            "policies": base["policies"]
-            + [
-                {"action": "provider.use", "resource": "*", "effect": "deny"},
-                {"action": "provider.use", "resource": "fixture", "effect": "allow"},
-                {"action": "tool.use", "resource": "*", "effect": "deny"},
-            ],
-        }
+        return provider_config(base, self.server_address[1])
 
     def handle_error(self, *_):
         self.rejection = "Synthetic provider handler failed."
@@ -246,23 +72,19 @@ class ProviderRequest(BaseRequestHandler):
             require(
                 provider.requests == 1, "Synthetic provider received a second request."
             )
-            _validate_prompt(
-                _read_request(self.request, provider.authority, monotonic() + 3),
-                provider.seed_text,
+            answer(
+                self.request, provider.authority, provider.seed_text, monotonic() + 4
             )
-            self.request.settimeout(1)
-            self.request.sendall(_reply_wire())
             provider.completed += 1
+        except ReplyUnconfirmed:
+            provider.rejection = "Synthetic provider reply write was not confirmed."
+            return  # Do not write a second response after a possible partial reply.
         except FixtureRefusal as error:
             provider.rejection = str(error)  # Only fixed require() messages.
         except Exception:
             provider.rejection = "Synthetic provider I/O or JSON failed."
         if provider.rejection is not None:
-            try:
-                self.request.settimeout(1)
-                self.request.sendall(_REFUSAL)
-            except OSError:
-                pass
+            refuse(self.request, monotonic() + 1)
 
 
 class SendProof:

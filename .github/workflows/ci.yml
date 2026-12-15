@@ -5,6 +5,9 @@ on:
     branches: [master, devel, 'feature/**', 'fix/**']
   pull_request:
   workflow_call:
+  schedule:
+    # Weekly canary against upstream @opencode/cli@latest.
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -96,8 +99,7 @@ jobs:
           python3 -B tests/smoke_sharing_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_attachments_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_drop_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
-          python3 -B tests/smoke_web_sessions_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
-          python3 -B tests/smoke_web_attachments_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
+          python3 -B tests/smoke_web_studio_live_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_ui_state_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_session_backups_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_backup_auth_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/@opencode/cli-linux-x64/bin/opencode"
@@ -217,11 +219,6 @@ jobs:
         run: >-
           python3 -B tests/smoke_attachments_v2.py
           --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-      - name: Authenticated browser attachment transport on verified OpenCode 2.4.1
-        if: matrix.opencode == '2.4.1'
-        run: >-
-          python3 -B tests/smoke_web_attachments_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
 
   opencode-v2-native-2-3-lifecycle:
     runs-on: ubuntu-latest
@@ -271,11 +268,11 @@ jobs:
           python-version: '3.13'
       - name: Install current stable OpenCode 2.x in temporary storage
         run: npm install --prefix "$RUNNER_TEMP/opencode-v2-web" --no-audit --no-fund '@opencode/cli@2'
-      - name: Native authenticated web tab catalog
+      - name: Native Studio live attach and session smoke
         run: |
           opencode="$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
           "$opencode" --version
-          python3 -B tests/smoke_web_sessions_v2.py --opencode "$opencode"
+          python3 -B tests/smoke_web_studio_live_v2.py --opencode "$opencode"
       - name: Native public TUI reports
         run: >-
           python3 -B tests/smoke_ui_state_v2.py
@@ -319,3 +316,33 @@ jobs:
           python-version: '3.13'
       - name: Upgrade the native CLI and require a clean plugin SDK audit
         run: python3 -B tests/smoke_runtime_upgrade_v2.py
+
+  studio-browser-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install OpenCode 2.x and Playwright browser
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-browser" --no-audit --no-fund '@opencode/cli@2'
+          python3 -m venv "$RUNNER_TEMP/studio-browser-tests"
+          "$RUNNER_TEMP/studio-browser-tests/bin/python" -m pip install 'playwright>=1.50'
+          "$RUNNER_TEMP/studio-browser-tests/bin/python" -m playwright install --with-deps "$BROWSER"
+      - name: Live Studio E2E regression in real browser
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          "$RUNNER_TEMP/studio-browser-tests/bin/python" -B tests/smoke_web_studio_live_browser.py \
+            --opencode "$RUNNER_TEMP/opencode-v2-browser/node_modules/.bin/opencode" \
+            --browser "$BROWSER"

@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -12,9 +13,11 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 if __package__:
     from . import check_release
     from . import check_release_artifacts as artifacts
+    from . import studio_release
 else:
     import check_release
     import check_release_artifacts as artifacts
+    import studio_release
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -153,6 +156,13 @@ def verify(root, tag, release, *, allow_draft=False):
         root, publish=True, tag=tag, release=release, allow_draft=allow_draft
     )
     artifacts.published_asset_inventory(release)
+    studio_acceptance = None
+    if check_release.studio_profile(root, commit=identity["commit"]) is not None:
+        studio_release.verify_release(root, identity, release)
+        approval = studio_release.read_approval(
+            os.environ.get("STUDIO_RELEASE_APPROVAL", ""), identity
+        )
+        studio_acceptance = studio_release.acceptance(approval)
     # No proxies, credentials, cookies or redirects for either PyPI origin.
     opener = build_opener(ProxyHandler({}), NoRedirect())
     version = identity["distribution_version"]
@@ -172,7 +182,13 @@ def verify(root, tag, release, *, allow_draft=False):
             download_archive(opener, directory / name, url, sha256, size)
             expected_digests[name] = sha256, size
         if (
-            artifacts.check(root, directory, identity, release=release)
+            artifacts.check(
+                root,
+                directory,
+                identity,
+                release=release,
+                studio_acceptance=studio_acceptance,
+            )
             != expected_digests
         ):
             raise ValueError("PyPI file bytes changed during release verification")

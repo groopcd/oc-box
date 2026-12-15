@@ -100,8 +100,19 @@ class SourceLayoutTests(unittest.TestCase):
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
             }
+            for key, value in os.environ.items():
+                if key == "GIT_CONFIG_COUNT" or key.startswith(
+                    ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+                ):
+                    env[key] = value
             result = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "install.py")],
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "install.py"),
+                    "--no-vault",
+                    "--no-tui",
+                ],
                 env=env,
                 cwd=home,
                 capture_output=True,

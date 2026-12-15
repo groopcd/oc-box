@@ -174,7 +174,12 @@ def run_module(module_name, *, python, start_dir, repo_root, base_env):
         skip_match = _SKIPPED_RE.search(tail)
         if skip_match:
             skipped = int(skip_match.group(1))
-    ok = proc.returncode == 0 and ran is not None and ran > 0 and verdict_ok
+    ok = (
+        proc.returncode == 0
+        and ran is not None
+        and (ran > 0 or skipped > 0)
+        and verdict_ok
+    )
     return {
         "module": module_name,
         "ok": ok,

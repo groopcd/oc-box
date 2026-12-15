@@ -286,7 +286,15 @@ def _locks(root, registration):
                 == registration.directory_stamp,
                 "The workspace registration changed.",
             )
-            yield path, check_lock, observe
+
+            def recheck():
+                check_lock()
+                disposal._require_studio_absent(
+                    path, registration.workspace_id, directory=directory
+                )
+
+            recheck()
+            yield path, recheck, observe
 
 
 @dataclass(frozen=True)
@@ -550,6 +558,8 @@ def cleanup(box):
             try:
                 registration, data = registry.read_discard_registration(root, ident)
                 if _missing_project(data) is not None:
+                    path = root / "workspaces" / ident / "workspace.json"
+                    disposal._require_studio_absent(path, ident)
                     records[ident] = data
                     candidates.append(registration)
             except _errors(box) as exc:

@@ -310,6 +310,7 @@ with lifecycle_output.invocation("reset", Path(sys.argv[1]), console_level=sys.a
     ):
         destination = self.root.parent / "unsafe"
         destination.mkdir(mode=0o755)
+        destination.chmod(0o755)
         with (
             lifecycle_output.invocation("start", self.root),
             log_config.overrides(directory=destination),

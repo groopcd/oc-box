@@ -88,6 +88,7 @@ fi
             "--plan",
             "--recreate",
             "--swap",
+            "--no-verify-runtime",
             "--auto-pids-max",
             "--auto-cpus-max",
             "--auto-memory-max",
@@ -274,7 +275,7 @@ fi
         self.assertEqual(self.complete("--no-v"), ["--no-vault"])
         for command in ("start", "reset", "web"):
             with self.subTest(command=command):
-                self.assertEqual(self.complete(command, "--no-v"), ["--no-vault"])
+                self.assertEqual(self.complete(command, "--no-va"), ["--no-vault"])
         for command in (
             "stop",
             "sync",
@@ -518,7 +519,7 @@ fi
     def test_vault_mode_completes_with_separate_and_equals_values(self):
         self.assertEqual(
             self.complete("credentials", "--credential-mode", ""),
-            ["env", "selected", "vault"],
+            ["none", "env", "selected", "vault"],
         )
         for words in (
             ("credentials", "--credential-mode", "va"),

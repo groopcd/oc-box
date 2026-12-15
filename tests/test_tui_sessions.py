@@ -130,10 +130,26 @@ class CatalogTests(unittest.TestCase):
             [opaque],
         )
 
+    def test_inventory_accepts_exact_stock_terminal_page(self):
+        terminal = {"data": [], "cursor": {}}
+        self.assertEqual(sessions.list_sessions(Mock(return_value=terminal)), [])
+
+        row = session()
+        request = Mock(
+            side_effect=[
+                {"data": [row], "cursor": {"previous": "prev", "next": "more"}},
+                terminal,
+            ]
+        )
+        self.assertEqual(sessions.list_sessions(request), [row])
+        self.assertEqual(request.call_count, 2)
+
     def test_inventory_validation_matrix_never_returns_partial(self):
         bad_values = [
             (None, "invalid-inventory"),
-            ({"data": [], "cursor": {}}, "invalid-inventory"),
+            ({"data": [session()], "cursor": {}}, "invalid-inventory"),
+            ({"data": [], "cursor": {"previous": "prev"}}, "invalid-inventory"),
+            ({"data": [], "cursor": {}, "extra": None}, "invalid-inventory"),
             ({"data": {}, "cursor": {"next": None}}, "invalid-inventory"),
             (page([None]), "invalid-session"),
             (page([session(id="wrong")]), "invalid-session"),

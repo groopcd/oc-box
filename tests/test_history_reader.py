@@ -59,6 +59,7 @@ ENDPOINT = {"url": "http://127.0.0.1:23456", "password": "synthetic_" + "x" * 32
 STABLE_23_VERSIONS = ("2.3.0", "2.3.1", "2.3.2", "2.3.47", "2.3.9999")
 STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.9999")
 STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
+STABLE_2X_VERSIONS = ("2.6.0", "2.6.1", "2.10.0", "2.99.9999")
 FENCED_24_PLUS_FLAGS = (
     "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
     "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
@@ -411,6 +412,7 @@ class JobMetadataGuardTests(unittest.TestCase):
                 "2.3": {"shell", "subagent"},
                 "2.4": {"shell", "subagent"},
                 "2.5": {"shell", "subagent"},
+                "2.x": {"shell", "subagent"},
             },
         )
         self.store(self.job("image"))
@@ -422,7 +424,12 @@ class JobMetadataGuardTests(unittest.TestCase):
                 self.refusal("job-kind", version=version)
         for version in (
             "2.2.8",
-            "2.6.0",
+            "2.6.0-beta.1",
+            "2.6.0-rc.1",
+            "2.6.0+local",
+            "2.6.0+custom",
+            "2.06.0",
+            "2.6.01",
             "2.5.0-rc1",
             "2.5.0+local",
             "2.5.01",
@@ -1661,19 +1668,39 @@ class EnvironmentTests(unittest.TestCase):
                     parsed = json.loads(fenced["OPENCODE_CONFIG_CONTENT"])
                     self.assertIs(parsed["automations"], False)
                     self.assertEqual(parsed["experimental"], {"all_flags": False})
-            # Reader profile admits audited 2.5.x and refuses unknown 2.6.0 without purge_destination.
+            # Reader profile admits audited 2.5.x and canonical 2.6+ via SNAPSHOT_2X,
+            # while refusing prereleases, build suffixes, and 3.x without running native.
             self.assertEqual(reader.snapshot_profile("2.5.0"), reader.SNAPSHOT_25)
-            self.assertIsNone(reader.snapshot_profile("2.6.0"))
+            self.assertEqual(reader.snapshot_profile("2.6.0"), reader.SNAPSHOT_2X)
+            self.assertIn(reader.SNAPSHOT_2X, reader.SNAPSHOT_24_PLUS)
+            self.assertIn(reader.SNAPSHOT_2X, reader.SUBAGENT_SNAPSHOT_PROFILES)
+            self.assertIsNone(reader.audited_disconnect("2.6.0"))
             box = fake_box()
-            with self.assertRaisesRegex(BoxError, "unsupported-version"):
-                reader.assert_host_safe(
-                    box,
-                    None,
-                    {**DATA, "opencode_version": "2.6.0"},
-                    {"XDG_DATA_HOME": str(data_home)},
-                    lambda: 5,
-                )
-            box.run.assert_not_called()
+            box.run.side_effect = [
+                SimpleNamespace(stdout="opencode v2.6.0\n"),
+                SimpleNamespace(stdout=str(candidate) + "\n"),
+            ]
+            fenced_26 = reader.assert_host_safe(
+                box,
+                None,
+                {**DATA, "opencode_version": "2.6.0"},
+                {"XDG_DATA_HOME": str(data_home)},
+                lambda: 5,
+            )
+            self.assertEqual(fenced_26["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+            for rejected in ("2.6.0-beta.1", "2.6.0+local", "3.0.0"):
+                with self.subTest(rejected=rejected):
+                    self.assertIsNone(reader.snapshot_profile(rejected))
+                    box = fake_box()
+                    with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                        reader.assert_host_safe(
+                            box,
+                            None,
+                            {**DATA, "opencode_version": rejected},
+                            {"XDG_DATA_HOME": str(data_home)},
+                            lambda: 5,
+                        )
+                    box.run.assert_not_called()
 
             for unsupported in (
                 "1.19.5",
@@ -2294,6 +2321,7 @@ class EnvironmentTests(unittest.TestCase):
             **dict.fromkeys(STABLE_23_VERSIONS, "2.3"),
             **dict.fromkeys(STABLE_24_VERSIONS, "2.4"),
             **dict.fromkeys(STABLE_25_VERSIONS, "2.5"),
+            **dict.fromkeys(STABLE_2X_VERSIONS, reader.SNAPSHOT_2X),
         }
         supported = tuple(profiles)
         for release in supported:
@@ -2303,7 +2331,8 @@ class EnvironmentTests(unittest.TestCase):
                     reader._check_version(output, release)
             for changed in (
                 *(version for version in supported if version != release),
-                "2.6.0",
+                "2.6.0-rc.1",
+                "2.6.0+custom",
                 "2.3.0+unknown",
                 "2.3.0-dev",
                 "2.5.0-rc1",
@@ -2319,7 +2348,13 @@ class EnvironmentTests(unittest.TestCase):
             {"version": "2.3.2"},
             "",
             "2.2.8",
-            "2.6.0",
+            "2.6.0-beta.1",
+            "2.6.0-rc.1",
+            "2.6.0+local",
+            "2.6.0+custom",
+            "2.06.0",
+            "2.6.01",
+            "2.6.٢",
             "2.5.01",
             "2.5.00",
             "2.5.٢",
@@ -3286,7 +3321,11 @@ class ReaderTests(unittest.TestCase):
                 "2.2.5",
                 "2.2.8",
                 "2.2.7+unknown",
-                "2.6.0",
+                "2.6.0-rc.1",
+                "2.6.0+custom",
+                "2.06.0",
+                "2.6.01",
+                "3.0.0",
                 "2.5.0-dev",
                 "2.5.0-rc1",
                 "2.5.0+local",
@@ -4769,6 +4808,80 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
                 env,
                 lambda: 30,
             )
+
+    def test_snapshot_2x_generalizes_capability_checks_and_keeps_safety_fences(self):
+        self.assertEqual(reader.SNAPSHOT_2X, "2.x")
+        self.assertIn(reader.SNAPSHOT_2X, reader.SNAPSHOT_24_PLUS)
+        self.assertIn(reader.SNAPSHOT_2X, reader.SUBAGENT_SNAPSHOT_PROFILES)
+        self.assertEqual(
+            reader.SNAPSHOT_JOB_KINDS[reader.SNAPSHOT_2X],
+            frozenset(("shell", "subagent")),
+        )
+        for release in ("2.6.0", "2.6.1", "2.10.0", "2.99.9999"):
+            with self.subTest(admitted=release):
+                self.assertEqual(reader.snapshot_profile(release), reader.SNAPSHOT_2X)
+                self.assertIsNone(reader.audited_disconnect(release))
+        for rejected in (
+            "2.6.0-beta.1",
+            "2.6.0-rc.1",
+            "2.6.0+local",
+            "2.6.0+custom",
+            "2.06.0",
+            "2.6.01",
+            "2.6.٢",
+            "3.0.0",
+            "1.19.5",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(reader.snapshot_profile(rejected))
+                self.assertIsNone(reader.audited_disconnect(rejected))
+
+        # Audited disconnect remains strictly pinned to 2.4.3 and 2.5.0.
+        self.assertIsNotNone(reader.audited_disconnect("2.4.3"))
+        self.assertIsNotNone(reader.audited_disconnect("2.5.0"))
+
+        db = self.root / "v260.db"
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            self._seed_25_base(con)
+            con.commit()
+        db.chmod(0o600)
+
+        # Valid 2.x DB passes capability checks for 2.6.0 (both default and capability_2x=True).
+        reader._check_database(db, version="2.6.0")
+        reader._check_database(db, version="2.6.0", capability_2x=True)
+
+        # Audited startup path still refuses 2.6.0 because audited_disconnect("2.6.0") is None.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+        with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
+            reader._check_database(
+                db, version="2.6.0", startup_projects=(str(self.root),)
+            )
+
+        # Unrecognized table fails closed with database-schema under 2.6.0.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE future_daemon (id TEXT PRIMARY KEY)")
+            con.commit()
+        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+            reader._check_database(db, version="2.6.0")
+        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+            reader._check_database(db, version="2.6.0", capability_2x=True)
+
+        # Unrecognized view and trigger also fail closed under 2.6.0.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("DROP TABLE future_daemon")
+            con.execute("CREATE VIEW future_view AS SELECT 1")
+            con.commit()
+        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+            reader._check_database(db, version="2.6.0")
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("DROP VIEW future_view")
+            con.execute(
+                "CREATE TRIGGER future_trig AFTER DELETE ON session_v2 BEGIN SELECT 1; END"
+            )
+            con.commit()
+        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+            reader._check_database(db, version="2.6.0")
 
 
 if __name__ == "__main__":

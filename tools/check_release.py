@@ -28,8 +28,48 @@ from pathlib import Path
 
 SOURCE = "src/oc_box/version_info.py"
 CHANNEL_BRANCHES = {"stable": "master", "devel": "devel"}
+STUDIO_POLICY = ".github/studio-release-policy"
+STUDIO_V5_PROFILE = "studio-v1"
+STUDIO_WORKSPACE_ONLY_PROFILE = "studio-workspace-only-v1"
+STUDIO_WORKSPACE_ONLY_V2_PROFILE = "studio-workspace-only-v2"
+STUDIO_WORKSPACE_ONLY_V2_BRAVE_PROFILE = "studio-workspace-only-v2-brave"
+STUDIO_WORKSPACE_ONLY_PROFILES = (
+    STUDIO_WORKSPACE_ONLY_PROFILE,
+    STUDIO_WORKSPACE_ONLY_V2_PROFILE,
+    STUDIO_WORKSPACE_ONLY_V2_BRAVE_PROFILE,
+)
 MAX_RELEASE_JSON = 4 * 1024 * 1024
 MAX_RELEASES_JSON = 64 * 1024 * 1024
+
+
+def studio_profile(root, *, commit="HEAD"):
+    """Read the exact tracked Studio profile, independent of working-tree bytes."""
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=10
+        )
+
+    entry = git("ls-tree", commit, "--", STUDIO_POLICY)
+    if not entry:
+        return None
+    if not entry.startswith(b"100644 blob "):
+        raise ValueError("Unsupported tracked Studio release policy")
+    blob = entry.split(maxsplit=3)[2].decode("ascii")
+    size = git("cat-file", "-s", blob)
+    for profile in (STUDIO_V5_PROFILE, *STUDIO_WORKSPACE_ONLY_PROFILES):
+        marker = (profile + "\n").encode("ascii")
+        if (
+            size == f"{len(marker)}\n".encode("ascii")
+            and git("cat-file", "blob", blob) == marker
+        ):
+            return profile
+    raise ValueError("Unsupported tracked Studio release policy")
+
+
+def publication_policy(root):
+    """Keep Studio profiles on the same manual publication route."""
+    return "studio" if studio_profile(root) is not None else "legacy"
 
 
 def _unique_object(pairs):
@@ -79,19 +119,22 @@ def source_identity(text):
                     values[target.id] = ast.literal_eval(node.value)
     series = values.get("VERSION_SERIES")
     channel = values.get("RELEASE_CHANNEL")
+    baseline = values.get("VERSION_BASE_COMMIT_COUNT")
     if (
         not isinstance(series, str)
         or not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", series)
         or not isinstance(channel, str)
         or channel not in CHANNEL_BRANCHES
-        or type(values.get("VERSION_BASE_COMMIT_COUNT")) is not int
-        or values["VERSION_BASE_COMMIT_COUNT"] != 29
+        or type(baseline) is not int
+        or baseline < 29
     ):
         raise ValueError("Invalid tracked source release identity")
     major, minor = map(int, series.split("."))
+    if (major, minor) < (2, 0) and baseline != 29:
+        raise ValueError("Invalid tracked source release identity")
     if (major, minor) >= (1, 8) and channel != ("devel" if minor % 2 else "stable"):
         raise ValueError("New release series require an even stable or odd devel minor")
-    return series, channel, values["VERSION_BASE_COMMIT_COUNT"]
+    return series, channel, baseline
 
 
 def validate(root, *, publish=False, tag=None, release=None, allow_draft=False):
@@ -173,7 +216,8 @@ def validate(root, *, publish=False, tag=None, release=None, allow_draft=False):
             ) from None
     elif tag is not None or release is not None or allow_draft:
         raise ValueError("Release inputs require explicit publication validation")
-    return {
+    profile = studio_profile(root, commit=commit)
+    identity = {
         "version": public + "+g" + commit[:7],
         "distribution_version": public,
         "commit": commit,
@@ -184,6 +228,10 @@ def validate(root, *, publish=False, tag=None, release=None, allow_draft=False):
         "tag": expected_tag,
         "publish_validated": publish,
     }
+    if profile in STUDIO_WORKSPACE_ONLY_PROFILES:
+        # Keep the legacy and v5 identity bytes unchanged.
+        identity["studio_profile"] = profile
+    return identity
 
 
 def select_release_for_tag(releases, tag, *, allow_draft=False):
@@ -342,6 +390,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument(
+        "--policy", action="store_true", help="print the tracked release policy"
+    )
     parser.add_argument("--allow-draft", action="store_true")
     parser.add_argument("--select-release", action="store_true")
     parser.add_argument("--require-listed", action="store_true")
@@ -350,44 +401,59 @@ def main(argv=None):
     parser.add_argument("--release-json", type=Path)
     parser.add_argument("--releases-json", type=Path)
     args = parser.parse_args(argv)
-    if args.select_release:
-        if (
-            args.publish
-            or args.require_listed
-            or args.check_draft_publishable
-            or args.release_json is not None
-        ):
-            parser.error(
-                "--select-release cannot be combined with --publish, "
-                "--require-listed, --check-draft-publishable, or --release-json."
-            )
-        if not args.tag or args.releases_json is None:
-            parser.error("--select-release requires --tag and --releases-json.")
-    else:
-        if args.require_listed and not args.publish:
-            parser.error("--require-listed requires --publish.")
-        if args.allow_draft and not args.publish:
-            parser.error("--allow-draft requires --publish or --select-release.")
-        if args.allow_draft and args.require_listed:
-            parser.error("--allow-draft cannot be combined with --require-listed.")
-        if args.check_draft_publishable:
-            if not args.publish or not args.allow_draft:
+    if not args.policy:
+        if args.select_release:
+            if (
+                args.publish
+                or args.require_listed
+                or args.check_draft_publishable
+                or args.release_json is not None
+            ):
                 parser.error(
-                    "--check-draft-publishable requires --publish and --allow-draft."
+                    "--select-release cannot be combined with --publish, "
+                    "--require-listed, --check-draft-publishable, or --release-json."
                 )
-            if args.require_listed:
+            if not args.tag or args.releases_json is None:
+                parser.error("--select-release requires --tag and --releases-json.")
+        else:
+            if args.require_listed and not args.publish:
+                parser.error("--require-listed requires --publish.")
+            if args.allow_draft and not args.publish:
+                parser.error("--allow-draft requires --publish or --select-release.")
+            if args.allow_draft and args.require_listed:
+                parser.error("--allow-draft cannot be combined with --require-listed.")
+            if args.check_draft_publishable:
+                if not args.publish or not args.allow_draft:
+                    parser.error(
+                        "--check-draft-publishable requires --publish and --allow-draft."
+                    )
+                if args.require_listed:
+                    parser.error(
+                        "--check-draft-publishable cannot be combined with --require-listed."
+                    )
+                if args.releases_json is None:
+                    parser.error("--check-draft-publishable requires --releases-json.")
+            if args.releases_json is not None and not (
+                args.require_listed or args.check_draft_publishable
+            ):
                 parser.error(
-                    "--check-draft-publishable cannot be combined with --require-listed."
+                    "--releases-json requires --require-listed or --check-draft-publishable."
                 )
-            if args.releases_json is None:
-                parser.error("--check-draft-publishable requires --releases-json.")
-        if args.releases_json is not None and not (
-            args.require_listed or args.check_draft_publishable
-        ):
-            parser.error(
-                "--releases-json requires --require-listed or --check-draft-publishable."
-            )
     try:
+        if args.policy:
+            if (
+                args.publish
+                or args.allow_draft
+                or args.select_release
+                or args.require_listed
+                or args.check_draft_publishable
+                or args.tag is not None
+                or args.release_json is not None
+                or args.releases_json is not None
+            ):
+                raise ValueError("Policy inspection does not accept publication inputs")
+            print(publication_policy(args.root))
+            return 0
         if args.select_release:
             releases = bounded_json(args.releases_json, MAX_RELEASES_JSON)
             result = select_release_for_tag(

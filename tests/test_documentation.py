@@ -134,14 +134,20 @@ class DocumentationTests(unittest.TestCase):
             self.assertEqual(build.main(["--check"]), 0)
 
     def test_public_examples_do_not_publish_development_session_ids_or_home_paths(self):
-        for name in (
+        targets = [
             "README.md",
             "AGENTS.md",
             "CONTRIBUTING.md",
             "SECURITY.md",
             "docs/cli.md",
             "docs/opencode-2.md",
-        ):
+            "docs/architecture-invariants.md",
+            *(
+                str(path.relative_to(APP))
+                for path in sorted((APP / ".opencode/skills").rglob("*.md"))
+            ),
+        ]
+        for name in targets:
             with self.subTest(name=name):
                 text = (APP / name).read_text()
                 self.assertNotRegex(text, r"ses_[0-9a-f]{12,}")
@@ -230,7 +236,7 @@ class DocumentationTests(unittest.TestCase):
             ):
                 from oc_box.install import main as install_main
 
-                self.assertEqual(install_main([]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
             expected = {
                 home / ".local/share/man/man1/oc-box.1": APP / "docs/oc-box.1",
                 home / ".local/share/info/oc-box.info": APP / "docs/oc-box.info",
@@ -263,8 +269,8 @@ class DocumentationTests(unittest.TestCase):
             ):
                 from oc_box.install import main as install_main
 
-                self.assertEqual(install_main([]), 0)
-                self.assertEqual(install_main([]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
+                self.assertEqual(install_main(["--no-vault", "--no-tui"]), 0)
             index = (home / ".local/share/info/dir").read_text()
             self.assertEqual(index.count("* oc-box:"), 1)
             self.assertIn("(oc-box)", index)

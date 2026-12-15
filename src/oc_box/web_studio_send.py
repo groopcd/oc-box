@@ -3,6 +3,7 @@
 import base64
 from dataclasses import dataclass, field
 from enum import Enum
+from hashlib import sha256
 import json
 import math
 import os
@@ -95,7 +96,7 @@ class SendScope:
                 )
             )
             or type(self.version) is not str
-            or self.version != _NATIVE_VERSION
+            or not web_studio_conversation._is_studio_version(self.version)
             or not web_studio_conversation._session_id(self.session_id)
             or type(self.selection_generation) is not int
             or not 0 <= self.selection_generation <= 2**53 - 1
@@ -154,13 +155,349 @@ def _acknowledged(value, session, text):
         or not web_studio_conversation._timestamp(times["created"])
     ):
         _refuse()
+    return data["id"]
+
+
+# The finite session log is a different HTTP contract from the prompt and
+# /api/event. Never widen either of those readers to accept this response.
+_TURN_BYTES = 192 * 1024
+_TURN_EVENTS = 128
+_TURN_PAGE_ROWS = 64
+_TURN_PAGES = 3
+_TURN_ROWS = _TURN_PAGE_ROWS * _TURN_PAGES
+# The audited 2.4.1 build (698800f) reads after < seq <= its independently
+# captured high-water mark. This upper-bound probe must return only that mark.
+_LOG_PROBE = 2**53 - 1
+_EVENT_ID = re.compile(r"evt_[0-9A-Za-z_-]{1,124}")
+
+
+def _proof_body(raw, origin, status, mime, limit):
+    seen, headers, body = web_native_pair._reply(raw, max_body=limit)
+    if (
+        seen != status
+        or not raw.startswith(f"HTTP/1.1 {status} ".encode("ascii"))
+        or not body
+        or headers.keys()
+        - {
+            "content-length",
+            "transfer-encoding",
+            "content-type",
+            "connection",
+            "date",
+            "vary",
+            "cache-control",
+            "x-accel-buffering",
+            "x-content-type-options",
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+        }
+        or any(len(values) != 1 for values in headers.values())
+        or headers.get("content-type") not in ([mime], [mime + "; charset=utf-8"])
+        or headers.get("connection", ["close"]) != ["close"]
+        or headers.get("access-control-allow-origin", [origin]) != [origin]
+        or headers.get("access-control-allow-credentials", ["true"]) != ["true"]
+    ):
+        _refuse()
+    if "transfer-encoding" not in headers:
+        if headers.get("content-length") != [str(len(body))]:
+            _refuse()
+        return body
+    if (
+        mime != "text/event-stream"
+        or headers["transfer-encoding"] != ["chunked"]
+        or "content-length" in headers
+    ):
+        _refuse()
+    decoded = bytearray()
+    offset = 0
+    while True:
+        end = body.find(b"\r\n", offset, offset + 10)
+        if end < 0 or re.fullmatch(rb"[0-9a-fA-F]{1,7}", body[offset:end]) is None:
+            _refuse()
+        size = int(body[offset:end], 16)
+        offset = end + 2
+        if body[offset + size : offset + size + 2] != b"\r\n":
+            _refuse()
+        if size == 0:
+            if offset + 2 != len(body):
+                _refuse()
+            return bytes(decoded)
+        decoded.extend(body[offset : offset + size])
+        offset += size + 2
+
+
+def _message_absent(raw, origin, root, ident):
+    value = web_studio_conversation._json(
+        _proof_body(raw, origin, 404, "application/json", 4096)
+    )
+    if (
+        type(value) is not dict
+        or value.keys() != {"_tag", "sessionID", "messageID", "message"}
+        or value["_tag"] != "MessageNotFoundError"
+        or value["sessionID"] != root
+        or value["messageID"] != ident
+        or type(value["message"]) is not str
+    ):
+        _refuse()
+
+
+def _log_path(root, after):
+    if not web_studio_conversation._session_id(root):
+        _refuse()
+    if after is not None and (type(after) is not int or not 0 <= after <= _LOG_PROBE):
+        _refuse()
+    cursor = "" if after is None else f"after={after}&"
+    return f"/api/experimental/session/{root}/log?{cursor}follow=false"
+
+
+def _turn_message_page(value):
+    # Stock 2.4.1 omits both undefined cursors on the empty page.
+    if value == {"data": [], "cursor": {}}:
+        return {"data": [], "cursor": {"next": None, "previous": None}}
+    return value
+
+
+def _asc_turn_cursor(ident, direction):
+    # 698800f encodes the endpoint row, order, and direction as unpadded
+    # base64url JSON. Validate the server's cursor before following it.
+    body = json.dumps(
+        {"id": ident, "order": "asc", "direction": direction}, separators=(",", ":")
+    ).encode("ascii")
+    return base64.urlsafe_b64encode(body).rstrip(b"=").decode("ascii")
+
+
+def _durable_turn_rows(route, fetch):
+    """Read one complete ordered prefix, inside the caller's root/log bracket."""
+    remaining = _TURN_BYTES
+
+    def read(path):
+        nonlocal remaining
+        if remaining <= 0:
+            _refuse()
+        raw = fetch(path, remaining)
+        if type(raw) is not bytes or not 0 < len(raw) <= remaining:
+            _refuse()
+        remaining -= len(raw)
+        return web_studio_conversation._json(raw)
+
+    rows, seen = [], set()
+    cursor = None
+    for _ in range(_TURN_PAGES):
+        # Preserve the old 65-row first request. The final limit includes
+        # one sentinel above the remaining row cap, without an extra page.
+        limit = min(_TURN_PAGE_ROWS + 1, _TURN_ROWS - len(rows) + 1)
+        boundary = "order=asc" if cursor is None else f"cursor={cursor}"
+        value = _turn_message_page(read(f"{route}?limit={limit}&{boundary}"))
+        items, following = web_studio_conversation._page(value, limit)
+        if len(rows) + len(items) > _TURN_ROWS:
+            _refuse()
+        for row in items:
+            if (
+                type(row) is not dict
+                or not web_studio_conversation._message_id(ident := row.get("id"))
+                or ident in seen
+                or type(row.get("type")) is not str
+                or row["type"] not in web_studio_conversation._MESSAGE_FIELDS
+                or row["type"] == "location-switched"
+            ):
+                _refuse()
+            seen.add(ident)
+        if items:
+            if value["cursor"]["previous"] != _asc_turn_cursor(
+                items[0]["id"], "previous"
+            ) or following != _asc_turn_cursor(items[-1]["id"], "next"):
+                _refuse()
+        elif cursor is not None:
+            # A missing anchor also produces an empty page on this build.
+            # Positively recheck it on the same root before accepting EOF.
+            anchor = rows[-1]
+            verified = web_studio_conversation._data(read(f"{route}/{anchor['id']}"))
+            if _proof_digest(verified) != _proof_digest(anchor):
+                _refuse()
+        rows.extend(items)
+        # Native returns a next cursor for every nonempty page, even a short
+        # final one. Its SQL limit, not cursor presence, proves the end.
+        if len(items) < limit:
+            return rows
+        cursor = following
+    _refuse()
+
+
+def _new_turn_rows(rows, prior_count, prior_digest):
+    if len(rows) - prior_count < 3 or _proof_digest(rows[:prior_count]) != prior_digest:
+        _refuse()
+    return rows[prior_count:]
+
+
+def _default_model_ref(value, model, *, id_key="id", require_variant=False):
+    # Root info always spells the default; Model.Ref and browser prompt
+    # metadata can omit it. No other variant or additional fields qualify.
+    expected = {id_key: model["id"], "providerID": model["providerID"]}
+    return type(value) is dict and (
+        value == {**expected, "variant": "default"}
+        or (not require_variant and value == expected)
+    )
+
+
+def _turn_log(raw, origin, root, after):
+    body = _proof_body(raw, origin, 200, "text/event-stream", _TURN_BYTES)
+    frames = body.split(b"\n\n", _TURN_EVENTS + 2)
+    if not 2 <= len(frames) <= _TURN_EVENTS + 2:
+        _refuse()
+    if frames[-1] != b"":
+        _refuse()
+    events = []
+    sequence = -1 if after is None else after
+    for index, frame in enumerate(frames[:-1]):
+        if not frame.startswith(b"data: ") or b"\n" in frame:
+            _refuse()
+        value = web_studio_conversation._json(frame[6:])
+        if type(value) is not dict:
+            _refuse()
+        if value.get("type") == "log.synced":
+            high = value.get("seq")
+            if (
+                index != len(frames) - 2
+                or value.keys() != {"type", "aggregateID", "seq"}
+                or value["aggregateID"] != root
+                or type(high) is not int
+                or not 0 <= high < _LOG_PROBE
+                or (after == _LOG_PROBE and events)
+                or (
+                    after != _LOG_PROBE
+                    and (high != sequence if events else high < max(0, sequence))
+                )
+            ):
+                _refuse()
+            return high, events
+        durable, data = value.get("durable"), value.get("data")
+        if (
+            after == _LOG_PROBE
+            or not {"id", "type", "created", "durable", "data"} <= value.keys()
+            or value.keys()
+            - {"id", "type", "created", "durable", "data", "location", "metadata"}
+            or type(value["id"]) is not str
+            or _EVENT_ID.fullmatch(value["id"]) is None
+            or type(value["type"]) is not str
+            or not web_studio_conversation._timestamp(value["created"])
+            or type(durable) is not dict
+            or durable.keys() != {"aggregateID", "seq", "version"}
+            or durable["aggregateID"] != root
+            or type(durable["seq"]) is not int
+            or durable["seq"] != sequence + 1
+            or type(durable["version"]) is not int
+            or not 1 <= durable["version"] <= 2
+            or type(data) is not dict
+            or data.get("sessionID") != root
+        ):
+            _refuse()
+        sequence += 1
+        events.append(value)
+    _refuse()
+
+
+def _settled_turn(events, ident, text_digest, delivery, model):
+    """Verify one admitted native execution, not a provider request count."""
+    phase = 0
+    assistants = set()
+    text = set()
+    final = idle = None
+    for event in events:
+        kind, data = event["type"], event["data"]
+        if kind == "session.renamed":
+            continue  # Stock title completion can cross execution settlement.
+        if kind == "session.usage.recorded" and data.get("source") in (
+            "title",
+            "compaction",
+        ):
+            continue
+        if kind == "session.inbox.enqueued" and phase == 0:
+            item = data.get("item")
+            if (
+                data.get("inboxID") != ident
+                or type(item) is not dict
+                or item.get("type") != "user"
+                or item.get("delivery") != delivery
+                or type(payload := item.get("payload")) is not dict
+                or type(value := payload.get("text")) is not str
+                or _text_digest(value) != text_digest
+                or any(
+                    payload.get(key, []) != [] for key in ("files", "agents", "skills")
+                )
+            ):
+                _refuse()
+            phase = 1
+        elif kind == "session.execution.started" and phase == 1:
+            phase = 2
+        elif kind == "session.instructions.updated" and phase in (2, 3):
+            continue  # The runner can prepare the instruction baseline before delivery.
+        elif kind == "session.inbox.delivered" and phase == 2:
+            if data.get("inboxID") != ident:
+                _refuse()
+            phase = 3
+        elif kind == "session.execution.succeeded" and phase == 3 and final in text:
+            idle = "msg_" + event["id"][4:]
+            phase = 4
+        elif phase == 3:
+            assistant = data.get("assistantMessageID")
+            if kind in {
+                "session.compaction.started",
+                "session.compaction.ended",
+                "session.compaction.failed",
+            }:
+                # They do not admit or deliver inbox work. A compaction attempt
+                # cannot stand in for the final successful assistant.
+                continue
+            if not web_studio_conversation._message_id(assistant) or assistant == ident:
+                _refuse()
+            if kind == "session.step.started":
+                if (
+                    not _default_model_ref(data.get("model"), model)
+                    or assistant in assistants
+                ):
+                    _refuse()
+                assistants.add(assistant)
+                final = None
+            elif assistant not in assistants:
+                _refuse()
+            elif kind == "session.text.ended":
+                value = data.get("text")
+                if type(value) is not str:
+                    _refuse()
+                if value.strip():
+                    text.add(assistant)
+            elif kind == "session.step.ended":
+                final = assistant if data.get("finish") == "stop" else None
+            elif kind in {"session.step.failed", "session.retry.scheduled"}:
+                final = None
+            elif kind not in {
+                "session.step.first-token",
+                "session.step.streamed",
+                "session.text.started",
+                "session.reasoning.started",
+                "session.reasoning.ended",
+            }:
+                _refuse()
+        else:
+            _refuse()
+    return (final, idle) if phase == 4 else None
+
+
+def _text_digest(text):
+    return sha256(text.encode("utf-8")).digest()
+
+
+def _proof_digest(value):
+    return sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).digest()
 
 
 def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
     """Strict single response for the outstanding fixed request; no pipelining."""
     if (
         type(limit) is not int
-        or not 1 <= limit <= web_studio_conversation.MAX_REPLY_BYTES
+        or not 1 <= limit <= web_studio_conversation.LIVE_MAX_REPLY_BYTES
     ):
         _refuse()
     data = bytearray()
@@ -179,9 +516,14 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
         or head[:boundary].count(b"\r\n") > _MAX_FIELDS
         or status != 200
         or headers.keys() & _FORBIDDEN_HEADERS
-        or headers.get("connection") != ["close" if closing else "keep-alive"]
+        or (
+            headers.get("connection") != ["close"]
+            if closing
+            else headers.get("connection") not in (None, ["keep-alive"])
+        )
         or headers.get("content-encoding", []) not in ([], ["identity"])
-        or headers.get("content-type") != ["application/json"]
+        or [v.lower() for v in headers.get("content-type", [])]
+        not in (["application/json"], ["application/json; charset=utf-8"])
         or len(lengths) != 1
         or re.fullmatch(r"[1-9][0-9]{0," + str(len(str(limit)) - 1) + r"}", lengths[0])
         is None
@@ -202,19 +544,29 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False):
     return payload if raw else web_studio_conversation._json(payload)
 
 
-def _preflight(get, scope):
+def _preflight(get, scope, *, live_attached=False):
     route = "/api/session/" + scope.session_id
 
     def target():
         evidence = web_studio_conversation._snapshot(
-            get, scope.endpoint, scope.project, route, scope.session_id
+            get,
+            scope.endpoint,
+            scope.project,
+            route,
+            scope.session_id,
+            expected_version=scope.version,
+            live_attached=live_attached,
         )
         session = evidence[-1]
-        if "parentID" in session or "archived" in session["time"]:
+        if (not live_attached and "parentID" in session) or "archived" in session[
+            "time"
+        ]:
             _refuse()
         return evidence
 
     before = target()
+    if live_attached:
+        return route + "/prompt"
     web_studio_conversation._require_unmoved(get, route + "/message")
     active = web_studio_conversation._data(get("/api/session/active"))
     if (

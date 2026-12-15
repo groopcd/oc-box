@@ -346,8 +346,9 @@ already-loaded `oc-box` journal categories, never external logs or agent calls.
 
 The **Workspaces** card summarizes resource pressure across all running
 workspaces. Use **Pressure details** for the full running-workspace snapshot
-or the inventory's **Monitor** column to see individual states. Expand
-**Resource pressure** in **Selected workspace** for task counts (including
+or the inventory's **Monitor** column to see individual states. **Resource
+pressure** is open by default on wide layouts (and folds cleanly on compact
+layouts) to show task counts (including
 threads), CPU, RAM, swap, observed limits and headroom, saved settings, and
 the last automatic outcome. Missing or stale telemetry stays unavailable.
 These views work in read-only mode. Dashboard refresh does not drive the host
@@ -372,9 +373,9 @@ expands it. A manually expanded inspector remains open when resizing within
 compact mode. Terminals and Logs retain their useful cells instead of acquiring
 decorative resource cards. Short in-memory CPU/RAM
 histories use a fixed 0–100% scale, not an auto-scaled sparkline that exaggerates
-small changes. Full workspace details and mount information remain available in
-an expandable section, initially collapsed; the Settings display controls can
-change its visibility.
+small changes. Full workspace details and mount information appear in a collapsible section
+that is open by default on wide layouts and auto-collapsed when entering compact
+mode; the Settings display controls can also change its visibility.
 
 Workspace CPU's numeric percentage keeps the convention **100% = one CPU core**
 and can exceed 100%. Its meter uses the observed CPU quota as capacity when that
@@ -426,7 +427,7 @@ The categorized inline form is also usable without a current workspace:
 
 **Reset to defaults** stages factory dashboard preferences without immediately
 changing the active dashboard. Defaults are automatic
-one-second refresh, `oc-box-navy`, collapsed details, global session scope,
+one-second refresh, `oc-box-navy`, expanded details, global session scope,
 following ordinary log sources, and empty session/log filters. **Apply** makes
 them active; **Escape** or **Revert** discards the reset. No reset touches containers,
 resource limits, history, favorites or retained log entries, and it cannot weaken
@@ -511,7 +512,7 @@ performing a session action updates the relevant view on demand.
 
 | Connection | Scope and side effects |
 | --- | --- |
-| Host global | The complete paginated native V2 inventory across projects, including children and archived sessions. Explicit Connect uses normal native CLI discovery and **may start the native host service**. |
+| Host global | The complete paginated native V2 inventory across projects, including children and archived sessions. Explicit Connect reuses an existing host OpenCode service when running, or starts an ephemeral local `serve --stdio` server with isolated `XDG_STATE_HOME` that is closed and reaped on Disconnect or dashboard exit. |
 | Host project | Native project sessions plus controller-directory archive associations only where their oc-box provenance can be verified. An archive title alone is not verification. |
 | Existing V2 workspace | The already-running private workspace service, through an explicit client lease. No owning start, vault unlock, or credential refresh; never redirect it to the host service. |
 

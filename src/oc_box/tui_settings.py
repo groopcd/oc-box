@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = MappingProxyType(
         "auto_refresh": True,
         "interval": 1,
         "theme": "oc-box-navy",
-        "details": False,
+        "details": True,
         "session_scope": "global",
         "session_filter": "",
         "log_follow": True,
@@ -372,7 +372,8 @@ class SettingsPanel(Vertical):
                             else "Session mutations and terminal attachment require explicit actions."
                         )
                         + "\nThis mode cannot be weakened here. No browsing action unlocks the vault or starts a workspace. "
-                        "Native host Connect may start the host service. Ctrl-] detaches a terminal; "
+                        "Native host Connect reuses an existing host service or starts an ephemeral local server closed on disconnect. "
+                        "Ctrl-] detaches a terminal; "
                         "shell input keeps its normal keys while focused.",
                         markup=False,
                     )

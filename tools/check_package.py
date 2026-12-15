@@ -45,9 +45,17 @@ _NAMED_STATIC_FILES = (
 
 
 _HISTORY_RUNTIME = (
+    "entrypoint_migration.py",
+    "runtime_slot.py",
     "guarded_devices.py",
     "workspace_podman.py",
     "process_identity.py",
+    "history_overlap_domains.py",
+    "history_overlap_engine.py",
+    "history_overlap_engine_config.py",
+    "history_overlap_io.py",
+    "history_overlap_order.py",
+    "history_overlap_remote.py",
     "history_overlap_writer.py",
     "host_archive_service.py",
     "live_history_sync.py",
@@ -56,9 +64,63 @@ _HISTORY_RUNTIME = (
 
 
 _WEB_RUNTIME_FILES = (
+    "studio_init_offer.py",
+    "web_ssh.py",
+    "web_ssl.py",
     "web_sessions.py",
     "web_sessions.js",
     "web_sessions.css",
+    "web_manager_access.py",
+    "web_manager_acceptors.py",
+    "web_manager_owner.py",
+    "web_manager_ingress.py",
+    "web_manager_foreground.py",
+    "web_manager_foreground_settings.py",
+    "web_manager_retained.py",
+    "web_manager_page.py",
+    "web_manager_bootstrap.mjs",
+    "web_manager_live_panels.mjs",
+    "web_manager_studio.css",
+    "web_manager_frame_bootstrap.mjs",
+    "web_manager_session_panel.mjs",
+    "web_manager_possession.py",
+    "web_manager_native_pair.py",
+    "web_manager_native_events.py",
+    "web_manager_stock_session.py",
+    "web_manager_stock_send.py",
+    "web_manager_stock_composer.py",
+    "web_manager_resident_sessions.py",
+    "web_manager_tree_preflight.py",
+    "web_manager_join.py",
+    "web_manager_data.py",
+    "web_manager_document_reads.py",
+    "web_manager_operations.py",
+    "web_manager_settings.py",
+    "web_manager_settings_proposals.py",
+    "web_manager_settings_panel.mjs",
+    "web_manager_backup_review.py",
+    "web_manager_workspace_actions.py",
+    "web_manager_archive_receiver.py",
+    "web_manager_workspace_proposals.py",
+    "web_manager_session_actions.py",
+    "web_manager_session_proposals.py",
+    "web_manager_reservations.py",
+    "web_manager_reads.py",
+    "web_manager_read_panels.mjs",
+    "web_manager_logs_copy.mjs",
+    "web_manager_operation_panels.mjs",
+    "web_manager_terminal.py",
+    "web_manager_terminal_view.py",
+    "web_manager_terminal_frames.py",
+    "web_manager_terminal_commands.py",
+    "web_manager_terminal_stream.py",
+    "web_manager_terminal_browser.py",
+    "web_manager_resident_terminal.py",
+    "web_manager_terminal_selection.py",
+    "web_manager_terminal_panel.mjs",
+    "web_manager_terminal_handoff.mjs",
+    "web_manager_terminal_window.mjs",
+    "web_manager_terminal_viewport.mjs",
     *_STUDIO_STATIC_FILES,
     *_NAMED_STATIC_FILES,
     "web_studio_conversation.py",
@@ -70,6 +132,7 @@ _WEB_RUNTIME_FILES = (
     "web_guest_duplex_worker.py",
     "web_guest_worker_drain.py",
     "web_studio_guest.py",
+    "web_studio_attach.py",
     "web_studio_attach_exchange.py",
     "web_studio_guest_binding.py",
     "web_studio_guest_cookie_duplex.py",
@@ -77,7 +140,53 @@ _WEB_RUNTIME_FILES = (
     "web_studio_guest_http.py",
     "web_studio_guest_ingress.py",
     "web_studio_guest_native.py",
+    "web_studio_guest_durable_fence.py",
+    "web_studio_guest_live_history.py",
+    "web_studio_guest_restore_delta.py",
+    "web_studio_guest_restore_apply.py",
+    "web_studio_guest_host_history.py",
+    "web_studio_guest_passive_stop.py",
+    "web_studio_installed.py",
+    "web_studio_host_static_config.py",
+    "web_studio_provider_metadata.py",
+    "web_studio_provider_endpoint.py",
+    "web_studio_provider_https.py",
+    "web_studio_guest_static_config.py",
+    "web_studio_guest_native_control.py",
+    "web_studio_guest_native_entry.py",
+    "web_studio_guest_native_host.py",
+    "web_studio_guest_native_retirement.py",
+    "web_studio_guest_native_startup.py",
+    "web_studio_compat.py",
     "web_studio_guest_owner.py",
+    "web_studio_guest_owner_coordinator.py",
+    "web_studio_guest_resident_producer.py",
+    "web_studio_guest_resident_carrier.py",
+    "web_studio_guest_resident_authority.py",
+    "web_studio_guest_resident_supervisor.py",
+    "web_studio_guest_prepared_profile.py",
+    "web_studio_guest_prepared_supervisor.py",
+    "web_studio_guest_prepared_wire.py",
+    "web_studio_guest_prepared_work.py",
+    "web_studio_guest_root_preflight.py",
+    "web_studio_guest_prepared_carrier.py",
+    "web_studio_guest_prepared_terminal.py",
+    "web_studio_guest_startup_inputs.py",
+    "web_studio_guest_terminal_attachment.py",
+    "web_studio_guest_terminal_authority.py",
+    "web_studio_guest_terminal_carrier.py",
+    "web_studio_guest_terminal_exit.py",
+    "web_studio_guest_terminal_loan.py",
+    "web_studio_guest_terminal_oci.py",
+    "web_studio_guest_terminal_oci_load.py",
+    "web_studio_guest_crun_trace.py",
+    "web_studio_guest_terminal_issuer.py",
+    "web_studio_guest_terminal_peer.py",
+    "web_studio_guest_terminal_sibling.py",
+    "studio_terminal_first_exec.py",
+    "studio_terminal_placement.py",
+    "studio_terminal_shell_view.py",
+    "studio_terminal_size.py",
     "web_studio_guest_read.py",
     "web_studio_guest_selection.py",
     "web_studio_guest_send.py",
@@ -164,10 +273,22 @@ def check_archives(directory):
         assert metadata["Requires-Python"] == ">=3.10"
         assert metadata["License-Expression"] == "GPL-3.0-or-later"
         requirements = metadata.get_all("Requires-Dist") or []
-        assert len(requirements) == 3, requirements
+        core_reqs = [r for r in requirements if "extra ==" not in r]
+        extra_reqs = [r for r in requirements if "extra ==" in r]
+        assert len(core_reqs) == 3, requirements
+        assert any(r.startswith("cryptography>=44") for r in core_reqs), requirements
+        for dependency, lower, upper in (
+            ("textual", ">=8.2.8", "<9"),
+            ("pyte", ">=0.8.2", "<0.9"),
+        ):
+            assert any(
+                r.startswith(dependency) and lower in r and upper in r
+                for r in core_reqs
+            ), requirements
+        assert len(extra_reqs) == 3, requirements
         assert any(
             r.startswith("cryptography>=44") and 'extra == "vault"' in r
-            for r in requirements
+            for r in extra_reqs
         ), requirements
         for dependency, lower, upper in (
             ("textual", ">=8.2.8", "<9"),
@@ -178,9 +299,8 @@ def check_archives(directory):
                 and lower in r
                 and upper in r
                 and 'extra == "tui"' in r
-                for r in requirements
+                for r in extra_reqs
             ), requirements
-        assert all("extra ==" in r for r in requirements), requirements
         for name in (
             "oc_box.py",
             "dependencies.py",
@@ -188,8 +308,6 @@ def check_archives(directory):
             "opencode_compat.py",
             "opencode_v2_io.py",
             "workspace_service.py",
-            "web_attachments.py",
-            "web_attachments.js",
             *_WEB_RUNTIME_FILES,
             "oc-box-mark.png",
             "workspace_control.py",
@@ -267,6 +385,10 @@ def check_archives(directory):
             "tui_management.py",
             "tui_notifications.py",
             "session_backups.py",
+            "studio_session_provenance.py",
+            "studio_stopped_projection.py",
+            "studio_stopped_restore.py",
+            "studio_stopped_writer.py",
             "updater.py",
             "update_channels.py",
             "package_updates.py",
@@ -342,12 +464,13 @@ def check_archives(directory):
             "tests/test_upgrade_cli.py",
             "src/oc_box/update_channels.py",
             "src/oc_box/package_updates.py",
+            "src/oc_box/studio_session_provenance.py",
+            "src/oc_box/studio_stopped_projection.py",
+            "src/oc_box/studio_stopped_restore.py",
+            "src/oc_box/studio_stopped_writer.py",
             "tests/test_session_terminal.py",
-            "tests/test_web_attachments.py",
-            "tests/web_attachments_browser.mjs",
-            "tests/web_attachments_shell_dom.mjs",
-            "tests/smoke_web_attachments_v2.py",
-            "tests/smoke_web_attachments_browser.py",
+            "tests/test_web_studio_attach.py",
+            "tests/smoke_web_studio_live_v2.py",
             "tests/test_sharing.py",
             "tests/test_attachments.py",
             "tests/test_attachment_io.py",
@@ -379,12 +502,22 @@ def check_archives(directory):
             "tests/test_session_sync.py",
             "tests/test_native_tabs.py",
             "tests/test_native_tab_routing.py",
-            "tests/test_web_sessions.py",
-            "tests/web_sessions_dom.mjs",
-            "tests/smoke_web_sessions_v2.py",
-            "tests/test_web_layout_runtime.mjs",
             "tests/web_studio_dom_fixture.mjs",
-            "tests/smoke_web_layout_browser.py",
+            "tests/studio_mutter_record_area_peer.c",
+            "tests/studio_area_snapshot_peer.c",
+            "tests/studio_pipewire_area_peer.c",
+            "tests/studio_xorg_click_classifier.c",
+            "tools/studio_installed_fixture/mutter_record_area.c",
+            "tools/studio_installed_fixture/mutter_record_area.h",
+            "tools/studio_installed_fixture/pipewire_area_consumer.c",
+            "tools/studio_installed_fixture/pipewire_area_consumer.h",
+            "tools/studio_installed_fixture/studio_area_snapshot.c",
+            "tools/studio_installed_fixture/studio_area_snapshot.h",
+            "tools/studio_installed_fixture/original_area_worker.c",
+            "tools/studio_installed_fixture/original_live_capture.py",
+            "tools/studio_installed_fixture/original_pipewire_peer.py",
+            "tools/studio_installed_fixture/xorg_click_trace.bpf.c",
+            "tools/studio_installed_fixture/xorg_click_trace.h",
             "docs/mockups/web-manager.html",
             "tests/smoke_native_tabs_v2.py",
             "tests/smoke_native_preferences_v2.py",
@@ -593,11 +726,19 @@ def check(directory, *, with_vault=False, with_tui=False):
         assert "COMMAND --help" in overview
         assert "--image-preview" not in overview and "--delete-sessions" not in overview
         web_help = run(cli, "web", "--help")
-        assert "Open Studio" in web_help and "native one-use link" in web_help
-        assert (
-            "--workspace-layout" in web_help and "--no-workspace-layout" not in web_help
+        assert "Open oc-box Studio" in web_help and "counted client lease" in web_help
+        assert "--read-only" in web_help and "--send-only" in web_help
+        assert all(
+            word not in web_help
+            for word in (
+                "--studio",
+                "--attachments",
+                "--workspace-layout",
+                "--auth",
+                "--bind",
+                "web tls",
+            )
         )
-        assert all(word not in web_help for word in ("--auth", "--bind", "web tls"))
         assert "web-tls-local" not in run(cli, "doctor", "--help")
         tls = subprocess.run(
             [cli, "web", "tls", "setup", "localhost"],

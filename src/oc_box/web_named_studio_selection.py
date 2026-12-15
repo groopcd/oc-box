@@ -115,12 +115,13 @@ def _native_selection(
         return web_studio_send._read_reply(recv, closing=closing)
 
     conversation = web_studio_conversation
+    version = getattr(owner, "version", conversation.NATIVE_VERSION)
     before = conversation._snapshot(
-        exchange, owner.endpoint, lease.project, route, ident
+        exchange, owner.endpoint, lease.project, route, ident, expected_version=version
     )
     conversation._require_unmoved(exchange, message_route)
     after = conversation._snapshot(
-        exchange, owner.endpoint, lease.project, route, ident
+        exchange, owner.endpoint, lease.project, route, ident, expected_version=version
     )
     conversation._require_unmoved(
         lambda path: exchange(path, closing=True), message_route

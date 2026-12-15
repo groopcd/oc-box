@@ -98,12 +98,21 @@ def _matches(pattern, value):
 
 def _rows(reply):
     if type(reply) is not dict or not (
-        {"rows"} <= set(reply) <= {"rows", "orphan_job_count"}
+        {"rows"} <= set(reply) <= {"rows", "orphan_job_count", "orphan_shell_count"}
     ):
         raise Unverified("Invalid interrupted-session metadata.")
     if "orphan_job_count" in reply:
         orphan = reply["orphan_job_count"]
         if type(orphan) is not int or not 0 <= orphan <= 10000:
+            raise Unverified("Invalid interrupted-session metadata.")
+    if "orphan_shell_count" in reply:
+        shells = reply["orphan_shell_count"]
+        if (
+            "orphan_job_count" not in reply
+            or type(shells) is not int
+            or not 0 <= shells <= 10000
+            or shells > reply["orphan_job_count"]
+        ):
             raise Unverified("Invalid interrupted-session metadata.")
     rows = reply["rows"]
     if type(rows) is not list or len(rows) > LIMIT:
@@ -156,6 +165,12 @@ def _orphan_job_count(reply):
     return 0
 
 
+def _orphan_shell_count(reply):
+    if type(reply) is dict and "orphan_shell_count" in reply:
+        return reply["orphan_shell_count"]
+    return None
+
+
 def _quiet_leaf(row):
     return not any(
         row[key]
@@ -182,20 +197,25 @@ def _unfinished(row):
     )
 
 
+def _no_job(row):
+    return row["job_count"] == 0 and all(
+        row[key] is None for key in ("job", "job_status", "job_kind")
+    )
+
+
 def _candidate(row):
     return (
         _quiet_leaf(row)
         and _unfinished(row)
-        and row["job_count"] == 1
-        and row["job"] is not None
-        and row["job_status"] == "running"
-        and row["job_kind"] == "subagent"
-    )
-
-
-def _no_job(row):
-    return row["job_count"] == 0 and all(
-        row[key] is None for key in ("job", "job_status", "job_kind")
+        and (
+            (
+                row["job_count"] == 1
+                and row["job"] is not None
+                and row["job_status"] == "running"
+                and row["job_kind"] == "subagent"
+            )
+            or _no_job(row)
+        )
     )
 
 
@@ -267,8 +287,9 @@ def _verified_mounts(box, data, info):
 class Owner:
     """Reuse the local workspace owner, pinning its container and native PID."""
 
-    def __init__(self, box, path, data, *, engine_env=_UNSET):
+    def __init__(self, box, path, data, *, engine_env=_UNSET, recheck_route=None):
         self.box, self.path, self.data = box, path, data
+        self.recheck_route = recheck_route
         self.version = data.get("opencode_version")
         if not _supported_version(self.version):
             raise Unverified(
@@ -290,6 +311,7 @@ class Owner:
         self.pid = None
         self.control = None
         self.orphan_job_count = 0
+        self.orphan_shell_count = None
         try:
             self.stop_token, uncertain = workspace_control.disposal_observation(path)
         except workspace_control.ControlError:
@@ -343,6 +365,8 @@ class Owner:
             ) from None
 
     def recheck(self):
+        if self.recheck_route is not None:
+            self.recheck_route()
         self.lease_ok()
         info = self.inspect(self.pinned)
         if info["Id"] != self.container or info["State"]["StartedAt"] != self.started:
@@ -442,6 +466,7 @@ class Owner:
         rows = _rows(reply)
         if target is None:
             self.orphan_job_count = _orphan_job_count(reply)
+            self.orphan_shell_count = _orphan_shell_count(reply)
         return rows
 
     def discard(self, connection, reviewed):
@@ -484,7 +509,14 @@ class Owner:
         ):
             raise Unverified("The reviewed child, parent, or original reply changed.")
         if stage == "reviewed":
-            ready = _candidate(observed) and observed["job"] == reviewed["job"]
+            if _no_job(reviewed):
+                ready = _candidate(observed) and _no_job(observed)
+            else:
+                ready = (
+                    _candidate(observed)
+                    and observed["job_count"] == 1
+                    and observed["job"] == reviewed["job"]
+                )
         elif stage == "cancelled":
             ready = _no_job(observed) and _unfinished(observed)
         else:
@@ -622,12 +654,19 @@ def _wait_for_verification(owner, connection, row, stage):
 
 def _guide_child(owner, connection, row):
     child, parent, agent = (row[key] for key in ("session", "parent", "agent"))
+    has_job = not _no_job(row)
+    job_label = row["job"] if has_job else "none (already cleared)"
     print(
-        f"\nInterrupted child: {child}\nImmediate parent: {parent}\nSaved job: {row['job']}"
+        f"\nInterrupted child: {child}\nImmediate parent: {parent}\nSaved job: {job_label}"
     )
-    print(
-        "Repair abandons the saved subagent job and appends one short model turn in this child."
-    )
+    if has_job:
+        print(
+            "Repair abandons the saved subagent job and appends one short model turn in this child."
+        )
+    else:
+        print(
+            "Repair appends one short model turn in this child to settle its interrupted tail."
+        )
     if (
         _prompt(
             owner,
@@ -648,19 +687,23 @@ def _guide_child(owner, connection, row):
         ),
     ):
         owner.check(connection, row, "reviewed")
+        if has_job:
+            print(
+                "From the opened parent, ask OpenCode to run only this Code Mode action after checking "
+                "the child is still idle:\n"
+                f'  await tools.opencode.session.interrupt({{sessionID: "{child}"}});\n'
+                "If the tool is unavailable, skip this child or explicitly enable Full Code Mode "
+                "for this workspace yourself and restore the setting afterward. "
+                "This guide makes no configuration changes."
+            )
+            if not _wait_for_verification(owner, connection, row, "cancelled"):
+                return False
+            settle_intro = "Saved job removal verified. From the same parent send:\n"
+        else:
+            settle_intro = "No saved subagent job remains for this child. From the opened parent send:\n"
         print(
-            "From the opened parent, ask OpenCode to run only this Code Mode action after checking "
-            "the child is still idle:\n"
-            f'  await tools.opencode.session.interrupt({{sessionID: "{child}"}});\n'
-            "If the tool is unavailable, skip this child or explicitly enable Full Code Mode "
-            "for this workspace yourself and restore the setting afterward. "
-            "This guide makes no configuration changes."
-        )
-        if not _wait_for_verification(owner, connection, row, "cancelled"):
-            return False
-        print(
-            "Saved job removal verified. From the same parent send:\n"
-            f'  Use the native subagent tool once with agent "{agent}" and sessionID "{child}". '
+            settle_intro
+            + f'  Use the native subagent tool once with agent "{agent}" and sessionID "{child}". '
             'Reuse that exact child. Tell it: "Do not resume earlier work, use tools, '
             'or change anything. Reply with exactly: OK."'
         )
@@ -797,15 +840,31 @@ def _close_on_suspend():
         signal.signal(signal.SIGTSTP, previous)
 
 
-def _print_orphan_hint(workspace_id, count):
+def _print_orphan_hint(workspace_id, count, *, shell_count=None):
     command = shlex.join(
         ("oc-box", "sync", "--repair-interrupted", "--workspace", workspace_id)
     )
-    print(
-        f"Note: Found {count} running shell or settled-subagent job row(s) "
-        "that can be cleared only while the workspace is stopped. "
-        f"Quit the workspace and run:\n  {command}"
-    )
+    if shell_count is None:
+        print(
+            f"Note: Found {count} running shell or settled-subagent job row(s) "
+            "that can be cleared only while the workspace is stopped. "
+            f"Quit the workspace and run:\n  {command}"
+        )
+        return
+    dead_subagents = max(0, count - shell_count)
+    if dead_subagents > 0:
+        print(
+            f"Note: Found {dead_subagents} settled or missing-child subagent job row(s) "
+            "that can be cleared only while the workspace is stopped. "
+            f"Quitting the workspace clears dead job rows automatically, or stop the workspace and run:\n  {command}"
+        )
+    if shell_count > 0:
+        print(
+            f"Note: Found {shell_count} running shell job row(s) "
+            "(may be active in this workspace or stale from an earlier run). "
+            "If none are active, quitting the workspace clears dead rows automatically, "
+            f"or stop the workspace and run:\n  {command}"
+        )
 
 
 def guide(box, args):
@@ -854,8 +913,12 @@ def guide(box, args):
             "Guided repair requires default local Podman settings without "
             "CONTAINER_*, CONTAINERS_*, PODMAN_*, STORAGE_*, or DOCKER_HOST environment overrides."
         )
+    routing = contextlib.ExitStack()
     try:
         _require_foreground()
+        recheck_route = routing.enter_context(
+            box._ordinary_workspace_route(path, data, "sync")
+        )
         engine_env = None
         if data.get("devices"):
             safeguard = getattr(box, "runtime_safeguard", None)
@@ -865,7 +928,9 @@ def guide(box, args):
             return interrupted_repair_jobs.guide_stopped(
                 box, path, data, engine_env=engine_env
             )
-        owner = Owner(box, path, data, engine_env=engine_env)
+        owner = Owner(
+            box, path, data, engine_env=engine_env, recheck_route=recheck_route
+        )
         with (
             _close_on_suspend(),
             workspace_service._attach_control(
@@ -884,21 +949,37 @@ def guide(box, args):
             recent, _ = owner.probe(connection)
             owner.recheck()
             orphan_count = getattr(owner, "orphan_job_count", 0)
+            orphan_shells = getattr(owner, "orphan_shell_count", None)
+            eligible_all = [row for row in rows.values() if _candidate(row)]
             candidates = [
                 row
-                for row in rows.values()
-                if _candidate(row)
-                and not (active | recent).intersection((row["session"], row["parent"]))
+                for row in eligible_all
+                if not (active | recent).intersection((row["session"], row["parent"]))
             ]
+            skipped_active = len(eligible_all) - len(candidates)
             if not candidates:
-                print(
-                    "No eligible interrupted subagent runs were verified. No sync was run."
-                )
+                if skipped_active > 0:
+                    print(
+                        "No idle eligible interrupted subagent runs were verified right now "
+                        f"({skipped_active} skipped because the child or its parent session "
+                        "is currently active; wait until idle and re-run). No sync was run."
+                    )
+                else:
+                    print(
+                        "No eligible interrupted subagent runs were verified. No sync was run."
+                    )
                 if orphan_count > 0:
-                    _print_orphan_hint(data["id"], orphan_count)
+                    _print_orphan_hint(
+                        data["id"], orphan_count, shell_count=orphan_shells
+                    )
                 return 0
             if orphan_count > 0:
-                _print_orphan_hint(data["id"], orphan_count)
+                _print_orphan_hint(data["id"], orphan_count, shell_count=orphan_shells)
+            if skipped_active > 0:
+                print(
+                    f"Note: Skipped {skipped_active} interrupted subagent session(s) "
+                    "because the child or its parent is currently active."
+                )
             all_resolved, _settled, discarded = _review_candidates(
                 owner, connection, candidates, box_error=box.BoxError
             )
@@ -922,3 +1003,5 @@ def guide(box, args):
     except (EOFError, KeyboardInterrupt):
         print("Guided repair review ended. No additional sync was run.")
         return 1
+    finally:
+        routing.close()

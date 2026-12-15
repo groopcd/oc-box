@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -76,6 +77,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.labels = {self.data["home_volume"]: self.data["id"]}
         self.created = []
         self.operations = []
+        self.image_tags = set()
         self.running = False
         self.base_image = "b" * 64
         self.snapshot_image = "c" * 64
@@ -147,8 +149,30 @@ class WorkspaceBackupTests(unittest.TestCase):
                     json.dumps(
                         [
                             {
+                                "Id": created["id"] * 2,
                                 "Config": {"Labels": {box.LABEL: created["id"]}},
-                                "State": {"Running": False},
+                                "State": {
+                                    "Running": False,
+                                    "Paused": False,
+                                    "Restarting": False,
+                                    "Pid": 0,
+                                    "Status": "created",
+                                    "StartedAt": "0001-01-01T00:00:00Z",
+                                },
+                                "Mounts": [
+                                    {
+                                        "Type": "bind",
+                                        "Source": created["project"],
+                                        "Destination": box.container_project(created),
+                                    },
+                                    {
+                                        "Type": "volume",
+                                        "Source": str(
+                                            self.volumes[created["home_volume"]]
+                                        ),
+                                        "Destination": created["home"],
+                                    },
+                                ],
                             }
                         ]
                     ),
@@ -173,7 +197,14 @@ class WorkspaceBackupTests(unittest.TestCase):
         if args[0] == "stop":
             self.running = False
         elif args[0] == "commit":
+            self.image_tags.add(args[-1])
             return subprocess.CompletedProcess(args, 0, self.snapshot_image, "")
+        elif args[:2] == ("image", "exists"):
+            return subprocess.CompletedProcess(
+                args, int(args[-1] not in self.image_tags), "", ""
+            )
+        elif args[:2] == ("image", "rm"):
+            self.image_tags.discard(args[-1])
         elif args[:2] == ("volume", "create"):
             name = args[-1]
             target = self.root / name
@@ -189,7 +220,9 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.labels.pop(args[2])
         elif args[:2] == ("container", "rm"):
             self.created[:] = [
-                data for data in self.created if data["container"] != args[-1]
+                data
+                for data in self.created
+                if args[-1] not in (data["container"], data["id"] * 2)
             ]
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -1042,6 +1075,142 @@ class WorkspaceBackupTests(unittest.TestCase):
             any(command[0] in ("start", "exec") for command in self.operations)
         )
 
+    def test_scoped_backup_captures_only_the_original_home_and_reviewed_registry(self):
+        scope = backups._StudioWorkspaceScope(
+            self.data["id"], "a" * 64, "2026-01-01T00:00:00Z"
+        )
+        info = self.info()
+        info["Id"] = scope.container
+        info["State"].update(
+            Paused=False,
+            Restarting=False,
+            Pid=0,
+            Status="exited",
+            StartedAt=scope.started_at,
+        )
+        info["Mounts"][1]["Name"] = self.data["home_volume"]
+        # A registry walk would refuse on this FIFO even without reading the
+        # seeded host associations. Studio must never present the tree to tar.
+        os.mkfifo(self.path.parent / "controller/host-archive-uncapturable")
+        (self.path.parent / "archive-checkpoint.json").write_text("HOST-ONLY-SENTINEL")
+        args = argparse.Namespace(
+            project=None,
+            workspace=scope.workspace,
+            output=self.archive,
+            portable=False,
+            recipient=[self.recipient],
+            host=False,
+        )
+        review = dict(
+            reviewed_workspace=lambda: (self.path, self.data),
+            reviewed_stopped=scope.stopped,
+            studio_scope=scope,
+            interaction=Mock(),
+        )
+        self.data["opencode_version"] = "2.4.1"
+        box.atomic_json(self.path, self.data)
+        native_db = ".local/share/opencode/oc-box-v2.db"
+        (self.home / native_db).write_bytes(b"synthetic-original-native-history")
+        with (
+            patch.object(box, "session_state", side_effect=AssertionError),
+            patch.object(self, "info", return_value=info),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            info["Mounts"][1]["Name"] = "another-volume"
+            with self.assertRaisesRegex(crypto.BackupError, "home mount"):
+                backups.make_backup(box, args, **review)
+            self.assertFalse(self.archive.exists())
+            info["Mounts"][1]["Name"] = self.data["home_volume"]
+            backups.make_backup(box, args, **review)
+        (commit,) = (command for command in self.operations if command[0] == "commit")
+        self.assertEqual(commit[:3], ("commit", "--quiet", scope.container))
+        self.assertFalse(self.image_tags)
+        self.assertFalse(
+            any(command[0] in ("stop", "start", "exec") for command in self.operations)
+        )
+        with crypto.opened(self.archive, [self.identity]) as (
+            manifest,
+            encrypted,
+            private,
+        ):
+            backups.validate_manifest(box, manifest)
+            self.assertEqual(manifest["format_version"], 1)
+            self.assertEqual(manifest["kind"], "full")
+            self.assertEqual(manifest["sessions"], {"host_hints": "not-captured"})
+            self.assertNotIn("session_count", backups.dashboard_summary(manifest))
+            self.assertEqual(
+                backups._workspace_info_table(manifest, [])["sessions"],
+                manifest["sessions"],
+            )
+            component = crypto.decrypt_bytes(encrypted / "registry.age", private)
+            with tarfile.open(fileobj=io.BytesIO(component)) as archive:
+                self.assertEqual(archive.getnames(), ["workspace.json"])
+                self.assertEqual(
+                    json.load(archive.extractfile("workspace.json")),
+                    {"id": self.data["id"], "project": str(self.project)},
+                )
+
+        # The scoped form is readable by the unchanged legacy restore path.
+        _, legacy = self.restore(self.root / "legacy-reader")
+        self.assertEqual(
+            (self.volumes[legacy["home_volume"]] / native_db).read_bytes(),
+            (self.home / native_db).read_bytes(),
+        )
+        _, studio = self._restore_scoped(self.root / "studio-reader", scope)
+        self.assertEqual(
+            (self.volumes[studio["home_volume"]] / native_db).read_bytes(),
+            (self.home / native_db).read_bytes(),
+        )
+
+    def _restore_scoped(self, destination, scope):
+        args = argparse.Namespace(
+            project=destination, file=self.archive, identity=[self.identity]
+        )
+        interaction = Mock()
+        interaction.review.return_value = True
+        with (
+            patch.object(box, "session_file", side_effect=AssertionError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            backups.restore_backup(
+                box,
+                args,
+                studio_scope=scope,
+                interaction=interaction,
+                reviewed_restore=True,
+            )
+        path, data = box.find_workspace(destination)
+        self.assertFalse((path.parent / "sessions.json").exists())
+        self.assertFalse((path.parent / "recovered-registry").exists())
+        self.assertNotIn("session_count", interaction.review.call_args.args[0])
+        self.assertEqual(interaction.inspection.call_args.args[0]["status"], "stopped")
+        return path, data
+
+    def test_studio_restore_reads_legacy_registry_without_installing_host_evidence(
+        self,
+    ):
+        scope = backups._StudioWorkspaceScope(
+            self.data["id"], "a" * 64, "2026-01-01T00:00:00Z"
+        )
+        (self.path.parent / "controller/checkpoint").write_text("OLD-HOST-CHECKPOINT")
+        self.backup(portable=True)
+        with crypto.opened(self.archive, [self.identity]) as (manifest, _, _):
+            self.assertEqual(manifest["sessions"], self.sessions)
+        original = self.archive.read_bytes()
+        _, studio = self._restore_scoped(self.root / "scoped-legacy", scope)
+        self.assertEqual(self.archive.read_bytes(), original)
+        db = ".local/share/opencode/opencode.db"
+        self.assertEqual(
+            (self.volumes[studio["home_volume"]] / db).read_bytes(),
+            (self.home / db).read_bytes(),
+        )
+        path, _ = self.restore(self.root / "ordinary-legacy")
+        self.assertEqual(box.session_state(path)["last"], self.sessions["last"])
+        self.assertEqual(
+            (path.parent / "recovered-registry/controller/checkpoint").read_text(),
+            "OLD-HOST-CHECKPOINT",
+        )
+
     def test_portable_restore_uses_distro_image_and_requires_baseline_setup(self):
         preferences.set_preferences(self.path, self.data["id"], host_clipboard=True)
         self.backup(portable=True)
@@ -1246,6 +1415,7 @@ class WorkspaceBackupTests(unittest.TestCase):
     def test_rollback_removes_restrictive_staging_without_following_symlinks(self):
         outside = self.root / "unrelated"
         outside.mkdir(mode=0o755)
+        outside.chmod(0o755)
         (outside / "keep").write_text("keep")
         stage = self.root / "restrictive-staging"
         (stage / "locked/nested").mkdir(parents=True)
@@ -1508,6 +1678,7 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_incomplete_restore_purge_never_starts_or_syncs_it(self):
         self.data["restore_incomplete"] = True
+        box.atomic_json(self.path, self.data)
         args = argparse.Namespace(yes=True, delete_sessions=False, all=False)
         with (
             patch.object(box, "inspect_owned", return_value=None),
