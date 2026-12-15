@@ -2454,35 +2454,61 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
                 patch.object(workspace_service, "wait_history"),
                 patch.object(box, "sync_sessions", side_effect=fake_sync_sessions),
             ):
-                box.launch_client(
+                rc = box.launch_client(
                     self.ws_path, self.data, args, "2.5.1", None, owner=owner
                 )
-            return captured[0]
+            return (*captured[0], rc)
 
         # Plain resumed selected_session is NOT forced out of cryptographic db_hashes
         # (only bg-touched sessions are forced), avoiding wasted huge-session re-exports.
-        quit_conn, forced = run_launch(clean_stop=True)
+        quit_conn, forced, rc = run_launch(clean_stop=True)
         self.assertIsNotNone(quit_conn)
         self.assertEqual(forced, frozenset({"ses_bg_touched"}))
+        self.assertEqual(rc, 0)
+
+        # Ordinary Ctrl+C (SIGINT -> exit 130) TUI quit on start/reset after
+        # verified history-wait still enables the cryptographic db_hashes Quit
+        # fastpath while preserving the original 130 client exit code.
+        for cmd in ("start", "reset"):
+            sigint_conn, sigint_forced, sigint_rc = run_launch(
+                clean_stop=True, command=cmd, exit_code=130
+            )
+            self.assertIsNotNone(sigint_conn)
+            self.assertEqual(sigint_forced, frozenset({"ses_bg_touched"}))
+            self.assertEqual(sigint_rc, 130)
+
+        # Non-SIGINT nonzero exits on start/reset still disable `_QUIT_EXPORT_CONNECTION`.
+        for cmd in ("start", "reset"):
+            for bad_code in (1, 137):
+                bad_conn, _, bad_rc = run_launch(
+                    clean_stop=True, command=cmd, exit_code=bad_code
+                )
+                self.assertIsNone(bad_conn)
+                self.assertEqual(bad_rc, bad_code)
 
         # Newly created sessions and model-mutated selected sessions ARE forced.
-        _, forced_new = run_launch(clean_stop=True, new_session=True)
+        _, forced_new, _ = run_launch(clean_stop=True, new_session=True)
         self.assertEqual(forced_new, frozenset({"ses_created", "ses_bg_touched"}))
-        _, forced_model = run_launch(clean_stop=True, model="prov/mod")
+        _, forced_model, _ = run_launch(clean_stop=True, model="prov/mod")
         self.assertEqual(forced_model, frozenset({"ses_selected", "ses_bg_touched"}))
 
         # Owning `oc-box web` clean exit enables the same cryptographic Quit
         # connection and touched-session forwarding.
-        web_quit_conn, web_forced = run_launch(clean_stop=True, command="web")
+        web_quit_conn, web_forced, web_rc = run_launch(clean_stop=True, command="web")
         self.assertIsNotNone(web_quit_conn)
         self.assertEqual(web_forced, frozenset({"ses_bg_touched"}))
+        self.assertEqual(web_rc, 0)
 
-        # Non-zero `oc-box web` exit still disables `_QUIT_EXPORT_CONNECTION`.
-        web_fail_conn, _ = run_launch(clean_stop=True, command="web", exit_code=1)
-        self.assertIsNone(web_fail_conn)
+        # Non-zero `oc-box web` exits (including 130) still disable `_QUIT_EXPORT_CONNECTION`.
+        for web_bad in (1, 130):
+            web_fail_conn, _, web_bad_rc = run_launch(
+                clean_stop=True, command="web", exit_code=web_bad
+            )
+            self.assertIsNone(web_fail_conn)
+            self.assertEqual(web_bad_rc, web_bad)
 
         # Legacy stop dict without write_clean falls back to clean_stop=False -> _QUIT_FORCE_ALL.
-        quit_conn2, forced2 = run_launch(clean_stop=False)
+        quit_conn2, forced2, _ = run_launch(clean_stop=False)
         self.assertIsNotNone(quit_conn2)
         self.assertIs(forced2, box._QUIT_FORCE_ALL)
 
