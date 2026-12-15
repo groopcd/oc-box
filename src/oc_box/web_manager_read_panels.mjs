@@ -53,7 +53,7 @@ const logCategories = {
   reason: words(`timeout transport pending verification unsupported-version cleanup-unverified cancelled
     refused startup-failed holder-active schema io interrupted not-needed sync-failed scope-unavailable
     client-failed source-unavailable stop-requested video-state machine-state blob-state host-service-state
-    build-plugin-failed stage-image scratch-creation`),
+    build-plugin-failed stage-image scratch-creation write-unclean`),
 };
 const logMetrics = words(`sessions exported unchanged updated pending interrupted inventory_ms db_hash_ms
   archive_check_ms export_ms archive_ms destination_ms db_fastpath_hits foreground jobs_running

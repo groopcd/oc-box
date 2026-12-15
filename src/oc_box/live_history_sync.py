@@ -65,6 +65,7 @@ _MAX_WORKER_TIMEOUT = 86400.0
 _EOF_GRACE = 5.0
 _KILL_GRACE = 2.0
 _MAX_BG_WRITE_TIMEOUT = 25.0
+_MAX_BG_ARCHIVE_BYTES = 64 * 1024 * 1024
 _LOCK_NAME = ".host-archive.lock"
 
 _SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
@@ -74,7 +75,9 @@ STATUS_DEFAULT_DIR = "/dev/shm/oc-box-history-sync"
 STATUS_STATES = frozenset(
     ("starting", "syncing", "synced", "paused", "deferred", "error")
 )
-STATUS_REASONS = frozenset(("active", "host-service", "lock-busy", "error"))
+STATUS_REASONS = frozenset(
+    ("active", "host-service", "lock-busy", "quit-sync", "error")
+)
 STATUS_FIELDS = frozenset(
     (
         "version",
@@ -150,7 +153,7 @@ PROC_SUPER_MAGIC = 0x9FA0
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 STATUS_STATES = frozenset(("starting", "syncing", "synced", "paused", "deferred", "error"))
-STATUS_REASONS = frozenset(("active", "host-service", "lock-busy", "error"))
+STATUS_REASONS = frozenset(("active", "host-service", "lock-busy", "quit-sync", "error"))
 STATUS_FIELDS = frozenset(("version", "state", "reason", "synced", "total", "pending", "busy", "percent", "updated_at"))
 STATUS_MAX_COUNT = 99999
 STATUS_MAX_BYTES = 4096
@@ -3787,6 +3790,7 @@ class LiveBackgroundSync:
         engine_env=None,
         worker_factory=None,
         write_timeout=12.0,
+        max_bg_archive_bytes=None,
         expected_version=None,
         status_dir=None,
     ):
@@ -3804,6 +3808,11 @@ class LiveBackgroundSync:
         self._engine_env = dict(engine_env) if engine_env is not None else None
         self._worker_factory = worker_factory
         self._write_timeout = max(1.0, float(write_timeout))
+        self._max_bg_archive_bytes = (
+            max(1, int(max_bg_archive_bytes))
+            if max_bg_archive_bytes is not None
+            else None
+        )
         self._expected_version = (
             expected_version
             if expected_version is not None
@@ -3825,8 +3834,11 @@ class LiveBackgroundSync:
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
         self._db_seed_attempted = False
         self._failed_watermarks = {}  # sid -> (updated_ts, fail_count, retry_after)
+        self._deferred_quit_watermarks = {}  # sid -> updated_ts deferred to Quit sync
+        self._deferred_unchanged_large = {}  # sid -> updated_ts (unmodified large session)
         self._dirty_sids = set()
         self._touched_sids = set()
+        self._host_uncertain_sids = set()
         self._initial_present = None
         self._last_counts = (0, 0, 0, 0, 0)  # synced, total, pending, busy, percent
         self._last_status = None
@@ -3834,9 +3846,41 @@ class LiveBackgroundSync:
         self._cli_fallback_count = 0
         self._skipped_busy = 0
         self._deferred_host_service = 0
+        self._deferred_large = 0
         self._errors = 0
         self._worker_cleanup_clean = True
         self._write_clean = True
+
+    def _effective_max_bg_archive_bytes(self):
+        if self._max_bg_archive_bytes is not None:
+            return self._max_bg_archive_bytes
+        configured = _MAX_BG_ARCHIVE_BYTES
+        if type(configured) is int and configured > 0:
+            return configured
+        return 64 * 1024 * 1024
+
+    def _known_archive_size(self, state_snapshot, sid, archives):
+        """Return known private archive size in bytes without reading its content."""
+        if not isinstance(state_snapshot, dict):
+            return None
+        host_sessions = state_snapshot.get("host_sessions")
+        host_id = host_sessions.get(sid) if isinstance(host_sessions, dict) else None
+        if self._box.valid_session_id(host_id):
+            target = archives / (host_id + ".json")
+            try:
+                info = target.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                    return info.st_size
+            except OSError:
+                pass
+        for field in ("export_digests", "db_hashes"):
+            entries = state_snapshot.get(field)
+            entry = entries.get(sid) if isinstance(entries, dict) else None
+            if isinstance(entry, dict):
+                sz = entry.get("size")
+                if type(sz) is int and sz > 0:
+                    return sz
+        return None
 
     def _mark_touched(self, *sids):
         valid = [sid for sid in sids if self._box.valid_session_id(sid)]
@@ -3848,6 +3892,40 @@ class LiveBackgroundSync:
     def touched_sessions(self):
         with self._lock:
             return frozenset(self._touched_sids)
+
+    def _mark_host_uncertain(self, *sids):
+        valid = [sid for sid in sids if self._box.valid_session_id(sid)]
+        if not valid:
+            return
+        with self._lock:
+            self._host_uncertain_sids.update(valid)
+            self._touched_sids.update(valid)
+
+    def host_uncertain_sessions(self):
+        with self._lock:
+            return frozenset(self._host_uncertain_sids)
+
+    def _invalidate_mutated_session_state(self, latest_state, sid, archive_id):
+        """Durably record host ownership and clear stale checkpoints after a mutated write failure.
+
+        Returns True only when sessions.json was durably persisted; callers must
+        fail closed (write_clean=False) if persistence fails.
+        """
+        if not isinstance(latest_state, dict):
+            return False
+        latest_state.setdefault("host_sessions", {})[sid] = archive_id
+        if isinstance(latest_state.get("synced"), dict):
+            latest_state["synced"].pop(sid, None)
+        if isinstance(latest_state.get("export_digests"), dict):
+            latest_state["export_digests"].pop(sid, None)
+        if isinstance(latest_state.get("db_hashes"), dict):
+            latest_state["db_hashes"].pop(sid, None)
+        latest_state.pop("db_snapshot_stamp", None)
+        try:
+            self._box.atomic_json(self._box.session_file(self._path), latest_state)
+        except OSError:
+            return False
+        return True
 
     def _seed_export_digest_unchanged(
         self,
@@ -4166,12 +4244,12 @@ class LiveBackgroundSync:
         except BaseException as exc:
             if mutated and isinstance(exc, host_archive_service.DirectArchiveError):
                 exc.mutated = True
-            if mutated and not replace:
-                latest_state.setdefault("host_sessions", {})[sid] = archive_id
-                with contextlib.suppress(OSError):
-                    self._box.atomic_json(
-                        self._box.session_file(self._path), latest_state
-                    )
+            if mutated:
+                if not self._invalidate_mutated_session_state(
+                    latest_state, sid, archive_id
+                ):
+                    with self._lock:
+                        self._write_clean = False
             raise
 
     def _poll_activity(self, worker):
@@ -4329,8 +4407,10 @@ class LiveBackgroundSync:
             if (
                 not isinstance(live_db_sha, str)
                 or _SHA256_HEX_RE.fullmatch(live_db_sha) is None
-                or entry["sha256"] != live_db_sha
             ):
+                continue
+            if entry["sha256"] != live_db_sha:
+                self._dirty_sids.add(sid)
                 continue
             try:
                 expected_ctx = ctx_fn(
@@ -4339,8 +4419,10 @@ class LiveBackgroundSync:
             except Exception:
                 continue
             if entry["ctx"] != expected_ctx:
+                self._dirty_sids.add(sid)
                 continue
             if verified_keys.get((target, checkpoint, entry["size"])) is not True:
+                self._dirty_sids.add(sid)
                 continue
             self._clean_watermarks[sid] = (updated, checkpoint)
 
@@ -4362,6 +4444,8 @@ class LiveBackgroundSync:
         pending_sids = set()
         candidates = []
         backed_off_failed = False
+        deferred_quit = False
+        cycle_had_error = False
         now_mono = time.monotonic()
 
         state = self._box.session_state(self._path)
@@ -4401,6 +4485,8 @@ class LiveBackgroundSync:
                 self._busy_updated[sid] = updated
                 self._clean_watermarks.pop(sid, None)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 self._dirty_sids.add(sid)
                 if (
                     sid in active_excluded
@@ -4425,6 +4511,8 @@ class LiveBackgroundSync:
                     self._dirty_sids.add(sid)
                     self._mark_touched(sid)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 count = 1
             self._seen[sid] = (updated, count)
             watermark_clean = current_digest is not None and self._clean_watermarks.get(
@@ -4433,6 +4521,8 @@ class LiveBackgroundSync:
             if watermark_clean:
                 self._dirty_sids.discard(sid)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 synced_sids.add(sid)
             elif (
                 current_digest is not None
@@ -4445,6 +4535,21 @@ class LiveBackgroundSync:
             if count < self._cooldown_polls:
                 continue
             if watermark_clean:
+                continue
+            if (
+                sid in self._deferred_quit_watermarks
+                and self._deferred_quit_watermarks[sid] == updated
+            ):
+                deferred_quit = True
+                synced_sids.discard(sid)
+                pending_sids.add(sid)
+                continue
+            if (
+                sid in self._deferred_unchanged_large
+                and self._deferred_unchanged_large[sid] == updated
+                and current_digest is not None
+                and sid not in self._dirty_sids
+            ):
                 continue
             failed_info = self._failed_watermarks.get(sid)
             if (
@@ -4464,6 +4569,8 @@ class LiveBackgroundSync:
                 self._seen.pop(stale, None)
                 self._clean_watermarks.pop(stale, None)
                 self._failed_watermarks.pop(stale, None)
+                self._deferred_quit_watermarks.pop(stale, None)
+                self._deferred_unchanged_large.pop(stale, None)
                 self._dirty_sids.discard(stale)
         for stale in list(self._clean_watermarks):
             if stale not in present:
@@ -4471,6 +4578,12 @@ class LiveBackgroundSync:
         for stale in list(self._failed_watermarks):
             if stale not in present:
                 self._failed_watermarks.pop(stale, None)
+        for stale in list(self._deferred_quit_watermarks):
+            if stale not in present:
+                self._deferred_quit_watermarks.pop(stale, None)
+        for stale in list(self._deferred_unchanged_large):
+            if stale not in present:
+                self._deferred_unchanged_large.pop(stale, None)
         for stale in list(self._dirty_sids):
             if stale not in present:
                 self._dirty_sids.discard(stale)
@@ -4499,28 +4612,42 @@ class LiveBackgroundSync:
                 busy=len(busy_sids),
             )
 
-        if not candidates:
+        def publish_summary(*, in_progress=False, no_candidates=False):
             if not pending_sids and not busy_sids:
                 publish_counts("synced")
-            elif backed_off_failed:
+            elif backed_off_failed or cycle_had_error:
                 publish_counts("error", reason="error")
-            elif busy_sids:
-                with self._lock:
-                    self._skipped_busy += 1
+            elif busy_sids and (no_candidates or not pending_sids):
+                if no_candidates:
+                    with self._lock:
+                        self._skipped_busy += 1
                 publish_counts("paused", reason="active")
-                self._record_debug(
-                    outcome="success",
-                    reason="holder-active",
-                    metrics={"foreground": min(len(active), 9999)},
-                )
-            else:
+                if no_candidates:
+                    self._record_debug(
+                        outcome="success",
+                        reason="holder-active",
+                        metrics={"foreground": min(len(active), 9999)},
+                    )
+            elif in_progress:
                 publish_counts("syncing")
+            elif (
+                deferred_quit
+                and pending_sids
+                and not (pending_sids - set(self._deferred_quit_watermarks))
+            ):
+                publish_counts("deferred", reason="quit-sync")
+            elif pending_sids:
+                publish_counts("syncing")
+
+        if not candidates:
+            publish_summary(no_candidates=True)
             return
 
         candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
         archives = self._path.parent / "history"
         archives.mkdir(parents=True, exist_ok=True, mode=0o700)
         needs_summary_publish = True
+        bg_size_cap = self._effective_max_bg_archive_bytes()
         write_budget = 1 if active else self._max_sessions_per_cycle
         export_budget = max(
             write_budget, min(20, max(self._max_sessions_per_cycle * 10, 20))
@@ -4549,6 +4676,8 @@ class LiveBackgroundSync:
                 self._seen.pop(sid, None)
                 self._clean_watermarks.pop(sid, None)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 self._dirty_sids.add(sid)
                 self._mark_touched(sid)
                 synced_sids.discard(sid)
@@ -4561,15 +4690,43 @@ class LiveBackgroundSync:
             if writes_done >= write_budget:
                 break
 
+            state_pre = self._box.session_state(self._path)
+            known_size = self._known_archive_size(state_pre, sid, archives)
+            if known_size is not None and known_size > bg_size_cap:
+                if (
+                    sid not in pending_sids
+                    and sid not in self._dirty_sids
+                    and state_pre.get("synced", {}).get(sid) is not None
+                ):
+                    # Unmodified large session without a cold-start DB seed: leave
+                    # Quit's db_session_hashes fastpath to verify it without paying
+                    # a giant background HTTP export.
+                    self._deferred_unchanged_large[sid] = updated
+                    needs_summary_publish = True
+                    continue
+                self._deferred_quit_watermarks[sid] = updated
+                self._dirty_sids.add(sid)
+                self._mark_touched(sid)
+                synced_sids.discard(sid)
+                pending_sids.add(sid)
+                deferred_quit = True
+                with self._lock:
+                    self._deferred_large += 1
+                needs_summary_publish = True
+                continue
+
             if sid in pending_sids:
                 publish_counts("syncing")
 
             exports_done += 1
-            state_pre = self._box.session_state(self._path)
             eligible_fn = getattr(self._box, "_eligible_export_digest", None)
             export_checked_fn = getattr(worker, "export_checked", None)
             if_not_match = None
-            if callable(eligible_fn) and callable(export_checked_fn):
+            if (
+                sid not in self._host_uncertain_sids
+                and callable(eligible_fn)
+                and callable(export_checked_fn)
+            ):
                 try:
                     if_not_match = eligible_fn(
                         self._data,
@@ -4607,6 +4764,8 @@ class LiveBackgroundSync:
                 checkpoint = state_pre.get("synced", {}).get(sid)
                 self._clean_watermarks[sid] = (updated, checkpoint)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 self._dirty_sids.discard(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
@@ -4636,7 +4795,11 @@ class LiveBackgroundSync:
                 if callable(matcher)
                 else target.is_file()
             )
-            if checkpoint == digest and file_matches:
+            if (
+                sid not in self._host_uncertain_sids
+                and checkpoint == digest
+                and file_matches
+            ):
                 self._seed_export_digest_unchanged(
                     sid,
                     archive_id,
@@ -4650,9 +4813,26 @@ class LiveBackgroundSync:
                 )
                 self._clean_watermarks[sid] = (updated, digest)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 self._dirty_sids.discard(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
+                needs_summary_publish = True
+                continue
+
+            if size > bg_size_cap:
+                # Session archive exceeds the bounded background write budget;
+                # leave the existing private/host archive untouched and defer
+                # the up-to-300s import cleanly to foreground Quit/manual sync.
+                self._deferred_quit_watermarks[sid] = updated
+                self._dirty_sids.add(sid)
+                self._mark_touched(sid)
+                synced_sids.discard(sid)
+                pending_sids.add(sid)
+                deferred_quit = True
+                with self._lock:
+                    self._deferred_large += 1
                 needs_summary_publish = True
                 continue
 
@@ -4699,7 +4879,11 @@ class LiveBackgroundSync:
                     if callable(matcher)
                     else target.is_file()
                 )
-                if latest_checkpoint == digest and file_matches_now:
+                if (
+                    sid not in self._host_uncertain_sids
+                    and latest_checkpoint == digest
+                    and file_matches_now
+                ):
                     self._seed_export_digest_unchanged(
                         sid,
                         archive_id,
@@ -4713,12 +4897,17 @@ class LiveBackgroundSync:
                     )
                     self._clean_watermarks[sid] = (updated, digest)
                     self._failed_watermarks.pop(sid, None)
+                    self._deferred_quit_watermarks.pop(sid, None)
+                    self._deferred_unchanged_large.pop(sid, None)
                     self._dirty_sids.discard(sid)
                     pending_sids.discard(sid)
                     synced_sids.add(sid)
                     needs_summary_publish = True
                     continue
-                replace = sid in latest_state.get("host_sessions", {})
+                replace = (
+                    sid in latest_state.get("host_sessions", {})
+                    or sid in self._host_uncertain_sids
+                )
                 self._mark_touched(sid)
 
                 try:
@@ -4773,6 +4962,7 @@ class LiveBackgroundSync:
                         raise host_archive_service.DirectArchiveError("admission")
                     yield
 
+                mutated_state_persisted = True
                 try:
                     if not use_cli_fallback:
                         try:
@@ -4809,18 +4999,19 @@ class LiveBackgroundSync:
                             ):
                                 use_cli_fallback = True
                             else:
-                                if exc.mutated and not replace:
-                                    # Record only our own namespaced archive association
-                                    # (never synced[sid]) so Quit guards children and
-                                    # replaces cleanly instead of hitting HTTP 409.
-                                    latest_state.setdefault("host_sessions", {})[
-                                        sid
-                                    ] = archive_id
-                                    with contextlib.suppress(OSError):
-                                        self._box.atomic_json(
-                                            self._box.session_file(self._path),
-                                            latest_state,
+                                if exc.mutated:
+                                    # Durably record host ownership and clear stale
+                                    # checkpoints for both replace=True and replace=False
+                                    # so Quit, recovery, and manual sync always re-import
+                                    # cleanly even across process crashes.
+                                    mutated_state_persisted = (
+                                        self._invalidate_mutated_session_state(
+                                            latest_state, sid, archive_id
                                         )
+                                    )
+                                    if not mutated_state_persisted:
+                                        with self._lock:
+                                            self._write_clean = False
                                 raise
                         finally:
                             payload_bytes = None
@@ -4846,23 +5037,59 @@ class LiveBackgroundSync:
                                 self._path, archived, readback
                             )
                         except BaseException:
-                            if not replace:
-                                latest_state.setdefault("host_sessions", {})[sid] = (
-                                    archive_id
+                            mutated_state_persisted = (
+                                self._invalidate_mutated_session_state(
+                                    latest_state, sid, archive_id
                                 )
-                                with contextlib.suppress(OSError):
-                                    self._box.atomic_json(
-                                        self._box.session_file(self._path),
-                                        latest_state,
-                                    )
+                            )
+                            if not mutated_state_persisted:
+                                with self._lock:
+                                    self._write_clean = False
                             raise
                 except Exception as exc:
+                    clean_deadline_timeout = (
+                        isinstance(exc, host_archive_service.DirectArchiveError)
+                        and exc.category == "deadline"
+                        and not exc.history_destination_cleanup_failed
+                        and not use_cli_fallback
+                        and (not exc.mutated or mutated_state_persisted)
+                    )
+                    if clean_deadline_timeout:
+                        # Direct-archive child retirement was positively verified
+                        # (waitid + stdout EOF + killpg ESRCH), only this session's
+                        # host archive was touched, and any mutated checkpoint was
+                        # durably invalidated in sessions.json. Keep workspace-wide
+                        # write_clean intact so Quit preserves db_session_hashes
+                        # for untouched sessions, while forcing a full re-import
+                        # and readback verification of this session on Quit and
+                        # stopping repeated 25s background retries for this
+                        # unchanged watermark.
+                        if exc.mutated:
+                            self._mark_host_uncertain(sid)
+                        else:
+                            self._mark_touched(sid)
+                        self._deferred_quit_watermarks[sid] = updated
+                        self._failed_watermarks.pop(sid, None)
+                        self._dirty_sids.add(sid)
+                        synced_sids.discard(sid)
+                        pending_sids.add(sid)
+                        deferred_quit = True
+                        with self._lock:
+                            self._errors += 1
+                        if self._stop_event.is_set() or not self._stop_unchanged():
+                            self._stop_event.set()
+                            return
+                        self._record_debug(outcome="failure", reason="timeout")
+                        publish_summary()
+                        needs_summary_publish = False
+                        continue
                     uncertain = (
                         not isinstance(exc, host_archive_service.DirectArchiveError)
                         or exc.mutated
                         or exc.history_destination_cleanup_failed
                     )
                     if uncertain:
+                        self._mark_host_uncertain(sid)
                         with self._lock:
                             self._write_clean = False
                     if self._stop_event.is_set() or not self._stop_unchanged():
@@ -4891,6 +5118,7 @@ class LiveBackgroundSync:
                     self._mark_touched(sid)
                     synced_sids.discard(sid)
                     pending_sids.add(sid)
+                    cycle_had_error = True
                     with self._lock:
                         self._errors += 1
                     self._record_debug(outcome="failure", reason="sync-failed")
@@ -4938,32 +5166,27 @@ class LiveBackgroundSync:
 
                 self._clean_watermarks[sid] = (updated, written_digest)
                 self._failed_watermarks.pop(sid, None)
+                self._deferred_quit_watermarks.pop(sid, None)
+                self._deferred_unchanged_large.pop(sid, None)
                 self._dirty_sids.discard(sid)
                 self._mark_touched(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
                 with self._lock:
+                    self._host_uncertain_sids.discard(sid)
                     self._synced_count += 1
                 writes_done += 1
-                if not pending_sids and not busy_sids:
-                    publish_counts("synced")
-                elif not pending_sids and busy_sids:
-                    publish_counts("paused", reason="active")
-                else:
-                    publish_counts("syncing")
-                needs_summary_publish = False
+                publish_summary(in_progress=(writes_done < write_budget))
+                needs_summary_publish = bool(
+                    pending_sids and writes_done < write_budget
+                )
                 self._record_debug(
                     outcome="success",
                     metrics={"updated": 1, "sessions": min(len(sessions), 9999)},
                 )
 
         if needs_summary_publish and not self._stop_event.is_set():
-            if not pending_sids and not busy_sids:
-                publish_counts("synced")
-            elif not pending_sids and busy_sids:
-                publish_counts("paused", reason="active")
-            elif pending_sids:
-                publish_counts("syncing")
+            publish_summary()
 
     def _run(self):
         try:
@@ -5030,6 +5253,7 @@ class LiveBackgroundSync:
                 "cli_fallback_count": self._cli_fallback_count,
                 "skipped_busy": self._skipped_busy,
                 "deferred_host_service": self._deferred_host_service,
+                "deferred_large": self._deferred_large,
                 "errors": self._errors,
                 "clean_stop": (not alive) and self._worker_cleanup_clean,
                 "write_clean": self._write_clean,
@@ -5052,10 +5276,12 @@ class LiveBackgroundSync:
                 "cli_fallback_count": self._cli_fallback_count,
                 "skipped_busy": self._skipped_busy,
                 "deferred_host_service": self._deferred_host_service,
+                "deferred_large": self._deferred_large,
                 "errors": self._errors,
                 "clean_stop": clean_stop,
                 "write_clean": write_clean,
                 "touched_sessions": sorted(self._touched_sids),
+                "host_uncertain_sessions": sorted(self._host_uncertain_sids),
             }
 
     def __enter__(self):

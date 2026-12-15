@@ -168,6 +168,9 @@ _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
 _QUIT_EXPORT_CONNECTION = ContextVar("oc_box_quit_export_connection", default=None)
 _QUIT_FORCE_FULL_SESSIONS = ContextVar("oc_box_quit_force_full_sessions", default=None)
+_QUIT_FORCE_REIMPORT_SESSIONS = ContextVar(
+    "oc_box_quit_force_reimport_sessions", default=None
+)
 _QUIT_FORCE_ALL = object()
 _LIVE_EXPORT_WORKER = ContextVar("oc_box_live_export_worker", default=None)
 _GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
@@ -6492,11 +6495,17 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
     live = workspace_service.live_connection()
     raw_force_full = _QUIT_FORCE_FULL_SESSIONS.get()
     force_full_all = raw_force_full is _QUIT_FORCE_ALL
+    raw_force_reimport = _QUIT_FORCE_REIMPORT_SESSIONS.get()
+    force_reimport = (
+        frozenset(sid for sid in raw_force_reimport if valid_session_id(sid))
+        if isinstance(raw_force_reimport, (set, frozenset, list, tuple))
+        else frozenset()
+    )
     force_full = (
         frozenset(raw_force_full)
         if isinstance(raw_force_full, (set, frozenset, list, tuple))
         else frozenset()
-    )
+    ) | force_reimport
     fastpath_mode, use_digest_fastpath, use_db_hash_fastpath = _select_quit_fastpath(
         data,
         worker,
@@ -6584,7 +6593,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         archive_jobs.setdefault(
                             (cand[4], cand[1], cand[3]["size"]), None
                         )
-                if isinstance(export_digests_map, dict):
+                if sid not in force_reimport and isinstance(export_digests_map, dict):
                     ed_entry = export_digests_map.get(sid)
                     checkpoint = synced_map.get(sid)
                     host_id = host_sessions_map.get(sid)
@@ -6918,6 +6927,71 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     raw_snapshot
                 )
             source_seconds += time.monotonic() - db_phase
+        elif use_digest_fastpath and state.get("sessions"):
+            archive_jobs = {}
+            export_digests_map = state.get("export_digests")
+            synced_map = state.get("synced", {})
+            host_sessions_map = state.get("host_sessions", {})
+            if isinstance(export_digests_map, dict):
+                for sid in state.get("sessions", []):
+                    if not valid_session_id(sid) or sid in force_reimport:
+                        continue
+                    ed_entry = export_digests_map.get(sid)
+                    checkpoint = synced_map.get(sid)
+                    host_id = host_sessions_map.get(sid)
+                    if (
+                        isinstance(ed_entry, dict)
+                        and _valid_sha256(checkpoint)
+                        and valid_session_id(host_id)
+                        and _valid_sha256(ed_entry.get("sha256"))
+                        and type(ed_entry.get("size")) is int
+                        and ed_entry["size"] > 0
+                        and ed_entry.get("ctx")
+                        == _export_digest_context(data, sid, host_id, checkpoint)
+                    ):
+                        archive_jobs.setdefault(
+                            (
+                                archives / (host_id + ".json"),
+                                checkpoint,
+                                ed_entry["size"],
+                            ),
+                            None,
+                        )
+            if archive_jobs:
+                import concurrent.futures
+
+                if report is not None:
+                    report.phase = "source export"
+                max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
+                arch_started = time.monotonic()
+
+                def _timed_ed_archive_check(key):
+                    ok = bool(_archive_matches_checkpoint(*key))
+                    return ok, time.monotonic()
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers, thread_name_prefix="oc-box-archive-check"
+                ) as pool:
+                    futures = {
+                        key: pool.submit(_timed_ed_archive_check, key)
+                        for key in archive_jobs
+                    }
+                    arch_finished = arch_started
+                    try:
+                        for key, fut in futures.items():
+                            try:
+                                ok, ended = fut.result()
+                                verified_archive_keys[key] = ok
+                                if ended > arch_finished:
+                                    arch_finished = ended
+                            except Exception:
+                                verified_archive_keys[key] = False
+                    except BaseException:
+                        for fut in futures.values():
+                            fut.cancel()
+                        raise
+                archive_check_seconds = max(0.0, arch_finished - arch_started)
+                source_seconds += time.monotonic() - arch_started
 
         def _update_db_hash(sid, host_id, checkpoint, target, *, interrupted, updated):
             nonlocal digests_seeded
@@ -7005,13 +7079,17 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         with contextlib.suppress(OSError):
                             known_size = (archives / (hid + ".json")).stat().st_size
                 if known_size is not None and known_size <= _PREFETCH_MAX_ARCHIVE_BYTES:
-                    inm = _eligible_export_digest(
-                        data,
-                        state,
-                        sid,
-                        archives,
-                        verified_archives=verified_archives,
-                        verified_archive_keys=verified_archive_keys,
+                    inm = (
+                        None
+                        if sid in force_reimport
+                        else _eligible_export_digest(
+                            data,
+                            state,
+                            sid,
+                            archives,
+                            verified_archives=verified_archives,
+                            verified_archive_keys=verified_archive_keys,
+                        )
                     )
                     small_missed.append((sid, inm))
             if len(small_missed) >= _PREFETCH_MIN_SESSIONS:
@@ -7062,7 +7140,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         verified_archives=verified_archives,
                         verified_archive_keys=verified_archive_keys,
                     )
-                    if use_digest_fastpath
+                    if use_digest_fastpath and ident not in force_reimport
                     else None
                 )
                 try:
@@ -7166,7 +7244,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
             now = time.monotonic()
             archive_seconds += now - phase
             phase = now
-            if checkpoint == digest:
+            if checkpoint == digest and ident not in force_reimport:
                 if audited or guarded_purge is not None:
                     # A matching private JSON is not proof of the native host copy.
                     if report is not None:
@@ -7217,7 +7295,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                 continue
             if report is not None:
                 report.phase = "host archive replacement"
-            replace = ident in state.get("host_sessions", {})
+            replace = ident in state.get("host_sessions", {}) or ident in force_reimport
             direct_handled = False
             if (
                 opencode_compat.native(archived)
@@ -8945,6 +9023,20 @@ def launch_client(path, data, args, version, exported, owner=None):
                 reason="cleanup-unverified",
                 outcome="failure",
             )
+        elif live_sync is not None and not (
+            isinstance(live_sync_stop, dict)
+            and live_sync_stop.get(
+                "write_clean", live_sync_stop.get("clean_stop", False)
+            )
+            is True
+        ):
+            lifecycle_output.record(
+                "history.pass",
+                level="debug",
+                stage="private-endpoint",
+                reason="write-unclean",
+                outcome="failure",
+            )
         if owner:
             owner_child = getattr(owner, "child", None)
             cancel_status = {}
@@ -9020,11 +9112,17 @@ def launch_client(path, data, args, version, exported, owner=None):
                 )
                 is True
             )
+            force_reimport_sids = set()
             if isinstance(live_sync_stop, dict):
                 touched = live_sync_stop.get("touched_sessions")
                 if isinstance(touched, (list, set, frozenset, tuple)):
                     force_full_sids.update(
                         sid for sid in touched if valid_session_id(sid)
+                    )
+                uncertain_sids = live_sync_stop.get("host_uncertain_sessions")
+                if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
+                    force_reimport_sids.update(
+                        sid for sid in uncertain_sids if valid_session_id(sid)
                     )
             if live_sync is not None and callable(
                 getattr(live_sync, "touched_sessions", None)
@@ -9034,13 +9132,26 @@ def launch_client(path, data, args, version, exported, owner=None):
                     force_full_sids.update(
                         sid for sid in touched if valid_session_id(sid)
                     )
+            if live_sync is not None and callable(
+                getattr(live_sync, "host_uncertain_sessions", None)
+            ):
+                uncertain_sids = live_sync.host_uncertain_sessions()
+                if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
+                    force_reimport_sids.update(
+                        sid for sid in uncertain_sids if valid_session_id(sid)
+                    )
+            force_full_sids.update(force_reimport_sids)
             token = _QUIT_EXPORT_CONNECTION.set(quit_connection)
             force_token = _QUIT_FORCE_FULL_SESSIONS.set(
                 frozenset(force_full_sids) if live_sync_clean else _QUIT_FORCE_ALL
             )
+            reimport_token = _QUIT_FORCE_REIMPORT_SESSIONS.set(
+                frozenset(force_reimport_sids)
+            )
             try:
                 sync_sessions(path, data)
             finally:
+                _QUIT_FORCE_REIMPORT_SESSIONS.reset(reimport_token)
                 _QUIT_FORCE_FULL_SESSIONS.reset(force_token)
                 _QUIT_EXPORT_CONNECTION.reset(token)
     except (BoxError, ValueError, KeyError) as exc:

@@ -1485,6 +1485,165 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertNotEqual(status.get("state"), "synced")
         self.assertEqual(status.get("pending"), 1)
 
+    def test_giant_session_deferred_to_quit_pre_and_post_export_without_mutating_host(
+        self,
+    ):
+        # 1. Brand-new giant session exceeds max_bg_archive_bytes after export ->
+        # deferred cleanly to Quit without writing private/host archive, while a
+        # small sibling session syncs live normally.
+        self.srv.add_session(
+            "ses_giant_new",
+            title="Giant new " + ("G" * 1200),
+            updated=100,
+        )
+        self.srv.add_session("ses_small_ok", title="Small", updated=100)
+
+        direct_calls = []
+
+        def spy_direct(*args, **kw):
+            direct_calls.append(args[3])
+            return self._fake_archive_direct(*args, **kw)
+
+        with patch.object(
+            host_archive_service, "archive_session_direct", side_effect=spy_direct
+        ):
+            sync = self._make_sync(
+                cooldown_polls=1,
+                poll_interval=60.0,
+                max_bg_archive_bytes=1000,
+            )
+            sync.start()
+            # Audit Fix #2: with poll_interval=60.0 (only 1 cycle runs!), after
+            # syncing ses_small_ok alongside deferred ses_giant_new with
+            # write_budget remaining, sidebar must settle IMMEDIATELY to
+            # ("deferred", "quit-sync") instead of sticking on "syncing"!
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (
+                        sync.metrics()["synced_count"] == 1
+                        and sync.metrics()["deferred_large"] >= 1
+                        and (sync.last_status() or {}).get("state") == "deferred"
+                    )
+                )
+            )
+            status = sync.last_status()
+            metrics = sync.stop(timeout=5.0)
+
+        self.assertTrue(metrics["clean_stop"])
+        self.assertTrue(metrics["write_clean"])
+        self.assertEqual(metrics["errors"], 0)
+        self.assertEqual(metrics["synced_count"], 1)
+        self.assertEqual(metrics["deferred_large"], 1)
+        self.assertIn("ses_giant_new", metrics["touched_sessions"])
+        self.assertEqual(metrics["host_uncertain_sessions"], [])
+        self.assertIsNotNone(status)
+        self.assertEqual(status["state"], "deferred")
+        self.assertEqual(status["reason"], "quit-sync")
+        self.assertEqual(status["pending"], 1)
+        self.assertEqual(len(direct_calls), 1)
+        state = box.session_state(self.ws_path)
+        self.assertIn("ses_small_ok", state.get("synced", {}))
+        self.assertNotIn("ses_giant_new", state.get("synced", {}))
+
+        # 2. Pre-existing large archive on disk:
+        #    (a) When unmodified (synced & not dirty), background sync skips HTTP
+        #        export AND does NOT add it to touched_sessions.
+        #    (b) When modified (updated advances), pre-export known_size defers
+        #        immediately with ZERO HTTP export calls and preserves existing files.
+        self.srv.add_session(
+            "ses_giant_disk",
+            title="Giant existing " + ("D" * 1200),
+            updated=500,
+        )
+        raw_existing = self.srv.sessions["ses_giant_disk"]
+        archived_existing = box.archive_session(
+            raw_existing, self.data, copy_payload=True
+        )
+        disk_aid = archived_existing["info"]["id"]
+        archives = self.ws_path.parent / "history"
+        archives.mkdir(parents=True, exist_ok=True, mode=0o700)
+        disk_target = archives / (disk_aid + ".json")
+        disk_digest = box._write_history_archive(disk_target, archived_existing, None)
+        self.assertGreater(disk_target.stat().st_size, 1000)
+        orig_bytes = disk_target.read_bytes()
+        state["sessions"] = sorted(set(state.get("sessions", [])) | {"ses_giant_disk"})
+        state.setdefault("synced", {})["ses_giant_disk"] = disk_digest
+        state.setdefault("host_sessions", {})["ses_giant_disk"] = disk_aid
+        box.atomic_json(box.session_file(self.ws_path), state)
+
+        exported_sids = []
+
+        def tracked_worker(abort_event):
+            w = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project_dir),
+                local=True,
+                worker_timeout=None,
+                abort_event=abort_event,
+                version="2.5.0",
+            )
+            orig_export = w.export
+            orig_export_checked = w.export_checked
+
+            def spy_export(sid, *a, **kw):
+                exported_sids.append(sid)
+                return orig_export(sid, *a, **kw)
+
+            def spy_export_checked(sid, *a, **kw):
+                exported_sids.append(sid)
+                return orig_export_checked(sid, *a, **kw)
+
+            w.export = spy_export
+            w.export_checked = spy_export_checked
+            return w
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=AssertionError(
+                "Host write must not run for deferred large session"
+            ),
+        ):
+            sync2 = self._make_sync(
+                cooldown_polls=1,
+                poll_interval=0.03,
+                max_bg_archive_bytes=1000,
+                worker_factory=tracked_worker,
+            )
+            sync2.start()
+            # (a) Wait for unmodified cycles: ses_giant_disk must NOT be exported or touched.
+            time.sleep(0.2)
+            self.assertNotIn("ses_giant_disk", exported_sids)
+            self.assertNotIn("ses_giant_disk", sync2.touched_sessions())
+
+            # (b) Modify ses_giant_disk -> pre-export known_size defers with ZERO export!
+            with self.srv.lock:
+                self.srv.sessions["ses_giant_disk"]["info"]["title"] = (
+                    "Giant modified " + ("M" * 1200)
+                )
+                self.srv.sessions["ses_giant_disk"]["info"]["time"]["updated"] = 600
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (
+                        "ses_giant_disk" in sync2.touched_sessions()
+                        and sync2.metrics()["deferred_large"] >= 1
+                    )
+                )
+            )
+            time.sleep(0.15)
+            status2 = sync2.last_status()
+            metrics2 = sync2.stop(timeout=5.0)
+
+        self.assertNotIn("ses_giant_disk", exported_sids)
+        self.assertEqual(disk_target.read_bytes(), orig_bytes)
+        self.assertTrue(metrics2["clean_stop"])
+        self.assertTrue(metrics2["write_clean"])
+        self.assertEqual(metrics2["errors"], 0)
+        self.assertIn("ses_giant_disk", metrics2["touched_sessions"])
+        self.assertIsNotNone(status2)
+        self.assertEqual(status2["state"], "deferred")
+        self.assertEqual(status2["reason"], "quit-sync")
+
     def test_quit_sync_uses_export_digest_fastpath_and_heals_bit_change_or_damaged_archive(
         self,
     ):

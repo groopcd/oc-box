@@ -3574,6 +3574,581 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
         self.assertEqual(len(poll_calls), 1)
         self.assertEqual(sync2.metrics()["errors"], 0)
 
+    def test_clean_direct_deadline_timeout_preserves_write_clean_defers_retries_and_forces_quit_reimport(
+        self,
+    ):
+        _insert_session(
+            self.conn,
+            "ses_untouched",
+            str(self.project),
+            title="Already synced",
+            updated=100,
+        )
+        _insert_session(
+            self.conn,
+            "ses_slow",
+            str(self.project),
+            title="Slow session rev 1",
+            updated=100,
+        )
+        self.conn.commit()
+
+        # Seed both sessions as initially synced with valid archives and export digests.
+        host_store = {}
+
+        def ok_archive(
+            executable,
+            env,
+            cwd,
+            archive_id,
+            payload_bytes,
+            *,
+            archive_dict=None,
+            replace=False,
+            **kw,
+        ):
+            payload = (
+                archive_dict
+                if archive_dict is not None
+                else json.loads(payload_bytes.decode("utf-8"))
+            )
+            stored = json.loads(json.dumps(payload))
+            stored["info"]["location"] = {"directory": str(cwd)}
+            host_store[archive_id] = stored
+            return stored
+
+        live_conn = {
+            "workspace": self.data["id"],
+            "url": self.srv.endpoint["url"],
+            "password": self.srv.endpoint["password"],
+        }
+        seed_worker = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            worker_timeout=None,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        )
+        seed_counts = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        with (
+            seed_worker,
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=ok_archive
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+            patch.object(box, "host_command", return_value=["/usr/bin/true"]),
+            patch.object(box, "private_host_env", return_value=self.host_env),
+            patch.object(box, "_direct_host_archive_eligible", return_value=True),
+        ):
+            t_live = workspace_service.CONNECTION.set(live_conn)
+            t_worker = box._LIVE_EXPORT_WORKER.set(seed_worker)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(live_conn)
+            try:
+                box._sync_sessions(
+                    self.ws_path,
+                    self.data,
+                    time.monotonic(),
+                    "private-endpoint",
+                    seed_counts,
+                )
+            finally:
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+        self.assertEqual(seed_counts["updated"], 2)
+
+        # Update only ses_slow and simulate a cleanly-retired 25s DirectArchiveError("deadline", mutated=True).
+        self.conn.execute(
+            "UPDATE session_v2 SET title = 'Slow session rev 2', time_updated = 200 "
+            "WHERE id = 'ses_slow'"
+        )
+        self.conn.commit()
+
+        deadline_attempts = []
+
+        def fail_clean_deadline(*args, **kw):
+            deadline_attempts.append(args[3])
+            raise host_archive_service.DirectArchiveError(
+                "deadline",
+                operation="write",
+                mutated=True,
+                history_destination_cleanup_failed=False,
+            )
+
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=fail_clean_deadline,
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            sync = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=1,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=lambda ev: lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=ev,
+                    version="2.5.1",
+                ),
+                expected_version="2.5.1",
+            )
+            sync.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and sync.metrics()["errors"] < 1:
+                    time.sleep(0.03)
+                # Give several more poll cycles to prove no destructive retry thrashing occurs.
+                time.sleep(0.25)
+                status = sync.last_status()
+            finally:
+                stop_res = sync.stop(timeout=10.0)
+
+        self.assertEqual(len(deadline_attempts), 1)
+        self.assertTrue(stop_res["clean_stop"])
+        self.assertTrue(stop_res["write_clean"])
+        self.assertIn("ses_slow", stop_res["touched_sessions"])
+        self.assertEqual(stop_res["host_uncertain_sessions"], ["ses_slow"])
+        self.assertNotIn("ses_untouched", stop_res["host_uncertain_sessions"])
+        self.assertIsNotNone(status)
+        self.assertEqual(status["state"], "deferred")
+        self.assertEqual(status["reason"], "quit-sync")
+        self.assertEqual(status["pending"], 1)
+
+        # Audit Fix #1 verification: sessions.json MUST have durably cleared
+        # ses_slow's stale checkpoint/digests/db_hashes while keeping host_sessions
+        # and untouched session checkpoints intact (so crash + oc-box sync / recovery
+        # can never silently skip re-importing a deleted host archive!).
+        state_after_timeout = box.session_state(self.ws_path)
+        self.assertIn("ses_slow", state_after_timeout.get("host_sessions", {}))
+        self.assertNotIn("ses_slow", state_after_timeout.get("synced", {}))
+        self.assertNotIn("ses_slow", state_after_timeout.get("export_digests", {}))
+        self.assertNotIn("ses_slow", state_after_timeout.get("db_hashes", {}))
+        self.assertNotIn("db_snapshot_stamp", state_after_timeout)
+        self.assertIn("ses_untouched", state_after_timeout.get("synced", {}))
+        self.assertIn("ses_untouched", state_after_timeout.get("db_hashes", {}))
+
+        # Audit Fix #1 fail-closed check: if atomic_json raises OSError when
+        # invalidating mutated state, _invalidate_mutated_session_state returns
+        # False and LiveBackgroundSync MUST fail closed (write_clean=False).
+        orig_atomic = box.atomic_json
+        with patch.object(box, "atomic_json", side_effect=OSError("disk full")):
+            self.assertFalse(
+                sync._invalidate_mutated_session_state(
+                    dict(state_after_timeout), "ses_slow", "ses_dummy_host"
+                )
+            )
+        self.assertIs(box.atomic_json, orig_atomic)
+
+        # Verify Quit sync forces full export + replace=True re-import for ses_slow
+        # even if its private archive checkpoint happens to match the digest,
+        # while keeping ses_untouched eligible for fastpaths!
+        state_now = box.session_state(self.ws_path)
+        slow_host_id = state_now["host_sessions"]["ses_slow"]
+        slow_archive = self.ws_path.parent / "history" / (slow_host_id + ".json")
+        # Force checkpoint == current file digest to prove force_reimport bypasses
+        # both if_not_match AND the checkpoint==digest shortcut.
+        state_now["synced"]["ses_slow"] = hashlib.sha256(
+            slow_archive.read_bytes()
+        ).hexdigest()
+        box.atomic_json(box.session_file(self.ws_path), state_now)
+
+        reimported = []
+
+        def spy_quit_direct(
+            executable,
+            env,
+            cwd,
+            archive_id,
+            payload_bytes,
+            *,
+            archive_dict=None,
+            replace=False,
+            **kw,
+        ):
+            reimported.append((archive_id, replace))
+            return ok_archive(
+                executable,
+                env,
+                cwd,
+                archive_id,
+                payload_bytes,
+                archive_dict=archive_dict,
+                replace=replace,
+                **kw,
+            )
+
+        self.srv.clear_requests()
+        worker = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            worker_timeout=None,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        )
+        counts = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        timings = {}
+        with (
+            worker,
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=spy_quit_direct,
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+            patch.object(box, "host_command", return_value=["/usr/bin/true"]),
+            patch.object(box, "private_host_env", return_value=self.host_env),
+            patch.object(box, "_direct_host_archive_eligible", return_value=True),
+        ):
+            t_live = workspace_service.CONNECTION.set(live_conn)
+            t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(live_conn)
+            t_force = box._QUIT_FORCE_FULL_SESSIONS.set(frozenset({"ses_slow"}))
+            t_reimp = box._QUIT_FORCE_REIMPORT_SESSIONS.set(frozenset({"ses_slow"}))
+            try:
+                box._sync_sessions(
+                    self.ws_path,
+                    self.data,
+                    time.monotonic(),
+                    "private-endpoint",
+                    counts,
+                    timings=timings,
+                )
+            finally:
+                box._QUIT_FORCE_REIMPORT_SESSIONS.reset(t_reimp)
+                box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+
+        self.assertEqual(reimported, [(slow_host_id, True)])
+        self.assertEqual(counts["updated"], 1)
+        self.assertEqual(counts["unchanged"], 1)
+        self.assertEqual(counts["exported"], 1)
+        self.assertEqual(timings["db_fastpath_hits"], 1)
+        self.assertFalse(any("ses_untouched" in p for p in self.srv.export_requests()))
+
+        # Contrast: deadline WITH history_destination_cleanup_failed=True MUST still set
+        # write_clean=False -> _QUIT_FORCE_ALL and emit history.pass reason="write-unclean"!
+        self.conn.execute(
+            "UPDATE session_v2 SET title = 'Slow session rev 3', time_updated = 300 "
+            "WHERE id = 'ses_slow'"
+        )
+        self.conn.commit()
+
+        def fail_unclean_deadline(*args, **kw):
+            raise host_archive_service.DirectArchiveError(
+                "deadline",
+                operation="write",
+                mutated=True,
+                history_destination_cleanup_failed=True,
+            )
+
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=fail_unclean_deadline,
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            sync_bad = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=1,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=lambda ev: lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=ev,
+                    version="2.5.1",
+                ),
+                expected_version="2.5.1",
+            )
+            sync_bad.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and sync_bad.metrics()["write_clean"]:
+                    time.sleep(0.03)
+                self.assertFalse(sync_bad.metrics()["write_clean"])
+            finally:
+                stop_bad = sync_bad.stop(timeout=10.0)
+        self.assertTrue(stop_bad["clean_stop"])
+        self.assertFalse(stop_bad["write_clean"])
+
+        # Verify launch_client logs reason="write-unclean" when clean_stop=True & write_clean=False,
+        # and forwards host_uncertain_sessions into _QUIT_FORCE_REIMPORT_SESSIONS when write_clean=True.
+        captured_ctx = []
+        recorded_events = []
+
+        def fake_sync(path, data, *, announce=True):
+            captured_ctx.append(
+                (
+                    box._QUIT_FORCE_FULL_SESSIONS.get(),
+                    box._QUIT_FORCE_REIMPORT_SESSIONS.get(),
+                )
+            )
+            return True
+
+        def run_launch_case(*, clean_stop, write_clean, uncertain):
+            captured_ctx.clear()
+            recorded_events.clear()
+            owner = workspace_service.Owner.__new__(workspace_service.Owner)
+            owner.connection = {
+                "url": "http://127.0.0.1:42424",
+                "password": "p" * 48,
+                "workspace": self.data["id"],
+            }
+            owner.ready = True
+            owner.closing = True
+            owner.clients = 0
+            owner._named_stop_token = None
+            owner._guest_stop_token = None
+            owner._stop_token = None
+            owner.child = None
+            owner.publish = MagicMock()
+            owner.wait_clients = MagicMock()
+            owner.set_live_history_sync = MagicMock()
+
+            args = MagicMock()
+            args.command = "start"
+            args.new = False
+            args.model = None
+            args.resume = True
+            args.host_drop = None
+            args._activity_timeline = False
+            args._inline_timestamps = False
+
+            fake_live = MagicMock()
+            fake_live.is_alive.return_value = False
+            fake_live.stop.return_value = {
+                "clean_stop": clean_stop,
+                "write_clean": write_clean,
+                "touched_sessions": list(uncertain),
+                "host_uncertain_sessions": list(uncertain),
+            }
+            fake_live.touched_sessions.return_value = frozenset(uncertain)
+            fake_live.host_uncertain_sessions.return_value = frozenset(uncertain)
+
+            with (
+                patch.object(
+                    box, "refresh_sessions", return_value={"last": "ses_untouched"}
+                ),
+                patch.object(box, "effective_live_history_sync", return_value=True),
+                patch.object(
+                    box, "effective_live_history_sync_sidebar", return_value=False
+                ),
+                patch.object(box, "effective_host_file_open", return_value=False),
+                patch.object(box, "effective_host_drop", return_value=False),
+                patch.object(box, "effective_host_clipboard", return_value=False),
+                patch.object(
+                    workspace_service, "live_worker_eligible", return_value=True
+                ),
+                patch.object(host_archive_service, "_can_pin_child", return_value=True),
+                patch.object(lhs, "LiveBackgroundSync", return_value=fake_live),
+                patch.object(
+                    workspace_service, "client_command", return_value=["true"]
+                ),
+                patch.object(box, "run_native_tui", return_value=0),
+                patch.object(
+                    workspace_service, "cancel_background_jobs_on_exit", return_value=0
+                ),
+                patch.object(workspace_service, "wait_history", return_value=None),
+                patch.object(box, "sync_sessions", side_effect=fake_sync),
+                patch.object(
+                    box.lifecycle_output,
+                    "record",
+                    side_effect=lambda ev, **kw: recorded_events.append((ev, kw)),
+                ),
+            ):
+                rc = box.launch_client(
+                    self.ws_path,
+                    {**self.data, "distro": "ubuntu"},
+                    args,
+                    "2.5.1",
+                    None,
+                    owner=owner,
+                )
+            self.assertEqual(rc, 0)
+            return captured_ctx[0], list(recorded_events)
+
+        (forced_ok, reimp_ok), events_ok = run_launch_case(
+            clean_stop=True, write_clean=True, uncertain=["ses_slow"]
+        )
+        self.assertEqual(forced_ok, frozenset({"ses_slow"}))
+        self.assertEqual(reimp_ok, frozenset({"ses_slow"}))
+        self.assertFalse(
+            any(kw.get("reason") == "write-unclean" for _, kw in events_ok)
+        )
+
+        (forced_bad, reimp_bad), events_bad = run_launch_case(
+            clean_stop=True, write_clean=False, uncertain=["ses_slow"]
+        )
+        self.assertIs(forced_bad, box._QUIT_FORCE_ALL)
+        self.assertEqual(reimp_bad, frozenset({"ses_slow"}))
+        self.assertTrue(
+            any(
+                ev == "history.pass" and kw.get("reason") == "write-unclean"
+                for ev, kw in events_bad
+            )
+        )
+
+    def test_export_digests_fallback_verifies_archives_in_parallel_and_records_archive_check_ms(
+        self,
+    ):
+        for idx in range(4):
+            _insert_session(
+                self.conn,
+                f"ses_par_{idx}",
+                str(self.project),
+                title=f"Parallel {idx}",
+                updated=100,
+            )
+        self.conn.commit()
+
+        def ok_archive(
+            executable, env, cwd, archive_id, payload_bytes, *, archive_dict=None, **kw
+        ):
+            payload = (
+                archive_dict
+                if archive_dict is not None
+                else json.loads(payload_bytes.decode("utf-8"))
+            )
+            stored = json.loads(json.dumps(payload))
+            stored["info"]["location"] = {"directory": str(cwd)}
+            return stored
+
+        with (
+            patch.object(
+                host_archive_service, "archive_session_direct", side_effect=ok_archive
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            seed_sync = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=1,
+                max_sessions_per_cycle=4,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=lambda ev: lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    worker_timeout=None,
+                    abort_event=ev,
+                    version="2.5.1",
+                ),
+                expected_version="2.5.1",
+            )
+            seed_sync.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while (
+                    time.monotonic() < deadline
+                    and seed_sync.metrics()["synced_count"] < 4
+                ):
+                    time.sleep(0.03)
+                self.assertEqual(seed_sync.metrics()["synced_count"], 4)
+            finally:
+                seed_sync.stop(timeout=10.0)
+
+        # Force _QUIT_FORCE_ALL (use_db_hash_fastpath=False, use_digest_fastpath=True)
+        # and verify _archive_matches_checkpoint runs in oc-box-archive-check pool
+        # exactly once per archive and records archive_check_ms.
+        matcher_threads = []
+        orig_matcher = box._archive_matches_checkpoint
+
+        def spy_matcher(path, checkpoint, size):
+            matcher_threads.append((threading.current_thread().name, Path(path).name))
+            return orig_matcher(path, checkpoint, size)
+
+        live_conn = {
+            "workspace": self.data["id"],
+            "url": self.srv.endpoint["url"],
+            "password": self.srv.endpoint["password"],
+        }
+        worker = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            worker_timeout=None,
+            version="2.5.1",
+        )
+        counts = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        timings = {}
+        with (
+            worker,
+            patch.object(box, "_archive_matches_checkpoint", side_effect=spy_matcher),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            t_live = workspace_service.CONNECTION.set(live_conn)
+            t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(live_conn)
+            t_force = box._QUIT_FORCE_FULL_SESSIONS.set(box._QUIT_FORCE_ALL)
+            try:
+                box._sync_sessions(
+                    self.ws_path,
+                    self.data,
+                    time.monotonic(),
+                    "private-endpoint",
+                    counts,
+                    timings=timings,
+                )
+            finally:
+                box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+
+        self.assertEqual(counts["sessions"], 4)
+        self.assertEqual(counts["exported"], 4)
+        self.assertEqual(counts["unchanged"], 4)
+        self.assertEqual(counts["updated"], 0)
+        self.assertEqual(timings["db_hash_ms"], 0)
+        self.assertEqual(timings["db_fastpath_hits"], 0)
+        self.assertIn("archive_check_ms", timings)
+        self.assertEqual(len(matcher_threads), 4)
+        self.assertTrue(
+            all(name.startswith("oc-box-archive-check") for name, _ in matcher_threads),
+            f"Expected parallel pool threads, got: {matcher_threads}",
+        )
+
 
 @unittest.skipUnless(
     _STOCK_OPENCODE.is_file() and os.access(_STOCK_OPENCODE, os.X_OK),
