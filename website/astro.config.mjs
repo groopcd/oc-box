@@ -15,6 +15,15 @@ export default defineConfig({
       description:
         "Persistent rootless Podman development environments for unmodified OpenCode — with Live 3-Pane Web Studio, Encrypted Vault, and Textual TUI.",
       favicon: "/oc-box-mark.svg",
+      head: [
+        {
+          tag: "meta",
+          attrs: {
+            name: "referrer",
+            content: "strict-origin-when-cross-origin",
+          },
+        },
+      ],
       logo: {
         src: "./src/assets/oc-box-mark.svg",
         alt: "oc-box cube mark",
