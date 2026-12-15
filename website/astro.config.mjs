@@ -1,8 +1,8 @@
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 
-const site = (process.env.SITE_URL || "https://groopcd.github.io").replace(/\/+$/, "");
-const rawBase = process.env.SITE_BASE !== undefined ? process.env.SITE_BASE : "/oc-box";
+const site = (process.env.SITE_URL || "https://oc-box.org").replace(/\/+$/, "");
+const rawBase = process.env.SITE_BASE !== undefined ? process.env.SITE_BASE : "";
 const base = rawBase === "" || rawBase === "/" ? "/" : "/" + rawBase.replace(/^\/+|\/+$/g, "");
 
 export default defineConfig({

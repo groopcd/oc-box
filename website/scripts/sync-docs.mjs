@@ -11,7 +11,7 @@ const outAssets = path.join(siteRoot, "public", "assets");
 const outPublic = path.join(siteRoot, "public");
 const srcAssets = path.join(siteRoot, "src", "assets");
 
-const rawBase = process.env.SITE_BASE !== undefined ? process.env.SITE_BASE : "/oc-box";
+const rawBase = process.env.SITE_BASE !== undefined ? process.env.SITE_BASE : "";
 const basePrefix = rawBase === "" || rawBase === "/" ? "" : "/" + rawBase.replace(/^\/+|\/+$/g, "");
 
 const EXCLUDE_DIRS = new Set(["mockups", "plans", "assets"]);
