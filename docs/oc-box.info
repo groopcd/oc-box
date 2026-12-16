@@ -5346,32 +5346,37 @@ Installing packages alone does not configure subordinate IDs, cgroups,
 or make rootful Podman rootless.  Alpine requires its release's
 community repository for some providers; Ubuntu may require its official
 universe repository.  Use a current supported OS with Python 3.10+ and
-pasta-capable Podman; an older Leap/ Python combination may need an OS
-upgrade rather than a package reinstall.
+pasta-capable Podman whose ‘pasta’ binary supports ‘--no-map-gw’ and
+‘--map-host-loopback’ (verified by ‘oc-box doctor’; e.g., Ubuntu 26.04+,
+Debian 13+, or a newer ‘passt’ package — stock Ubuntu 24.04 LTS ships an
+older ‘passt’ without ‘--map-host-loopback’); an older OS/Python
+combination may need an upgrade rather than a package reinstall.
 
 | Feature | Host dependencies | | -- | -- | | Launch/reset/sync
-(‘launch’) | Linux, running Python 3.10+, Podman, pasta (‘passt’),
-newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x
-or 2.x | | Standalone launch/reset (‘launch-standalone’) | Linux,
-running Python 3.10+, Podman, pasta (‘passt’), newuidmap/newgidmap,
-catatonit, conmon, crun or runc (no host OpenCode required) | |
-Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers;
-history preservation/deletion additionally uses host OpenCode | |
-Full/portable backup | Linux, Python, rootless Podman/UID helpers,
-age/age-keygen (both from ‘age’), memfd support | | Backup inspection |
-Linux, Python, age/age-keygen, memfd; no Podman/OpenCode/vault extra | |
-Host-only restore | ‘age’, ‘age-keygen’ and Linux anonymous-memory file
-support; no Podman | | Workspace restore | Backup prerequisites plus
-pasta, init/helper/runtime providers for container creation | | Optional
-vault | ‘cryptography’ in the same Python environment as oc-box; no age
-requirement | | GitHub installation/upgrade | Git and Python; one-line
-download also needs curl, mktemp and trusted CA certificates | | Storage
-reports | GNU ‘du’ from ‘coreutils’; BusyBox du is insufficient; other
-metrics still work if absent | | FUSE overlay driver | ‘fuse-overlayfs’
-only if selected/needed; kernel overlay does not require it | | Read
-manuals | man (‘man’, ‘man-db’, or Alpine ‘mandoc’) and info (‘info’ or
-‘texinfo’) | | Regenerate manuals | GNU makeinfo (‘texinfo’);
-contributor-only, never required to install/use oc-box |
+(‘launch’) | Linux, running Python 3.10+, Podman, pasta (‘passt’ with
+‘--no-map-gw’ and ‘--map-host-loopback’), newuidmap/newgidmap,
+catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x | | Standalone
+launch/reset (‘launch-standalone’) | Linux, running Python 3.10+,
+Podman, pasta (‘passt’ with ‘--no-map-gw’ and ‘--map-host-loopback’),
+newuidmap/newgidmap, catatonit, conmon, crun or runc (no host OpenCode
+required) | | Maintenance/stop/repair/purge | Linux, Python, Podman and
+UID helpers; history preservation/deletion additionally uses host
+OpenCode | | Full/portable backup | Linux, Python, rootless Podman/UID
+helpers, age/age-keygen (both from ‘age’), memfd support | | Backup
+inspection | Linux, Python, age/age-keygen, memfd; no
+Podman/OpenCode/vault extra | | Host-only restore | ‘age’, ‘age-keygen’
+and Linux anonymous-memory file support; no Podman | | Workspace restore
+| Backup prerequisites plus pasta, init/helper/runtime providers for
+container creation | | Optional vault | ‘cryptography’ in the same
+Python environment as oc-box; no age requirement | | GitHub
+installation/upgrade | Git and Python; one-line download also needs
+curl, mktemp and trusted CA certificates | | Storage reports | GNU ‘du’
+from ‘coreutils’; BusyBox du is insufficient; other metrics still work
+if absent | | FUSE overlay driver | ‘fuse-overlayfs’ only if
+selected/needed; kernel overlay does not require it | | Read manuals |
+man (‘man’, ‘man-db’, or Alpine ‘mandoc’) and info (‘info’ or ‘texinfo’)
+| | Regenerate manuals | GNU makeinfo (‘texinfo’); contributor-only,
+never required to install/use oc-box |
 
 Host OpenCode is not supplied by these mappings; see
 https://opencode.ai/docs/#install.  On a supporting launcher release,
@@ -6652,17 +6657,17 @@ Node: Commands12639
 Node: Options197611
 Node: Lifecycle and persistence289542
 Node: Distribution images291961
-Node: Sessions and recovery297248
-Node: Devices and host permissions303934
-Node: Resource reports306291
-Node: Configuration and environment308631
-Node: Files320012
-Node: Exit status330922
-Node: Examples332330
-Node: Troubleshooting334498
-Node: Installation and manuals347165
-Node: Authors and license357587
-Node: See also358194
+Node: Sessions and recovery297617
+Node: Devices and host permissions304303
+Node: Resource reports306660
+Node: Configuration and environment309000
+Node: Files320381
+Node: Exit status331291
+Node: Examples332699
+Node: Troubleshooting334867
+Node: Installation and manuals347534
+Node: Authors and license357956
+Node: See also358563
 
 End Tag Table
 

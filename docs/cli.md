@@ -4833,13 +4833,17 @@ as root without sudo in an administrative shell).
 Installing packages alone does not configure subordinate IDs, cgroups, or make
 rootful Podman rootless. Alpine requires its release's community repository for
 some providers; Ubuntu may require its official universe repository. Use a
-current supported OS with Python 3.10+ and pasta-capable Podman; an older Leap/
-Python combination may need an OS upgrade rather than a package reinstall.
+current supported OS with Python 3.10+ and pasta-capable Podman whose `pasta`
+binary supports `--no-map-gw` and `--map-host-loopback` (verified by
+`oc-box doctor`; e.g., Ubuntu 26.04+, Debian 13+, or a newer `passt` package —
+stock Ubuntu 24.04 LTS ships an older `passt` without `--map-host-loopback`);
+an older OS/Python combination may need an upgrade rather than a package
+reinstall.
 
 | Feature | Host dependencies |
 | --- | --- |
-| Launch/reset/sync (`launch`) | Linux, running Python 3.10+, Podman, pasta (`passt`), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x |
-| Standalone launch/reset (`launch-standalone`) | Linux, running Python 3.10+, Podman, pasta (`passt`), newuidmap/newgidmap, catatonit, conmon, crun or runc (no host OpenCode required) |
+| Launch/reset/sync (`launch`) | Linux, running Python 3.10+, Podman, pasta (`passt` with `--no-map-gw` and `--map-host-loopback`), newuidmap/newgidmap, catatonit, conmon, crun or runc, host OpenCode 1.x or 2.x |
+| Standalone launch/reset (`launch-standalone`) | Linux, running Python 3.10+, Podman, pasta (`passt` with `--no-map-gw` and `--map-host-loopback`), newuidmap/newgidmap, catatonit, conmon, crun or runc (no host OpenCode required) |
 | Maintenance/stop/repair/purge | Linux, Python, Podman and UID helpers; history preservation/deletion additionally uses host OpenCode |
 | Full/portable backup | Linux, Python, rootless Podman/UID helpers, age/age-keygen (both from `age`), memfd support |
 | Backup inspection | Linux, Python, age/age-keygen, memfd; no Podman/OpenCode/vault extra |

@@ -27,7 +27,7 @@ reports. Source/native identities below retain their original wording and scope.
 | History and readiness | [V2 history synchronization](#v2-session-history-synchronization) · [Focused host runner](#focused-historyreadiness-host-runner) |
 | Backups | [Host configuration migration](#host-configuration-migration) |
 | Host-only fixture guidance | [Vault edges](#fresh-provider-free-vault-edges-host-only) · [Manual UI observation](#fresh-manual-ui-observation-host-only) · [Home-component ownership](#shared-home-component-ownership-fresh-host-only-image-free) |
-| CI and announcements | [Ubuntu CI bootstrap](#ubuntu-ci-package-bootstrap) · [Optional social announcements](#optional-social-release-announcements) |
+| CI and announcements | [Ubuntu CI bootstrap](#ubuntu-ci-package-bootstrap) · [WSL2 acceptance workflow](#wsl2-acceptance-workflow-windows-2025) · [Optional social announcements](#optional-social-release-announcements) |
 
 **Read historical evidence in its original scope**
 
@@ -2921,3 +2921,52 @@ on that same source:
 
 Report failed or unperformed cases separately; do not infer dashboard or live
 host acceptance from mocked Podman or native auth smoke tests.
+
+### WSL2 acceptance workflow (windows-2025)
+
+`.github/workflows/wsl2-acceptance.yml` is an opt-in (`workflow_dispatch`)
+acceptance workflow running on GitHub-hosted `windows-2025` runners using
+SHA-pinned official actions (`actions/checkout`, `actions/upload-artifact`) and
+an official SHA-256-verified Ubuntu `26.04.1` LTS base rootfs imported via
+`wsl --import` (zero third-party actions, zero WSL2-specific runtime code in
+`src/oc_box/`). Helper scripts live in `tools/wsl2_ci_bootstrap.sh` and
+`tools/wsl2_ci_checks.py`.
+
+Select `profile: quick` (default: bootstrap, installs, doctor, PTY vault, unit
++ V1/V2 native smokes, `test_home_ownership_podman.py`, `test_backup_podman.py`,
+ext4/DrvFs boundaries, and Windows→WSL2 `127.0.0.1` Studio loopback probe) or
+`profile: full` (also executes `tools/test_session_sync_podman.py --distro ubuntu
+--native-version 2.2.6`). All checks run as an unprivileged user against
+synthetic temporary storage and unregister the dedicated WSL2 distro on exit.
+
+- **Verified source-scoped evidence (`2e0e8ef`, `wsl2-acceptance.yml` run
+  `49835080951`; `65ed0c1`, run `49818086483`):** Passed `quick` end-to-end on
+  `windows-2025` with kernel `6.18.58.1-microsoft-standard-WSL2`, Ubuntu
+  `26.04.1` LTS, `systemd` PID 1, rootless Podman `5.7.0`, native `overlay`,
+  and delegated cgroup v2 controllers (`cpuset`, `cpu`, `io`, `memory`, `pids`).
+  Verified default `install.py` and wheel installs (lazy CLI imports + default
+  `cryptography`/`textual`/`pyte`), `oc-box doctor --json` (13/13 runtime
+  features including `pasta --no-map-gw --map-host-loopback`), PTY encrypted
+  host vault (`0o700`/`0o600`, ciphertext clean, `0777` refused), 3 unit suites,
+  5 native V1 (`1.19.5`) / V2 (`2.2.6`) smokes, `test_home_ownership_podman.py`,
+  `test_backup_podman.py`, ext4 cgroup limits (`--memory=256m`,
+  `--pids-limit=64`, `linux-file-handle-v1`), real Windows DrvFs (`v9fs`,
+  `0o777`) vault fail-closed refusal + bind-mount R/W visibility on Windows,
+  and Windows→WSL2 `127.0.0.1` Studio loopback forwarding (`relay_peer=127.0.0.1`,
+  `GET /studio` HTTP 200 with CSP/`nosniff`, and fail-closed rejection of
+  pre-enrollment native frames, mismatched `Host` headers, and bogus enrollment
+  POSTs).
+- **Earlier Ubuntu 24.04.5 observation (`c1cd60c`, run `49809002255`):** Stock
+  Ubuntu 24.04 LTS (`passt 0.0~git20240220`, Podman `4.9.3`) lacks
+  `pasta --map-host-loopback` (`podman run` exit `126`) and puts rootless
+  Podman `runRoot` under `/run/user/<uid>/containers`. Commit `2e0e8ef` added a
+  read-only `pasta --help` capability probe to `src/oc_box/dependencies.py` and
+  updated `.github/workflows/distros.yml` to `ubuntu:26.04` (`distros.yml` run
+  `49835081186` passed 7/7 distros).
+- **Explicit untested scope:** GitHub-hosted `windows-2025` runners do **not**
+  exercise WSL2 `networkingMode=mirrored` (`microsoft/WSL#11154`), interactive
+  Windows Terminal GUI rendering, live Windows browser UI sessions, `profile: full`
+  session-sync runs unless explicitly dispatched, or real-provider inference.
+  Windows Server 2025 OS DNS did not resolve `*.localhost` directly
+  (`windows_sub_localhost_dns_resolved: false`); modern Chromium, Edge, and
+  Firefox browsers resolve `*.localhost` internally per RFC 6761.
