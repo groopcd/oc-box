@@ -134,7 +134,7 @@ export function mountLiveSlashCommands({
   const foot = composer?.composeEl?.querySelector?.(".studio-compose-foot")
     ?? composerMount.querySelector?.(".studio-compose-foot");
   if (foot) {
-    const slashBtn = _el(document, "button", "studio-attach-btn studio-slash-btn", "/");
+    const slashBtn = _el(document, "button", "studio-slash-btn", "/");
     slashBtn.type = "button";
     slashBtn.id = "studio-slash-trigger";
     slashBtn.title = "Slash commands (/)";

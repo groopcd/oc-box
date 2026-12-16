@@ -604,12 +604,16 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     assert.equal(tsCheckbox.checked, false);
     tsCheckbox.checked = true;
     tsCheckbox.dispatch("change");
-    await Promise.resolve();
+    // Rapid second change while first save is in flight must coalesce and persist final value!
+    const intInput = mainEl.findAll(n => n.localName === "input" && n.type === "number")[0];
+    intInput.value = "12";
+    intInput.dispatch("change");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
     assert.equal(transcriptMount.dataset.inlineTimestamps, "true");
-    assert.equal(savedCalls.length, 1);
-    assert.equal(savedCalls[0].section, "dashboard");
-    assert.equal(savedCalls[0].values.refresh_interval, 7);
-    assert.equal(savedCalls[0].values.inline_timestamps, true);
+    assert.ok(savedCalls.length >= 1);
+    assert.equal(savedCalls.at(-1).section, "dashboard");
+    assert.equal(savedCalls.at(-1).values.refresh_interval, 12);
+    assert.equal(savedCalls.at(-1).values.inline_timestamps, true);
   } finally {
     isAlive = false;
     ac.abort();

@@ -779,22 +779,38 @@ export function mountLiveStudioPanels({
     const dashNotice = document.createElement("p");
     dashNotice.className = "studio-settings-note";
     dashNotice.setAttribute("role", "status");
+    let dashSaving = false;
+    let dashDirty = false;
     const applyDash = async () => {
-      const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
-      intInp.value = String(sec);
-      const values = {
-        auto_refresh: autoRefInp.checked,
-        refresh_interval: sec,
-        theme: themeSel.value,
-        inline_timestamps: tsInp.checked,
+      const readValues = () => {
+        const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
+        intInp.value = String(sec);
+        return {
+          auto_refresh: autoRefInp.checked,
+          refresh_interval: sec,
+          theme: themeSel.value,
+          inline_timestamps: tsInp.checked,
+        };
       };
-      applyDashboardPrefs(values);
+      applyDashboardPrefs(readValues());
+      dashDirty = true;
       dashNotice.textContent = "Saving…";
+      if (dashSaving) return;
+      dashSaving = true;
       try {
-        const res = await runLive(9, JSON.stringify({ section: "dashboard", values }), { priority: true });
-        dashNotice.textContent = res?.ok ? "Saved dashboard preferences." : (res?.message || "Save failed.");
+        while (dashDirty && alive()) {
+          dashDirty = false;
+          const values = readValues();
+          applyDashboardPrefs(values);
+          const res = await runLive(9, JSON.stringify({ section: "dashboard", values }), { priority: true });
+          if (!dashDirty) {
+            dashNotice.textContent = res?.ok ? "Saved dashboard preferences." : (res?.message || "Save failed.");
+          }
+        }
       } catch {
         dashNotice.textContent = "Applied for this session; save failed.";
+      } finally {
+        dashSaving = false;
       }
     };
     autoRefInp.addEventListener("change", () => { void applyDash(); });
@@ -3344,7 +3360,7 @@ export function mountLiveStudioShell({
     if (!alive()) return;
     if (sid === NEW_CHAT_DRAFT_ID) {
       const openTabs = computeOpenTabs();
-      const target = (lastNonDraftSession && openTabs.find(t => t.id === lastNonDraftSession))
+      const target = (lastNonDraftSession && [...openTabs, ...railData.history].find(t => t.id === lastNonDraftSession))
         || openTabs[0]
         || railData.history[0];
       if (target) {
@@ -3474,10 +3490,10 @@ export function mountLiveStudioShell({
       const activeInHist = shownHist.some(it => it.id === activeId);
       const det = document.createElement("details");
       det.className = "studio-rail-history";
-      const shouldOpen = Boolean(query) || openTabs.length === 0 || activeInHist || historyOpen === true;
-      det.open = historyOpen === false && !query && openTabs.length > 0 ? false : shouldOpen;
+      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
+      det.open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
       det.addEventListener("toggle", () => {
-        if (!query && openTabs.length > 0) historyOpen = det.open;
+        if (!query && railData.tuiTabs.length > 0) historyOpen = det.open;
       });
       const sum = document.createElement("summary");
       sum.className = "studio-rail-history-summary";

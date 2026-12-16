@@ -792,6 +792,104 @@ def run_browser_smoke(
                     assert (
                         t["termNoVScroll"] and t["cardNoVScroll"] and t["docNoVScroll"]
                     ), (label, t)
+
+                # 8. Verify new Live Studio UX: OpenCode-only inline timestamps,
+                #    vertical composer resizer drag/reset, slash popover + /rename
+                #    + /settings inspector title + persistent dashboard prefs,
+                #    lazy + new-chat draft & × close-tab.
+                ts_check = page.evaluate(
+                    """() => {
+                      const tr = document.getElementById("workspace-studio-transcript");
+                      const asst = [...tr.querySelectorAll("article.message:not(.you) time.studio-msg-time")];
+                      const user = [...tr.querySelectorAll("article.message.you time.studio-msg-time")];
+                      return {
+                        attr: tr.dataset.inlineTimestamps,
+                        asst: asst.length,
+                        visible: asst.every(el => getComputedStyle(el).display !== "none"),
+                        user: user.length,
+                      };
+                    }"""
+                )
+                assert (
+                    ts_check["attr"] == "true"
+                    and ts_check["asst"] >= 1
+                    and ts_check["visible"]
+                    and ts_check["user"] == 0
+                ), ts_check
+
+                h0 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                div_box = page.locator("#studio-divider-composer").bounding_box()
+                cx, cy = (
+                    div_box["x"] + div_box["width"] / 2,
+                    div_box["y"] + div_box["height"] / 2,
+                )
+                page.mouse.move(cx, cy)
+                page.mouse.down()
+                page.mouse.move(cx, cy - 100, steps=6)
+                page.mouse.up()
+                page.wait_for_timeout(120)
+                h1 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                assert h1 >= h0 + 60, (h0, h1)
+                page.locator("#studio-divider-composer").dblclick()
+                page.wait_for_timeout(100)
+                h2 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                assert h2 < h1 - 40, (h1, h2)
+
+                page.locator("#studio-slash-trigger").click()
+                page.wait_for_function(
+                    """() => {
+                      const p = document.getElementById("studio-slash-popover");
+                      return p && !p.hidden && p.textContent.includes("/compact") && p.textContent.includes("/review");
+                    }""",
+                    timeout=15_000,
+                )
+                editor.fill("/rename Smoke Renamed Chat")
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => (document.getElementById("studio-conversation-title")?.textContent || "").includes("Smoke Renamed Chat")""",
+                    timeout=15_000,
+                )
+                editor.fill("/settings")
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => document.getElementById("studio-inspector-title")?.textContent === "Settings" && !!document.getElementById("studio-pref-web-inline-timestamps")""",
+                    timeout=15_000,
+                )
+                page.locator("#studio-pref-web-inline-timestamps").uncheck()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.querySelector("#workspace-studio-transcript time.studio-msg-time");
+                      return t && getComputedStyle(t).display === "none";
+                    }""",
+                    timeout=10_000,
+                )
+                page.locator("#studio-live-settings select").first.select_option(
+                    "slate"
+                )
+                page.wait_for_function(
+                    """() => document.documentElement.dataset.studioTheme === "slate" && (document.getElementById("studio-live-settings")?.textContent || "").includes("Saved dashboard preferences.")""",
+                    timeout=15_000,
+                )
+
+                page.locator("#studio-rail-new-chat").click()
+                page.wait_for_function(
+                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("Start a fresh conversation")""",
+                    timeout=10_000,
+                )
+                page.locator(
+                    "#studio-sessions-rail .studio-rail-row:has(button[data-session-id='__new__']) .studio-rail-close"
+                ).click()
+                page.wait_for_function(
+                    """() => (document.getElementById("studio-conversation-title")?.textContent || "").includes("Smoke Renamed Chat")""",
+                    timeout=15_000,
+                )
+
                 assert page_errors == [], f"Uncaught browser page errors: {page_errors}"
 
                 return {

@@ -426,8 +426,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       if (!alive()) return;
       applyStudioLayout("studio", "inspector");
       const entry = navActionsByKind.get(kind);
-      if (entry?.activate) entry.activate();
-      else handleLivePanel?.(kind);
+      if (entry?.activate) {
+        entry.activate();
+        const titleEl = document.getElementById("studio-inspector-title");
+        if (titleEl && entry.label) titleEl.textContent = entry.label;
+      } else {
+        handleLivePanel?.(kind);
+      }
     }, 0);
   }
 

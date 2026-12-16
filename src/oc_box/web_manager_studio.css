@@ -499,10 +499,22 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
 }
 
 #studio-chat #workspace-studio-composer .studio-slash-btn {
-  min-width: 28px;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  font: 700 13px/1 var(--workspace-mono);
+  min-width: 28px;
   padding: 5px 8px;
+  font: 700 13px/1 var(--workspace-mono);
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border: 1px solid var(--workspace-line-strong);
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+#studio-chat #workspace-studio-composer .studio-slash-btn:hover:not(:disabled) {
+  border-color: var(--workspace-accent);
+  color: var(--workspace-accent);
 }
 
 .studio-slash-popover,
