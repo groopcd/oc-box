@@ -112,7 +112,8 @@ jobs:
           Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Stage full-history oc-box checkout and OpenCode V2 onto WSL2 ext4
+      - id: stage_source
+        name: Stage full-history oc-box checkout and OpenCode V2 onto WSL2 ext4
         env:
           CANDIDATE_SHA: ${{ github.sha }}
         run: |
@@ -165,7 +166,22 @@ jobs:
             --drvfs-dir $drvfsWsl `
             --launcher /home/tester/tmp/phase2-work/install-home/.local/bin/oc-box `
             --report /tmp/wsl2-phase3-report.json
-          if ($LASTEXITCODE -ne 0) { throw "phase3 checks failed with exit code $LASTEXITCODE" }
+          $phase3Code = $LASTEXITCODE
+
+          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase3-report.json'
+          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -eq 0) {
+            wsl.exe -d $env:WSL_DISTRO -u root -- test -f /tmp/wsl2-phase3-report.json
+            if ($LASTEXITCODE -eq 0) {
+              wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3-report.json $reportWsl
+              "### WSL2 Phase 3a Live Rootless Podman & ext4/DrvFs Boundaries" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          }
+
+          if ($phase3Code -ne 0) { throw "phase3 checks failed with exit code $phase3Code" }
 
           # Verify file written by rootless Podman container inside WSL2 is visible on Windows host.
           $winSentinel = Join-Path $drvfsWin 'project\from-container.txt'
@@ -173,18 +189,8 @@ jobs:
           $winContent = (Get-Content -Path $winSentinel -Raw).Trim()
           if ($winContent -ne 'drvfs-ok') { throw "Unexpected DrvFs sentinel content on Windows: $winContent" }
 
-          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase3-report.json'
-          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "wslpath for phase3 report failed" }
-          wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3-report.json $reportWsl
-          if ($LASTEXITCODE -ne 0) { throw "copying phase3 report failed" }
-
-          "### WSL2 Phase 3a Live Rootless Podman & ext4/DrvFs Boundaries" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
       - name: Phase 3b — Windows Host to WSL2 127.0.0.1 Studio loopback forwarding probe
+        if: ${{ !cancelled() && steps.stage_source.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $bridgeWin = Join-Path $env:WSL_WORK_DIR 'studio-bridge'

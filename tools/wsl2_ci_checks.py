@@ -535,6 +535,38 @@ def _run_home_ownership_fixture(repo: Path, work: Path, env: dict[str, str]):
     return {"passed": True, "cleanup_passed": True}
 
 
+def _probe_pasta_and_create(env: dict[str, str]):
+    """Probe exact pasta/podman create+start compatibility inside WSL2."""
+    pasta_ver = _run(["pasta", "--version"], env=env, check=False, timeout=15)
+    pasta_help = _run(["pasta", "--help"], env=env, check=False, timeout=15)
+    pasta_run = _run(
+        [
+            "podman",
+            "run",
+            "--rm",
+            "--init",
+            "--user",
+            "0:0",
+            "--network=pasta:--no-map-gw,--map-host-loopback,169.254.1.2",
+            "--add-host",
+            "host.containers.internal:169.254.1.2",
+            "docker.io/library/alpine:latest",
+            "true",
+        ],
+        env=env,
+        check=False,
+        timeout=60,
+    )
+    return {
+        "pasta_version": (pasta_ver.stdout or "").strip().splitlines()[:2],
+        "pasta_has_no_map_gw": "--no-map-gw" in (pasta_help.stdout or ""),
+        "pasta_has_map_host_loopback": "--map-host-loopback"
+        in (pasta_help.stdout or ""),
+        "pasta_podman_run_rc": pasta_run.returncode,
+        "pasta_podman_run_tail": (pasta_run.stdout or "").strip().splitlines()[-8:],
+    }
+
+
 def _run_backup_podman_fixture(repo: Path, env: dict[str, str]):
     script = repo / "tools" / "test_backup_podman.py"
     proc = _run(
@@ -548,12 +580,28 @@ def _run_backup_podman_fixture(repo: Path, env: dict[str, str]):
         cwd=repo,
         env=env,
         timeout=300,
+        check=False,
     )
     root = None
     for line in proc.stdout.splitlines():
         if line.startswith("Isolated disposable fixture directory: "):
             root = Path(line.split(": ", 1)[1].strip())
             break
+    if proc.returncode != 0:
+        if root is not None and root.exists():
+            _run(
+                [sys.executable, "-B", str(script), "--cleanup", str(root)],
+                cwd=repo,
+                env=env,
+                timeout=120,
+                check=False,
+            )
+        return {
+            "passed": False,
+            "returncode": proc.returncode,
+            "tail": proc.stdout.splitlines()[-12:],
+            "pasta_probe": _probe_pasta_and_create(env),
+        }
     if root is None or not root.exists():
         raise RuntimeError(
             f"failed to locate backup fixture root in output:\n{proc.stdout[-500:]}"
@@ -746,6 +794,8 @@ def cmd_phase3(args):
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(json.dumps(report, indent=2, sort_keys=True))
+    if not home_ownership_res.get("passed") or not backup_res.get("passed"):
+        raise SystemExit(1)
 
 
 def cmd_studio_bridge(args):
