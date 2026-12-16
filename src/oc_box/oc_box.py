@@ -17,6 +17,7 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -2542,6 +2543,53 @@ def selinux_query(command, *args):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _has_kvm_device(data):
+    """Return True when saved workspace settings map read-write /dev/kvm into the container."""
+    if not isinstance(data, dict):
+        return False
+    mappings = []
+    devices = data.get("devices")
+    if isinstance(devices, (list, tuple)):
+        mappings.extend(devices)
+    options = data.get("podman_args")
+    if isinstance(options, (list, tuple)):
+        index = 0
+        while index < len(options):
+            option = options[index]
+            if isinstance(option, str):
+                if option.startswith("--device="):
+                    mappings.append(option.split("=", 1)[1])
+                elif option == "--device" and index + 1 < len(options):
+                    mappings.append(options[index + 1])
+                    index += 1
+            index += 1
+    for mapping in mappings:
+        if not isinstance(mapping, str) or not mapping.startswith("/"):
+            continue
+        if any(char in mapping for char in ("\x00", "\r", "\n")):
+            continue
+        parts = mapping.split(":")
+        if len(parts) > 3 or any(not part for part in parts):
+            continue
+        if len(parts) == 1:
+            destination, permissions = parts[0], "rwm"
+        elif len(parts) == 2:
+            if parts[1].startswith("/"):
+                destination, permissions = parts[1], "rwm"
+            elif re.fullmatch(r"[rwm]+", parts[1]):
+                destination, permissions = parts[0], parts[1]
+            else:
+                continue
+        else:
+            if not parts[1].startswith("/") or not re.fullmatch(r"[rwm]+", parts[2]):
+                continue
+            destination, permissions = parts[1], parts[2]
+        normalized = posixpath.normpath("/" + destination.lstrip("/"))
+        if normalized == "/dev/kvm" and "r" in permissions and "w" in permissions:
+            return True
+    return False
+
+
 def warn_device_access(data):
     """Check device prerequisites without changing host policy or permissions."""
     mappings = list(data.get("devices", []))
@@ -4273,12 +4321,20 @@ def config_archive(
                     b'{"type":"module","main":"index.js"}',
                 )
             add_bytes("package.json", json.dumps(manifest).encode())
+        kvm_note = (
+            " KVM (/dev/kvm) is mapped into this container: if a host-side check outside this container is required, "
+            "run it in a disposable VM (for example via QEMU/KVM) rather than directly inside the container, "
+            "and clean up the VM and its temporary storage afterward."
+            if _has_kvm_device(data)
+            else ""
+        )
         note = (
             "\n\n# oc-box environment for this launch\n"
             "OpenCode and all tools, MCP servers, formatters, language servers, and plugins run INSIDE a rootless Podman container. "
             "The writable project is at the same path as on the host. The HOME here is a private container volume, not the host home. "
             "For this oc-box launch the host instructions about Bubblewrap, the host network allowlist, and read-only HOME do not apply: Bash is not wrapped in Bubblewrap here and HOME is private writable container storage. You may install packages and modify the container OS. "
-            "Do not edit .oc-box-id. Host services are reachable as host.containers.internal.\n"
+            "Do not edit .oc-box-id. Host services are reachable as host.containers.internal."
+            f"{kvm_note}\n"
         )
         agents_loaded = (
             _read_config_file_nofollow(source_resolved, Path("AGENTS.md"))
