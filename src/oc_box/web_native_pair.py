@@ -98,8 +98,17 @@ def _port(endpoint):
 
 def _cookie_name(authority):
     # Both audited releases name this from the authority, not the TCP peer port.
-    _, _, port = authority.partition(":")
-    return "opencode_session" + ("_" + port if port else "")
+    if type(authority) is not str:
+        _refuse()
+    _, sep, port = authority.partition(":")
+    if not sep:
+        return "opencode_session"
+    if not port.isascii() or not port.isdigit():
+        _refuse()
+    port_number = int(port)
+    if not 1 <= port_number <= 65535 or str(port_number) != port:
+        _refuse()
+    return f"opencode_session_{port_number & 0xFFFF}"
 
 
 class NativeCookie:

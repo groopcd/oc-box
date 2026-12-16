@@ -1064,6 +1064,43 @@ class PreHmacChatDoSTests(unittest.TestCase):
             self.assertEqual(handled, [payload_len])
 
 
+class PortAndCookieNameValidationTests(unittest.TestCase):
+    def test_preflight_port_binds_loopback_and_rejects_invalid_ports(self):
+        from oc_box import workspace_service
+
+        workspace_service.preflight_port(0)
+        for bad in (-1, 65536, True, False, None, "8080"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                workspace_service.preflight_port(bad)
+
+    def test_cookie_name_validates_numeric_port_and_refuses_injected_suffixes(self):
+        from oc_box import web_native_pair
+
+        self.assertEqual(
+            web_native_pair._cookie_name("workspace.localhost"),
+            "opencode_session",
+        )
+        self.assertEqual(
+            web_native_pair._cookie_name("native.abc.localhost:8443"),
+            "opencode_session_8443",
+        )
+        for bad in (
+            None,
+            "workspace.localhost:",
+            "workspace.localhost:0",
+            "workspace.localhost:08443",
+            "workspace.localhost:65536",
+            "workspace.localhost:abc",
+            "workspace.localhost:8443\r\nSet-Cookie: evil=1",
+            "workspace.localhost:8443; Domain=evil.test",
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaises(web_native_pair.NativePairError),
+            ):
+                web_native_pair._cookie_name(bad)
+
+
 class WebSSLHardeningTests(unittest.TestCase):
     """M-05 (NSS pkcs11.txt), L-02 (persistent-ca TOCTOU), L-03 (require_openssl)."""
 

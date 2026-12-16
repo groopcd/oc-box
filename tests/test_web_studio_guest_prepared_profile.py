@@ -1102,6 +1102,17 @@ class PreparedProfileTests(unittest.TestCase):
                         and auth is None
                         and cookie is None
                     ):
+                        origin = self.headers.get("Origin")
+                        if (
+                            not isinstance(origin, str)
+                            or re.fullmatch(
+                                r"https?://[a-z0-9.-]{1,253}(?::[1-9][0-9]{0,4})?",
+                                origin,
+                            )
+                            is None
+                        ):
+                            return self.reply(400, {})
+                        safe_origin = origin.replace("\r", "").replace("\n", "")
                         self.send_response_only(302)
                         self.send_header("Location", "/")
                         self.send_header(
@@ -1111,9 +1122,7 @@ class PreparedProfileTests(unittest.TestCase):
                             + _COOKIE
                             + "; Max-Age=2592000; Path=/; HttpOnly; SameSite=Lax",
                         )
-                        self.send_header(
-                            "Access-Control-Allow-Origin", self.headers["Origin"]
-                        )
+                        self.send_header("Access-Control-Allow-Origin", safe_origin)
                         self.send_header("Content-Length", "0")
                         self.send_header("Connection", "close")
                         self.end_headers()
