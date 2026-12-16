@@ -35,7 +35,7 @@ oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | 
 oc-box logs --journald [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [-f | --follow] [--json | --table]
 oc-box logs [--log-dir PATH] --path
 oc-box tui [--project PATH | --workspace ID] [--read-only] [--demo]
-oc-box upgrade [--check | --force] [--stable | --devel] [--vault] [--tui]
+oc-box upgrade [--check | --force] [--stable | --devel] [--vault | --without-vault] [--tui | --without-tui] [--studio | --without-studio]
 oc-box upgrade --rollback [--check]
 oc-box upgrade --auto-update on|off
 oc-box --uninstall [--dry-run]
@@ -259,7 +259,7 @@ oc-box doctor --feature backup-info --table
 ```
 
 Feature selectors: `launch`, `launch-standalone`, `private-output`, `maintenance`, `history`, `backup`, `backup-info`, `restore`,
-`vault`, `github-upgrade`, `bootstrap`, `storage`, `overlay`, `manuals`, and
+`vault`, `studio`, `github-upgrade`, `bootstrap`, `storage`, `overlay`, `manuals`, and
 `docs-build`. Without selectors all are reported, but exit status checks only
 core `launch` prerequisites. With selectors, exit 0 means every selected
 feature's prerequisites are present; exit 1 means at least one is missing or
@@ -2422,13 +2422,17 @@ preferences. A preview or failed upgrade does not save a new preference.
 oc-box upgrade --check
 oc-box upgrade --devel --check
 oc-box upgrade --devel
-oc-box upgrade --devel --vault  # Add vault dependencies independently
-oc-box upgrade --devel --tui    # Add dashboard dependencies independently
-oc-box upgrade --devel --vault --tui
-oc-box upgrade                  # Follow the saved channel
-oc-box upgrade --force          # Reinstall from the owning channel
+oc-box upgrade --devel --vault          # Add vault dependencies independently
+oc-box upgrade --devel --tui            # Add dashboard dependencies independently
+oc-box upgrade --devel --studio         # Install Studio web interface files independently
+oc-box upgrade --devel --without-studio # Remove Studio web interface files (GitHub install)
+oc-box upgrade --devel --without-tui    # Remove dashboard dependencies (GitHub install)
+oc-box upgrade --devel --without-vault  # Remove vault dependencies (GitHub install)
+oc-box upgrade --devel --vault --tui --studio
+oc-box upgrade                          # Follow the saved channel and feature preferences
+oc-box upgrade --force                  # Reinstall from the owning channel
 oc-box upgrade --rollback --check
-oc-box upgrade --rollback       # Switch back to the retained previous local release (GitHub install)
+oc-box upgrade --rollback               # Switch back to the retained previous local release (GitHub install)
 oc-box upgrade --stable
 oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
@@ -2448,27 +2452,39 @@ through the verified owning package manager. It does not change installation
 method, permit an implicit downgrade, or bypass ownership verification.
 It cannot be combined with `--check` or `--auto-update`.
 
-`--vault` and `--tui` independently request optional installer dependencies.
+`--vault`, `--tui`, and `--studio` independently request optional features, while
+`--without-vault`, `--without-tui`, and `--without-studio` remove them on GitHub
+installations by staging a fresh immutable release without that support.
 They work from stable or development installations and can be combined with
 either channel selection or `--check`. With no selector, the saved channel is
-used: `oc-box upgrade --vault` adds vault support without choosing development.
-Channel selection alone does not request new extras, and optional defaults are
-unchanged. These flags do not change workspace credential policy, initialize or
-unlock a vault, launch the dashboard or start a workspace.
+used: `oc-box upgrade --without-studio` removes Studio web interface files on
+the saved channel without deleting workspaces, history, or any local Studio CA
+(`oc-box web --ssl-remove-ca` remains available even when Studio is removed).
+Similarly, `--without-vault` omits the cryptography runtime without deleting any
+existing encrypted host vault file. Channel selection alone does not change
+explicitly saved feature preferences. These flags do not change workspace
+credential policy, initialize or unlock a vault, launch the dashboard, or start
+a workspace.
 
-Requests are additive: omitted extras are not removed. Starting with stable
-`2.0` and development `2.1`, `web`, `vault`, and `tui` are installed by default
-(with `--vault` and `--tui` retained as backwards-compatible flags). Older
-stable `1.6` has no dashboard; `1.8`, `1.9`, `2.0`, and `2.1` support it.
-Explicitly requesting an unavailable extra, such as `--stable --tui` against an
-older unsupported target, refuses rather than ignoring it.
+Omitted feature flags preserve prior explicit choices across subsequent GitHub
+upgrades (including `--no-vault`, `--no-tui`, and `--no-studio` chosen at
+initial installation). Starting with stable `2.0` and development `2.1`,
+Studio (`web`), `vault`, and `tui` are installed by default when no opt-out is
+recorded (`--vault`, `--tui`, and `--studio` remain explicit opt-in flags).
+Python-package (`pipx` / `uv tool` / `pip`) installations bundle `web`, `vault`,
+and `tui` as core dependencies and refuse `--without-*` with guidance to use a
+GitHub installation for minimal CLI setups. Older stable `1.6` has no dashboard;
+`1.8`, `1.9`, `2.0`, and `2.1` support it, and `--no-studio` / `--without-studio`
+requires a release supporting optional Studio exclusion. Explicitly requesting
+an unavailable feature add or removal refuses rather than ignoring it.
 
-The same selected release can gain extras even when no newer release is
-available. Repeating a satisfied request is a no-op. `--check` validates requested
-support without installing dependencies or persisting channel/extra preferences.
-The installed launcher must support these flags, and a supporting target must
-be published; a branch merge alone supplies neither an installed parser nor a
-published release. Older channel-aware launchers should upgrade normally first.
+The same selected release can add or remove optional features even when no newer
+release is available. Repeating a satisfied request is a no-op. `--check`
+validates requested support without installing dependencies or persisting
+channel/feature preferences. The installed launcher must support these flags,
+and a supporting target must be published; a branch merge alone supplies neither
+an installed parser nor a published release. Older channel-aware launchers
+should upgrade normally first.
 
 Normal updates do not silently downgrade. An explicit channel switch may select
 an older release and warns first. **Replacing launcher files does not roll back
@@ -2661,11 +2677,13 @@ put secret values in OpenCode or oc-box JSON. Configuration can reference their
 names using the published V2 shapes under Configuration and environment.
 
 For GitHub/source installations, `install.sh` and `python3 install.py` install
-`vault` (`cryptography`) and `tui` (`textual`, `pyte`) privately in that
-immutable release by default (using a temporary venv), not in system/user-site
-Python; pass `--no-vault` or `--no-tui` to opt out, or `--with-vault` /
-`--with-tui` for explicit backwards compatibility. Future GitHub upgrades keep
-`vault` and `tui` installed by default. The source
+`studio` (`oc-box web`), `vault` (`cryptography`), and `tui` (`textual`, `pyte`)
+privately in that immutable release by default (using a temporary venv for
+optional wheels), not in system/user-site Python; pass `--no-vault`,
+`--no-tui`, or `--no-studio` to opt out, or `--with-vault` / `--with-tui` /
+`--with-studio` for explicit opt-in. Future GitHub upgrades preserve explicit
+opt-outs (and can later add or remove features with `oc-box upgrade --vault` /
+`--without-vault`, `--tui` / `--without-tui`, `--studio` / `--without-studio`). The source
 can also use a host Python with a distro-provided cryptography package. A
 missing dependency yields guidance, not a fallback to weak/custom encryption.
 No desktop keyring, external password manager, cloud service, or daemon is used.
@@ -3291,7 +3309,9 @@ Web host-only standalone command (mutually exclusive with `--ssl-install-ca`;
 cannot be combined with Studio launch or SSH options). Removes the persistent
 local Studio CA (and any orphaned ephemeral session CA entries) from verified
 user Chromium/Brave/Firefox NSS trust stores via system `certutil` and deletes
-`~/.local/share/oc-box/web-tls/studio-ca/`.
+`~/.local/share/oc-box/web-tls/studio-ca/`. Remains available even on GitHub
+installations where Studio was omitted or removed (`--no-studio` /
+`--without-studio`).
 
 ```sh
 oc-box web --ssl-remove-ca
@@ -3681,36 +3701,40 @@ leave the container stopped instead of launching OpenCode.
 ### --check
 
 With `upgrade`, preview the saved or explicitly selected published channel
-and validate support for requested `--vault`/`--tui` extras without installing
-or persisting channel/extra preferences. Returns success when a version is
-available or the installation is current; it is not an update-available exit
-code. Network errors or unsupported requested extras return nonzero. Cannot be
-combined with `--auto-update`, `--force`, workspace selectors or other commands.
+and validate support for requested `--vault`/`--without-vault`,
+`--tui`/`--without-tui`, and `--studio`/`--without-studio` options without
+installing or persisting channel/feature preferences. Returns success when a
+version is available or the installation is current; it is not an
+update-available exit code. Network errors or unsupported requested feature
+changes return nonzero. Cannot be combined with `--auto-update`, `--force`,
+workspace selectors or other commands.
 Example: `oc-box upgrade --devel --tui --check`.
 
 ### --force
 
 With `upgrade`, reinstall the selected published release even when already
 current. This uses the verified GitHub installation or the verified Python
-package manager and preserves supported extras. It does not permit an implicit
-downgrade or change workspace state. Cannot be combined with `--check` or
-`--auto-update`. Example: `oc-box upgrade --force`.
+package manager and preserves supported extras and saved feature preferences. It
+does not permit an implicit downgrade or change workspace state. Cannot be
+combined with `--check`, `--rollback`, or `--auto-update`.
+Example: `oc-box upgrade --force`.
 
 ### --rollback
 
 With `upgrade` (active GitHub installations only), switch the launcher, manuals,
 and Bash completion back to the retained previous local release under
-`~/.local/share/oc-box/releases/` without contacting GitHub. With `--check`,
-preview the rollback target without modifying the installation. Leaves the
-just-deactivated release intact as the new rollback target so running
-`--rollback` again toggles back. Does not roll back workspace or session state.
-Because the retained release keeps its original install receipt, automatic
-updates and automated `--uninstall` pause until you run `oc-box upgrade` or
-`oc-box upgrade --force`. Mutually exclusive with `--force`, `--stable`,
-`--devel`, `--vault`, `--tui`, and `--auto-update`. Python-package installations
-should pin or reinstall an earlier version through `pipx`, `uv tool`, or `pip`
-instead. Example: `oc-box upgrade --rollback --check` or
-`oc-box upgrade --rollback`.
+`~/.local/share/oc-box/releases/` without contacting GitHub, and reconcile saved
+optional-feature preferences with that release. With `--check`, preview the
+rollback target without modifying the installation. Leaves the just-deactivated
+release intact as the new rollback target so running `--rollback` again toggles
+back. Does not roll back workspace or session state. Because the retained
+release keeps its original install receipt, automatic updates and automated
+`--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
+Mutually exclusive with `--force`, `--stable`, `--devel`, `--vault`,
+`--without-vault`, `--tui`, `--without-tui`, `--studio`, `--without-studio`, and
+`--auto-update`. Python-package installations should pin or reinstall an earlier
+version through `pipx`, `uv tool`, or `pip` instead.
+Example: `oc-box upgrade --rollback --check` or `oc-box upgrade --rollback`.
 
 ### --stable
 
@@ -3731,26 +3755,75 @@ Example: `oc-box upgrade --devel`.
 ### --vault
 
 With `upgrade` only, add optional vault/cryptography dependencies through the
-verified installation owner. Independent of `--tui`, additive to existing extra
-requests, and compatible with `--stable`, `--devel` or nonmutating `--check`.
-Without a selector, use the saved channel. The same release can gain support;
-repeating a satisfied request is a no-op. Does not select a workspace credential
-policy, initialize/unlock a vault, or deliver credentials. Requires a launcher
-release supporting this flag and a published target supporting the extra.
-Cannot be combined with `--auto-update` or workspace actions.
+verified installation owner. Mutually exclusive with `--without-vault`,
+independent of `--tui` and `--studio`, and compatible with `--stable`,
+`--devel` or nonmutating `--check`. Without a selector, use the saved channel.
+The same release can gain support; repeating a satisfied request is a no-op.
+Does not select a workspace credential policy, initialize/unlock a vault, or
+deliver credentials. Requires a launcher release supporting this flag and a
+published target supporting the extra. Cannot be combined with `--auto-update`,
+`--rollback`, or workspace actions.
 Example: `oc-box upgrade --devel --vault`.
+
+### --without-vault
+
+With `upgrade` on a GitHub installation only, omit optional vault/cryptography
+dependencies when staging the selected immutable release and remember that
+opt-out for future GitHub upgrades. Mutually exclusive with `--vault`. Does not
+delete or modify any existing encrypted host vault file or workspace credential
+policy. Refuses on Python-package installations (which bundle core dependencies)
+and on target releases that do not support `--no-vault`. Cannot be combined
+with `--auto-update`, `--rollback`, or workspace actions.
+Example: `oc-box upgrade --without-vault`.
 
 ### --tui
 
 With `upgrade` only, add optional dashboard dependencies through the verified
-installation owner. Independent of `--vault` and additive; may be combined with
-either channel selector and nonmutating `--check`. An explicit request against
-a target without the dashboard, including older stable 1.6, refuses. An inherited
-TUI preference survives for later releases that include it. The same release can gain dependencies; repeating a
-satisfied request is a no-op. Does not launch the dashboard or a workspace.
-Requires a launcher release supporting this flag and a published supporting
-target. Cannot be combined with `--auto-update` or workspace actions.
+installation owner. Mutually exclusive with `--without-tui`, independent of
+`--vault` and `--studio`, and compatible with either channel selector and
+nonmutating `--check`. An explicit request against a target without the
+dashboard, including older stable 1.6, refuses. An inherited TUI preference
+survives for later releases that include it. The same release can gain
+dependencies; repeating a satisfied request is a no-op. Does not launch the
+dashboard or a workspace. Requires a launcher release supporting this flag and a
+published supporting target. Cannot be combined with `--auto-update`,
+`--rollback`, or workspace actions.
 Example: `oc-box upgrade --devel --vault --tui`.
+
+### --without-tui
+
+With `upgrade` on a GitHub installation only, omit optional Textual dashboard
+dependencies when staging the selected immutable release and remember that
+opt-out for future GitHub upgrades. Mutually exclusive with `--tui`. Refuses on
+Python-package installations and on target releases that do not support
+`--no-tui`. Cannot be combined with `--auto-update`, `--rollback`, or workspace
+actions.
+Example: `oc-box upgrade --without-tui`.
+
+### --studio
+
+With `upgrade` only, install optional Studio (`oc-box web`) interface files
+into the selected immutable release (on Python-package installations, Studio is
+already included in supporting releases). Mutually exclusive with
+`--without-studio`, independent of `--vault` and `--tui`, and compatible with
+`--stable`, `--devel`, or nonmutating `--check`. The same release can gain
+Studio support; repeating a satisfied request is a no-op. Does not launch
+Studio or start a workspace. Cannot be combined with `--auto-update`,
+`--rollback`, or workspace actions.
+Example: `oc-box upgrade --studio`.
+
+### --without-studio
+
+With `upgrade` on a GitHub installation only, omit optional Studio
+(`oc-box web`) server and browser interface files when staging the selected
+immutable release and remember that opt-out for future GitHub upgrades.
+Mutually exclusive with `--studio`. Leaves workspaces, history, and any local
+Studio CA untouched; `oc-box web --ssl-remove-ca` remains available to remove a
+persistent local CA even while Studio is not installed, while other `oc-box web`
+commands refuse fail-closed with upgrade guidance. Refuses on Python-package
+installations and on target releases that do not support `--no-studio`. Cannot
+be combined with `--auto-update`, `--rollback`, or workspace actions.
+Example: `oc-box upgrade --without-studio`.
 
 ### --auto-update on|off
 
@@ -3758,8 +3831,9 @@ With `upgrade`, persistently enable or disable automatic updates before normal
 installed launches. The default is off. This setting itself performs no download
 or installation and preserves other keys in `~/.config/oc-box/config.json` (or
 its XDG equivalent). GitHub updates follow the saved channel; package automatic
-updates remain disabled. Cannot be combined with `--check`, `--stable`,
-`--devel`, `--vault`, `--tui` or workspace actions.
+updates remain disabled. Cannot be combined with `--check`, `--force`,
+`--rollback`, `--stable`, `--devel`, `--vault`, `--without-vault`, `--tui`,
+`--without-tui`, `--studio`, `--without-studio` or workspace actions.
 Example: `oc-box upgrade --auto-update on`.
 
 ### --new
@@ -5972,19 +6046,21 @@ sh install-oc-box.sh
 ```
 
 Starting with stable `2.0` and development `2.1`, `install.sh` and `install.py`
-install `web`, `vault`, and `tui` by default privately in the immutable release
-(no system/user-site pip is used). Pass `--devel` for the `2.1.x` development
-channel, or `--no-vault` / `--no-tui` to opt out (`--with-vault` and
-`--with-tui` remain accepted as backwards-compatible flags). Use the actual
-downloaded filename (`install-oc-box.sh` above); a piped bootstrap accepts
-`sh -s -- --devel` or `sh -s -- --no-tui`. Python-package installations
-(`pipx` / `uv tool` / `pip`) also install `web`, `vault`, and `tui` by default.
+install `studio` (`oc-box web`), `vault`, and `tui` by default privately in the
+immutable release (no system/user-site pip is used). Pass `--devel` for the
+`2.1.x` development channel, or `--no-vault` / `--no-tui` / `--no-studio` to
+opt out (`--with-vault`, `--with-tui`, and `--with-studio` remain accepted as
+explicit opt-in flags). Use the actual downloaded filename (`install-oc-box.sh`
+above); a piped bootstrap accepts `sh -s -- --devel`, `sh -s -- --no-tui`, or
+`sh -s -- --no-studio`. Python-package installations (`pipx` / `uv tool` /
+`pip`) also install `web`, `vault`, and `tui` by default.
 
 These are first-install/bootstrap options, not a requirement to rerun curl when
-enabling extras later. On a launcher release supporting upgrade extras, use
-`oc-box upgrade --devel --tui`, `oc-box upgrade --devel --vault`, or both flags
-through the existing owner. Older channel-aware launchers should upgrade normally
-to a supporting published release first. The update-channel guide documents
+enabling or removing optional features later. On a launcher release supporting
+upgrade feature flags, use `oc-box upgrade --vault` / `--without-vault`,
+`--tui` / `--without-tui`, or `--studio` / `--without-studio` through the
+existing owner. Older channel-aware launchers should upgrade normally to a
+supporting published release first. The update-channel guide documents
 pre-channel exceptions.
 
 The bootstrap clones full history anonymously into a private temporary directory

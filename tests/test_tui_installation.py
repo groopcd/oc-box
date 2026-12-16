@@ -44,21 +44,43 @@ class OptionalTuiInstallationTests(unittest.TestCase):
             self.assertEqual((home / ".local/share/oc-box/current").resolve(), previous)
             self.assertEqual((home / ".local/bin/oc-box").read_bytes(), launcher)
 
-    def test_compatibility_installer_defaults_to_vault_and_tui_with_opt_outs(self):
+    def test_compatibility_installer_defaults_to_vault_tui_and_studio_with_opt_outs(
+        self,
+    ):
         with patch.object(install, "install") as installer:
             self.assertEqual(install.main([]), 0)
         self.assertEqual(
-            installer.call_args.kwargs, {"with_vault": True, "with_tui": True}
+            installer.call_args.kwargs,
+            {
+                "with_vault": True,
+                "with_tui": True,
+                "with_studio": True,
+                "remember_features": True,
+            },
         )
         with patch.object(install, "install") as installer:
-            self.assertEqual(install.main(["--with-vault", "--with-tui"]), 0)
+            self.assertEqual(
+                install.main(["--with-vault", "--with-tui", "--with-studio"]), 0
+            )
         self.assertEqual(
-            installer.call_args.kwargs, {"with_vault": True, "with_tui": True}
+            installer.call_args.kwargs,
+            {
+                "with_vault": True,
+                "with_tui": True,
+                "with_studio": True,
+                "remember_features": True,
+            },
         )
         with patch.object(install, "install") as installer:
-            self.assertEqual(install.main(["--no-vault", "--no-tui"]), 0)
+            self.assertEqual(
+                install.main(
+                    ["--no-vault", "--no-tui", "--no-studio", "--skip-feature-save"]
+                ),
+                0,
+            )
         self.assertEqual(
-            installer.call_args.kwargs, {"with_vault": False, "with_tui": False}
+            installer.call_args.kwargs,
+            {"with_vault": False, "with_tui": False, "with_studio": False},
         )
 
 

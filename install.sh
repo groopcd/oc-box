@@ -6,8 +6,13 @@ main() {
     channel=
     selected_channel=
     with_vault=true
+    selected_vault=
     with_tui=true
+    selected_tui=
     explicit_tui=false
+    with_studio=true
+    selected_studio=
+    explicit_studio=false
     for argument in "$@"; do
         case "$argument" in
             --stable|--devel)
@@ -18,12 +23,39 @@ main() {
                 selected_channel=$argument
                 channel=${argument#--}
                 ;;
-            --with-vault) with_vault=true ;;
-            --no-vault) with_vault=false ;;
-            --with-tui) with_tui=true; explicit_tui=true ;;
-            --no-tui) with_tui=false; explicit_tui=false ;;
+            --with-vault|--no-vault)
+                if [ -n "$selected_vault" ] && [ "$selected_vault" != "$argument" ]; then
+                    printf '%s\n' '--with-vault and --no-vault are mutually exclusive.' >&2
+                    exit 2
+                fi
+                selected_vault=$argument
+                if [ "$argument" = --with-vault ]; then with_vault=true; else with_vault=false; fi
+                ;;
+            --with-tui|--no-tui)
+                if [ -n "$selected_tui" ] && [ "$selected_tui" != "$argument" ]; then
+                    printf '%s\n' '--with-tui and --no-tui are mutually exclusive.' >&2
+                    exit 2
+                fi
+                selected_tui=$argument
+                if [ "$argument" = --with-tui ]; then
+                    with_tui=true
+                    explicit_tui=true
+                else
+                    with_tui=false
+                    explicit_tui=false
+                fi
+                ;;
+            --with-studio|--no-studio)
+                if [ -n "$selected_studio" ] && [ "$selected_studio" != "$argument" ]; then
+                    printf '%s\n' '--with-studio and --no-studio are mutually exclusive.' >&2
+                    exit 2
+                fi
+                selected_studio=$argument
+                explicit_studio=true
+                if [ "$argument" = --with-studio ]; then with_studio=true; else with_studio=false; fi
+                ;;
             *)
-                printf '%s\n' 'Usage: sh install.sh [--stable|--devel] [--with-vault|--no-vault] [--with-tui|--no-tui]' >&2
+                printf '%s\n' 'Usage: sh install.sh [--stable|--devel] [--with-vault|--no-vault] [--with-tui|--no-tui] [--with-studio|--no-studio]' >&2
                 exit 2
                 ;;
         esac
@@ -356,18 +388,23 @@ PY
     # Inspect parser literals without importing or executing installer code.
     installer_caps=$(
         env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
-            python3 -I - "$work/source" "$with_tui" "$explicit_tui" "$with_vault" <<'PY'
+            python3 -I - "$work/source" "$with_tui" "$explicit_tui" "$with_vault" "$with_studio" "$explicit_studio" <<'PY'
 import ast
 from pathlib import Path
 import sys
 
 source = Path(sys.argv[1])
-with_tui, explicit_tui, with_vault = sys.argv[2], sys.argv[3], sys.argv[4]
+with_tui, explicit_tui, with_vault, with_studio, explicit_studio = sys.argv[2:7]
 implementation = source / "src/oc_box/install.py"
 if not implementation.exists():
     implementation = source / "install.py"
 try:
-    tree = ast.parse(implementation.read_text(encoding="utf-8"))
+    if implementation.is_symlink() or not implementation.is_file():
+        raise OSError()
+    raw = implementation.read_bytes()
+    if len(raw) > 1024 * 1024:
+        raise OSError()
+    tree = ast.parse(raw.decode("utf-8"))
 except (OSError, SyntaxError, UnicodeError):
     sys.exit("Cannot inspect the selected release installer; nothing was installed.")
 options = {
@@ -378,6 +415,16 @@ options = {
 if explicit_tui == "true" and "--with-tui" not in options:
     sys.exit(
         "The selected release installer does not support --with-tui; "
+        "nothing was installed."
+    )
+if explicit_studio == "true" and with_studio == "true" and "--with-studio" not in options:
+    sys.exit(
+        "The selected release installer does not support --with-studio; "
+        "nothing was installed."
+    )
+if explicit_studio == "true" and with_studio == "false" and "--no-studio" not in options:
+    sys.exit(
+        "The selected release installer does not support --no-studio; "
         "nothing was installed."
     )
 proof = "commit" if "--verified-release-commit" in options else "legacy"
@@ -393,19 +440,34 @@ elif with_tui == "false" and "--no-tui" in options:
     tui_flag = "--no-tui"
 else:
     tui_flag = "none"
-print(proof, vault_flag, tui_flag)
+if with_studio == "true" and "--with-studio" in options:
+    studio_flag = "--with-studio"
+elif with_studio == "false" and "--no-studio" in options:
+    studio_flag = "--no-studio"
+else:
+    studio_flag = "none"
+print(proof, vault_flag, tui_flag, studio_flag)
 PY
     )
+    old_ifs=$IFS
+    IFS=' '
     set -- $installer_caps
+    IFS=$old_ifs
+    if [ "$#" -ne 4 ]; then
+        printf '%s\n' 'Cannot inspect the selected release installer; nothing was installed.' >&2
+        exit 1
+    fi
     installer_proof=$1
     vault_flag=$2
     tui_flag=$3
+    studio_flag=$4
     set -- "--$channel" --release-version "$version"
     if [ "$installer_proof" = commit ]; then
         set -- "$@" --verified-release-commit "$commit"
     fi
     if [ "$vault_flag" != none ]; then set -- "$@" "$vault_flag"; fi
     if [ "$tui_flag" != none ]; then set -- "$@" "$tui_flag"; fi
+    if [ "$studio_flag" != none ]; then set -- "$@" "$studio_flag"; fi
     set -- python3 -B "$work/source/install.py" "$@"
     if [ "$installer_proof" = commit ]; then
         # Fresh-install validation needs the actual state selectors. Older

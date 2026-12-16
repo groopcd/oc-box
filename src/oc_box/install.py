@@ -89,6 +89,20 @@ def main(argv=None):
             action="store_false",
             help="skip TUI dependency runtime installation",
         )
+        studio_group = parser.add_mutually_exclusive_group()
+        studio_group.add_argument(
+            "--with-studio",
+            dest="with_studio",
+            action="store_true",
+            default=True,
+            help="install optional Studio web interface files into this immutable release (default)",
+        )
+        studio_group.add_argument(
+            "--no-studio",
+            dest="with_studio",
+            action="store_false",
+            help="omit optional Studio web interface files from this immutable release",
+        )
         channels = parser.add_mutually_exclusive_group()
         channels.add_argument(
             "--stable", dest="channel", action="store_const", const="stable"
@@ -99,6 +113,9 @@ def main(argv=None):
         parser.add_argument("--release-version", help=argparse.SUPPRESS)
         parser.add_argument("--verified-release-commit", help=argparse.SUPPRESS)
         parser.add_argument("--expect-active-installation", help=argparse.SUPPRESS)
+        parser.add_argument(
+            "--skip-feature-save", action="store_true", help=argparse.SUPPRESS
+        )
         args = parser.parse_args(argv)
         # Legacy no-argument downloaded installers remain valid. Bootstrap
         # selectors additionally bind the requested published identity.
@@ -181,6 +198,8 @@ def main(argv=None):
             Path(__file__).resolve().parent,
             with_vault=args.with_vault,
             with_tui=args.with_tui,
+            with_studio=args.with_studio,
+            **({"remember_features": True} if not args.skip_feature_save else {}),
             **({"verified_release": True} if verified_release else {}),
             **(
                 {"expected_active": args.expect_active_installation}

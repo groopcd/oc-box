@@ -17,7 +17,7 @@ else:
     from paths import runtime_root, source_root
     from version_info import get_version_info
 
-RUNTIME_FILES = (
+CORE_RUNTIME_FILES = (
     "oc_box.py",
     "dependencies.py",
     "private_memory.py",
@@ -28,12 +28,7 @@ RUNTIME_FILES = (
     "runtime_safeguard.py",
     "runtime_slot.py",
     "entrypoint_migration.py",
-    "studio_init_offer.py",
     "studio_approval.py",
-    "studio_session_provenance.py",
-    "studio_stopped_projection.py",
-    "studio_stopped_restore.py",
-    "studio_stopped_writer.py",
     "guarded_discard.py",
     "guarded_purge.py",
     "purge_projection.py",
@@ -41,140 +36,16 @@ RUNTIME_FILES = (
     "stale_cleanup.py",
     "guarded_devices.py",
     "workspace_service.py",
-    "web_sessions.py",
-    "web_sessions.js",
-    "web_sessions.css",
-    "web_studio_attach.py",
-    "web_studio_commands.py",
-    "web_ssh.py",
     "web_ssl.py",
-    "web_manager_access.py",
-    "web_manager_join.py",
-    "web_manager_data.py",
-    "web_manager_document_reads.py",
-    "web_manager_operations.py",
-    "web_manager_settings.py",
-    "web_manager_settings_proposals.py",
-    "web_manager_settings_panel.mjs",
-    "web_manager_backup_review.py",
-    "web_manager_workspace_actions.py",
-    "web_manager_archive_receiver.py",
-    "web_manager_workspace_proposals.py",
-    "web_manager_session_actions.py",
-    "web_manager_resident_sessions.py",
-    "web_manager_tree_preflight.py",
-    "web_manager_session_proposals.py",
-    "web_manager_reservations.py",
-    "web_manager_acceptors.py",
-    "web_manager_owner.py",
-    "web_manager_foreground.py",
-    "web_manager_foreground_settings.py",
-    "web_manager_retained.py",
-    "web_manager_ingress.py",
-    "web_manager_page.py",
-    "web_manager_possession.py",
-    "web_manager_native_pair.py",
-    "web_manager_native_events.py",
-    "web_manager_stock_session.py",
-    "web_manager_stock_send.py",
-    "web_manager_stock_composer.py",
-    "web_manager_reads.py",
-    "web_manager_read_panels.mjs",
-    "web_manager_logs_copy.mjs",
-    "web_manager_session_panel.mjs",
-    "web_manager_bootstrap.mjs",
-    "web_manager_live_panels.mjs",
-    "web_manager_slash.mjs",
-    "web_manager_studio.css",
-    "web_manager_frame_bootstrap.mjs",
-    "web_manager_operation_panels.mjs",
-    "web_manager_terminal.py",
-    "web_manager_terminal_view.py",
-    "web_manager_terminal_frames.py",
-    "web_manager_terminal_commands.py",
-    "web_manager_terminal_stream.py",
-    "web_manager_terminal_browser.py",
-    "web_manager_resident_terminal.py",
-    "web_manager_terminal_selection.py",
-    "web_manager_terminal_panel.mjs",
-    "web_manager_terminal_handoff.mjs",
-    "web_manager_terminal_window.mjs",
-    "web_manager_terminal_viewport.mjs",
-    "web_studio_shell.css",
-    "web_studio_shell.mjs",
-    "web_studio_transcript.css",
-    "web_studio_transcript.mjs",
-    "web_studio_composer.css",
-    "web_studio_composer.mjs",
-    "web_studio_conversation.py",
-    "web_studio_read.py",
-    "web_studio_selection.py",
-    "web_studio_send.py",
-    "web_guest_duplex_exec.py",
-    "web_guest_duplex_host.py",
-    "web_guest_duplex_worker.py",
-    "web_guest_worker_drain.py",
-    "web_studio_guest.py",
-    "web_studio_attach_exchange.py",
-    "web_studio_guest_binding.py",
-    "web_studio_guest_cookie_duplex.py",
-    "web_studio_guest_gateway.py",
-    "web_studio_guest_http.py",
-    "web_studio_guest_ingress.py",
-    "web_studio_guest_native.py",
     "web_studio_guest_durable_fence.py",
-    "web_studio_guest_live_history.py",
-    "web_studio_guest_restore_delta.py",
-    "web_studio_guest_restore_apply.py",
-    "web_studio_guest_host_history.py",
-    "web_studio_guest_passive_stop.py",
-    "web_studio_installed.py",
-    "web_studio_host_static_config.py",
-    "web_studio_provider_metadata.py",
-    "web_studio_provider_endpoint.py",
-    "web_studio_provider_https.py",
-    "web_studio_guest_startup_inputs.py",
-    "web_studio_guest_static_config.py",
     "web_studio_guest_native_control.py",
-    "web_studio_guest_native_entry.py",
-    "web_studio_guest_native_host.py",
     "web_studio_guest_native_retirement.py",
     "web_studio_guest_native_startup.py",
     "web_studio_compat.py",
     "web_studio_guest_owner.py",
-    "web_studio_guest_owner_coordinator.py",
-    "web_studio_guest_resident_producer.py",
-    "web_studio_guest_resident_carrier.py",
-    "web_studio_guest_resident_authority.py",
     "web_studio_guest_resident_supervisor.py",
-    "web_studio_guest_prepared_profile.py",
-    "web_studio_guest_prepared_supervisor.py",
-    "web_studio_guest_prepared_terminal.py",
-    "web_studio_guest_prepared_wire.py",
-    "web_studio_guest_prepared_work.py",
-    "web_studio_guest_root_preflight.py",
-    "web_studio_guest_prepared_carrier.py",
-    "web_studio_guest_terminal_attachment.py",
-    "web_studio_guest_terminal_authority.py",
-    "web_studio_guest_terminal_carrier.py",
-    "web_studio_guest_terminal_exit.py",
-    "web_studio_guest_terminal_loan.py",
-    "web_studio_guest_terminal_oci.py",
-    "web_studio_guest_terminal_oci_load.py",
-    "web_studio_guest_crun_trace.py",
-    "web_studio_guest_terminal_issuer.py",
-    "web_studio_guest_terminal_peer.py",
-    "web_studio_guest_terminal_sibling.py",
-    "studio_terminal_first_exec.py",
-    "studio_terminal_shell_view.py",
-    "studio_terminal_placement.py",
-    "studio_terminal_size.py",
-    "web_studio_guest_read.py",
-    "web_studio_guest_selection.py",
-    "web_studio_guest_send.py",
     "web_named_stop_fence.py",
     "studio_registry.py",
-    "web_named_studio_client.mjs",
     "web_tls.py",
     "web_local_origins.py",
     "web_handoff.py",
@@ -184,41 +55,19 @@ RUNTIME_FILES = (
     "web_named_headers.py",
     "web_named_account_assets.py",
     "web_named_bootstrap.py",
-    "web_named_foreground.py",
     "web_named_handoff.py",
-    "web_named_handoff_client.mjs",
-    "web_named_http.py",
-    "web_named_launch.py",
     "web_named_listeners.py",
-    "web_named_login.html",
-    "web_named_login.css",
-    "web_named_login.mjs",
-    "web_named_login_slot.mjs",
     "web_named_owner.py",
     "web_named_protocol.py",
     "web_named_relay.py",
-    "web_named_services.py",
-    "web_named_site_lifecycle.py",
-    "web_named_studio_chat.py",
-    "web_named_studio_catalog.py",
-    "web_named_studio_entry.mjs",
-    "web_named_studio_selection.py",
-    "web_named_studio_ui.py",
     "web_named_transport.py",
     "web_bootstrap.py",
     "web_account_ingress.py",
     "web_app_ingress.py",
     "web_accounts.py",
-    "web_enrollment.py",
-    "web_enrollment_commit.py",
-    "web_enrollment_ingress.py",
     "web_admission.py",
-    "web_pake_client.mjs",
     "web_pake_flow.py",
     "web_pake_worker.py",
-    "web_pake_profile.py",
-    "web_registration_worker.py",
-    "web_history.py",
     "oc-box-mark.png",
     "workspace_control.py",
     "process_identity.py",
@@ -340,6 +189,160 @@ RUNTIME_FILES = (
     "package_updates.py",
     "install.py",
 )
+STUDIO_RUNTIME_FILES = (
+    "studio_init_offer.py",
+    "studio_session_provenance.py",
+    "studio_stopped_projection.py",
+    "studio_stopped_restore.py",
+    "studio_stopped_writer.py",
+    "web_sessions.py",
+    "web_sessions.js",
+    "web_sessions.css",
+    "web_studio_attach.py",
+    "web_studio_commands.py",
+    "web_ssh.py",
+    "web_manager_access.py",
+    "web_manager_join.py",
+    "web_manager_data.py",
+    "web_manager_document_reads.py",
+    "web_manager_operations.py",
+    "web_manager_settings.py",
+    "web_manager_settings_proposals.py",
+    "web_manager_settings_panel.mjs",
+    "web_manager_backup_review.py",
+    "web_manager_workspace_actions.py",
+    "web_manager_archive_receiver.py",
+    "web_manager_workspace_proposals.py",
+    "web_manager_session_actions.py",
+    "web_manager_resident_sessions.py",
+    "web_manager_tree_preflight.py",
+    "web_manager_session_proposals.py",
+    "web_manager_reservations.py",
+    "web_manager_acceptors.py",
+    "web_manager_owner.py",
+    "web_manager_foreground.py",
+    "web_manager_foreground_settings.py",
+    "web_manager_retained.py",
+    "web_manager_ingress.py",
+    "web_manager_page.py",
+    "web_manager_possession.py",
+    "web_manager_native_pair.py",
+    "web_manager_native_events.py",
+    "web_manager_stock_session.py",
+    "web_manager_stock_send.py",
+    "web_manager_stock_composer.py",
+    "web_manager_reads.py",
+    "web_manager_read_panels.mjs",
+    "web_manager_logs_copy.mjs",
+    "web_manager_session_panel.mjs",
+    "web_manager_bootstrap.mjs",
+    "web_manager_live_panels.mjs",
+    "web_manager_slash.mjs",
+    "web_manager_studio.css",
+    "web_manager_frame_bootstrap.mjs",
+    "web_manager_operation_panels.mjs",
+    "web_manager_terminal.py",
+    "web_manager_terminal_view.py",
+    "web_manager_terminal_frames.py",
+    "web_manager_terminal_commands.py",
+    "web_manager_terminal_stream.py",
+    "web_manager_terminal_browser.py",
+    "web_manager_resident_terminal.py",
+    "web_manager_terminal_selection.py",
+    "web_manager_terminal_panel.mjs",
+    "web_manager_terminal_handoff.mjs",
+    "web_manager_terminal_window.mjs",
+    "web_manager_terminal_viewport.mjs",
+    "web_studio_shell.css",
+    "web_studio_shell.mjs",
+    "web_studio_transcript.css",
+    "web_studio_transcript.mjs",
+    "web_studio_composer.css",
+    "web_studio_composer.mjs",
+    "web_studio_conversation.py",
+    "web_studio_read.py",
+    "web_studio_selection.py",
+    "web_studio_send.py",
+    "web_guest_duplex_exec.py",
+    "web_guest_duplex_host.py",
+    "web_guest_duplex_worker.py",
+    "web_guest_worker_drain.py",
+    "web_studio_guest.py",
+    "web_studio_attach_exchange.py",
+    "web_studio_guest_binding.py",
+    "web_studio_guest_cookie_duplex.py",
+    "web_studio_guest_gateway.py",
+    "web_studio_guest_http.py",
+    "web_studio_guest_ingress.py",
+    "web_studio_guest_native.py",
+    "web_studio_guest_live_history.py",
+    "web_studio_guest_restore_delta.py",
+    "web_studio_guest_restore_apply.py",
+    "web_studio_guest_host_history.py",
+    "web_studio_guest_passive_stop.py",
+    "web_studio_installed.py",
+    "web_studio_host_static_config.py",
+    "web_studio_provider_metadata.py",
+    "web_studio_provider_endpoint.py",
+    "web_studio_provider_https.py",
+    "web_studio_guest_startup_inputs.py",
+    "web_studio_guest_static_config.py",
+    "web_studio_guest_native_entry.py",
+    "web_studio_guest_native_host.py",
+    "web_studio_guest_owner_coordinator.py",
+    "web_studio_guest_resident_producer.py",
+    "web_studio_guest_resident_carrier.py",
+    "web_studio_guest_resident_authority.py",
+    "web_studio_guest_prepared_profile.py",
+    "web_studio_guest_prepared_supervisor.py",
+    "web_studio_guest_prepared_terminal.py",
+    "web_studio_guest_prepared_wire.py",
+    "web_studio_guest_prepared_work.py",
+    "web_studio_guest_root_preflight.py",
+    "web_studio_guest_prepared_carrier.py",
+    "web_studio_guest_terminal_attachment.py",
+    "web_studio_guest_terminal_authority.py",
+    "web_studio_guest_terminal_carrier.py",
+    "web_studio_guest_terminal_exit.py",
+    "web_studio_guest_terminal_loan.py",
+    "web_studio_guest_terminal_oci.py",
+    "web_studio_guest_terminal_oci_load.py",
+    "web_studio_guest_crun_trace.py",
+    "web_studio_guest_terminal_issuer.py",
+    "web_studio_guest_terminal_peer.py",
+    "web_studio_guest_terminal_sibling.py",
+    "studio_terminal_first_exec.py",
+    "studio_terminal_shell_view.py",
+    "studio_terminal_placement.py",
+    "studio_terminal_size.py",
+    "web_studio_guest_read.py",
+    "web_studio_guest_selection.py",
+    "web_studio_guest_send.py",
+    "web_named_studio_client.mjs",
+    "web_named_foreground.py",
+    "web_named_handoff_client.mjs",
+    "web_named_http.py",
+    "web_named_launch.py",
+    "web_named_login.html",
+    "web_named_login.css",
+    "web_named_login.mjs",
+    "web_named_login_slot.mjs",
+    "web_named_services.py",
+    "web_named_site_lifecycle.py",
+    "web_named_studio_chat.py",
+    "web_named_studio_catalog.py",
+    "web_named_studio_entry.mjs",
+    "web_named_studio_selection.py",
+    "web_named_studio_ui.py",
+    "web_enrollment.py",
+    "web_enrollment_commit.py",
+    "web_enrollment_ingress.py",
+    "web_pake_client.mjs",
+    "web_pake_profile.py",
+    "web_registration_worker.py",
+    "web_history.py",
+)
+RUNTIME_FILES = CORE_RUNTIME_FILES + STUDIO_RUNTIME_FILES
 RESOURCE_FILES = (
     "install.sh",
     "README.md",
@@ -349,6 +352,26 @@ RESOURCE_FILES = (
     "NOTICE",
 )
 PROGRAM_FILES = RUNTIME_FILES + RESOURCE_FILES
+
+
+STUDIO_ENTRY_FILES = (
+    "web_studio_attach.py",
+    "web_studio_installed.py",
+    "web_ssh.py",
+)
+
+
+def studio_installed(root):
+    """Return True when Studio server/UI entry modules exist in root."""
+    base = Path(root)
+    return all((base / name).is_file() for name in STUDIO_ENTRY_FILES)
+
+
+def release_program_files(*, with_studio=True):
+    """Return the exact program files staged into an immutable release."""
+    return PROGRAM_FILES if with_studio else CORE_RUNTIME_FILES + RESOURCE_FILES
+
+
 MANUAL_FILES = (
     "cli.md",
     "oc-box.1",
@@ -1054,8 +1077,47 @@ def rollback_release(home, *, active_release, check=False):
                         "current/" + name,
                         directory=name in ("docs", "completions"),
                     )
-                elif destination.is_symlink():
-                    destination.unlink()
+                else:
+                    try:
+                        if os.readlink(name, dir_fd=target_fd) == "current/" + name:
+                            os.unlink(name, dir_fd=target_fd)
+                    except OSError:
+                        pass
+            # Reconcile saved feature preferences with the rolled-back release so
+            # subsequent upgrades/reinstalls do not re-apply aborted changes.
+            features_meta = _read_verified_file(
+                target_fd,
+                "update-features.json",
+                root_dev=target_dev,
+                uid=uid,
+                max_bytes=65536,
+            )
+            if features_meta is not None:
+                has_vault = (chosen / "vault-support.json").is_file()
+                has_tui = (chosen / "tui-support.json").is_file()
+                has_studio = (
+                    chosen / "studio-support.json"
+                ).is_file() or studio_installed(chosen)
+                reconciled = {
+                    "vault": has_vault,
+                    "tui": has_tui,
+                    "studio": has_studio,
+                }
+                for fname, enabled in (
+                    ("vault", has_vault),
+                    ("tui", has_tui),
+                    ("studio", has_studio),
+                ):
+                    if not enabled:
+                        reconciled[fname + "_opt_out"] = True
+                try:
+                    atomic_file(
+                        target / "update-features.json",
+                        (json.dumps(reconciled) + "\n").encode(),
+                        0o600,
+                    )
+                except OSError:
+                    pass
             utility = shutil.which("install-info") or shutil.which(
                 "install-info", path="/usr/sbin:/sbin"
             )
@@ -1080,6 +1142,8 @@ def install(
     *,
     with_vault=False,
     with_tui=False,
+    with_studio=True,
+    remember_features=False,
     verified_release=False,
     expected_active=None,
 ):
@@ -1097,9 +1161,10 @@ def install(
         )
     home = Path.home() if home is None else Path(home)
     target = home / host_file_open_policy.INSTALL_PATH
+    selected_files = release_program_files(with_studio=with_studio)
     # Validate all inputs before changing an existing installation.
     inputs = [
-        *(source_file(source, name) for name in PROGRAM_FILES),
+        *(source_file(source, name) for name in selected_files),
         *(source / "docs" / name for name in MANUAL_FILES),
         source / COMPLETION_FILE,
     ]
@@ -1124,6 +1189,11 @@ def install(
             fresh = None
     if target.is_symlink():
         raise ValueError("The oc-box installation root must not be a symlink.")
+    features_path = target / "update-features.json"
+    if remember_features and (features_path.is_symlink() or features_path.is_dir()):
+        raise ValueError(
+            "The oc-box feature preference file must not be a symlink or directory."
+        )
     root_identity = (
         host_file_open_policy.new_root_identity(fresh) if fresh is not None else None
     )
@@ -1165,6 +1235,10 @@ def install(
             raise ValueError(
                 "Both legacy manual directories exist; inspect the installation."
             )
+        if remember_features and (features_path.is_symlink() or features_path.is_dir()):
+            raise ValueError(
+                "The oc-box feature preference file must not be a symlink or directory."
+            )
         release = Path(
             tempfile.mkdtemp(
                 prefix=(build.get("commit") or "local")[:12] + "-", dir=releases
@@ -1174,7 +1248,7 @@ def install(
         activated = False
         try:
             atomic_file(release / install_ownership.USE_LOCK, b"", 0o600, replace=False)
-            for name in PROGRAM_FILES:
+            for name in selected_files:
                 shutil.copyfile(source_file(source, name), release / name)
                 (release / name).chmod(0o644)
             (release / "docs").mkdir()
@@ -1206,6 +1280,10 @@ def install(
                         "Optional TUI installation timed out; existing installation retained."
                     ) from exc
                 atomic_file(release / "tui-support.json", b'{"optional_tui": true}\n')
+            if with_studio:
+                atomic_file(
+                    release / "studio-support.json", b'{"optional_studio": true}\n'
+                )
             staging = install_ownership.capture_staged_inventory(
                 home, release, staged=staged
             )
@@ -1238,27 +1316,35 @@ def install(
             activated = True
             # Preserve documented/legacy installed paths as pointers into the
             # current release, including build metadata and manual sources.
+            selected_links = {*selected_files, "build-info.json", "docs", "completions"}
             for name in (*PROGRAM_FILES, "build-info.json", "docs", "completions"):
                 destination = target / name
-                if destination.is_dir() and not destination.is_symlink():
-                    # The old installer used a docs directory; keep it intact
-                    # until it can be renamed, then replace only our directory.
-                    if name != "docs":
-                        raise ValueError(
-                            f"Unexpected directory in installation: {name}"
-                        )
-                    legacy = target / "legacy-docs"
-                    if legacy.exists():
-                        raise ValueError(
-                            "Both legacy manual directories exist; inspect the installation."
-                        )
-                    destination.rename(legacy)
-                outputs[destination] = _activate_link(
-                    target / (".next-" + name),
-                    destination,
-                    "current/" + name,
-                    directory=name in ("docs", "completions"),
-                )
+                if name in selected_links:
+                    if destination.is_dir() and not destination.is_symlink():
+                        # The old installer used a docs directory; keep it intact
+                        # until it can be renamed, then replace only our directory.
+                        if name != "docs":
+                            raise ValueError(
+                                f"Unexpected directory in installation: {name}"
+                            )
+                        legacy = target / "legacy-docs"
+                        if legacy.exists():
+                            raise ValueError(
+                                "Both legacy manual directories exist; inspect the installation."
+                            )
+                        destination.rename(legacy)
+                    outputs[destination] = _activate_link(
+                        target / (".next-" + name),
+                        destination,
+                        "current/" + name,
+                        directory=name in ("docs", "completions"),
+                    )
+                elif destination.is_symlink():
+                    try:
+                        if os.readlink(destination) == "current/" + name:
+                            destination.unlink()
+                    except OSError:
+                        pass
             if fresh is not None and not host_file_open_policy.still_fresh(
                 fresh, root_identity, lock_fd, auxiliary=False
             ):
@@ -1308,6 +1394,35 @@ def install(
             home, release, outputs, lock_fd=lock_fd, staging=staging
         )
         pruned = prune_old_releases(releases, active_release=release)
+        if remember_features and (
+            not (with_vault and with_tui and with_studio) or features_path.exists()
+        ):
+            if features_path.is_symlink() or features_path.is_dir():
+                raise ValueError(
+                    "Release installed, but optional feature preferences could not be saved."
+                )
+            payload = {
+                "vault": bool(with_vault),
+                "tui": bool(with_tui),
+                "studio": bool(with_studio),
+            }
+            for name, enabled in (
+                ("vault", with_vault),
+                ("tui", with_tui),
+                ("studio", with_studio),
+            ):
+                if not enabled:
+                    payload[name + "_opt_out"] = True
+            try:
+                atomic_file(
+                    features_path,
+                    (json.dumps(payload) + "\n").encode(),
+                    0o600,
+                )
+            except OSError as exc:
+                raise ValueError(
+                    "Release installed, but optional feature preferences could not be saved."
+                ) from exc
     print(f"Installed {binary} ({build['version']})")
     if pruned:
         print(f"Removed {pruned} unused old oc-box release(s).")

@@ -646,6 +646,50 @@ class PackageUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(channels.ChannelError, "oversized"):
                 self.upgrade(check=True)
 
+    def test_package_upgrade_refuses_feature_removal_and_handles_studio_safely(self):
+        for flag in ("without_vault", "without_tui", "without_studio"):
+            for check in (False, True):
+                with (
+                    self.subTest(flag=flag, check=check),
+                    self.assertRaisesRegex(
+                        channels.ChannelError,
+                        "cannot remove individual optional features",
+                    ),
+                ):
+                    self.upgrade(check=check, **{flag: True})
+        self.assertFalse(self.calls)
+        # Pre-Studio PyPI targets (including early 1.9 before Studio existed) refuse --studio.
+        self.files.append(public_file("1.8.99"))
+        with self.assertRaisesRegex(channels.ChannelError, "does not include Studio"):
+            self.upgrade(check=True, with_studio=True)
+        # 2.0+ PyPI targets accept --studio (including --force across pipx/uv/pip)
+        # without injecting an invalid [studio] extra.
+        self.files.append(public_file("2.0.0"))
+        for kind in ("pip", "pipx", "uv"):
+            with self.subTest(kind=kind):
+                self.kind = kind
+                extras = [] if kind == "pip" else ["vault"]
+                self.installed("2.0.0", extras)
+                output = self.upgrade(with_studio=True)
+                self.assertIn("Studio (oc-box web) is included", output)
+                self.assertIn("up to date", output)
+                self.assertFalse(self.calls)
+                output = self.upgrade(with_studio=True, force=True)
+                self.assertIn("Studio (oc-box web) is included", output)
+                self.assertEqual(len(self.calls), 1)
+                command = self.calls[-1][0]
+                self.assertIn(
+                    "oc-box" + ("[vault]" if extras else "") + "==2.0.0", command
+                )
+                self.assertFalse(any("studio" in str(arg) for arg in command))
+        self.kind = "uv"
+        self.installed("1.9.10.dev0", ["vault"])
+        output = self.upgrade(channel="stable", with_studio=True)
+        self.assertIn("Studio (oc-box web) is included", output)
+        command = self.calls[-1][0]
+        self.assertIn("oc-box[vault]==2.0.0", command)
+        self.assertFalse(any("studio" in str(arg) for arg in command))
+
 
 class ManagerSafetyTests(unittest.TestCase):
     def setUp(self):

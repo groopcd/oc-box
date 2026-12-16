@@ -10452,17 +10452,44 @@ def parser():
         const="devel",
         help="select the development release channel for upgrade; remember it after a successful selection",
     )
-    result.add_argument(
+    vault_upgrade = result.add_mutually_exclusive_group()
+    vault_upgrade.add_argument(
         "--vault",
         dest="upgrade_vault",
         action="store_true",
         help="with upgrade, add optional vault dependencies to the selected release",
     )
-    result.add_argument(
+    vault_upgrade.add_argument(
+        "--without-vault",
+        dest="upgrade_without_vault",
+        action="store_true",
+        help="with upgrade (GitHub installation only), omit optional vault dependencies while keeping any existing vault file untouched",
+    )
+    tui_upgrade = result.add_mutually_exclusive_group()
+    tui_upgrade.add_argument(
         "--tui",
         dest="upgrade_tui",
         action="store_true",
         help="with upgrade, add optional dashboard dependencies when the selected release supports them",
+    )
+    tui_upgrade.add_argument(
+        "--without-tui",
+        dest="upgrade_without_tui",
+        action="store_true",
+        help="with upgrade (GitHub installation only), omit optional dashboard dependencies",
+    )
+    studio_upgrade = result.add_mutually_exclusive_group()
+    studio_upgrade.add_argument(
+        "--studio",
+        dest="upgrade_studio",
+        action="store_true",
+        help="with upgrade, install optional Studio web interface files when the selected release supports them",
+    )
+    studio_upgrade.add_argument(
+        "--without-studio",
+        dest="upgrade_without_studio",
+        action="store_true",
+        help="with upgrade (GitHub installation only), omit optional Studio web interface files while keeping workspaces, history, and any local CA untouched",
     )
     result.add_argument(
         "--maintenance",
@@ -11152,7 +11179,26 @@ def _review_web_studio(web):
     return path, data, reviewed_stop
 
 
+_STUDIO_MISSING_ERROR = (
+    "Optional Studio (web interface) is not installed in this oc-box release. "
+    "Run 'oc-box upgrade --studio' (or reinstall with 'install.py --with-studio') "
+    "to enable it. To remove an existing persistent local Studio CA without Studio "
+    "installed, run 'oc-box web --ssl-remove-ca'."
+)
+
+
+def studio_installed(package=None):
+    root = PACKAGE if package is None else Path(package)
+    if __package__:
+        from .installation import studio_installed as _studio_installed
+    else:
+        from installation import studio_installed as _studio_installed
+    return _studio_installed(root)
+
+
 def _web_studio(web):
+    if not studio_installed():
+        raise BoxError(_STUDIO_MISSING_ERROR)
     if __package__:
         from . import studio_init_offer, web_studio_installed, web_studio_guest_owner
         from .web_manager_stock_session import valid_session
@@ -11270,6 +11316,8 @@ def main(argv=None):
             raise BoxError(
                 "Run 'oc-box web' from a host terminal; host workspace services are not exposed inside containers."
             )
+        if not web.ssl_remove_ca and not studio_installed():
+            raise BoxError(_STUDIO_MISSING_ERROR)
         if web.ssl_install_ca or web.ssl_remove_ca:
             disallowed = (
                 web.ssl
@@ -11871,7 +11919,11 @@ def _validate_standalone_options(args):
             args.auto_update is not None,
             args.update_channel is not None,
             args.upgrade_vault,
+            args.upgrade_without_vault,
             args.upgrade_tui,
+            args.upgrade_without_tui,
+            args.upgrade_studio,
+            args.upgrade_without_studio,
             args.credential_mode,
             args.env_secret,
             args.vault_secret,
@@ -12045,8 +12097,17 @@ def _main_command(args, argv):
     lifecycle_output.bind_command(args.command)
     if args.command == "logs":
         raise BoxError("Use 'oc-box logs' first, followed by its filters; see --help.")
-    if (args.upgrade_vault or args.upgrade_tui) and args.command != "upgrade":
-        raise BoxError("--vault and --tui apply only to upgrade.")
+    if (
+        args.upgrade_vault
+        or args.upgrade_without_vault
+        or args.upgrade_tui
+        or args.upgrade_without_tui
+        or args.upgrade_studio
+        or args.upgrade_without_studio
+    ) and args.command != "upgrade":
+        raise BoxError(
+            "--vault, --without-vault, --tui, --without-tui, --studio and --without-studio apply only to upgrade."
+        )
     if args.command == "tui":
         raise BoxError(
             "Use 'oc-box tui' first, followed by its workspace selectors/options; see 'oc-box tui --help'."
@@ -12249,7 +12310,7 @@ def _main_command(args, argv):
             )
         ):
             raise BoxError(
-                "Upgrade accepts only --check, --force, --rollback, --stable/--devel, --vault, --tui or --auto-update on/off."
+                "Upgrade accepts only --check, --force, --rollback, --stable/--devel, --vault/--without-vault, --tui/--without-tui, --studio/--without-studio or --auto-update on/off."
             )
         if args.auto_update is not None and (
             args.check
@@ -12257,19 +12318,27 @@ def _main_command(args, argv):
             or args.upgrade_rollback
             or args.update_channel is not None
             or args.upgrade_vault
+            or args.upgrade_without_vault
             or args.upgrade_tui
+            or args.upgrade_without_tui
+            or args.upgrade_studio
+            or args.upgrade_without_studio
         ):
             raise BoxError(
-                "--auto-update cannot be combined with --check, --force, --rollback, --stable, --devel, --vault or --tui."
+                "--auto-update cannot be combined with --check, --force, --rollback, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
             )
         if args.upgrade_rollback and (
             args.upgrade_force
             or args.update_channel is not None
             or args.upgrade_vault
+            or args.upgrade_without_vault
             or args.upgrade_tui
+            or args.upgrade_without_tui
+            or args.upgrade_studio
+            or args.upgrade_without_studio
         ):
             raise BoxError(
-                "--rollback cannot be combined with --force, --stable, --devel, --vault or --tui."
+                "--rollback cannot be combined with --force, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
             )
         if args.check and args.upgrade_force:
             raise BoxError("--check and --force cannot be combined.")
@@ -12321,6 +12390,10 @@ def _main_command(args, argv):
                 channel=args.update_channel,
                 with_vault=args.upgrade_vault,
                 with_tui=args.upgrade_tui,
+                **({"with_studio": True} if args.upgrade_studio else {}),
+                **({"without_vault": True} if args.upgrade_without_vault else {}),
+                **({"without_tui": True} if args.upgrade_without_tui else {}),
+                **({"without_studio": True} if args.upgrade_without_studio else {}),
                 **({"force": True} if args.upgrade_force else {}),
             )
         except UpdateError as exc:
@@ -13348,6 +13421,7 @@ def _locked_workspace_command(
         and not is_standalone(data)
         and args.command == "start"
         and data.get("ready") is True
+        and studio_installed()
         and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
     ):
         if __package__:

@@ -86,12 +86,100 @@ class UpgradeCliTests(unittest.TestCase):
                 "--stable",
                 "--devel",
                 "--vault",
+                "--without-vault",
                 "--tui",
+                "--without-tui",
+                "--studio",
+                "--without-studio",
             ):
                 with self.assertRaisesRegex(box.BoxError, "cannot be combined"):
                     box.main(["upgrade", "--auto-update", value, extra])
         self.packaged.assert_not_called()
         self.settings.assert_not_called()
+        self.upgrade.assert_not_called()
+
+    def test_studio_and_without_flags_route_and_enforce_mutual_exclusion(self):
+        for pair in (
+            ("--vault", "--without-vault"),
+            ("--tui", "--without-tui"),
+            ("--studio", "--without-studio"),
+        ):
+            with (
+                self.subTest(pair=pair),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                box.main(["upgrade", *pair])
+        self.assertEqual(
+            box.main(
+                [
+                    "upgrade",
+                    "--devel",
+                    "--without-studio",
+                    "--without-tui",
+                    "--vault",
+                ]
+            ),
+            0,
+        )
+        self.upgrade.assert_called_once_with(
+            box.APP,
+            check=False,
+            channel="devel",
+            with_vault=True,
+            with_tui=False,
+            without_tui=True,
+            without_studio=True,
+        )
+        self.upgrade.reset_mock()
+        self.assertEqual(box.main(["upgrade", "--studio", "--without-vault"]), 0)
+        self.upgrade.assert_called_once_with(
+            box.APP,
+            check=False,
+            channel=None,
+            with_vault=False,
+            with_tui=False,
+            with_studio=True,
+            without_vault=True,
+        )
+        self.upgrade.reset_mock()
+        for flag in (
+            "--studio",
+            "--without-studio",
+            "--without-tui",
+            "--without-vault",
+        ):
+            with self.subTest(flag=flag):
+                for args in (
+                    [],
+                    ["start"],
+                    ["stop"],
+                    ["reset"],
+                    ["status"],
+                    ["--version"],
+                    ["credentials"],
+                ):
+                    with self.assertRaisesRegex(box.BoxError, "only to upgrade"):
+                        box.main([*args, flag])
+                with self.assertRaisesRegex(
+                    box.BoxError, "Unsupported option for 'create'"
+                ):
+                    box.main(["create", flag])
+                for dedicated in ("web", "tui", "doctor", "backup", "restore"):
+                    with (
+                        contextlib.redirect_stderr(io.StringIO()),
+                        self.assertRaises(SystemExit),
+                    ):
+                        box.main([dedicated, flag])
+                with self.assertRaisesRegex(box.BoxError, "cannot be combined"):
+                    box.main(["upgrade", "--rollback", flag])
+        # Historical --w shorthand for --workspace remains unambiguous alongside --without-*.
+        self.assertEqual(
+            box.parser().parse_args(["status", "--w", "abc123"]).workspace, "abc123"
+        )
+        self.assertEqual(
+            box.parser().parse_args(["status", "--w=abc123"]).workspace, "abc123"
+        )
         self.upgrade.assert_not_called()
 
     def test_force_routes_only_explicit_verified_reinstall_requests(self):

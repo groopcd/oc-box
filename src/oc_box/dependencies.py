@@ -158,6 +158,10 @@ FEATURES = {
         "Optional encrypted credential vault",
         ("linux", "python", "cryptography"),
     ),
+    "studio": (
+        "Optional browser Studio (oc-box web)",
+        ("linux", "python", "studio"),
+    ),
     "github-upgrade": ("GitHub/source installation and upgrades", ("python", "git")),
     "bootstrap": (
         "One-line installer download",
@@ -277,6 +281,20 @@ def probe(key):
             )
         except (ImportError, ValueError, RuntimeError, VaultError):
             return False, "Install the vault extra in this oc-box installation"
+    if key == "studio":
+        if __package__:
+            from .installation import studio_installed
+        else:
+            from installation import studio_installed
+        present = studio_installed(Path(__file__).resolve().parent)
+        return (
+            present,
+            (
+                "Optional Studio web interface files available in this oc-box release"
+                if present
+                else "Install optional Studio support in this oc-box release"
+            ),
+        )
     if key == "ca-certificates":
         import ssl
 
@@ -380,6 +398,10 @@ def extra_guidance(keys):
                 "pipx: pipx inject oc-box 'cryptography>=44'",
                 "GitHub: oc-box upgrade --vault; source checkout: install.py --with-vault",
             ]
+        )
+    if "studio" in keys:
+        lines.append(
+            "GitHub: oc-box upgrade --studio; source checkout: install.py --with-studio"
         )
     if "memfd" in keys:
         lines.append(private_memory.error_message())

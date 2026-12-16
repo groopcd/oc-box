@@ -251,11 +251,148 @@ def rollback(root, *, check=False):
     return chosen
 
 
+OPTIONAL_FEATURES = ("vault", "tui", "studio")
+_MAX_FEATURES_BYTES = 65536
+_MAX_INSTALLER_BYTES = 1024 * 1024
+
+
+def _studio_present(root):
+    if __package__:
+        from .installation import studio_installed
+    else:
+        from installation import studio_installed
+    return studio_installed(root)
+
+
+def _feature_present(current_root, name):
+    if (current_root / (name + "-support.json")).is_file():
+        return True
+    if name == "studio":
+        return _studio_present(current_root)
+    return False
+
+
+def _read_saved_features(target):
+    path = target / "update-features.json"
+    fd = None
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+    except FileNotFoundError:
+        return {}, None
+    except OSError as exc:
+        raise UpdateError("Cannot read retained optional-feature preferences.") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FEATURES_BYTES:
+            raise ValueError()
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            raw = stream.read(_MAX_FEATURES_BYTES + 1)
+        if len(raw) > _MAX_FEATURES_BYTES:
+            raise ValueError()
+        saved = json.loads(raw.decode("utf-8"))
+        if not isinstance(saved, dict) or any(
+            type(v) is not bool for v in saved.values()
+        ):
+            raise ValueError()
+        return saved, (raw, stat.S_IMODE(info.st_mode))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise UpdateError("Cannot read retained optional-feature preferences.") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _save_feature_preferences(target, persisted):
+    path = target / "update-features.json"
+    if path.is_symlink() or path.is_dir():
+        raise UpdateError(
+            "The oc-box feature preference file is unsafe; preferences were not saved."
+        )
+    data = (json.dumps(persisted) + "\n").encode()
+    _, existing = _read_saved_features(target)
+    if existing is not None and existing == (data, 0o600):
+        return
+    try:
+        atomic_file(path, data, 0o600)
+    except OSError as exc:
+        raise UpdateError(
+            "Feature preferences could not be saved; inspect the installation."
+        ) from exc
+
+
+def _local_supports_removal(current_root, names):
+    if not (current_root / "oc_box.py").is_file():
+        return False
+    try:
+        opts = installer_options(current_root)
+    except UpdateError:
+        return False
+    return all("--no-" + name in opts for name in names)
+
+
+def _persisted_features(features, installed_root):
+    """Encode retained feature state using only boolean values for older launchers."""
+    persisted = {}
+    for name in ("vault", "tui"):
+        if features.get(name) is None:
+            persisted[name] = (installed_root / (name + "-support.json")).is_file()
+        else:
+            persisted[name] = bool(features[name])
+    if features.get("studio") is not None:
+        persisted["studio"] = bool(features["studio"])
+    elif _feature_present(installed_root, "studio"):
+        persisted["studio"] = True
+    for name in OPTIONAL_FEATURES:
+        if features.get(name) is False:
+            persisted[name + "_opt_out"] = True
+    return persisted
+
+
+def _validate_feature_requests(
+    *,
+    with_vault=False,
+    with_tui=False,
+    with_studio=False,
+    without_vault=False,
+    without_tui=False,
+    without_studio=False,
+):
+    for name, add, remove in (
+        ("vault", with_vault, without_vault),
+        ("tui", with_tui, without_tui),
+        ("studio", with_studio, without_studio),
+    ):
+        if add and remove:
+            raise UpdateError(f"--{name} and --without-{name} cannot be combined.")
+
+
 def upgrade(
-    root, *, check=False, channel=None, with_vault=False, with_tui=False, force=False
+    root,
+    *,
+    check=False,
+    channel=None,
+    with_vault=False,
+    with_tui=False,
+    with_studio=False,
+    without_vault=False,
+    without_tui=False,
+    without_studio=False,
+    force=False,
 ):
     if force and check:
         raise UpdateError("--check and --force cannot be combined.")
+    _validate_feature_requests(
+        with_vault=with_vault,
+        with_tui=with_tui,
+        with_studio=with_studio,
+        without_vault=without_vault,
+        without_tui=without_tui,
+        without_studio=without_studio,
+    )
     managed = package_managed(root)
     if managed and editable_source_root() == Path(root).resolve():
         raise UpdateError(package_upgrade_message(root))
@@ -274,6 +411,10 @@ def upgrade(
             channel=channel,
             with_vault=with_vault,
             with_tui=with_tui,
+            **({"with_studio": True} if with_studio else {}),
+            **({"without_vault": True} if without_vault else {}),
+            **({"without_tui": True} if without_tui else {}),
+            **({"without_studio": True} if without_studio else {}),
             **({"force": True} if force else {}),
         )
     if check:
@@ -283,6 +424,10 @@ def upgrade(
             channel=channel,
             with_vault=with_vault,
             with_tui=with_tui,
+            with_studio=with_studio,
+            without_vault=without_vault,
+            without_tui=without_tui,
+            without_studio=without_studio,
         )
     try:
         dependencies.require("github-upgrade")
@@ -322,6 +467,10 @@ def upgrade(
             channel=channel,
             with_vault=with_vault,
             with_tui=with_tui,
+            with_studio=with_studio,
+            without_vault=without_vault,
+            without_tui=without_tui,
+            without_studio=without_studio,
             **({"force": True} if force else {}),
         )
 
@@ -333,9 +482,21 @@ def _github_upgrade(
     channel=None,
     with_vault=False,
     with_tui=False,
+    with_studio=False,
+    without_vault=False,
+    without_tui=False,
+    without_studio=False,
     expected_active=None,
     force=False,
 ):
+    _validate_feature_requests(
+        with_vault=with_vault,
+        with_tui=with_tui,
+        with_studio=with_studio,
+        without_vault=without_vault,
+        without_tui=without_tui,
+        without_studio=without_studio,
+    )
     previous_channel = selected_channel()
     chosen = selected_channel(channel)
     # Validate settings before network or installation, including --check.
@@ -349,11 +510,33 @@ def _github_upgrade(
             raise install_ownership.OwnershipError("The source activation changed.")
         current = source_pin.build
     requested_features = {
-        name for name, enabled in (("vault", with_vault), ("tui", with_tui)) if enabled
+        name
+        for name, enabled in (
+            ("vault", with_vault),
+            ("tui", with_tui),
+            ("studio", with_studio),
+        )
+        if enabled
     }
+    requested_removals = {
+        name
+        for name, enabled in (
+            ("vault", without_vault),
+            ("tui", without_tui),
+            ("studio", without_studio),
+        )
+        if enabled
+    }
+    requested_changes = requested_features | requested_removals
     if requested_features:
         print(
             "Requested optional support: " + ", ".join(sorted(requested_features)),
+            flush=True,
+        )
+    if requested_removals:
+        print(
+            "Requested optional support removal: "
+            + ", ".join(sorted(requested_removals)),
             flush=True,
         )
     try:
@@ -411,24 +594,53 @@ def _github_upgrade(
         missing_features = {
             name
             for name in requested_features
-            if not (current_root / (name + "-support.json")).is_file()
+            if not _feature_present(current_root, name)
+        }
+        removing_features = {
+            name for name in requested_removals if _feature_present(current_root, name)
         }
         if same_commit:
             if current["version"].split("+", 1)[0] != desired:
                 raise UpdateError("Installed commit has a different release identity.")
-            if not missing_features and not force:
-                if requested and not check:
-                    remember_channel(chosen)
+            if (
+                not missing_features
+                and not removing_features
+                and not force
+                and (
+                    not requested_removals
+                    or _local_supports_removal(current_root, requested_removals)
+                )
+            ):
+                if not check:
+                    if requested_changes:
+                        features = optional_features(current_root)
+                        for name in requested_features:
+                            features[name] = True
+                        for name in requested_removals:
+                            features[name] = False
+                        _save_feature_preferences(
+                            Path.home() / ".local/share/oc-box",
+                            _persisted_features(features, current_root),
+                        )
+                    if requested:
+                        remember_channel(chosen)
                 print("oc-box is up to date.")
                 return None
+        if same_commit and force:
+            action = "Reinstalling verified release "
+        elif same_commit and (
+            (missing_features and removing_features)
+            or (requested_features and requested_removals)
+        ):
+            action = "Updating optional support on release "
+        elif same_commit and (removing_features or requested_removals):
+            action = "Removing optional support from release "
+        elif same_commit:
+            action = "Adding optional support to release "
+        else:
+            action = "GitHub has a different release at "
         print(
-            (
-                "Reinstalling verified release "
-                if same_commit and force
-                else "Adding optional support to release "
-                if same_commit
-                else "GitHub has a different release at "
-            )
+            action
             + commit[:12]
             + (" (check only)." if check else "; downloading full source history."),
             flush=True,
@@ -436,7 +648,7 @@ def _github_upgrade(
         # A feature-aware preview verifies the target installer's capabilities,
         # using only temporary source files; it never creates installation locks
         # or saves a channel/feature preference.
-        if check and not requested_features:
+        if check and not requested_changes:
             return None
         branch = {"stable": "master", "devel": "devel"}[chosen]
         source = work / "source"
@@ -497,7 +709,10 @@ def _github_upgrade(
         )
         verify_release_source(source, count, desired, chosen)
         features = optional_features(current_root)
-        features.update({name: True for name in requested_features})
+        for name in requested_features:
+            features[name] = True
+        for name in requested_removals:
+            features[name] = False
         supported = installer_options(source)
         if (
             expected_active is not None
@@ -506,8 +721,14 @@ def _github_upgrade(
             raise UpdateError(
                 "The target does not support a verified automatic handoff. Use an explicit upgrade."
             )
+        source_has_studio = _studio_present(source / "src/oc_box") or _studio_present(
+            source
+        )
         unavailable = {
-            name for name in requested_features if "--with-" + name not in supported
+            name
+            for name in requested_features
+            if "--with-" + name not in supported
+            and not (name == "studio" and source_has_studio)
         }
         if unavailable:
             raise UpdateError(
@@ -515,22 +736,46 @@ def _github_upgrade(
                 + ", ".join(sorted(unavailable))
                 + " support; existing installation retained. Choose a supporting channel."
             )
-        if features["vault"] and "--with-vault" not in supported:
+        unavailable_removals = {
+            name for name in requested_removals if "--no-" + name not in supported
+        }
+        if unavailable_removals:
+            raise UpdateError(
+                "The selected release does not support removing optional "
+                + ", ".join(sorted(unavailable_removals))
+                + " support; existing installation retained. Choose a supporting channel."
+            )
+        if features["vault"] is True and "--with-vault" not in supported:
             raise UpdateError(
                 "The target release cannot preserve optional vault support; "
                 "existing installation retained."
             )
-        extra = [
-            "--with-" + name
-            for name, enabled in features.items()
-            if enabled and "--with-" + name in supported
-        ]
-        if check:
-            print(
-                "Optional support available: "
-                + ", ".join(sorted(requested_features))
-                + " (check only)."
+        if features["studio"] is False and "--no-studio" not in supported:
+            raise UpdateError(
+                "The target release cannot preserve the optional studio opt-out; "
+                "existing installation retained. Pass --studio if you want to switch "
+                "to a release that includes Studio."
             )
+        extra = []
+        for name in OPTIONAL_FEATURES:
+            state = features[name]
+            if state is True and "--with-" + name in supported:
+                extra.append("--with-" + name)
+            elif state is False and "--no-" + name in supported:
+                extra.append("--no-" + name)
+        if check:
+            if requested_features:
+                print(
+                    "Optional support available: "
+                    + ", ".join(sorted(requested_features))
+                    + " (check only)."
+                )
+            if requested_removals:
+                print(
+                    "Optional support removal available: "
+                    + ", ".join(sorted(requested_removals))
+                    + " (check only)."
+                )
             return None
         # Version series/baselines belong to the downloaded release, not to
         # this older updater. Its installer embeds the exact source identity.
@@ -550,9 +795,17 @@ def _github_upgrade(
             if expected_active is not None
             else []
         )
+        internal = ["--skip-feature-save"] if "--skip-feature-save" in supported else []
         try:
             subprocess.run(
-                [sys.executable, "-B", str(source / "install.py"), *extra, *bound],
+                [
+                    sys.executable,
+                    "-B",
+                    str(source / "install.py"),
+                    *extra,
+                    *internal,
+                    *bound,
+                ],
                 cwd=work,
                 env=environment,
                 check=True,
@@ -588,23 +841,44 @@ def _github_upgrade(
                 installed_root / (option.removeprefix("--with-") + "-support.json")
             ).is_file()
             for option in extra
+            if option.startswith("--with-")
+        ) or (
+            "studio" in requested_features
+            and not _feature_present(installed_root, "studio")
         ):
             raise UpdateError(
                 "Installed release is missing optional support; inspect the installation "
                 "before retrying. Feature/channel preferences were not saved."
             )
-        try:
-            atomic_file(
-                target / "update-features.json",
-                (json.dumps(features) + "\n").encode(),
-                0o600,
+        removed_expected = {
+            option.removeprefix("--no-")
+            for option in extra
+            if option.startswith("--no-")
+        } | requested_removals
+        if any(_feature_present(installed_root, name) for name in removed_expected):
+            raise UpdateError(
+                "Installed release still contains removed optional support; inspect the "
+                "installation before retrying. Feature/channel preferences were not saved."
             )
+        persisted = _persisted_features(features, installed_root)
+        try:
+            _save_feature_preferences(target, persisted)
             remember_channel(chosen)
         except (OSError, UpdateError) as exc:
             raise UpdateError(
                 "Release installed, but the channel preference could not be saved; retry with the explicit channel selector."
             ) from exc
         print("Installed oc-box: " + actual["version"], flush=True)
+        if "vault" in requested_removals:
+            print(
+                "Note: optional vault runtime was removed from this release; any existing encrypted host vault file was kept untouched.",
+                flush=True,
+            )
+        if "studio" in requested_removals:
+            print(
+                "Note: optional Studio web interface was removed from this release; workspaces, history, and any local Studio CA were kept untouched (use 'oc-box web --ssl-remove-ca' to remove a persistent local CA).",
+                flush=True,
+            )
         return installed_root
 
 
@@ -628,15 +902,20 @@ def resolve_tag(remote, ref):
 
 def installer_options(source):
     installer = source / "src/oc_box/install.py"
-    if not installer.is_file():
+    if not installer.exists():
         installer = source / "install.py"
     try:
+        if installer.is_symlink() or not installer.is_file():
+            raise OSError()
+        raw = installer.read_bytes()
+        if len(raw) > _MAX_INSTALLER_BYTES:
+            raise OSError()
         return {
             node.value
-            for node in ast.walk(ast.parse(installer.read_text()))
+            for node in ast.walk(ast.parse(raw.decode("utf-8")))
             if isinstance(node, ast.Constant) and isinstance(node.value, str)
         }
-    except (OSError, SyntaxError) as exc:
+    except (OSError, SyntaxError, UnicodeDecodeError) as exc:
         raise UpdateError("Cannot validate downloaded installer capabilities.") from exc
 
 
@@ -688,20 +967,18 @@ def verify_release_source(source, count, desired, channel):
 
 
 def optional_features(current_root):
-    target = Path.home() / ".local/share/oc-box/update-features.json"
-    try:
-        saved = json.loads(target.read_text()) if target.exists() else {}
-        if not isinstance(saved, dict) or any(
-            type(v) is not bool for v in saved.values()
-        ):
-            raise ValueError()
-    except (OSError, ValueError) as exc:
-        raise UpdateError("Cannot read retained optional-feature preferences.") from exc
-    return {
-        feature: saved.get(feature, False)
-        or (current_root / (feature + "-support.json")).is_file()
-        for feature in ("vault", "tui")
-    }
+    saved, _ = _read_saved_features(Path.home() / ".local/share/oc-box")
+    result = {}
+    for feature in OPTIONAL_FEATURES:
+        if _feature_present(current_root, feature):
+            result[feature] = True
+        elif saved.get(feature) is True:
+            result[feature] = True
+        elif saved.get(feature + "_opt_out") is True and saved.get(feature) is False:
+            result[feature] = False
+        else:
+            result[feature] = None
+    return result
 
 
 def update_settings(enabled):

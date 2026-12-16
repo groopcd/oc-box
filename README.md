@@ -97,11 +97,13 @@ oc-box --version
 oc-box doctor
 ```
 
-Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web`, `vault`,
-and `tui` by default** on both GitHub (`install.sh` / `install.py`) and PyPI
-(`pipx install oc-box` / `uv tool install oc-box`). Dependencies stay private to
-the installation and load lazily on demand; pass `--no-vault` or `--no-tui` to
-`install.sh` / `install.py` if you want a minimal CLI install without them.
+Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web` (Studio),
+`vault`, and `tui` by default** on both GitHub (`install.sh` / `install.py`) and
+PyPI (`pipx install oc-box` / `uv tool install oc-box`). Dependencies stay
+private to the installation and load lazily on demand; pass `--no-vault`,
+`--no-tui`, or `--no-studio` to `install.sh` / `install.py` (or later use
+`oc-box upgrade --without-vault` / `--without-tui` / `--without-studio` on a
+GitHub installation) if you want a minimal CLI install without them.
 Installing does not initialize or unlock a vault, change credential policy,
 launch the dashboard, or start a workspace. The command downloads and runs the
 public installer; review it first if preferred.

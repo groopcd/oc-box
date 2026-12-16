@@ -630,11 +630,30 @@ def _operation_lock(prefix, check):
 
 
 def upgrade(
-    root, *, check=False, channel=None, with_vault=False, with_tui=False, force=False
+    root,
+    *,
+    check=False,
+    channel=None,
+    with_vault=False,
+    with_tui=False,
+    with_studio=False,
+    without_vault=False,
+    without_tui=False,
+    without_studio=False,
+    force=False,
 ):
     """Update only a positively verified package owner; never create a launcher."""
     if force and check:
         raise PackageUpdateError("--check and --force cannot be combined.")
+    for name, add, remove in (
+        ("vault", with_vault, without_vault),
+        ("tui", with_tui, without_tui),
+        ("studio", with_studio, without_studio),
+    ):
+        if add and remove:
+            raise PackageUpdateError(
+                f"--{name} and --without-{name} cannot be combined."
+            )
     if os.geteuid() == 0:
         raise PackageUpdateError(
             "Run oc-box upgrade as your regular user, without sudo."
@@ -642,6 +661,13 @@ def upgrade(
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise PackageUpdateError(
             "Run oc-box upgrade on the host, outside the workspace container."
+        )
+    if without_vault or without_tui or without_studio:
+        raise PackageUpdateError(
+            "Python-package installations include web Studio, vault, and TUI as core "
+            "dependencies and cannot remove individual optional features via "
+            "'oc-box upgrade'. Use a GitHub installation with --no-vault, --no-tui, "
+            "or --no-studio for a minimal CLI installation."
         )
     prefix = Path(sys.prefix).resolve()
     root = Path(root).resolve()
@@ -733,11 +759,18 @@ def upgrade(
             )
         current_order = channels.parse_version(before["version"])
         target_order = channels.parse_version(version)
+        if with_studio and target_order < (1, 9, 1483, 0):
+            _refuse("The target release does not include Studio (oc-box web).")
         print("Installed oc-box: " + before["version"], flush=True)
         print(
             f"PyPI {selected}: {version}" + (" (check only)." if check else "."),
             flush=True,
         )
+        if with_studio:
+            print(
+                "Studio (oc-box web) is included in Python-package releases.",
+                flush=True,
+            )
         if requested:
             print("Requested extras: " + ", ".join(sorted(requested)) + ".", flush=True)
             print(

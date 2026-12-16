@@ -103,7 +103,7 @@ _oc_box()
             --distro)
                 _oc_box_words 'tumbleweed leap ubuntu debian fedora arch alpine opensuse opensuse-tumbleweed opensuse-leap archlinux'; return 0 ;;
             --feature)
-                _oc_box_words 'launch launch-standalone private-output maintenance history backup backup-info restore vault github-upgrade bootstrap storage overlay manuals docs-build'; return 0 ;;
+                _oc_box_words 'launch launch-standalone private-output maintenance history backup backup-info restore vault studio github-upgrade bootstrap storage overlay manuals docs-build'; return 0 ;;
             --auto-update) _oc_box_words 'on off'; return 0 ;;
             --auto-pids-max|--auto-cpus-max|--auto-memory-max|--auto-swap-max)
                 [[ $command == reset ]] && _oc_box_words 'off'
@@ -152,7 +152,7 @@ _oc_box()
         purge) options="$help $selectors --delete-sessions --all -y --yes --discard-guarded --cleanup" ;;
         credentials) options="$help $selectors --credential-mode --env-secret --vault-secret --clear-credentials" ;;
         preferences) options="$help $selectors --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
-        upgrade) options="$help --check --force --rollback --stable --devel --vault --tui --auto-update" ;;
+        upgrade) options="$help --check --force --rollback --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update" ;;
         doctor) options="$help --json --table --feature" ;;
         backup) options="$help $selectors --output --portable --host --opencode-auth-export --recipient --min-passphrase-length" ;;
         backup-info) options="$help --identity --json --table" ;;
@@ -172,7 +172,7 @@ _oc_box()
             (( positional == 0 )) && options+=' activity-timeline inline-timestamps'
             (( positional == 1 )) && options+=' on off' ;;
         list|distros|runtime-check) options=$help ;;
-        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --stable --devel --vault --tui --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
+        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
     esac
     if (( ! ended )); then
         _oc_box_words "$options"

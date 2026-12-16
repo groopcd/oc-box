@@ -104,34 +104,44 @@ On a launcher release supporting upgrade extras, add dependencies through your
 existing installation owner, whether starting from stable or development:
 
 ```sh
-oc-box upgrade --tui --check  # Validate the saved channel; change nothing
-oc-box upgrade --tui          # Add dashboard dependencies
-oc-box upgrade --vault        # Add vault dependencies independently
-oc-box upgrade --vault --tui  # Add both
+oc-box upgrade --tui --check         # Validate the saved channel; change nothing
+oc-box upgrade --tui                 # Add dashboard dependencies
+oc-box upgrade --vault               # Add vault dependencies independently
+oc-box upgrade --studio              # Add Studio web interface files
+oc-box upgrade --without-studio      # Remove Studio web interface files (GitHub install)
+oc-box upgrade --without-tui         # Remove dashboard dependencies (GitHub install)
+oc-box upgrade --without-vault       # Remove vault dependencies (GitHub install)
+oc-box upgrade --vault --tui --studio
 ```
 
-`--vault` and `--tui` are independent, additive optional dependency requests,
-not workspace credential settings. `upgrade` accepts these canonical names only;
-the bootstrap keeps its separate `--with-vault`/`--with-tui` options. Without
-either flag, channel selection alone does not enable a new extra. Use
-`oc-box upgrade --vault` or `oc-box upgrade --tui` to add support on the saved
-channel. Use a published target that includes the requested feature.
+`--vault`, `--tui`, and `--studio` independently request optional features, and
+`--without-vault`, `--without-tui`, and `--without-studio` remove them on GitHub
+installations — they are not workspace credential settings. `upgrade` accepts
+these canonical names only; the bootstrap keeps its separate `--with-vault`/
+`--no-vault`, `--with-tui`/`--no-tui`, and `--with-studio`/`--no-studio`
+options. Without a feature flag, channel selection alone preserves saved
+preferences and opt-outs. Use a published target that supports the requested
+feature change.
 
-The selected release can gain extras even when it is already installed.
-Repeating a satisfied request is a no-op. Omitted extras are not removed;
-inherited requests are installed where supported, and the dashboard preference
-survives a switch to an older target without the dashboard. Explicitly
-requesting an unavailable extra refuses instead of silently ignoring it.
-`--check` validates requested support but changes neither installation nor saved
-channel/extra preferences.
+The selected release can add or remove optional features on GitHub installs even
+when it is already installed. Repeating a satisfied request is a no-op. Omitted
+flags keep prior choices; inherited requests are installed where supported,
+explicit opt-outs are preserved across upgrades, and a TUI preference survives a
+switch to an older target without the dashboard. Explicitly requesting an
+unavailable add or removal refuses instead of silently ignoring it. `--check`
+validates requested support but changes neither installation nor saved
+channel/feature preferences.
 
-GitHub installations stage dependencies in a private immutable release, not
-system or user-site Python. Verified uv tool and pipx installations delegate
-extra requests to their owning manager. Plain pip cannot prove prior requested
-extras; ambiguous installations refuse with manual guidance rather than
-guessing. Do not create a second installation to supply missing dependencies.
-None of these flags changes credential policy, initializes/unlocks a vault,
-launches the dashboard, starts a workspace, resets it or deletes history.
+GitHub installations stage optional dependencies and Studio files in private
+immutable releases, not system or user-site Python. Verified uv tool and pipx
+installations delegate additive extra requests to their owning manager and
+refuse `--without-*` because PyPI wheels bundle `web`, `vault`, and `tui` as
+core dependencies. Plain pip cannot prove prior requested extras; ambiguous
+installations refuse with manual guidance rather than guessing. Do not create a
+second installation to supply missing dependencies. None of these flags changes
+credential policy, deletes vault files or local Studio CAs, initializes/unlocks
+a vault, launches the dashboard or Studio, starts a workspace, resets it or
+deletes history.
 
 If `oc-box tui` reports “Optional TUI dependencies are missing”, use
 `oc-box upgrade --tui` on a supporting launcher/channel; curl is not needed.
@@ -152,8 +162,9 @@ oc-box upgrade --auto-update off
 
 They follow the saved GitHub channel and run only before normal installed
 launches, never during an active session. Use separate commands:
-`--auto-update on|off` cannot be combined with a selector, `--check`, `--vault`
-or `--tui`.
+`--auto-update on|off` cannot be combined with a selector, `--check`, `--force`,
+`--rollback`, `--vault`, `--without-vault`, `--tui`, `--without-tui`, `--studio`
+or `--without-studio`.
 Network failure leaves the installed version available for the normal launch.
 
 Package automatic updating remains disabled. Package `--auto-update on`

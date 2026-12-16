@@ -237,10 +237,15 @@ fi
                 )
 
     def test_channel_options_are_local_to_upgrade_not_tui_or_workspace_actions(self):
-        self.assertEqual(self.complete("upgrade", "--st"), ["--stable"])
+        self.assertEqual(self.complete("upgrade", "--sta"), ["--stable"])
+        self.assertEqual(self.complete("upgrade", "--stu"), ["--studio"])
         self.assertEqual(self.complete("upgrade", "--de"), ["--devel"])
         self.assertEqual(self.complete("upgrade", "--va"), ["--vault"])
         self.assertEqual(self.complete("upgrade", "--tu"), ["--tui"])
+        self.assertEqual(
+            sorted(self.complete("upgrade", "--without-")),
+            ["--without-studio", "--without-tui", "--without-vault"],
+        )
         for command in (
             "start",
             "stop",
@@ -269,7 +274,11 @@ fi
                 self.assertNotIn("--stable", options)
                 self.assertNotIn("--devel", options)
                 self.assertNotIn("--vault", options)
+                self.assertNotIn("--without-vault", options)
                 self.assertNotIn("--tui", options)
+                self.assertNotIn("--without-tui", options)
+                self.assertNotIn("--studio", options)
+                self.assertNotIn("--without-studio", options)
 
     def test_no_vault_is_offered_only_for_owning_launch_commands(self):
         self.assertEqual(self.complete("--no-v"), ["--no-vault"])

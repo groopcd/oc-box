@@ -36,6 +36,7 @@ _ENTRY = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _DIR = _READ | os.O_DIRECTORY
 _EXTRAS = ("vault", "tui")
+_STUDIO_SUPPORT = "studio-support.json"
 
 
 class OwnershipError(ValueError):
@@ -485,13 +486,14 @@ def _inventory_bytes(
     )
 
 
-def _release_layout():
+def _release_layout(*, with_studio=True):
     if __package__:
         from . import installation
     else:
         import installation
 
-    aliases = (*installation.PROGRAM_FILES, "build-info.json", "docs", "completions")
+    program_files = installation.release_program_files(with_studio=with_studio)
+    aliases = (*program_files, "build-info.json", "docs", "completions")
     fixed_dirs = {
         "docs": set(installation.MANUAL_FILES),
         "completions": {Path(installation.COMPLETION_FILE).name},
@@ -500,9 +502,12 @@ def _release_layout():
 
 
 def _walk_release(release, pinned, mount, add, *, has_inventory):
-    aliases, fixed_dirs = _release_layout()
     names = _names(pinned)
+    has_studio = _STUDIO_SUPPORT in names
+    aliases, fixed_dirs = _release_layout(with_studio=has_studio)
     top = {*aliases, USE_LOCK}
+    if has_studio:
+        top.add(_STUDIO_SUPPORT)
     for feature in _EXTRAS:
         support = f"{feature}-support.json"
         if support in names:
@@ -596,7 +601,6 @@ def _snapshot(
         or not (release.name.isprintable())
     ):
         raise OwnershipError("This is not the active, installed oc-box release.")
-    aliases, _ = _release_layout()
     artifacts = []
     with ExitStack() as stack:
         owner = stack.enter_context(_home(home))
@@ -722,6 +726,8 @@ def _snapshot(
         path = install / "current"
         add(root, path, _link(root, path.name, mount, current), current, output=True)
         if not activation:
+            has_studio = _STUDIO_SUPPORT in _names(pinned)
+            aliases, _ = _release_layout(with_studio=has_studio)
             for name in aliases:
                 target = f"current/{name}"
                 add(

@@ -117,9 +117,10 @@ Every agent working in this repository must always follow these rules:
 ### Cross-cutting guardrails
 
 - **Stdlib-only lazy CLI:** Keep ordinary CLI imports stdlib-only and load
-  `cryptography`, `textual`, and `pyte` lazily on demand (`web`, `vault`, and
-  `tui` are installed by default from `2.0` / `2.1` onward, with `--no-vault` /
-  `--no-tui` opt-outs for GitHub/source installs).
+  `cryptography`, `textual`, and `pyte` lazily on demand (`web` / Studio,
+  `vault`, and `tui` are installed by default from `2.0` / `2.1` onward, with
+  `--no-vault` / `--no-tui` / `--no-studio` opt-outs and `oc-box upgrade
+  --without-*` removal for GitHub/source installs).
 - **Secret and log hygiene:** Never put vault values, passphrases, auth tokens,
   raw errors, argv, env, stdout/stderr, prompts, transcripts, or clipboard data
   into argv, logs, project files, registry metadata, plaintext temp files, or

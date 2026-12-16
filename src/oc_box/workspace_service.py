@@ -3836,11 +3836,7 @@ class Gateway:
         """A selected native row, never the default chooser/entry route."""
         if not self.box.valid_session_id(ident):
             raise self.box.BoxError("Invalid native web session ID.")
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        return web_sessions.native_session_route(self.url, ident)
+        return native_session_route(self.url, ident)
 
     def __exit__(self, *_):
         self.closed.set()
@@ -3856,6 +3852,34 @@ class Gateway:
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=3)
+
+
+def native_session_route(url, ident):
+    """Build the native OpenCode /server/:serverKey/session/:id route."""
+    encoded = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    return "/server/" + encoded + "/session/" + ident
+
+
+def explicit_session(box, data, connection, ident, *, timeout=None):
+    """Explicit selection only; existing identity in this private DB, not history guessing."""
+    if not box.valid_session_id(ident):
+        raise box.BoxError("Invalid explicit web session ID.")
+    if __package__:
+        from . import opencode_v2_io
+    else:
+        import opencode_v2_io
+    found = box.workspace_service.web_session_catalog(
+        box,
+        data,
+        connection,
+        [ident],
+        **({"timeout": timeout} if timeout is not None else {}),
+    )
+    if len(found) != 1 or opencode_v2_io.web_session_info(found[0])["id"] != ident:
+        raise box.BoxError(
+            "Explicit web session is unavailable in this private service."
+        )
+    return found[0]
 
 
 @contextlib.contextmanager
@@ -3878,11 +3902,7 @@ def open_web_session(box, data, connection, args):
     options = {"selection_snapshot_reader": ui_state.read_snapshot}
     override = getattr(args, "web_session", None)
     if override is not None:
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        web_sessions.explicit_session(box, data, connection, override)
+        explicit_session(box, data, connection, override)
         connection = {**connection, "web_session_override": override}
     with Gateway(box, data, connection, args.port, **options) as gateway:
         pair = api(box, data, connection, "POST", "/api/pair")
