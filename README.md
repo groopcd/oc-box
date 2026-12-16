@@ -58,6 +58,10 @@ sidebar status, captured with synthetic `orbit-web` data.
   alongside OpenCode. See the [2.x capability reference](docs/opencode-2.md) for
   version-specific limits.
 - **Your choice of Linux.** Tumbleweed, Leap, Ubuntu, Debian, Fedora, Arch or Alpine.
+- **Works out of the box on Windows WSL2.** Runs natively on the same Linux
+  codepath with `systemd=true` and rootless Podman — no separate Windows build
+  or module required, with `oc-box web` Studio reachable from Windows browsers
+  over `127.0.0.1`. See the [WSL2 setup guide](docs/installation.md#windows-subsystem-for-linux-wsl2).
 - **Continuity without starting over.** Resume conversations, import host history
   and rebuild the container OS while keeping the project and private home.
 - **Explicit resource and hardware choices.** Set CPU/RAM/process ceilings and
@@ -74,8 +78,8 @@ before using oc-box with sensitive projects.
 
 ## Quick start
 
-Run these commands on the **Linux host as your regular user**, not inside
-oc-box and not with sudo.
+Run these commands on your **Linux host (or WSL2 Linux distro) as your regular
+user**, not inside oc-box and not with sudo.
 
 ### 1. Install
 

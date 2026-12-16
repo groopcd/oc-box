@@ -486,10 +486,25 @@ oc-box addon inline-timestamps on   # Shows dates/times below matched transcript
           plus clean package-manager delegation for <code>pipx</code> and <code>uv tool</code>.
         </p>
       </article>
+      <article class="oc-card oc-card-wide" id="wsl2">
+        <div class="oc-card-wide-body">
+          <p class="oc-card-kicker">Windows Subsystem for Linux</p>
+          <h3>Works Out of the Box on WSL2</h3>
+          <p>
+            Runs natively inside WSL2 on the exact same Linux codepath — no separate Windows build or module needed.
+            Enable <code>systemd=true</code> with a modern <code>passt</code> distro (Ubuntu 26.04+, Debian 13+,
+            Fedora, or Tumbleweed), keep private state and vaults on WSL2 Linux ext4, and open <code>oc-box web</code>{" "}
+            Studio directly from Windows browsers over <code>127.0.0.1</code> loopback forwarding.
+          </p>
+        </div>
+        <a class="oc-shot-link oc-card-wide-link" href={`${base}/docs/installation/#windows-subsystem-for-linux-wsl2`}>
+          WSL2 Setup Guide →
+        </a>
+      </article>
     </div>
 
-    <div class="oc-distros" aria-label="Supported Linux distributions">
-      {["openSUSE Tumbleweed", "openSUSE Leap", "Ubuntu", "Debian", "Fedora", "Arch Linux", "Alpine"].map((d) => (
+    <div class="oc-distros" aria-label="Supported Linux distributions and WSL2">
+      {["openSUSE Tumbleweed", "openSUSE Leap", "Ubuntu", "Debian", "Fedora", "Arch Linux", "Alpine", "Windows WSL2"].map((d) => (
         <span class="oc-distro-pill">{d}</span>
       ))}
     </div>

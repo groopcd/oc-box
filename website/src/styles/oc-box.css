@@ -527,6 +527,34 @@ body:has(.oc-landing) .content-panel {
   color: var(--oc-muted);
 }
 
+.oc-card-wide {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  border-color: rgba(56, 189, 248, 0.35);
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.09), var(--oc-panel) 55%);
+}
+
+.oc-card-wide-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.oc-card-wide-link {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .oc-card-wide {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.85rem;
+  }
+}
+
 /* Distro strip */
 .oc-distros {
   display: flex;
