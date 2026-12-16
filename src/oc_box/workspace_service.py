@@ -3966,8 +3966,10 @@ def web_session(box, data, connection, args):
 
 def preflight_port(port):
     """Fail before an owning web launch prompts/unlocks or changes resources."""
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ValueError("Port must be an integer between 0 and 65535.")
     with socket.socket() as probe:
-        probe.bind(("127.0.0.1", port))
+        probe.bind(("127.0.0.1", port & 0xFFFF))
 
 
 def web_parser():

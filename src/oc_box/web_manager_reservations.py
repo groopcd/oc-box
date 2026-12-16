@@ -180,12 +180,14 @@ class DualReservations:
                 else _ROLES
             )
             for role in roles:
-                strict_port = manager_port if role is Role.MANAGER else 0
+                strict_port = (manager_port & 0xFFFF) if role is Role.MANAGER else 0
                 hint_port = (
                     0
                     if strict_port
                     else (
-                        manager_port_hint if role is Role.MANAGER else native_port_hint
+                        (manager_port_hint & 0xFFFF)
+                        if role is Role.MANAGER
+                        else (native_port_hint & 0xFFFF)
                     )
                 )
                 if (
