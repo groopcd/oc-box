@@ -29,7 +29,7 @@ jobs:
           - distro: fedora
             image: registry.fedoraproject.org/fedora:latest
           - distro: arch
-            image: docker.io/library/archlinux:base
+            image: quay.io/archlinux/archlinux:base
           - distro: alpine
             image: docker.io/library/alpine:latest
     steps:
