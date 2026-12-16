@@ -1,0 +1,131 @@
+name: WSL2 acceptance checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Acceptance scope (quick = bootstrap/install/doctor/smoke, full = include heavy Podman suites)
+        type: choice
+        default: quick
+        options:
+          - quick
+          - full
+  # Temporary branch-scoped trigger while iterating Phases 1-4 before merging to
+  # default branch (master). Removed in Phase 4 so final workflow is strictly opt-in.
+  push:
+    branches:
+      - feature/wsl2-acceptance
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wsl2-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wsl2-bootstrap:
+    name: WSL2 Ubuntu 24.04 rootless Podman (${{ inputs.profile || 'quick' }})
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Import SHA-256-verified Ubuntu 24.04.5 rootfs into WSL2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'oc-box-wsl2'
+          $distroDir = Join-Path $work 'distro'
+          $reportDir = Join-Path $work 'reports'
+          New-Item -ItemType Directory -Path $distroDir, $reportDir -Force | Out-Null
+
+          "WSL_WORK_DIR=$work" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WSL_REPORT_DIR=$reportDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WSL_DISTRO=OcBoxWsl2" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          wsl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "wsl --version failed with exit code $LASTEXITCODE" }
+
+          $tarball = Join-Path $work 'ubuntu-base-24.04.5-base-amd64.tar.gz'
+          $url = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz'
+          $expectedSha = 'e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86'
+
+          Invoke-WebRequest -Uri $url -OutFile $tarball
+          $actualSha = (Get-FileHash -Path $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Ubuntu rootfs SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+
+          wsl.exe --import OcBoxWsl2 $distroDir $tarball --version 2
+          if ($LASTEXITCODE -ne 0) { throw "wsl --import failed with exit code $LASTEXITCODE" }
+
+          # Stage an LF-normalized copy of the bootstrap script for root provisioning.
+          $rawScript = Get-Content -Path 'tools/wsl2_ci_bootstrap.sh' -Raw
+          $lfScript = $rawScript -replace "`r`n", "`n"
+          $stagedScript = Join-Path $work 'wsl2_ci_bootstrap.sh'
+          [System.IO.File]::WriteAllText($stagedScript, $lfScript, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Provision systemd, rootless Podman stack, and unprivileged user
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stagedWin = Join-Path $env:WSL_WORK_DIR 'wsl2_ci_bootstrap.sh'
+          $stagedWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($stagedWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath failed with exit code $LASTEXITCODE" }
+
+          wsl.exe -d $env:WSL_DISTRO -u root -- install -m 0755 $stagedWsl /usr/local/bin/wsl2_ci_bootstrap.sh
+          if ($LASTEXITCODE -ne 0) { throw "install bootstrap script failed" }
+
+          wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh provision-root
+          if ($LASTEXITCODE -ne 0) { throw "provision-root failed with exit code $LASTEXITCODE" }
+
+          # Terminate the distro so the next start boots with systemd as PID 1.
+          wsl.exe --terminate $env:WSL_DISTRO
+          if ($LASTEXITCODE -ne 0) { throw "wsl --terminate failed with exit code $LASTEXITCODE" }
+
+      - name: Boot with systemd PID 1 and enable user linger
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl.exe -d $env:WSL_DISTRO -u root -- /usr/local/bin/wsl2_ci_bootstrap.sh enable-linger
+          if ($LASTEXITCODE -ne 0) { throw "enable-linger failed with exit code $LASTEXITCODE" }
+
+      - name: Probe rootless Podman and delegated cgroups as unprivileged user
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl.exe -d $env:WSL_DISTRO -u tester -- /usr/local/bin/wsl2_ci_bootstrap.sh probe-podman /tmp/wsl2-phase1-report.json
+          if ($LASTEXITCODE -ne 0) { throw "probe-podman failed with exit code $LASTEXITCODE" }
+
+          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase1-report.json'
+          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for report failed" }
+
+          wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase1-report.json $reportWsl
+          if ($LASTEXITCODE -ne 0) { throw "copying phase1 report failed" }
+
+          "### WSL2 Phase 1 Bootstrap Probe" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Teardown dedicated WSL2 distro
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:WSL_DISTRO) {
+            wsl.exe --terminate $env:WSL_DISTRO 2>$null
+            wsl.exe --unregister $env:WSL_DISTRO 2>$null
+          }
+
+      - name: Upload sanitized Phase 1 probe report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wsl2-acceptance-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WSL_REPORT_DIR }}
+          if-no-files-found: ignore
+          retention-days: 7
