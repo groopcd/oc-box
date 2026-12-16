@@ -2083,6 +2083,223 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                     finally:
                         sync._close_worker()
 
+    def test_large_existing_workspace_syncs_while_per_run_growth_and_total_ceilings_hold(
+        self,
+    ):
+        self.assertEqual(lhs.MAX_WORKSPACE_HISTORY_FILES, 20000)
+        self.assertEqual(lhs.MAX_WORKSPACE_HISTORY_BYTES, 16 * 1024 * 1024 * 1024)
+        self.assertEqual(lhs.MAX_BG_RUN_ADDED_FILES, 2000)
+        self.assertEqual(lhs.MAX_BG_RUN_ADDED_BYTES, 512 * 1024 * 1024)
+
+        history_dir = self.ws_dir / "history"
+        history_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Pre-seed a sparse 2 GiB existing archive (> old 512 MiB cap, < 16 GiB ceiling)
+        # using zero real disk blocks to model a multi-GiB real workspace.
+        legacy_big = history_dir / "ses_legacy_2gib.json"
+        with open(legacy_big, "wb") as handle:
+            os.truncate(handle.fileno(), 2 * 1024 * 1024 * 1024)
+
+        self.srv.add_session("ses_small_a", updated=100, title="small turn a")
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=4)
+            try:
+                sync._cycle()
+                self.assertEqual(sync.metrics()["synced_count"], 1)
+                self.assertEqual(sync.metrics()["errors"], 0)
+                self.assertTrue(sync.metrics()["write_clean"])
+                self.assertEqual(sync.last_status()["state"], "synced")
+            finally:
+                sync._close_worker()
+
+        # Per-run new-file cap still blocks runaway creation while permitting updates
+        # to existing archives (delta_files == 0).
+        self.srv.add_session("ses_run_one", updated=200, title="run one")
+        self.srv.add_session("ses_run_two", updated=210, title="run two")
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync_files = self._make_sync(
+                cooldown_polls=1,
+                max_sessions_per_cycle=4,
+                max_run_added_files=1,
+            )
+            try:
+                sync_files._cycle()
+                self.assertEqual(sync_files.metrics()["synced_count"], 1)
+                self.assertGreaterEqual(sync_files.metrics()["errors"], 1)
+                self.assertTrue(sync_files.metrics()["write_clean"])
+                self.assertEqual(sync_files.last_status()["state"], "error")
+                # Updating the already-existing archive does not add a new file.
+                self.srv.add_session("ses_small_a", updated=220, title="small turn a2")
+                sync_files._cycle()
+                self.assertEqual(sync_files.metrics()["synced_count"], 2)
+            finally:
+                sync_files._close_worker()
+
+        # Per-run net byte growth cap blocks runaway byte accumulation even well under
+        # the 16 GiB total workspace ceiling.
+        with self.srv.lock:
+            self.srv.sessions.pop("ses_run_one", None)
+            self.srv.sessions.pop("ses_run_two", None)
+        self.srv.add_session("ses_growth_1", updated=300, title="x" * 2048)
+        self.srv.add_session("ses_growth_2", updated=310, title="y" * 4096)
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync_bytes = self._make_sync(
+                cooldown_polls=1,
+                max_sessions_per_cycle=4,
+                max_run_added_bytes=3500,
+            )
+            try:
+                sync_bytes._cycle()
+                # ses_growth_2 (~4.4 KiB) exceeds 3500 net bytes and is refused while
+                # ses_growth_1 (~2.4 KiB) succeeds cleanly without losing write_clean.
+                self.assertEqual(sync_bytes.metrics()["synced_count"], 1)
+                self.assertGreaterEqual(sync_bytes.metrics()["errors"], 1)
+                self.assertTrue(sync_bytes.metrics()["write_clean"])
+                self.assertEqual(sync_bytes.last_status()["state"], "error")
+                st_after = box.session_state(self.ws_path)
+                self.assertIn("ses_growth_1", st_after.get("synced", {}))
+                self.assertNotIn("ses_growth_2", st_after.get("synced", {}))
+            finally:
+                sync_bytes._close_worker()
+
+        # Zero per-run caps block new files/growth while permitting non-growing updates,
+        # and shrinking an existing archive never refunds _bg_added_bytes.
+        sync_zero = self._make_sync(
+            cooldown_polls=1,
+            max_run_added_files=0,
+            max_run_added_bytes=0,
+        )
+        self.assertFalse(
+            sync_zero._within_history_quota(
+                history_dir, history_dir / "ses_brand_new.json", 100
+            )
+        )
+        existing_file = next(
+            p for p in history_dir.iterdir() if p.name != legacy_big.name
+        )
+        existing_size = existing_file.stat().st_size
+        self.assertTrue(
+            sync_zero._within_history_quota(history_dir, existing_file, existing_size)
+        )
+        self.assertFalse(
+            sync_zero._within_history_quota(
+                history_dir, existing_file, existing_size + 1
+            )
+        )
+        self.assertTrue(
+            sync_zero._within_history_quota(
+                history_dir, existing_file, max(0, existing_size - 10)
+            )
+        )
+        self.assertEqual(sync_zero._last_quota_delta, (0, 0))
+
+    def test_cold_start_db_hash_seeding_accepts_settled_interrupted_entry_and_rejects_tamper(
+        self,
+    ):
+        self.srv.add_session("ses_intr_ok", title="Settled Interrupted", updated=600)
+        self.srv.add_session("ses_intr_bad", title="Tampered Interrupted", updated=601)
+        schema_sha = "c" * 64
+        db_hashes = {}
+        synced = {}
+        host_sessions = {}
+        live_hashes = {}
+        for sid, digest_char, interrupted_flag, tamper_ctx in (
+            ("ses_intr_ok", "1", True, False),
+            ("ses_intr_bad", "2", True, True),
+        ):
+            raw = {
+                "info": self.srv.sessions[sid]["info"],
+                "messages": self.srv.sessions[sid]["messages"],
+            }
+            archived = box.archive_session(raw, self.data, copy_payload=True)
+            aid = archived["info"]["id"]
+            target = self.ws_dir / "history" / (aid + ".json")
+            checkpoint = box._write_history_archive(target, archived, None)
+            inv_sha = box._inventory_item_sha256(self.srv.sessions[sid]["info"])
+            row_sha = digest_char * 64
+            live_hashes[sid] = row_sha
+            synced[sid] = checkpoint
+            host_sessions[sid] = aid
+            entry = box._db_hash_entry(
+                self.data,
+                sid,
+                aid,
+                checkpoint,
+                row_sha,
+                schema_sha,
+                inv_sha,
+                target,
+                interrupted=interrupted_flag,
+            )
+            if tamper_ctx:
+                entry.pop(
+                    "interrupted", None
+                )  # Mismatches ctx(omitted=1) vs omitted=0!
+            db_hashes[sid] = entry
+
+        box.atomic_json(
+            box.session_file(self.ws_path),
+            {
+                "sessions": ["ses_intr_ok", "ses_intr_bad"],
+                "synced": synced,
+                "host_sessions": host_sessions,
+                "db_hashes": db_hashes,
+            },
+        )
+
+        def factory(abort_event):
+            w = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project_dir),
+                local=True,
+                worker_timeout=None,
+                abort_event=abort_event,
+                version="2.5.1",
+            )
+            w.db_session_hashes = lambda timeout=30.0, **kw: {
+                "ok": True,
+                "available": True,
+                "schema_sha256": schema_sha,
+                "hashes": dict(live_hashes),
+                "ineligible": [],
+            }
+            return w
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(
+                cooldown_polls=1,
+                max_sessions_per_cycle=4,
+                worker_factory=factory,
+            )
+            try:
+                self.srv.request_log.clear()
+                sync._cycle()
+                self.assertIn("ses_intr_ok", sync._clean_watermarks)
+                exports = [p for p in self.srv.request_log if p.endswith("/export")]
+                # Valid settled interrupted entry bypassed cold-start HTTP export,
+                # while tampered entry failed closed and required HTTP export.
+                self.assertNotIn(
+                    "/api/experimental/session/ses_intr_ok/export", exports
+                )
+                self.assertIn("/api/experimental/session/ses_intr_bad/export", exports)
+            finally:
+                sync._close_worker()
+
 
 class ProbeActivityWorkerTests(unittest.TestCase):
     def setUp(self):

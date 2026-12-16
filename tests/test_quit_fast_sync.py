@@ -2180,7 +2180,9 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         self.assertNotIn("ses_t_001", st_after_unavail["db_hashes"])
         self.assertIn("ses_t_002", st_after_unavail["db_hashes"])
 
-    def test_omitted_interrupted_session_never_seeded_into_db_hashes(self):
+    def test_settled_omitted_interrupted_session_cached_in_db_hashes_with_integrity_and_warning(
+        self,
+    ):
         _insert_session(self.conn, "ses_clean", str(self.project), title="Clean")
         _insert_session(self.conn, "ses_omit", str(self.project), title="Interrupted")
         self.srv.interrupted_sids.add("ses_omit")
@@ -2190,16 +2192,112 @@ class QuitFastSyncEndToEndTests(unittest.TestCase):
         self.assertEqual(c1["interrupted"], 1)
         st = box.session_state(self.ws_path)
         self.assertIn("ses_clean", st["db_hashes"])
-        self.assertNotIn("ses_omit", st["db_hashes"])
+        self.assertNotIn("interrupted", st["db_hashes"]["ses_clean"])
+        self.assertIn("ses_omit", st["db_hashes"])
+        self.assertIs(st["db_hashes"]["ses_omit"].get("interrupted"), True)
+        self.assertIn("db_snapshot_stamp", st)
+        self.assertNotIn("ses_omit", st["db_snapshot_stamp"]["ineligible"])
 
-        # Warm Quit: ses_clean skips (0 HTTP), ses_omit ALWAYS runs checked HTTP export!
+        # Warm Quit: BOTH ses_clean and settled ses_omit hit db_hashes (0 HTTP exports),
+        # while STILL preserving counts["interrupted"] == 1!
         self.srv.clear_requests()
         c2 = self._run_quit_pass()
-        self.assertEqual(c2["exported"], 1)
+        self.assertEqual(c2["exported"], 0)
         self.assertEqual(c2["unchanged"], 2)
         self.assertEqual(c2["interrupted"], 1)
+        self.assertEqual(self.srv.export_requests(), [])
+
+        # Tampering with the interrupted flag (dropping it or setting False/1) MUST
+        # fail closed on ctx/schema validation and fall back to checked HTTP export.
+        for tamper_label, mutate in (
+            ("drop-interrupted", lambda e: e.pop("interrupted", None)),
+            ("set-false", lambda e: e.__setitem__("interrupted", False)),
+            ("set-int-1", lambda e: e.__setitem__("interrupted", 1)),
+        ):
+            with self.subTest(tamper=tamper_label):
+                st_bad = box.session_state(self.ws_path)
+                mutate(st_bad["db_hashes"]["ses_omit"])
+                box.atomic_json(box.session_file(self.ws_path), st_bad)
+                self.srv.clear_requests()
+                c_tamper = self._run_quit_pass()
+                self.assertEqual(c_tamper["exported"], 1)
+                self.assertEqual(c_tamper["unchanged"], 2)
+                self.assertEqual(c_tamper["interrupted"], 1)
+                self.assertTrue(
+                    all("ses_omit" in p for p in self.srv.export_requests())
+                )
+                self.assertIs(
+                    box.session_state(self.ws_path)["db_hashes"]["ses_omit"].get(
+                        "interrupted"
+                    ),
+                    True,
+                )
+
+        # Forging interrupted=True on a clean session also fails closed on ctx.
+        st_forge = box.session_state(self.ws_path)
+        st_forge["db_hashes"]["ses_clean"]["interrupted"] = True
+        box.atomic_json(box.session_file(self.ws_path), st_forge)
+        self.srv.clear_requests()
+        c_forge = self._run_quit_pass()
+        self.assertEqual(c_forge["exported"], 1)
+        self.assertEqual(c_forge["interrupted"], 1)
+        self.assertTrue(all("ses_clean" in p for p in self.srv.export_requests()))
+        self.assertNotIn(
+            "interrupted", box.session_state(self.ws_path)["db_hashes"]["ses_clean"]
+        )
+
+        # Guarded purge still excludes settled interrupted sessions from db_hashes.
+        archives = self.ws_dir / "history"
+        st_now = box.session_state(self.ws_path)
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as worker:
+            snap = worker.db_session_hashes()
+            inv = worker.sessions()
+        inv_map = {item["id"]: box._inventory_item_sha256(item) for item in inv}
+        live = {**self.srv.endpoint, "workspace": self.data["id"]}
+        t_live = workspace_service.CONNECTION.set(live)
+        t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+        t_worker = box._LIVE_EXPORT_WORKER.set(object())
+        t_purge = box._GUARDED_PURGE_HISTORY.set(object())
+        try:
+            self.assertFalse(
+                box._eligible_db_hash(
+                    self.data,
+                    st_now,
+                    "ses_omit",
+                    archives,
+                    db_snapshot=snap,
+                    inventory_by_sid=inv_map,
+                )
+            )
+        finally:
+            box._GUARDED_PURGE_HISTORY.reset(t_purge)
+            box._LIVE_EXPORT_WORKER.reset(t_worker)
+            box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+            workspace_service.CONNECTION.reset(t_live)
+
+        # Mutating ses_omit in SQLite invalidates live_db_sha -> fails closed and
+        # refreshes interrupted state if the omitted stub is resolved.
+        self.srv.interrupted_sids.discard("ses_omit")
+        self.conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+            "VALUES (?, ?, 'user', 99, 2000, 2000, '{}')",
+            ("msg_ses_omit_resolved", "ses_omit"),
+        )
+        self.conn.commit()
+        self.srv.clear_requests()
+        c_res = self._run_quit_pass()
+        self.assertEqual(c_res["exported"], 1)
+        self.assertEqual(c_res["interrupted"], 0)
         self.assertTrue(all("ses_omit" in p for p in self.srv.export_requests()))
-        self.assertNotIn("ses_omit", box.session_state(self.ws_path)["db_hashes"])
+        self.assertNotIn(
+            "interrupted", box.session_state(self.ws_path)["db_hashes"]["ses_omit"]
+        )
 
     def test_exclusion_contexts_strictly_disable_db_hash_fastpath(self):
         _insert_session(self.conn, "ses_guard", str(self.project))

@@ -63,8 +63,10 @@ MAX_DB_HASHES_PAYLOAD = opencode_v2_io.HISTORY_WORKER_DB_HASHES_PAYLOAD
 MAX_EXPORT_PAYLOAD = opencode_v2_io.HISTORY_WORKER_EXPORT_PAYLOAD
 MAX_PAYLOAD = MAX_EXPORT_PAYLOAD
 _MIN_EXPORT_PAYLOAD_FLOOR = 128 * 1024 * 1024
-MAX_WORKSPACE_HISTORY_FILES = 2000
-MAX_WORKSPACE_HISTORY_BYTES = 512 * 1024 * 1024
+MAX_WORKSPACE_HISTORY_FILES = 20000
+MAX_WORKSPACE_HISTORY_BYTES = 16 * 1024 * 1024 * 1024
+MAX_BG_RUN_ADDED_FILES = 2000
+MAX_BG_RUN_ADDED_BYTES = 512 * 1024 * 1024
 DEFAULT_WORKER_TIMEOUT = 600.0
 DEFAULT_ACTION_TIMEOUT = 180.0
 DEFAULT_STARTUP_TIMEOUT = 45.0
@@ -3847,6 +3849,8 @@ class LiveBackgroundSync:
         status_dir=None,
         max_history_files=None,
         max_history_bytes=None,
+        max_run_added_files=None,
+        max_run_added_bytes=None,
     ):
         self._box = box
         self._path = Path(path)
@@ -3881,6 +3885,15 @@ class LiveBackgroundSync:
         self._max_history_bytes = (
             None if max_history_bytes is None else max(0, int(max_history_bytes))
         )
+        self._max_run_added_files = (
+            None if max_run_added_files is None else max(0, int(max_run_added_files))
+        )
+        self._max_run_added_bytes = (
+            None if max_run_added_bytes is None else max(0, int(max_run_added_bytes))
+        )
+        self._bg_added_files = 0
+        self._bg_added_bytes = 0
+        self._last_quota_delta = (0, 0)
 
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -4319,7 +4332,8 @@ class LiveBackgroundSync:
             raise
 
     def _within_history_quota(self, archives, target, incoming_size):
-        """Enforce bounded per-workspace archive file count and disk byte quota."""
+        """Enforce bounded workspace archive totals and per-run background growth."""
+        self._last_quota_delta = (0, 0)
         max_files = (
             MAX_WORKSPACE_HISTORY_FILES
             if self._max_history_files is None
@@ -4329,6 +4343,16 @@ class LiveBackgroundSync:
             MAX_WORKSPACE_HISTORY_BYTES
             if self._max_history_bytes is None
             else self._max_history_bytes
+        )
+        max_run_files = (
+            MAX_BG_RUN_ADDED_FILES
+            if self._max_run_added_files is None
+            else self._max_run_added_files
+        )
+        max_run_bytes = (
+            MAX_BG_RUN_ADDED_BYTES
+            if self._max_run_added_bytes is None
+            else self._max_run_added_bytes
         )
         if incoming_size < 0 or max_files < 1 or max_bytes < 1:
             return False
@@ -4352,9 +4376,19 @@ class LiveBackgroundSync:
                         target_existing_size = info.st_size
         except OSError:
             return False
-        projected_files = file_count + (0 if target_exists else 1)
+        delta_files = 0 if target_exists else 1
+        delta_bytes = max(0, incoming_size - target_existing_size)
+        projected_files = file_count + delta_files
         projected_bytes = total_bytes - target_existing_size + incoming_size
-        return projected_files <= max_files and projected_bytes <= max_bytes
+        if projected_files > max_files or projected_bytes > max_bytes:
+            return False
+        if (
+            self._bg_added_files + delta_files > max_run_files
+            or self._bg_added_bytes + delta_bytes > max_run_bytes
+        ):
+            return False
+        self._last_quota_delta = (delta_files, delta_bytes)
+        return True
 
     def _poll_activity(self, worker):
         reply = worker.activity(timeout=10.0)
@@ -4400,7 +4434,17 @@ class LiveBackgroundSync:
             if not self._box.valid_session_id(sid) or sid in excluded:
                 continue
             entry = db_hashes.get(sid)
-            if not isinstance(entry, dict) or set(entry) != {"sha256", "ctx", "size"}:
+            if not isinstance(entry, dict):
+                continue
+            entry_keys = set(entry)
+            if entry_keys == {"sha256", "ctx", "size"}:
+                pass
+            elif (
+                entry_keys == {"sha256", "ctx", "size", "interrupted"}
+                and entry.get("interrupted") is True
+            ):
+                pass
+            else:
                 continue
             time_obj = item.get("time")
             updated = time_obj.get("updated") if isinstance(time_obj, dict) else None
@@ -4517,9 +4561,20 @@ class LiveBackgroundSync:
                 self._dirty_sids.add(sid)
                 continue
             try:
-                expected_ctx = ctx_fn(
-                    self._data, sid, host_id, checkpoint, schema_sha256, inv_sha
-                )
+                if entry.get("interrupted") is True:
+                    expected_ctx = ctx_fn(
+                        self._data,
+                        sid,
+                        host_id,
+                        checkpoint,
+                        schema_sha256,
+                        inv_sha,
+                        interrupted=True,
+                    )
+                else:
+                    expected_ctx = ctx_fn(
+                        self._data, sid, host_id, checkpoint, schema_sha256, inv_sha
+                    )
             except Exception:
                 continue
             if entry["ctx"] != expected_ctx:
@@ -5012,6 +5067,7 @@ class LiveBackgroundSync:
                     sid in latest_state.get("host_sessions", {})
                     or sid in self._host_uncertain_sids
                 )
+                self._last_quota_delta = (0, 0)
                 if not self._within_history_quota(archives, target, size):
                     prev_fail = self._failed_watermarks.get(sid)
                     fail_count = (
@@ -5030,12 +5086,14 @@ class LiveBackgroundSync:
                     )
                     synced_sids.discard(sid)
                     pending_sids.add(sid)
+                    cycle_had_error = True
                     with self._lock:
                         self._errors += 1
                     self._record_debug(outcome="failure", reason="sync-failed")
                     publish_counts("error", reason="error")
                     needs_summary_publish = False
                     continue
+                quota_delta_files, quota_delta_bytes = self._last_quota_delta
                 self._mark_touched(sid)
 
                 try:
@@ -5046,6 +5104,8 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._write_clean = False
                     raise
+                self._bg_added_files += quota_delta_files
+                self._bg_added_bytes += quota_delta_bytes
                 direct_limit = host_archive_service.direct_archive_limit()
                 direct_cap = max(0, direct_limit - 8192)
                 try:
