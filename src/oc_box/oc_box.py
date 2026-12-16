@@ -5533,7 +5533,35 @@ def _inventory_item_sha256(item):
     ).hexdigest()
 
 
-def _db_hash_context(data, ident, host_id, checkpoint, schema_sha256, inventory_sha256):
+def _valid_db_hash_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    keys = set(entry)
+    if keys == {"sha256", "ctx", "size"}:
+        pass
+    elif keys == {"sha256", "ctx", "size", "interrupted"}:
+        if entry.get("interrupted") is not True:
+            return False
+    else:
+        return False
+    return (
+        _valid_sha256(entry.get("sha256"))
+        and _valid_sha256(entry.get("ctx"))
+        and type(entry.get("size")) is int
+        and entry["size"] > 0
+    )
+
+
+def _db_hash_context(
+    data,
+    ident,
+    host_id,
+    checkpoint,
+    schema_sha256,
+    inventory_sha256,
+    *,
+    interrupted=False,
+):
     return hashlib.sha256(
         json.dumps(
             {
@@ -5547,7 +5575,7 @@ def _db_hash_context(data, ident, host_id, checkpoint, schema_sha256, inventory_
                 "synced": checkpoint,
                 "schema_sha256": schema_sha256,
                 "inventory_sha256": inventory_sha256,
-                "omitted": 0,
+                "omitted": 1 if interrupted else 0,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -5564,6 +5592,8 @@ def _db_hash_entry(
     schema_sha256,
     inventory_sha256,
     target,
+    *,
+    interrupted=False,
 ):
     if (
         not valid_session_id(ident)
@@ -5582,13 +5612,22 @@ def _db_hash_entry(
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         return None
-    return {
+    entry = {
         "sha256": db_sha256,
         "ctx": _db_hash_context(
-            data, ident, host_id, checkpoint, schema_sha256, inventory_sha256
+            data,
+            ident,
+            host_id,
+            checkpoint,
+            schema_sha256,
+            inventory_sha256,
+            interrupted=bool(interrupted),
         ),
         "size": info.st_size,
     }
+    if interrupted:
+        entry["interrupted"] = True
+    return entry
 
 
 def _db_hashes_commitment(db_hashes, inventory_sids, ineligible):
@@ -5598,14 +5637,7 @@ def _db_hashes_commitment(db_hashes, inventory_sids, ineligible):
         if sid in ineligible:
             continue
         entry = db_hashes.get(sid)
-        if (
-            not isinstance(entry, dict)
-            or set(entry) != {"sha256", "ctx", "size"}
-            or not _valid_sha256(entry.get("sha256"))
-            or not _valid_sha256(entry.get("ctx"))
-            or type(entry.get("size")) is not int
-            or entry["size"] <= 0
-        ):
+        if not _valid_db_hash_entry(entry):
             return None
         h.update(sid.encode("utf-8"))
         h.update(b"\0")
@@ -5615,6 +5647,8 @@ def _db_hashes_commitment(db_hashes, inventory_sids, ineligible):
         h.update(b"\0")
         h.update(str(entry["size"]).encode("ascii"))
         h.update(b"\0")
+        if entry.get("interrupted") is True:
+            h.update(b"interrupted\0")
     return h.hexdigest()
 
 
@@ -5709,12 +5743,7 @@ def _db_hash_candidate(state, ident, archives, inventory_by_sid):
         not _valid_sha256(checkpoint)
         or not valid_session_id(host_id)
         or not _valid_sha256(inv_sha)
-        or not isinstance(entry, dict)
-        or set(entry) != {"sha256", "ctx", "size"}
-        or not _valid_sha256(entry.get("sha256"))
-        or not _valid_sha256(entry.get("ctx"))
-        or type(entry.get("size")) is not int
-        or entry["size"] <= 0
+        or not _valid_db_hash_entry(entry)
     ):
         return None
     return (host_id, checkpoint, inv_sha, entry, archives / (host_id + ".json"))
@@ -5869,7 +5898,13 @@ def _eligible_db_hash(
     if entry["sha256"] != live_db_sha:
         return False
     if entry["ctx"] != _db_hash_context(
-        data, ident, host_id, checkpoint, schema_sha256, inv_sha
+        data,
+        ident,
+        host_id,
+        checkpoint,
+        schema_sha256,
+        inv_sha,
+        interrupted=(entry.get("interrupted") is True),
     ):
         return False
     if verified_archives is not None:
@@ -7736,7 +7771,6 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
             nonlocal digests_seeded
             if (
                 db_snapshot is not None
-                and not interrupted
                 and not audited
                 and guarded_purge is None
                 and sid not in db_ineligible
@@ -7753,12 +7787,16 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     db_snapshot["schema_sha256"],
                     inventory_by_sid[sid],
                     target,
+                    interrupted=bool(interrupted),
                 )
                 if db_entry is not None:
                     existing_db = state.get("db_hashes")
+                    existing_entry = (
+                        existing_db.get(sid) if isinstance(existing_db, dict) else None
+                    )
                     if (
-                        not isinstance(existing_db, dict)
-                        or existing_db.get(sid) != db_entry
+                        not _valid_db_hash_entry(existing_entry)
+                        or existing_entry != db_entry
                     ):
                         if not isinstance(existing_db, dict):
                             state["db_hashes"] = {}
@@ -7852,6 +7890,10 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                 verified_archives=verified_archives,
             ):
                 db_fastpath_hits += 1
+                if (state.get("db_hashes") or {}).get(ident, {}).get(
+                    "interrupted"
+                ) is True:
+                    counts["interrupted"] += 1
                 counts["unchanged"] += 1
                 continue
             phase = time.monotonic()
@@ -8195,12 +8237,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         sid
                         for sid in cur_sids
                         if not isinstance(db_h_map, dict)
-                        or not isinstance(db_h_map.get(sid), dict)
-                        or set(db_h_map[sid]) != {"sha256", "ctx", "size"}
-                        or not _valid_sha256(db_h_map[sid].get("sha256"))
-                        or not _valid_sha256(db_h_map[sid].get("ctx"))
-                        or type(db_h_map[sid].get("size")) is not int
-                        or db_h_map[sid]["size"] <= 0
+                        or not _valid_db_hash_entry(db_h_map.get(sid))
                     }
                 )
                 & set(cur_sids)
