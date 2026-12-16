@@ -251,6 +251,157 @@ def rollback(root, *, check=False):
     return chosen
 
 
+def prune(root, *, check=False):
+    """Remove all unused inactive local releases on an active GitHub installation."""
+    if __package__:
+        from . import installation
+    else:
+        import installation
+
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise UpdateError(
+            "Run 'oc-box upgrade' on the host; the container cannot update its host launcher."
+        )
+    managed = package_managed(root)
+    if managed:
+        raise UpdateError(
+            package_upgrade_message(root)
+            + " Release pruning applies only to GitHub installations."
+        )
+    if not _regular_user():
+        raise UpdateError(
+            "Run oc-box upgrade on the host as your regular user, without sudo."
+        )
+    runtime = Path(root)
+    home = Path.home()
+    if install_ownership._runtime_home(runtime) != home:
+        raise UpdateError(
+            "Release pruning applies only to an active GitHub installation, not a source checkout."
+        )
+    target = home / ".local/share/oc-box"
+    if target.is_symlink():
+        raise UpdateError("The oc-box installation root must not be a symlink.")
+
+    def require_active():
+        try:
+            install_ownership.verify_active_launcher(home, runtime)
+        except install_ownership.OwnershipError as exc:
+            raise UpdateError(str(exc)) from None
+
+    require_active()
+    current = current_install(root)
+    if check:
+        try:
+            summary = installation.prune_installed_releases(
+                home, active_release=runtime, check=True
+            )
+        except (OSError, ValueError) as exc:
+            raise UpdateError(str(exc)) from exc
+        print("Installed oc-box: " + current["version"], flush=True)
+        if not summary["removed"] and not summary["in_use"] and not summary["skipped"]:
+            print("No unused old oc-box releases to prune (check only).", flush=True)
+        else:
+            if summary["removed"]:
+                print(
+                    f"Prunable unused old oc-box release(s): {summary['removed']} (check only).",
+                    flush=True,
+                )
+            else:
+                print(
+                    "No unused old oc-box releases are immediately prunable (check only).",
+                    flush=True,
+                )
+            if summary["in_use"]:
+                print(
+                    f"In-use old oc-box release(s) that would be kept: {summary['in_use']} (check only).",
+                    flush=True,
+                )
+            if summary["skipped"]:
+                print(
+                    f"Unverified old oc-box release(s) that would be skipped: {summary['skipped']} (check only).",
+                    flush=True,
+                )
+        return summary
+    uid = os.geteuid()
+    try:
+        target_fd = os.open(target, installation._OPEN_DIR_FLAGS)
+    except OSError:
+        raise UpdateError(
+            "The oc-box installation root is unavailable or unsafe."
+        ) from None
+    lock_fd = None
+    try:
+        target_info = os.fstat(target_fd)
+        if not stat.S_ISDIR(target_info.st_mode) or target_info.st_uid != uid:
+            raise UpdateError("The oc-box installation root is unavailable or unsafe.")
+        target_dev = target_info.st_dev
+        lock_name = install_ownership.UPGRADE_LOCK
+        try:
+            lock_fd = os.open(
+                lock_name,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                0o600,
+                dir_fd=target_fd,
+            )
+        except OSError:
+            raise UpdateError(
+                "The oc-box upgrade lock is unavailable or unsafe."
+            ) from None
+        lock_info = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(lock_info.st_mode)
+            or lock_info.st_uid != uid
+            or lock_info.st_dev != target_dev
+            or lock_info.st_nlink != 1
+        ):
+            raise UpdateError("The oc-box upgrade lock is unsafe.")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise UpdateError(
+                "Another oc-box upgrade is in progress; retry later."
+            ) from exc
+        cur_lock = os.lstat(lock_name, dir_fd=target_fd)
+        if (cur_lock.st_dev, cur_lock.st_ino, cur_lock.st_nlink) != (
+            lock_info.st_dev,
+            lock_info.st_ino,
+            1,
+        ):
+            raise UpdateError("The oc-box upgrade lock changed.")
+        require_active()
+        try:
+            summary = installation.prune_installed_releases(
+                home, active_release=runtime, check=False
+            )
+        except (OSError, ValueError) as exc:
+            raise UpdateError(str(exc)) from exc
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(target_fd)
+    print("Installed oc-box: " + current["version"], flush=True)
+    if summary["removed"]:
+        print(f"Removed {summary['removed']} unused old oc-box release(s).", flush=True)
+        if not summary["in_use"] and not summary["skipped"]:
+            print(
+                "Note: offline 'oc-box upgrade --rollback' is unavailable until another release is installed.",
+                flush=True,
+            )
+    else:
+        print("No unused old oc-box releases were removed.", flush=True)
+    if summary["in_use"]:
+        print(
+            f"Kept {summary['in_use']} old oc-box release(s) still in use by running launcher(s).",
+            flush=True,
+        )
+    if summary["skipped"]:
+        print(
+            f"Skipped {summary['skipped']} old oc-box release(s) that could not be verified safely.",
+            flush=True,
+        )
+    return summary
+
+
 OPTIONAL_FEATURES = ("vault", "tui", "studio")
 _MAX_FEATURES_BYTES = 65536
 _MAX_INSTALLER_BYTES = 1024 * 1024

@@ -190,6 +190,7 @@ _OPTION_GROUPS = {
             "check",
             "upgrade_force",
             "upgrade_rollback",
+            "upgrade_prune",
             "update_channel",
             "upgrade_vault",
             "upgrade_without_vault",

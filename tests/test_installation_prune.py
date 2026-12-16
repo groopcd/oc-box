@@ -356,6 +356,317 @@ class ReleasePruningTests(unittest.TestCase):
             self.assertEqual(box.main(["upgrade", "--rollback", "--check"]), 0)
         rb.assert_called_once_with(box.APP, check=True)
 
+    def test_explicit_prune_check_execute_in_use_rollback_and_refusals(self):
+        import fcntl
+        from unittest.mock import patch
+
+        base = time.time() - 1000
+        target = self.home / ".local/share/oc-box"
+        with patch.dict(os.environ, {"HOME": str(self.home), "OC_BOX_CONTAINER": "0"}):
+            # Single active release: --prune --check and --prune are clean no-ops.
+            r1 = self._install_at(base + 10)
+            out = io.StringIO()
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                contextlib.redirect_stdout(out),
+            ):
+                summary = updater.prune(r1, check=True)
+            self.assertEqual(summary, {"removed": 0, "in_use": 0, "skipped": 0})
+            self.assertIn("No unused old oc-box releases to prune", out.getvalue())
+
+            out = io.StringIO()
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                contextlib.redirect_stdout(out),
+            ):
+                summary = updater.prune(r1)
+            self.assertEqual(summary, {"removed": 0, "in_use": 0, "skipped": 0})
+            self.assertIn("No unused old oc-box releases were removed.", out.getvalue())
+            self.assertNotIn("--rollback", out.getvalue())
+            self.assertTrue(r1.is_dir())
+
+            # Install a minimal --no-studio r2: r1 (with Studio) stays retained for rollback.
+            # Keep r2's files and locks unmodified so review_installation(r2) stays valid.
+            with contextlib.redirect_stdout(io.StringIO()):
+                r2 = installation.install(
+                    REPO_ROOT, self.home, with_studio=False, remember_features=True
+                )
+            self.assertTrue((r1 / "web_studio_attach.py").is_file())
+            self.assertFalse((r2 / "web_studio_attach.py").exists())
+
+            # Seed protected user state + unrelated release-dir entries that prune must never touch.
+            vault_file = target / "credentials/vault.json"
+            vault_file.parent.mkdir(parents=True)
+            vault_file.write_text('{"synthetic":"vault"}\n')
+            ca_file = target / "web-tls/studio-ca/ca.pem"
+            ca_file.parent.mkdir(parents=True)
+            ca_file.write_text("-----BEGIN CERTIFICATE-----\n")
+            foreign = self.releases / "user-notes"
+            foreign.mkdir()
+            (foreign / "keep.txt").write_text("precious")
+            outside = self.root / "outside-target"
+            outside.mkdir()
+            rel_link = self.releases / "symlinked-dir"
+            rel_link.symlink_to(outside)
+
+            # While r1 is held by a live shared USE_LOCK, --prune --check (via /proc/locks,
+            # taking ZERO locks) and --prune both keep it.
+            install_lock = target / ".install.lock"
+            upgrade_lock = target / install_ownership.UPGRADE_LOCK
+            before_lock_stamps = (install_lock.lstat(), upgrade_lock.lstat())
+            with install_ownership.installed_runtime_use(r1):
+                out = io.StringIO()
+                with (
+                    patch.object(updater, "_regular_user", return_value=True),
+                    contextlib.redirect_stdout(out),
+                ):
+                    summary = updater.prune(r2, check=True)
+                self.assertEqual(summary, {"removed": 0, "in_use": 1, "skipped": 0})
+                self.assertIn("In-use old oc-box release(s)", out.getvalue())
+                self.assertEqual(
+                    (install_lock.lstat(), upgrade_lock.lstat()), before_lock_stamps
+                )
+
+                out = io.StringIO()
+                with (
+                    patch.object(updater, "_regular_user", return_value=True),
+                    contextlib.redirect_stdout(out),
+                ):
+                    summary = updater.prune(r2)
+                self.assertEqual(summary, {"removed": 0, "in_use": 1, "skipped": 0})
+                self.assertIn(
+                    "Kept 1 old oc-box release(s) still in use", out.getvalue()
+                )
+                self.assertTrue(r1.is_dir())
+
+            # Once r1 exits, --prune --check previews removal without mutating disk or locks.
+            out = io.StringIO()
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                contextlib.redirect_stdout(out),
+            ):
+                summary = updater.prune(r2, check=True)
+            self.assertEqual(summary, {"removed": 1, "in_use": 0, "skipped": 0})
+            self.assertIn("Prunable unused old oc-box release(s): 1", out.getvalue())
+            self.assertTrue(r1.is_dir())
+            self.assertEqual(
+                (install_lock.lstat(), upgrade_lock.lstat()), before_lock_stamps
+            )
+
+            # Real --prune removes r1 (reclaiming old Studio files) while keeping r2 & all user state intact.
+            out = io.StringIO()
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                contextlib.redirect_stdout(out),
+            ):
+                summary = updater.prune(r2)
+            self.assertEqual(summary, {"removed": 1, "in_use": 0, "skipped": 0})
+            self.assertIn("Removed 1 unused old oc-box release(s).", out.getvalue())
+            self.assertIn("oc-box upgrade --rollback", out.getvalue())
+            self.assertFalse(r1.exists())
+            self.assertTrue(r2.is_dir())
+            self.assertEqual((target / "current").resolve(), r2)
+            self.assertEqual(vault_file.read_text(), '{"synthetic":"vault"}\n')
+            self.assertTrue(ca_file.is_file())
+            self.assertTrue((target / "update-features.json").is_file())
+            self.assertEqual((foreign / "keep.txt").read_text(), "precious")
+            self.assertTrue(rel_link.is_symlink())
+            # Ownership verification on r2 stays completely valid after pruning!
+            self.assertEqual(
+                install_ownership.review_installation(r2, home=self.home).release, r2
+            )
+            # Offline rollback now refuses cleanly because no previous release remains.
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                self.assertRaisesRegex(
+                    updater.UpdateError, "No previous installed oc-box release"
+                ),
+            ):
+                updater.rollback(r2)
+
+            # Mixed removed=1, in_use=1: when an old release stays in use, do NOT claim
+            # offline --rollback is unavailable!
+            os.utime(r2, (base + 20, base + 20))
+            os.utime(r2 / "build-info.json", (base + 20, base + 20))
+            r2_idle = self._install_at(base + 25)
+            with install_ownership.installed_runtime_use(r2):
+                r3 = self._install_at(base + 30)
+                out = io.StringIO()
+                with (
+                    patch.object(updater, "_regular_user", return_value=True),
+                    contextlib.redirect_stdout(out),
+                ):
+                    summary = updater.prune(r3)
+                self.assertEqual(summary, {"removed": 1, "in_use": 1, "skipped": 0})
+                self.assertFalse(r2_idle.exists())
+                self.assertTrue(r2.is_dir())
+                self.assertNotIn("rollback' is unavailable", out.getvalue())
+
+            # Hardlinked, symlinked, FIFO, or directory USE_LOCK on an inactive release
+            # are reported as skipped (fail-closed, never hang or delete).
+            for kind in ("hardlink", "symlink", "fifo", "dir"):
+                with self.subTest(kind=kind):
+                    use_path = r2 / install_ownership.USE_LOCK
+                    orig = use_path.read_bytes()
+                    if kind == "hardlink":
+                        os.link(use_path, r2 / "hardlink-use.lock")
+                    elif kind == "symlink":
+                        use_path.unlink()
+                        use_path.symlink_to(outside)
+                    elif kind == "fifo":
+                        use_path.unlink()
+                        os.mkfifo(use_path, 0o600)
+                    elif kind == "dir":
+                        use_path.unlink()
+                        use_path.mkdir(mode=0o700)
+                    try:
+                        for check in (True, False):
+                            out = io.StringIO()
+                            with (
+                                patch.object(
+                                    updater, "_regular_user", return_value=True
+                                ),
+                                contextlib.redirect_stdout(out),
+                            ):
+                                summary = updater.prune(r3, check=check)
+                            self.assertEqual(
+                                summary, {"removed": 0, "in_use": 0, "skipped": 1}
+                            )
+                            self.assertTrue(r2.is_dir())
+                    finally:
+                        if kind == "hardlink":
+                            (r2 / "hardlink-use.lock").unlink()
+                        else:
+                            if kind == "dir":
+                                use_path.rmdir()
+                            else:
+                                use_path.unlink()
+                            installation.atomic_file(use_path, orig, 0o600)
+
+            # --prune --check never creates absent lock files.
+            install_lock.unlink(missing_ok=True)
+            upgrade_lock.unlink(missing_ok=True)
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                summary = updater.prune(r3, check=True)
+            self.assertEqual(summary, {"removed": 1, "in_use": 0, "skipped": 0})
+            self.assertFalse(install_lock.exists())
+            self.assertFalse(upgrade_lock.exists())
+
+            # Symlinked .install.lock must raise a fixed message (never leak host path).
+            install_lock.symlink_to(outside)
+            try:
+                with (
+                    patch.object(updater, "_regular_user", return_value=True),
+                    self.assertRaisesRegex(
+                        updater.UpdateError,
+                        "installation lock is unavailable or unsafe",
+                    ) as caught,
+                ):
+                    updater.prune(r3)
+                self.assertNotIn(str(self.home), str(caught.exception))
+            finally:
+                install_lock.unlink()
+
+            # Non-active launcher, UPGRADE_LOCK contention, source checkout, container, root, package-managed refuse.
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                self.assertRaisesRegex(updater.UpdateError, "not the active launcher"),
+            ):
+                updater.prune(r2)
+
+            upgrade_lock = target / install_ownership.UPGRADE_LOCK
+            with upgrade_lock.open("a+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (
+                    patch.object(updater, "_regular_user", return_value=True),
+                    self.assertRaisesRegex(updater.UpdateError, "in progress"),
+                ):
+                    updater.prune(r3)
+
+            with (
+                patch.object(updater, "_regular_user", return_value=True),
+                self.assertRaisesRegex(
+                    updater.UpdateError, "active GitHub installation"
+                ),
+            ):
+                updater.prune(REPO_ROOT)
+
+            with (
+                patch.dict(os.environ, {"OC_BOX_CONTAINER": "1"}),
+                self.assertRaisesRegex(updater.UpdateError, "container cannot update"),
+            ):
+                updater.prune(r3)
+
+            with (
+                patch.object(updater, "_regular_user", return_value=False),
+                self.assertRaisesRegex(updater.UpdateError, "regular user"),
+            ):
+                updater.prune(r3)
+
+            with (
+                patch.object(updater, "package_managed", return_value=True),
+                self.assertRaisesRegex(updater.UpdateError, "GitHub installations"),
+            ):
+                updater.prune(r3)
+
+    def test_cli_prune_flag_scoping_abbreviations_and_mutual_exclusivity(self):
+        from unittest.mock import patch
+
+        for argv in (
+            ["--prune"],
+            ["start", "--prune"],
+            ["create", "--prune"],
+            ["sync", "--prune"],
+            ["credentials", "--prune"],
+            ["status", "--prune"],
+            ["upgrade", "--prune", "--force"],
+            ["upgrade", "--prune", "--rollback"],
+            ["upgrade", "--prune", "--devel"],
+            ["upgrade", "--prune", "--stable"],
+            ["upgrade", "--prune", "--vault"],
+            ["upgrade", "--prune", "--without-vault"],
+            ["upgrade", "--prune", "--tui"],
+            ["upgrade", "--prune", "--without-tui"],
+            ["upgrade", "--prune", "--studio"],
+            ["upgrade", "--prune", "--without-studio"],
+            ["upgrade", "--prune", "--auto-update", "off"],
+            ["upgrade", "--prune", "--auto-update", "on"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(box.BoxError):
+                    box.main(argv)
+
+        for dedicated in ("web", "tui", "doctor", "backup", "restore"):
+            with (
+                self.subTest(dedicated=dedicated),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                box.main([dedicated, "--prune"])
+
+        # Existing --pro / --pri abbreviations remain unambiguous alongside --pru (--prune).
+        self.assertEqual(
+            box.parser().parse_args(["status", "--pro", "/tmp/demo"]).project,
+            Path("/tmp/demo"),
+        )
+        self.assertTrue(
+            box.parser().parse_args(["repair", "--pri"]).repair_private_home
+        )
+        self.assertTrue(box.parser().parse_args(["upgrade", "--pru"]).upgrade_prune)
+
+        for check_flag in ([], ["--check"]):
+            with (
+                self.subTest(check_flag=check_flag),
+                patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
+                patch.object(box.os, "geteuid", return_value=1000),
+                patch.object(updater, "prune", return_value=None) as pr,
+            ):
+                self.assertEqual(box.main(["upgrade", "--prune", *check_flag]), 0)
+            pr.assert_called_once_with(box.APP, check=bool(check_flag))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ oc-box logs [--log-dir PATH] --path
 oc-box tui [--project PATH | --workspace ID] [--read-only] [--demo]
 oc-box upgrade [--check | --force] [--stable | --devel] [--vault | --without-vault] [--tui | --without-tui] [--studio | --without-studio]
 oc-box upgrade --rollback [--check]
+oc-box upgrade --prune [--check]
 oc-box upgrade --auto-update on|off
 oc-box --uninstall [--dry-run]
 oc-box --uninstall --full [--dry-run]  # reports incomplete cleanup
@@ -2433,6 +2434,8 @@ oc-box upgrade                          # Follow the saved channel and feature p
 oc-box upgrade --force                  # Reinstall from the owning channel
 oc-box upgrade --rollback --check
 oc-box upgrade --rollback               # Switch back to the retained previous local release (GitHub install)
+oc-box upgrade --prune --check          # Preview unused old local releases to delete (GitHub install)
+oc-box upgrade --prune                  # Delete all unused old local releases (GitHub install)
 oc-box upgrade --stable
 oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
@@ -2450,7 +2453,7 @@ ambiguous extras still refuse rather than guessing what to preserve.
 It stages a new GitHub release directory, or reinstalls the exact PyPI version
 through the verified owning package manager. It does not change installation
 method, permit an implicit downgrade, or bypass ownership verification.
-It cannot be combined with `--check` or `--auto-update`.
+It cannot be combined with `--check`, `--rollback`, `--prune`, or `--auto-update`.
 
 `--vault`, `--tui`, and `--studio` independently request optional features, while
 `--without-vault`, `--without-tui`, and `--without-studio` remove them on GitHub
@@ -2507,7 +2510,13 @@ pruned (any release still held open by a running launcher's `.install-use.lock`
 is preserved until a later upgrade after it exits). `oc-box upgrade --rollback`
 switches an active GitHub installation back to that retained previous local
 release offline (leaving the deactivated release as the new rollback target;
-workspace data is not rolled back). `current` and compatible top-level installed
+workspace data is not rolled back). To immediately reclaim disk space from all
+unused old releases — including the single retained rollback copy (for example,
+after `oc-box upgrade --without-studio`, `--without-tui`, or `--without-vault`)
+— run `oc-box upgrade --prune` (or preview with `oc-box upgrade --prune --check`).
+Any release still held open by a running launcher's `.install-use.lock` is
+preserved; offline `--rollback` becomes unavailable until another release is
+installed. `current` and compatible top-level installed
 paths point to the activated release. An older flat installation is migrated;
 its old manuals are preserved as `legacy-docs`. No workspaces or credentials are
 migrated/deleted.
@@ -2533,7 +2542,9 @@ the normal launch continues with the installed version; explicit upgrade failure
 return nonzero. Package automatic updates remain disabled:
 `--auto-update on` refuses package ownership, while `off` prints package-manager
 guidance without changing the GitHub installation's setting. Automatic-update
-settings cannot be combined with channel selectors, `--check`, `--vault` or `--tui`.
+settings cannot be combined with channel selectors, `--check`, `--force`,
+`--rollback`, `--prune`, `--vault`/`--without-vault`, `--tui`/`--without-tui`,
+or `--studio`/`--without-studio`.
 
 Fetch/checkout/install subprocesses have a clean, positive-allowlisted
 environment. Global/system Git config, helpers, hooks, external protocols,
@@ -3700,14 +3711,14 @@ leave the container stopped instead of launching OpenCode.
 
 ### --check
 
-With `upgrade`, preview the saved or explicitly selected published channel
-and validate support for requested `--vault`/`--without-vault`,
-`--tui`/`--without-tui`, and `--studio`/`--without-studio` options without
-installing or persisting channel/feature preferences. Returns success when a
-version is available or the installation is current; it is not an
-update-available exit code. Network errors or unsupported requested feature
-changes return nonzero. Cannot be combined with `--auto-update`, `--force`,
-workspace selectors or other commands.
+With `upgrade`, preview the saved or explicitly selected published channel,
+validate support for requested `--vault`/`--without-vault`,
+`--tui`/`--without-tui`, and `--studio`/`--without-studio` options, or preview
+`--rollback` / `--prune` targets without installing, deleting, or persisting
+channel/feature preferences. Returns success when a version is available or the
+installation is current; it is not an update-available exit code. Network errors
+or unsupported requested feature changes return nonzero. Cannot be combined with
+`--auto-update`, `--force`, workspace selectors or other commands.
 Example: `oc-box upgrade --devel --tui --check`.
 
 ### --force
@@ -3716,7 +3727,7 @@ With `upgrade`, reinstall the selected published release even when already
 current. This uses the verified GitHub installation or the verified Python
 package manager and preserves supported extras and saved feature preferences. It
 does not permit an implicit downgrade or change workspace state. Cannot be
-combined with `--check`, `--rollback`, or `--auto-update`.
+combined with `--check`, `--rollback`, `--prune`, or `--auto-update`.
 Example: `oc-box upgrade --force`.
 
 ### --rollback
@@ -3730,26 +3741,45 @@ release intact as the new rollback target so running `--rollback` again toggles
 back. Does not roll back workspace or session state. Because the retained
 release keeps its original install receipt, automatic updates and automated
 `--uninstall` pause until you run `oc-box upgrade` or `oc-box upgrade --force`.
-Mutually exclusive with `--force`, `--stable`, `--devel`, `--vault`,
+Mutually exclusive with `--force`, `--prune`, `--stable`, `--devel`, `--vault`,
 `--without-vault`, `--tui`, `--without-tui`, `--studio`, `--without-studio`, and
 `--auto-update`. Python-package installations should pin or reinstall an earlier
 version through `pipx`, `uv tool`, or `pip` instead.
 Example: `oc-box upgrade --rollback --check` or `oc-box upgrade --rollback`.
 
+### --prune
+
+With `upgrade` (active GitHub installations only), delete all unused old
+immutable release directories under `~/.local/share/oc-box/releases/`
+(`keep_previous=0`) while keeping the active release and any old release still
+held open by a running launcher's `.install-use.lock`. Useful for immediately
+reclaiming disk space from the retained previous release after removing optional
+features (`--without-studio`, `--without-tui`, or `--without-vault`). With
+`--check`, report removable and in-use releases without modifying disk. Does not
+touch workspaces, history, vault files, configuration, or local Studio CAs.
+Pruning all old releases makes offline `oc-box upgrade --rollback` unavailable
+until another release is installed. Mutually exclusive with `--force`,
+`--rollback`, `--stable`, `--devel`, `--vault`, `--without-vault`, `--tui`,
+`--without-tui`, `--studio`, `--without-studio`, and `--auto-update`. Refuses on
+Python-package installations, source checkouts, containers, and root.
+Example: `oc-box upgrade --prune --check` or `oc-box upgrade --prune`.
+
 ### --stable
 
 With `upgrade`, select and remember the stable channel after a successful
 verified upgrade. With `--check`, preview only. Mutually exclusive with `--devel`;
-cannot be combined with `--auto-update` or workspace actions. An explicit
-downgrade replaces launcher files, not workspace/session state.
+cannot be combined with `--rollback`, `--prune`, `--auto-update` or workspace
+actions. An explicit downgrade replaces launcher files, not workspace/session
+state.
 Example: `oc-box upgrade --stable`.
 
 ### --devel
 
 With `upgrade`, select and remember published development prereleases after a
 successful verified upgrade. With `--check`, preview only. Mutually exclusive
-with `--stable`; cannot be combined with `--auto-update` or workspace actions.
-Development features remain experimental; selection is not stable acceptance.
+with `--stable`; cannot be combined with `--rollback`, `--prune`,
+`--auto-update` or workspace actions. Development features remain experimental;
+selection is not stable acceptance.
 Example: `oc-box upgrade --devel`.
 
 ### --vault
@@ -3762,7 +3792,7 @@ The same release can gain support; repeating a satisfied request is a no-op.
 Does not select a workspace credential policy, initialize/unlock a vault, or
 deliver credentials. Requires a launcher release supporting this flag and a
 published target supporting the extra. Cannot be combined with `--auto-update`,
-`--rollback`, or workspace actions.
+`--rollback`, `--prune`, or workspace actions.
 Example: `oc-box upgrade --devel --vault`.
 
 ### --without-vault
@@ -3773,7 +3803,7 @@ opt-out for future GitHub upgrades. Mutually exclusive with `--vault`. Does not
 delete or modify any existing encrypted host vault file or workspace credential
 policy. Refuses on Python-package installations (which bundle core dependencies)
 and on target releases that do not support `--no-vault`. Cannot be combined
-with `--auto-update`, `--rollback`, or workspace actions.
+with `--auto-update`, `--rollback`, `--prune`, or workspace actions.
 Example: `oc-box upgrade --without-vault`.
 
 ### --tui
@@ -3787,7 +3817,7 @@ survives for later releases that include it. The same release can gain
 dependencies; repeating a satisfied request is a no-op. Does not launch the
 dashboard or a workspace. Requires a launcher release supporting this flag and a
 published supporting target. Cannot be combined with `--auto-update`,
-`--rollback`, or workspace actions.
+`--rollback`, `--prune`, or workspace actions.
 Example: `oc-box upgrade --devel --vault --tui`.
 
 ### --without-tui
@@ -3796,8 +3826,8 @@ With `upgrade` on a GitHub installation only, omit optional Textual dashboard
 dependencies when staging the selected immutable release and remember that
 opt-out for future GitHub upgrades. Mutually exclusive with `--tui`. Refuses on
 Python-package installations and on target releases that do not support
-`--no-tui`. Cannot be combined with `--auto-update`, `--rollback`, or workspace
-actions.
+`--no-tui`. Cannot be combined with `--auto-update`, `--rollback`, `--prune`,
+or workspace actions.
 Example: `oc-box upgrade --without-tui`.
 
 ### --studio
@@ -3809,7 +3839,7 @@ already included in supporting releases). Mutually exclusive with
 `--stable`, `--devel`, or nonmutating `--check`. The same release can gain
 Studio support; repeating a satisfied request is a no-op. Does not launch
 Studio or start a workspace. Cannot be combined with `--auto-update`,
-`--rollback`, or workspace actions.
+`--rollback`, `--prune`, or workspace actions.
 Example: `oc-box upgrade --studio`.
 
 ### --without-studio
@@ -3822,7 +3852,7 @@ Studio CA untouched; `oc-box web --ssl-remove-ca` remains available to remove a
 persistent local CA even while Studio is not installed, while other `oc-box web`
 commands refuse fail-closed with upgrade guidance. Refuses on Python-package
 installations and on target releases that do not support `--no-studio`. Cannot
-be combined with `--auto-update`, `--rollback`, or workspace actions.
+be combined with `--auto-update`, `--rollback`, `--prune`, or workspace actions.
 Example: `oc-box upgrade --without-studio`.
 
 ### --auto-update on|off
@@ -3832,8 +3862,8 @@ installed launches. The default is off. This setting itself performs no download
 or installation and preserves other keys in `~/.config/oc-box/config.json` (or
 its XDG equivalent). GitHub updates follow the saved channel; package automatic
 updates remain disabled. Cannot be combined with `--check`, `--force`,
-`--rollback`, `--stable`, `--devel`, `--vault`, `--without-vault`, `--tui`,
-`--without-tui`, `--studio`, `--without-studio` or workspace actions.
+`--rollback`, `--prune`, `--stable`, `--devel`, `--vault`, `--without-vault`,
+`--tui`, `--without-tui`, `--studio`, `--without-studio` or workspace actions.
 Example: `oc-box upgrade --auto-update on`.
 
 ### --new

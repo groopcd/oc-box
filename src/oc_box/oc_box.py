@@ -10437,6 +10437,12 @@ def parser():
         action="store_true",
         help="with upgrade (GitHub installation only), switch back to the retained previous local release",
     )
+    result.add_argument(
+        "--prune",
+        dest="upgrade_prune",
+        action="store_true",
+        help="with upgrade (GitHub installation only), remove all unused old local releases (forfeits offline --rollback until next upgrade)",
+    )
     channel = result.add_mutually_exclusive_group()
     channel.add_argument(
         "--stable",
@@ -11916,6 +11922,7 @@ def _validate_standalone_options(args):
             args.check,
             args.upgrade_force,
             args.upgrade_rollback,
+            args.upgrade_prune,
             args.auto_update is not None,
             args.update_channel is not None,
             args.upgrade_vault,
@@ -12250,6 +12257,7 @@ def _main_command(args, argv):
                 args.check,
                 args.upgrade_force,
                 args.upgrade_rollback,
+                args.upgrade_prune,
                 args.auto_update is not None,
                 args.update_channel is not None,
                 args.distro,
@@ -12277,11 +12285,12 @@ def _main_command(args, argv):
         args.check
         or args.upgrade_force
         or args.upgrade_rollback
+        or args.upgrade_prune
         or args.auto_update is not None
         or args.update_channel is not None
     ) and args.command != "upgrade":
         raise BoxError(
-            "--check, --force, --rollback, --auto-update, --stable and --devel apply only to upgrade."
+            "--check, --force, --rollback, --prune, --auto-update, --stable and --devel apply only to upgrade."
         )
     if args.command == "upgrade":
         if any(
@@ -12310,11 +12319,40 @@ def _main_command(args, argv):
             )
         ):
             raise BoxError(
-                "Upgrade accepts only --check, --force, --rollback, --stable/--devel, --vault/--without-vault, --tui/--without-tui, --studio/--without-studio or --auto-update on/off."
+                "Upgrade accepts only --check, --force, --rollback, --prune, --stable/--devel, --vault/--without-vault, --tui/--without-tui, --studio/--without-studio or --auto-update on/off."
             )
         if args.auto_update is not None and (
             args.check
             or args.upgrade_force
+            or args.upgrade_rollback
+            or args.upgrade_prune
+            or args.update_channel is not None
+            or args.upgrade_vault
+            or args.upgrade_without_vault
+            or args.upgrade_tui
+            or args.upgrade_without_tui
+            or args.upgrade_studio
+            or args.upgrade_without_studio
+        ):
+            raise BoxError(
+                "--auto-update cannot be combined with --check, --force, --rollback, --prune, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
+            )
+        if args.upgrade_rollback and (
+            args.upgrade_force
+            or args.upgrade_prune
+            or args.update_channel is not None
+            or args.upgrade_vault
+            or args.upgrade_without_vault
+            or args.upgrade_tui
+            or args.upgrade_without_tui
+            or args.upgrade_studio
+            or args.upgrade_without_studio
+        ):
+            raise BoxError(
+                "--rollback cannot be combined with --force, --prune, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
+            )
+        if args.upgrade_prune and (
+            args.upgrade_force
             or args.upgrade_rollback
             or args.update_channel is not None
             or args.upgrade_vault
@@ -12325,20 +12363,7 @@ def _main_command(args, argv):
             or args.upgrade_without_studio
         ):
             raise BoxError(
-                "--auto-update cannot be combined with --check, --force, --rollback, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
-            )
-        if args.upgrade_rollback and (
-            args.upgrade_force
-            or args.update_channel is not None
-            or args.upgrade_vault
-            or args.upgrade_without_vault
-            or args.upgrade_tui
-            or args.upgrade_without_tui
-            or args.upgrade_studio
-            or args.upgrade_without_studio
-        ):
-            raise BoxError(
-                "--rollback cannot be combined with --force, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
+                "--prune cannot be combined with --force, --rollback, --stable, --devel, --vault/--without-vault, --tui/--without-tui or --studio/--without-studio."
             )
         if args.check and args.upgrade_force:
             raise BoxError("--check and --force cannot be combined.")
@@ -12355,6 +12380,7 @@ def _main_command(args, argv):
                 UpdateError,
                 package_managed,
                 package_upgrade_message,
+                prune,
                 rollback,
                 update_settings,
                 upgrade,
@@ -12364,6 +12390,7 @@ def _main_command(args, argv):
                 UpdateError,
                 package_managed,
                 package_upgrade_message,
+                prune,
                 rollback,
                 update_settings,
                 upgrade,
@@ -12383,6 +12410,9 @@ def _main_command(args, argv):
                 return 0
             if args.upgrade_rollback:
                 rollback(APP, check=args.check)
+                return 0
+            if args.upgrade_prune:
+                prune(APP, check=args.check)
                 return 0
             upgrade(
                 APP,

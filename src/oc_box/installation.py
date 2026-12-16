@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -524,8 +525,41 @@ KEEP_PREVIOUS_RELEASES = 1
 _MAX_PRUNE_DEPTH = 64
 _MAX_BUILD_INFO_BYTES = 65536
 _MAX_ROLLBACK_ASSET_BYTES = 8 * 1024 * 1024
+_MAX_PROC_LOCKS_BYTES = 4 * 1024 * 1024
+_ACTIVE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_PATH_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _OPEN_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _flock_in_use_readonly(lock_info):
+    """Fail-closed /proc/locks probe for BSD flock holders without taking LOCK_EX."""
+    try:
+        with open("/proc/locks", "rb") as stream:
+            raw = stream.read(_MAX_PROC_LOCKS_BYTES + 1)
+    except OSError:
+        return True
+    if len(raw) > _MAX_PROC_LOCKS_BYTES:
+        return True
+    target_maj = os.major(lock_info.st_dev)
+    target_min = os.minor(lock_info.st_dev)
+    target_ino = lock_info.st_ino
+    for line in raw.decode("ascii", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) < 6 or parts[1] != "FLOCK":
+            continue
+        ident = parts[5].split(":")
+        if len(ident) != 3:
+            continue
+        try:
+            maj, mn, ino = int(ident[0], 16), int(ident[1], 16), int(ident[2], 10)
+        except ValueError:
+            continue
+        if ino != target_ino:
+            continue
+        if (maj, mn) == (target_maj, target_min) or (target_maj == 0 and maj == 0):
+            return True
+    return False
 
 
 def _dir_entry_stat(parent_fd, name):
@@ -685,33 +719,40 @@ def _rmtree_dir_fd(dir_fd, *, root_dev, uid, skip=frozenset(), depth=0):
             os.unlink(name, dir_fd=dir_fd)
 
 
-def prune_old_releases(
-    releases_dir, *, active_release, keep_previous=KEEP_PREVIOUS_RELEASES
+def _prune_releases_detailed(
+    releases_dir,
+    *,
+    active_release,
+    keep_previous=KEEP_PREVIOUS_RELEASES,
+    dry_run=False,
+    releases_fd=None,
 ):
-    """Remove unused old immutable releases safely without disturbing running ones."""
+    """Inspect or remove unused old immutable releases without disturbing running ones."""
     if __package__:
         from . import install_ownership
     else:
         import install_ownership
 
+    result = {"removed": 0, "in_use": 0, "skipped": 0}
     if type(keep_previous) is not int or keep_previous < 0:
-        return 0
+        return result
     uid = os.geteuid()
     active_name = Path(active_release).name
-    try:
-        releases_fd = os.open(releases_dir, _OPEN_DIR_FLAGS)
-    except OSError:
-        return 0
-    removed = 0
+    owned_fd = releases_fd is None
+    if owned_fd:
+        try:
+            releases_fd = os.open(releases_dir, _OPEN_DIR_FLAGS)
+        except OSError:
+            return result
     try:
         try:
             root_info = os.fstat(releases_fd)
             if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid:
-                return 0
+                return result
             root_dev = root_info.st_dev
             entries = os.listdir(releases_fd)
         except OSError:
-            return 0
+            return result
         candidates = []
         for name in entries:
             if name == active_name or name.startswith("."):
@@ -729,42 +770,78 @@ def prune_old_releases(
         candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         for _stamp, name in candidates[keep_previous:]:
             cand_fd = None
+            path_fd = None
             lock_fd = None
             try:
                 cand_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=releases_fd)
+                cand_info = os.fstat(cand_fd)
                 if (
                     _is_verified_release_dir(cand_fd, root_dev=root_dev, uid=uid)
                     is None
                 ):
+                    result["skipped"] += 1
                     continue
                 use_lock_name = install_ownership.USE_LOCK
                 has_use_lock = True
                 try:
-                    lock_fd = os.open(
-                        use_lock_name,
-                        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                        dir_fd=cand_fd,
-                    )
+                    path_fd = os.open(use_lock_name, _PATH_FLAGS, dir_fd=cand_fd)
                 except FileNotFoundError:
                     has_use_lock = False
                 if has_use_lock:
-                    lock_info = os.fstat(lock_fd)
+                    lock_info = os.fstat(path_fd)
                     if (
                         not stat.S_ISREG(lock_info.st_mode)
                         or lock_info.st_uid != uid
                         or lock_info.st_dev != root_dev
                         or lock_info.st_nlink != 1
                     ):
+                        result["skipped"] += 1
+                        continue
+                    if dry_run:
+                        # Strictly non-locking preview via /proc/locks so --check
+                        # never blocks or aborts concurrent launchers' LOCK_SH|LOCK_NB.
+                        if _flock_in_use_readonly(lock_info):
+                            result["in_use"] += 1
+                        else:
+                            result["removed"] += 1
+                        continue
+                    lock_fd = os.open(
+                        f"/proc/self/fd/{path_fd}", os.O_RDONLY | os.O_CLOEXEC
+                    )
+                    os.close(path_fd)
+                    path_fd = None
+                    reopened = os.fstat(lock_fd)
+                    if (
+                        reopened.st_dev,
+                        reopened.st_ino,
+                        reopened.st_nlink,
+                    ) != (
+                        lock_info.st_dev,
+                        lock_info.st_ino,
+                        1,
+                    ):
+                        result["skipped"] += 1
                         continue
                     try:
                         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        result["in_use"] += 1
                         continue
                     cur_info = _dir_entry_stat(cand_fd, use_lock_name)
-                    if (cur_info.st_dev, cur_info.st_ino) != (
+                    cand_cur = _dir_entry_stat(releases_fd, name)
+                    if (
+                        cur_info.st_dev,
+                        cur_info.st_ino,
+                        cur_info.st_nlink,
+                    ) != (
                         lock_info.st_dev,
                         lock_info.st_ino,
+                        1,
+                    ) or (cand_cur.st_dev, cand_cur.st_ino) != (
+                        cand_info.st_dev,
+                        cand_info.st_ino,
                     ):
+                        result["skipped"] += 1
                         continue
                     _rmtree_dir_fd(
                         cand_fd,
@@ -777,28 +854,163 @@ def prune_old_releases(
                     lock_fd = None
                 else:
                     if _legacy_release_in_use(Path(releases_dir) / name, uid=uid):
+                        result["in_use"] += 1
+                        continue
+                    if dry_run:
+                        result["removed"] += 1
                         continue
                     _rmtree_dir_fd(cand_fd, root_dev=root_dev, uid=uid)
                 os.close(cand_fd)
                 cand_fd = None
                 os.rmdir(name, dir_fd=releases_fd)
-                removed += 1
+                result["removed"] += 1
             except OSError:
+                result["skipped"] += 1
                 continue
             finally:
-                if lock_fd is not None:
-                    try:
-                        os.close(lock_fd)
-                    except OSError:
-                        pass
-                if cand_fd is not None:
-                    try:
-                        os.close(cand_fd)
-                    except OSError:
-                        pass
+                for fd in (lock_fd, path_fd, cand_fd):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
     finally:
-        os.close(releases_fd)
-    return removed
+        if owned_fd:
+            os.close(releases_fd)
+    return result
+
+
+def prune_old_releases(
+    releases_dir, *, active_release, keep_previous=KEEP_PREVIOUS_RELEASES
+):
+    """Remove unused old immutable releases safely without disturbing running ones."""
+    return _prune_releases_detailed(
+        releases_dir,
+        active_release=active_release,
+        keep_previous=keep_previous,
+        dry_run=False,
+    )["removed"]
+
+
+def prune_installed_releases(home, *, active_release, check=False):
+    """Remove all unused inactive GitHub releases under INSTALL_LOCK (keep_previous=0)."""
+    if __package__:
+        from . import host_file_open_policy
+    else:
+        import host_file_open_policy
+
+    home = Path.home() if home is None else Path(home)
+    target = home / host_file_open_policy.INSTALL_PATH
+    releases = target / "releases"
+    active_path = Path(active_release)
+    active_name = active_path.name
+    uid = os.geteuid()
+
+    if not _ACTIVE_NAME_RE.fullmatch(active_name) or active_path.parent != releases:
+        raise ValueError(
+            "The active release does not reside inside this installation's releases directory."
+        )
+    try:
+        target_fd = os.open(target, _OPEN_DIR_FLAGS)
+    except OSError as exc:
+        raise ValueError(
+            "The oc-box installation root is unavailable or unsafe."
+        ) from exc
+    try:
+        target_info = os.fstat(target_fd)
+        if not stat.S_ISDIR(target_info.st_mode) or target_info.st_uid != uid:
+            raise ValueError("The oc-box installation root is unavailable or unsafe.")
+        target_dev = target_info.st_dev
+
+        def _open_verified_releases():
+            try:
+                current_link = os.readlink("current", dir_fd=target_fd)
+            except OSError as exc:
+                raise ValueError(
+                    "The active oc-box release link could not be verified."
+                ) from exc
+            if current_link != f"releases/{active_name}":
+                raise ValueError(
+                    "The active installation changed; run 'oc-box upgrade --prune' from the active launcher."
+                )
+            try:
+                releases_fd = os.open("releases", _OPEN_DIR_FLAGS, dir_fd=target_fd)
+            except OSError as exc:
+                raise ValueError(
+                    "The oc-box releases directory is unavailable or unsafe."
+                ) from exc
+            try:
+                root_info = os.fstat(releases_fd)
+                if (
+                    not stat.S_ISDIR(root_info.st_mode)
+                    or root_info.st_uid != uid
+                    or root_info.st_dev != target_dev
+                ):
+                    raise ValueError(
+                        "The oc-box releases directory ownership is invalid."
+                    )
+                return releases_fd
+            except BaseException:
+                os.close(releases_fd)
+                raise
+
+        if check:
+            releases_fd = _open_verified_releases()
+            try:
+                return _prune_releases_detailed(
+                    releases,
+                    active_release=active_path,
+                    keep_previous=0,
+                    dry_run=True,
+                    releases_fd=releases_fd,
+                )
+            finally:
+                os.close(releases_fd)
+
+        lock_name = host_file_open_policy.INSTALL_LOCK
+        try:
+            lock_fd = os.open(
+                lock_name,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                0o600,
+                dir_fd=target_fd,
+            )
+        except OSError:
+            raise ValueError(
+                "The oc-box installation lock is unavailable or unsafe."
+            ) from None
+        try:
+            lock_info = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(lock_info.st_mode)
+                or lock_info.st_uid != uid
+                or lock_info.st_dev != target_dev
+                or lock_info.st_nlink != 1
+            ):
+                raise ValueError("The oc-box installation lock is unsafe.")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            cur_lock = _dir_entry_stat(target_fd, lock_name)
+            if (cur_lock.st_dev, cur_lock.st_ino, cur_lock.st_nlink) != (
+                lock_info.st_dev,
+                lock_info.st_ino,
+                1,
+            ):
+                raise ValueError("The oc-box installation lock changed.")
+            releases_fd = _open_verified_releases()
+            try:
+                return _prune_releases_detailed(
+                    releases,
+                    active_release=active_path,
+                    keep_previous=0,
+                    dry_run=False,
+                    releases_fd=releases_fd,
+                )
+            finally:
+                os.close(releases_fd)
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(target_fd)
 
 
 def _inspect_rollback_candidate(

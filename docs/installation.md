@@ -107,6 +107,7 @@ place):
 oc-box upgrade                     # Update on the saved channel (stable by default)
 oc-box upgrade --devel             # Switch to the 2.1.x development channel
 oc-box upgrade --without-studio    # Remove Studio web files on a GitHub install
+oc-box upgrade --prune             # Reclaim disk space from unused old local releases
 oc-box upgrade --studio            # Reinstall Studio web files on a GitHub install
 oc-box upgrade --vault --tui       # Explicit optional feature requests
 ```

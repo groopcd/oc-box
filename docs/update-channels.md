@@ -111,6 +111,8 @@ oc-box upgrade --studio              # Add Studio web interface files
 oc-box upgrade --without-studio      # Remove Studio web interface files (GitHub install)
 oc-box upgrade --without-tui         # Remove dashboard dependencies (GitHub install)
 oc-box upgrade --without-vault       # Remove vault dependencies (GitHub install)
+oc-box upgrade --prune --check       # Preview unused old local releases to delete
+oc-box upgrade --prune               # Remove all unused old local releases (GitHub install)
 oc-box upgrade --vault --tui --studio
 ```
 
@@ -163,8 +165,8 @@ oc-box upgrade --auto-update off
 They follow the saved GitHub channel and run only before normal installed
 launches, never during an active session. Use separate commands:
 `--auto-update on|off` cannot be combined with a selector, `--check`, `--force`,
-`--rollback`, `--vault`, `--without-vault`, `--tui`, `--without-tui`, `--studio`
-or `--without-studio`.
+`--rollback`, `--prune`, `--vault`, `--without-vault`, `--tui`, `--without-tui`,
+`--studio` or `--without-studio`.
 Network failure leaves the installed version available for the normal launch.
 
 Package automatic updating remains disabled. Package `--auto-update on`
