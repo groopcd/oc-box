@@ -2,6 +2,11 @@ import copy
 import importlib.util
 import math
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("rich", "textual"))
@@ -94,7 +99,7 @@ class CardValueTests(unittest.TestCase):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual dependencies are not installed")
-class CardWidgetTests(unittest.IsolatedAsyncioTestCase):
+class CardWidgetTests(FastAsyncioTestCase):
     async def test_widgets_resize_without_children_or_snapshot_mutation(self):
         host, workspace = host_snapshot(), workspace_snapshot()
         workspace["project"] = "/projects/" + "中[bold]" * 80

@@ -5,6 +5,11 @@ import copy
 from contextlib import ExitStack
 import importlib.util
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -48,7 +53,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
+class CardLayoutTests(FastAsyncioTestCase):
     def test_workspace_cells_keep_invalid_and_stopped_metrics_unknown(self):
         for value in (None, True, False, float("nan"), float("inf"), -1, "16"):
             with self.subTest(value=repr(value)):
@@ -139,7 +144,10 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.fully_visible(app, picker)
                 for _, key in app.SECTIONS:
                     picker.value = key
-                    await pilot.pause()
+                    for _ in range(10):
+                        await pilot.pause()
+                        if app.query_one("#content").active == key:
+                            break
                     self.assertEqual(app.query_one("#content").active, key)
                 await pilot.resize_terminal(140, 44)
                 await pilot.pause()

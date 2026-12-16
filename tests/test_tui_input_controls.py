@@ -3,6 +3,11 @@
 import importlib.util
 import unittest
 
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
+
 AVAILABLE = importlib.util.find_spec("textual") is not None
 if AVAILABLE:
     from rich.cells import cell_len
@@ -45,7 +50,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual not installed")
-class InputControlsTests(unittest.IsolatedAsyncioTestCase):
+class InputControlsTests(FastAsyncioTestCase):
     def rendered(self, field):
         return field.render_lines(Region(0, 0, field.region.width, field.region.height))
 

@@ -7,6 +7,11 @@ import os
 import tempfile
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -44,7 +49,7 @@ class SettingsDemo(DemoBackend):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class InlineSettingsTests(unittest.IsolatedAsyncioTestCase):
+class InlineSettingsTests(FastAsyncioTestCase):
     async def ready(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

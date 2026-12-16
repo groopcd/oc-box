@@ -4,6 +4,11 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
 from oc_box import backups, tui_operation_io as channel, tui_operations, tui_storage
@@ -220,7 +225,7 @@ class StandaloneBackupMetadataTests(unittest.TestCase):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class StandaloneDashboardTests(unittest.IsolatedAsyncioTestCase):
+class StandaloneDashboardTests(FastAsyncioTestCase):
     def setUp(self):
         policy = patch.object(channel, "_read_core_pattern", return_value=b"core\n")
         self.policy = policy.start()

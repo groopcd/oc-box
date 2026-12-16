@@ -2,6 +2,11 @@
 
 import importlib.util
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 from oc_box.tui import DemoBackend
@@ -25,7 +30,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class GlobalInteractionMatrixTests(unittest.IsolatedAsyncioTestCase):
+class GlobalInteractionMatrixTests(FastAsyncioTestCase):
     async def test_pending_private_interaction_fences_navigation_on_normal_screen(self):
         app = DashboardApp(DemoBackend(), demo=True)
         async with app.run_test(size=(100, 34)) as pilot:

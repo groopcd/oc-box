@@ -15,6 +15,8 @@ import fnmatch
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,22 +29,86 @@ _FAIL_LINE_RE = re.compile(
     r"^(FAIL|ERROR): (test_[A-Za-z0-9_]+) \(([A-Za-z0-9_.]+)\)", re.MULTILINE
 )
 
+# Relative duration weights (in seconds on 4-vCPU CI runners) for the slowest
+# modules so greedy LPT bin-packing balances both TUI Pilot and heavy non-TUI
+# modules evenly across shards. Unlisted modules fall back to AST estimation.
+_KNOWN_MODULE_WEIGHTS = {
+    "test_tui_selection": 100.0,
+    "test_web_studio_guest_prepared_profile": 98.0,
+    "test_updater": 93.0,
+    "test_tui_settings": 92.0,
+    "test_tui_app_controls": 84.0,
+    "test_tui_app": 75.0,
+    "test_packaging": 71.0,
+    "test_tui_loading": 70.0,
+    "test_tui_card_layout": 68.0,
+    "test_tui_delete_notifications": 68.0,
+    "test_tui_logs_view": 66.0,
+    "test_tui_pressure_fix": 62.0,
+    "test_tui_backup_workflow": 60.0,
+    "test_web_accounts": 57.0,
+    "test_tui_display_performance": 56.0,
+    "test_studio_deferred_merge_inputs": 55.0,
+    "test_web_manager_native_pair": 50.0,
+    "test_tui_management": 48.0,
+    "test_tui_host_backup_switches": 46.0,
+    "test_release_artifacts": 38.0,
+    "test_exit_job_cancel": 34.0,
+    "test_tui_backup_integration": 32.0,
+    "test_run_tests": 31.0,
+    "test_web_studio_guest_terminal_oci_load": 30.0,
+    "test_vault": 30.0,
+    "test_tui_live_limit_ui": 29.0,
+    "test_tui_operation_io": 28.0,
+    "test_backups": 28.0,
+    "test_tui_global_interactions": 27.0,
+    "test_studio_installed_foreground": 23.0,
+    "test_quit_fast_sync": 23.0,
+    "test_install_removal": 23.0,
+    "test_tui_management_cards": 22.0,
+    "test_tui_standalone_dashboard": 21.0,
+    "test_global_vault": 21.0,
+    "test_workspace_service": 17.0,
+    "test_channel_bootstrap": 16.0,
+    "test_history_source_lease": 15.0,
+    "test_tui_log_feedback": 13.0,
+    "test_studio_archive_restore_driver": 13.0,
+    "test_web_studio_guest_owner": 12.0,
+    "test_web_enrollment_commit": 12.0,
+    "test_release_channels": 12.0,
+    "test_attachments": 10.0,
+    "test_live_history_sync": 10.0,
+    "test_tui_pressure": 8.0,
+}
 
-def _count_test_methods(path):
-    """Best-effort static count of test_* methods for deterministic LPT sorting."""
+
+def _estimate_module_weight(module_name, path):
+    """Estimate relative module runtime for deterministic LPT bin-packing."""
+    leaf = module_name.split(".")[-1]
+    known = _KNOWN_MODULE_WEIGHTS.get(leaf)
+    if known is not None:
+        return known
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
     except (OSError, SyntaxError, UnicodeDecodeError):
-        return 1
-    count = 0
+        return 1.0
+    sync_count = 0
+    async_count = 0
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             for member in node.body:
-                if isinstance(
-                    member, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and member.name.startswith("test_"):
-                    count += 1
-    return max(count, 1)
+                if isinstance(member, ast.AsyncFunctionDef) and member.name.startswith(
+                    "test_"
+                ):
+                    async_count += 1
+                elif isinstance(member, ast.FunctionDef) and member.name.startswith(
+                    "test_"
+                ):
+                    sync_count += 1
+    if async_count > 0 and ".run_test(" in source:
+        return max(async_count * 4.5 + sync_count * 0.3, 2.0)
+    return max(async_count * 1.0 + sync_count * 0.3, 0.5)
 
 
 def discover_modules(start_dir, pattern="test_*.py"):
@@ -50,6 +116,9 @@ def discover_modules(start_dir, pattern="test_*.py"):
     root = Path(start_dir).resolve()
     if not root.is_dir():
         raise ValueError(f"Test directory does not exist: {root}")
+    patterns = (pattern,) if isinstance(pattern, str) else tuple(pattern)
+    if not patterns:
+        patterns = ("test_*.py",)
     found = []
 
     def walk(directory, prefix):
@@ -58,7 +127,9 @@ def discover_modules(start_dir, pattern="test_*.py"):
             if name.startswith(".") or name == "__pycache__":
                 continue
             if entry.is_file():
-                if name.endswith(".py") and fnmatch.fnmatch(name, pattern):
+                if name.endswith(".py") and any(
+                    fnmatch.fnmatch(name, pat) for pat in patterns
+                ):
                     mod = name[:-3]
                     if mod.isidentifier():
                         full = f"{prefix}.{mod}" if prefix else mod
@@ -73,25 +144,27 @@ def discover_modules(start_dir, pattern="test_*.py"):
 
 
 def order_and_shard(modules, shard_index=1, shard_total=1):
-    """Order modules heavy-first (LPT) and partition cleanly across shards."""
+    """Order modules heavy-first (LPT) and bin-pack cleanly across shards."""
     if shard_total < 1 or not (1 <= shard_index <= shard_total):
         raise ValueError(
             f"Invalid shard {shard_index}/{shard_total}; require 1 <= index <= total."
         )
-    # TUI Pilot modules account for ~70% of suite CPU time; schedule them first
-    # (largest method count first), then all remaining modules largest-first.
-    ranked = sorted(
-        modules,
-        key=lambda item: (
-            0 if item[0].split(".")[-1].startswith("test_tui_") else 1,
-            -_count_test_methods(item[1]),
-            item[0],
-        ),
+    weighted = sorted(
+        ((_estimate_module_weight(name, path), name) for name, path in modules),
+        key=lambda item: (-item[0], item[1]),
     )
-    selected = [
-        item for idx, item in enumerate(ranked) if idx % shard_total == shard_index - 1
-    ]
-    return [name for name, _ in selected]
+    if shard_total == 1:
+        return [name for _, name in weighted]
+    bins = [[] for _ in range(shard_total)]
+    loads = [0.0] * shard_total
+    for weight, name in weighted:
+        target = min(
+            range(shard_total),
+            key=lambda idx: (loads[idx], len(bins[idx]), idx),
+        )
+        bins[target].append(name)
+        loads[target] += weight
+    return bins[shard_index - 1]
 
 
 def _parse_shard(spec):
@@ -142,15 +215,61 @@ def _child_env(base_env, start_dir, repo_root, tmp_dir):
     return env
 
 
-def run_module(module_name, *, python, start_dir, repo_root, base_env):
+def _short_tmp_parent():
+    """Prefer /tmp when caller TMPDIR would risk exceeding AF_UNIX sun_path."""
+    if os.name == "posix" and len(os.fsencode(tempfile.gettempdir())) > 12:
+        if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK):
+            return "/tmp"
+    return None
+
+
+def _make_writable_on_error(func, target, _exc):
+    """Best-effort chmod for read-only test artifacts without following symlinks."""
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return
+    if os.path.islink(target):
+        return
+    mode = 0o700 if os.path.isdir(target) else 0o600
+    try:
+        os.chmod(target, (st.st_mode & 0o777) | mode)
+        parent = os.path.dirname(target)
+        if parent and not os.path.islink(parent):
+            pst = os.lstat(parent)
+            os.chmod(parent, (pst.st_mode & 0o777) | 0o700)
+        func(target)
+    except OSError:
+        return
+
+
+def _cleanup_tempdir(path, *, attempts=6, base_delay=0.03):
+    """Remove a per-module temp dir, tolerating brief post-exit child unlink races."""
+    if os.path.islink(path):
+        return
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path, onerror=_make_writable_on_error)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(base_delay * (attempt + 1))
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def run_module(module_name, *, python, start_dir, repo_root, base_env, timeout=300):
     """Execute one unittest module in an isolated child process and return metrics."""
     started = time.monotonic()
     # Keep per-module TMPDIR flat and ultra-short (e.g. /tmp/tXXXXXXXX = 14 B)
     # so tests that bind AF_UNIX sockets under TMPDIR stay well under Linux's
     # 108-byte sun_path limit.
-    with tempfile.TemporaryDirectory(prefix="t") as mod_tmp:
+    mod_tmp = tempfile.mkdtemp(prefix="t", dir=_short_tmp_parent())
+    timed_out = False
+    try:
         env = _child_env(base_env, start_dir, repo_root, mod_tmp)
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [python, "-B", "-m", "unittest", module_name],
             cwd=str(repo_root),
             env=env,
@@ -159,10 +278,26 @@ def run_module(module_name, *, python, start_dir, repo_root, base_env):
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            returncode = 124
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            stderr += f"\nTIMEOUT: module {module_name} exceeded {timeout}s limit.\n"
+    finally:
+        _cleanup_tempdir(mod_tmp)
     elapsed = time.monotonic() - started
-    stdout = proc.stdout or ""
-    stderr = proc.stderr or ""
     combined = stdout + stderr
     matches = list(_SUMMARY_RE.finditer(stderr))
     ran = int(matches[-1].group(1)) if matches else None
@@ -175,7 +310,8 @@ def run_module(module_name, *, python, start_dir, repo_root, base_env):
         if skip_match:
             skipped = int(skip_match.group(1))
     ok = (
-        proc.returncode == 0
+        not timed_out
+        and returncode == 0
         and ran is not None
         and (ran > 0 or skipped > 0)
         and verdict_ok
@@ -183,7 +319,7 @@ def run_module(module_name, *, python, start_dir, repo_root, base_env):
     return {
         "module": module_name,
         "ok": ok,
-        "returncode": proc.returncode,
+        "returncode": returncode,
         "ran": ran,
         "skipped": skipped,
         "elapsed": elapsed,
@@ -224,8 +360,9 @@ def main(argv=None):
     parser.add_argument(
         "-p",
         "--pattern",
-        default="test_*.py",
-        help="Pattern to match test files (default: test_*.py)",
+        action="append",
+        default=None,
+        help="Pattern(s) to match test files (repeatable; default: test_*.py)",
     )
     parser.add_argument(
         "--workers",
@@ -240,20 +377,29 @@ def main(argv=None):
         help="Deterministic shard selector K/M (default: 1/1)",
     )
     parser.add_argument(
+        "--module-timeout",
+        type=float,
+        default=300.0,
+        help="Per-module subprocess timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
         "--github-annotations",
         action="store_true",
         help="Emit safe ::error annotations (identifiers only) on failure",
     )
     args = parser.parse_args(argv)
+    if args.module_timeout <= 0:
+        parser.error("--module-timeout must be > 0.")
 
     start_dir = Path(args.start_dir).resolve()
     repo_root = Path.cwd().resolve()
     shard_index, shard_total = args.shard
 
-    discovered = discover_modules(start_dir, args.pattern)
+    patterns = tuple(args.pattern) if args.pattern else ("test_*.py",)
+    discovered = discover_modules(start_dir, patterns)
     if not discovered:
         print(
-            f"No test modules matching {args.pattern!r} found under {start_dir}.",
+            f"No test modules matching {patterns!r} found under {start_dir}.",
             file=sys.stderr,
         )
         return 1
@@ -290,6 +436,7 @@ def main(argv=None):
                 start_dir=start_dir,
                 repo_root=repo_root,
                 base_env=base_env,
+                timeout=args.module_timeout,
             ): mod
             for mod in modules
         }
@@ -313,6 +460,12 @@ def main(argv=None):
                 failures.append(res)
 
     wall = time.monotonic() - wall_start
+    if len(results) != len(modules):
+        print(
+            f"\nFAILED: incomplete module accounting ({len(results)}/{len(modules)}).",
+            file=sys.stderr,
+        )
+        return 1
     if failures:
         failures.sort(key=lambda r: r["module"])
         print("\n================ FAILURES ================", file=sys.stderr)

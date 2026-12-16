@@ -5,6 +5,11 @@ import copy
 import importlib.util
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from contextlib import asynccontextmanager
 from unittest.mock import Mock, patch
 from urllib.parse import urlparse
@@ -90,7 +95,7 @@ class NativeStore:
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class DeleteNotificationTests(unittest.IsolatedAsyncioTestCase):
+class DeleteNotificationTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

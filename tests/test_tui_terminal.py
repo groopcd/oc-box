@@ -7,6 +7,11 @@ import subprocess
 import sys
 import time
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
 from oc_box import tui_terminal as terminal
@@ -461,7 +466,7 @@ except ImportError:
 @unittest.skipIf(
     App is None or terminal.pyte is None, "optional Textual/pyte not installed"
 )
-class NativeTerminalTests(unittest.IsolatedAsyncioTestCase):
+class NativeTerminalTests(FastAsyncioTestCase):
     def app(self):
         class TerminalApp(App):
             BINDINGS = [("ctrl+c", "count_ctrl_c", "Synthetic dashboard shortcut")]

@@ -52,6 +52,12 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: none
+          # Inline config works uniformly on off-ref advisory checkouts and keeps
+          # 100% of production/tooling/workflow/website sources scanned while
+          # excluding synthetic test files under tests/.
+          config: |
+            paths-ignore:
+              - tests
       - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4
         with:
           output: ${{ runner.temp }}/oc-box-codeql

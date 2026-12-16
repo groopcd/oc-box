@@ -1,6 +1,11 @@
 """Synthetic Textual apps only: no desktop clipboard, clients or user state."""
 
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 try:
@@ -137,7 +142,7 @@ if App is not None:
 
 
 @unittest.skipIf(App is None, "optional Textual not installed")
-class ClipboardTests(unittest.IsolatedAsyncioTestCase):
+class ClipboardTests(FastAsyncioTestCase):
     async def mouse(self, app, pilot, kind, widget, offset=(0, 0), button=1):
         """Use App routing, including its real same-widget Click synthesis."""
         x = widget.content_region.x + offset[0]

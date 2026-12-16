@@ -2,6 +2,11 @@
 
 import importlib.util
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -20,7 +25,7 @@ MIRROR = "Synthetic mirror record"
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class LogCopyScopeTests(unittest.IsolatedAsyncioTestCase):
+class LogCopyScopeTests(FastAsyncioTestCase):
     async def open_logs(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

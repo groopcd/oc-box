@@ -4,6 +4,11 @@ import copy
 import importlib.util
 import re
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -118,7 +123,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class PressureTests(unittest.IsolatedAsyncioTestCase):
+class PressureTests(FastAsyncioTestCase):
     async def open_fleet(self, app, pilot):
         button = app.query_one("#show-fleet-pressure", Button)
         button.scroll_visible(animate=False)

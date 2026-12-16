@@ -5,6 +5,11 @@ import copy
 import importlib.util
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
@@ -25,7 +30,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class DisplayPerformanceTests(unittest.IsolatedAsyncioTestCase):
+class DisplayPerformanceTests(FastAsyncioTestCase):
     async def ready(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

@@ -3,6 +3,11 @@
 import importlib.util
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, PropertyMock, patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -24,7 +29,7 @@ SECRET = "synthetic-only-private-123"
 
 
 @unittest.skipUnless(AVAILABLE, "optional UI dependencies unavailable")
-class BackupPrivacyIntegrationTests(unittest.IsolatedAsyncioTestCase):
+class BackupPrivacyIntegrationTests(FastAsyncioTestCase):
     def setUp(self):
         policy = patch.object(
             tui_operation_io, "_read_core_pattern", return_value=b"core\n"
