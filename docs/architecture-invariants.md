@@ -457,9 +457,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   composer draft or an inactivity guarantee. The broker admits eligible stable
   V2 only after a verified ClientMCP handshake on the existing authenticated
   private owner. Keep direct queue admission limited to tested scheduler
-  semantics; API declarations alone do not prove `resume: false` behavior.
-  Refuse observed staged reverts and document the residual native
-  check/admission race; no host acceptance follows from offline probes.
+  semantics (`DIRECT_RELEASES` fast-path or container-side isolated behavioral
+  probing via `probe_direct_queue_capability` verifying `resume: false` inbox
+  queuing without activation or context drain, preserving guarded
+  `/proc/<self>/fd/<n>` executable pins); API declarations alone do not prove
+  `resume: false` behavior. Refuse observed staged reverts and document the
+  residual native check/admission race; no host acceptance follows from offline
+  probes.
 - **`host_drop.py` / `host_drop_input.py` / `host_drop_io.py` /
   `workspace_preferences.py`**: Native TUI input bridge, enabled by default per
   workspace on supported clients. `workspace_preferences.py` stores private

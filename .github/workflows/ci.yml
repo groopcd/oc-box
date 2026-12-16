@@ -117,15 +117,58 @@ jobs:
           "$RUNNER_TEMP/global-vault-tests/bin/python" -B tests/smoke_build_permissions_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           "$RUNNER_TEMP/global-vault-tests/bin/python" -B tests/smoke_global_vault_host_helpers.py --opencode-v2 "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
 
-  opencode-v23-history:
+  opencode-v23-floor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install exact OpenCode 2.3.0 floor in temporary storage
+        run: |
+          apt_root=$(mktemp -d /tmp/oc-box-ci-apt.XXXXXXXX)
+          chmod 755 "$apt_root"
+          apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --mirror azure --force-ipv4)
+          sudo apt-get -c "$apt_config" update
+          sudo apt-get -c "$apt_config" install -y --no-install-recommends poppler-utils
+          npm install --prefix "$RUNNER_TEMP/opencode-v23-floor" --ignore-scripts --no-audit --no-fund @opencode/cli@2.3.0
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
+          "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode" --version
+      - name: Offline native integration without OpenCode 1.x
+        run: >-
+          python3 -B tests/smoke_v2.py --v2-only
+          --opencode "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
+      - name: Offline native contract for the V2-only host lifecycle fixture
+        run: >-
+          python3 -B tools/test_v2_lifecycle_native.py --native-version 2.3.0
+          --opencode-v2 "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
+      - name: Offline exact 2.3.0 global-vault host helpers
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v23-vault-tests"
+          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=44'
+          "$RUNNER_TEMP/v23-vault-tests/bin/python" -B tests/smoke_global_vault_host_helpers.py \
+            --native-version 2.3.0 \
+            --opencode-v2 "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
+      # Retain the 2.3.0 schedule-table snapshot contract alongside 2.3.1+ automation.
+      - name: Native 2.3.0 schedule-table retained-subagent recovery regression
+        run: >-
+          python3 -B tests/smoke_history_subagent_recovery_v2.py
+          --opencode "$RUNNER_TEMP/opencode-v23-floor/node_modules/@opencode/cli-linux-x64/bin/opencode"
+
+  opencode-v2-series:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # Retain the original regression and follow stable 2.3 patches without
-        # another patch-version allowlist edit. The fixture records exact identity.
-        opencode: ['2.3.0', '~2.3.0']
+        # Follow latest patches of maintained 2.3.x and 2.4.x series without
+        # per-patch allowlist edits; current 2.x (@opencode/cli@2) runs below.
+        opencode: ['~2.3.0', '~2.4.0']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -135,138 +178,45 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install unmodified OpenCode ${{ matrix.opencode }} in temporary storage
+        env:
+          OPENCODE_SPEC: ${{ matrix.opencode }}
         run: |
-          npm install --prefix "$RUNNER_TEMP/opencode-v23" --ignore-scripts --no-audit --no-fund @opencode/cli@${{ matrix.opencode }}
-          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-          test -x "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-      - name: Record the exact selected native version
-        run: '"$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode" --version'
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-series" --ignore-scripts --no-audit --no-fund "@opencode/cli@$OPENCODE_SPEC"
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-series/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          "$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode" --version
       - name: Native retained-subagent history snapshot regression
         run: >-
           python3 -B tests/smoke_history_subagent_recovery_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-      - name: Native foreground interruption and queued-input preservation
-        run: >-
-          python3 -B tests/smoke_history_subagent_recovery_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-          --foreground
-      - name: Native abrupt foreground loss and partial archival preservation
-        run: >-
-          python3 -B tests/smoke_history_subagent_recovery_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-          --foreground --producer-close abrupt
-      - name: Native host-file click and input recovery smoke
+          --opencode "$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
+      - name: Native 2.3.x foreground interruption and abrupt-loss preservation
+        if: matrix.opencode == '~2.3.0'
         run: |
-          python3 -m venv "$RUNNER_TEMP/host-file-open-tests"
-          "$RUNNER_TEMP/host-file-open-tests/bin/python" -m pip install 'pyte>=0.8.2,<0.9'
-          "$RUNNER_TEMP/host-file-open-tests/bin/python" -B tests/smoke_file_preview_v2.py \
-            --opencode "$RUNNER_TEMP/opencode-v23/node_modules/.bin/opencode"
-
-  opencode-v24-history:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - opencode: '2.4.0'
-            sha256: 7915c1cf09fac2fa475dc5f2e008486579da1c181a439699e2097ac3866f1da3
-          - opencode: '2.4.1'
-            sha256: ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152
-          - opencode: '2.4.2'
-            sha256: 523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.13'
-      - name: Install exact OpenCode ${{ matrix.opencode }} in temporary storage
-        env:
-          NATIVE_VERSION: ${{ matrix.opencode }}
-          NATIVE_SHA256: ${{ matrix.sha256 }}
-        run: |
-          npm install --prefix "$RUNNER_TEMP/opencode-v24" --ignore-scripts \
-            --no-audit --no-fund "@opencode/cli-linux-x64@$NATIVE_VERSION"
-          binary="$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          printf '%s  %s\n' "$NATIVE_SHA256" "$binary" | sha256sum -c -
-      - name: Validate bounded resource pressure notifications
-        if: matrix.opencode == '2.4.0'
-        run: node --test tests/opencode_resource_pressure.test.mjs
-      # The 2.4.2 row qualifies only the ordinary serial source lease.
-      - name: Native activity timeline dates without session or model input changes
-        if: matrix.opencode == '2.4.0' || matrix.opencode == '2.4.1'
-        run: |
-          node --test tests/opencode_activity_timeline.test.mjs tests/opencode_inline_timestamps.test.mjs
-          python3 -B tests/smoke_activity_timeline_v2.py \
-            --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          python3 -B tests/smoke_activity_timeline_v2.py --inline \
-            --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-      - name: Native queued input and claim preservation across clean and abrupt exits
-        if: matrix.opencode == '2.4.0' || matrix.opencode == '2.4.1'
-        run: |
-          binary="$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary"
+          binary="$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
           python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary" --foreground
           python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary" \
             --foreground --producer-close abrupt
-      - name: Native stopped-origin manual source reuse and bounded refusals
-        env:
-          NATIVE_VERSION: ${{ matrix.opencode }}
-        run: >-
-          python3 -B tests/smoke_history_source_v24.py
-          --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          --release "$NATIVE_VERSION"
-      # These adapters have independent, behavior-tested release profiles.
-      # A floating OpenCode install can correctly refuse an unverified profile.
-      - name: Native host attachment broker and direct queue on verified OpenCode 2.4.1
-        if: matrix.opencode == '2.4.1'
+      - name: Native 2.4.x activity timeline and inline timestamps
+        if: matrix.opencode == '~2.4.0'
+        run: |
+          binary="$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          python3 -B tests/smoke_activity_timeline_v2.py --opencode "$binary"
+          python3 -B tests/smoke_activity_timeline_v2.py --inline --opencode "$binary"
+      - name: Native 2.4.x stopped-origin quiet history source and bounded refusals
+        if: matrix.opencode == '~2.4.0'
+        run: |
+          binary="$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          release=$(python3 -c 'import sys; from oc_box import opencode_compat; print(opencode_compat.version(sys.argv[1]))' "$("$binary" --version)")
+          python3 -B tests/smoke_history_source_v24.py --opencode "$binary" --release "$release"
+      - name: Native 2.4.x host attachment broker and direct-queue probe
+        if: matrix.opencode == '~2.4.0'
         run: >-
           python3 -B tests/smoke_attachments_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-series/node_modules/@opencode/cli-linux-x64/bin/opencode"
 
-  opencode-v2-native-2-3-lifecycle:
+  opencode-v2-current:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.13'
-      - name: Install exact OpenCode 2.3.0 for the V2-only lifecycle fixtures
-        run: |
-          apt_root=$(mktemp -d /tmp/oc-box-ci-apt.XXXXXXXX)
-          chmod 755 "$apt_root"
-          apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --mirror azure --force-ipv4)
-          sudo apt-get -c "$apt_config" update
-          sudo apt-get -c "$apt_config" install -y --no-install-recommends poppler-utils
-          npm install --prefix "$RUNNER_TEMP/opencode-v2-native-2-3" --ignore-scripts --no-audit --no-fund @opencode/cli@2.3.0
-          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
-          test -x "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
-      - name: Offline native integration without OpenCode 1.x
-        run: >-
-          python3 -B tests/smoke_v2.py --v2-only
-          --opencode "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
-      - name: Offline native contract for the V2-only host lifecycle fixture
-        run: >-
-          python3 -B tools/test_v2_lifecycle_native.py --native-version 2.3.0
-          --opencode-v2 "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
-      - name: Offline exact 2.3.0 global-vault host helpers
-        run: |
-          python3 -m venv "$RUNNER_TEMP/v23-vault-tests"
-          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=44'
-          "$RUNNER_TEMP/v23-vault-tests/bin/python" -B tests/smoke_global_vault_host_helpers.py \
-            --native-version 2.3.0 \
-            --opencode-v2 "$RUNNER_TEMP/opencode-v2-native-2-3/node_modules/.bin/opencode"
-
-  opencode-v2-current-web-tabs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -277,44 +227,71 @@ jobs:
           python-version: '3.13'
       - name: Install current stable OpenCode 2.x in temporary storage
         run: |
-          npm install --prefix "$RUNNER_TEMP/opencode-v2-web" --ignore-scripts --no-audit --no-fund '@opencode/cli@2'
-          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
-          test -x "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+          npm install --prefix "$RUNNER_TEMP/opencode-v2-current" --ignore-scripts --no-audit --no-fund '@opencode/cli@2'
+          ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
+          test -x "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode" --version
+      - name: Pure Node add-on unit tests
+        run: >-
+          node --test
+          tests/opencode_resource_pressure.test.mjs
+          tests/opencode_activity_timeline.test.mjs
+          tests/opencode_inline_timestamps.test.mjs
       - name: Native Studio live attach and session smoke
-        run: |
-          opencode="$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
-          "$opencode" --version
-          python3 -B tests/smoke_web_studio_live_v2.py --opencode "$opencode"
+        run: >-
+          python3 -B tests/smoke_web_studio_live_v2.py
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
       - name: Native public TUI reports
         run: >-
           python3 -B tests/smoke_ui_state_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
       - name: Native Ctrl-click handoff on current stable OpenCode 2.x
         run: |
           python3 -m venv "$RUNNER_TEMP/host-file-open-current-tests"
           "$RUNNER_TEMP/host-file-open-current-tests/bin/python" -m pip install 'pyte>=0.8.2,<0.9'
           "$RUNNER_TEMP/host-file-open-current-tests/bin/python" -B tests/smoke_file_preview_v2.py \
-            --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+            --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
           for hook in missing incompatible dragging; do
             "$RUNNER_TEMP/host-file-open-current-tests/bin/python" -B tests/smoke_file_preview_v2.py \
-              --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode" --hook-state "$hook"
+              --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode" --hook-state "$hook"
           done
       - name: Native host-drop composer handoff on current stable OpenCode 2.x
         run: >-
           python3 -B tests/smoke_host_drop_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
       - name: Native image preview preference isolation on current stable OpenCode 2.x
         run: >-
           python3 -B tests/smoke_image_preview_preferences_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
       - name: Native host credential round trip on current stable OpenCode 2.x
         run: >-
           python3 -B tests/smoke_host_backup_auth_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
       - name: Native host archive sync on current stable OpenCode 2.x
         run: >-
           python3 -B tests/smoke_session_sync_v2.py
-          --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+      - name: Native activity timeline and inline timestamps on current stable OpenCode 2.x
+        run: |
+          binary="$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          python3 -B tests/smoke_activity_timeline_v2.py --opencode "$binary"
+          python3 -B tests/smoke_activity_timeline_v2.py --inline --opencode "$binary"
+      - name: Native stopped-origin quiet history source on current stable OpenCode 2.x
+        run: |
+          binary="$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          release=$(python3 -c 'import sys; from oc_box import opencode_compat; print(opencode_compat.version(sys.argv[1]))' "$("$binary" --version)")
+          python3 -B tests/smoke_history_source_v24.py --opencode "$binary" --release "$release"
+      - name: Native host attachment broker and direct-queue probe on current stable OpenCode 2.x
+        run: >-
+          python3 -B tests/smoke_attachments_v2.py
+          --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+      - name: Native retained-subagent, foreground, and abrupt recovery on current stable OpenCode 2.x
+        run: |
+          binary="$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary"
+          python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary" --foreground
+          python3 -B tests/smoke_history_subagent_recovery_v2.py --opencode "$binary" \
+            --foreground --producer-close abrupt
 
   opencode-v2-runtime-upgrade:
     runs-on: ubuntu-latest

@@ -49,6 +49,7 @@ ADMISSION_UNVERIFIED = (
 TARGET_REFUSALS = {
     "private-auth": "Private OpenCode authentication was refused. Check the running workspace owner.",
     "native-version": "Native OpenCode identity does not match the workspace version. Check the running workspace owner.",
+    "direct-unverified": DIRECT_UNVERIFIED,
     "session-unavailable": "Native target could not be verified; choose a current session in this workspace.",
     "session-scope": "Native target is outside the registered workspace directory; choose a session in this workspace.",
     "session-revert": "Target has a staged revert; resolve it in OpenCode before attaching.",
@@ -211,28 +212,33 @@ class Broker:
 def native(box, data, connection, session, *, prompt=None, broker=False):
     """Fixed private transport; file bytes never enter native argv or env."""
     operation = "broker-check" if broker else "send" if prompt is not None else "check"
+    version = data["opencode_version"]
+    needs_probe = not broker and version not in attachment_io.DIRECT_RELEASES
     payload = {
         "operation": operation,
         "session": session,
         "directory": box.container_project(data),
-        "version": data["opencode_version"],
+        "version": version,
     }
     if prompt is not None:
         payload["prompt"] = prompt
     try:
+        helper_args = [
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            (box.PACKAGE / "attachment_io.py").read_text(),
+            connection["url"],
+        ]
+        if needs_probe:
+            helper_args.append(box.CONTAINER_OPENCODE)
         command = box.workspace_service.client_command(
             box,
             data,
             connection,
-            [
-                "python3",
-                "-I",
-                "-S",
-                "-B",
-                "-c",
-                (box.PACKAGE / "attachment_io.py").read_text(),
-                connection["url"],
-            ],
+            helper_args,
         )
         result = box.run(
             command,
@@ -241,7 +247,7 @@ def native(box, data, connection, session, *, prompt=None, broker=False):
             capture=True,
             private=True,
             check=False,
-            timeout=40,
+            timeout=50 if needs_probe else 40,
         )
         response = json.loads(result.stdout)
         if (
@@ -643,8 +649,6 @@ def cli(box, arguments):
         raise box.BoxError(
             "Host image attachments require a registered workspace using a stable OpenCode V2 release."
         )
-    if not args.broker and version not in attachment_io.DIRECT_RELEASES:
-        raise box.BoxError(DIRECT_UNVERIFIED)
     try:
         with contextlib.ExitStack() as lease:
             try:
