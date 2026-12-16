@@ -246,17 +246,23 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     });
   }
 
-  async function withPriority(fn) {
+  let priorityChain = Promise.resolve();
+  function withPriority(fn) {
     priorityOps += 1;
-    try {
-      const dl = performance.now() + 10000;
-      while ((pending || opening) && alive() && performance.now() < dl) {
-        await waitForIdle(Math.max(50, dl - performance.now()));
+    const run = async () => {
+      try {
+        const dl = performance.now() + 10000;
+        while ((pending || opening) && alive() && performance.now() < dl) {
+          await waitForIdle(Math.max(50, dl - performance.now()));
+        }
+        return await fn();
+      } finally {
+        priorityOps -= 1;
       }
-      return await fn();
-    } finally {
-      priorityOps -= 1;
-    }
+    };
+    const next = priorityChain.then(run, run);
+    priorityChain = next.then(() => {}, () => {});
+    return next;
   }
   let stockFrame = null, stockMounted = false, stockWindow = null;
   let originalCheck = null;
@@ -415,7 +421,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let lastAssistantDigest = "";
   let markSessionOpened = () => {};
   let renameSessionLocal = () => {};
-  let notifyAssistantTalked = () => {};
+  let setSessionBlink = () => {};
+  let reportTuiSync = () => {};
   let applyStudioLayout = () => {};
   let focusRailSearch = () => {};
   let slashApi = null;
@@ -454,6 +461,31 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       .filter(m => m && m.role === "assistant")
       .map(m => `${m.id}:${typeof m.text === "string" ? m.text.length : 0}`)
       .join("|");
+  }
+
+  async function createNewSession() {
+    if (!liveRail || !alive()) return;
+    slashApi?.hideAll();
+    if (mount.hidden) show(false);
+    const ok = await withPriority(async () => {
+      if (!alive() || pending || opening) return false;
+      const created = await action(14, JSON.stringify({ action: "create" }));
+      if (!alive() || !created?.ok || typeof created.switchSession !== "string") return false;
+      reportTuiSync(created.tuiSynced);
+      if (!promoteDraftSession(created.switchSession, created.session || null)) return false;
+      await load(true);
+      return true;
+    });
+    if (!alive()) return;
+    if (ok) {
+      composer?.focus?.();
+      if (refreshRail) void refreshRail({ wait: true });
+      if (refreshSidebar) void refreshSidebar();
+      if (liveRail) scheduleChatPoll(2500);
+      return;
+    }
+    // Fallback to local draft if session creation was unavailable.
+    openNewChatDraft();
   }
 
   function openNewChatDraft() {
@@ -653,7 +685,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         forceScrollEnd = false;
         if (stick) scrollTranscriptToEnd();
         else transcriptMount.scrollTop = prevTop;
-        if (assistantSpoke) notifyAssistantTalked(sid);
         if (refreshSidebar) void refreshSidebar();
       }
     } catch { /* silent retry on next poll tick */ }
@@ -845,6 +876,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       draftAgent = "";
       root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
       chatChoice.dataset.session = nextID;
+      syncRailActive(nextID, nextTitle);
       composer?.refresh();
       const ticket = transcript.begin();
       if (ticket === null) return;
@@ -881,8 +913,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
         alive, runLive, listenerOptions, getSessionId: () => root.sessionID, switchSession,
         openNewChatDraft,
+        createNewSession,
         onDashboardPrefsChange: p => {
           transcript.setInlineTimestamps?.(p?.inlineTimestamps !== false);
+          setSessionBlink(p?.sessionBlink !== false);
         },
       });
       syncRailActive = shell.syncRailActive;
@@ -893,7 +927,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       hydrateDashboardPrefs = shell.hydrateDashboardPrefs || null;
       markSessionOpened = shell.markSessionOpened || (() => {});
       renameSessionLocal = shell.renameSessionLocal || (() => {});
-      notifyAssistantTalked = shell.notifyAssistantTalked || (() => {});
+      setSessionBlink = shell.setSessionBlink || (() => {});
+      reportTuiSync = shell.reportTuiSync || (() => {});
       applyStudioLayout = shell.applyLayout || (() => {});
       focusRailSearch = shell.focusRailSearch || (() => {});
     }
@@ -910,7 +945,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       renderMarkdown: livePanelsMod?.renderMarkdown,
       isDraft: () => root.sessionID === NEW_DRAFT_ID,
       getSessionId: () => root.sessionID,
-      openNewChatDraft,
+      openNewChatDraft: () => { setTimeout(() => { if (alive()) void createNewSession(); }, 0); },
       promoteDraftSession,
       switchSession,
       reloadTranscript: () => { setTimeout(() => { if (alive()) void load(false); }, 0); },

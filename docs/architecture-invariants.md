@@ -577,10 +577,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   ambiguous reports never justify focus guesses. Bound receipt freshness, retain
   sequence/release high-water history through expiry, and fail closed at
   capacity without evicting replay protection. The optional `tabAction` RPC
-  event (`open`/`close`) forwards only to the verified fresh `owner-tui` with
-  `tabsEnabled === true`, matching generation and exact client ID; native TUI
-  remains the sole writer of `tabs.json` and `close` never archives or deletes
-  a session.
+  event (`open`/`close`) forwards only to the verified fresh `owner-tui` or
+  unambiguous `single-tui` with `tabsEnabled === true`, matching generation and
+  exact client ID; native TUI remains the sole writer of `tabs.json` and `close`
+  never archives or deletes a session.
 - **Live Web Studio chat extensions (`web_studio_commands.py` /
   `web_manager_slash.mjs`)**: Served and dispatched only in live full mode
   (`auto_panels=True`, neither `--read-only` nor `--send-only`) over signed

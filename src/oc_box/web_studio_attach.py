@@ -1373,6 +1373,9 @@ class AttachedStudioOwner:
             "inline_timestamps": bool(
                 web_prefs.get("inline_timestamps", web_defaults["inline_timestamps"])
             ),
+            "session_blink": bool(
+                web_prefs.get("session_blink", web_defaults["session_blink"])
+            ),
         }
 
         configured = status_report.configured_limits(self.data)
@@ -1425,6 +1428,13 @@ class AttachedStudioOwner:
                         "message": "Invalid value for inline_timestamps.",
                     }
                 web_updates["inline_timestamps"] = data["inline_timestamps"]
+            if "session_blink" in data and data["session_blink"] is not None:
+                if type(data["session_blink"]) is not bool:
+                    return {
+                        "ok": False,
+                        "message": "Invalid value for session_blink.",
+                    }
+                web_updates["session_blink"] = data["session_blink"]
             if not web_updates:
                 return {"ok": False, "message": "No dashboard preferences provided."}
             try:

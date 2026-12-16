@@ -96,7 +96,7 @@ function makeGauge(document, pct, tone) {
 export function mountLiveStudioPanels({
   document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange = null,
 }) {
-  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy", inlineTimestamps: true };
+  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy", inlineTimestamps: true, sessionBlink: true };
 
   function applyDashboardPrefs(raw) {
     if (!raw || typeof raw !== "object") return;
@@ -109,6 +109,9 @@ export function mountLiveStudioPanels({
     }
     if (typeof raw.inline_timestamps === "boolean") {
       livePrefs.inlineTimestamps = raw.inline_timestamps;
+    }
+    if (typeof raw.session_blink === "boolean") {
+      livePrefs.sessionBlink = raw.session_blink;
     }
     if (document.documentElement?.dataset) {
       document.documentElement.dataset.studioTheme = livePrefs.theme;
@@ -776,6 +779,8 @@ export function mountLiveStudioPanels({
     themeLbl.append(themeSp, themeSel);
     const [tsLbl, tsInp] = makeCheck("Show inline timestamps when OpenCode talks", livePrefs.inlineTimestamps);
     tsInp.id = "studio-pref-web-inline-timestamps";
+    const [blinkLbl, blinkInp] = makeCheck("Blink background sessions when OpenCode talks", livePrefs.sessionBlink);
+    blinkInp.id = "studio-pref-web-session-blink";
     const dashNotice = document.createElement("p");
     dashNotice.className = "studio-settings-note";
     dashNotice.setAttribute("role", "status");
@@ -790,6 +795,7 @@ export function mountLiveStudioPanels({
           refresh_interval: sec,
           theme: themeSel.value,
           inline_timestamps: tsInp.checked,
+          session_blink: blinkInp.checked,
         };
       };
       applyDashboardPrefs(readValues());
@@ -817,7 +823,8 @@ export function mountLiveStudioPanels({
     intInp.addEventListener("change", () => { void applyDash(); });
     themeSel.addEventListener("change", () => { void applyDash(); });
     tsInp.addEventListener("change", () => { void applyDash(); });
-    dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, dashNotice);
+    blinkInp.addEventListener("change", () => { void applyDash(); });
+    dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, blinkLbl, dashNotice);
 
     // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
     const prefCard = makeCard("Workspace preferences (future client launches)");
@@ -2635,7 +2642,15 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   const button = document.createElement("button");
   button.className = "send";
   button.type = "button";
-  button.append(_compSvg(document, "M12 20V4m-6 6 6-6 6 6"), " Send");
+  const sendIcon = _compSvg(document, "M12 20V4m-6 6 6-6 6 6");
+  sendIcon.setAttribute("class", "icon send-icon");
+  const sendSpinner = document.createElement("span");
+  sendSpinner.className = "send-spinner";
+  sendSpinner.setAttribute("aria-hidden", "true");
+  const sendLabel = document.createElement("span");
+  sendLabel.className = "send-label";
+  sendLabel.textContent = "Send";
+  button.append(sendIcon, sendSpinner, sendLabel);
   foot.append(attachBtn, fileInput, button);
   const note = document.createElement("p");
   note.id = noteID;
@@ -2748,14 +2763,18 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   function render() {
     mount.hidden = draft === null;
     if (editor) editor.disabled = draft === null;
+    const isSending = draft !== null && pending !== null && pending === draft;
     attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
     button.disabled = !draft?.valid || pending !== null || staging || composing ||
       (editor !== null && editor.value !== draft.text);
+    button.classList.toggle("is-sending", isSending);
+    button.setAttribute("aria-busy", String(isSending));
+    sendLabel.textContent = isSending ? "Sending…" : "Send";
     renderTray();
     const copy = draft === null ? ""
       : staging ? "Reading attachment…"
       : pending === null ? draft.notice
-      : pending === draft ? "Sending to native OpenCode…" : "Waiting for a previous Send to settle…";
+      : pending === draft ? (draft.notice || "Sending to native OpenCode…") : "Waiting for a previous Send to settle…";
     if (status.textContent !== copy) status.textContent = copy;
   }
 
@@ -2879,6 +2898,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     editor.placeholder = "Ask about the workspace… (Enter to send, Shift+Enter for newline, drop/paste images or files)";
     editor.addEventListener("input", ev => {
       if (!ev.isTrusted || draft === null || !stillCurrent(draft)) return;
+      if (!ev.isComposing) composing = false;
       const val = editor.value;
       if (val !== draft.text) draft.revision = {};
       if (val.length > _COMP_MAX_TEXT) {
@@ -2892,6 +2912,12 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
       render();
       options.onInput?.(draft.text, editor);
     });
+    editor.addEventListener("blur", () => {
+      if (composing) {
+        composing = false;
+        render();
+      }
+    });
     editor.addEventListener("compositionstart", ev => {
       if (!ev.isTrusted || draft === null) return;
       composing = true;
@@ -2903,9 +2929,10 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
       render();
     });
     editor.addEventListener("keydown", ev => {
-      if (!ev.isTrusted || ev.isComposing || composing) return;
+      if (!ev.isTrusted || composing || (ev.isComposing && ev.keyCode === 229)) return;
       if (options.onKeyDown?.(ev, editor) === true) return;
-      if (ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      const isEnter = ev.key === "Enter" || ev.key === "Return" || ev.code === "Enter" || ev.code === "NumpadEnter";
+      if (!isEnter || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
       void triggerSend();
     });
@@ -2990,7 +3017,8 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     if (!draft || !editor || pending !== null) return;
     const str = String(nextText ?? "");
     if (str.length > _COMP_MAX_TEXT) return;
-    editor.value = draft.text = str;
+    editor.value = str;
+    draft.text = editor.value;
     draft.revision = {};
     draft.notice = "";
     revalidate(draft);
@@ -3027,7 +3055,7 @@ const _STUDIO_LAYOUT_NOTES = Object.freeze({
 export function mountLiveStudioShell({
   document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
   alive, runLive, listenerOptions, getSessionId, switchSession,
-  openNewChatDraft = null, onDashboardPrefsChange = null,
+  openNewChatDraft = null, createNewSession = null, onDashboardPrefsChange = null,
 }) {
   const svgNS = "http://www.w3.org/2000/svg";
   const icon = pathD => {
@@ -3126,6 +3154,7 @@ export function mountLiveStudioShell({
   const rail = document.createElement("aside");
   rail.id = "studio-sessions-rail";
   rail.setAttribute("aria-label", "Workspace sessions");
+  rail.dataset.sessionBlink = "true";
   const railHead = document.createElement("div");
   railHead.className = "studio-rail-head";
   const railHeading = document.createElement("h2");
@@ -3142,9 +3171,23 @@ export function mountLiveStudioShell({
   newChatBtn.textContent = "+";
   newChatBtn.title = "New chat (/new)";
   newChatBtn.setAttribute("aria-label", "New chat");
-  newChatBtn.addEventListener("click", ev => {
-    if (!ev.isTrusted || !alive()) return;
+  let creatingChat = false;
+  newChatBtn.addEventListener("click", async ev => {
+    if (!ev.isTrusted || !alive() || creatingChat) return;
     if (mainEl.dataset.layout === "manager") applyLayout("studio");
+    if (typeof createNewSession === "function") {
+      creatingChat = true;
+      newChatBtn.disabled = true;
+      newChatBtn.textContent = "…";
+      try {
+        await createNewSession();
+      } finally {
+        creatingChat = false;
+        newChatBtn.disabled = false;
+        newChatBtn.textContent = "+";
+      }
+      return;
+    }
     openNewChatDraft?.();
   });
   railHeadActions.append(railLive, newChatBtn);
@@ -3159,6 +3202,9 @@ export function mountLiveStudioShell({
 
   let historyOpen = null;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
+  let lastRailLayoutKey = "";
+  let tuiSyncHint = "";
+  let sessionBlinkEnabled = true;
   // Studio open-tabs overlay (Option 2B): synced with live TUI tabs via ui-state
   // RPC when available, with immediate local open/close state in Web Studio.
   const studioAddedTabs = new Map(); // id -> cached item metadata
@@ -3166,15 +3212,33 @@ export function mountLiveStudioShell({
   let lastTuiTabSet = new Set();
   let lastNonDraftSession = null;
 
-  // Session activity / blink state (Item 5): blinks both active and background
-  // sessions when OpenCode talks, plus keeps a subtle unread dot on unselected
-  // sessions until opened.
+  // Background-only session activity / blink state (Bug 4 + persistent setting):
+  // never blinks the currently open chat; only blinks non-current background sessions
+  // when OpenCode talks and keeps a subtle unread dot until opened.
   let railInitialized = false;
   const prevRunning = new Map();
   const prevAssistant = new Map();
   const blinkingUntil = new Map();
   const unreadSessions = new Set();
   let blinkClearTimer = null;
+
+  function setSessionBlink(enabled) {
+    sessionBlinkEnabled = Boolean(enabled);
+    if (rail.dataset) rail.dataset.sessionBlink = sessionBlinkEnabled ? "true" : "false";
+    applyRowActivityClasses();
+  }
+
+  function reportTuiSync(synced) {
+    if (synced === true) {
+      if (tuiSyncHint) {
+        tuiSyncHint = "";
+        updateFooter();
+      }
+    } else if (synced === false && railData.tuiStatus === "valid") {
+      tuiSyncHint = "TUI tab sync unavailable — restart workspace with oc-box 2.1.35+.";
+      updateFooter();
+    }
+  }
 
   function scheduleBlinkClear() {
     if (blinkClearTimer !== null) {
@@ -3199,25 +3263,33 @@ export function mountLiveStudioShell({
     }, Math.max(120, soonest - now + 40));
   }
 
-  function applyRowActivityClasses() {
+  function applyRowActivityClasses(overrideActiveId = null) {
     const now = Date.now();
-    const activeId = getSessionId();
+    const activeId = overrideActiveId || getSessionId();
     for (const btn of list.querySelectorAll("button.studio-rail-item")) {
       const sid = btn.dataset.sessionId;
-      if (!sid || sid === NEW_CHAT_DRAFT_ID) continue;
+      if (!sid) continue;
+      const isCur = sid === activeId;
+      btn.setAttribute("aria-current", String(isCur));
+      if (sid === NEW_CHAT_DRAFT_ID) continue;
       const isRunning = prevRunning.get(sid) === true;
-      const isBlink = (blinkingUntil.get(sid) ?? 0) > now;
-      const isUnread = sid !== activeId && unreadSessions.has(sid);
-      btn.classList.toggle("is-talking", isRunning);
+      const showAlerts = !isCur && sessionBlinkEnabled;
+      const isBlink = showAlerts && (blinkingUntil.get(sid) ?? 0) > now;
+      const isUnread = showAlerts && unreadSessions.has(sid);
+      btn.classList.toggle("is-talking", showAlerts && isRunning);
       btn.classList.toggle("is-blink", isBlink);
       btn.classList.toggle("is-unread", isUnread);
+      const subEl = btn.querySelector?.("small");
+      if (subEl && btn.dataset.baseSubtitle) {
+        subEl.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : btn.dataset.baseSubtitle;
+      }
     }
   }
 
   function notifyAssistantTalked(sid) {
-    if (!sid || sid === NEW_CHAT_DRAFT_ID) return;
+    if (!sid || sid === NEW_CHAT_DRAFT_ID || sid === getSessionId()) return;
     blinkingUntil.set(sid, Date.now() + 3800);
-    if (sid !== getSessionId()) unreadSessions.add(sid);
+    unreadSessions.add(sid);
     applyRowActivityClasses();
     scheduleBlinkClear();
   }
@@ -3366,7 +3438,9 @@ export function mountLiveStudioShell({
       if (target) {
         if (!openTabs.some(t => t.id === target.id)) {
           markSessionOpened(target.id, target);
-          void runLive(14, JSON.stringify({ action: "open_tab", sessionID: target.id }), { wait: false }).catch(() => {});
+          void runLive(14, JSON.stringify({ action: "open_tab", sessionID: target.id }), { priority: true })
+            .then(res => reportTuiSync(res?.tuiSynced))
+            .catch(() => {});
         }
         void switchSession(target.id, target.title);
       }
@@ -3378,19 +3452,25 @@ export function mountLiveStudioShell({
     studioClosedTabs.add(sid);
     unreadSessions.delete(sid);
     const remaining = computeOpenTabs();
-    if (sid === getSessionId()) {
-      const next = remaining[closedIdx] ?? remaining[closedIdx - 1] ?? remaining[0] ?? null;
+    const closingActive = sid === getSessionId();
+    const next = closingActive
+      ? (remaining[closedIdx] ?? remaining[closedIdx - 1] ?? remaining[0] ?? null)
+      : null;
+    renderRail(next ? next.id : (closingActive ? NEW_CHAT_DRAFT_ID : null));
+    // FIFO-serialized with switchSession via withPriority so close_tab is never dropped.
+    void runLive(14, JSON.stringify({ action: "close_tab", sessionID: sid }), { priority: true })
+      .then(res => reportTuiSync(res?.tuiSynced))
+      .catch(() => {});
+    if (closingActive) {
       if (next) {
         void switchSession(next.id, next.title);
       } else if (openNewChatDraft) {
         openNewChatDraft();
       }
     }
-    renderRail();
-    void runLive(14, JSON.stringify({ action: "close_tab", sessionID: sid }), { priority: true }).catch(() => {});
   }
 
-  function makeRailRow(item, subtitle, { closable = false, fromHistory = false, isDraft = false } = {}) {
+  function makeRailRow(item, subtitle, { closable = false, fromHistory = false, isDraft = false, activeId = null } = {}) {
     const row = document.createElement("div");
     row.className = "studio-rail-row";
     if (closable) row.classList.add("is-closable");
@@ -3398,14 +3478,17 @@ export function mountLiveStudioShell({
     btn.type = "button";
     btn.className = "studio-rail-item";
     btn.dataset.sessionId = item.id;
+    btn.dataset.baseSubtitle = subtitle;
     btn.title = isDraft ? "Unsaved new chat draft" : item.id;
-    const isCur = item.id === getSessionId();
+    const isCur = item.id === (activeId || getSessionId());
     btn.setAttribute("aria-current", String(isCur));
-    if (!isDraft) {
+    const isRunning = !isDraft && (item.running || prevRunning.get(item.id) === true);
+    const showAlerts = !isDraft && !isCur && sessionBlinkEnabled;
+    if (showAlerts) {
       const now = Date.now();
-      if (item.running || prevRunning.get(item.id) === true) btn.classList.add("is-talking");
+      if (isRunning) btn.classList.add("is-talking");
       if ((blinkingUntil.get(item.id) ?? 0) > now) btn.classList.add("is-blink");
-      if (!isCur && unreadSessions.has(item.id)) btn.classList.add("is-unread");
+      if (unreadSessions.has(item.id)) btn.classList.add("is-unread");
     }
     const top = document.createElement("span");
     top.className = "studio-rail-item-top";
@@ -3418,9 +3501,7 @@ export function mountLiveStudioShell({
     dot.setAttribute("aria-hidden", "true");
     top.append(titleSpan, dot);
     const meta = document.createElement("small");
-    meta.textContent = (!isDraft && (item.running || prevRunning.get(item.id) === true))
-      ? "OpenCode talking…"
-      : subtitle;
+    meta.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : subtitle;
     btn.append(top, meta);
     btn.addEventListener("click", ev => {
       if (!ev.isTrusted || !alive()) return;
@@ -3430,10 +3511,13 @@ export function mountLiveStudioShell({
         return;
       }
       unreadSessions.delete(item.id);
+      blinkingUntil.delete(item.id);
       if (fromHistory) {
         studioClosedTabs.delete(item.id);
         studioAddedTabs.set(item.id, item);
-        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { wait: false }).catch(() => {});
+        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { priority: true })
+          .then(res => reportTuiSync(res?.tuiSynced))
+          .catch(() => {});
       }
       void switchSession(item.id, item.title);
     });
@@ -3455,16 +3539,50 @@ export function mountLiveStudioShell({
     return row;
   }
 
-  function renderRail() {
+  let lastFooterBase = "Loading sessions…";
+  function updateFooter() {
+    footer.textContent = tuiSyncHint ? `${lastFooterBase} ${tuiSyncHint}` : lastFooterBase;
+  }
+
+  function renderRail(overrideActiveId = null) {
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
-    const activeId = getSessionId();
+    const activeId = overrideActiveId || getSessionId();
     const isDraft = activeId === NEW_CHAT_DRAFT_ID;
     const openTabs = computeOpenTabs();
     const openSet = new Set(openTabs.map(it => it.id));
     const shownTabs = openTabs.filter(match);
     const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
+
+    if (openTabs.length > 0) {
+      lastFooterBase = nonTabHist.length > 0
+        ? `${shownTabs.length} of ${openTabs.length} open tab(s) · ${shownHist.length} history.`
+        : `${shownTabs.length} of ${openTabs.length} open tab(s).`;
+    } else {
+      lastFooterBase = `${shownHist.length} recent session(s).`;
+    }
+    updateFooter();
+
+    if (isDraft) {
+      convTitle.textContent = "New chat";
+    } else {
+      const cur = [...openTabs, ...railData.history].find(x => x.id === activeId);
+      if (cur) convTitle.textContent = cur.title;
+    }
+
+    const layoutKey = JSON.stringify([
+      isDraft,
+      railData.tuiStatus === "valid",
+      query,
+      shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
+      shownHist.map(it => [it.id, it.title]),
+    ]);
+    if (layoutKey === lastRailLayoutKey && list.querySelectorAll("button.studio-rail-item").length > 0) {
+      applyRowActivityClasses(activeId);
+      return;
+    }
+    lastRailLayoutKey = layoutKey;
 
     const nodes = [];
     if (isDraft || shownTabs.length > 0) {
@@ -3476,13 +3594,13 @@ export function mountLiveStudioShell({
         nodes.push(makeRailRow(
           { id: NEW_CHAT_DRAFT_ID, title: "New chat" },
           "Draft · not yet sent",
-          { closable: openTabs.length > 0 || railData.history.length > 0, isDraft: true },
+          { closable: openTabs.length > 0 || railData.history.length > 0, isDraft: true, activeId },
         ));
       }
       nodes.push(...shownTabs.map(it => makeRailRow(
         it,
         it.inTabs ? "Open TUI tab" : "Open chat tab",
-        { closable: true },
+        { closable: true, activeId },
       )));
     }
 
@@ -3505,25 +3623,12 @@ export function mountLiveStudioShell({
       sum.append(label, badge);
       const body = document.createElement("div");
       body.className = "studio-rail-history-list";
-      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history", { fromHistory: true })));
+      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history", { fromHistory: true, activeId })));
       det.append(sum, body);
       nodes.push(det);
     }
 
-    if (openTabs.length > 0) {
-      footer.textContent = nonTabHist.length > 0
-        ? `${shownTabs.length} of ${openTabs.length} open tab(s) · ${shownHist.length} history.`
-        : `${shownTabs.length} of ${openTabs.length} open tab(s).`;
-    } else {
-      footer.textContent = `${shownHist.length} recent session(s).`;
-    }
     list.replaceChildren(...nodes);
-    if (isDraft) {
-      convTitle.textContent = "New chat";
-    } else {
-      const cur = [...openTabs, ...railData.history].find(x => x.id === activeId);
-      if (cur) convTitle.textContent = cur.title;
-    }
   }
 
   search.addEventListener("input", () => renderRail());
@@ -3531,8 +3636,9 @@ export function mountLiveStudioShell({
     if (activeId && activeId !== NEW_CHAT_DRAFT_ID) {
       lastNonDraftSession = activeId;
       unreadSessions.delete(activeId);
+      blinkingUntil.delete(activeId);
     }
-    renderRail();
+    renderRail(activeId);
     if (nextTitle) convTitle.textContent = nextTitle;
     else if (activeId === NEW_CHAT_DRAFT_ID) convTitle.textContent = "New chat";
     else {
@@ -3600,7 +3706,7 @@ export function mountLiveStudioShell({
       }
       lastTuiTabSet = nextTuiSet;
 
-      // Detect OpenCode talking / replying across ALL sessions (active or background)
+      // Detect OpenCode talking / replying on BACKGROUND (non-current) sessions only
       const activeId = getSessionId();
       const now = Date.now();
       const allItems = new Map();
@@ -3610,17 +3716,17 @@ export function mountLiveStudioShell({
       for (const [sid, it] of allItems.entries()) {
         const isRunning = Boolean(it.running);
         const asstId = typeof it.lastAssistant === "string" ? it.lastAssistant : "";
-        if (railInitialized) {
+        if (railInitialized && sid !== activeId) {
           const wasRunning = prevRunning.get(sid) === true;
           const oldAsst = prevAssistant.get(sid) || "";
           if (isRunning) {
             blinkingUntil.set(sid, now + 3800);
             blinkChanged = true;
-            if (sid !== activeId) unreadSessions.add(sid);
+            unreadSessions.add(sid);
           } else if (wasRunning || (asstId && asstId !== oldAsst)) {
             blinkingUntil.set(sid, now + 4000);
             blinkChanged = true;
-            if (sid !== activeId) unreadSessions.add(sid);
+            unreadSessions.add(sid);
           }
         }
         prevRunning.set(sid, isRunning);
@@ -3795,6 +3901,8 @@ export function mountLiveStudioShell({
     markSessionOpened,
     renameSessionLocal,
     notifyAssistantTalked,
+    setSessionBlink,
+    reportTuiSync,
     applyLayout,
     focusRailSearch: () => {
       if (rail.hidden) {

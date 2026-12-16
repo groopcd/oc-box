@@ -61,6 +61,7 @@ class WebPreferencesPersistenceTests(unittest.TestCase):
                         "refresh_interval": 2,
                         "theme": "navy",
                         "inline_timestamps": True,
+                        "session_blink": True,
                     },
                 )
 
@@ -72,6 +73,7 @@ class WebPreferencesPersistenceTests(unittest.TestCase):
                             "refresh_interval": 15,
                             "theme": "slate",
                             "inline_timestamps": False,
+                            "session_blink": False,
                         },
                     }
                 )
@@ -83,6 +85,7 @@ class WebPreferencesPersistenceTests(unittest.TestCase):
                         "refresh_interval": 15,
                         "theme": "slate",
                         "inline_timestamps": False,
+                        "session_blink": False,
                     },
                 )
 
@@ -91,6 +94,7 @@ class WebPreferencesPersistenceTests(unittest.TestCase):
                 self.assertEqual(reloaded["refresh_interval"], 15)
                 self.assertEqual(reloaded["theme"], "slate")
                 self.assertFalse(reloaded["inline_timestamps"])
+                self.assertFalse(reloaded["session_blink"])
                 self.assertFalse(reloaded["auto_refresh"])
 
                 # Invalid values fail closed without mutating saved state
@@ -100,6 +104,7 @@ class WebPreferencesPersistenceTests(unittest.TestCase):
                     {"refresh_interval": True},
                     {"theme": "neon"},
                     {"inline_timestamps": "yes"},
+                    {"session_blink": "no"},
                 ):
                     res = fake.live_settings_write(
                         {"section": "dashboard", "values": bad}

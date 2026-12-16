@@ -314,6 +314,11 @@ export function mountLiveSlashCommands({
       composer.focus();
       return true;
     }
+    // Never intercept Enter/navigation once arguments (whitespace) are already typed.
+    if (!popover.hidden && /\s/u.test(composer.getText())) {
+      hidePopover();
+      return false;
+    }
     if (popover.hidden) {
       if (ev.key === "Escape" && !card.hidden) {
         ev.preventDefault();
@@ -597,7 +602,7 @@ export function mountLiveSlashCommands({
       switch (builtin.name) {
         case "new":
           openNewChatDraft();
-          return { status: "handled", message: "Opened new chat draft." };
+          return { status: "handled", message: "Creating new session…" };
         case "status":
           openInspectorTab("status");
           return { status: "handled", message: "" };

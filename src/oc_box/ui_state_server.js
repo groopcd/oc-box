@@ -20,7 +20,7 @@ export default Plugin.define({
         })
         if (
           snap.status !== "valid" ||
-          snap.source !== "owner-tui" ||
+          (snap.source !== "owner-tui" && snap.source !== "single-tui") ||
           snap.tabsEnabled !== true ||
           typeof registration?.events?.emit !== "function"
         ) {

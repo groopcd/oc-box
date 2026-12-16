@@ -93,6 +93,9 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
         if "SLOW_THINK_PROBE" in u_str:
             time.sleep(2.2)
             reply = "SLOW_THINK_ACK_OK"
+        elif "BTW_ENTER_PROBE" in u_str:
+            time.sleep(0.9)
+            reply = "BTW_ENTER_ACK_OK"
         elif "QUEUED_WHILE_THINKING_PROBE" in u_str:
             reply = "QUEUED_WHILE_THINKING_ACK_OK"
         elif "SECOND_TAB_SEED" in u_str:
@@ -597,7 +600,9 @@ def run_browser_smoke(
                     """() => {
                       const bar = document.getElementById("studio-thinking-bar");
                       const ta = document.querySelector("#workspace-studio-composer textarea");
-                      return bar !== null && bar.hidden === false && ta !== null && ta.disabled === false;
+                      const curTab = document.querySelector("#studio-sessions-rail button.studio-rail-item[aria-current='true']");
+                      return bar !== null && bar.hidden === false && ta !== null && ta.disabled === false &&
+                        curTab !== null && !curTab.classList.contains("is-talking") && !curTab.classList.contains("is-blink");
                     }""",
                     timeout=10_000,
                 )
@@ -614,11 +619,28 @@ def run_browser_smoke(
                     timeout=35_000,
                 )
 
-                # 4d. First-click session switching (never dropped by background pollers!)
+                # 4d. First-click session switching: 1 click immediately highlights & focuses (no 2x click!)
+                page.evaluate(
+                    """() => {
+                      window.__tab2Node = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("second studio tab")) || null;
+                    }"""
+                )
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="second studio tab",
                 ).click()
+                one_click_check = page.evaluate(
+                    """() => {
+                      const cur = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("second studio tab")) || null;
+                      return {
+                        ariaCurrent: cur?.getAttribute("aria-current"),
+                        sameNode: cur !== null && cur === window.__tab2Node,
+                      };
+                    }"""
+                )
+                assert one_click_check["ariaCurrent"] == "true", one_click_check
                 page.wait_for_function(
                     """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SECOND_TAB_READY_OK")""",
                     timeout=20_000,
@@ -627,6 +649,14 @@ def run_browser_smoke(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="web studio",
                 ).click()
+                one_click_back = page.evaluate(
+                    """() => {
+                      const cur = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("web studio")) || null;
+                      return cur?.getAttribute("aria-current");
+                    }"""
+                )
+                assert one_click_back == "true", one_click_back
                 page.wait_for_function(
                     """() => {
                       const el = document.getElementById("workspace-studio-transcript");
@@ -845,10 +875,32 @@ def run_browser_smoke(
                 page.wait_for_function(
                     """() => {
                       const p = document.getElementById("studio-slash-popover");
-                      return p && !p.hidden && p.textContent.includes("/compact") && p.textContent.includes("/review");
+                      return p && !p.hidden && p.textContent.includes("/compact") && p.textContent.includes("/btw");
                     }""",
                     timeout=15_000,
                 )
+                # Char-by-char /btw Enter submission + Send spinning wheel until acknowledged!
+                page.locator(".studio-slash-option", has_text="/btw").click()
+                page.keyboard.type("BTW_ENTER_PROBE")
+                page.keyboard.press("Enter")
+                page.wait_for_function(
+                    """() => {
+                      const btn = document.querySelector("#workspace-studio-composer button.send");
+                      return btn !== null && btn.classList.contains("is-sending") && btn.getAttribute("aria-busy") === "true";
+                    }""",
+                    timeout=10_000,
+                )
+                page.wait_for_function(
+                    """() => {
+                      const card = document.getElementById("studio-slash-card");
+                      const btn = document.querySelector("#workspace-studio-composer button.send");
+                      return card && !card.hidden && (card.textContent || "").includes("BTW_ENTER_ACK_OK") &&
+                        btn && !btn.classList.contains("is-sending") && btn.getAttribute("aria-busy") === "false";
+                    }""",
+                    timeout=25_000,
+                )
+                page.locator("#studio-slash-card .studio-slash-card-close").click()
+
                 editor.fill("/rename Smoke Renamed Chat")
                 editor.press("Enter")
                 page.wait_for_function(
@@ -858,7 +910,7 @@ def run_browser_smoke(
                 editor.fill("/settings")
                 editor.press("Enter")
                 page.wait_for_function(
-                    """() => document.getElementById("studio-inspector-title")?.textContent === "Settings" && !!document.getElementById("studio-pref-web-inline-timestamps")""",
+                    """() => document.getElementById("studio-inspector-title")?.textContent === "Settings" && !!document.getElementById("studio-pref-web-inline-timestamps") && !!document.getElementById("studio-pref-web-session-blink")""",
                     timeout=15_000,
                 )
                 page.locator("#studio-pref-web-inline-timestamps").uncheck()
@@ -869,6 +921,11 @@ def run_browser_smoke(
                     }""",
                     timeout=10_000,
                 )
+                page.locator("#studio-pref-web-session-blink").uncheck()
+                page.wait_for_function(
+                    """() => document.getElementById("studio-sessions-rail")?.dataset?.sessionBlink === "false" """,
+                    timeout=10_000,
+                )
                 page.locator("#studio-live-settings select").first.select_option(
                     "slate"
                 )
@@ -877,17 +934,39 @@ def run_browser_smoke(
                     timeout=15_000,
                 )
 
+                # Eager + creates a real new ses... session immediately and switches to it;
+                # closing that active tab via × sends close_tab and returns cleanly!
+                prev_sid = page.evaluate(
+                    """() => document.getElementById("studio-chat-choice")?.dataset?.session || "" """
+                )
                 page.locator("#studio-rail-new-chat").click()
                 page.wait_for_function(
-                    """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("Start a fresh conversation")""",
-                    timeout=10_000,
+                    """(prev) => {
+                      const cur = document.getElementById("studio-chat-choice")?.dataset?.session || "";
+                      const activeBtn = document.querySelector("#studio-sessions-rail button.studio-rail-item[aria-current='true']");
+                      return cur.startsWith("ses") && cur !== prev && activeBtn?.dataset?.sessionId === cur;
+                    }""",
+                    arg=prev_sid,
+                    timeout=20_000,
+                )
+                new_sid = page.evaluate(
+                    """() => document.getElementById("studio-chat-choice")?.dataset?.session || "" """
+                )
+                assert new_sid.startswith("ses") and new_sid != prev_sid, (
+                    prev_sid,
+                    new_sid,
                 )
                 page.locator(
-                    "#studio-sessions-rail .studio-rail-row:has(button[data-session-id='__new__']) .studio-rail-close"
+                    f"#studio-sessions-rail .studio-rail-row:has(button[data-session-id='{new_sid}']) .studio-rail-close"
                 ).click()
                 page.wait_for_function(
-                    """() => (document.getElementById("studio-conversation-title")?.textContent || "").includes("Smoke Renamed Chat")""",
-                    timeout=15_000,
+                    """(closed) => {
+                      const cur = document.getElementById("studio-chat-choice")?.dataset?.session || "";
+                      return cur.startsWith("ses") && cur !== closed &&
+                        !document.querySelector(`#studio-sessions-rail button[data-session-id="${closed}"]`);
+                    }""",
+                    arg=new_sid,
+                    timeout=20_000,
                 )
 
                 assert page_errors == [], f"Uncaught browser page errors: {page_errors}"

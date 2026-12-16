@@ -45,6 +45,7 @@ WEB_DEFAULTS = {
     "refresh_interval": 2,
     "theme": "navy",
     "inline_timestamps": True,
+    "session_blink": True,
 }
 FILE_NAME = "ui-preferences.json"
 LOCK_NAME = ".ui-preferences.lock"
@@ -411,6 +412,8 @@ def _valid_web(web):
     if "theme" in web and web["theme"] not in WEB_THEMES:
         return False
     if "inline_timestamps" in web and type(web["inline_timestamps"]) is not bool:
+        return False
+    if "session_blink" in web and type(web["session_blink"]) is not bool:
         return False
     return True
 

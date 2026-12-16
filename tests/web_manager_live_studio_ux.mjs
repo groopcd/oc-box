@@ -261,21 +261,43 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     assert.equal(railItems1.length, 3);
     assert.ok(!railItems1.some(b => b.classList.contains("is-blink") || b.classList.contains("is-unread")));
 
-    // Poll 2: background session ses_tab2 starts talking -> blinks + unread dot!
+    // Poll 2: BOTH active ses_tab1 and background ses_tab2 are running ->
+    // ONLY background ses_tab2 blinks + gets unread dot; active ses_tab1 stays calm!
+    pollPayload.tuiTabs[0].running = true;
     pollPayload.tuiTabs[1].running = true;
     await shell.refreshRail({ wait: false });
+    const alpha2 = mainEl.findAll(n => n.dataset?.sessionId === "ses_tab1")[0];
     const beta2 = mainEl.findAll(n => n.dataset?.sessionId === "ses_tab2")[0];
+    assert.ok(!alpha2.classList.contains("is-talking"));
+    assert.ok(!alpha2.classList.contains("is-blink"));
+    assert.ok(!alpha2.classList.contains("is-unread"));
     assert.ok(beta2.classList.contains("is-talking"));
     assert.ok(beta2.classList.contains("is-blink"));
     assert.ok(beta2.classList.contains("is-unread"));
 
-    // Active session ses_tab1 talks via notifyAssistantTalked -> blinks WITHOUT unread!
+    // Active session ses_tab1 via notifyAssistantTalked must NOT blink either!
     shell.notifyAssistantTalked("ses_tab1");
-    const alpha2 = mainEl.findAll(n => n.dataset?.sessionId === "ses_tab1")[0];
-    assert.ok(alpha2.classList.contains("is-blink"));
+    assert.ok(!alpha2.classList.contains("is-blink"));
     assert.ok(!alpha2.classList.contains("is-unread"));
 
-    // Clicking + button opens lazy New chat draft with its own close × button
+    // 1-click highlight: syncRailActive("ses_tab2") highlights ses_tab2 immediately
+    // BEFORE currentSession changes, and updates existing button DOM nodes in-place!
+    shell.syncRailActive("ses_tab2", "Beta");
+    const betaAfterSync = mainEl.findAll(n => n.dataset?.sessionId === "ses_tab2")[0];
+    assert.strictEqual(betaAfterSync, beta2, "In-place update must preserve clicked button DOM node");
+    assert.equal(betaAfterSync.getAttribute("aria-current"), "true");
+    assert.equal(alpha2.getAttribute("aria-current"), "false");
+    assert.ok(!betaAfterSync.classList.contains("is-blink"));
+    assert.ok(!betaAfterSync.classList.contains("is-unread"));
+
+    // Disabling session blink immediately suppresses background blink classes
+    shell.setSessionBlink(false);
+    shell.syncRailActive("ses_tab1", "Alpha");
+    assert.ok(!beta2.classList.contains("is-talking"));
+    assert.ok(!beta2.classList.contains("is-blink"));
+    shell.setSessionBlink(true);
+
+    // Clicking + button opens draft (or calls createNewSession when wired)
     const plusBtn = mainEl.findAll(n => n.id === "studio-rail-new-chat")[0];
     assert.ok(plusBtn);
     plusBtn.dispatch("click");
@@ -283,8 +305,16 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     assert.equal(currentSession, NEW_CHAT_DRAFT_ID);
     assert.equal(mainEl.findAll(n => n.dataset?.sessionId === NEW_CHAT_DRAFT_ID).length, 1);
 
+    // reportTuiSync(false) with valid TUI surfaces honest restart hint; true clears it
+    const footerEl = mainEl.findAll(n => n.classList.contains("studio-rail-footer"))[0];
+    assert.ok(footerEl);
+    shell.reportTuiSync(false);
+    assert.ok(footerEl.textContent.includes("2.1.35+"));
+    shell.reportTuiSync(true);
+    assert.ok(!footerEl.textContent.includes("2.1.35+"));
+
     // Switch back to ses_tab1, then close ses_tab1 via its × button -> sends kind=14 close_tab & switches to ses_tab2
-    await shell.syncRailActive("ses_tab1", "Alpha");
+    shell.syncRailActive("ses_tab1", "Alpha");
     currentSession = "ses_tab1";
     await shell.refreshRail({ wait: false });
     const closeBtns = mainEl.findAll(n => n.localName === "button" && n.classList.contains("studio-rail-close"));
@@ -298,22 +328,51 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   }
 });
 
-test("createLiveComposerView supports NEW_CHAT_DRAFT_ID and handled slash result", async () => {
+test("createLiveComposerView animates Send spinner while in flight and stops on acknowledgement", async () => {
   const doc = fakeDocument();
   const mount = doc.createElement("div");
   mount.id = "workspace-studio-composer";
   let sel = { sessionID: NEW_CHAT_DRAFT_ID, generation: 1 };
   const sent = [];
-  const composer = createLiveComposerView(mount, () => sel, async action => {
+  let releaseSend = null;
+  const composer = createLiveComposerView(mount, () => sel, action => {
     sent.push(action);
-    return { status: "handled", message: "Done." };
+    return new Promise(resolve => { releaseSend = resolve; });
   });
   composer.refresh();
-  composer.setText("/reload");
-  assert.equal(composer.getText(), "/reload");
-  await composer.triggerSend();
+  composer.setText("/btw test");
+  assert.equal(composer.getText(), "/btw test");
+  const editor = mount.findAll(n => n.localName === "textarea")[0];
+  const sendBtn = mount.findAll(n => n.localName === "button" && n.classList.contains("send"))[0];
+  assert.ok(!sendBtn.classList.contains("is-sending"));
+
+  // Shift+Enter must NOT submit
+  editor.dispatch("keydown", { key: "Enter", code: "Enter", shiftKey: true, keyCode: 13 });
+  assert.equal(sent.length, 0);
+
+  // Enter even with stale Linux IBus/Wayland isComposing=true + keyCode=13 (not 229) submits cleanly
+  editor.dispatch("keydown", { key: "Enter", code: "Enter", isComposing: true, keyCode: 13 });
+  assert.ok(sendBtn.classList.contains("is-sending"));
+  assert.equal(sendBtn.getAttribute("aria-busy"), "true");
+  assert.ok(sendBtn.textContent.includes("Sending"));
+  releaseSend({ status: "handled", message: "Done." });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.ok(!sendBtn.classList.contains("is-sending"));
+  assert.equal(sendBtn.getAttribute("aria-busy"), "false");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].sessionID, NEW_CHAT_DRAFT_ID);
+  assert.equal(sent[0].text, "/btw test");
+  assert.equal(composer.getText(), "");
+
+  // Active IME composition (isComposing=true, keyCode=229) must NOT submit
+  composer.setText("/btw ime");
+  editor.dispatch("keydown", { key: "Enter", code: "Enter", isComposing: true, keyCode: 229 });
+  assert.equal(sent.length, 1);
+
+  // NumpadEnter submits cleanly
+  editor.dispatch("keydown", { key: "Enter", code: "NumpadEnter", keyCode: 13 });
+  assert.equal(sent.length, 2);
+  releaseSend({ status: "handled", message: "Done." });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
   assert.equal(composer.getText(), "");
 });
 
@@ -560,7 +619,7 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     runLive: async (kind, body) => {
       if (kind === 8) {
         return {
-          dashboard: { auto_refresh: true, refresh_interval: 7, theme: "slate", inline_timestamps: false },
+          dashboard: { auto_refresh: true, refresh_interval: 7, theme: "slate", inline_timestamps: false, session_blink: false },
           preferences: {},
           logging: { available: true, directory: null, journald: false },
           ceilings: { available: true },
@@ -577,7 +636,10 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     listenerOptions: { signal: ac.signal },
     getSessionId: () => "ses_ts",
     switchSession: async () => {},
-    onDashboardPrefsChange: p => transcript.setInlineTimestamps(p.inlineTimestamps),
+    onDashboardPrefsChange: p => {
+      transcript.setInlineTimestamps(p.inlineTimestamps);
+      shell?.setSessionBlink?.(p.sessionBlink);
+    },
   });
 
   try {
@@ -597,23 +659,28 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     assert.equal(doc.documentElement.dataset.studioTheme, "slate");
     assert.equal(transcriptMount.dataset.inlineTimestamps, "false");
 
-    // 3. Toggling inline timestamps in Settings updates transcript live & persists via kind=9 section=dashboard
+    // 3. Toggling inline timestamps & session blink in Settings updates live & persists via kind=9 section=dashboard
     shell.handleLivePanel("settings");
     const tsCheckbox = mainEl.findAll(n => n.id === "studio-pref-web-inline-timestamps")[0];
-    assert.ok(tsCheckbox);
+    const blinkCheckbox = mainEl.findAll(n => n.id === "studio-pref-web-session-blink")[0];
+    assert.ok(tsCheckbox && blinkCheckbox);
     assert.equal(tsCheckbox.checked, false);
+    assert.equal(blinkCheckbox.checked, false);
     tsCheckbox.checked = true;
     tsCheckbox.dispatch("change");
-    // Rapid second change while first save is in flight must coalesce and persist final value!
+    blinkCheckbox.checked = true;
+    blinkCheckbox.dispatch("change");
+    // Rapid third change while earlier saves are in flight must coalesce and persist final values!
     const intInput = mainEl.findAll(n => n.localName === "input" && n.type === "number")[0];
     intInput.value = "12";
     intInput.dispatch("change");
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
     assert.equal(transcriptMount.dataset.inlineTimestamps, "true");
     assert.ok(savedCalls.length >= 1);
     assert.equal(savedCalls.at(-1).section, "dashboard");
     assert.equal(savedCalls.at(-1).values.refresh_interval, 12);
     assert.equal(savedCalls.at(-1).values.inline_timestamps, true);
+    assert.equal(savedCalls.at(-1).values.session_blink, true);
   } finally {
     isAlive = false;
     ac.abort();

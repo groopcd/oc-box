@@ -517,6 +517,37 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
   color: var(--workspace-accent);
 }
 
+/* Send button spinning wheel while prompt/command is in flight */
+#studio-chat #workspace-studio-composer .send .send-spinner {
+  display: none;
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(8, 22, 34, 0.28);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  flex: none;
+  animation: studio-send-spin 700ms linear infinite;
+}
+
+#studio-chat #workspace-studio-composer .send.is-sending .send-icon {
+  display: none;
+}
+
+#studio-chat #workspace-studio-composer .send.is-sending .send-spinner {
+  display: inline-block;
+}
+
+@keyframes studio-send-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #studio-chat #workspace-studio-composer .send .send-spinner {
+    animation: none;
+    border-style: dotted;
+  }
+}
+
 .studio-slash-popover,
 .studio-slash-picker,
 .studio-slash-card {
@@ -1842,6 +1873,22 @@ input[type="checkbox"] {
 .studio-rail-item.is-unread:not([aria-current="true"]) {
   border-color: rgba(120, 224, 230, 0.42);
   background: rgba(120, 224, 230, 0.06);
+}
+
+#studio-sessions-rail[data-session-blink="false"] .studio-rail-item.is-talking,
+#studio-sessions-rail[data-session-blink="false"] .studio-rail-item.is-blink {
+  animation: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+#studio-sessions-rail[data-session-blink="false"] .studio-rail-item.is-unread:not([aria-current="true"]) {
+  border-color: transparent;
+  background: transparent;
+}
+
+#studio-sessions-rail[data-session-blink="false"] .studio-rail-indicator {
+  display: none;
 }
 
 .studio-rail-close {
