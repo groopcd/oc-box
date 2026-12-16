@@ -118,11 +118,10 @@ def _run_pty_prompts(cmd, responses, *, env, cwd=None, timeout=60):
     return text
 
 
-def _base_env(home_dir: Path, opencode_bin: Path, extra_path: list[Path] | None = None):
+def _base_env(home_dir: Path, extra_path: list[Path] | None = None):
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
     parts = [str(p) for p in (extra_path or [])]
-    parts.append(str(opencode_bin.parent))
     parts.append(os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"))
     env = {
         "HOME": str(home_dir),
@@ -145,7 +144,9 @@ def _base_env(home_dir: Path, opencode_bin: Path, extra_path: list[Path] | None 
 def _verify_install_py(repo: Path, work: Path, opencode_bin: Path):
     install_home = work / "install-home"
     install_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env = _base_env(install_home, opencode_bin, [install_home / ".local" / "bin"])
+    env = _base_env(
+        install_home, [install_home / ".local" / "bin", opencode_bin.parent]
+    )
 
     _run([sys.executable, str(repo / "install.py")], cwd=repo, env=env, timeout=300)
 
@@ -209,7 +210,7 @@ def _verify_wheel_install(repo: Path, work: Path, opencode_bin: Path):
 
     wheel_home = work / "wheel-home"
     wheel_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env = _base_env(wheel_home, opencode_bin, [install_venv / "bin"])
+    env = _base_env(wheel_home, [install_venv / "bin", opencode_bin.parent])
 
     wheel_cli = install_venv / "bin" / "oc-box"
     ver = _run([str(wheel_cli), "--version"], env=env, timeout=30).stdout.strip()
@@ -254,7 +255,7 @@ def _verify_wheel_install(repo: Path, work: Path, opencode_bin: Path):
 def _verify_vault_pty(launcher: Path, work: Path, opencode_bin: Path):
     vault_home = work / "vault-home"
     vault_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env = _base_env(vault_home, opencode_bin, [launcher.parent])
+    env = _base_env(vault_home, [launcher.parent, opencode_bin.parent])
 
     _run_pty_prompts(
         [str(launcher), "secrets", "init"],
@@ -328,10 +329,13 @@ def _verify_vault_pty(launcher: Path, work: Path, opencode_bin: Path):
     }
 
 
-def _verify_unit_and_smokes(repo: Path, venv_py: Path, opencode_bin: Path, work: Path):
+def _verify_unit_and_smokes(
+    repo: Path, venv_py: Path, opencode_v1: Path, opencode_v2: Path, work: Path
+):
     smoke_home = work / "smoke-home"
     smoke_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env = _base_env(smoke_home, opencode_bin, [venv_py.parent])
+    # Match ci.yml: put unmodified OpenCode V1 on PATH and pass V2 explicitly via --opencode.
+    env = _base_env(smoke_home, [venv_py.parent, opencode_v1.parent])
     env["PYTHONPATH"] = str(repo / "src")
 
     unit_modules = [
@@ -346,16 +350,23 @@ def _verify_unit_and_smokes(repo: Path, venv_py: Path, opencode_bin: Path, work:
         timeout=180,
     )
 
+    _run(
+        [str(venv_py), "-B", str(repo / "tests/smoke_mainline.py")],
+        cwd=repo,
+        env=env,
+        timeout=240,
+    )
+    passed_smokes = ["tests/smoke_mainline.py"]
+
     smokes = [
         "tests/smoke_v2.py",
         "tests/smoke_global_vault.py",
         "tests/smoke_web_studio_live_v2.py",
         "tests/smoke_build_permissions_v2.py",
     ]
-    passed_smokes = []
     for smoke in smokes:
         _run(
-            [str(venv_py), "-B", str(repo / smoke), "--opencode", str(opencode_bin)],
+            [str(venv_py), "-B", str(repo / smoke), "--opencode", str(opencode_v2)],
             cwd=repo,
             env=env,
             timeout=240,
@@ -364,7 +375,7 @@ def _verify_unit_and_smokes(repo: Path, venv_py: Path, opencode_bin: Path, work:
 
     return {
         "unit_modules_passed": unit_modules,
-        "v2_smokes_passed": passed_smokes,
+        "v1_and_v2_smokes_passed": passed_smokes,
     }
 
 
@@ -372,7 +383,8 @@ def cmd_phase2(args):
     if os.geteuid() == 0:
         raise SystemExit("phase2 must run as an unprivileged user")
     repo = Path(args.repo).resolve()
-    opencode_bin = Path(args.opencode_v2).resolve()
+    opencode_v1 = Path(args.opencode_v1).resolve()
+    opencode_v2 = Path(args.opencode_v2).resolve()
     work = Path(args.work_dir).resolve()
     report_path = Path(args.report).resolve()
 
@@ -380,24 +392,24 @@ def cmd_phase2(args):
         shutil.rmtree(work)
     work.mkdir(mode=0o700, parents=True)
 
-    opencode_ver = _run([str(opencode_bin), "--version"], timeout=30).stdout.strip()
+    opencode_v1_ver = _run([str(opencode_v1), "--version"], timeout=30).stdout.strip()
+    opencode_v2_ver = _run([str(opencode_v2), "--version"], timeout=30).stdout.strip()
     commit = _run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], timeout=15
     ).stdout.strip()
 
-    install_res = _verify_install_py(repo, work, opencode_bin)
-    wheel_res = _verify_wheel_install(repo, work, opencode_bin)
-    vault_res = _verify_vault_pty(
-        Path(install_res["launcher_path"]), work, opencode_bin
-    )
+    install_res = _verify_install_py(repo, work, opencode_v2)
+    wheel_res = _verify_wheel_install(repo, work, opencode_v2)
+    vault_res = _verify_vault_pty(Path(install_res["launcher_path"]), work, opencode_v2)
     smoke_res = _verify_unit_and_smokes(
-        repo, Path(wheel_res["wheel_venv_python"]), opencode_bin, work
+        repo, Path(wheel_res["wheel_venv_python"]), opencode_v1, opencode_v2, work
     )
 
     report = {
         "phase": "phase-2-install-doctor-vault-smoke",
         "tested_commit": commit,
-        "opencode_v2_version": opencode_ver,
+        "opencode_v1_version": opencode_v1_ver,
+        "opencode_v2_version": opencode_v2_ver,
         "install_py": {
             "launcher_version": install_res["launcher_version"],
             "doctor_distro": install_res["doctor_distro"],
@@ -426,10 +438,13 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     p2 = sub.add_parser(
-        "phase2", help="Run Phase 2 install, doctor, vault, and V2 smoke checks"
+        "phase2", help="Run Phase 2 install, doctor, vault, and V1/V2 smoke checks"
     )
     p2.add_argument(
         "--repo", required=True, help="Clean full-history oc-box checkout on WSL2 ext4"
+    )
+    p2.add_argument(
+        "--opencode-v1", required=True, help="Unmodified OpenCode V1 binary path"
     )
     p2.add_argument(
         "--opencode-v2", required=True, help="Unmodified OpenCode V2 binary path"

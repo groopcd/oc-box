@@ -125,15 +125,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wslpath for bundle failed" }
 
           wsl.exe -d $env:WSL_DISTRO -u tester -- /usr/local/bin/wsl2_ci_bootstrap.sh stage-source `
-            $bundleWsl $env:CANDIDATE_SHA /home/tester/src/oc-box /home/tester/tmp/opencode-v2
+            $bundleWsl $env:CANDIDATE_SHA /home/tester/src/oc-box /home/tester/tmp/opencode-bins
           if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
 
-      - name: Phase 2 — Install, doctor, vault PTY, and V2 smoke checks inside WSL2
+      - name: Phase 2 — Install, doctor, vault PTY, and V1/V2 smoke checks inside WSL2
         run: |
           $ErrorActionPreference = 'Stop'
           wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
             --repo /home/tester/src/oc-box `
-            --opencode-v2 /home/tester/tmp/opencode-v2/node_modules/.bin/opencode `
+            --opencode-v1 /home/tester/tmp/opencode-bins/v1/node_modules/.bin/opencode `
+            --opencode-v2 /home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode `
             --work-dir /home/tester/tmp/phase2-work `
             --report /tmp/wsl2-phase2-report.json
           if ($LASTEXITCODE -ne 0) { throw "phase2 checks failed with exit code $LASTEXITCODE" }
