@@ -55,6 +55,28 @@ V2 needs Linux anonymous-memory file support even with `--no-vault`. Older
 uv-managed Python builds without `os.memfd_create` use a compatible libc fallback;
 see [private-output troubleshooting](cli.md#private-output-capture-and-uv-python).
 
+### Windows Subsystem for Linux (WSL2)
+
+oc-box runs on WSL2 using the exact same Linux installation and codepath — no
+separate Windows or WSL2 module is required:
+
+- **Enable `systemd` in `/etc/wsl.conf`:** add `[boot]` / `systemd=true` and run
+  `wsl --shutdown` from Windows so rootless Podman gets delegated cgroup v2
+  controllers (`cpu`, `memory`, `pids`).
+- **Use a distro with modern `passt` (`pasta --no-map-gw --map-host-loopback`):**
+  for example **Ubuntu 26.04+**, **Debian 13+**, **Fedora**, or **openSUSE
+  Tumbleweed**. Stock Ubuntu 24.04 LTS ships an older `passt` build without
+  `--map-host-loopback`, which `oc-box doctor` flags fail-closed.
+- **Keep private state and vaults on WSL2 Linux ext4:** store `~/.local/share/oc-box`,
+  `~/.config/oc-box`, and encrypted vaults inside your WSL2 Linux `$HOME`
+  (ext4), never on Windows-mounted `/mnt/c/...` (DrvFs/9p), which cannot enforce
+  private `0700`/`0600` Unix permissions and is refused fail-closed by vault
+  commands.
+- **Browser access to `oc-box web` Studio:** WSL2’s automatic `localhostForwarding`
+  exposes Studio’s `127.0.0.1` loopback ports to Windows browsers (Chromium,
+  Edge, and Firefox resolve Studio’s `*.localhost` dual-origin authorities
+  internally per RFC 6761).
+
 ## Recommended first install
 
 **First installation — GitHub path (installs `web`, `vault`, and `tui` by default):**
