@@ -77,6 +77,7 @@ export default defineConfig({
           label: "Releases & Trust",
           items: [
             { label: "Stable 2.0 & Devel 2.1", slug: "docs/releases/20-21" },
+            { label: "Engineering Economics (2.0)", slug: "engineering-economics" },
             { label: "Releases Overview", slug: "docs/releases" },
             { label: "Historical 1.8 & 1.9", slug: "docs/releases/18-19" },
             { label: "Historical 1.7", slug: "docs/releases/17" },

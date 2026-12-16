@@ -1,0 +1,358 @@
+---
+const rawBase = import.meta.env.BASE_URL || "/";
+const base = rawBase === "/" ? "" : rawBase.replace(/\/+$/, "");
+
+const pdfHref = `${base}/assets/economics/oc-box-2.0-engineering-economics.pdf`;
+
+const slides = [
+  {
+    num: 1,
+    short: "Cover",
+    title: "oc-box 2.0: Codebase Telemetry & AI vs. Human Engineering Economics",
+    caption: "Forensic snapshot of Git tag v2.0.17 (1,813 commits, Dec 16, 2026) and 136,828 GitHub Copilot API calls over 41 calendar days.",
+    src: `${base}/assets/economics/slide-01.png`,
+  },
+  {
+    num: 2,
+    short: "Exec Summary",
+    title: "Executive Summary: 41 Days vs. a 27-Person, 2-Year Organization",
+    caption: "Head-to-head comparison: 591.5K engineered SLOC, 2.06× QA-to-production ratio, $10,408 API-equivalent ($82–$252 Copilot billed, $42,255 all-in) vs. $12.80M US human baseline.",
+    src: `${base}/assets/economics/slide-02.png`,
+  },
+  {
+    num: 3,
+    short: "Codebase LOC",
+    title: "Codebase Anatomy: 707,671 Tracked Lines Across 1,178 Files",
+    caption: "True SLOC excluding blanks, comments, docstrings, and 19,168 generated/lockfile lines — 192.1K src/, 302.4K tests/, 92.8K Podman/VM tools/, and 28.1K authored docs.",
+    src: `${base}/assets/economics/slide-03.png`,
+  },
+  {
+    num: 4,
+    short: "Architecture",
+    title: "Production Runtime Spans 9 Deep Linux Systems & Cryptography Subsystems",
+    caption: "218,672 lines in src/oc_box/ covering 3-pane Web Studio, ECDSA P-256 local HTTPS CA, OPAQUE/PAKE handoffs, rootless Podman lifecycle, SQLite recovery, and Textual TUI.",
+    src: `${base}/assets/economics/slide-04.png`,
+  },
+  {
+    num: 5,
+    short: "Velocity",
+    title: "41-Day Delivery Velocity: From v0.1 MVP to v2.0.17 Hardened Stable",
+    caption: "Stacked milestone growth from 16.4K to 707.7K lines across 1,813 commits (49/active day), 162 tagged releases, and a 9.9% churn deletion ratio.",
+    src: `${base}/assets/economics/slide-05.png`,
+  },
+  {
+    num: 6,
+    short: "Test Pyramid",
+    title: "4-Tier Verification Pyramid: 6,826 Unit Tests, 57 Smoke Harnesses & 7 Distros",
+    caption: "37,644 assertions, 17 Node/DOM suites (166 cases), dual-browser Chromium + Firefox E2E, and 107-file installed Podman fixtures — 395.2K verification SLOC (2.06× production).",
+    src: `${base}/assets/economics/slide-06.png`,
+  },
+  {
+    num: 7,
+    short: "Bugs & Sec",
+    title: "1,409 Pre-Commit Failures Caught + 541 Git-Tracked Bug, Regression & Security Commits",
+    caption: "Two-layer defect funnel across 9,181 test/CI/audit runs and 1,525 non-merge commits, closing all CodeQL and 22 Dependabot alerts with only 1 revert in 1,813 commits.",
+    src: `${base}/assets/economics/slide-07.png`,
+  },
+  {
+    num: 8,
+    short: "Human Effort",
+    title: "Three-Model Human Effort Triangulation: 94,848-Hour Central Baseline",
+    caption: "Calibrated across lean senior floor (58.9K hrs), empirical median (93.4K hrs), bottom-up 7-team baseline (94.8K hrs), and COCOMO II ceiling (173.7K–210.9K hrs).",
+    src: `${base}/assets/economics/slide-08.png`,
+  },
+  {
+    num: 9,
+    short: "7 Teams",
+    title: "Required Human Organization: 27 Specialists Across 7 Teams Over 24 Months",
+    caption: "Detailed staffing plan across QA/SDET (6 FTE), Web Studio (5), Core Linux/Podman (4), Security/Crypto (3), SQLite/Backups (3), TUI/Bridges (3), and Release/Docs/EM (3).",
+    src: `${base}/assets/economics/slide-09.png`,
+  },
+  {
+    num: 10,
+    short: "Token Ledger",
+    title: "GitHub Copilot Token Forensics: 39.40B Tokens & 88.5% Prompt-Cache Savings",
+    caption: "Anonymized model-tier ledger across 136,828 calls: 97.90% cache hit rate dropped API cost from $90,899 uncached to $10,408 actual ($0.264/MTok; $82–$252 billed on Pro+).",
+    src: `${base}/assets/economics/slide-10.png`,
+  },
+  {
+    num: 11,
+    short: "Daily Burn",
+    title: "Daily Burn, Workstream Spend & Multi-Agent Orchestration",
+    caption: "37-day spend trajectory peaking at $915 during Web Studio & SSH/TLS sprints, with 68.9% of all 1,609 subagent spawns dedicated to reviews, audits, testing, and triage.",
+    src: `${base}/assets/economics/slide-11.png`,
+  },
+  {
+    num: 12,
+    short: "ROI & Unit Cost",
+    title: "Head-to-Head Economics: 1,230× Cheaper on API Tokens (303× All-In)",
+    caption: "Log-scale comparison ($100 → $50M) across EU ($9.01M), US Standard ($12.80M), and US Tier-1 ($17.07M) labor bands — $0.018 AI token cost per engineered SLOC vs. $21.65 human.",
+    src: `${base}/assets/economics/slide-12.png`,
+  },
+  {
+    num: 13,
+    short: "Methodology",
+    title: "Transparent Assumptions, Audit Provenance & Honest Caveats",
+    caption: "Exact exclusions (19.2K generated lines, 5 non-dev sessions), Copilot seat vs. API valuation, and what AI does not eliminate (architecture, external-host Podman acceptance, maintenance).",
+    src: `${base}/assets/economics/slide-13.png`,
+  },
+  {
+    num: 14,
+    short: "Conclusion",
+    title: "Strategic Conclusion: 17.6× Faster & 303× Cheaper With Higher QA Rigor",
+    caption: "AI-orchestrated engineering made exhaustive verification, multi-distro testing, and independent security auditing economically abundant.",
+    src: `${base}/assets/economics/slide-14.png`,
+  },
+];
+---
+
+<div class="oc-landing oc-deck-page" data-oc-deck>
+  <!-- TOP HEADER -->
+  <section class="oc-deck-hero">
+    <div class="oc-deck-nav-top">
+      <a class="oc-shot-link" href={`${base}/#economics`}>← Back to oc-box.org</a>
+      <span class="oc-pill" style="margin-bottom:0;">
+        <span class="oc-pill-dot" aria-hidden="true"></span>
+        <span>Snapshot: v2.0.17 · 14 Slides · Anonymized Public Edition</span>
+      </span>
+    </div>
+
+    <h1>oc-box 2.0: <span class="oc-hero-accent">Engineering Telemetry &amp; AI vs. Human Economics</span></h1>
+    <p class="oc-deck-sub">
+      Primary-source codebase statistics, 4-tier verification metrics, defect &amp; regression forensics, multi-model human
+      organization equivalents, and GitHub Copilot token economics measured directly from{" "}
+      <strong>1,813 Git commits</strong> and <strong>136,828 API calls</strong>.
+    </p>
+
+    <div class="oc-cta-row">
+      <a class="oc-btn oc-btn-primary" href={pdfHref} download="oc-box-2.0-engineering-economics.pdf">
+        Download Full Vector PDF (14 Slides · 2.6 MB)
+      </a>
+      <button type="button" class="oc-btn oc-btn-secondary" data-deck-mode-toggle aria-pressed="false">
+        Switch to All-14 Stacked View
+      </button>
+      <a class="oc-btn oc-btn-secondary" href={pdfHref} target="_blank" rel="noopener">
+        Open PDF in New Tab
+      </a>
+    </div>
+  </section>
+
+  <!-- INTERACTIVE SLIDE VIEWER -->
+  <section class="oc-deck-stage-wrap" data-deck-interactive>
+    <div class="oc-deck-toolbar">
+      <div class="oc-deck-controls">
+        <button type="button" class="oc-deck-btn" data-deck-prev aria-label="Previous slide">← Prev</button>
+        <span class="oc-deck-counter" data-deck-counter>01 / 14</span>
+        <button type="button" class="oc-deck-btn" data-deck-next aria-label="Next slide">Next →</button>
+      </div>
+      <div class="oc-deck-hint">Tip: Use ← / → arrow keys or click the slide to zoom full-screen</div>
+    </div>
+
+    <div class="oc-deck-frame" data-deck-zoom title="Click to inspect full 1920×1080 resolution">
+      <img
+        data-deck-img
+        src={slides[0].src}
+        alt={`Slide 01: ${slides[0].title}`}
+        loading="eager"
+      />
+    </div>
+
+    <div class="oc-deck-meta">
+      <div class="oc-deck-meta-copy">
+        <strong data-deck-title>Slide 01 · {slides[0].title}</strong>
+        <p data-deck-caption>{slides[0].caption}</p>
+      </div>
+      <button type="button" class="oc-deck-btn" data-deck-zoom-btn>Full Screen ⤢</button>
+    </div>
+
+    <!-- 14-SLIDE THUMBNAIL STRIP -->
+    <div class="oc-deck-thumbs" role="tablist" aria-label="Presentation slides">
+      {slides.map((s, idx) => (
+        <button
+          type="button"
+          class="oc-deck-thumb"
+          role="tab"
+          aria-selected={idx === 0 ? "true" : "false"}
+          data-slide-idx={idx}
+          data-src={s.src}
+          data-num={String(s.num).padStart(2, "0")}
+          data-title={s.title}
+          data-caption={s.caption}
+        >
+          <img src={s.src} alt={`Slide ${String(s.num).padStart(2, "0")} thumbnail: ${s.short}`} loading="lazy" />
+          <span class="oc-thumb-lbl">{String(s.num).padStart(2, "0")} · {s.short}</span>
+        </button>
+      ))}
+    </div>
+  </section>
+
+  <!-- ALL 14 SLIDES STACKED VIEW (TOGGLEABLE) -->
+  <section class="oc-deck-stacked" data-deck-stacked hidden>
+    {slides.map((s) => (
+      <figure class="oc-stacked-card">
+        <div class="oc-stacked-head">
+          <span class="oc-stacked-num">Slide {String(s.num).padStart(2, "0")} / 14</span>
+          <strong>{s.title}</strong>
+        </div>
+        <img
+          src={s.src}
+          alt={`Slide ${String(s.num).padStart(2, "0")}: ${s.title}`}
+          loading="lazy"
+          data-stacked-zoom
+          data-zoom-title={`Slide ${String(s.num).padStart(2, "0")} · ${s.title}`}
+          title="Click to inspect full resolution"
+        />
+        <figcaption>{s.caption}</figcaption>
+      </figure>
+    ))}
+  </section>
+
+  <!-- SUMMARY HIGHLIGHTS BENTO -->
+  <section class="oc-section">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">Verified Primary-Source Figures · v2.0.17</p>
+      <h2>Key Findings at a Glance</h2>
+    </div>
+    <div class="oc-bento oc-bento-4">
+      <article class="oc-card">
+        <p class="oc-card-kicker">Codebase Scale</p>
+        <h3>591,453 Engineered SLOC</h3>
+        <p>
+          707,671 total tracked lines across 1,178 files in 41 calendar days (37 active days). All 19,168 lines of
+          generated manuals and lockfiles were stripped before human effort modeling.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Verification &amp; Defects</p>
+        <h3>2.06× QA-to-Production Ratio</h3>
+        <p>
+          6,826 Python unit tests (37,644 assertions), 57 E2E smoke harnesses, 1,409 pre-commit test/CI catches, and
+          541 Git-tracked bug/regression/security commits with only 1 revert in 1,813 commits.
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Human Org Equivalent</p>
+        <h3>27 FTE × 24 Months ($12.80M)</h3>
+        <p>
+          Triangulated across COCOMO II, empirical systems benchmarks, and a 7-team staffing plan (94,848 productive
+          hours: $9.01M Global/EU · $12.80M US Standard · $17.07M US Tier-1).
+        </p>
+      </article>
+      <article class="oc-card">
+        <p class="oc-card-kicker">Copilot Token Economics</p>
+        <h3>$10,408 API ($82–$252 Billed)</h3>
+        <p>
+          39.40B tokens at a 97.90% prompt-cache hit rate saved $80,491 (88.5%) vs. uncached API pricing. Including
+          235.9h of solo human architect time ($42,255 all-in) yields a 303× cost collapse.
+        </p>
+      </article>
+    </div>
+
+    <div class="oc-cta-row" style="margin-top:2rem;">
+      <a class="oc-btn oc-btn-primary" href={pdfHref} download="oc-box-2.0-engineering-economics.pdf">
+        Download Vector PDF (2.6 MB)
+      </a>
+      <a class="oc-btn oc-btn-secondary" href={`${base}/`}>Back to oc-box.org Home</a>
+      <a class="oc-btn oc-btn-secondary" href={`${base}/docs/`}>Documentation Hub</a>
+    </div>
+  </section>
+</div>
+
+<!-- FULL-RESOLUTION LIGHTBOX -->
+<div class="oc-lightbox" data-deck-lightbox hidden>
+  <div class="oc-lightbox-inner">
+    <div class="oc-lightbox-bar">
+      <span data-dlb-title></span>
+      <button type="button" class="oc-lightbox-close" data-dlb-close>Close (Esc)</button>
+    </div>
+    <img data-dlb-img src="" alt="" />
+  </div>
+</div>
+
+<script>
+  // Pure DOM event wiring — zero innerHTML, zero eval, zero external requests.
+  const root = document.querySelector("[data-oc-deck]");
+  const lb = document.querySelector("[data-deck-lightbox]");
+  const lbImg = lb?.querySelector("[data-dlb-img]");
+  const lbTitle = lb?.querySelector("[data-dlb-title]");
+  const lbClose = lb?.querySelector("[data-dlb-close]");
+
+  if (root) {
+    const thumbs = [...root.querySelectorAll(".oc-deck-thumb")];
+    const mainImg = root.querySelector("[data-deck-img]");
+    const counter = root.querySelector("[data-deck-counter]");
+    const titleEl = root.querySelector("[data-deck-title]");
+    const capEl = root.querySelector("[data-deck-caption]");
+    const prevBtn = root.querySelector("[data-deck-prev]");
+    const nextBtn = root.querySelector("[data-deck-next]");
+    const zoomTrigger = root.querySelector("[data-deck-zoom]");
+    const zoomBtn = root.querySelector("[data-deck-zoom-btn]");
+    const modeBtn = root.querySelector("[data-deck-mode-toggle]");
+    const interactiveEl = root.querySelector("[data-deck-interactive]");
+    const stackedEl = root.querySelector("[data-deck-stacked]");
+
+    let currentIdx = 0;
+
+    function showSlide(idx) {
+      if (!thumbs.length) return;
+      currentIdx = (idx + thumbs.length) % thumbs.length;
+      const btn = thumbs[currentIdx];
+      thumbs.forEach((t, i) => t.setAttribute("aria-selected", String(i === currentIdx)));
+      if (mainImg) {
+        mainImg.src = btn.dataset.src || "";
+        mainImg.alt = `Slide ${btn.dataset.num}: ${btn.dataset.title || ""}`;
+      }
+      if (counter) counter.textContent = `${btn.dataset.num} / ${String(thumbs.length).padStart(2, "0")}`;
+      if (titleEl) titleEl.textContent = `Slide ${btn.dataset.num} · ${btn.dataset.title || ""}`;
+      if (capEl) capEl.textContent = btn.dataset.caption || "";
+      btn.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+
+    thumbs.forEach((btn, idx) => btn.addEventListener("click", () => showSlide(idx)));
+    prevBtn?.addEventListener("click", () => showSlide(currentIdx - 1));
+    nextBtn?.addEventListener("click", () => showSlide(currentIdx + 1));
+
+    function openLightbox(src, title) {
+      if (!lb || !lbImg) return;
+      lbImg.src = src;
+      lbImg.alt = title;
+      if (lbTitle) lbTitle.textContent = title;
+      lb.hidden = false;
+    }
+
+    zoomTrigger?.addEventListener("click", () => {
+      if (mainImg) openLightbox(mainImg.src, titleEl?.textContent || "");
+    });
+    zoomBtn?.addEventListener("click", () => {
+      if (mainImg) openLightbox(mainImg.src, titleEl?.textContent || "");
+    });
+
+    root.querySelectorAll("[data-stacked-zoom]").forEach((imgEl) => {
+      imgEl.addEventListener("click", () => {
+        openLightbox(imgEl.src, imgEl.dataset.zoomTitle || imgEl.alt || "");
+      });
+    });
+
+    modeBtn?.addEventListener("click", () => {
+      const showingStacked = !stackedEl?.hidden;
+      if (interactiveEl) interactiveEl.hidden = !showingStacked;
+      if (stackedEl) stackedEl.hidden = showingStacked;
+      modeBtn.setAttribute("aria-pressed", String(!showingStacked));
+      modeBtn.textContent = showingStacked ? "Switch to All-14 Stacked View" : "Switch to Interactive Slide Deck";
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && lb && !lb.hidden) {
+        lb.hidden = true;
+        return;
+      }
+      if (lb && !lb.hidden) return;
+      if (interactiveEl && interactiveEl.hidden) return;
+      if (ev.key === "ArrowLeft") showSlide(currentIdx - 1);
+      if (ev.key === "ArrowRight") showSlide(currentIdx + 1);
+    });
+  }
+
+  lbClose?.addEventListener("click", () => { if (lb) lb.hidden = true; });
+  lb?.addEventListener("click", (ev) => { if (ev.target === lb) lb.hidden = true; });
+</script>

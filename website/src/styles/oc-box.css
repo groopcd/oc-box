@@ -761,3 +761,380 @@ body:has(.oc-landing) .content-panel {
   cursor: pointer;
   font-weight: 700;
 }
+
+/* Engineering Economics landing summary card */
+.oc-econ-card {
+  display: grid;
+  grid-template-columns: 1.15fr 0.95fr;
+  gap: 1.75rem;
+  align-items: center;
+  border-radius: 18px;
+  border: 1px solid var(--oc-border-strong);
+  background:
+    radial-gradient(640px 320px at 90% 10%, var(--oc-accent-glow), transparent 65%),
+    var(--oc-panel);
+  padding: 1.75rem 1.85rem;
+  box-shadow: 0 14px 36px rgba(2, 12, 24, 0.14);
+}
+
+@media (max-width: 920px) {
+  .oc-econ-card {
+    grid-template-columns: 1fr;
+  }
+}
+
+.oc-econ-badge {
+  display: inline-block;
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--oc-accent);
+  background: var(--oc-panel-alt);
+  border: 1px solid var(--oc-border);
+  border-radius: 999px;
+  padding: 0.28rem 0.75rem;
+  margin-bottom: 0.8rem;
+}
+
+.oc-econ-copy h3 {
+  margin: 0 0 0.65rem;
+  font-size: 1.38rem;
+  line-height: 1.25;
+  color: var(--oc-text);
+}
+
+.oc-econ-copy p {
+  margin: 0 0 1.15rem;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  color: var(--oc-muted);
+}
+
+.oc-econ-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+  margin-bottom: 1.25rem;
+}
+
+.oc-econ-stat {
+  margin-top: 0 !important;
+  border-radius: 10px;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-panel-alt);
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.oc-econ-val {
+  font-family: var(--sl-font-mono);
+  font-size: 1.12rem;
+  font-weight: 800;
+  color: var(--oc-accent);
+}
+
+.oc-econ-lbl {
+  margin-top: 0 !important;
+  font-size: 0.76rem;
+  color: var(--oc-muted);
+  line-height: 1.3;
+}
+
+.oc-econ-actions {
+  margin-top: 0 !important;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.oc-econ-actions .oc-btn,
+.oc-deck-hero .oc-btn,
+.oc-deck-controls > *,
+.oc-deck-thumb,
+.oc-deck-meta > *,
+.oc-econ-preview {
+  margin-top: 0 !important;
+}
+
+.oc-bento-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 980px) {
+  .oc-bento-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .oc-bento-4 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.oc-econ-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  text-decoration: none;
+  border-radius: 14px;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-code-bg);
+  padding: 0.7rem;
+  transition: transform 150ms ease, border-color 150ms ease;
+}
+
+.oc-econ-preview:hover {
+  transform: translateY(-2px);
+  border-color: var(--oc-border-strong);
+}
+
+.oc-econ-preview img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+}
+
+.oc-econ-preview-pill {
+  text-align: center;
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #66d5e5;
+}
+
+/* Interactive presentation page (/engineering-economics/) */
+.oc-deck-hero {
+  border-radius: 18px;
+  border: 1px solid var(--oc-border);
+  background:
+    radial-gradient(840px 360px at 50% -15%, var(--oc-accent-glow), transparent 70%),
+    var(--oc-panel);
+  padding: 2rem 2rem 1.85rem;
+  text-align: center;
+  margin-bottom: 1.5rem;
+}
+
+.oc-deck-nav-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.2rem;
+}
+
+.oc-deck-hero h1 {
+  margin: 0 auto 0.75rem;
+  max-width: 900px;
+  font-size: clamp(1.65rem, 3.3vw, 2.55rem);
+  line-height: 1.15;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--oc-text);
+}
+
+.oc-deck-sub {
+  max-width: 780px;
+  margin: 0 auto 1.4rem;
+  font-size: 1rem;
+  line-height: 1.58;
+  color: var(--oc-muted);
+}
+
+.oc-deck-stage-wrap {
+  border-radius: 16px;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-panel);
+  padding: 1.15rem 1.25rem 1.25rem;
+  box-shadow: 0 12px 34px rgba(2, 12, 24, 0.14);
+}
+
+.oc-deck-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.9rem;
+}
+
+.oc-deck-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.oc-deck-btn {
+  appearance: none;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-panel-alt);
+  color: var(--oc-text);
+  font-family: var(--sl-font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  padding: 0.42rem 0.9rem;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.oc-deck-btn:hover {
+  border-color: var(--oc-border-strong);
+  color: var(--oc-accent);
+}
+
+.oc-deck-counter {
+  font-family: var(--sl-font-mono);
+  font-size: 0.9rem;
+  font-weight: 800;
+  color: var(--oc-accent);
+  min-width: 68px;
+  text-align: center;
+}
+
+.oc-deck-hint {
+  font-size: 0.82rem;
+  color: var(--oc-muted);
+}
+
+.oc-deck-frame {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--oc-border);
+  background: #0b1525;
+  cursor: zoom-in;
+}
+
+.oc-deck-frame img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.oc-deck-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: nowrap;
+  margin-top: 0.95rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--oc-border);
+}
+
+.oc-deck-meta-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.oc-deck-meta strong {
+  display: block;
+  font-size: 1rem;
+  color: var(--oc-text);
+  margin-bottom: 0.2rem;
+}
+
+.oc-deck-meta p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--oc-muted);
+  line-height: 1.5;
+}
+
+.oc-deck-stage-wrap[hidden],
+.oc-deck-stacked[hidden] {
+  display: none !important;
+}
+
+.oc-deck-thumbs {
+  display: flex;
+  gap: 0.65rem;
+  overflow-x: auto;
+  padding: 0.95rem 0.15rem 0.25rem;
+}
+
+.oc-deck-thumb {
+  flex: 0 0 148px;
+  appearance: none;
+  border: 2px solid var(--oc-border);
+  border-radius: 10px;
+  background: var(--oc-panel-alt);
+  padding: 0.3rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  text-align: left;
+  color: var(--oc-muted);
+}
+
+.oc-deck-thumb[aria-selected="true"] {
+  border-color: var(--oc-border-strong);
+  color: var(--oc-accent);
+  box-shadow: 0 0 0 2px var(--oc-accent-glow);
+}
+
+.oc-deck-thumb img {
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  display: block;
+}
+
+.oc-thumb-lbl {
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oc-deck-stacked {
+  display: flex;
+  flex-direction: column;
+  gap: 1.6rem;
+}
+
+.oc-stacked-card {
+  margin: 0;
+  border-radius: 14px;
+  border: 1px solid var(--oc-border);
+  background: var(--oc-panel);
+  padding: 1rem 1.15rem 1.1rem;
+}
+
+.oc-stacked-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.oc-stacked-num {
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--oc-accent);
+}
+
+.oc-stacked-card img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+  border: 1px solid var(--oc-border);
+  cursor: zoom-in;
+}
+
+.oc-stacked-card figcaption {
+  margin-top: 0.65rem;
+  font-size: 0.88rem;
+  color: var(--oc-muted);
+}
