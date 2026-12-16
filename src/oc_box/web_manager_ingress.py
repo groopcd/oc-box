@@ -1313,6 +1313,10 @@ def _exchange(
         Operation.SETTINGS_STATUS,
     ) and (manager_page is None or manager_page.settings_panel is None):
         raise IngressError()
+    if operation is Operation.MANAGER_SLASH and (
+        manager_page is None or manager_page.slash_panel is None
+    ):
+        raise IngressError()
     snapshot = phase() if selected_snapshot is None else selected_snapshot
     if (
         type(snapshot) is not PhaseSnapshot

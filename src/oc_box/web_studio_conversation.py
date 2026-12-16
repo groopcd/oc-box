@@ -485,7 +485,11 @@ def _project_live_message(raw, seen, hidden):
         )
         safe_cmd = cmd.strip().replace("`", "'").replace("\n", " ")
         out = raw.get("output") if isinstance(raw.get("output"), str) else ""
-        fence = "````" if "```" in out else "```"
+        longest_ticks = max(
+            (len(m.group(0)) for m in re.finditer(r"`+", out)),
+            default=2,
+        )
+        fence = "`" * max(3, longest_ticks + 1)
         header = f"**Shell** (`{meta}`): `$ {safe_cmd}`"
         text = (
             f"{header}\n\n{fence}text\n{out.rstrip()}\n{fence}"

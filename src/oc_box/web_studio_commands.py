@@ -566,17 +566,32 @@ def live_run_command(owner, active_session, payload):
                 "status": "refused",
                 "message": "Session is unavailable.",
             }
-        try:
-            owner.api_request(
-                "POST", f"/api/session/{sid}/compact", {"delivery": "queue"}
-            )
+        res = _post_private(
+            owner,
+            f"/api/session/{sid}/compact",
+            {"delivery": "queue"},
+            timeout=30.0,
+            expect_204=True,
+        )
+        if isinstance(res, dict) and res.get("ok") is True:
             return {
                 "ok": True,
                 "status": "queued",
                 "message": "Session compaction queued.",
             }
-        except Exception:
-            return {"ok": False, "message": "Could not compact session."}
+        if isinstance(res, dict) and (
+            res.get("dispatched") is False or res.get("status") in (400, 404, 422)
+        ):
+            return {
+                "ok": False,
+                "status": "refused",
+                "message": "Could not compact session.",
+            }
+        return {
+            "ok": False,
+            "status": "unconfirmed",
+            "message": "Session compaction dispatch could not be confirmed.",
+        }
 
     if action == "interrupt":
         try:
@@ -758,23 +773,44 @@ def live_run_command(owner, active_session, payload):
     if action == "skill":
         skill_id = payload.get("id")
         if not isinstance(skill_id, str) or _SAFE_TOKEN_RE.fullmatch(skill_id) is None:
-            return {"ok": False, "message": "Invalid skill identifier."}
+            return {
+                "ok": False,
+                "status": "refused",
+                "message": "Invalid skill identifier.",
+            }
         if _verify_live_session(owner, sid) is None:
-            return {"ok": False, "message": "Session is unavailable."}
+            return {
+                "ok": False,
+                "status": "refused",
+                "message": "Session is unavailable.",
+            }
         commit_staged_revert(owner, sid)
-        try:
-            owner.api_request(
-                "POST",
-                f"/api/experimental/session/{sid}/skill",
-                {"id": skill_id, "resume": True},
-            )
+        res = _post_private(
+            owner,
+            f"/api/experimental/session/{sid}/skill",
+            {"id": skill_id, "resume": True},
+            timeout=30.0,
+            expect_204=True,
+        )
+        if isinstance(res, dict) and res.get("ok") is True:
             return {
                 "ok": True,
                 "status": "queued",
                 "message": f"Loaded skill {skill_id}.",
             }
-        except Exception:
-            return {"ok": False, "message": f"Could not load skill {skill_id}."}
+        if isinstance(res, dict) and (
+            res.get("dispatched") is False or res.get("status") in (400, 404, 422)
+        ):
+            return {
+                "ok": False,
+                "status": "refused",
+                "message": f"Could not load skill {skill_id}.",
+            }
+        return {
+            "ok": False,
+            "status": "unconfirmed",
+            "message": f"Skill {skill_id} dispatch could not be confirmed.",
+        }
 
     if action == "diff":
         if _verify_live_session(owner, sid) is None:

@@ -540,8 +540,11 @@ class AttachedStudioOwner:
                     )
                     if mrows and isinstance(mrows[0], dict):
                         top = mrows[0]
-                        if top.get("type") == "assistant" and isinstance(
-                            top.get("id"), str
+                        if (
+                            top.get("type") == "assistant"
+                            and isinstance(top.get("id"), str)
+                            and re.fullmatch(r"msg[A-Za-z0-9_-]{1,125}", top["id"])
+                            is not None
                         ):
                             old_u = prev_updated.get(sid, 0)
                             mtimes = (

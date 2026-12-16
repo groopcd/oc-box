@@ -562,6 +562,36 @@ class LiveSlashCommandsAndTabsTests(unittest.TestCase):
             exp["data"], {"data": {"session": "ses_active", "messages": []}}
         )
 
+    def test_compact_and_skill_uncertain_dispatch_returns_unconfirmed(self):
+        def failing_api(method, path, value=None):
+            if path == "/api/session/ses_active" and method == "GET":
+                return {
+                    "data": {
+                        "id": "ses_active",
+                        "title": "Active",
+                        "time": {"created": 1, "updated": 2},
+                    }
+                }
+            raise RuntimeError("simulated post-dispatch disconnect")
+
+        fake = _make_fake_owner(failing_api)
+        c_res = fake.live_run_command("ses_active", {"action": "compact"})
+        self.assertFalse(c_res["ok"])
+        self.assertEqual(c_res["status"], "unconfirmed")
+
+        s_res = fake.live_run_command(
+            "ses_active", {"action": "skill", "id": "opencode"}
+        )
+        self.assertFalse(s_res["ok"])
+        self.assertEqual(s_res["status"], "unconfirmed")
+
+        # Invalid skill token refuses cleanly before dispatch
+        bad_skill = fake.live_run_command(
+            "ses_active", {"action": "skill", "id": "bad id!"}
+        )
+        self.assertFalse(bad_skill["ok"])
+        self.assertEqual(bad_skill["status"], "refused")
+
 
 if __name__ == "__main__":
     unittest.main()

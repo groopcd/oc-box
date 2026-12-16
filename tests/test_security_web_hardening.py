@@ -670,10 +670,12 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             self.assertEqual(r14[0]["status"], "refused")
             never.assert_not_called()
 
-        # (c) kind=11, mutating kind=13, and kind=14 create_and_send latch on lost HTTP reply!
+        # (c) kind=11, mutating kind=13 (command/compact/skill), and kind=14 create_and_send latch on lost HTTP reply or unconfirmed!
         for k_loss, b_loss in (
             (11, body11),
             (13, b'{"action":"command","name":"review","text":""}'),
+            (13, b'{"action":"compact"}'),
+            (13, b'{"action":"skill","id":"opencode"}'),
             (14, b'{"action":"create_and_send","text":"hi"}'),
         ):
             state2, key2 = self._make_possession()
@@ -687,6 +689,18 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertTrue(
                     state2._chat_send_blocked,
                     f"lost HTTP reply after kind={k_loss} dispatch must latch _chat_send_blocked",
+                )
+            state3, key3 = self._make_possession()
+            with patch.object(possession.owners, "_is_attached", return_value=True):
+                self._dispatch(
+                    state3,
+                    _sign_chat(key3, 1, k_loss, b_loss),
+                    lambda _a, **_kw: {"ok": False, "status": "unconfirmed"},
+                    write_ok=True,
+                )
+                self.assertTrue(
+                    state3._chat_send_blocked,
+                    f"unconfirmed kind={k_loss} dispatch must latch _chat_send_blocked",
                 )
 
     def test_native_pair_run_chat_defense_in_depth_and_unconfirmed_after_dispatch(self):

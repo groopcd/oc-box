@@ -721,7 +721,10 @@ export function mountLiveSlashCommands({
           if (isDraft()) return { status: "refused", message: "Open or start a session before loading a skill." };
           const res = await action(13, JSON.stringify({ action: "skill", id: args }));
           if (res?.ok) markChatActive();
-          return { status: res?.ok ? "queued" : "refused", message: res?.message || "Could not load skill." };
+          return {
+            status: res?.ok ? "queued" : (res?.status || "refused"),
+            message: res?.message || "Could not load skill.",
+          };
         }
         case "rename": {
           if (isDraft()) return { status: "refused", message: "Send a first message before renaming a new chat." };
@@ -738,7 +741,10 @@ export function mountLiveSlashCommands({
           if (isDraft()) return { status: "refused", message: "Nothing to compact in an empty draft." };
           const res = await action(13, JSON.stringify({ action: "compact" }));
           if (res?.ok) markChatActive();
-          return { status: res?.ok ? "queued" : "refused", message: res?.message || "Could not compact session." };
+          return {
+            status: res?.ok ? "queued" : (res?.status || "refused"),
+            message: res?.message || "Could not compact session.",
+          };
         }
         case "abort": {
           if (isDraft()) return { status: "handled", message: "Draft session is idle." };
