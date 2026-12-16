@@ -23,7 +23,7 @@ jobs:
           - distro: leap
             image: registry.opensuse.org/opensuse/leap:latest
           - distro: ubuntu
-            image: docker.io/library/ubuntu:24.04
+            image: docker.io/library/ubuntu:26.04
           - distro: debian
             image: docker.io/library/debian:stable
           - distro: fedora
@@ -45,7 +45,7 @@ jobs:
           if [[ "$DISTRO" == ubuntu ]]; then
             apt_root=$(mktemp -d /tmp/oc-box-ci-apt.XXXXXXXX)
             chmod 755 "$apt_root"
-            apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --codename noble --mirror azure --force-ipv4)
+            apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --codename resolute --mirror azure --force-ipv4)
             extra=(--volume "$apt_root:$apt_root:ro" --env "APT_CONFIG=$apt_config")
           fi
           docker run --rm --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
