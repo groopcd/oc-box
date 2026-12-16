@@ -341,6 +341,29 @@ def probe(key):
                     )
         except (OSError, subprocess.SubprocessError):
             return False, "Cannot verify GNU du"
+    if key == "pasta":
+        try:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
+            result = subprocess.run(
+                [found, "--help"],
+                capture_output=True,
+                timeout=5,
+                env=env,
+            )
+            help_text = result.stdout + result.stderr
+            missing_flags = [
+                flag
+                for flag in ("--no-map-gw", "--map-host-loopback")
+                if flag.encode("ascii") not in help_text
+            ]
+            if result.returncode or missing_flags:
+                flags = ", ".join(missing_flags) or "--no-map-gw, --map-host-loopback"
+                return (
+                    False,
+                    f"pasta lacks required {flags} support; upgrade passt (e.g., Ubuntu 26.04+, Debian 13+, or a newer passt package)",
+                )
+        except (OSError, subprocess.SubprocessError):
+            return False, "Cannot verify pasta --no-map-gw/--map-host-loopback support"
     return True, "Command available: " + key
 
 

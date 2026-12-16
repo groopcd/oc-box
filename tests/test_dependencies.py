@@ -265,6 +265,52 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(available)
         self.assertIn("GNU du", detail)
 
+    def test_pasta_requires_no_map_gw_and_map_host_loopback_flags(self):
+        cases = [
+            (
+                "supported",
+                subprocess.CompletedProcess(
+                    [], 0, b"--no-map-gw\n--map-host-loopback ADDR\n", b""
+                ),
+                True,
+                "Command available: pasta",
+            ),
+            (
+                "missing-map-host-loopback",
+                subprocess.CompletedProcess([], 0, b"--no-map-gw\n", b""),
+                False,
+                "--map-host-loopback",
+            ),
+            (
+                "missing-no-map-gw",
+                subprocess.CompletedProcess([], 0, b"--map-host-loopback ADDR\n", b""),
+                False,
+                "--no-map-gw",
+            ),
+            (
+                "nonzero-exit",
+                subprocess.CompletedProcess([], 1, b"", b"failed"),
+                False,
+                "--no-map-gw, --map-host-loopback",
+            ),
+        ]
+        for label, completed, expected, snippet in cases:
+            with (
+                self.subTest(case=label),
+                patch.object(deps, "executable", return_value="/usr/bin/pasta"),
+                patch.object(subprocess, "run", return_value=completed),
+            ):
+                available, detail = deps.probe("pasta")
+            self.assertEqual(available, expected)
+            self.assertIn(snippet, detail)
+        with (
+            patch.object(deps, "executable", return_value="/usr/bin/pasta"),
+            patch.object(subprocess, "run", side_effect=OSError("exec failed")),
+        ):
+            available, detail = deps.probe("pasta")
+        self.assertFalse(available)
+        self.assertIn("Cannot verify pasta", detail)
+
     def test_hashed_certificate_directory_is_not_mistaken_for_missing_cas(self):
         import ssl
         from types import SimpleNamespace
