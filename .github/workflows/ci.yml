@@ -293,7 +293,7 @@ jobs:
       - name: Native current stable OpenCode 2.x integration suite
         run: |
           "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode" --version
-          python3 -B tools/run_smokes.py --workers 4 --github-annotations <<'EOF'
+          python3 -B tools/run_smokes.py --workers 3 --github-annotations <<'EOF'
           python3 -B tests/smoke_image_preview_preferences_v2.py --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
           python3 -B tests/smoke_session_sync_v2.py --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/@opencode/cli-linux-x64/bin/opencode"
           python3 -B tests/smoke_ui_state_v2.py --opencode "$RUNNER_TEMP/opencode-v2-web/node_modules/.bin/opencode"
