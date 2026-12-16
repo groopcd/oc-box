@@ -1047,25 +1047,129 @@ class _KittyBoundary:
             self.length = 0
 
 
+MAX_OSC52_WRITE_BASE64 = 4 * ((1024 * 1024 + 2) // 3)
+MAX_KITTY_OSC52_WRITE_BASE64 = MAX_OUTPUT_CONTROL - 64
+_OSC52_SELECTION_BYTES = frozenset(b"cpsq01234567")
+_OSC52_MAX_SELECTION = 8
+_OSC52_BASE64_DATA = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
+
+
+class _Osc52WriteBuffer:
+    """Bounded validator for one canonical C0 OSC 52 clipboard write body.
+
+    Accepts only strict ``<selection>;<base64><C0-BEL|C0-ST>`` after an exact
+    canonical ``ESC ] 52 ;`` header. Rejects read queries (``?``), non-base64
+    bytes, invalid padding, non-C0 terminators, and payloads exceeding
+    ``max_base64`` so callers can immediately release the buffer and stream the
+    rest of the rejected sequence to discard in O(1) memory.
+    """
+
+    __slots__ = ("_max_base64", "_phase", "_sel", "_payload", "_pad_count", "_esc")
+
+    def __init__(self, max_base64):
+        self._max_base64 = max_base64
+        self._phase = "sel"
+        self._sel = bytearray()
+        self._payload = bytearray()
+        self._pad_count = 0
+        self._esc = False
+
+    def feed_unit(self, code):
+        """Consume one decoded unit.
+
+        Returns:
+            (status, frame):
+            - ("more", None): keep buffering
+            - ("emit", bytes): complete valid canonical C0 OSC 52 write
+            - ("drop", None): terminated invalid sequence (already closed)
+            - ("reject", bool): invalid before termination; caller must switch
+              to O(1) discard and replay the current unit (bool is prior esc)
+        """
+        if code is None:
+            return "reject", self._esc
+        if self._esc:
+            self._esc = False
+            if code == ord("\\"):
+                if self._is_complete():
+                    return "emit", self._build(b"\x1b\\")
+                return "drop", None
+            return "reject", True
+
+        if self._phase == "sel":
+            if code == ord(";"):
+                self._phase = "b64"
+                return "more", None
+            if code in _OSC52_SELECTION_BYTES and len(self._sel) < _OSC52_MAX_SELECTION:
+                self._sel.append(code)
+                return "more", None
+            return "reject", False
+
+        if code == _BEL:
+            if self._is_complete():
+                return "emit", self._build(b"\x07")
+            return "drop", None
+        if code == _ESC:
+            self._esc = True
+            return "more", None
+        if (
+            code in _OSC52_BASE64_DATA
+            and self._pad_count == 0
+            and len(self._payload) < self._max_base64
+        ):
+            self._payload.append(code)
+            return "more", None
+        if (
+            code == ord("=")
+            and self._pad_count < 2
+            and len(self._payload) > 0
+            and len(self._payload) < self._max_base64
+        ):
+            self._pad_count += 1
+            self._payload.append(code)
+            return "more", None
+        return "reject", False
+
+    def _is_complete(self):
+        if self._phase != "b64":
+            return False
+        length = len(self._payload)
+        return length == 0 or length % 4 == 0
+
+    def _build(self, terminator):
+        return b"\x1b]52;" + bytes(self._sel) + b";" + bytes(self._payload) + terminator
+
+
 class Osc52Filter:
-    """Strip C0, raw C1, and UTF-8 C1 OSC 52 clipboard sequences from PTY output.
+    """Filter OSC 52 clipboard sequences on PTY output.
+
+    By default (``allow_writes=True``), forwards only bounded, canonical C0
+    clipboard writes (``ESC ] 52 ; <selection> ; <strict-base64> (BEL | ESC \\)``
+    up to 1 MiB UTF-8 decoded, or an empty clipboard-clear payload) emitted from
+    a clean text context. Always strips clipboard read queries (``?``), raw and
+    UTF-8 C1 OSC 52 sequences, leading-zero / VT500-C0-obfuscated selectors,
+    oversized or malformed payloads, unterminated sequences, and ESC/OSC splice
+    attempts in O(1) memory without interrupting the relay.
 
     Preserves all non-OSC-52 sequences byte-exact (SGR, OSC 0/2/8 hyperlinks,
     Kitty graphics APC, keyboard CSI, DCS/PM/SOS, and UTF-8 text whose
-    continuation bytes happen to equal 0x9c or 0x9d). Uses O(1) memory even for
-    arbitrarily large or unterminated OSC 52 payloads and prevents numeric
-    header-join / ESC-splice bypasses across chunk boundaries.
+    continuation bytes happen to equal 0x9c or 0x9d).
     """
 
     _MAX_LEADING_ZEROS = 1024
 
-    def __init__(self):
+    def __init__(self, *, allow_writes=True, max_write_base64=MAX_OSC52_WRITE_BASE64):
         self._units = _Units()
+        self._allow_writes = bool(allow_writes)
+        self._max_write_base64 = max_write_base64
         self._state = "text"
         self._held = bytearray()
         self._zeros = 0
         self._sig = bytearray()
+        self._header_dirty = False
         self._osc52_esc = False
+        self._osc52_write = None
         # Track whether the immediately preceding emitted bytes ended in an
         # unclosed ESC or an incomplete OSC numeric selector (e.g. "\x1b]5").
         self._prev_kind = "text"
@@ -1084,23 +1188,47 @@ class Osc52Filter:
             output.extend(b"\x1b\\")
             self._prev_kind = "text"
 
-    def _enter_header(self, intro):
+    def _enter_header(self, intro, *, dirty=False):
         self._state = "header"
         self._held[:] = intro
         self._zeros = 0
         self._sig.clear()
+        self._header_dirty = dirty
 
-    def _enter_osc52(self):
+    def _enter_osc52(self, *, canonical_write=False):
         self._state = "osc52"
         self._held.clear()
         self._zeros = 0
         self._sig.clear()
+        self._header_dirty = False
         self._osc52_esc = False
+        self._osc52_write = (
+            _Osc52WriteBuffer(self._max_write_base64)
+            if canonical_write and self._allow_writes and self._prev_kind == "text"
+            else None
+        )
 
     def _flush_header_bytes(self):
         return bytes(self._held) + (b"0" * self._zeros) + bytes(self._sig)
 
     def _consume_osc52(self, code, raw, output):
+        if self._osc52_write is not None:
+            status, result = self._osc52_write.feed_unit(code)
+            if status == "more":
+                return
+            self._osc52_write = None
+            if status == "emit":
+                self._emit_text(result, output)
+                self._state = "text"
+                self._osc52_esc = False
+                return
+            if status == "drop":
+                self._emit_st_if_needed(output)
+                self._state = "text"
+                self._osc52_esc = False
+                return
+            # Rejected before termination: replay unit in O(1) discard mode.
+            self._osc52_esc = bool(result)
         if code is None:
             # Never let a malformed UTF-8 trailing 0x9c prematurely end discard.
             self._osc52_esc = False
@@ -1127,12 +1255,14 @@ class Osc52Filter:
                 self._held.clear()
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
                 self._state = "text"
                 self._prev_kind = "osc_digits"
                 from_osc = True
             elif self._state == "escape":
                 output.extend(self._held)
                 self._held.clear()
+                self._header_dirty = False
                 self._state = "text"
                 self._prev_kind = "esc"
             if len(raw) > 1 and raw.endswith(b"\x9d"):
@@ -1149,6 +1279,7 @@ class Osc52Filter:
 
         if self._state == "header":
             if code in _OSC_IGNORED_C0:
+                self._header_dirty = True
                 if self._sig == b"52":
                     self._enter_osc52()
                 return
@@ -1172,17 +1303,26 @@ class Osc52Filter:
                 self._held.clear()
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
                 self._state = "text"
                 self._prev_kind = "text"
                 return
             if self._sig == b"52":
-                self._enter_osc52()
-                self._consume_osc52(code, raw, output)
+                is_canonical = (
+                    code == ord(";")
+                    and self._held == b"\x1b]"
+                    and not self._header_dirty
+                    and self._zeros == 0
+                )
+                self._enter_osc52(canonical_write=is_canonical)
+                if not is_canonical:
+                    self._consume_osc52(code, raw, output)
                 return
             output.extend(self._flush_header_bytes())
             self._held.clear()
             self._zeros = 0
             self._sig.clear()
+            self._header_dirty = False
             self._state = "text"
             self._prev_kind = "osc_digits"
             self._consume_unit(code, raw, output)
@@ -1190,14 +1330,17 @@ class Osc52Filter:
 
         if self._state == "escape":
             if code in _OSC_IGNORED_C0:
+                self._header_dirty = True
                 return
             if code == ord("]"):
                 intro = bytes(self._held) + raw
+                dirty = self._header_dirty
                 self._held.clear()
-                self._enter_header(intro)
+                self._enter_header(intro, dirty=dirty)
                 return
             output.extend(self._held)
             self._held.clear()
+            self._header_dirty = False
             self._state = "text"
             self._prev_kind = "esc"
             self._consume_unit(code, raw, output)
@@ -1205,6 +1348,7 @@ class Osc52Filter:
 
         if code == _ESC:
             self._held[:] = raw
+            self._header_dirty = False
             self._state = "escape"
         elif code == _OSC:
             self._enter_header(raw)
@@ -1236,6 +1380,8 @@ class Osc52Filter:
         self._held.clear()
         self._zeros = 0
         self._sig.clear()
+        self._header_dirty = False
+        self._osc52_write = None
         self._state = "text"
         return bytes(output)
 
@@ -1252,13 +1398,19 @@ class Osc52Filter:
 
 
 class OutputFilter:
-    """Kitty-only conservative C0 OSC72 wire reservation plus OSC 52 stripping.
+    """Kitty-only conservative C0 OSC72 wire reservation plus OSC 52 filtering.
 
     Every literal ESC ] numeric-72 header is reserved, even inside another
     string. Kitty's five-digit selector/optional separator rules apply. Valid
     graphics base64 and keyboard CSI contain no such literal private pattern;
-    all other non-OSC-52 bytes pass unchanged. Both C0 and C1 (raw 0x9d and
-    UTF-8 0xc2 0x9d) OSC 52 clipboard sequences are stripped in constant memory.
+    all other non-OSC-52 bytes pass unchanged.
+
+    For OSC 52 clipboard sequences, bounded canonical C0 writes up to
+    ``MAX_KITTY_OSC52_WRITE_BASE64`` (strictly below ``MAX_OUTPUT_CONTROL``)
+    from a clean top-level text boundary are forwarded when ``allow_writes=True``
+    (default). Clipboard read queries (``?``), C1 OSC 52 sequences, leading-zero
+    or obfuscated selectors, malformed/oversized writes, and splice attempts are
+    stripped in O(1) memory without raising ``ReservationError``.
 
     A blocked OSC 72 span becomes SPACE + C0 ST, not empty output: the space
     prevents numeric-header joins and ST closes known C0 string contexts.
@@ -1274,17 +1426,23 @@ class OutputFilter:
     This class is not used by the byte-transparent Konsole profile.
     """
 
-    def __init__(self):
+    def __init__(
+        self, *, allow_writes=True, max_write_base64=MAX_KITTY_OSC52_WRITE_BASE64
+    ):
         self._boundary = _KittyBoundary()
         self._units = self._boundary.units
         self._osc52_units = _Units()
+        self._allow_writes = bool(allow_writes)
+        self._max_write_base64 = min(max_write_base64, MAX_KITTY_OSC52_WRITE_BASE64)
         self._held = bytearray()
         self._state = "text"
         self._zeros = 0
         self._sig = bytearray()
+        self._header_dirty = False
         self._private_length = 0
         self._private_escape = False
         self._osc52_escape = False
+        self._osc52_write = None
         self._c1_header_open = False
         self._utf8_need = 0
         self._closed = False
@@ -1294,6 +1452,7 @@ class OutputFilter:
         self._held.clear()
         self._zeros = 0
         self._sig.clear()
+        self._header_dirty = False
 
     def _flush_header_bytes(self):
         return bytes(self._held) + (b"0" * self._zeros) + bytes(self._sig)
@@ -1304,10 +1463,18 @@ class OutputFilter:
         self._private_escape = False
         self._clear_header()
 
-    def _enter_osc52(self):
+    def _enter_osc52(self, *, canonical_write=False):
         self._state = "osc52"
         self._osc52_escape = False
         self._osc52_units.finish()
+        self._osc52_write = (
+            _Osc52WriteBuffer(self._max_write_base64)
+            if canonical_write
+            and self._allow_writes
+            and self._boundary.state == "text"
+            and not self._c1_header_open
+            else None
+        )
         self._clear_header()
 
     def _emit(self, content, output):
@@ -1335,6 +1502,24 @@ class OutputFilter:
 
     def _discard_osc52(self, value, output):
         for code, _ in self._osc52_units.feed(bytes((value,))):
+            if self._osc52_write is not None:
+                status, result = self._osc52_write.feed_unit(code)
+                if status == "more":
+                    continue
+                self._osc52_write = None
+                if status == "emit":
+                    self._emit(result, output)
+                    self._osc52_escape = False
+                    self._osc52_units.finish()
+                    self._state = "text"
+                    return
+                if status == "drop":
+                    self._emit_osc52_guard(output)
+                    self._osc52_escape = False
+                    self._osc52_units.finish()
+                    self._state = "text"
+                    return
+                self._osc52_escape = bool(result)
             if code is None:
                 self._osc52_escape = False
                 continue
@@ -1363,6 +1548,7 @@ class OutputFilter:
             is_c1 = self._state == "c1_header"
             total_digits = self._zeros + len(self._sig)
             if value in _OSC_IGNORED_C0:
+                self._header_dirty = True
                 if (
                     not is_c1
                     and self._sig == b"72"
@@ -1426,8 +1612,16 @@ class OutputFilter:
                 self._enter_private(len(self._held) + total_digits)
                 self._discard(value, output)
             elif self._sig == b"52":
-                self._enter_osc52()
-                self._discard_osc52(value, output)
+                is_canonical = (
+                    not is_c1
+                    and value == ord(";")
+                    and self._held == b"\x1b]"
+                    and not self._header_dirty
+                    and self._zeros == 0
+                )
+                self._enter_osc52(canonical_write=is_canonical)
+                if not is_canonical:
+                    self._discard_osc52(value, output)
             else:
                 self._emit(self._flush_header_bytes(), output)
                 self._clear_header()
@@ -1440,6 +1634,7 @@ class OutputFilter:
                 self._state = "header"
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1460,6 +1655,7 @@ class OutputFilter:
                 self._state = "c1_header"
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
                 self._consume(value, output)
             else:
                 self._emit(self._held, output)
@@ -1472,6 +1668,7 @@ class OutputFilter:
                 self._state = "c1_header"
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
             else:
                 self._emit(self._held, output)
                 self._held.clear()
@@ -1489,6 +1686,7 @@ class OutputFilter:
                 self._state = "c1_header"
                 self._zeros = 0
                 self._sig.clear()
+                self._header_dirty = False
             elif self._units.remaining > 1:
                 self._held.append(value)
                 self._utf8_need = self._units.remaining - 1
@@ -1543,6 +1741,7 @@ class OutputFilter:
             self._failed = True
             raise
         self._clear_header()
+        self._osc52_write = None
         self._osc52_units.finish()
         self._closed = True
         return bytes(output)
