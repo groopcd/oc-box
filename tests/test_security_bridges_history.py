@@ -2,7 +2,7 @@
 
 Covers:
 - C-01a: terminal_ui PTY launcher Python module hijack isolation (-I -S -B, cwd="/")
-- H-03:  OSC 52 clipboard write stripping across terminal_ui, host_drop, host_drop_input
+- H-03:  OSC 52 clipboard filtering (allow bounded canonical C0 writes; strip reads/C1/obfuscated/oversized) across terminal_ui, host_drop, host_drop_input
 - H-09:  Per-action worker payload limits and LiveBackgroundSync host history disk quotas
 - M-01:  Markdown preview sanitization (raw HTML, image embeds, unsafe URIs, ReDoS safety)
 - M-07:  JSON RecursionError hardening across all untrusted container JSON boundaries
@@ -182,7 +182,9 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
         self.assertEqual(len(results), 1, f"Chunk-dependent output: {results!r}")
         return next(iter(results))
 
-    def test_osc52_filter_and_output_filter_strip_all_c0_and_c1_variants(self):
+    def test_osc52_filter_and_output_filter_allow_canonical_writes_and_strip_noncanonical(
+        self,
+    ):
         intros = (b"\x1b]", b"\x9d", b"\xc2\x9d")
         selectors = (b"52;", b"052;", b"00052;", b"52")
         terminators = (b"\x07", b"\x1b\\", b"\x9c", b"\xc2\x9c")
@@ -197,12 +199,74 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
                     for term in terminators:
                         body = payload if sel.endswith(b";") else b""
                         seq = b"PRE" + intro + sel + body + term + b"POST"
+                        is_canonical_c0 = (
+                            intro == b"\x1b]"
+                            and sel == b"52;"
+                            and term in (b"\x07", b"\x1b\\")
+                        )
                         with self.subTest(
                             cls=factory_name, intro=intro, sel=sel, term=term
                         ):
                             out = self._run_chunked(factory, seq)
-                            self.assertEqual(out, b"PREPOST")
-                            self.assertNotIn(b"L2V0Yy9wYXNzd2Q=", out)
+                            if is_canonical_c0:
+                                self.assertEqual(out, seq)
+                            else:
+                                self.assertEqual(out, b"PREPOST")
+                                self.assertNotIn(b"L2V0Yy9wYXNzd2Q=", out)
+                            # Explicit strict mode (allow_writes=False) strips all variants.
+                            strict_out = self._run_chunked(
+                                lambda f=factory: f(allow_writes=False), seq
+                            )
+                            self.assertEqual(strict_out, b"PREPOST")
+
+    def test_osc52_read_queries_and_malformed_writes_are_always_stripped(self):
+        blocked = (
+            # Clipboard read/exfiltration queries (?)
+            b"PRE\x1b]52;c;?\x07POST",
+            b"PRE\x1b]52;c;?\x1b\\POST",
+            b"PRE\x1b]52;;?\x07POST",
+            b"PRE\x1b]52;p;?\x07POST",
+            b"PRE\x1b]52;cp;?\x1b\\POST",
+            b"PRE\x1b]52;c; ?\x07POST",
+            b"PRE\x1b]52;c;YWJj?\x07POST",
+            b"PRE\x9d52;c;?\x9cPOST",
+            b"PRE\xc2\x9d52;c;?\xc2\x9cPOST",
+            # Invalid selection targets or missing separator
+            b"PRE\x1b]52;x;YWJj\x07POST",
+            b"PRE\x1b]52;ccccccccc;YWJj\x07POST",
+            b"PRE\x1b]52;ordinary\x07POST",
+            # Malformed base64 payloads / padding / whitespace / embedded ESC
+            b"PRE\x1b]52;c;YWJ\x07POST",
+            b"PRE\x1b]52;c;clipboard\x1b\\POST",
+            b"PRE\x1b]52;c;====\x07POST",
+            b"PRE\x1b]52;c;YW=j\x07POST",
+            b"PRE\x1b]52;c;Y===\x07POST",
+            b"PRE\x1b]52;c;YW Jj\x07POST",
+            b"PRE\x1b]52;c;YWJj\n\x07POST",
+            b"PRE\x1b]52;c;YWJj\x1b\x07POST",
+            b"PRE\x1b]52;c;YWJj\x1b[31m\x07POST",
+        )
+        for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
+            for seq in blocked:
+                with self.subTest(cls=factory.__name__, seq=seq):
+                    out = self._run_chunked(factory, seq)
+                    self.assertEqual(out, b"PREPOST")
+
+    def test_osc52_valid_canonical_writes_and_clears_pass_byte_exact(self):
+        allowed = (
+            b"PRE\x1b]52;c;aGVsbG8gd29ybGQ=\x07POST",
+            b"PRE\x1b]52;c;aGVsbG8=\x1b\\POST",
+            b"PRE\x1b]52;p;YWJj\x07POST",
+            b"PRE\x1b]52;;YQ==\x07POST",
+            b"PRE\x1b]52;cp;YWI=\x1b\\POST",
+            b"PRE\x1b]52;c;\x07POST",
+            b"PRE\x1b]52;c;\x1b\\POST",
+            b"PRE\x1b]52;c;YWJj\x07\x1b]52;p;ZGVm\x1b\\POST",
+        )
+        for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
+            for seq in allowed:
+                with self.subTest(cls=factory.__name__, seq=seq):
+                    self.assertEqual(self._run_chunked(factory, seq), seq)
 
     def test_osc52_long_leading_zeros_and_five_digit_kitty_alias(self):
         for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
@@ -251,13 +315,16 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
 
     def test_osc52_splice_and_malformed_utf8_bypasses_are_neutralized(self):
         attacks = (
+            b"\x1b]5\x1b]52;c;YWJj\x072;c;?\x07",
             b"\x1b]5\x1b]52;c;decoy\x072;c;c2VjcmV0\x07",
+            b"\x1b\x1b]52;c;YWJj\x07",
             b"\x1b\x9d52;c;decoy\x9c]52;c;c2VjcmV0\x07",
             b"\x9d5\x1b]52;c;decoy\x072;c;c2VjcmV0\x9c",
             b"\x1b]\x1b]52;c;decoy\x0752;c;c2VjcmV0\x07",
             b"\xc0\x9d52;c;c2VjcmV0\x9c",
             b"\xe0\x80\x9d52;c;c2VjcmV0\x9c",
             b"PRE\x1b]52;c;unterminated_secret",
+            b"PRE\x1b]52;c;YWJj",
             b"PRE\xc2\x9d52;c;unterminated_secret",
         )
         for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
@@ -289,13 +356,40 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
                 out = self._run_chunked(factory, tricky)
                 self.assertEqual(out, b"PREPOST")
 
-    def test_large_osc52_stripped_in_constant_memory_without_killing_relay(self):
-        large = b"PRE\x1b]52;c;" + b"A" * (128 * 1024) + b"\x1b\\POST"
+    def test_large_osc52_bounded_write_passes_and_oversized_stripped_without_killing_relay(
+        self,
+    ):
+        bounded = b"PRE\x1b]52;c;" + b"A" * (128 * 1024) + b"\x1b\\POST"
         for factory in (host_drop_input.Osc52Filter, host_drop_input.OutputFilter):
-            out = self._run_chunked(factory, large, widths=(4096, 65536))
-            self.assertEqual(out, b"PREPOST")
+            out = self._run_chunked(factory, bounded, widths=(4096, 65536))
+            self.assertEqual(out, bounded)
 
-    def test_host_drop_relay_strips_osc52_on_both_konsole_and_kitty(self):
+        # Oversized writes (> 1 MiB decoded in Osc52Filter, > Kitty control cap in OutputFilter)
+        # must be dropped cleanly in O(1) memory without raising ReservationError.
+        oversized_kitty = (
+            b"PRE\x1b]52;c;"
+            + b"A" * (host_drop_input.MAX_KITTY_OSC52_WRITE_BASE64 + 64)
+            + b"\x1b\\POST"
+        )
+        self.assertEqual(
+            self._run_chunked(
+                host_drop_input.OutputFilter, oversized_kitty, widths=(4096, 65536)
+            ),
+            b"PREPOST",
+        )
+        oversized_general = (
+            b"PRE\x1b]52;c;"
+            + b"A" * (host_drop_input.MAX_OSC52_WRITE_BASE64 + 64)
+            + b"\x07POST"
+        )
+        self.assertEqual(
+            self._run_chunked(
+                host_drop_input.Osc52Filter, oversized_general, widths=(65536,)
+            ),
+            b"PREPOST",
+        )
+
+    def test_host_drop_relay_allows_canonical_write_and_strips_reads_and_c1(self):
         with tempfile.TemporaryDirectory(prefix="oc-box-h03-relay-") as tmp:
             root = Path(tmp)
             facade = SimpleNamespace(
@@ -319,25 +413,32 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
                             paths_enabled=paths_enabled,
                         ) as relay,
                     ):
-                        # Split OSC 52 across chunks (C0 + raw C1 + UTF-8 C1)
+                        # Split canonical C0 write, read query (?), raw C1, and UTF-8 C1 across chunks.
                         out = bytearray()
+                        canonical = b"\x1b]52;c;L2V0Yy9wYXNzd2Q=\x07"
                         stream = (
                             b"HELLO"
-                            b"\x1b]52;c;L2V0Yy9wYXNzd2Q=\x07"
-                            b"\x9d52;c;c2VjcmV0\x9c"
-                            b"\xc2\x9d52;c;dG9w\xc2\x9c"
-                            b"\x1b[32mOK\x1b[0m"
+                            + canonical
+                            + b"\x1b]52;c;?\x07"
+                            + b"\x9d52;c;c2VjcmV0\x9c"
+                            + b"\xc2\x9d52;c;dG9w\xc2\x9c"
+                            + b"\x1b[32mOK\x1b[0m"
                         )
                         for idx in range(0, len(stream), 3):
                             out.extend(relay.output_bytes(stream[idx : idx + 3]))
                         out.extend(relay.finish_output())
-                        self.assertEqual(bytes(out), b"HELLO\x1b[32mOK\x1b[0m")
+                        self.assertEqual(
+                            bytes(out), b"HELLO" + canonical + b"\x1b[32mOK\x1b[0m"
+                        )
 
-    def test_terminal_ui_run_tui_strips_osc52_even_without_file_drops(self):
+    def test_terminal_ui_run_tui_forwards_canonical_osc52_write_and_strips_reads_and_c1(
+        self,
+    ):
         src = str(Path(__file__).resolve().parents[1] / "src")
         child = (
             "import os, time; "
             "parts = [b'BEGIN\\x1b]', b'52;c;L2V0Yy9wYXNzd2Q=', b'\\x07', "
+            "b'\\x1b]52;c;?\\x07', "
             "b'\\xc2', b'\\x9d52;c;c2VjcmV0\\xc2\\x9c', b'\\x1b[32mEND\\x1b[0m\\n']; "
             "[os.write(1, p) or time.sleep(0.01) for p in parts]"
         )
@@ -367,9 +468,9 @@ class TestH03Osc52ClipboardStripping(unittest.TestCase):
                 os.close(slave)
         self.assertEqual(rc, 0)
         self.assertIn(b"BEGIN", captured)
+        self.assertIn(b"\x1b]52;c;L2V0Yy9wYXNzd2Q=\x07", captured)
         self.assertIn(b"\x1b[32mEND\x1b[0m", captured)
-        self.assertNotIn(b"52;c;", captured)
-        self.assertNotIn(b"L2V0Yy9wYXNzd2Q=", captured)
+        self.assertNotIn(b"52;c;?", captured)
         self.assertNotIn(b"c2VjcmV0", captured)
 
 
@@ -1100,6 +1201,7 @@ class TestM07JsonRecursionErrorHardening(unittest.TestCase):
         fake_box = SimpleNamespace(
             BoxError=box.BoxError,
             PACKAGE=box.PACKAGE,
+            CONTAINER_OPENCODE=box.CONTAINER_OPENCODE,
             container_project=lambda d: "/work/proj",
             workspace_service=SimpleNamespace(
                 client_command=lambda b, d, c, cmd: SimpleNamespace(environment={})

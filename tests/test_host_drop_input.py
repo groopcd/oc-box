@@ -1335,7 +1335,8 @@ class OutputFilterTests(FramingCase):
 
     def test_non_target_body_is_forwarded_with_constant_storage(self):
         # A large ordinary OSC title/hyperlink may exceed 64 KiB and stays byte
-        # exact below the ordinary-control limit, while OSC 52 is stripped.
+        # exact below the ordinary-control limit; canonical bounded OSC 52 writes
+        # pass through while oversized writes (> Kitty cap) are cleanly dropped.
         ordinary = b"\x1b]0;" + b"A" * (80 * 1024) + b"\x1b\\"
         ordinary_parser = OutputFilter()
         self.assertEqual(ordinary_parser.feed(ordinary), ordinary)
@@ -1343,9 +1344,14 @@ class OutputFilterTests(FramingCase):
         self.assertEqual(ordinary_parser.finish(), b"")
         clipboard = b"\x1b]52;c;" + b"A" * (80 * 1024) + b"\x1b\\"
         clipboard_parser = OutputFilter()
-        self.assertEqual(clipboard_parser.feed(clipboard), b"")
+        self.assertEqual(clipboard_parser.feed(clipboard), clipboard)
         self.assertTrue(clipboard_parser.safe_to_inject())
         self.assertEqual(clipboard_parser.finish(), b"")
+        oversized = b"\x1b]52;c;" + b"A" * (MAX_OUTPUT_CONTROL + 64) + b"\x1b\\"
+        oversized_parser = OutputFilter()
+        self.assertEqual(oversized_parser.feed(oversized), b"")
+        self.assertTrue(oversized_parser.safe_to_inject())
+        self.assertEqual(oversized_parser.finish(), b"")
         for prefix in (b"\x1b]0;", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_G"):
             with self.subTest(prefix=prefix):
                 parser = OutputFilter()
