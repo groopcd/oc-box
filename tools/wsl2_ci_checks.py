@@ -633,7 +633,7 @@ def _verify_ext4_and_drvfs_boundaries(
         os.environ, {"OC_BOX_STATE_HOME": str(ext4_state), "OC_BOX_CONTAINER": ""}
     ):
         box.validate_project(ext4_ws)
-        ext4_ident = workspace_identity.capture(ext4_ws)
+        ext4_ident, ext4_stable = workspace_identity.snapshot(ext4_ws)
 
     cg_out = (
         _run(
@@ -708,7 +708,7 @@ def _verify_ext4_and_drvfs_boundaries(
         os.environ, {"OC_BOX_STATE_HOME": str(drvfs_state), "OC_BOX_CONTAINER": ""}
     ):
         box.validate_project(drvfs_project)
-        drvfs_ident = workspace_identity.capture(drvfs_project)
+        drvfs_ident, drvfs_stable = workspace_identity.snapshot(drvfs_project)
 
     _run(
         [
@@ -733,6 +733,7 @@ def _verify_ext4_and_drvfs_boundaries(
         "ext4": {
             "fs_type": ext4_fs_type,
             "workspace_identity_captured": bool(ext4_ident),
+            "linux_file_handle_supported": ext4_stable is not None,
             "cgroup_memory_max": cg_out[-2].strip(),
             "cgroup_pids_max": cg_out[-1].strip(),
             "bind_mount_rw_passed": True,
@@ -742,6 +743,7 @@ def _verify_ext4_and_drvfs_boundaries(
             "dir_mode": drvfs_mode,
             "vault_refused_fail_closed": True,
             "workspace_identity_captured": bool(drvfs_ident),
+            "linux_file_handle_supported": drvfs_stable is not None,
             "bind_mount_rw_passed": True,
         },
     }
@@ -836,7 +838,7 @@ def cmd_studio_bridge(args):
         for d in (home, state, project):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-        proc, native_url, password, _log_file = smoke.start_native_server(
+        proc, native_url, password = smoke.start_native_server(
             str(opencode_v2), home, project
         )
         try:
