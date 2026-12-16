@@ -253,22 +253,42 @@ jobs:
 
   source:
     needs: candidate
-    if: needs.candidate.outputs.route != 'hold' && needs.candidate.outputs.already_published != 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.candidate.outputs.route != 'hold' &&
+      needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/ci.yml
 
   distros:
     needs: candidate
-    if: needs.candidate.outputs.route != 'hold' && needs.candidate.outputs.already_published != 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.candidate.outputs.route != 'hold' &&
+      needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/distros.yml
 
   codeql:
     needs: candidate
-    if: needs.candidate.outputs.route != 'hold' && needs.candidate.outputs.already_published != 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.candidate.outputs.route != 'hold' &&
+      needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/security-codeql.yml
 
   build:
     needs: candidate
-    if: needs.candidate.outputs.route != 'hold' && needs.candidate.outputs.already_published != 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.candidate.outputs.route != 'hold' &&
+      needs.candidate.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
@@ -344,8 +364,17 @@ jobs:
           else
             python tools/check_release.py > "$RUNNER_TEMP/oc-box-validated-identity.json"
           fi
-      - name: Run source regression tests
-        run: '"$RUNNER_TEMP/oc-box-build/bin/python" -B tools/run_tests.py -s tests --workers auto --github-annotations'
+      - name: Run release, packaging, and security regressions in locked build venv
+        # Full 426+ module regression coverage under the identical hash-pinned
+        # tools/release-build-requirements.lock venv (Python 3.13) and Python
+        # 3.10 runs across 4 parallel shards in the required `source` gate.
+        run: >-
+          "$RUNNER_TEMP/oc-box-build/bin/python" -B tools/run_tests.py -s tests
+          -p 'test_packaging.py'
+          -p 'test_release_*.py'
+          -p 'test_security_*.py'
+          -p 'test_run_*.py'
+          --workers auto --github-annotations
       - name: Build wheel and source distribution
         if: needs.candidate.outputs.route != 'studio'
         env:

@@ -5,6 +5,11 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
 from oc_box.tui import DemoBackend
@@ -29,7 +34,7 @@ class MetadataDemo(DemoBackend):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class ManagementInteractionTests(unittest.IsolatedAsyncioTestCase):
+class ManagementInteractionTests(FastAsyncioTestCase):
     def test_idle_selection_adapter_ignores_removed_screen_during_teardown(self):
         for running, mounted, screens in (
             (False, True, [object()]),

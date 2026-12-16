@@ -7,6 +7,11 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -32,7 +37,7 @@ def envelope(path, *components):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class HostBackupSwitchTests(unittest.IsolatedAsyncioTestCase):
+class HostBackupSwitchTests(FastAsyncioTestCase):
     async def open_backups(self, app, pilot):
         app.action_tab("backups")
         await self.settle(app, pilot)

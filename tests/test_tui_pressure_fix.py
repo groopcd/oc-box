@@ -6,6 +6,11 @@ from copy import deepcopy
 import importlib.util
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -68,7 +73,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class PressureFixTests(unittest.IsolatedAsyncioTestCase):
+class PressureFixTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=10)
         await pilot.pause()

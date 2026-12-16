@@ -11,6 +11,11 @@ import tarfile
 import io
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -32,7 +37,7 @@ VALUE = "synthetic-Private-0987"
 
 
 @unittest.skipUnless(AVAILABLE, "optional UI dependencies unavailable")
-class PrivateEditorTests(unittest.IsolatedAsyncioTestCase):
+class PrivateEditorTests(FastAsyncioTestCase):
     def setUp(self):
         policy = patch.object(
             tui_operation_io, "_read_core_pattern", return_value=b"core\n"

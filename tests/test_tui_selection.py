@@ -9,6 +9,11 @@ import importlib.util
 import re
 import time
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 from oc_box.tui import DemoBackend
@@ -43,7 +48,7 @@ class SelectionDemo(DemoBackend):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class DashboardSelectionTests(unittest.IsolatedAsyncioTestCase):
+class DashboardSelectionTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

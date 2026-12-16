@@ -2,6 +2,11 @@ import importlib.util
 import math
 import unittest
 
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
+
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("rich", "textual"))
 if AVAILABLE:
     from rich.cells import cell_len
@@ -169,7 +174,7 @@ class StatusMeterTests(unittest.TestCase):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual dependencies are not installed")
-class BoxedCollapsibleTests(unittest.IsolatedAsyncioTestCase):
+class BoxedCollapsibleTests(FastAsyncioTestCase):
     async def test_boxed_collapsible_matches_selected_workspace_borders_and_bounds(
         self,
     ):

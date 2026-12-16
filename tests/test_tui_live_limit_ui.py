@@ -5,6 +5,11 @@ import copy
 import importlib.util
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
@@ -73,7 +78,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class LiveLimitStatusTests(unittest.IsolatedAsyncioTestCase):
+class LiveLimitStatusTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         await pilot.pause()
@@ -237,12 +242,15 @@ class LiveLimitStatusTests(unittest.IsolatedAsyncioTestCase):
         backend = LiveLimitBackend()
         async with self.dashboard(backend) as (app, pilot):
             await pilot.resize_terminal(80, 24)
+            await pilot.pause()
             app.query_one("#workspace-inspector", Collapsible).collapsed = False
             await pilot.pause()
             button = self.button(app, "limit-cpu-more")
             button.scroll_visible(animate=False)
             await pilot.pause()
             for _ in range(3):
+                button.scroll_visible(animate=False)
+                await pilot.pause()
                 self.assertTrue(await pilot.click(button))
             self.assertIn("4 CPUs quota [5.5]", self.resource_rows(app)[0].plain)
             apply = self.button(app)

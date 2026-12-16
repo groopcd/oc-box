@@ -3,6 +3,11 @@
 import importlib.util
 from pathlib import Path
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -19,7 +24,7 @@ SIZES = ((80, 24), (100, 32), (140, 44))
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
-class ManagementCardTests(unittest.IsolatedAsyncioTestCase):
+class ManagementCardTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()

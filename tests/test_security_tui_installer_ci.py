@@ -15,6 +15,11 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, patch
 import urllib.request
 
@@ -450,7 +455,7 @@ class L07FavoriteStoreReadOnlyTests(unittest.TestCase):
 @unittest.skipUnless(
     TUI_AVAILABLE, "optional Textual/pyte dependencies are not installed"
 )
-class L07DashboardReadOnlyStartupTests(unittest.IsolatedAsyncioTestCase):
+class L07DashboardReadOnlyStartupTests(FastAsyncioTestCase):
     async def test_read_only_dashboard_startup_leaves_absent_state_root_untouched(self):
         with tempfile.TemporaryDirectory(
             prefix="oc-box-l07-app-",
@@ -949,6 +954,42 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+        # Downstream validation jobs must explicitly override GitHub Actions'
+        # implicit transitive success() check (publication_status is skipped on
+        # preflight) while still failing closed on candidate failure/hold/published.
+        for job_name in ("source", "distros", "codeql", "build"):
+            cond = _job_condition(_job_block(publish_text, job_name))
+            self.assertIn("always()", cond)
+            self.assertIn("!cancelled()", cond)
+            self.assertIn("needs.candidate.result == 'success'", cond)
+            for cand_res, route, already, expected in (
+                ("success", "preflight", "", True),
+                ("success", "legacy", "false", True),
+                ("success", "hold", "", False),
+                ("success", "legacy", "true", False),
+                ("failure", "preflight", "", False),
+                ("skipped", "preflight", "", False),
+            ):
+                with self.subTest(
+                    job=job_name,
+                    candidate=cand_res,
+                    route=route,
+                    already_published=already,
+                ):
+                    self.assertEqual(
+                        _eval_gh_expr(
+                            cond,
+                            {
+                                "always()": True,
+                                "cancelled()": False,
+                                "needs.candidate.result": cand_res,
+                                "needs.candidate.outputs.route": route,
+                                "needs.candidate.outputs.already_published": already,
+                            },
+                        ),
+                        expected,
+                    )
 
     def test_l10c_linkedin_channels_is_master_only_with_environment_and_preview_is_secret_free(
         self,

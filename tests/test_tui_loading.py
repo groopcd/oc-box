@@ -86,6 +86,9 @@ class LoadingBackend(DemoBackend):
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
+# Retain asyncio debug mode (including CPython's BaseEventLoop._check_thread()
+# cross-thread guard) because this suite drives @work(thread=True) worker
+# marshaling end-to-end.
 class SessionLoadingTests(unittest.IsolatedAsyncioTestCase):
     async def wait_event(self, event):
         self.assertTrue(await asyncio.wait_for(asyncio.to_thread(event.wait, 6), 7))

@@ -1,12 +1,14 @@
 """Unit tests for the parallel/shardable stdlib test runner (tools/run_tests.py)."""
 
 import contextlib
+import errno
 import importlib.util
 import io
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -27,18 +29,19 @@ class ParallelTestRunnerTests(unittest.TestCase):
         self.assertIn("test_run_tests", names)
         self.assertEqual(len(names), len(set(names)))
 
-        # Every test_tui_* module is ranked ahead of non-TUI modules (LPT order).
+        # Heaviest modules are ranked first (duration-weighted LPT order).
         ordered = run_tests.order_and_shard(discovered, 1, 1)
         self.assertEqual(set(ordered), set(names))
-        tui_indices = [i for i, m in enumerate(ordered) if m.startswith("test_tui_")]
-        non_tui_indices = [
-            i for i, m in enumerate(ordered) if not m.startswith("test_tui_")
-        ]
-        self.assertTrue(tui_indices and non_tui_indices)
-        self.assertLess(max(tui_indices), min(non_tui_indices))
+        weight_map = {
+            name: run_tests._estimate_module_weight(name, path)
+            for name, path in discovered
+        }
+        ordered_weights = [weight_map[m] for m in ordered]
+        self.assertEqual(ordered_weights, sorted(ordered_weights, reverse=True))
+        self.assertIn(ordered[0], ("test_tui_app", "test_tui_selection"))
 
         # Partition across 2, 3, and 4 shards covers every module exactly once and
-        # balances TUI modules evenly across shards.
+        # balances total estimated CPU weight across shards via greedy LPT bin-packing.
         for total in (2, 3, 4):
             shards = [
                 run_tests.order_and_shard(discovered, idx, total)
@@ -47,10 +50,44 @@ class ParallelTestRunnerTests(unittest.TestCase):
             combined = [m for shard in shards for m in shard]
             self.assertEqual(len(combined), len(names))
             self.assertEqual(set(combined), set(names))
-            tui_counts = [
-                sum(1 for m in shard if m.startswith("test_tui_")) for shard in shards
-            ]
-            self.assertLessEqual(max(tui_counts) - min(tui_counts), 1)
+            shard_loads = [sum(weight_map[m] for m in shard) for shard in shards]
+            mean_load = sum(shard_loads) / total
+            self.assertLessEqual(
+                (max(shard_loads) - min(shard_loads)) / mean_load,
+                0.08,
+                f"Shard weight imbalance too wide for {total} shards: {shard_loads}",
+            )
+            # Every shard remains heavy-first internally so worker pools launch long poles first.
+            for shard in shards:
+                w = [weight_map[m] for m in shard]
+                self.assertEqual(w, sorted(w, reverse=True))
+
+        # Multiple -p patterns return their union without duplicates.
+        subset = run_tests.discover_modules(
+            REPO_ROOT / "tests",
+            ("test_run_tests.py", "test_packaging.py", "test_run_t*.py"),
+        )
+        subset_names = [name for name, _ in subset]
+        self.assertEqual(subset_names, ["test_packaging", "test_run_tests"])
+
+    def test_cleanup_tempdir_retries_transient_enotempty_race(self):
+        with tempfile.TemporaryDirectory(prefix="oc-box-cleanup-parent-") as parent:
+            victim = Path(parent) / "mod_tmp"
+            victim.mkdir()
+            (victim / "marker").write_text("ok", encoding="utf-8")
+            real_rmtree = run_tests.shutil.rmtree
+            calls = {"n": 0}
+
+            def flaky_rmtree(path, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise OSError(errno.ENOTEMPTY, "Directory not empty")
+                return real_rmtree(path, *args, **kwargs)
+
+            with patch.object(run_tests.shutil, "rmtree", side_effect=flaky_rmtree):
+                run_tests._cleanup_tempdir(str(victim), attempts=5, base_delay=0.001)
+            self.assertEqual(calls["n"], 3)
+            self.assertFalse(victim.exists())
 
     def test_executes_passing_and_failing_synthetic_modules_with_strict_accounting(
         self,
@@ -218,6 +255,77 @@ class ParallelTestRunnerTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as cm:
                         run_tests.main(bad_argv)
                 self.assertEqual(cm.exception.code, 2)
+
+    def test_fast_asyncio_test_case_disables_debug_by_default_and_honors_opt_in(self):
+        import asyncio
+        import os
+
+        try:
+            from tui_test_support import FastAsyncioTestCase
+        except ImportError:
+            from tests.tui_test_support import FastAsyncioTestCase
+
+        observed = []
+
+        class Probe(FastAsyncioTestCase):
+            async def test_loop_debug(self):
+                observed.append(asyncio.get_running_loop().get_debug())
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OC_BOX_ASYNCIO_DEBUG", None)
+            os.environ.pop("PYTHONASYNCIODEBUG", None)
+            res = unittest.TestResult()
+            Probe("test_loop_debug").run(res)
+            self.assertTrue(res.wasSuccessful(), (res.failures, res.errors))
+
+        with patch.dict(os.environ, {"OC_BOX_ASYNCIO_DEBUG": "1"}, clear=False):
+            os.environ.pop("PYTHONASYNCIODEBUG", None)
+            res = unittest.TestResult()
+            Probe("test_loop_debug").run(res)
+            self.assertTrue(res.wasSuccessful(), (res.failures, res.errors))
+
+        with patch.dict(os.environ, {"PYTHONASYNCIODEBUG": "1"}, clear=False):
+            os.environ.pop("OC_BOX_ASYNCIO_DEBUG", None)
+            res = unittest.TestResult()
+            Probe("test_loop_debug").run(res)
+            self.assertTrue(res.wasSuccessful(), (res.failures, res.errors))
+
+        self.assertEqual(observed, [False, True, True])
+
+    def test_module_timeout_reaps_process_group_and_emits_safe_annotation(self):
+        with tempfile.TemporaryDirectory(prefix="oc-box-runner-timeout-") as tmp:
+            root = Path(tmp)
+            (root / "test_hang.py").write_text(
+                "import subprocess, sys, time, unittest\n"
+                "class Hang(unittest.TestCase):\n"
+                "    def test_blocks(self):\n"
+                "        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "        time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = run_tests.main(
+                    [
+                        "-s",
+                        str(root),
+                        "-p",
+                        "test_hang.py",
+                        "--workers",
+                        "1",
+                        "--module-timeout",
+                        "0.5",
+                        "--github-annotations",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "::error title=Python regression::MODULE_FAILURE: test_hang (exit=124)",
+                out.getvalue(),
+            )
+            self.assertIn(
+                "TIMEOUT: module test_hang exceeded 0.5s limit.", err.getvalue()
+            )
 
 
 if __name__ == "__main__":

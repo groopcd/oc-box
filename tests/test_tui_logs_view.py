@@ -6,6 +6,11 @@ import os
 import tempfile
 import threading
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +20,7 @@ if AVAILABLE:
     from textual.geometry import Offset
     from textual.selection import Selection
     from textual.widgets import (
+        Button,
         DataTable,
         Input,
         RichLog,
@@ -52,7 +58,7 @@ if AVAILABLE:
 
 
 @unittest.skipUnless(AVAILABLE, "optional dashboard dependencies unavailable")
-class LogViewTests(unittest.IsolatedAsyncioTestCase):
+class LogViewTests(FastAsyncioTestCase):
     async def ready(self, app, pilot):
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -501,6 +507,7 @@ class LogViewTests(unittest.IsolatedAsyncioTestCase):
             app.query_one("#log-level", Select).value = "info"
             app.query_one("#log-search", Input).value = "match"
             await pilot.pause(0.2)
+            app.query_one("#log-copy-all", Button).active_effect_duration = 0
             with patch.object(app, "_write_clipboard") as write:
                 await pilot.click("#log-mode")
                 output = app.query_one("#log-output", RichLog)
@@ -571,6 +578,7 @@ class LogViewTests(unittest.IsolatedAsyncioTestCase):
                 [entry.raw_line() for entry in app._rendered_logs],
                 ["first scope", "current scope"],
             )
+            app.query_one("#log-copy-all", Button).active_effect_duration = 0
             with (
                 patch.object(app, "_write_clipboard") as write,
                 patch.object(app, "notify") as notify,
@@ -602,6 +610,7 @@ class LogViewTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(table.row_count, 0)
                 read.assert_not_called()
+                app.query_one("#load-journald", Button).active_effect_duration = 0
                 await pilot.click("#load-journald")
                 await app.workers.wait_for_complete()
                 await pilot.pause()

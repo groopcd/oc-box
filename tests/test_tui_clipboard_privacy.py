@@ -1,6 +1,11 @@
 """Trusted private-editor fences; no backup workflow or real secret material."""
 
 import unittest
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
 from unittest.mock import Mock, PropertyMock, patch
 
 try:
@@ -124,7 +129,7 @@ if App is not None:
 
 
 @unittest.skipIf(App is None, "optional Textual not installed")
-class PrivateClipboardTests(unittest.IsolatedAsyncioTestCase):
+class PrivateClipboardTests(FastAsyncioTestCase):
     async def test_ctrl_c_cancels_private_screen_once_without_clipboard_reads(self):
         for screen_type, shield in (
             (CancellablePrivateScreen, False),
