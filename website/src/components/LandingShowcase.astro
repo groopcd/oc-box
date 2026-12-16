@@ -510,6 +510,76 @@ oc-box addon inline-timestamps on   # Shows dates/times below matched transcript
     </div>
   </section>
 
+  <!-- ENGINEERING ECONOMICS PRESENTATION SUMMARY CARD -->
+  <section class="oc-section" id="economics">
+    <div class="oc-section-head">
+      <p class="oc-eyebrow">Engineering Telemetry &amp; Economics · v2.0.17</p>
+      <h2>How oc-box 2.0 Was Built: 707K Lines in 41 Days</h2>
+      <p>
+        A forensic 14-slide analysis of lines of code, verification depth, bugs &amp; regressions, multi-model human team
+        equivalents, and GitHub Copilot token economics.
+      </p>
+    </div>
+
+    <div class="oc-econ-card">
+      <div class="oc-econ-copy">
+        <div class="oc-econ-badge">14-SLIDE INTERACTIVE PRESENTATION + VECTOR PDF</div>
+        <h3>One Architect + AI vs. a 27-Person, 24-Month Human Engineering Organization</h3>
+        <p>
+          Measured directly from <strong>1,813 Git commits</strong> and{" "}
+          <strong>136,828 GitHub Copilot API calls</strong> across 37 active development days — comparing real
+          prompt-cached token spend against COCOMO II, empirical systems productivity benchmarks, and a bottom-up
+          7-team staffing plan.
+        </p>
+
+        <div class="oc-econ-stats">
+          <div class="oc-econ-stat">
+            <span class="oc-econ-val">707,671</span>
+            <span class="oc-econ-lbl">Tracked Lines (591.5K Eng SLOC)</span>
+          </div>
+          <div class="oc-econ-stat">
+            <span class="oc-econ-val">6,826 + 57</span>
+            <span class="oc-econ-lbl">Unit Tests &amp; Smoke Harnesses</span>
+          </div>
+          <div class="oc-econ-stat">
+            <span class="oc-econ-val">$10,408</span>
+            <span class="oc-econ-lbl">API Equiv (39.4B Tok · $82–$252 Billed)</span>
+          </div>
+          <div class="oc-econ-stat">
+            <span class="oc-econ-val">303×–1,230×</span>
+            <span class="oc-econ-lbl">Cost Collapse vs. $12.80M Human Baseline</span>
+          </div>
+        </div>
+
+        <div class="oc-econ-actions">
+          <a class="oc-btn oc-btn-primary" href={`${base}/engineering-economics/`}>
+            Explore Full Presentation →
+          </a>
+          <a
+            class="oc-btn oc-btn-secondary"
+            href={`${base}/assets/economics/oc-box-2.0-engineering-economics.pdf`}
+            download="oc-box-2.0-engineering-economics.pdf"
+          >
+            Download PDF (14 Slides · 2.6 MB)
+          </a>
+        </div>
+      </div>
+
+      <a
+        class="oc-econ-preview"
+        href={`${base}/engineering-economics/`}
+        aria-label="Open full 14-slide oc-box 2.0 Engineering Economics presentation"
+      >
+        <img
+          src={`${base}/assets/economics/slide-12.png`}
+          alt="Preview of Slide 12 showing logarithmic cost comparison between GitHub Copilot AI delivery ($82-$252 billed, $10,408 API equivalent, $42,255 all-in) and a 27-FTE human engineering baseline ($12.80M)."
+          loading="lazy"
+        />
+        <span class="oc-econ-preview-pill">Open 14-Slide Interactive Deck →</span>
+      </a>
+    </div>
+  </section>
+
   <!-- TRUST BOUNDARIES -->
   <section class="oc-section" id="security">
     <div class="oc-section-head">

@@ -144,11 +144,11 @@ for (const name of ["oc-box-mark.svg", "oc-box-mark.png"]) {
   }
 }
 
-// 2. Copy all documentation PNG assets (readme-*, tui/*, web/*, opencode/*)
+// 2. Copy all documentation PNG/SVG/PDF assets (readme-*, tui/*, web/*, opencode/*, economics/*)
 copyTree(
   path.join(srcDocs, "assets"),
   outAssets,
-  (entry) => entry.isDirectory() || /\.(?:png|svg|webp|jpe?g)$/i.test(entry.name),
+  (entry) => entry.isDirectory() || /\.(?:png|svg|webp|jpe?g|pdf)$/i.test(entry.name),
 );
 
 // 3. Walk docs/**/*.md (skipping excluded directories and raw asset READMEs)
