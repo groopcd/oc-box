@@ -32,7 +32,7 @@ Every agent working in this repository must always follow these rules:
   to the user what you are doing, why you chose that approach, which agents,
   skills, tools, or VMs are being used, what evidence was found, and what comes
   next. Never leave the user guessing with terse status updates.
-- **Always report after each milestone:** At the completion of every milestone,
+- **Always report after each phase:** At the completion of every phase,
   report: (1) what was completed, (2) exact verification performed (including
   tested commit and working-tree state when relevant), (3) any open risks or
   concrete blockers (never treat partial work as complete), and (4) what comes
@@ -69,7 +69,7 @@ Every agent working in this repository must always follow these rules:
   gated actions up front (for example, *"work to completion, publish when
   ready"* or *"merge when verified"*), proceed through those authorized actions
   without pausing to ask again—while still reporting verbosely after each
-  milestone, passing every verification/safety/credential check, and stopping to
+  phase, passing every verification/safety/credential check, and stopping to
   ask if a concrete blocker, failure, or unrequested gated action arises.
 
 ### Coordination and delegation hygiene
