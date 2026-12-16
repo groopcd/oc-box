@@ -198,6 +198,12 @@ python3 -B tests/smoke_v2.py --opencode /path/to/opencode-v2
   verify live rootless-Podman isolation. Never run host-only Podman acceptance
   fixtures inside `oc-box` or another container/sandbox, and never relabel
   historical or failed evidence.
+- When working inside an `oc-box` container and a host-side check outside the
+  container is required (such as live rootless-Podman acceptance, host
+  filesystem/service checks, or desktop/host environment validation), run it in
+  a disposable VM (e.g., via QEMU/KVM when available, following the
+  `host-vm-testing` skill and its mandatory VM cleanup rules) rather than
+  running host-only checks directly inside the container.
 - Update `docs/cli.md` when command-line behavior changes, then regenerate
   prebuilt manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`;
   installing `oc-box` must not require doc build tools).
