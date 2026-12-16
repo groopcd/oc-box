@@ -437,6 +437,66 @@ def cmd_phase2(args):
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
+def _probe_isolated_podman_store(work: Path, env: dict[str, str]):
+    """Inspect sanitized podman info store fields under CONTAINERS_STORAGE_CONF."""
+    probe_root = work / "store-probe"
+    for rel in (
+        "config/containers",
+        "data/containers/storage/volumes",
+        "podman-run",
+        "podman-tmp",
+        "data/libpod",
+        "temporary",
+    ):
+        (probe_root / rel).mkdir(mode=0o700, parents=True, exist_ok=True)
+    storage_conf = probe_root / "config/containers/storage.conf"
+    storage_conf.write_text(
+        '[storage]\ndriver = "overlay"\n'
+        f"runroot = {json.dumps(str(probe_root / 'podman-run'))}\n"
+        f"graphroot = {json.dumps(str(probe_root / 'data/containers/storage'))}\n",
+        encoding="utf-8",
+    )
+    containers_conf = probe_root / "config/containers/containers.conf"
+    containers_conf.write_text(
+        "[engine]\n"
+        f"tmp_dir = {json.dumps(str(probe_root / 'podman-tmp'))}\n"
+        f"static_dir = {json.dumps(str(probe_root / 'data/libpod'))}\n"
+        f"volume_path = {json.dumps(str(probe_root / 'data/containers/storage/volumes'))}\n",
+        encoding="utf-8",
+    )
+    probe_env = dict(
+        env,
+        HOME=str(probe_root),
+        XDG_CONFIG_HOME=str(probe_root / "config"),
+        XDG_DATA_HOME=str(probe_root / "data"),
+        CONTAINERS_STORAGE_CONF=str(storage_conf),
+        CONTAINERS_CONF=str(containers_conf),
+        TMPDIR=str(probe_root / "temporary"),
+    )
+    raw = _run(["podman", "info", "--format", "json"], env=probe_env, timeout=30).stdout
+    info = json.loads(raw)
+    store = info.get("store", {})
+    return {
+        "podman_version": info.get("version", {}).get("Version"),
+        "graphRoot_matches": store.get("graphRoot")
+        == str(probe_root / "data/containers/storage"),
+        "runRoot_matches": store.get("runRoot") == str(probe_root / "podman-run"),
+        "volumePath_matches": store.get("volumePath")
+        == str(probe_root / "data/containers/storage/volumes"),
+        "configFile_present": "configFile" in store,
+        "configFile_matches": store.get("configFile") == str(storage_conf),
+        "graphRoot_actual_suffix": list(Path(store.get("graphRoot", "")).parts[-3:])
+        if store.get("graphRoot")
+        else [],
+        "runRoot_actual_suffix": list(Path(store.get("runRoot", "")).parts[-3:])
+        if store.get("runRoot")
+        else [],
+        "volumePath_actual_suffix": list(Path(store.get("volumePath", "")).parts[-3:])
+        if store.get("volumePath")
+        else [],
+    }
+
+
 def _run_home_ownership_fixture(repo: Path, work: Path, env: dict[str, str]):
     parent = work / "home-ownership"
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -446,12 +506,22 @@ def _run_home_ownership_fixture(repo: Path, work: Path, env: dict[str, str]):
         cwd=repo,
         env=env,
         timeout=240,
+        check=False,
     )
     root = None
+    outcome_line = ""
     for line in proc.stdout.splitlines():
         if line.startswith("Retained shared-home component root: "):
             root = Path(line.split(": ", 1)[1].strip())
-            break
+        if "category=" in line:
+            outcome_line = line.strip()
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "returncode": proc.returncode,
+            "outcome_line": outcome_line,
+            "isolated_store_probe": _probe_isolated_podman_store(work, env),
+        }
     if root is None or not root.exists():
         raise RuntimeError(
             f"failed to locate home-ownership root in output:\n{proc.stdout[-500:]}"
