@@ -75,6 +75,17 @@ development HEAD:
   30 audited hashes: rootless UID/GID 0/1, modes/content, source preservation and
   matching destination fingerprints through the encrypted stream. This is not
   a new per-kind container lifecycle or first-mount pass.
+- Clean `2e0e8ef` passed the opt-in `windows-2025` WSL2 acceptance workflow
+  (`wsl2-acceptance.yml` run `49835080951`, Ubuntu `26.04.1` LTS, kernel
+  `6.18.58.1-microsoft-standard-WSL2`, rootless Podman `5.7.0`, `systemd` PID 1)
+  covering default installs, `doctor` (`pasta --no-map-gw --map-host-loopback`),
+  PTY vault `0700`/`0600`, V1/V2 native smokes, `test_home_ownership_podman.py`,
+  `test_backup_podman.py`, ext4 cgroup limits, Windows DrvFs (`v9fs`) vault
+  fail-closed refusal + bind-mount R/W, and Windows→WSL2 `127.0.0.1` Studio
+  loopback forwarding, alongside 7/7 passing distros in `distros.yml`
+  (`49835081186`). This does not cover WSL2 `networkingMode=mirrored`,
+  interactive Windows Terminal/browser UI sessions, or real-provider inference;
+  see [WSL2 acceptance workflow](testing.md#wsl2-acceptance-workflow-windows-2025).
 
 Stable [v1.6.58](https://github.com/groopcd/oc-box/releases/tag/v1.6.58) records
 reviewed external history/readiness, global-vault and V1/V2 lifecycle reports,
