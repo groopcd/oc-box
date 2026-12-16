@@ -36,6 +36,8 @@ cmd_provision_root() {
     iproute2 \
     iptables \
     netavark \
+    nodejs \
+    npm \
     passt \
     podman \
     poppler-utils \
@@ -204,11 +206,42 @@ for required in ("pids", "cpu", "memory"):
 PY
 }
 
+cmd_stage_source() {
+  local bundle_path="${1:-}"
+  local expected_sha="${2:-}"
+  local repo_dest="${3:-}"
+  local opencode_dir="${4:-}"
+  [[ -n "$bundle_path" && -n "$expected_sha" && -n "$repo_dest" && -n "$opencode_dir" ]] \
+    || die "stage-source requires <bundle> <sha> <repo_dest> <opencode_dir>"
+  [[ "$(id -u)" -ne 0 ]] || die "stage-source must run as an unprivileged user"
+  [[ -f "$bundle_path" ]] || die "bundle missing: $bundle_path"
+
+  rm -rf "$repo_dest" "$opencode_dir"
+  mkdir -p "$(dirname "$repo_dest")" "$opencode_dir"
+
+  git clone "$bundle_path" "$repo_dest"
+  git -C "$repo_dest" checkout --detach "$expected_sha"
+  local actual_sha
+  actual_sha=$(git -C "$repo_dest" rev-parse HEAD)
+  [[ "$actual_sha" == "$expected_sha" ]] || die "staged SHA mismatch: $actual_sha != $expected_sha"
+  [[ -z "$(git -C "$repo_dest" status --porcelain)" ]] || die "staged repo is dirty"
+
+  # Install unmodified OpenCode 2.2.6 without npm lifecycle scripts (matches ci.yml).
+  npm install --prefix "$opencode_dir" --ignore-scripts --no-audit --no-fund @opencode/cli@2.2.6
+  mkdir -p "$opencode_dir/node_modules/.bin"
+  ln -sf ../@opencode/cli-linux-x64/bin/opencode "$opencode_dir/node_modules/.bin/opencode"
+  test -x "$opencode_dir/node_modules/.bin/opencode"
+  local oc_ver
+  oc_ver=$("$opencode_dir/node_modules/.bin/opencode" --version)
+  printf 'STAGE_SOURCE_OK sha=%s opencode=%s\n' "$actual_sha" "$oc_ver"
+}
+
 subcommand="${1:-}"
 shift || true
 case "$subcommand" in
   provision-root) cmd_provision_root "$@" ;;
   enable-linger)  cmd_enable_linger "$@" ;;
   probe-podman)   cmd_probe_podman "$@" ;;
+  stage-source)   cmd_stage_source "$@" ;;
   *) die "unknown subcommand: ${subcommand:-<none>}" ;;
 esac

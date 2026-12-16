@@ -112,6 +112,44 @@ jobs:
           Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
+      - name: Stage full-history oc-box checkout and OpenCode V2 onto WSL2 ext4
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundleWin = Join-Path $env:WSL_WORK_DIR 'oc-box.bundle'
+          git bundle create $bundleWin --all HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git bundle create failed" }
+
+          $bundleWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bundleWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for bundle failed" }
+
+          wsl.exe -d $env:WSL_DISTRO -u tester -- /usr/local/bin/wsl2_ci_bootstrap.sh stage-source `
+            $bundleWsl $env:CANDIDATE_SHA /home/tester/src/oc-box /home/tester/tmp/opencode-v2
+          if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
+
+      - name: Phase 2 — Install, doctor, vault PTY, and V2 smoke checks inside WSL2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
+            --repo /home/tester/src/oc-box `
+            --opencode-v2 /home/tester/tmp/opencode-v2/node_modules/.bin/opencode `
+            --work-dir /home/tester/tmp/phase2-work `
+            --report /tmp/wsl2-phase2-report.json
+          if ($LASTEXITCODE -ne 0) { throw "phase2 checks failed with exit code $LASTEXITCODE" }
+
+          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase2-report.json'
+          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for phase2 report failed" }
+
+          wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase2-report.json $reportWsl
+          if ($LASTEXITCODE -ne 0) { throw "copying phase2 report failed" }
+
+          "### WSL2 Phase 2 Install, Doctor, Vault & V2 Smokes" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
       - name: Teardown dedicated WSL2 distro
         if: always()
         run: |
