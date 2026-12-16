@@ -242,7 +242,7 @@ jobs:
           binary="$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
           NATIVE_RELEASE=$(python3 -c 'import sys; from oc_box import opencode_compat; print(opencode_compat.version(sys.argv[1]))' "$("$binary" --version)")
           export NATIVE_RELEASE
-          python3 -B tools/run_smokes.py --workers 4 --github-annotations <<'EOF'
+          python3 -B tools/run_smokes.py --workers 3 --github-annotations <<'EOF'
           python3 -B tests/smoke_image_preview_preferences_v2.py --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"
           python3 -B tests/smoke_session_sync_v2.py --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/@opencode/cli-linux-x64/bin/opencode"
           python3 -B tests/smoke_ui_state_v2.py --opencode "$RUNNER_TEMP/opencode-v2-current/node_modules/.bin/opencode"

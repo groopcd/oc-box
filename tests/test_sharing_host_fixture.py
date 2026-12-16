@@ -935,21 +935,23 @@ class SharingSourceManifestTests(OfflineCase):
 
 # Generic synthetic protocol peer, not the production fixture's child mode.
 SHARE_STUB = r"""
-import fcntl, os, signal, sys, termios
+import fcntl, os, select, signal, sys, termios
 if not os.isatty(0):
     print("NONINTERACTIVE_REFUSAL", flush=True)
     sys.exit(1)
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 def interrupt(*unused):
-    print("CLEAN_SIGINT", flush=True)
+    os.write(1, b"CLEAN_SIGINT\n")
     sys.exit(0)
 signal.signal(signal.SIGINT, interrupt)
 print("SECURITY WARNING: cannot recall. Type 'share'", flush=True)
+while not select.select([0], [], [], 0.05)[0]:
+    pass
 if sys.stdin.readline().strip() != "share":
     sys.exit(1)
 print("Live read-only tools: oc_box_share_" + "a" * 32 + ". ", flush=True)
 while True:
-    signal.pause()
+    select.select([], [], [], 0.05)
 """
 
 

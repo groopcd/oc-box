@@ -541,7 +541,9 @@ def exercise(binary, root):
                 },
             }
             transport = LocalTransport(binary, env, project, connection)
-            ready = ui_state.available(transport.box, transport.data, connection)
+            ready = ui_state.available(
+                transport.box, transport.data, connection, timeout=15
+            )
             if not ready:
                 # Diagnose the same location and input envelope without
                 # changing the result of the production readiness check.
