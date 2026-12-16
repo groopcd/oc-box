@@ -926,6 +926,9 @@ def cmd_studio_bridge(args):
                     try:
                         if not state_obj.coordinator.start():
                             raise RuntimeError("Studio coordinator failed to start")
+                        # Advance Studio into Phase.INVITED without serializing the invite token.
+                        if state_obj.take_invitation() is None:
+                            raise RuntimeError("Studio failed to issue invitation")
 
                         # Bind a tiny 1-connection diagnostic listener to record the
                         # exact peer IP arriving over WSL2 localhostForwarding.

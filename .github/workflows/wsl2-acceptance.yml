@@ -290,16 +290,21 @@ jobs:
               throw "Studio response missing security headers (csp=$cspPresent, nosniff=$nosniffOk)"
             }
 
-            # 2. Native frame & bootstrap script over Windows -> WSL2 127.0.0.1
+            # 2. Pre-enrollment native frame MUST fail closed (requires REGISTERED/PINNED phase)
             $frameResp = Invoke-RawLoopbackHttp -Port $natPort `
               -RawRequest "GET /oc-box/studio/frame HTTP/1.1`r`nHost: $natHost`r`nConnection: close`r`n`r`n"
-            if ($frameResp.StatusCode -ne 200) { throw "GET /oc-box/studio/frame returned $($frameResp.StatusCode)" }
+            if ($frameResp.StatusCode -eq 200) {
+              throw "Pre-enrollment GET /oc-box/studio/frame unexpectedly returned 200"
+            }
 
-            $bootResp = Invoke-RawLoopbackHttp -Port $natPort `
-              -RawRequest "GET /oc-box/studio/frame-bootstrap.mjs HTTP/1.1`r`nHost: $natHost`r`nConnection: close`r`n`r`n"
-            if ($bootResp.StatusCode -ne 200) { throw "GET frame-bootstrap.mjs returned $($bootResp.StatusCode)" }
+            # 3. Wrong Host header (127.0.0.1 instead of pinned *.localhost authority) MUST fail closed
+            $wrongHostResp = Invoke-RawLoopbackHttp -Port $mgrPort `
+              -RawRequest "GET /studio HTTP/1.1`r`nHost: 127.0.0.1:$mgrPort`r`nConnection: close`r`n`r`n"
+            if ($wrongHostResp.StatusCode -eq 200) {
+              throw "GET /studio with mismatched Host header unexpectedly returned 200"
+            }
 
-            # 3. Unauthenticated POST /studio must fail closed (closed/0 or 4xx, never 200)
+            # 4. Unauthenticated POST /studio must fail closed (closed/0 or 4xx, never 200)
             $badBody = 'invite=invalid&key=invalid'
             $unauthReq = "POST /studio HTTP/1.1`r`nHost: $mgrHost`r`nOrigin: http://$mgrHost`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Length: $($badBody.Length)`r`nConnection: close`r`n`r`n$badBody"
             $unauthResp = Invoke-RawLoopbackHttp -Port $mgrPort -RawRequest $unauthReq
@@ -307,7 +312,7 @@ jobs:
               throw "Unauthenticated POST /studio expected fail-closed rejection, got $($unauthResp.StatusCode)"
             }
 
-            # 4. Observe whether Windows DNS resolves *.localhost directly (informational)
+            # 5. Observe whether Windows DNS resolves *.localhost directly (informational)
             $subLocalhostResolved = $false
             try {
               $addrs = [System.Net.Dns]::GetHostAddresses($mgrHostname)
@@ -324,8 +329,8 @@ jobs:
               manager_studio_http_status           = [int]$studioResp.StatusCode
               manager_live_markers_present         = $true
               manager_csp_and_nosniff_present      = $true
-              native_frame_http_status             = [int]$frameResp.StatusCode
-              native_bootstrap_http_status         = [int]$bootResp.StatusCode
+              pre_enroll_native_frame_rejected     = $true
+              mismatched_host_header_rejected      = $true
               unauthenticated_enroll_http_status   = [int]$unauthResp.StatusCode
               unauthenticated_enroll_rejected      = $true
               windows_sub_localhost_dns_resolved   = $subLocalhostResolved
