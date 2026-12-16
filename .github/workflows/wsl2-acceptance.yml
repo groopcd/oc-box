@@ -10,11 +10,6 @@ on:
         options:
           - quick
           - full
-  # Temporary branch-scoped trigger while iterating Phases 1-4 before merging to
-  # default branch (master). Removed in Phase 4 so final workflow is strictly opt-in.
-  push:
-    branches:
-      - feature/wsl2-acceptance
 
 permissions:
   contents: read
