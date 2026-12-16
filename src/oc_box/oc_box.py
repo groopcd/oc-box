@@ -1243,6 +1243,9 @@ def state_root():
     return _state_path().resolve()
 
 
+_ARCHIVE_CHUNK_BYTES = 512 * 1024
+
+
 def _json_byte_chunks(value):
     """Keep the original archive bytes without hashing every JSON token."""
     if (
@@ -1252,25 +1255,52 @@ def _json_byte_chunks(value):
         and value["messages"]
         and all(type(key) is str for key in value)
     ):
+        encode_indent = json.JSONEncoder(indent=2).encode
         dumps = json.dumps
         items = list(value.items())
         last_item = len(items) - 1
-        yield b"{\n"
+        parts = ["{\n"]
+        size = 2
         for idx, (key, item_value) in enumerate(items):
             comma = ",\n" if idx < last_item else "\n"
             key_prefix = "  " + dumps(key) + ": "
             if key == "messages":
-                yield (key_prefix + "[\n").encode("utf-8")
+                prefix = key_prefix + "[\n"
+                parts.append(prefix)
+                size += len(prefix)
                 last_msg = len(item_value) - 1
                 for m_idx, msg in enumerate(item_value):
-                    rendered = "    " + dumps(msg, indent=2).replace("\n", "\n    ")
-                    yield (
-                        rendered + (",\n" if m_idx < last_msg else "\n  ]" + comma)
-                    ).encode("utf-8")
+                    rendered = (
+                        "    "
+                        + encode_indent(msg).replace("\n", "\n    ")
+                        + (",\n" if m_idx < last_msg else "\n  ]" + comma)
+                    )
+                    if size + len(rendered) >= _ARCHIVE_CHUNK_BYTES:
+                        if parts:
+                            yield "".join(parts).encode("utf-8")
+                            parts.clear()
+                            size = 0
+                        if len(rendered) >= _ARCHIVE_CHUNK_BYTES:
+                            yield rendered.encode("utf-8")
+                            continue
+                    parts.append(rendered)
+                    size += len(rendered)
             else:
-                rendered = dumps(item_value, indent=2).replace("\n", "\n  ")
-                yield (key_prefix + rendered + comma).encode("utf-8")
-        yield b"}\n"
+                rendered = (
+                    key_prefix + encode_indent(item_value).replace("\n", "\n  ") + comma
+                )
+                if size + len(rendered) >= _ARCHIVE_CHUNK_BYTES:
+                    if parts:
+                        yield "".join(parts).encode("utf-8")
+                        parts.clear()
+                        size = 0
+                    if len(rendered) >= _ARCHIVE_CHUNK_BYTES:
+                        yield rendered.encode("utf-8")
+                        continue
+                parts.append(rendered)
+                size += len(rendered)
+        parts.append("}\n")
+        yield "".join(parts).encode("utf-8")
         return
     fragments = json.JSONEncoder(indent=2).iterencode(value)
     parts, size = [], 0
@@ -7034,7 +7064,7 @@ def _write_history_archive(
                 tmp = candidate
                 try:
                     os.fchmod(fd, 0o600)
-                    stream = os.fdopen(fd, "wb")
+                    stream = os.fdopen(fd, "wb", buffering=1024 * 1024)
                 except BaseException:
                     os.close(fd)
                     raise

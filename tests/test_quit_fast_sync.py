@@ -4273,6 +4273,222 @@ class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
             f"Expected parallel pool threads, got: {matcher_threads}",
         )
 
+    @unittest.skipUnless(
+        sys.platform == "linux" and hasattr(os, "fork"),
+        "Linux os.fork worker path only",
+    )
+    def test_scoped_forked_db_session_hashes_parity_fallback_and_deadline_reaping(self):
+        # Build a multi-workspace WAL DB with >= 8 eligible workspace sessions and
+        # >= 2000 rows across session_message + session_part (plus duplicate-part,
+        # session_inbox, blob_ref, and blob_v2 rows) to exercise use_scoped_scan +
+        # zero-GIL forked workers in a fresh single-threaded subprocess.
+        db_path = self.root / "fork_parity.db"
+        fconn = sqlite3.connect(str(db_path))
+        fconn.execute("PRAGMA journal_mode=WAL")
+        fconn.executescript(
+            """
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX idx_sm_sid_seq ON session_message(session_id, seq);
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX idx_sp_sid_mid_ord ON session_part(session_id, message_id, ordinal);
+            CREATE TABLE session_inbox (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL
+            );
+            CREATE TABLE blob_v2 (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                bytes INTEGER NOT NULL
+            );
+            CREATE TABLE blob_ref (
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                seq INTEGER NOT NULL
+            );
+            """
+        )
+        proj = str(self.project)
+        for idx in range(12):
+            sid = f"ses_fork_{idx:02d}"
+            fconn.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+                (sid, proj, f"Fork {idx}", 1000 + idx),
+            )
+            for m in range(100):
+                mid = f"msg_{idx:02d}_{m:03d}"
+                fconn.execute(
+                    "INSERT INTO session_message VALUES (?, ?, 'assistant', ?, 1000, 1000, ?)",
+                    (mid, sid, m, f'{{"text":"row-{idx}-{m}"}}'),
+                )
+                fconn.execute(
+                    "INSERT INTO session_part VALUES (?, ?, 0, ?)",
+                    (mid, sid, f'{{"part":"{idx}-{m}"}}'),
+                )
+        # Duplicate (message_id, ordinal) on ses_fork_11 -> must be marked ineligible
+        fconn.execute(
+            "INSERT INTO session_part VALUES (?, ?, 0, ?)",
+            ("msg_11_000", "ses_fork_11", '{"part":"dup"}'),
+        )
+        # session_inbox entry on ses_fork_10 -> must be marked ineligible
+        fconn.execute("INSERT INTO session_inbox VALUES ('ib_1', 'ses_fork_10')")
+        # Valid blob_v2 + blob_ref on ses_fork_00
+        bhash = "a" * 64
+        fconn.execute(
+            "INSERT INTO blob_v2 VALUES ('bv_1', 'ses_fork_00', ?, 42)", (bhash,)
+        )
+        fconn.execute(
+            "INSERT INTO blob_ref VALUES ('ses_fork_00', 'msg_00_000', ?, 1)", (bhash,)
+        )
+        # Unrelated directory sessions so len(session_rows) < len(all_sids) -> use_scoped_scan
+        for idx in range(2):
+            osid = f"ses_other_{idx:02d}"
+            fconn.execute(
+                "INSERT INTO session_v2 VALUES (?, '/tmp/other-proj', 'Other', 500)",
+                (osid,),
+            )
+            fconn.execute(
+                "INSERT INTO session_message VALUES (?, ?, 'user', 0, 500, 500, '{}')",
+                (f"msg_other_{idx}", osid),
+            )
+        fconn.commit()
+        # Keep fconn open (matching live OpenCode holding WAL/-shm files active)
+        # so read-only scans do not recreate -shm on first open.
+        self.addCleanup(fconn.close)
+
+        worker_file = self.root / "worker_script.py"
+        idx_main = lhs.WORKER_SCRIPT.find("\ndef main(")
+        self.assertGreater(idx_main, 0)
+        worker_file.write_text(lhs.WORKER_SCRIPT[:idx_main], encoding="utf-8")
+
+        probe = """
+import json, os, sys, threading, time
+ns = {}
+exec(compile(open(sys.argv[1]).read(), "worker_script.py", "exec"), ns)
+db_path, proj = sys.argv[2], sys.argv[3]
+fn = ns["_db_session_hashes"]
+
+# 1. Single-threaded call exercises real os.fork() workers (independent of host vCPU count).
+assert threading.active_count() == 1
+orig_cpu_count = os.cpu_count
+os.cpu_count = lambda: max(4, orig_cpu_count() or 2)
+fork_calls = [0]
+orig_fork = os.fork
+def counting_fork():
+    fork_calls[0] += 1
+    return orig_fork()
+os.fork = counting_fork
+try:
+    r_fork = fn(db_path, time.monotonic() + 30.0, directory=proj)
+finally:
+    os.fork = orig_fork
+assert fork_calls[0] >= 2, f"expected >=2 forks, got {fork_calls[0]}"
+
+# Verify zero unreaped children remain.
+try:
+    os.waitpid(-1, os.WNOHANG)
+    raise AssertionError("unreaped child remained after fork scan")
+except ChildProcessError:
+    pass
+
+# 2. Multithreaded call exercises 2-thread fallback; must match bit-for-bit.
+ev = threading.Event()
+bg = threading.Thread(target=ev.wait, daemon=True)
+bg.start()
+try:
+    assert threading.active_count() > 1
+    r_thread = fn(db_path, time.monotonic() + 30.0, directory=proj)
+finally:
+    ev.set()
+    bg.join(timeout=2.0)
+
+# 3. Partial os.fork() OSError on 2nd child must kill/reap 1st child and fall back cleanly.
+attempt = [0]
+def flaky_fork():
+    attempt[0] += 1
+    if attempt[0] == 2:
+        raise OSError("EAGAIN simulated")
+    return orig_fork()
+os.fork = flaky_fork
+try:
+    r_fallback = fn(db_path, time.monotonic() + 30.0, directory=proj)
+finally:
+    os.fork = orig_fork
+try:
+    os.waitpid(-1, os.WNOHANG)
+    raise AssertionError("unreaped child remained after partial fork failure")
+except ChildProcessError:
+    pass
+
+# 4. Expired deadline kills & reaps all forked children and fails closed with 'deadline'.
+orig_select = ns["select"].select
+def slow_select(rlist, wlist, xlist, timeout=None):
+    time.sleep(0.05)
+    return [], [], []
+ns["select"].select = slow_select
+try:
+    r_deadline = fn(db_path, time.monotonic() + 0.15, directory=proj)
+finally:
+    ns["select"].select = orig_select
+try:
+    os.waitpid(-1, os.WNOHANG)
+    raise AssertionError("unreaped child remained after deadline abort")
+except ChildProcessError:
+    pass
+
+print(json.dumps({
+    "fork_calls": fork_calls[0],
+    "r_fork": r_fork,
+    "r_thread": r_thread,
+    "r_fallback": r_fallback,
+    "r_deadline": r_deadline,
+}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe, str(worker_file), str(db_path), proj],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, f"probe failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertGreaterEqual(res["fork_calls"], 2)
+        for key in ("r_fork", "r_thread", "r_fallback"):
+            self.assertTrue(res[key]["ok"])
+            self.assertTrue(res[key]["available"])
+            self.assertEqual(len(res[key]["hashes"]), 10)
+            self.assertEqual(res[key]["ineligible"], ["ses_fork_10", "ses_fork_11"])
+        self.assertEqual(res["r_fork"]["hashes"], res["r_thread"]["hashes"])
+        self.assertEqual(res["r_fork"]["hashes"], res["r_fallback"]["hashes"])
+        self.assertEqual(
+            res["r_fork"]["schema_sha256"], res["r_thread"]["schema_sha256"]
+        )
+        self.assertEqual(
+            res["r_fork"]["disk_state_sha256"], res["r_thread"]["disk_state_sha256"]
+        )
+        self.assertFalse(res["r_deadline"]["available"])
+        self.assertEqual(res["r_deadline"]["reason"], "deadline")
+
 
 @unittest.skipUnless(
     _STOCK_OPENCODE.is_file() and os.access(_STOCK_OPENCODE, os.X_OK),
