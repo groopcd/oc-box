@@ -17,11 +17,13 @@ from pathlib import Path
 import pty
 import select
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -920,9 +922,42 @@ def cmd_studio_bridge(args):
                         single_lifetime_terminal=False,
                         grant_seconds=attach.LIVE_GRANT_SECONDS,
                     )
+                    probe_sock = None
                     try:
                         if not state_obj.coordinator.start():
                             raise RuntimeError("Studio coordinator failed to start")
+
+                        # Bind a tiny 1-connection diagnostic listener to record the
+                        # exact peer IP arriving over WSL2 localhostForwarding.
+                        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        probe_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        probe_sock.bind(("127.0.0.1", 0))
+                        probe_sock.listen(4)
+                        probe_sock.settimeout(0.5)
+                        peer_probe_port = probe_sock.getsockname()[1]
+
+                        def _serve_peer_probe():
+                            deadline_p = time.monotonic() + float(args.max_wait)
+                            while (
+                                time.monotonic() < deadline_p and not stop_file.exists()
+                            ):
+                                try:
+                                    conn, peer = probe_sock.accept()
+                                except socket.timeout:
+                                    continue
+                                except OSError:
+                                    break
+                                with conn:
+                                    try:
+                                        conn.settimeout(2.0)
+                                        conn.recv(256)
+                                        conn.sendall((peer[0] + "\n").encode("ascii"))
+                                    except OSError:
+                                        pass
+                                break
+
+                        threading.Thread(target=_serve_peer_probe, daemon=True).start()
+
                         # Emit ONLY non-secret public host/port metadata for Windows probes.
                         meta = {
                             "mgr_host": pair.manager.authority,
@@ -931,6 +966,7 @@ def cmd_studio_bridge(args):
                             "nat_host": pair.native.authority,
                             "nat_hostname": pair.native.authority.rsplit(":", 1)[0],
                             "nat_port": pair.native.address[1],
+                            "peer_probe_port": peer_probe_port,
                         }
                         ready_file.parent.mkdir(parents=True, exist_ok=True)
                         tmp_ready = ready_file.with_suffix(".tmp")
@@ -950,6 +986,11 @@ def cmd_studio_bridge(args):
                                 "studio-bridge timed out waiting for stop signal"
                             )
                     finally:
+                        if probe_sock is not None:
+                            try:
+                                probe_sock.close()
+                            except OSError:
+                                pass
                         state_obj.close()
         finally:
             proc.terminate()
