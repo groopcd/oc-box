@@ -1190,6 +1190,210 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
 
+        def _finalize_session_digest(sid, msgs, parts):
+            s_digest = session_rows[sid]
+            if msgs:
+                msgs.sort(key=lambda item: (item[0], item[1]))
+            if parts:
+                parts.sort(key=lambda item: (item[0], item[1]))
+                for idx in range(1, len(parts)):
+                    if (
+                        parts[idx][0] == parts[idx - 1][0]
+                        and parts[idx][1] == parts[idx - 1][1]
+                    ):
+                        return None
+            brefs = blob_ref_hashes.get(sid)
+            if brefs:
+                brefs = sorted(brefs)
+            bv2s = blob_v2_hashes.get(sid)
+            if bv2s:
+                bv2s = sorted(bv2s)
+            final = hashlib.sha256()
+            final.update(f"v2:{schema_sha256}:{sid}:".encode("utf-8"))
+            final.update(s_digest)
+            final.update(pack_Q(len(msgs) if msgs else 0))
+            if msgs:
+                for _seq, _mid, digest in msgs:
+                    final.update(digest)
+            final.update(pack_Q(len(parts) if parts else 0))
+            if parts:
+                for _mid, _ord, digest in parts:
+                    final.update(digest)
+            final.update(pack_Q(len(brefs) if brefs else 0))
+            if brefs:
+                for digest in brefs:
+                    final.update(digest)
+            final.update(pack_Q(len(bv2s) if bv2s else 0))
+            if bv2s:
+                for digest in bv2s:
+                    final.update(digest)
+            return final.hexdigest()
+
+        def _scan_blob_v2():
+            if "blob_v2" not in ddls:
+                return None
+            actual_bv2 = ddls["blob_v2"][0]
+            bv2_cols = table_cols["blob_v2"]
+            bv2_sid_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "session_id"),
+                None,
+            )
+            bv2_hash_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "hash"),
+                None,
+            )
+            bv2_bytes_idx = next(
+                (i for i, col in enumerate(bv2_cols) if col.lower() == "bytes"),
+                None,
+            )
+            bv2_owners_by_hash = {}
+            blobs_dir = os.path.join(os.path.dirname(db_path), "blobs")
+            blobs_exists = os.path.lexists(blobs_dir)
+            blobs_fd = None
+            if blobs_exists:
+                try:
+                    blobs_fd = os.open(
+                        blobs_dir,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    bdst = os.fstat(blobs_fd)
+                    if bdst.st_uid != uid:
+                        os.close(blobs_fd)
+                        blobs_fd = None
+                except OSError:
+                    blobs_fd = None
+            try:
+                if bv2_sid_idx is None:
+                    if (
+                        conn.execute(
+                            f'SELECT 1 FROM main."{actual_bv2}" LIMIT 1'
+                        ).fetchone()
+                        is not None
+                    ):
+                        return "data-invalid"
+                elif directory is not None and not session_rows:
+                    bv2_sid_col = bv2_cols[bv2_sid_idx]
+                    for (bsid,) in conn.execute(
+                        f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
+                    ):
+                        if bsid not in all_sids:
+                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
+                                return "data-invalid"
+                else:
+                    cur = conn.execute(f'SELECT * FROM main."{actual_bv2}"')
+                    got_cols = [d[0] for d in (cur.description or ())]
+                    if got_cols != bv2_cols:
+                        return "schema-invalid"
+                    for row in cur:
+                        bsid = row[bv2_sid_idx]
+                        if bsid not in all_sids:
+                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
+                                return "data-invalid"
+                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str):
+                                bv2_owners_by_hash.setdefault(row[bv2_hash_idx], set()).add(bsid)
+                            continue
+                        bhash = (
+                            row[bv2_hash_idx]
+                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str)
+                            else None
+                        )
+                        if bhash is not None:
+                            bv2_owners_by_hash.setdefault(bhash, set()).add(bsid)
+                        if bsid in session_rows and bsid not in ineligible:
+                            if blobs_exists and bhash is not None:
+                                if blobs_fd is None or re.fullmatch(r"[0-9a-f]{64}", bhash) is None:
+                                    ineligible.add(bsid)
+                                    continue
+                                blob_ok = False
+                                for sub in (None, bhash[:2]):
+                                    sub_fd = None
+                                    bfd = None
+                                    try:
+                                        parent_fd = blobs_fd
+                                        if sub is not None:
+                                            sub_fd = os.open(
+                                                sub,
+                                                os.O_RDONLY
+                                                | os.O_DIRECTORY
+                                                | os.O_NOFOLLOW
+                                                | os.O_CLOEXEC,
+                                                dir_fd=blobs_fd,
+                                            )
+                                            if os.fstat(sub_fd).st_uid != uid:
+                                                continue
+                                            parent_fd = sub_fd
+                                        bfd = os.open(
+                                            bhash,
+                                            os.O_RDONLY
+                                            | os.O_NOFOLLOW
+                                            | os.O_NONBLOCK
+                                            | os.O_CLOEXEC,
+                                            dir_fd=parent_fd,
+                                        )
+                                        bst = os.fstat(bfd)
+                                        if (
+                                            stat.S_ISREG(bst.st_mode)
+                                            and bst.st_uid == uid
+                                            and bst.st_nlink == 1
+                                            and (
+                                                bv2_bytes_idx is None
+                                                or type(row[bv2_bytes_idx]) is not int
+                                                or bst.st_size == row[bv2_bytes_idx]
+                                            )
+                                        ):
+                                            bh = hashlib.sha256()
+                                            with os.fdopen(bfd, "rb") as bf:
+                                                bfd = None
+                                                while True:
+                                                    if time.monotonic() > scan_deadline:
+                                                        return "deadline"
+                                                    blk = bf.read(65536)
+                                                    if not blk:
+                                                        break
+                                                    bh.update(blk)
+                                            if bh.hexdigest() == bhash:
+                                                blob_ok = True
+                                                break
+                                    except OSError:
+                                        pass
+                                    finally:
+                                        if bfd is not None:
+                                            try:
+                                                os.close(bfd)
+                                            except OSError:
+                                                pass
+                                        if sub_fd is not None:
+                                            try:
+                                                os.close(sub_fd)
+                                            except OSError:
+                                                pass
+                                if not blob_ok:
+                                    ineligible.add(bsid)
+                                    continue
+                            blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
+                    # Fail closed if a session's blob_ref points at a hash owned solely by
+                    # another (or orphaned) session in blob_v2.
+                    for rsid, rhashes in blob_ref_session_hashes.items():
+                        if rsid in ineligible:
+                            continue
+                        for rh in rhashes:
+                            owners = bv2_owners_by_hash.get(rh)
+                            if owners is not None and rsid not in owners:
+                                ineligible.add(rsid)
+                                break
+            finally:
+                if blobs_fd is not None:
+                    try:
+                        os.close(blobs_fd)
+                    except OSError:
+                        pass
+            if time.monotonic() > scan_deadline:
+                return "deadline"
+            return None
+
+        blob_v2_scanned = False
+        precomputed_hashes = None
+
         if directory is None or session_rows:
             if use_scoped_scan:
                 # Covering-index validation across all parts (0 bytes of data read).
@@ -1224,6 +1428,14 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 if time.monotonic() > scan_deadline:
                     return _unavail("deadline")
 
+                # Finalize blob_v2 before closing parent conn / spawning scoped workers so
+                # ineligible blob sessions are skipped and forked workers can emit final
+                # per-session digests directly without passing raw row hashes over pipes.
+                bv2_err = _scan_blob_v2()
+                if bv2_err is not None:
+                    return _unavail(bv2_err)
+                blob_v2_scanned = True
+
                 # Balanced workspace-scoped _TextBytes scan of eligible sessions only.
                 target_sids = sorted(
                     (sid for sid in session_rows if sid not in ineligible),
@@ -1233,22 +1445,21 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                     reverse=True,
                 )
                 if target_sids:
-                    n_workers = (
-                        min(4, max(1, os.cpu_count() or 2), len(target_sids))
-                        if len(target_sids) >= 8
-                        else 1
-                    )
-                    buckets = [[[], 0] for _ in range(n_workers)]
-                    for sid in target_sids:
-                        slot = min(buckets, key=lambda b: b[1])
-                        slot[0].append(sid)
-                        slot[1] += (
-                            ws_msg_counts.get(sid, 0) + ws_part_counts.get(sid, 0) + 1
-                        )
-                    sid_groups = [b[0] for b in buckets if b[0]]
-
                     import concurrent.futures
+                    import signal
                     import threading
+
+                    def _bucket_sids(n_w):
+                        buckets = [[[], 0] for _ in range(n_w)]
+                        for sid in target_sids:
+                            slot = min(buckets, key=lambda b: b[1])
+                            slot[0].append(sid)
+                            slot[1] += (
+                                ws_msg_counts.get(sid, 0)
+                                + ws_part_counts.get(sid, 0)
+                                + 1
+                            )
+                        return [b[0] for b in buckets if b[0]]
 
                     abort_scan = threading.Event()
                     m_exp_cols = table_cols["session_message"]
@@ -1392,48 +1603,283 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                                 except Exception:
                                     pass
 
-                    if len(sid_groups) == 1:
-                        worker_results = [_scan_scoped_bucket(sid_groups[0])]
-                    else:
-                        worker_results = []
-                        with concurrent.futures.ThreadPoolExecutor(
-                            max_workers=len(sid_groups)
-                        ) as pool:
-                            futs = [
-                                pool.submit(_scan_scoped_bucket, grp)
-                                for grp in sid_groups
-                            ]
-                            try:
-                                for fut in futs:
-                                    worker_results.append(fut.result())
-                            except BaseException:
-                                abort_scan.set()
-                                raise
+                    # Close parent SQLite handle cleanly before spawning workers so zero
+                    # SQLite connections/locks/-shm mmaps exist across os.fork().
+                    if in_tx:
+                        conn.execute("ROLLBACK")
+                        in_tx = False
+                    conn.close()
+                    conn = None
 
-                    first_err = None
-                    for err_reason, _lm, _lp in worker_results:
-                        if err_reason is not None:
-                            if first_err is None or first_err == "aborted":
-                                first_err = err_reason
-                    if first_err is not None:
-                        return _unavail(
-                            "io-error" if first_err == "aborted" else first_err
+                    total_ws_rows = sum(
+                        ws_msg_counts.get(sid, 0) + ws_part_counts.get(sid, 0)
+                        for sid in target_sids
+                    )
+                    n_fork = min(6, max(1, os.cpu_count() or 2), len(target_sids))
+                    use_fork = (
+                        n_fork >= 2
+                        and sys.platform == "linux"
+                        and hasattr(os, "fork")
+                        and hasattr(os, "pipe")
+                        and hasattr(os, "waitpid")
+                        and threading.active_count() == 1
+                        and len(target_sids) >= 8
+                        and total_ws_rows >= 2000
+                    )
+                    fork_completed = False
+                    if use_fork:
+                        fork_groups = _bucket_sids(n_fork)
+                        child_pipes = {}  # rfd -> [pid, bytearray]
+                        open_rfds = []
+                        spawned_pids = []
+                        reaped_pids = set()
+                        fork_failed = False
+                        try:
+                            for grp in fork_groups:
+                                rfd, wfd = os.pipe()
+                                try:
+                                    os.set_inheritable(rfd, False)
+                                    os.set_inheritable(wfd, False)
+                                except OSError:
+                                    pass
+                                try:
+                                    pid = os.fork()
+                                except OSError:
+                                    os.close(rfd)
+                                    os.close(wfd)
+                                    fork_failed = True
+                                    break
+                                if pid == 0:
+                                    try:
+                                        try:
+                                            os.close(rfd)
+                                        except OSError:
+                                            pass
+                                        for prev_rfd in list(child_pipes):
+                                            try:
+                                                os.close(prev_rfd)
+                                            except OSError:
+                                                pass
+                                        err_r, l_m, l_p = _scan_scoped_bucket(grp)
+                                        c_hashes = {}
+                                        c_dup = []
+                                        if err_r is None:
+                                            for sid in grp:
+                                                ms = l_m.get(sid)
+                                                ps = l_p.get(sid)
+                                                if (
+                                                    len(ms or ()) != ws_msg_counts.get(sid, 0)
+                                                    or len(ps or ()) != ws_part_counts.get(sid, 0)
+                                                ):
+                                                    err_r = "pre-mid-mismatch"
+                                                    break
+                                                dig = _finalize_session_digest(sid, ms, ps)
+                                                if dig is None:
+                                                    c_dup.append(sid)
+                                                else:
+                                                    c_hashes[sid] = dig
+                                        reply_bytes = json.dumps(
+                                            {
+                                                "err": err_r,
+                                                "hashes": c_hashes if err_r is None else None,
+                                                "dup": c_dup if err_r is None else None,
+                                            },
+                                            separators=(",", ":"),
+                                        ).encode("utf-8")
+                                        view = memoryview(reply_bytes)
+                                        sent = 0
+                                        while sent < len(view):
+                                            n = os.write(wfd, view[sent:])
+                                            if n <= 0:
+                                                break
+                                            sent += n
+                                    except BaseException:
+                                        try:
+                                            os.write(
+                                                wfd,
+                                                b'{"err":"io-error","hashes":null,"dup":null}',
+                                            )
+                                        except OSError:
+                                            pass
+                                    finally:
+                                        try:
+                                            os.close(wfd)
+                                        except OSError:
+                                            pass
+                                        os._exit(0)
+                                spawned_pids.append(pid)
+                                child_pipes[rfd] = [pid, bytearray()]
+                                open_rfds.append(rfd)
+                                try:
+                                    os.close(wfd)
+                                except OSError:
+                                    pass
+                                os.set_blocking(rfd, False)
+
+                            if not fork_failed:
+                                read_err = None
+                                total_read = 0
+                                while open_rfds:
+                                    rem = scan_deadline - time.monotonic()
+                                    if rem <= 0:
+                                        read_err = "deadline"
+                                        break
+                                    ready, _, _ = select.select(
+                                        open_rfds, [], [], min(0.25, rem)
+                                    )
+                                    for rfd in ready:
+                                        buf = child_pipes[rfd][1]
+                                        while True:
+                                            try:
+                                                chunk = os.read(rfd, 65536)
+                                            except BlockingIOError:
+                                                break
+                                            except OSError:
+                                                read_err = "io-error"
+                                                chunk = b""
+                                            if not chunk:
+                                                open_rfds.remove(rfd)
+                                                try:
+                                                    os.close(rfd)
+                                                except OSError:
+                                                    pass
+                                                break
+                                            if total_read + len(chunk) > MAX_DB_HASHES_PAYLOAD:
+                                                read_err = "io-error"
+                                                open_rfds.remove(rfd)
+                                                try:
+                                                    os.close(rfd)
+                                                except OSError:
+                                                    pass
+                                                break
+                                            total_read += len(chunk)
+                                            buf.extend(chunk)
+                                        if read_err is not None:
+                                            break
+                                    if read_err is not None:
+                                        break
+                                if read_err is not None:
+                                    return _unavail(read_err)
+                                # Reap all children and verify clean exit status.
+                                for pid in spawned_pids:
+                                    _, status = os.waitpid(pid, 0)
+                                    reaped_pids.add(pid)
+                                    if not (
+                                        os.WIFEXITED(status)
+                                        and os.WEXITSTATUS(status) == 0
+                                    ):
+                                        return _unavail("io-error")
+                                fork_hashes = {}
+                                fork_dup = []
+                                first_err = None
+                                allowed_child_errs = frozenset(
+                                    (
+                                        "schema-invalid",
+                                        "data-invalid",
+                                        "pre-mid-mismatch",
+                                        "deadline",
+                                        "sqlite-error",
+                                        "io-error",
+                                    )
+                                )
+                                for _rfd, (_pid, raw_buf) in child_pipes.items():
+                                    try:
+                                        parsed = json.loads(raw_buf.decode("utf-8"))
+                                    except Exception:
+                                        return _unavail("io-error")
+                                    if not isinstance(parsed, dict):
+                                        return _unavail("io-error")
+                                    err_r = parsed.get("err")
+                                    if err_r is not None:
+                                        if first_err is None or first_err == "aborted":
+                                            first_err = str(err_r)
+                                        continue
+                                    ch = parsed.get("hashes")
+                                    cd = parsed.get("dup")
+                                    if not isinstance(ch, dict) or not isinstance(cd, list):
+                                        return _unavail("io-error")
+                                    fork_hashes.update(ch)
+                                    fork_dup.extend(cd)
+                                if first_err is not None:
+                                    return _unavail(
+                                        first_err
+                                        if first_err in allowed_child_errs
+                                        else "io-error"
+                                    )
+                                if time.monotonic() > scan_deadline:
+                                    return _unavail("deadline")
+                                if fork_dup:
+                                    ineligible.update(fork_dup)
+                                precomputed_hashes = fork_hashes
+                                fork_completed = True
+                        finally:
+                            for rfd in list(open_rfds):
+                                try:
+                                    os.close(rfd)
+                                except OSError:
+                                    pass
+                            for pid in spawned_pids:
+                                if pid not in reaped_pids:
+                                    try:
+                                        os.kill(pid, signal.SIGKILL)
+                                    except OSError:
+                                        pass
+                                    try:
+                                        os.waitpid(pid, 0)
+                                    except OSError:
+                                        pass
+
+                    if not fork_completed:
+                        # Under Python's GIL, 2 threads outperform 4 threads by avoiding
+                        # heavy lock contention in _hash_row while overlapping SQLite I/O.
+                        n_threads = (
+                            min(2, max(1, os.cpu_count() or 2), len(target_sids))
+                            if len(target_sids) >= 8
+                            else 1
                         )
-                    if time.monotonic() > scan_deadline:
-                        return _unavail("deadline")
-                    for _err, l_msgs, l_parts in worker_results:
-                        if l_msgs:
-                            for msid, items in l_msgs.items():
-                                msg_hashes.setdefault(msid, []).extend(items)
-                        if l_parts:
-                            for psid, items in l_parts.items():
-                                part_hashes.setdefault(psid, []).extend(items)
-                    for sid in target_sids:
-                        if (
-                            len(msg_hashes.get(sid, ())) != ws_msg_counts.get(sid, 0)
-                            or len(part_hashes.get(sid, ())) != ws_part_counts.get(sid, 0)
-                        ):
-                            return _unavail("pre-mid-mismatch")
+                        sid_groups = _bucket_sids(n_threads)
+                        if len(sid_groups) == 1:
+                            worker_results = [_scan_scoped_bucket(sid_groups[0])]
+                        else:
+                            worker_results = []
+                            with concurrent.futures.ThreadPoolExecutor(
+                                max_workers=len(sid_groups)
+                            ) as pool:
+                                futs = [
+                                    pool.submit(_scan_scoped_bucket, grp)
+                                    for grp in sid_groups
+                                ]
+                                try:
+                                    for fut in futs:
+                                        worker_results.append(fut.result())
+                                except BaseException:
+                                    abort_scan.set()
+                                    raise
+
+                        first_err = None
+                        for err_reason, _lm, _lp in worker_results:
+                            if err_reason is not None:
+                                if first_err is None or first_err == "aborted":
+                                    first_err = err_reason
+                        if first_err is not None:
+                            return _unavail(
+                                "io-error" if first_err == "aborted" else first_err
+                            )
+                        if time.monotonic() > scan_deadline:
+                            return _unavail("deadline")
+                        for _err, l_msgs, l_parts in worker_results:
+                            if l_msgs:
+                                for msid, items in l_msgs.items():
+                                    msg_hashes.setdefault(msid, []).extend(items)
+                            if l_parts:
+                                for psid, items in l_parts.items():
+                                    part_hashes.setdefault(psid, []).extend(items)
+                        for sid in target_sids:
+                            if (
+                                len(msg_hashes.get(sid, ())) != ws_msg_counts.get(sid, 0)
+                                or len(part_hashes.get(sid, ())) != ws_part_counts.get(sid, 0)
+                            ):
+                                return _unavail("pre-mid-mismatch")
             else:
                 # Scan 3: session_part (parallel rowid-partitioned when large, else single-threaded).
                 def _scan_part_cursor(pcur, skip_ineligible):
@@ -1663,168 +2109,10 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
 
-        if "blob_v2" in ddls:
-            actual_bv2 = ddls["blob_v2"][0]
-            bv2_cols = table_cols["blob_v2"]
-            bv2_sid_idx = next(
-                (i for i, col in enumerate(bv2_cols) if col.lower() == "session_id"),
-                None,
-            )
-            bv2_hash_idx = next(
-                (i for i, col in enumerate(bv2_cols) if col.lower() == "hash"),
-                None,
-            )
-            bv2_bytes_idx = next(
-                (i for i, col in enumerate(bv2_cols) if col.lower() == "bytes"),
-                None,
-            )
-            bv2_owners_by_hash = {}
-            blobs_dir = os.path.join(os.path.dirname(db_path), "blobs")
-            blobs_exists = os.path.lexists(blobs_dir)
-            blobs_fd = None
-            if blobs_exists:
-                try:
-                    blobs_fd = os.open(
-                        blobs_dir,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    )
-                    bdst = os.fstat(blobs_fd)
-                    if bdst.st_uid != uid:
-                        os.close(blobs_fd)
-                        blobs_fd = None
-                except OSError:
-                    blobs_fd = None
-            try:
-                if bv2_sid_idx is None:
-                    if (
-                        conn.execute(
-                            f'SELECT 1 FROM main."{actual_bv2}" LIMIT 1'
-                        ).fetchone()
-                        is not None
-                    ):
-                        return _unavail("data-invalid")
-                elif directory is not None and not session_rows:
-                    bv2_sid_col = bv2_cols[bv2_sid_idx]
-                    for (bsid,) in conn.execute(
-                        f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
-                    ):
-                        if bsid not in all_sids:
-                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
-                                return _unavail("data-invalid")
-                else:
-                    cur = conn.execute(f'SELECT * FROM main."{actual_bv2}"')
-                    got_cols = [d[0] for d in (cur.description or ())]
-                    if got_cols != bv2_cols:
-                        return _unavail("schema-invalid")
-                    for row in cur:
-                        bsid = row[bv2_sid_idx]
-                        if bsid not in all_sids:
-                            if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
-                                return _unavail("data-invalid")
-                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str):
-                                bv2_owners_by_hash.setdefault(row[bv2_hash_idx], set()).add(bsid)
-                            continue
-                        bhash = (
-                            row[bv2_hash_idx]
-                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str)
-                            else None
-                        )
-                        if bhash is not None:
-                            bv2_owners_by_hash.setdefault(bhash, set()).add(bsid)
-                        if bsid in session_rows and bsid not in ineligible:
-                            if blobs_exists and bhash is not None:
-                                # When an on-disk blobs/ entry exists beside the DB, fail
-                                # closed if blobs/ is unsafe/symlinked or the pinned blob
-                                # file does not match its content hash.
-                                if blobs_fd is None or re.fullmatch(r"[0-9a-f]{64}", bhash) is None:
-                                    ineligible.add(bsid)
-                                    continue
-                                blob_ok = False
-                                for sub in (None, bhash[:2]):
-                                    sub_fd = None
-                                    bfd = None
-                                    try:
-                                        parent_fd = blobs_fd
-                                        if sub is not None:
-                                            sub_fd = os.open(
-                                                sub,
-                                                os.O_RDONLY
-                                                | os.O_DIRECTORY
-                                                | os.O_NOFOLLOW
-                                                | os.O_CLOEXEC,
-                                                dir_fd=blobs_fd,
-                                            )
-                                            if os.fstat(sub_fd).st_uid != uid:
-                                                continue
-                                            parent_fd = sub_fd
-                                        bfd = os.open(
-                                            bhash,
-                                            os.O_RDONLY
-                                            | os.O_NOFOLLOW
-                                            | os.O_NONBLOCK
-                                            | os.O_CLOEXEC,
-                                            dir_fd=parent_fd,
-                                        )
-                                        bst = os.fstat(bfd)
-                                        if (
-                                            stat.S_ISREG(bst.st_mode)
-                                            and bst.st_uid == uid
-                                            and bst.st_nlink == 1
-                                            and (
-                                                bv2_bytes_idx is None
-                                                or type(row[bv2_bytes_idx]) is not int
-                                                or bst.st_size == row[bv2_bytes_idx]
-                                            )
-                                        ):
-                                            bh = hashlib.sha256()
-                                            with os.fdopen(bfd, "rb") as bf:
-                                                bfd = None
-                                                while True:
-                                                    if time.monotonic() > scan_deadline:
-                                                        return _unavail("deadline")
-                                                    blk = bf.read(65536)
-                                                    if not blk:
-                                                        break
-                                                    bh.update(blk)
-                                            if bh.hexdigest() == bhash:
-                                                blob_ok = True
-                                                break
-                                    except OSError:
-                                        pass
-                                    finally:
-                                        if bfd is not None:
-                                            try:
-                                                os.close(bfd)
-                                            except OSError:
-                                                pass
-                                        if sub_fd is not None:
-                                            try:
-                                                os.close(sub_fd)
-                                            except OSError:
-                                                pass
-                                if not blob_ok:
-                                    ineligible.add(bsid)
-                                    continue
-                            blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
-                    # Fail closed if a session's blob_ref points at a hash owned solely by
-                    # another (or orphaned) session in blob_v2.
-                    for rsid, rhashes in blob_ref_session_hashes.items():
-                        if rsid in ineligible:
-                            continue
-                        for rh in rhashes:
-                            owners = bv2_owners_by_hash.get(rh)
-                            if owners is not None and rsid not in owners:
-                                ineligible.add(rsid)
-                                break
-            finally:
-                if blobs_fd is not None:
-                    try:
-                        os.close(blobs_fd)
-                    except OSError:
-                        pass
-
-            if time.monotonic() > scan_deadline:
-                return _unavail("deadline")
+        if not blob_v2_scanned:
+            bv2_err = _scan_blob_v2()
+            if bv2_err is not None:
+                return _unavail(bv2_err)
 
         post_state, err = _capture_disk_state(fd, change_reason="mid-post-mismatch")
         if err is not None:
@@ -1840,52 +2128,25 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
         if post_disk_sha != pre_disk_sha:
             post_disk_sha = None
 
-        hashes = {}
-        for sid, s_digest in session_rows.items():
-            if time.monotonic() > scan_deadline:
-                return _unavail("deadline")
-            if sid in ineligible:
-                continue
-            msgs = msg_hashes.get(sid)
-            if msgs:
-                msgs.sort(key=lambda item: (item[0], item[1]))
-            parts = part_hashes.get(sid)
-            if parts:
-                parts.sort(key=lambda item: (item[0], item[1]))
-                dup_part = False
-                for idx in range(1, len(parts)):
-                    if parts[idx][0] == parts[idx - 1][0] and parts[idx][1] == parts[idx - 1][1]:
-                        dup_part = True
-                        break
-                if dup_part:
+        if precomputed_hashes is not None:
+            expected_sids = set(session_rows) - ineligible
+            if set(precomputed_hashes) != expected_sids:
+                return _unavail("pre-mid-mismatch")
+            hashes = precomputed_hashes
+        else:
+            hashes = {}
+            for sid in session_rows:
+                if time.monotonic() > scan_deadline:
+                    return _unavail("deadline")
+                if sid in ineligible:
+                    continue
+                dig = _finalize_session_digest(
+                    sid, msg_hashes.get(sid), part_hashes.get(sid)
+                )
+                if dig is None:
                     ineligible.add(sid)
                     continue
-            brefs = blob_ref_hashes.get(sid)
-            if brefs:
-                brefs.sort()
-            bv2s = blob_v2_hashes.get(sid)
-            if bv2s:
-                bv2s.sort()
-            final = hashlib.sha256()
-            final.update(f"v2:{schema_sha256}:{sid}:".encode("utf-8"))
-            final.update(s_digest)
-            final.update(pack_Q(len(msgs) if msgs else 0))
-            if msgs:
-                for _seq, _mid, digest in msgs:
-                    final.update(digest)
-            final.update(pack_Q(len(parts) if parts else 0))
-            if parts:
-                for _mid, _ord, digest in parts:
-                    final.update(digest)
-            final.update(pack_Q(len(brefs) if brefs else 0))
-            if brefs:
-                for digest in brefs:
-                    final.update(digest)
-            final.update(pack_Q(len(bv2s) if bv2s else 0))
-            if bv2s:
-                for digest in bv2s:
-                    final.update(digest)
-            hashes[sid] = final.hexdigest()
+                hashes[sid] = dig
 
         out = {
             "ok": True,

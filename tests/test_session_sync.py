@@ -324,6 +324,11 @@ class SessionSyncTests(unittest.TestCase):
                 "oc_box_interrupted": {"assistant": 2},
             },
             {
+                "info": {"id": "ses_3b", "meta": "m" * 600000},
+                "messages": [{"id": f"msg_{i}", "text": "a" * 180000} for i in range(4)]
+                + [{"id": "msg_huge", "text": "z" * 600000}],
+            },
+            {
                 "messages": [{"a": 1}, {"b": [2, 3]}],
                 "info": {"id": "ses_4"},
             },
