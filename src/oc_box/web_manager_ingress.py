@@ -136,6 +136,7 @@ class Operation(Enum):
     CHAT_COMPOSER = "chat-composer-asset"
     MANAGER_STUDIO_STYLE = "manager-studio-style"
     MANAGER_LIVE_PANELS = "manager-live-panels"
+    MANAGER_SLASH = "manager-slash"
     CHAT_TRANSCRIPT_STYLE = "chat-transcript-style"
     CHAT_COMPOSER_STYLE = "chat-composer-style"
     CHAT = "native-chat"
@@ -222,6 +223,7 @@ _PAGE_ASSETS = {
     Operation.CHAT_COMPOSER: page.CHAT_COMPOSER_PATH,
     Operation.MANAGER_STUDIO_STYLE: page.STUDIO_STYLE_PATH,
     Operation.MANAGER_LIVE_PANELS: page.LIVE_PANELS_PATH,
+    Operation.MANAGER_SLASH: page.SLASH_PATH,
     Operation.CHAT_TRANSCRIPT_STYLE: page.CHAT_TRANSCRIPT_STYLE_PATH,
     Operation.CHAT_COMPOSER_STYLE: page.CHAT_COMPOSER_STYLE_PATH,
 }
@@ -989,7 +991,7 @@ def _validate_chat_prefix(
     manager_settings,
     live_attach_chat,
 ):
-    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -997,15 +999,15 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (4, 5, 6, 8, 10, 11) and (
+    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14) and (
         not live_attach_chat or read_only_chat or send_only_chat
     ):
         raise IngressError()
-    if kind in (1, 3, 5, 6, 8, 10) and size != _CHAT_HEADER:
+    if kind in (1, 3, 5, 6, 8, 10, 12) and size != _CHAT_HEADER:
         raise IngressError()
-    if kind in (2, 4, 7, 9, 11) and size <= _CHAT_HEADER:
+    if kind in (2, 4, 7, 9, 11, 13, 14) and size <= _CHAT_HEADER:
         raise IngressError()
-    if kind != 11 and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+    if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
         raise IngressError()
 
 
@@ -1404,7 +1406,9 @@ def _exchange(
                         stream.settimeout(
                             min(_LARGE_CHAT_STALL_SECONDS, read_deadline - now)
                         )
-                        chunk = stream.recv(min(65536, want) if want > 65536 else want + 1)
+                        chunk = stream.recv(
+                            min(65536, want) if want > 65536 else want + 1
+                        )
                         if not chunk:
                             raise IngressError()
                         body.extend(chunk)
@@ -1414,9 +1418,15 @@ def _exchange(
                 else:
                     while len(body) < size:
                         want = size - len(body)
-                        body.extend(recv(min(65536, want) if want > 65536 else want + 1))
+                        body.extend(
+                            recv(min(65536, want) if want > 65536 else want + 1)
+                        )
                     if len(body) != size or not no_surplus():
                         raise IngressError()
+                    if kind in (13, 14):
+                        deadline = max(deadline, monotonic() + 45.0)
+                    elif kind == 12:
+                        deadline = max(deadline, monotonic() + 15.0)
             else:
                 while len(body) < size:
                     want = size - len(body)
@@ -1450,7 +1460,9 @@ def _exchange(
                 coordinator.fence()
                 return False
             return (
-                _same_stock_phase(snapshot, phase(), operation) and no_surplus() and live()
+                _same_stock_phase(snapshot, phase(), operation)
+                and no_surplus()
+                and live()
             )
 
         if operation is Operation.TERMINAL_CHALLENGE:
@@ -1463,7 +1475,8 @@ def _exchange(
                         stream.settimeout(remaining)
                         stream.sendall(
                             page.reply(
-                                base64.urlsafe_b64encode(nonce).rstrip(b"="), b"text/plain"
+                                base64.urlsafe_b64encode(nonce).rstrip(b"="),
+                                b"text/plain",
                             )
                         )
             return
@@ -1511,9 +1524,7 @@ def _exchange(
                 and type(nonce) is bytes
                 and len(nonce) == 32
             ):
-                raw = (
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
-                )
+                raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 43\r\n"
                 raw += close + base64.urlsafe_b64encode(nonce).rstrip(b"=")
             elif operation is Operation.MOUNT_CONFIRM and nonce is None:
                 raw = b"HTTP/1.1 204 No Content\r\n" + close
@@ -1596,7 +1607,8 @@ def _exchange(
         def write_read_nonce(candidate, nonce, effect_deadline):
             if (
                 manager_reads is not True
-                or operation not in (Operation.READ_CHALLENGE, Operation.APPROVAL_CHALLENGE)
+                or operation
+                not in (Operation.READ_CHALLENGE, Operation.APPROVAL_CHALLENGE)
                 or snapshot.phase is not Phase.MANAGER_READS
                 or type(nonce) is not bytes
                 or len(nonce) != 32
@@ -1656,7 +1668,8 @@ def _exchange(
                 ):
                     return False
                 raw = page.reply(
-                    value.result.value + base64.urlsafe_b64encode(value.tag).rstrip(b"="),
+                    value.result.value
+                    + base64.urlsafe_b64encode(value.tag).rstrip(b"="),
                     b"text/plain",
                 )
             elif type(value) is bytes and len(value) == 32:
@@ -1673,10 +1686,14 @@ def _exchange(
                 and site.role is ports.Role.MANAGER
                 and type(body) is bytes
                 and 0 < len(body) <= _CHAT_REPLY_MAX
-                and write(candidate, page.reply(body, b"application/json"), effect_deadline)
+                and write(
+                    candidate, page.reply(body, b"application/json"), effect_deadline
+                )
             )
 
-        def write_review_action(candidate, body, effect_deadline, propose, status, codes):
+        def write_review_action(
+            candidate, body, effect_deadline, propose, status, codes
+        ):
             if (
                 site.role is not ports.Role.MANAGER
                 or snapshot.phase is not Phase.MANAGER_READS
@@ -1736,7 +1753,9 @@ def _exchange(
                 or not tree_alive(candidate, effect_deadline)
             ):
                 return False
-            remaining = min(effect_deadline, deadline + _TREE_REVIEW_SECONDS) - monotonic()
+            remaining = (
+                min(effect_deadline, deadline + _TREE_REVIEW_SECONDS) - monotonic()
+            )
             if remaining <= 0:
                 return False
             written = True
@@ -1748,7 +1767,10 @@ def _exchange(
             actions = (
                 _SESSION_BACKUP_ACTIONS
                 if operation in _SESSION_BACKUP_ACTIONS
-                else (Operation.WORKSPACE_ACTION_PROPOSE, Operation.WORKSPACE_ACTION_STATUS)
+                else (
+                    Operation.WORKSPACE_ACTION_PROPOSE,
+                    Operation.WORKSPACE_ACTION_STATUS,
+                )
             )
             return write_review_action(
                 candidate, body, effect_deadline, *actions, b"prhnsua"
@@ -1778,7 +1800,9 @@ def _exchange(
             ):
                 if not fixed_word:
                     return False
-                raw = page.reply(base64.urlsafe_b64encode(word).rstrip(b"="), b"text/plain")
+                raw = page.reply(
+                    base64.urlsafe_b64encode(word).rstrip(b"="), b"text/plain"
+                )
             elif word is not None:
                 return False
             elif operation is Operation.DOCUMENT_PROOF:
@@ -1805,6 +1829,8 @@ def _exchange(
                 raw = manager_page.studio_style
             elif operation is Operation.MANAGER_LIVE_PANELS:
                 raw = manager_page.live_panels
+            elif operation is Operation.MANAGER_SLASH:
+                raw = manager_page.slash_panel
             elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
                 raw = manager_page.chat_transcript_style
             elif operation is Operation.CHAT_COMPOSER_STYLE:

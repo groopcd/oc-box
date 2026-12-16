@@ -459,12 +459,12 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 manager_settings=True,
                 live_attach_chat=True,
             )
-        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
             with self.subTest(mode="read_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
                         kind,
-                        hdr if kind in (1, 3, 5, 6, 8, 10) else body_sz,
+                        hdr if kind in (1, 3, 5, 6, 8, 10, 12) else body_sz,
                         read_only_chat=True,
                         manager_settings=True,
                         live_attach_chat=True,
@@ -480,33 +480,34 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             live_attach_chat=True,
         )
         check(3, hdr, send_only_chat=True, manager_settings=True, live_attach_chat=True)
-        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
             with self.subTest(mode="send_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
                         kind,
-                        hdr if kind in (5, 6, 8, 10) else body_sz,
+                        hdr if kind in (5, 6, 8, 10, 12) else body_sz,
                         send_only_chat=True,
                         manager_settings=True,
                         live_attach_chat=True,
                     )
 
-        # kinds 7, 9 require manager_settings; kinds 4,5,6,8,10,11 require live_attach_chat
+        # kinds 7, 9 require manager_settings; kinds 4,5,6,8,10,11,12,13,14 require live_attach_chat
         for kind in (7, 9):
             with self.assertRaises(ingress.IngressError):
                 check(kind, body_sz, manager_settings=False, live_attach_chat=True)
             check(kind, body_sz, manager_settings=True, live_attach_chat=False)
-        for kind in (4, 5, 6, 8, 10, 11):
-            sz = hdr if kind in (5, 6, 8, 10) else body_sz
+        for kind in (4, 5, 6, 8, 10, 11, 12, 13, 14):
+            sz = hdr if kind in (5, 6, 8, 10, 12) else body_sz
             with self.assertRaises(ingress.IngressError):
                 check(kind, sz, manager_settings=True, live_attach_chat=False)
             check(kind, sz, manager_settings=False, live_attach_chat=True)
 
-        # Only kind 11 may exceed _CHAT_TEXT_MAX
+        # Only kinds 11, 13, 14 may exceed _CHAT_TEXT_MAX
         for kind in (2, 4, 7, 9):
             with self.assertRaises(ingress.IngressError):
                 check(kind, large_size, manager_settings=True, live_attach_chat=True)
-        check(11, large_size, manager_settings=True, live_attach_chat=True)
+        for kind in (11, 13, 14):
+            check(kind, large_size, manager_settings=True, live_attach_chat=True)
 
     def test_possession_dispatch_chat_enforces_read_only_send_only_and_capability_flags(
         self,
@@ -523,6 +524,9 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             9: b'{"section":"preferences"}',
             10: b"",
             11: b'{"text":"hi","files":[]}',
+            12: b"",
+            13: b'{"action":"reload"}',
+            14: b'{"action":"close_tab","sessionID":"ses_other"}',
         }
 
         def dummy_relay(attempt, **_kw):
@@ -581,12 +585,12 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertEqual(replies, [])
                 relay.assert_not_called()
 
-        # 4. Attached full mode with auto_panels=False blocks kinds 4, 5, 6, 8, 10, 11
+        # 4. Attached full mode with auto_panels=False blocks kinds 4,5,6,8,10,11,12,13,14
         state, key = self._make_possession(
             read_only=False, send_only=False, auto_panels=False, manager_settings=True
         )
         with patch.object(possession.owners, "_is_attached", return_value=True):
-            for idx, kind in enumerate((4, 5, 6, 8, 10, 11), 1):
+            for idx, kind in enumerate((4, 5, 6, 8, 10, 11, 12, 13, 14), 1):
                 relay = Mock(side_effect=dummy_relay)
                 replies = self._dispatch(
                     state, _sign_chat(key, idx, kind, payloads[kind]), relay
@@ -640,7 +644,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             self.assertEqual(replies1, [{"status": "unconfirmed"}])
             self.assertTrue(state._chat_send_blocked)
 
-            # Follow-up kind=2 AND kind=11 are BOTH refused without touching relay!
+            # Follow-up kind=2, kind=11, mutating kind=13, and kind=14 create_and_send are ALL refused!
             never = Mock(side_effect=AssertionError("must stay latched"))
             self.assertEqual(
                 self._dispatch(state, _sign_chat(key, 2, 2, b"second"), never),
@@ -650,21 +654,40 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self._dispatch(state, _sign_chat(key, 3, 11, body11), never),
                 [{"status": "refused"}],
             )
+            r13 = self._dispatch(
+                state,
+                _sign_chat(
+                    key, 4, 13, b'{"action":"command","name":"review","text":""}'
+                ),
+                never,
+            )
+            self.assertEqual(r13[0]["status"], "refused")
+            r14 = self._dispatch(
+                state,
+                _sign_chat(key, 5, 14, b'{"action":"create_and_send","text":"hi"}'),
+                never,
+            )
+            self.assertEqual(r14[0]["status"], "refused")
             never.assert_not_called()
 
-        # (c) kind=11 returning {"status": "queued"} with failed HTTP reply write latches!
-        state2, key2 = self._make_possession()
-        with patch.object(possession.owners, "_is_attached", return_value=True):
-            self._dispatch(
-                state2,
-                _sign_chat(key2, 1, 11, body11),
-                lambda _a, **_kw: {"status": "queued"},
-                write_ok=False,
-            )
-            self.assertTrue(
-                state2._chat_send_blocked,
-                "lost HTTP reply after kind=11 dispatch must latch _chat_send_blocked",
-            )
+        # (c) kind=11, mutating kind=13, and kind=14 create_and_send latch on lost HTTP reply!
+        for k_loss, b_loss in (
+            (11, body11),
+            (13, b'{"action":"command","name":"review","text":""}'),
+            (14, b'{"action":"create_and_send","text":"hi"}'),
+        ):
+            state2, key2 = self._make_possession()
+            with patch.object(possession.owners, "_is_attached", return_value=True):
+                self._dispatch(
+                    state2,
+                    _sign_chat(key2, 1, k_loss, b_loss),
+                    lambda _a, **_kw: {"ok": True, "status": "queued"},
+                    write_ok=False,
+                )
+                self.assertTrue(
+                    state2._chat_send_blocked,
+                    f"lost HTTP reply after kind={k_loss} dispatch must latch _chat_send_blocked",
+                )
 
     def test_native_pair_run_chat_defense_in_depth_and_unconfirmed_after_dispatch(self):
         # Verify OriginalPairTransport._run_chat enforces capability flags AND

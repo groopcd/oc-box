@@ -2084,6 +2084,67 @@ class OriginalPairTransport:
                     result = self._owner.live_send_with_files(active_sid, payload)
                     if isinstance(result, dict) and result.get("status") == "refused":
                         send_dispatched = False
+                elif action_kind == 12 and live_panels_allowed:
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    result = self._owner.live_command_catalog(active_session=active_sid)
+                elif action_kind == 13 and live_panels_allowed:
+                    import json as _json
+
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    payload = _json.loads(action_text)
+                    mutating_cmd = isinstance(payload, dict) and payload.get(
+                        "action"
+                    ) in (
+                        "command",
+                        "compact",
+                        "skill",
+                        "shell",
+                    )
+                    checked()
+                    if mutating_cmd:
+                        send_dispatched = True
+                    result = self._owner.live_run_command(active_sid, payload)
+                    if isinstance(result, dict) and result.get("status") == "refused":
+                        send_dispatched = False
+                    if isinstance(result, dict):
+                        next_sid = result.get("switchSession")
+                        if isinstance(next_sid, str) and session_view.valid_session(
+                            next_sid
+                        ):
+                            self._active_chat_session = next_sid
+                            broker = getattr(self._state, "_terminal_broker", None)
+                            if broker is not None:
+                                if hasattr(broker, "set_session"):
+                                    broker.set_session(next_sid)
+                                else:
+                                    broker._session_id = next_sid
+                elif action_kind == 14 and live_panels_allowed:
+                    import json as _json
+
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    payload = _json.loads(action_text)
+                    mutating_tab = (
+                        isinstance(payload, dict)
+                        and payload.get("action") == "create_and_send"
+                    )
+                    checked()
+                    if mutating_tab:
+                        send_dispatched = True
+                    result = self._owner.live_session_tab_action(active_sid, payload)
+                    if isinstance(result, dict) and result.get("status") == "refused":
+                        send_dispatched = False
+                    if isinstance(result, dict):
+                        next_sid = result.get("switchSession")
+                        if isinstance(next_sid, str) and session_view.valid_session(
+                            next_sid
+                        ):
+                            self._active_chat_session = next_sid
+                            broker = getattr(self._state, "_terminal_broker", None)
+                            if broker is not None:
+                                if hasattr(broker, "set_session"):
+                                    broker.set_session(next_sid)
+                                else:
+                                    broker._session_id = next_sid
                 else:
                     result = None
                 checked()
@@ -2091,8 +2152,14 @@ class OriginalPairTransport:
                 result = (
                     {"status": "unconfirmed" if send_dispatched else "refused"}
                     if action_kind == 11
+                    else {
+                        "ok": False,
+                        "status": "unconfirmed" if send_dispatched else "refused",
+                        "message": "Live workspace action failed.",
+                    }
+                    if action_kind in (13, 14) and send_dispatched
                     else {"ok": False, "message": "Live workspace action failed."}
-                    if action_kind in (7, 9)
+                    if action_kind in (7, 9, 13, 14)
                     else None
                 )
             finally:
@@ -2127,13 +2194,20 @@ class OriginalPairTransport:
             )
             peer.open()
 
+            target_has_revert = False
+
             def get(path, limit=None):
+                nonlocal target_has_revert
                 options = {} if limit is None else {"limit": limit, "raw": True}
                 value = peer.query(path, **options)
                 if path == target_detail:
                     detail = conversation._data(
                         value if limit is None else conversation._json(value)
                     )
+                    if isinstance(detail.get("revert"), dict) and detail["revert"].get(
+                        "messageID"
+                    ):
+                        target_has_revert = True
                     if (
                         (not is_attached and detail.get("projectID") != proof.project)
                         or (not is_attached and "parentID" in detail)
@@ -2228,6 +2302,13 @@ class OriginalPairTransport:
                         and scope.owner.native_send_review is not turn.review
                     ):
                         native._refuse()
+                    if (
+                        live_panels_allowed
+                        and target_has_revert
+                        and hasattr(self._owner, "commit_staged_revert")
+                    ):
+                        self._owner.commit_staged_revert(target_session)
+                        checked()
                     reply = peer.query(route, body=body)
                 ack_id = studio_send._acknowledged(reply, target_session, attempt.text)
                 result = "queued"

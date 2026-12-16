@@ -1428,15 +1428,22 @@ MAX_STDIN = 38 * 1024 * 1024
 MAX_REPLY = 48 * 1024 * 1024
 
 
-def emit(ok, dispatched, status=0, data=None):
+def emit(ok, dispatched, status=0, data=None, *, full_data=False):
     out = {"ok": bool(ok), "dispatched": bool(dispatched), "status": int(status)}
     if isinstance(data, dict):
-        out["data"] = {
-            k: data.get(k)
-            for k in ("id", "sessionID", "type", "delivery")
-            if k in data
-        }
-    sys.stdout.write(json.dumps(out, separators=(",", ":")))
+        if full_data:
+            out["data"] = data
+        else:
+            out["data"] = {
+                k: data.get(k)
+                for k in ("id", "sessionID", "type", "delivery")
+                if k in data
+            }
+    encoded_out = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    if full_data and len(encoded_out.encode("utf-8")) > 256 * 1024:
+        out = {"ok": False, "dispatched": bool(dispatched), "status": int(status)}
+        encoded_out = json.dumps(out, separators=(",", ":"))
+    sys.stdout.write(encoded_out)
     sys.stdout.flush()
 
 
@@ -1509,9 +1516,13 @@ def main():
             return
         if conn.sock is not None:
             conn.sock.settimeout(left)
+        method = cfg.get("method", "POST")
+        if method not in ("POST", "PATCH"):
+            emit(False, False)
+            return
         dispatched = True
         conn.request(
-            "POST",
+            method,
             path,
             body=encoded,
             headers={
@@ -1540,12 +1551,21 @@ def main():
                 emit(False, dispatched, resp.status)
                 return
             chunks.append(chunk)
+        if resp.status == 204:
+            emit(True, dispatched, 204, None)
+            return
         if resp.status != 200:
             emit(False, dispatched, resp.status)
             return
         parsed_reply = json.loads(b"".join(chunks).decode("utf-8"))
         admitted = parsed_reply.get("data") if isinstance(parsed_reply, dict) else None
-        emit(isinstance(admitted, dict), dispatched, resp.status, admitted)
+        emit(
+            isinstance(admitted, dict),
+            dispatched,
+            resp.status,
+            admitted,
+            full_data=bool(cfg.get("return_data")),
+        )
     except Exception:
         emit(False, dispatched)
     finally:
@@ -1560,12 +1580,23 @@ main()
 """
 
 
-def api_post_stdin(box, data, connection, target, value, *, timeout=60):
-    """POST large JSON payloads over private stdin (never argv or container env)."""
+def api_post_stdin(
+    box,
+    data,
+    connection,
+    target,
+    value,
+    *,
+    timeout=60,
+    return_data=False,
+    method="POST",
+):
+    """POST/PATCH JSON payloads over private stdin (never argv or container env)."""
     url = connection.get("url") if isinstance(connection, dict) else None
     password = connection.get("password") if isinstance(connection, dict) else None
     if (
-        not isinstance(url, str)
+        method not in ("POST", "PATCH")
+        or not isinstance(url, str)
         or not isinstance(password, str)
         or not password
         or not isinstance(target, str)
@@ -1580,8 +1611,10 @@ def api_post_stdin(box, data, connection, target, value, *, timeout=60):
             "url": url,
             "password": password,
             "path": target,
+            "method": method,
             "body": value,
             "timeout": worker_timeout,
+            "return_data": bool(return_data),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -1603,7 +1636,8 @@ def api_post_stdin(box, data, connection, target, value, *, timeout=60):
         return {"ok": False, "dispatched": True, "status": 0}
     except OSError:
         return {"ok": False, "dispatched": False, "status": 0}
-    if result.returncode != 0 or not result.stdout or len(result.stdout) > MAX_CONTROL:
+    max_stdout = 262144 if return_data else MAX_CONTROL
+    if result.returncode != 0 or not result.stdout or len(result.stdout) > max_stdout:
         return {"ok": False, "dispatched": True, "status": 0}
     try:
         parsed = json.loads(result.stdout.decode("utf-8"))

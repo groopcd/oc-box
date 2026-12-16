@@ -227,6 +227,28 @@ function setupReporter(context) {
         context.data.on("plugin.updated", () => reporter.refresh()),
         context.data.on("config.updated", () => reporter.refresh()),
       ]
+      if (typeof rpc.events?.on === "function") {
+        try {
+          const stopTabActions = rpc.events.on("tabAction", (ev) => {
+            const data = ev && typeof ev === "object" && "data" in ev ? ev.data : ev
+            if (!data || data.generation !== generation || data.targetClient !== client) return
+            if (!sessionID(data.sessionID)) return
+            if (typeof context.ui?.tabs?.enabled !== "function" || !context.ui.tabs.enabled()) return
+            try {
+              if (data.action === "close" && typeof context.ui.tabs.close === "function") {
+                context.ui.tabs.close(data.sessionID)
+              } else if (data.action === "open" && typeof context.ui.tabs.open === "function") {
+                context.ui.tabs.open(data.sessionID)
+              }
+            } catch {
+              // Cooperative tab sync must never disturb the running TUI.
+            }
+          })
+          if (typeof stopTabActions === "function") stops.push(stopTabActions)
+        } catch {
+          // Older SDKs without RPC event subscription keep read-only reporting.
+        }
+      }
       createEffect(() => {
         // All reactive properties are read synchronously; never defer reading
         // the live route proxy into the asynchronous RPC request.

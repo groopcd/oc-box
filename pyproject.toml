@@ -62,6 +62,7 @@ oc_box = [
   "web_manager_settings_panel.mjs",
   "web_manager_bootstrap.mjs",
   "web_manager_live_panels.mjs",
+  "web_manager_slash.mjs",
   "web_manager_studio.css",
   "web_manager_frame_bootstrap.mjs",
   "web_manager_operation_panels.mjs",

@@ -576,7 +576,21 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   host authority. Prefer the fresh owner even when blurred; missing, expired, or
   ambiguous reports never justify focus guesses. Bound receipt freshness, retain
   sequence/release high-water history through expiry, and fail closed at
-  capacity without evicting replay protection.
+  capacity without evicting replay protection. The optional `tabAction` RPC
+  event (`open`/`close`) forwards only to the verified fresh `owner-tui` with
+  `tabsEnabled === true`, matching generation and exact client ID; native TUI
+  remains the sole writer of `tabs.json` and `close` never archives or deletes
+  a session.
+- **Live Web Studio chat extensions (`web_studio_commands.py` /
+  `web_manager_slash.mjs`)**: Served and dispatched only in live full mode
+  (`auto_panels=True`, neither `--read-only` nor `--send-only`) over signed
+  `/oc-box/studio/chat` opcodes `12`–`14`. User-authored prompt, slash-command,
+  shell, `/btw`, and session-title payloads cross private stdin
+  (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
+  the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
+  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  (`web` key in `ui-preferences.json`) remain strictly validated and separate
+  from `BOOLEAN_FIELDS`.
 - **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
   `web_attachments.js`**: One first-party tabstrip around one unmodified native
   iframe, never private native-store seeding, asset patches, or nested wrappers.

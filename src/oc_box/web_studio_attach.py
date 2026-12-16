@@ -62,6 +62,7 @@ if __package__:
         web_manager_workspace_actions as workspace_actions,
         web_manager_workspace_proposals as workspace_proposals,
         web_named_protocol,
+        web_studio_commands,
         web_studio_compat as compat,
         web_studio_guest_owner as guest,
         workspace_control,
@@ -100,6 +101,7 @@ else:
     import web_manager_workspace_actions as workspace_actions
     import web_manager_workspace_proposals as workspace_proposals
     import web_named_protocol
+    import web_studio_commands
     import web_studio_compat as compat
     import web_studio_guest_owner as guest
     import workspace_control
@@ -402,7 +404,7 @@ class AttachedStudioOwner:
         return [], "missing", None
 
     @staticmethod
-    def _rail_item(row, tab_set):
+    def _rail_item(row, tab_set, *, running_ids=(), assistant_map=None):
         ident = row.get("id")
         if not isinstance(ident, str) or not valid_session(ident):
             return None
@@ -415,11 +417,23 @@ class AttachedStudioOwner:
             clean = ident
         times = row.get("time") if isinstance(row.get("time"), dict) else {}
         archived = bool(times.get("archived"))
+        raw_updated = times.get("updated")
+        updated = (
+            raw_updated
+            if type(raw_updated) is int and 0 <= raw_updated <= 2**53 - 1
+            else 0
+        )
+        last_assistant = (
+            assistant_map.get(ident, "") if isinstance(assistant_map, dict) else ""
+        )
         return {
             "id": ident,
             "title": clean or ident,
             "archived": archived,
             "inTabs": ident in tab_set,
+            "updated": updated,
+            "running": ident in running_ids,
+            "lastAssistant": last_assistant,
         }
 
     def live_session_rail(self, active_session=None):
@@ -453,6 +467,23 @@ class AttachedStudioOwner:
         except Exception:
             rows = []
 
+        running_ids = set()
+        try:
+            active_payload = self.api_request("GET", "/api/session/active")
+            active_map = (
+                active_payload.get("data")
+                if isinstance(active_payload, dict)
+                and isinstance(active_payload.get("data"), dict)
+                else active_payload
+                if isinstance(active_payload, dict)
+                else {}
+            )
+            for sid in active_map:
+                if isinstance(sid, str) and valid_session(sid):
+                    running_ids.add(sid)
+        except Exception:
+            pass
+
         by_id = {row["id"]: row for row in rows}
         for sid in tab_ids:
             if sid not in by_id:
@@ -465,13 +496,101 @@ class AttachedStudioOwner:
                 except Exception:
                     pass
 
+        # Track per-session updated timestamps across polls; for up to 4 open/active
+        # non-running sessions whose updated timestamp just increased, check the newest
+        # message role so assistant replies trigger a blink without false blinks on /rename.
+        prev_updated = getattr(self, "_rail_updated_cache", None)
+        assistant_cache = getattr(self, "_rail_assistant_cache", None)
+        if not isinstance(assistant_cache, dict):
+            assistant_cache = {}
+        first_poll = not isinstance(prev_updated, dict)
+        if first_poll:
+            prev_updated = {}
+        current_updated = {}
+        for sid, row in by_id.items():
+            times = row.get("time") if isinstance(row.get("time"), dict) else {}
+            uval = times.get("updated")
+            if type(uval) is int and 0 <= uval <= 2**53 - 1:
+                current_updated[sid] = uval
+        if not first_poll:
+            candidates = []
+            for sid in list(tab_ids) + (
+                [active_session]
+                if isinstance(active_session, str)
+                and valid_session(active_session)
+                and active_session not in tab_set
+                else []
+            ):
+                cur_u = current_updated.get(sid, 0)
+                old_u = prev_updated.get(sid, 0)
+                if cur_u > old_u and sid not in running_ids and sid not in candidates:
+                    candidates.append(sid)
+            for sid in candidates[:4]:
+                try:
+                    mp = self.api_request(
+                        "GET",
+                        f"/api/session/{sid}/message?limit=1&order=desc&type=assistant",
+                    )
+                    mrows = (
+                        mp.get("data")
+                        if isinstance(mp, dict) and isinstance(mp.get("data"), list)
+                        else mp
+                        if isinstance(mp, list)
+                        else []
+                    )
+                    if mrows and isinstance(mrows[0], dict):
+                        top = mrows[0]
+                        if top.get("type") == "assistant" and isinstance(
+                            top.get("id"), str
+                        ):
+                            old_u = prev_updated.get(sid, 0)
+                            mtimes = (
+                                top.get("time")
+                                if isinstance(top.get("time"), dict)
+                                else None
+                            )
+                            if mtimes is not None:
+                                m_stamp = max(
+                                    mtimes.get("completed")
+                                    if type(mtimes.get("completed")) is int
+                                    else 0,
+                                    mtimes.get("created")
+                                    if type(mtimes.get("created")) is int
+                                    else 0,
+                                )
+                                if m_stamp > old_u:
+                                    assistant_cache[sid] = top["id"]
+                            else:
+                                assistant_cache[sid] = top["id"]
+                except Exception:
+                    pass
+        if len(assistant_cache) > 256:
+            assistant_cache = {
+                k: v for k, v in assistant_cache.items() if k in by_id or k in tab_set
+            }
+        self._rail_updated_cache = current_updated
+        self._rail_assistant_cache = assistant_cache
+
         tui_tabs = []
         for sid in tab_ids:
             row = by_id.get(sid)
             item = (
-                self._rail_item(row, tab_set)
+                self._rail_item(
+                    row,
+                    tab_set,
+                    running_ids=running_ids,
+                    assistant_map=assistant_cache,
+                )
                 if row is not None
-                else {"id": sid, "title": sid, "archived": False, "inTabs": True}
+                else {
+                    "id": sid,
+                    "title": sid,
+                    "archived": False,
+                    "inTabs": True,
+                    "updated": 0,
+                    "running": sid in running_ids,
+                    "lastAssistant": assistant_cache.get(sid, ""),
+                }
             )
             if item is not None:
                 tui_tabs.append(item)
@@ -479,7 +598,12 @@ class AttachedStudioOwner:
         history = []
         archived = []
         for row in rows:
-            item = self._rail_item(row, tab_set)
+            item = self._rail_item(
+                row,
+                tab_set,
+                running_ids=running_ids,
+                assistant_map=assistant_cache,
+            )
             if item is None:
                 continue
             if item["archived"]:
@@ -1221,8 +1345,36 @@ class AttachedStudioOwner:
                 "tasks": None,
             }
 
+        web_prefs = prefs.get("web") if isinstance(prefs.get("web"), dict) else {}
+        web_defaults = workspace_preferences.WEB_DEFAULTS
+        raw_interval = web_prefs.get(
+            "refresh_interval", web_defaults["refresh_interval"]
+        )
+        interval = (
+            raw_interval
+            if type(raw_interval) is int and 1 <= raw_interval <= 60
+            else web_defaults["refresh_interval"]
+        )
+        raw_theme = web_prefs.get("theme", web_defaults["theme"])
+        theme = (
+            raw_theme
+            if raw_theme in workspace_preferences.WEB_THEMES
+            else web_defaults["theme"]
+        )
+        dashboard = {
+            "auto_refresh": bool(
+                web_prefs.get("auto_refresh", web_defaults["auto_refresh"])
+            ),
+            "refresh_interval": interval,
+            "theme": theme,
+            "inline_timestamps": bool(
+                web_prefs.get("inline_timestamps", web_defaults["inline_timestamps"])
+            ),
+        }
+
         configured = status_report.configured_limits(self.data)
         return {
+            "dashboard": dashboard,
             "preferences": preferences,
             "logging": logging_data,
             "ceilings": ceilings,
@@ -1241,6 +1393,51 @@ class AttachedStudioOwner:
         section = payload.get("section")
         wid = self.data["id"]
         path = self.owner.path
+
+        if section == "dashboard":
+            data = payload.get("values")
+            if not isinstance(data, dict):
+                return {"ok": False, "message": "Invalid dashboard preference values."}
+            web_updates = {}
+            if "auto_refresh" in data and data["auto_refresh"] is not None:
+                if type(data["auto_refresh"]) is not bool:
+                    return {"ok": False, "message": "Invalid value for auto_refresh."}
+                web_updates["auto_refresh"] = data["auto_refresh"]
+            if "refresh_interval" in data and data["refresh_interval"] is not None:
+                val = data["refresh_interval"]
+                if type(val) is not int or not 1 <= val <= 60:
+                    return {
+                        "ok": False,
+                        "message": "Refresh interval must be an integer between 1 and 60.",
+                    }
+                web_updates["refresh_interval"] = val
+            if "theme" in data and data["theme"] is not None:
+                if data["theme"] not in workspace_preferences.WEB_THEMES:
+                    return {"ok": False, "message": "Invalid Studio theme choice."}
+                web_updates["theme"] = data["theme"]
+            if "inline_timestamps" in data and data["inline_timestamps"] is not None:
+                if type(data["inline_timestamps"]) is not bool:
+                    return {
+                        "ok": False,
+                        "message": "Invalid value for inline_timestamps.",
+                    }
+                web_updates["inline_timestamps"] = data["inline_timestamps"]
+            if not web_updates:
+                return {"ok": False, "message": "No dashboard preferences provided."}
+            try:
+                workspace_preferences.set_preferences(path, wid, web=web_updates)
+            except workspace_preferences.PreferenceError as exc:
+                return {"ok": False, "message": str(exc)}
+            except Exception:
+                return {
+                    "ok": False,
+                    "message": "Dashboard preferences could not be saved.",
+                }
+            return {
+                "ok": True,
+                "message": "Saved dashboard preferences.",
+                "settings": self.live_settings_read(),
+            }
 
         if section == "preferences":
             data = payload.get("values")
@@ -1439,10 +1636,28 @@ class AttachedStudioOwner:
             pass
         return None
 
+    def commit_staged_revert(self, session_id):
+        """Commit any staged OpenCode revert before delivering a new prompt/command."""
+        return web_studio_commands.commit_staged_revert(self, session_id)
+
+    def live_command_catalog(self, active_session=None):
+        """Collect bounded slash-command, skill, agent, and model metadata for Studio."""
+        return web_studio_commands.live_command_catalog(
+            self, active_session=active_session
+        )
+
+    def live_run_command(self, active_session, payload):
+        """Execute a server slash command or built-in Studio slash action."""
+        return web_studio_commands.live_run_command(self, active_session, payload)
+
+    def live_session_tab_action(self, active_session, payload):
+        """Handle Studio new-chat creation (lazy/explicit) and live TUI tab sync."""
+        return web_studio_commands.live_session_tab_action(
+            self, active_session, payload
+        )
+
     def live_send_with_files(self, session_id, payload):
         """Queue a live Studio prompt with validated image/PDF/text attachments."""
-        import base64 as _base64
-
         if not valid_session(session_id) or not isinstance(payload, dict):
             return {"status": "refused", "message": "Invalid send request."}
         raw_text = payload.get("text", "")
@@ -1454,80 +1669,16 @@ class AttachedStudioOwner:
                 (ord(ch) < 32 or 127 <= ord(ch) < 160) and ch not in "\t\n"
                 for ch in raw_text
             )
-            or not isinstance(raw_files, list)
-            or not 1 <= len(raw_files) <= 4
         ):
             return {
                 "status": "refused",
                 "message": "Attachment request is out of bounds.",
             }
-
-        allowed_exact = {
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp",
-            "application/pdf",
-            "application/json",
-            "application/xml",
-            "application/javascript",
-            "application/x-yaml",
-            "application/toml",
-        }
-        mime_token = re.compile(r"text/[a-z0-9.+-]{1,48}")
-        max_file_bytes = 20 * 1024 * 1024
-        max_total_bytes = 25 * 1024 * 1024
-        total_raw = 0
-        validated = []
-
-        for item in raw_files:
-            if not isinstance(item, dict):
-                return {"status": "refused", "message": "Malformed attachment entry."}
-            mime = str(item.get("mime") or "").strip().lower().split(";", 1)[0]
-            if mime not in allowed_exact and mime_token.fullmatch(mime) is None:
-                return {
-                    "status": "refused",
-                    "message": f"Unsupported file type: {mime or 'unknown'}.",
-                }
-            b64 = item.get("data")
-            if not isinstance(b64, str) or not b64 or len(b64) > 28_000_000:
-                return {
-                    "status": "refused",
-                    "message": "Attachment exceeds size limit.",
-                }
-            try:
-                raw = _base64.b64decode(b64, validate=True)
-            except (ValueError, UnicodeError):
-                return {
-                    "status": "refused",
-                    "message": "Attachment encoding is invalid.",
-                }
-            if not 0 < len(raw) <= max_file_bytes:
-                return {
-                    "status": "refused",
-                    "message": "Attachment exceeds 20 MiB limit.",
-                }
-            total_raw += len(raw)
-            if total_raw > max_total_bytes:
-                return {
-                    "status": "refused",
-                    "message": "Total attachment size exceeds 25 MiB limit.",
-                }
-            raw_name = str(item.get("name") or "attachment")
-            safe_name = (
-                raw_name.replace("\\", "/").rsplit("/", 1)[-1].strip() or "attachment"
-            )
-            safe_name = (
-                "".join(ch for ch in safe_name if 32 <= ord(ch) < 127)[:120].strip()
-                or "attachment"
-            )
-            validated.append(
-                {
-                    "uri": f"data:{mime};base64,{b64}",
-                    "name": safe_name,
-                    "source": {"type": "inline"},
-                }
-            )
+        validated, ferr = web_studio_commands.parse_inline_files(
+            raw_files, allow_empty=False
+        )
+        if ferr is not None:
+            return {"status": "refused", "message": ferr}
 
         # Verify target session exists and is not archived before posting.
         try:
@@ -1539,6 +1690,8 @@ class AttachedStudioOwner:
                 or (isinstance(sess.get("time"), dict) and "archived" in sess["time"])
             ):
                 return {"status": "refused", "message": "Session is unavailable."}
+            if isinstance(sess.get("revert"), dict) and sess["revert"].get("messageID"):
+                self.commit_staged_revert(session_id)
         except Exception:
             return {"status": "refused", "message": "Could not verify target session."}
 

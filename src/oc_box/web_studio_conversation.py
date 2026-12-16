@@ -470,6 +470,29 @@ def _project_live_message(raw, seen, hidden):
             ):
                 text_parts.append(part["text"])
         text = "\n\n".join(text_parts)
+    elif kind == "shell":
+        cmd = raw.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return None
+        status_str = raw.get("status") if isinstance(raw.get("status"), str) else ""
+        exit_code = raw.get("exit")
+        meta = (
+            f"exit {exit_code}"
+            if type(exit_code) is int
+            else status_str
+            if status_str
+            else "shell"
+        )
+        safe_cmd = cmd.strip().replace("`", "'").replace("\n", " ")
+        out = raw.get("output") if isinstance(raw.get("output"), str) else ""
+        fence = "````" if "```" in out else "```"
+        header = f"**Shell** (`{meta}`): `$ {safe_cmd}`"
+        text = (
+            f"{header}\n\n{fence}text\n{out.rstrip()}\n{fence}"
+            if out.strip()
+            else header
+        )
+        kind = "assistant"
     else:
         return None
     text, clipped = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
@@ -477,7 +500,15 @@ def _project_live_message(raw, seen, hidden):
         _refuse()
     if not text.strip() and not files_meta:
         return None
-    row = {"id": ident, "role": kind, "text": text, "truncated": clipped}
+    row = {
+        "id": ident,
+        "role": kind,
+        "text": text,
+        "truncated": clipped,
+        "created": times["created"],
+    }
+    if _timestamp(times.get("completed")):
+        row["completed"] = times["completed"]
     if files_meta:
         row["files"] = files_meta
     return row
@@ -654,6 +685,9 @@ def _conversation(
         "hasEarlier": has_earlier,
     }
     if live_attached:
+        revert_raw = after[-1].get("revert")
+        if isinstance(revert_raw, dict) and _message_id(revert_raw.get("messageID")):
+            result["revert"] = {"messageID": revert_raw["messageID"]}
         # Best-effort live activity signal strictly AFTER required snapshot checks
         # so an unavailable optional endpoint never aborts transcript reads.
         running = False

@@ -93,8 +93,29 @@ function makeGauge(document, pct, tone) {
   return wrap;
 }
 
-export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive, listenerOptions }) {
-  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy" };
+export function mountLiveStudioPanels({
+  document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange = null,
+}) {
+  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy", inlineTimestamps: true };
+
+  function applyDashboardPrefs(raw) {
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.auto_refresh === "boolean") livePrefs.autoRefresh = raw.auto_refresh;
+    if (typeof raw.refresh_interval === "number" && Number.isFinite(raw.refresh_interval)) {
+      livePrefs.intervalSec = Math.max(1, Math.min(60, Math.round(raw.refresh_interval)));
+    }
+    if (raw.theme === "navy" || raw.theme === "slate" || raw.theme === "contrast") {
+      livePrefs.theme = raw.theme;
+    }
+    if (typeof raw.inline_timestamps === "boolean") {
+      livePrefs.inlineTimestamps = raw.inline_timestamps;
+    }
+    if (document.documentElement?.dataset) {
+      document.documentElement.dataset.studioTheme = livePrefs.theme;
+    }
+    onDashboardPrefsChange?.({ ...livePrefs });
+    updateLiveBar();
+  }
 
   // 1. Live Auto-Updating TUI-Grade Status Dashboard (#studio-live-status)
   const liveStatusMount = document.createElement("section");
@@ -704,6 +725,9 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
   let settingsLoaded = false;
 
   function renderLiveSettings(data) {
+    if (data.dashboard && typeof data.dashboard === "object") {
+      applyDashboardPrefs(data.dashboard);
+    }
     const prefs = data.preferences || {};
     const logData = data.logging || {};
     const ceil = data.ceilings || {};
@@ -731,8 +755,8 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       return [lbl, inp];
     };
 
-    // Card 1: Dashboard & Monitoring
-    const dashCard = makeCard("Dashboard & monitoring (this browser)");
+    // Card 1: Dashboard & Chat (persisted in workspace ui-preferences.json)
+    const dashCard = makeCard("Dashboard & chat (saved per workspace)");
     const [autoRefLbl, autoRefInp] = makeCheck("Auto-refresh Status cards", livePrefs.autoRefresh);
     const intLbl = document.createElement("label");
     intLbl.className = "workspace-manager-field";
@@ -750,23 +774,34 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
     themeSel.value = livePrefs.theme;
     themeLbl.append(themeSp, themeSel);
+    const [tsLbl, tsInp] = makeCheck("Show inline timestamps when OpenCode talks", livePrefs.inlineTimestamps);
+    tsInp.id = "studio-pref-web-inline-timestamps";
     const dashNotice = document.createElement("p");
     dashNotice.className = "studio-settings-note";
     dashNotice.setAttribute("role", "status");
-    const applyDash = () => {
-      livePrefs.autoRefresh = autoRefInp.checked;
+    const applyDash = async () => {
       const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
-      livePrefs.intervalSec = sec;
       intInp.value = String(sec);
-      livePrefs.theme = themeSel.value;
-      document.documentElement.dataset.studioTheme = livePrefs.theme;
-      updateLiveBar();
-      dashNotice.textContent = "Dashboard preferences updated.";
+      const values = {
+        auto_refresh: autoRefInp.checked,
+        refresh_interval: sec,
+        theme: themeSel.value,
+        inline_timestamps: tsInp.checked,
+      };
+      applyDashboardPrefs(values);
+      dashNotice.textContent = "Saving…";
+      try {
+        const res = await runLive(9, JSON.stringify({ section: "dashboard", values }), { priority: true });
+        dashNotice.textContent = res?.ok ? "Saved dashboard preferences." : (res?.message || "Save failed.");
+      } catch {
+        dashNotice.textContent = "Applied for this session; save failed.";
+      }
     };
-    autoRefInp.addEventListener("change", applyDash);
-    intInp.addEventListener("change", applyDash);
-    themeSel.addEventListener("change", applyDash);
-    dashCard.append(autoRefLbl, intLbl, themeLbl, dashNotice);
+    autoRefInp.addEventListener("change", () => { void applyDash(); });
+    intInp.addEventListener("change", () => { void applyDash(); });
+    themeSel.addEventListener("change", () => { void applyDash(); });
+    tsInp.addEventListener("change", () => { void applyDash(); });
+    dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, dashNotice);
 
     // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
     const prefCard = makeCard("Workspace preferences (future client launches)");
@@ -928,10 +963,23 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
   }
 
+  async function hydrateDashboardPrefs() {
+    try {
+      const data = await runLive(8, "", { wait: true });
+      if (data && alive() && data.dashboard) {
+        applyDashboardPrefs(data.dashboard);
+        if (!settingsLoaded) {
+          settingsLoaded = true;
+          renderLiveSettings(data);
+        }
+      }
+    } catch { /* retain default dashboard prefs */ }
+  }
+
   mainEl.insertBefore(liveStatusMount, status);
   mainEl.insertBefore(liveSettingsMount, status);
 
-  return kind => {
+  const handlePanel = kind => {
     const isStatus = kind === "status";
     const isSettings = kind === "settings";
     statusVisible = isStatus;
@@ -949,6 +997,8 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
     return isStatus || isSettings;
   };
+  handlePanel.hydrateDashboardPrefs = hydrateDashboardPrefs;
+  return handlePanel;
 }
 
 function fmtTokens(n) {
@@ -2047,12 +2097,11 @@ function _checkedActivity(raw) {
 function _checkedLiveProjection(value, expectedID) {
   if (!value || typeof value !== "object") throw new TypeError();
   const hasActivity = Object.hasOwn(value, "activity");
-  const checked = _liveFields(
-    value,
-    hasActivity
-      ? ["sessionID", "title", "hasEarlier", "messages", "activity"]
-      : ["sessionID", "title", "hasEarlier", "messages"],
-  );
+  const hasRevert = Object.hasOwn(value, "revert");
+  const topFields = ["sessionID", "title", "hasEarlier", "messages"];
+  if (hasActivity) topFields.push("activity");
+  if (hasRevert) topFields.push("revert");
+  const checked = _liveFields(value, topFields);
   const { sessionID, title, hasEarlier, messages } = checked;
   if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
       !Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype) {
@@ -2068,12 +2117,21 @@ function _checkedLiveProjection(value, expectedID) {
     const rawRow = _liveDataValue(messages, String(i));
     if (!rawRow || typeof rawRow !== "object") throw new TypeError();
     const hasFiles = Object.hasOwn(rawRow, "files");
-    const row = _liveFields(
-      rawRow,
-      hasFiles ? ["id", "role", "text", "truncated", "files"] : ["id", "role", "text", "truncated"],
-    );
+    const hasCreated = Object.hasOwn(rawRow, "created");
+    const hasCompleted = Object.hasOwn(rawRow, "completed");
+    const rowFields = ["id", "role", "text", "truncated"];
+    if (hasFiles) rowFields.push("files");
+    if (hasCreated) rowFields.push("created");
+    if (hasCompleted) rowFields.push("completed");
+    const row = _liveFields(rawRow, rowFields);
     if (typeof row.id !== "string" || !_LIVE_MSG_RE.test(row.id) || seen.has(row.id) ||
         (row.role !== "user" && row.role !== "assistant") || typeof row.truncated !== "boolean") {
+      throw new TypeError();
+    }
+    if (hasCreated && (!Number.isSafeInteger(row.created) || row.created < 0)) {
+      throw new TypeError();
+    }
+    if (hasCompleted && (!Number.isSafeInteger(row.completed) || row.completed < 0)) {
       throw new TypeError();
     }
     let cleanFiles = null;
@@ -2094,6 +2152,15 @@ function _checkedLiveProjection(value, expectedID) {
     checked.messages.push(row);
   }
   checked.activity = hasActivity ? _checkedActivity(checked.activity) : null;
+  if (hasRevert) {
+    const rev = _liveFields(checked.revert, ["messageID"]);
+    if (typeof rev.messageID !== "string" || !_LIVE_MSG_RE.test(rev.messageID)) {
+      throw new TypeError();
+    }
+    checked.revert = rev;
+  } else {
+    checked.revert = null;
+  }
   if (_LIVE_ENCODER.encode(JSON.stringify(checked)).byteLength > _LIVE_MAX_OUTPUT) throw new TypeError();
   return checked;
 }
@@ -2105,6 +2172,21 @@ function _liveEl(document, tag, className = "", copy = "") {
   return node;
 }
 
+function _formatInlineTime(ms) {
+  if (!Number.isSafeInteger(ms) || ms < 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = v => String(v).padStart(2, "0");
+  const now = new Date();
+  const hms = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  const ymd = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const full = `${ymd} ${hms}`;
+  const sameDay = date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return { label: sameDay ? hms : full, full, iso: date.toISOString() };
+}
+
 function _liveMessage(document, row) {
   const name = row.role === "user" ? "You" : "OpenCode";
   const entry = _liveEl(document, "article", row.role === "user" ? "message you" : "message");
@@ -2112,6 +2194,15 @@ function _liveMessage(document, row) {
   const badge = _liveEl(document, "span", "avatar", name[0]);
   badge.setAttribute("aria-hidden", "true");
   by.append(badge, _liveEl(document, "strong", "", name));
+  if (row.role === "assistant" && Number.isSafeInteger(row.created)) {
+    const fmt = _formatInlineTime(row.created);
+    if (fmt) {
+      const timeEl = _liveEl(document, "time", "studio-msg-time", fmt.label);
+      timeEl.setAttribute("datetime", fmt.iso);
+      timeEl.title = fmt.full;
+      by.append(timeEl);
+    }
+  }
   entry.append(by);
   if (row.role === "assistant") {
     entry.append(renderMarkdown(document, row.text));
@@ -2159,6 +2250,15 @@ function _liveTranscriptSection(document, projection) {
     body.append(_liveEl(document, "p", "transcript-notice transcript-earlier",
       "Earlier messages in this session are not shown in this recent window."));
   }
+  const revertId = projection.revert?.messageID || null;
+  if (revertId) {
+    body.append(_liveEl(
+      document,
+      "p",
+      "transcript-notice studio-revert-banner",
+      "Reverted turn staged — run /redo to restore, or send a new message to commit.",
+    ));
+  }
   if (projection.messages.length === 0) {
     body.append(_liveEl(document, "p", "transcript-notice",
       "No text messages yet in this session."));
@@ -2167,7 +2267,13 @@ function _liveTranscriptSection(document, projection) {
   const list = _liveEl(document, "ol", "transcript");
   list.setAttribute("role", "list");
   list.setAttribute("aria-label", "Conversation messages");
-  for (const row of projection.messages) list.append(_liveMessage(document, row));
+  let afterRevert = false;
+  for (const row of projection.messages) {
+    if (revertId && row.id === revertId) afterRevert = true;
+    const item = _liveMessage(document, row);
+    if (afterRevert) item.firstChild?.classList?.add("is-reverted");
+    list.append(item);
+  }
   body.append(list);
   return section;
 }
@@ -2179,6 +2285,7 @@ export function createLiveTranscriptView(mount, readSelection) {
   }
   _LIVE_MOUNTED.add(mount);
   const document = mount.ownerDocument;
+  if (mount.dataset) mount.dataset.inlineTimestamps = "true";
   let pending = null;
   let shown = null;
   let lastActivityKey = "";
@@ -2302,7 +2409,44 @@ export function createLiveTranscriptView(mount, readSelection) {
     return checked !== null;
   }
 
-  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity });
+  function showDraft({ model = null, agent = "" } = {}) {
+    clear();
+    const section = _liveEl(document, "section", "studio-draft-section");
+    section.setAttribute("aria-labelledby", _LIVE_TITLE_ID);
+    const header = _liveEl(document, "header", "chat-head");
+    const heading = _liveEl(document, "div");
+    const title = _liveEl(document, "h2", "", "New chat");
+    title.id = _LIVE_TITLE_ID;
+    heading.append(_liveEl(document, "p", "eyebrow", "OpenCode / Draft session"), title);
+    header.append(heading);
+    const body = _liveEl(document, "div", "chat-body studio-draft-empty");
+    body.append(
+      _liveEl(document, "p", "studio-draft-lead", "Start a fresh conversation in this workspace."),
+      _liveEl(
+        document,
+        "p",
+        "transcript-notice",
+        "Send a message, attach files, or type / for slash commands. The session is created on your first message.",
+      ),
+    );
+    if (agent || model) {
+      const meta = _liveEl(document, "div", "studio-draft-meta");
+      if (agent) meta.append(_liveEl(document, "span", "studio-sb-badge", `Agent: ${agent}`));
+      if (model?.providerID && model?.id) {
+        const suffix = model.variant ? `#${model.variant}` : "";
+        meta.append(_liveEl(document, "span", "studio-sb-badge", `Model: ${model.providerID}/${model.id}${suffix}`));
+      }
+      body.append(meta);
+    }
+    section.append(header, body);
+    mount.replaceChildren(section);
+  }
+
+  function setInlineTimestamps(enabled) {
+    if (mount.dataset) mount.dataset.inlineTimestamps = enabled ? "true" : "false";
+  }
+
+  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity, showDraft, setInlineTimestamps });
 }
 
 export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
@@ -2361,6 +2505,8 @@ export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBy
 // =========================================================================
 // Live Studio Composer — Enter to send, Shift+Enter newline, Attach/Drop/Paste
 // =========================================================================
+
+export const NEW_CHAT_DRAFT_ID = "__new__";
 
 const _COMP_MOUNT_ID = "workspace-studio-composer";
 const _COMP_MOUNTED = new WeakSet();
@@ -2428,7 +2574,7 @@ function _readFileBase64(file, onProgress = null) {
   });
 }
 
-export function createLiveComposerView(mount, readSelection, send) {
+export function createLiveComposerView(mount, readSelection, send, options = {}) {
   if (mount?.localName !== "div" || mount.id !== _COMP_MOUNT_ID ||
       mount.hasChildNodes() || _COMP_MOUNTED.has(mount) || mount.closest("form") ||
       typeof readSelection !== "function" || typeof send !== "function") {
@@ -2522,7 +2668,8 @@ export function createLiveComposerView(mount, readSelection, send) {
     if (!mount.isConnected || mount.ownerDocument !== document || mount.closest("form")) return null;
     try {
       const { sessionID, generation } = readSelection() ?? {};
-      if (typeof sessionID === "string" && _LIVE_SESSION_RE.test(sessionID) &&
+      if (typeof sessionID === "string" &&
+          (_LIVE_SESSION_RE.test(sessionID) || sessionID === NEW_CHAT_DRAFT_ID) &&
           Number.isSafeInteger(generation) && generation >= 0) return { sessionID, generation };
     } catch { /* ignore */ }
     return null;
@@ -2681,13 +2828,15 @@ export function createLiveComposerView(mount, readSelection, send) {
     if (visible !== null && !stillCurrent(visible)) return;
     if (visible === owner) {
       const code = typeof result === "string" ? result : result?.status;
-      if (code === "queued") {
+      if (code === "queued" || code === "handled") {
         if (owner.revision === revision && editor.value === text) {
           editor.value = owner.text = "";
           owner.files = [];
           owner.valid = false;
+          options.onInput?.("", editor);
         }
-        owner.notice = "";
+        owner.notice = code === "handled" && typeof result === "object" && typeof result?.message === "string"
+          ? result.message : "";
       } else if (code === "refused") {
         owner.notice = (typeof result === "object" && result?.message)
           || "Not sent. Native OpenCode was not asked to queue this message.";
@@ -2725,6 +2874,7 @@ export function createLiveComposerView(mount, readSelection, send) {
       }
       revalidate(draft);
       render();
+      options.onInput?.(draft.text, editor);
     });
     editor.addEventListener("compositionstart", ev => {
       if (!ev.isTrusted || draft === null) return;
@@ -2737,8 +2887,9 @@ export function createLiveComposerView(mount, readSelection, send) {
       render();
     });
     editor.addEventListener("keydown", ev => {
-      if (!ev.isTrusted || ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey ||
-          ev.isComposing || composing) return;
+      if (!ev.isTrusted || ev.isComposing || composing) return;
+      if (options.onKeyDown?.(ev, editor) === true) return;
+      if (ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey) return;
       ev.preventDefault();
       void triggerSend();
     });
@@ -2762,6 +2913,7 @@ export function createLiveComposerView(mount, readSelection, send) {
     compose.replaceChildren(tray, uploadBar, editor, foot);
     setUploadProgress(null);
     render();
+    options.onInput?.("", editor);
   }
 
   attachBtn.addEventListener("click", ev => {
@@ -2814,9 +2966,40 @@ export function createLiveComposerView(mount, readSelection, send) {
     }
   }
 
+  function focus() {
+    if (editor && !editor.disabled) editor.focus();
+  }
+
+  function setText(nextText, { focusEditor = true } = {}) {
+    if (!draft || !editor || pending !== null) return;
+    const str = String(nextText ?? "");
+    if (str.length > _COMP_MAX_TEXT) return;
+    editor.value = draft.text = str;
+    draft.revision = {};
+    draft.notice = "";
+    revalidate(draft);
+    render();
+    options.onInput?.(draft.text, editor);
+    if (focusEditor) {
+      editor.focus();
+      try { editor.setSelectionRange(str.length, str.length); } catch { /* ignore */ }
+    }
+  }
+
+  function setNotice(msg) {
+    if (!draft) return;
+    draft.notice = String(msg ?? "");
+    render();
+  }
+
+  function getText() { return draft?.text ?? ""; }
+  function getFiles() { return draft ? draft.files.map(({ name, mime, data }) => ({ name, mime, data })) : []; }
+
   clear();
   mount.append(compose, note, status);
-  return Object.freeze({ refresh, clear });
+  return Object.freeze({
+    refresh, clear, focus, setText, setNotice, getText, getFiles, triggerSend, composeEl: compose,
+  });
 }
 
 const _STUDIO_LAYOUT_NOTES = Object.freeze({
@@ -2828,6 +3011,7 @@ const _STUDIO_LAYOUT_NOTES = Object.freeze({
 export function mountLiveStudioShell({
   document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
   alive, runLive, listenerOptions, getSessionId, switchSession,
+  openNewChatDraft = null, onDashboardPrefsChange = null,
 }) {
   const svgNS = "http://www.w3.org/2000/svg";
   const icon = pathD => {
@@ -2930,10 +3114,25 @@ export function mountLiveStudioShell({
   railHead.className = "studio-rail-head";
   const railHeading = document.createElement("h2");
   railHeading.textContent = "Sessions";
+  const railHeadActions = document.createElement("div");
+  railHeadActions.className = "studio-rail-head-actions";
   const railLive = document.createElement("span");
   railLive.className = "studio-sidebar-state is-running";
   railLive.textContent = "● Live";
-  railHead.append(railHeading, railLive);
+  const newChatBtn = document.createElement("button");
+  newChatBtn.type = "button";
+  newChatBtn.id = "studio-rail-new-chat";
+  newChatBtn.className = "studio-rail-new-btn";
+  newChatBtn.textContent = "+";
+  newChatBtn.title = "New chat (/new)";
+  newChatBtn.setAttribute("aria-label", "New chat");
+  newChatBtn.addEventListener("click", ev => {
+    if (!ev.isTrusted || !alive()) return;
+    if (mainEl.dataset.layout === "manager") applyLayout("studio");
+    openNewChatDraft?.();
+  });
+  railHeadActions.append(railLive, newChatBtn);
+  railHead.append(railHeading, railHeadActions);
 
   const search = document.createElement("input");
   search.type = "search";
@@ -2944,6 +3143,68 @@ export function mountLiveStudioShell({
 
   let historyOpen = null;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
+  // Studio open-tabs overlay (Option 2B): synced with live TUI tabs via ui-state
+  // RPC when available, with immediate local open/close state in Web Studio.
+  const studioAddedTabs = new Map(); // id -> cached item metadata
+  const studioClosedTabs = new Set();
+  let lastTuiTabSet = new Set();
+  let lastNonDraftSession = null;
+
+  // Session activity / blink state (Item 5): blinks both active and background
+  // sessions when OpenCode talks, plus keeps a subtle unread dot on unselected
+  // sessions until opened.
+  let railInitialized = false;
+  const prevRunning = new Map();
+  const prevAssistant = new Map();
+  const blinkingUntil = new Map();
+  const unreadSessions = new Set();
+  let blinkClearTimer = null;
+
+  function scheduleBlinkClear() {
+    if (blinkClearTimer !== null) {
+      clearTimeout(blinkClearTimer);
+      blinkClearTimer = null;
+    }
+    const now = Date.now();
+    let soonest = Infinity;
+    for (const [sid, until] of blinkingUntil.entries()) {
+      if (until <= now) blinkingUntil.delete(sid);
+      else if (until < soonest) soonest = until;
+    }
+    if (!Number.isFinite(soonest)) return;
+    blinkClearTimer = setTimeout(() => {
+      blinkClearTimer = null;
+      const t = Date.now();
+      for (const [sid, until] of blinkingUntil.entries()) {
+        if (until <= t) blinkingUntil.delete(sid);
+      }
+      applyRowActivityClasses();
+      scheduleBlinkClear();
+    }, Math.max(120, soonest - now + 40));
+  }
+
+  function applyRowActivityClasses() {
+    const now = Date.now();
+    const activeId = getSessionId();
+    for (const btn of list.querySelectorAll("button.studio-rail-item")) {
+      const sid = btn.dataset.sessionId;
+      if (!sid || sid === NEW_CHAT_DRAFT_ID) continue;
+      const isRunning = prevRunning.get(sid) === true;
+      const isBlink = (blinkingUntil.get(sid) ?? 0) > now;
+      const isUnread = sid !== activeId && unreadSessions.has(sid);
+      btn.classList.toggle("is-talking", isRunning);
+      btn.classList.toggle("is-blink", isBlink);
+      btn.classList.toggle("is-unread", isUnread);
+    }
+  }
+
+  function notifyAssistantTalked(sid) {
+    if (!sid || sid === NEW_CHAT_DRAFT_ID) return;
+    blinkingUntil.set(sid, Date.now() + 3800);
+    if (sid !== getSessionId()) unreadSessions.add(sid);
+    applyRowActivityClasses();
+    scheduleBlinkClear();
+  }
 
   const list = document.createElement("div");
   list.className = "studio-rail-list";
@@ -3045,53 +3306,178 @@ export function mountLiveStudioShell({
   convTitle.setAttribute("dir", "auto");
   convTitle.textContent = "";
 
-  function makeRailRow(item, subtitle) {
+  function computeOpenTabs() {
+    const byId = new Map();
+    for (const it of railData.history) byId.set(it.id, it);
+    for (const it of railData.tuiTabs) byId.set(it.id, it);
+    const ordered = [];
+    const seen = new Set();
+    for (const it of railData.tuiTabs) {
+      if (studioClosedTabs.has(it.id) || seen.has(it.id)) continue;
+      seen.add(it.id);
+      ordered.push(it);
+    }
+    for (const [sid, cached] of studioAddedTabs.entries()) {
+      if (studioClosedTabs.has(sid) || seen.has(sid)) continue;
+      const fresh = byId.get(sid);
+      if (fresh?.archived) {
+        studioAddedTabs.delete(sid);
+        continue;
+      }
+      seen.add(sid);
+      ordered.push(fresh || cached);
+    }
+    // If no TUI tabs are reported yet and we haven't closed the active real session,
+    // keep the active real session visible in the open tabs section so it has an × button.
+    const activeId = getSessionId();
+    if (activeId && activeId !== NEW_CHAT_DRAFT_ID && !seen.has(activeId) && !studioClosedTabs.has(activeId)) {
+      const cur = byId.get(activeId);
+      if (cur && !cur.archived) {
+        seen.add(activeId);
+        ordered.unshift(cur);
+      }
+    }
+    return ordered;
+  }
+
+  function closeTab(sid) {
+    if (!alive()) return;
+    if (sid === NEW_CHAT_DRAFT_ID) {
+      const openTabs = computeOpenTabs();
+      const target = (lastNonDraftSession && openTabs.find(t => t.id === lastNonDraftSession))
+        || openTabs[0]
+        || railData.history[0];
+      if (target) {
+        if (!openTabs.some(t => t.id === target.id)) {
+          markSessionOpened(target.id, target);
+          void runLive(14, JSON.stringify({ action: "open_tab", sessionID: target.id }), { wait: false }).catch(() => {});
+        }
+        void switchSession(target.id, target.title);
+      }
+      return;
+    }
+    const before = computeOpenTabs();
+    const closedIdx = before.findIndex(t => t.id === sid);
+    studioAddedTabs.delete(sid);
+    studioClosedTabs.add(sid);
+    unreadSessions.delete(sid);
+    const remaining = computeOpenTabs();
+    if (sid === getSessionId()) {
+      const next = remaining[closedIdx] ?? remaining[closedIdx - 1] ?? remaining[0] ?? null;
+      if (next) {
+        void switchSession(next.id, next.title);
+      } else if (openNewChatDraft) {
+        openNewChatDraft();
+      }
+    }
+    renderRail();
+    void runLive(14, JSON.stringify({ action: "close_tab", sessionID: sid }), { priority: true }).catch(() => {});
+  }
+
+  function makeRailRow(item, subtitle, { closable = false, fromHistory = false, isDraft = false } = {}) {
+    const row = document.createElement("div");
+    row.className = "studio-rail-row";
+    if (closable) row.classList.add("is-closable");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "studio-rail-item";
     btn.dataset.sessionId = item.id;
-    btn.title = item.id;
-    btn.setAttribute("aria-current", String(item.id === getSessionId()));
+    btn.title = isDraft ? "Unsaved new chat draft" : item.id;
+    const isCur = item.id === getSessionId();
+    btn.setAttribute("aria-current", String(isCur));
+    if (!isDraft) {
+      const now = Date.now();
+      if (item.running || prevRunning.get(item.id) === true) btn.classList.add("is-talking");
+      if ((blinkingUntil.get(item.id) ?? 0) > now) btn.classList.add("is-blink");
+      if (!isCur && unreadSessions.has(item.id)) btn.classList.add("is-unread");
+    }
+    const top = document.createElement("span");
+    top.className = "studio-rail-item-top";
     const titleSpan = document.createElement("span");
     titleSpan.className = "studio-rail-title";
     titleSpan.setAttribute("dir", "auto");
     titleSpan.textContent = item.title;
+    const dot = document.createElement("span");
+    dot.className = "studio-rail-indicator";
+    dot.setAttribute("aria-hidden", "true");
+    top.append(titleSpan, dot);
     const meta = document.createElement("small");
-    meta.textContent = subtitle;
-    btn.append(titleSpan, meta);
+    meta.textContent = (!isDraft && (item.running || prevRunning.get(item.id) === true))
+      ? "OpenCode talking…"
+      : subtitle;
+    btn.append(top, meta);
     btn.addEventListener("click", ev => {
       if (!ev.isTrusted || !alive()) return;
       if (mainEl.dataset.layout === "manager") applyLayout("studio");
+      if (isDraft) {
+        openNewChatDraft?.();
+        return;
+      }
+      unreadSessions.delete(item.id);
+      if (fromHistory) {
+        studioClosedTabs.delete(item.id);
+        studioAddedTabs.set(item.id, item);
+        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { wait: false }).catch(() => {});
+      }
       void switchSession(item.id, item.title);
     });
-    return btn;
+    row.append(btn);
+    if (closable) {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "studio-rail-close";
+      closeBtn.textContent = "×";
+      closeBtn.title = isDraft ? "Close new chat draft" : "Close chat tab (keeps history)";
+      closeBtn.setAttribute("aria-label", isDraft ? "Close new chat draft" : `Close chat ${item.title}`);
+      closeBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !alive()) return;
+        ev.stopPropagation();
+        closeTab(item.id);
+      });
+      row.append(closeBtn);
+    }
+    return row;
   }
 
   function renderRail() {
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
     const activeId = getSessionId();
-    const tabSet = new Set(railData.tuiTabs.map(it => it.id));
-    const shownTabs = railData.tuiTabs.filter(match);
-    const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
+    const isDraft = activeId === NEW_CHAT_DRAFT_ID;
+    const openTabs = computeOpenTabs();
+    const openSet = new Set(openTabs.map(it => it.id));
+    const shownTabs = openTabs.filter(match);
+    const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
 
     const nodes = [];
-    if (shownTabs.length > 0) {
+    if (isDraft || shownTabs.length > 0) {
       const h = document.createElement("p");
       h.className = "studio-rail-section";
-      h.textContent = "OPEN TUI TABS";
-      nodes.push(h, ...shownTabs.map(it => makeRailRow(it, "Open TUI tab")));
+      h.textContent = railData.tuiStatus === "valid" ? "OPEN TUI TABS" : "OPEN TABS";
+      nodes.push(h);
+      if (isDraft) {
+        nodes.push(makeRailRow(
+          { id: NEW_CHAT_DRAFT_ID, title: "New chat" },
+          "Draft · not yet sent",
+          { closable: openTabs.length > 0 || railData.history.length > 0, isDraft: true },
+        ));
+      }
+      nodes.push(...shownTabs.map(it => makeRailRow(
+        it,
+        it.inTabs ? "Open TUI tab" : "Open chat tab",
+        { closable: true },
+      )));
     }
 
     if (shownHist.length > 0) {
       const activeInHist = shownHist.some(it => it.id === activeId);
       const det = document.createElement("details");
       det.className = "studio-rail-history";
-      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
-      det.open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
+      const shouldOpen = Boolean(query) || openTabs.length === 0 || activeInHist || historyOpen === true;
+      det.open = historyOpen === false && !query && openTabs.length > 0 ? false : shouldOpen;
       det.addEventListener("toggle", () => {
-        if (!query && railData.tuiTabs.length > 0) historyOpen = det.open;
+        if (!query && openTabs.length > 0) historyOpen = det.open;
       });
       const sum = document.createElement("summary");
       sum.className = "studio-rail-history-summary";
@@ -3103,33 +3489,65 @@ export function mountLiveStudioShell({
       sum.append(label, badge);
       const body = document.createElement("div");
       body.className = "studio-rail-history-list";
-      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history")));
+      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history", { fromHistory: true })));
       det.append(sum, body);
       nodes.push(det);
     }
 
-    if (railData.tuiTabs.length > 0) {
+    if (openTabs.length > 0) {
       footer.textContent = nonTabHist.length > 0
-        ? `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s) · ${shownHist.length} history.`
-        : `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s).`;
+        ? `${shownTabs.length} of ${openTabs.length} open tab(s) · ${shownHist.length} history.`
+        : `${shownTabs.length} of ${openTabs.length} open tab(s).`;
     } else {
       footer.textContent = `${shownHist.length} recent session(s).`;
     }
     list.replaceChildren(...nodes);
-    const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
-    if (cur) convTitle.textContent = cur.title;
+    if (isDraft) {
+      convTitle.textContent = "New chat";
+    } else {
+      const cur = [...openTabs, ...railData.history].find(x => x.id === activeId);
+      if (cur) convTitle.textContent = cur.title;
+    }
   }
 
   search.addEventListener("input", () => renderRail());
   const syncRailActive = (activeId, nextTitle = "") => {
-    for (const btn of list.querySelectorAll("button.studio-rail-item")) {
-      btn.setAttribute("aria-current", String(btn.dataset.sessionId === activeId));
+    if (activeId && activeId !== NEW_CHAT_DRAFT_ID) {
+      lastNonDraftSession = activeId;
+      unreadSessions.delete(activeId);
     }
+    renderRail();
     if (nextTitle) convTitle.textContent = nextTitle;
+    else if (activeId === NEW_CHAT_DRAFT_ID) convTitle.textContent = "New chat";
     else {
-      const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
+      const cur = [...railData.tuiTabs, ...railData.history, ...studioAddedTabs.values()].find(x => x.id === activeId);
       if (cur) convTitle.textContent = cur.title;
     }
+  };
+
+  const markSessionOpened = (sid, item = null) => {
+    if (!sid || sid === NEW_CHAT_DRAFT_ID) return;
+    studioClosedTabs.delete(sid);
+    const existing = item || [...railData.tuiTabs, ...railData.history].find(x => x.id === sid);
+    studioAddedTabs.set(sid, existing || {
+      id: sid, title: item?.title || sid, archived: false, inTabs: false, updated: 0, running: false, lastAssistant: "",
+    });
+    lastNonDraftSession = sid;
+    unreadSessions.delete(sid);
+    renderRail();
+  };
+
+  const renameSessionLocal = (sid, newTitle) => {
+    if (!sid || !newTitle) return;
+    for (const arr of [railData.tuiTabs, railData.history]) {
+      for (const it of arr) {
+        if (it.id === sid) it.title = newTitle;
+      }
+    }
+    const cached = studioAddedTabs.get(sid);
+    if (cached) cached.title = newTitle;
+    if (getSessionId() === sid) convTitle.textContent = newTitle;
+    renderRail();
   };
 
   const syncRailManagerNav = (navActions = []) => {
@@ -3148,14 +3566,61 @@ export function mountLiveStudioShell({
     try {
       const data = await runLive(5, "", { wait });
       if (!alive() || !data || typeof data !== "object") return;
+      const nextTuiTabs = Array.isArray(data.tuiTabs) ? data.tuiTabs : [];
+      const nextHistory = Array.isArray(data.history) ? data.history : [];
+      const nextTuiSet = new Set(nextTuiTabs.map(it => it.id));
+
+      // Reconcile TUI tab reopen/close events cleanly:
+      for (const sid of nextTuiSet) {
+        if (!lastTuiTabSet.has(sid) && studioClosedTabs.has(sid)) {
+          studioClosedTabs.delete(sid);
+        }
+        if (studioAddedTabs.has(sid)) studioAddedTabs.delete(sid);
+      }
+      for (const sid of Array.from(studioClosedTabs)) {
+        if (lastTuiTabSet.has(sid) && !nextTuiSet.has(sid)) {
+          studioClosedTabs.delete(sid);
+        }
+      }
+      lastTuiTabSet = nextTuiSet;
+
+      // Detect OpenCode talking / replying across ALL sessions (active or background)
+      const activeId = getSessionId();
+      const now = Date.now();
+      const allItems = new Map();
+      for (const it of nextHistory) allItems.set(it.id, it);
+      for (const it of nextTuiTabs) allItems.set(it.id, it);
+      let blinkChanged = false;
+      for (const [sid, it] of allItems.entries()) {
+        const isRunning = Boolean(it.running);
+        const asstId = typeof it.lastAssistant === "string" ? it.lastAssistant : "";
+        if (railInitialized) {
+          const wasRunning = prevRunning.get(sid) === true;
+          const oldAsst = prevAssistant.get(sid) || "";
+          if (isRunning) {
+            blinkingUntil.set(sid, now + 3800);
+            blinkChanged = true;
+            if (sid !== activeId) unreadSessions.add(sid);
+          } else if (wasRunning || (asstId && asstId !== oldAsst)) {
+            blinkingUntil.set(sid, now + 4000);
+            blinkChanged = true;
+            if (sid !== activeId) unreadSessions.add(sid);
+          }
+        }
+        prevRunning.set(sid, isRunning);
+        if (asstId) prevAssistant.set(sid, asstId);
+      }
+      railInitialized = true;
+
       railData = {
-        tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
-        history: Array.isArray(data.history) ? data.history : [],
+        tuiTabs: nextTuiTabs,
+        history: nextHistory,
         tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
         workspace: typeof data.workspace === "string" ? data.workspace : "",
       };
       if (railData.workspace) projName.textContent = railData.workspace;
       renderRail();
+      if (blinkChanged) scheduleBlinkClear();
     } catch {
       if (alive() && !railData.tuiTabs.length && !railData.history.length) {
         footer.textContent = "Could not load workspace sessions.";
@@ -3163,14 +3628,14 @@ export function mountLiveStudioShell({
     }
   };
   let railTimer = null;
-  const scheduleRailPoll = (delayMs = 5000) => {
+  const scheduleRailPoll = (delayMs = 2500) => {
     if (railTimer !== null) clearTimeout(railTimer);
     railTimer = null;
     if (!alive() || document.hidden) return;
     railTimer = setTimeout(async () => {
       railTimer = null;
       await refreshRail({ wait: false });
-      if (alive() && !document.hidden) scheduleRailPoll(5000);
+      if (alive() && !document.hidden) scheduleRailPoll(2500);
     }, delayMs);
   };
   document.addEventListener("visibilitychange", () => {
@@ -3178,10 +3643,14 @@ export function mountLiveStudioShell({
       clearTimeout(railTimer);
       railTimer = null;
     } else if (!document.hidden && alive()) {
-      scheduleRailPoll(500);
+      scheduleRailPoll(400);
     }
   }, listenerOptions);
-  scheduleRailPoll(4500);
+  listenerOptions?.signal?.addEventListener?.("abort", () => {
+    if (railTimer !== null) { clearTimeout(railTimer); railTimer = null; }
+    if (blinkClearTimer !== null) { clearTimeout(blinkClearTimer); blinkClearTimer = null; }
+  }, { once: true });
+  scheduleRailPoll(2500);
 
   rail.append(railHead, search, list, footer);
 
@@ -3231,8 +3700,70 @@ export function mountLiveStudioShell({
   stock.hidden = true;
   refresh.hidden = true;
 
+  // Vertical resizer between chat transcript window and chat composer box (Item 4)
+  const chatSection = document.getElementById("studio-chat");
+  const composerEl = document.getElementById("workspace-studio-composer");
+  if (chatSection && composerEl && composerEl.parentNode === chatSection &&
+      !document.getElementById("studio-divider-composer")) {
+    const compDiv = document.createElement("div");
+    compDiv.id = "studio-divider-composer";
+    compDiv.className = "studio-chat-hsplit";
+    compDiv.setAttribute("role", "separator");
+    compDiv.setAttribute("aria-orientation", "horizontal");
+    compDiv.setAttribute("aria-label", "Resize chat composer");
+    compDiv.title = "Drag or focus and use Up/Down arrows; double-click or Enter to reset";
+    compDiv.tabIndex = 0;
+    const clampComposer = nextH => {
+      const maxH = Math.max(180, Math.round((chatSection.clientHeight || 640) * 0.65));
+      return Math.min(maxH, Math.max(96, Math.round(nextH)));
+    };
+    compDiv.addEventListener("pointerdown", ev => {
+      if (!ev.isTrusted || ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const win = document.defaultView;
+      const box = composerEl.querySelector?.(".compose") || composerEl;
+      const startY = ev.clientY;
+      const startH = box.getBoundingClientRect().height || 116;
+      const onMove = me => {
+        if (!(me.buttons & 1)) { stopDrag(); return; }
+        chatSection.style.setProperty("--studio-composer-h", `${clampComposer(startH - (me.clientY - startY))}px`);
+      };
+      const stopDrag = () => {
+        win?.removeEventListener("pointermove", onMove);
+        win?.removeEventListener("pointerup", stopDrag);
+        win?.removeEventListener("pointercancel", stopDrag);
+        win?.removeEventListener("blur", stopDrag);
+      };
+      win?.addEventListener("pointermove", onMove);
+      win?.addEventListener("pointerup", stopDrag);
+      win?.addEventListener("pointercancel", stopDrag);
+      win?.addEventListener("blur", stopDrag);
+    });
+    compDiv.addEventListener("dblclick", ev => {
+      if (!ev.isTrusted) return;
+      chatSection.style.removeProperty("--studio-composer-h");
+    });
+    compDiv.addEventListener("keydown", ev => {
+      if (!ev.isTrusted) return;
+      if (ev.key === "Enter") {
+        chatSection.style.removeProperty("--studio-composer-h");
+        return;
+      }
+      if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+      ev.preventDefault();
+      const dir = ev.key === "ArrowUp" ? 1 : -1;
+      const win = document.defaultView;
+      const box = composerEl.querySelector?.(".compose") || composerEl;
+      const cur = parseFloat(win?.getComputedStyle(chatSection).getPropertyValue("--studio-composer-h"))
+        || box.getBoundingClientRect().height || 116;
+      chatSection.style.setProperty("--studio-composer-h", `${clampComposer(cur + dir * 20)}px`);
+    });
+    chatSection.insertBefore(compDiv, composerEl);
+  }
+
   const handleLivePanel = mountLiveStudioPanels({
-    document, mainEl, status, alive, runLive, listenerOptions,
+    document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange,
   });
   sessionSidebarApi = mountSessionSidebar({
     document, rail, beforeNode: footer, alive, runLive,
@@ -3244,5 +3775,18 @@ export function mountLiveStudioShell({
     refreshRail,
     refreshSidebar: sessionSidebarApi.refresh,
     handleLivePanel,
+    hydrateDashboardPrefs: handleLivePanel.hydrateDashboardPrefs,
+    markSessionOpened,
+    renameSessionLocal,
+    notifyAssistantTalked,
+    applyLayout,
+    focusRailSearch: () => {
+      if (rail.hidden) {
+        rail.hidden = false;
+        mainEl.dataset.railHidden = "false";
+        toggleRail.setAttribute("aria-pressed", "true");
+      }
+      search.focus();
+    },
   });
 }

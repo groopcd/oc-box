@@ -27,6 +27,7 @@ STUDIO_STYLE_PATH = b"/oc-box/studio/web_manager_studio.css"
 CHAT_TRANSCRIPT_STYLE_PATH = b"/oc-box/studio/web_studio_transcript.css"
 CHAT_COMPOSER_STYLE_PATH = b"/oc-box/studio/web_studio_composer.css"
 LIVE_PANELS_PATH = b"/oc-box/studio/web_manager_live_panels.mjs"
+SLASH_PATH = b"/oc-box/studio/web_manager_slash.mjs"
 TERMINAL_ASSETS = (
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_window.mjs",
@@ -105,6 +106,7 @@ class _Page:
     chat_transcript_style: bytes | None = None
     chat_composer_style: bytes | None = None
     live_panels: bytes | None = None
+    slash_panel: bytes | None = None
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -348,7 +350,10 @@ def load(
         style("web_manager_studio.css", limit=_READ_PANELS_LIMIT),
         style("web_studio_transcript.css"),
         style("web_studio_composer.css"),
-        script("web_manager_live_panels.mjs", limit=160 * 1024)
+        script("web_manager_live_panels.mjs", limit=192 * 1024)
         if auto_panels
+        else None,
+        script("web_manager_slash.mjs", limit=_READ_PANELS_LIMIT)
+        if auto_panels and chat and not read_only_chat and not send_only_chat
         else None,
     )

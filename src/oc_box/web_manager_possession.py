@@ -1044,7 +1044,7 @@ class _Possession:
 
     def _chat_large_admissible(self, ordinal, kind, size):
         if (
-            kind != 11
+            kind not in (11, 13, 14)
             or not ingress._CHAT_HEADER
             < size
             <= ingress._CHAT_HEADER + ingress._CHAT_LIVE_ATTACH_MAX
@@ -1096,19 +1096,20 @@ class _Possession:
             live_panels = attached_full and self._auto_panels_enabled
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
-            live_read_op = kind in (6, 8, 10) and live_panels
+            live_read_op = kind in (6, 8, 10, 12) and live_panels
             live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
             live_send_attach = kind == 11 and live_panels
+            live_command_op = kind in (13, 14) and live_panels
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
-                if live_send_attach
+                if (live_send_attach or live_command_op)
                 else ingress._CHAT_TEXT_MAX
             )
             if len(body_view) > max_body:
                 return
             if (
-                (kind in (1, 3, 5, 6, 8, 10) and len(body_view) != 0)
-                or (kind in (2, 4, 7, 9, 11) and len(body_view) == 0)
+                (kind in (1, 3, 5, 6, 8, 10, 12) and len(body_view) != 0)
+                or (kind in (2, 4, 7, 9, 11, 13, 14) and len(body_view) == 0)
                 or (
                     kind not in (1, 2, 3)
                     and not live_switch
@@ -1116,6 +1117,7 @@ class _Possession:
                     and not live_read_op
                     and not live_write_op
                     and not live_send_attach
+                    and not live_command_op
                 )
             ):
                 return
@@ -1137,7 +1139,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11):
+            if kind in (2, 4, 7, 9, 11, 13, 14):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -1151,6 +1153,18 @@ class _Possession:
                 body_view.release()
             view.release()
         is_send = kind in (2, 11)
+        if kind in (13, 14) and isinstance(text, str):
+            try:
+                parsed_cmd = json.loads(text)
+            except ValueError:
+                return
+            if not isinstance(parsed_cmd, dict):
+                return
+            cmd_action = parsed_cmd.get("action")
+            if (
+                kind == 13 and cmd_action in ("command", "compact", "skill", "shell")
+            ) or (kind == 14 and cmd_action == "create_and_send"):
+                is_send = True
         with self._lock:
             if (
                 not self._live()
@@ -1177,6 +1191,7 @@ class _Possession:
                 or live_read_op
                 or live_write_op
                 or live_send_attach
+                or live_command_op
             )
             attempt = self._chat_active = _ChatAttempt(
                 grant,
@@ -1188,7 +1203,12 @@ class _Possession:
                     (kind, text)
                     if (
                         not blocked
-                        and (live_read_op or live_write_op or live_send_attach)
+                        and (
+                            live_read_op
+                            or live_write_op
+                            or live_send_attach
+                            or live_command_op
+                        )
                     )
                     else None
                 ),
@@ -1222,7 +1242,17 @@ class _Possession:
                 accounted = True  # No native work attempted.
                 return
             if blocked:
-                value = "refused" if kind == 2 else {"status": "refused"}
+                value = (
+                    "refused"
+                    if kind == 2
+                    else {
+                        "ok": False,
+                        "status": "refused",
+                        "message": "Send blocked after an unconfirmed send.",
+                    }
+                    if kind in (13, 14)
+                    else {"status": "refused"}
+                )
             elif kind == 3:
                 with self._lock:
                     value = {"mounted": self._stock_entry is not None}
@@ -1241,6 +1271,12 @@ class _Possession:
                     "refused",
                     "unconfirmed",
                 ):
+                    return
+                if value.get("status") == "unconfirmed":
+                    with self._lock:
+                        self._chat_send_blocked = True
+            elif kind in (13, 14):
+                if type(value) is not dict:
                     return
                 if value.get("status") == "unconfirmed":
                     with self._lock:
@@ -1266,7 +1302,7 @@ class _Possession:
             self._chat_active.text is not None
             or (
                 self._chat_active.live_action is not None
-                and self._chat_active.live_action[0] == 11
+                and self._chat_active.live_action[0] in (11, 13, 14)
             )
         )
 
