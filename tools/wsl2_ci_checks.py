@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,8 +20,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import time
+from unittest.mock import patch
+from urllib.parse import urlsplit
 
 
 SYNTHETIC_PASSPHRASE = "Synthetic-WSL2-Vault-Passphrase-2026!"
@@ -433,6 +437,463 @@ def cmd_phase2(args):
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
+def _run_home_ownership_fixture(repo: Path, work: Path, env: dict[str, str]):
+    parent = work / "home-ownership"
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    script = repo / "tools" / "test_home_ownership_podman.py"
+    proc = _run(
+        [sys.executable, "-B", str(script), "--work-dir", str(parent)],
+        cwd=repo,
+        env=env,
+        timeout=240,
+    )
+    root = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("Retained shared-home component root: "):
+            root = Path(line.split(": ", 1)[1].strip())
+            break
+    if root is None or not root.exists():
+        raise RuntimeError(
+            f"failed to locate home-ownership root in output:\n{proc.stdout[-500:]}"
+        )
+    _run(
+        [sys.executable, "-B", str(script), "--cleanup", str(root)],
+        cwd=repo,
+        env=env,
+        timeout=120,
+    )
+    return {"passed": True, "cleanup_passed": True}
+
+
+def _run_backup_podman_fixture(repo: Path, env: dict[str, str]):
+    script = repo / "tools" / "test_backup_podman.py"
+    proc = _run(
+        [
+            sys.executable,
+            "-B",
+            str(script),
+            "--image",
+            "docker.io/library/alpine:latest",
+        ],
+        cwd=repo,
+        env=env,
+        timeout=300,
+    )
+    root = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("Isolated disposable fixture directory: "):
+            root = Path(line.split(": ", 1)[1].strip())
+            break
+    if root is None or not root.exists():
+        raise RuntimeError(
+            f"failed to locate backup fixture root in output:\n{proc.stdout[-500:]}"
+        )
+    _run(
+        [sys.executable, "-B", str(script), "--cleanup", str(root)],
+        cwd=repo,
+        env=env,
+        timeout=180,
+    )
+    return {"passed": True, "cleanup_passed": True}
+
+
+def _verify_ext4_and_drvfs_boundaries(
+    repo: Path, work: Path, drvfs_dir: Path, launcher: Path, env: dict[str, str]
+):
+    sys.path.insert(0, str(repo / "src"))
+    from oc_box import oc_box as box, workspace_identity
+
+    # 1. Native WSL2 ext4 workspace + delegated cgroup v2 resource-limited container
+    ext4_ws = work / "ws-ext4"
+    ext4_ws.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ext4_fs_type = _run(
+        ["stat", "-f", "-c", "%T", str(ext4_ws)], timeout=15
+    ).stdout.strip()
+    ext4_state = work / "ext4-state"
+    ext4_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with patch.dict(
+        os.environ, {"OC_BOX_STATE_HOME": str(ext4_state), "OC_BOX_CONTAINER": ""}
+    ):
+        box.validate_project(ext4_ws)
+        ext4_ident = workspace_identity.capture(ext4_ws)
+
+    cg_out = (
+        _run(
+            [
+                "podman",
+                "run",
+                "--rm",
+                "--memory=256m",
+                "--cpus=1",
+                "--pids-limit=64",
+                "-v",
+                f"{ext4_ws}:/workspace:rw",
+                "docker.io/library/alpine:latest",
+                "/bin/sh",
+                "-ec",
+                (
+                    "printf 'ext4-ok\\n' > /workspace/sentinel.txt; "
+                    "cat /sys/fs/cgroup/memory.max; "
+                    "cat /sys/fs/cgroup/pids.max"
+                ),
+            ],
+            env=env,
+            timeout=120,
+        )
+        .stdout.strip()
+        .splitlines()
+    )
+    if (
+        len(cg_out) < 2
+        or cg_out[-2].strip() != "268435456"
+        or cg_out[-1].strip() != "64"
+    ):
+        raise RuntimeError(
+            f"unexpected cgroup limits inside WSL2 container: {cg_out!r}"
+        )
+    sentinel_ext4 = ext4_ws / "sentinel.txt"
+    if sentinel_ext4.read_text(encoding="utf-8").strip() != "ext4-ok":
+        raise RuntimeError("ext4 bind-mount sentinel mismatch")
+    if sentinel_ext4.lstat().st_uid != os.getuid():
+        raise RuntimeError("ext4 bind-mount sentinel UID mismatch")
+
+    # 2. Real Windows DrvFs (/mnt/*) mount boundary checks
+    if not drvfs_dir.is_dir():
+        raise RuntimeError(f"drvfs directory missing: {drvfs_dir}")
+    drvfs_fs_type = _run(
+        ["stat", "-f", "-c", "%T", str(drvfs_dir)], timeout=15
+    ).stdout.strip()
+    drvfs_mode = oct(stat.S_IMODE(drvfs_dir.lstat().st_mode))
+
+    # 2a. Vault on Windows DrvFs MUST fail closed (cannot enforce 0700/0600 permissions)
+    drvfs_xdg_data = drvfs_dir / "xdg-data"
+    drvfs_xdg_data.mkdir(parents=True, exist_ok=True)
+    drvfs_vault_env = dict(env, XDG_DATA_HOME=str(drvfs_xdg_data))
+    vault_proc = _run(
+        [str(launcher), "secrets", "init"],
+        env=drvfs_vault_env,
+        check=False,
+        timeout=30,
+    )
+    drvfs_vault_file = drvfs_xdg_data / "oc-box" / "credentials" / "vault.json"
+    if vault_proc.returncode == 0 or drvfs_vault_file.exists():
+        raise RuntimeError(
+            f"vault init unexpectedly succeeded or created file on Windows DrvFs ({drvfs_fs_type}, mode={drvfs_mode})"
+        )
+
+    # 2b. Project workspace on Windows DrvFs (keeping private oc-box state strictly on ext4)
+    drvfs_project = drvfs_dir / "project"
+    drvfs_project.mkdir(parents=True, exist_ok=True)
+    drvfs_state = work / "drvfs-ext4-state"
+    drvfs_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with patch.dict(
+        os.environ, {"OC_BOX_STATE_HOME": str(drvfs_state), "OC_BOX_CONTAINER": ""}
+    ):
+        box.validate_project(drvfs_project)
+        drvfs_ident = workspace_identity.capture(drvfs_project)
+
+    _run(
+        [
+            "podman",
+            "run",
+            "--rm",
+            "-v",
+            f"{drvfs_project}:/workspace:rw",
+            "docker.io/library/alpine:latest",
+            "/bin/sh",
+            "-ec",
+            "printf 'drvfs-ok\\n' > /workspace/from-container.txt",
+        ],
+        env=env,
+        timeout=120,
+    )
+    drvfs_sentinel = drvfs_project / "from-container.txt"
+    if drvfs_sentinel.read_text(encoding="utf-8").strip() != "drvfs-ok":
+        raise RuntimeError("drvfs bind-mount sentinel mismatch")
+
+    return {
+        "ext4": {
+            "fs_type": ext4_fs_type,
+            "workspace_identity_captured": bool(ext4_ident),
+            "cgroup_memory_max": cg_out[-2].strip(),
+            "cgroup_pids_max": cg_out[-1].strip(),
+            "bind_mount_rw_passed": True,
+        },
+        "drvfs": {
+            "fs_type": drvfs_fs_type,
+            "dir_mode": drvfs_mode,
+            "vault_refused_fail_closed": True,
+            "workspace_identity_captured": bool(drvfs_ident),
+            "bind_mount_rw_passed": True,
+        },
+    }
+
+
+def cmd_phase3(args):
+    if os.geteuid() == 0:
+        raise SystemExit("phase3 must run as an unprivileged user")
+    repo = Path(args.repo).resolve()
+    work = Path(args.work_dir).resolve()
+    drvfs_dir = Path(args.drvfs_dir).resolve()
+    launcher = Path(args.launcher).resolve()
+    report_path = Path(args.report).resolve()
+
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(mode=0o700, parents=True)
+
+    # Use current user's real HOME so test_backup_podman / podman storage use native ext4 ~/.local/share/containers
+    real_home = Path.home()
+    env = _base_env(real_home, [launcher.parent])
+    env["PYTHONPATH"] = str(repo / "src")
+
+    commit = _run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], timeout=15
+    ).stdout.strip()
+
+    home_ownership_res = _run_home_ownership_fixture(repo, work, env)
+    backup_res = _run_backup_podman_fixture(repo, env)
+    boundaries_res = _verify_ext4_and_drvfs_boundaries(
+        repo, work, drvfs_dir, launcher, env
+    )
+
+    leftover_ps = _run(
+        ["podman", "ps", "-a", "--format", "{{.ID}}"], env=env, timeout=30
+    ).stdout.strip()
+    if leftover_ps:
+        raise RuntimeError(f"leftover containers after Phase 3: {leftover_ps}")
+
+    report = {
+        "phase": "phase-3-live-podman-and-wsl2-boundaries",
+        "tested_commit": commit,
+        "test_home_ownership_podman": home_ownership_res,
+        "test_backup_podman": backup_res,
+        "wsl2_boundaries": boundaries_res,
+        "leftover_containers": 0,
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+def cmd_studio_bridge(args):
+    """Serve the real dual-origin Studio listener inside WSL2 for Windows-host loopback probes."""
+    if os.geteuid() == 0:
+        raise SystemExit("studio-bridge must run as an unprivileged user")
+    repo = Path(args.repo).resolve()
+    opencode_v2 = Path(args.opencode_v2).resolve()
+    ready_file = Path(args.ready_file)
+    stop_file = Path(args.stop_file)
+
+    sys.path.insert(0, str(repo / "src"))
+    smoke_path = repo / "tests" / "smoke_web_studio_live_v2.py"
+    spec = importlib.util.spec_from_file_location(
+        "smoke_web_studio_live_v2", smoke_path
+    )
+    smoke = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(smoke)
+
+    from oc_box import (
+        oc_box as box,
+        web_guest_duplex_exec as duplex_exec,
+        web_guest_duplex_worker as duplex_worker,
+        web_manager_native_pair as pairing,
+        web_manager_reservations as ports,
+        web_named_protocol,
+        web_studio_attach as attach,
+        workspace_control,
+        workspace_service as service,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="oc-box-wsl2-studio-") as td:
+        root = Path(td)
+        home = root / "home"
+        state = root / "state"
+        project = root / "project"
+        for d in (home, state, project):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        proc, native_url, password, _log_file = smoke.start_native_server(
+            str(opencode_v2), home, project
+        )
+        try:
+            info = smoke.native_api(native_url, password, "GET", "/api/info")
+            version = info["version"]
+            created = smoke.native_api(
+                native_url,
+                password,
+                "POST",
+                "/api/session",
+                {"location": {"directory": str(project)}},
+            )
+            session_id = created["data"]["id"]
+
+            with patch.dict(
+                os.environ, {"OC_BOX_STATE_HOME": str(state), "OC_BOX_CONTAINER": ""}
+            ):
+                ws_path, ws_data = box.create_workspace(project, "ubuntu")
+                ws_data.update(ready=True, opencode_version=version)
+                box.atomic_json(ws_path, ws_data)
+                workspace_control.capture(ws_path)
+
+                connection = {
+                    "url": native_url,
+                    "password": password,
+                    "workspace": ws_data["id"],
+                    "version": version,
+                    "session": session_id,
+                }
+                cid = "b" * 64
+                started_at = "2026-12-16T00:00:00Z"
+
+                def local_api(_box, _data, conn, method, path, payload=None):
+                    return smoke.native_api(
+                        conn["url"], conn["password"], method, path, payload
+                    )
+
+                def local_duplex_command(binding):
+                    port = urlsplit(binding.identity.endpoint).port
+                    source = Path(duplex_worker.__file__).read_text(encoding="utf-8")
+                    return box.ContainerCommand(
+                        [sys.executable, "-I", "-S", "-B", "-c", source, str(port)],
+                        {"PATH": "/usr/bin:/bin"},
+                    )
+
+                with (
+                    patch.object(
+                        web_named_protocol,
+                        "_running_instance",
+                        return_value=(cid, started_at),
+                    ),
+                    patch.object(service, "api", side_effect=local_api),
+                    patch.object(
+                        duplex_exec, "_command", side_effect=local_duplex_command
+                    ),
+                ):
+                    attached = attach.AttachedStudioOwner(
+                        box, ws_path, ws_data, connection, owning=False
+                    )
+                    allocation = ports.DualReservations()
+                    pair = allocation.take()
+                    transport = pairing.OriginalPairTransport(
+                        attached, allocation, pair
+                    )
+                    attached._reviewed_gateway = transport
+                    state_obj = transport.bind(
+                        before_mount=True,
+                        stock_mount=True,
+                        stock_events=True,
+                        stock_session=session_id,
+                        stock_send=True,
+                        stock_composer=True,
+                        manager_page=True,
+                        manager_workspace_reads=True,
+                        manager_settings=True,
+                        chat=True,
+                        manager_terminal=True,
+                        auto_panels=True,
+                        single_lifetime_terminal=False,
+                        grant_seconds=attach.LIVE_GRANT_SECONDS,
+                    )
+                    try:
+                        if not state_obj.coordinator.start():
+                            raise RuntimeError("Studio coordinator failed to start")
+                        # Emit ONLY non-secret public host/port metadata for Windows probes.
+                        meta = {
+                            "mgr_host": pair.manager.authority,
+                            "mgr_hostname": pair.manager.authority.rsplit(":", 1)[0],
+                            "mgr_port": pair.manager.address[1],
+                            "nat_host": pair.native.authority,
+                            "nat_hostname": pair.native.authority.rsplit(":", 1)[0],
+                            "nat_port": pair.native.address[1],
+                        }
+                        ready_file.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_ready = ready_file.with_suffix(".tmp")
+                        tmp_ready.write_text(
+                            json.dumps(meta, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
+                        os.replace(tmp_ready, ready_file)
+
+                        deadline = time.monotonic() + float(args.max_wait)
+                        while time.monotonic() < deadline:
+                            if stop_file.exists():
+                                break
+                            time.sleep(0.2)
+                        if not stop_file.exists():
+                            raise TimeoutError(
+                                "studio-bridge timed out waiting for stop signal"
+                            )
+                    finally:
+                        state_obj.close()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    print("STUDIO_BRIDGE_CLEAN_EXIT")
+
+
+def cmd_session_sync(args):
+    """Run tools/test_session_sync_podman.py (full profile) from a harness copy outside --source."""
+    if os.geteuid() == 0:
+        raise SystemExit("session-sync must run as an unprivileged user")
+    repo = Path(args.repo).resolve()
+    opencode_v2 = Path(args.opencode_v2).resolve()
+    work_root = Path(args.work_dir).resolve()
+    report_path = Path(args.report).resolve()
+
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    harness_dir = work_root / "harness"
+    fixture_parent = work_root / "fixture"
+    harness_dir.mkdir(mode=0o700, parents=True)
+    fixture_parent.mkdir(mode=0o700, parents=True)
+    shutil.copytree(repo / "tools", harness_dir / "tools")
+
+    env = _base_env(Path.home())
+    proc = _run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(harness_dir / "tools" / "test_session_sync_podman.py"),
+            "--source",
+            str(repo),
+            "--expect-commit",
+            args.expect_commit,
+            "--work-dir",
+            str(fixture_parent),
+            "--opencode-v2",
+            str(opencode_v2),
+            "--native-version",
+            args.native_version,
+            "--distro",
+            args.distro,
+        ],
+        env=env,
+        timeout=1800,
+    )
+    report = {
+        "phase": "phase-3c-session-sync-podman-full",
+        "tested_commit": args.expect_commit,
+        "distro": args.distro,
+        "native_version": args.native_version,
+        "passed": True,
+        "summary_tail": proc.stdout.splitlines()[-10:],
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -454,6 +915,41 @@ def main(argv=None):
     )
     p2.add_argument("--report", required=True, help="Sanitized JSON report output path")
     p2.set_defaults(func=cmd_phase2)
+
+    p3 = sub.add_parser(
+        "phase3",
+        help="Run Phase 3 live rootless-Podman acceptance and ext4/DrvFs boundary checks",
+    )
+    p3.add_argument("--repo", required=True)
+    p3.add_argument("--work-dir", required=True)
+    p3.add_argument("--drvfs-dir", required=True)
+    p3.add_argument("--launcher", required=True)
+    p3.add_argument("--report", required=True)
+    p3.set_defaults(func=cmd_phase3)
+
+    sb = sub.add_parser(
+        "studio-bridge",
+        help="Serve real Studio dual-origin listener inside WSL2 for Windows loopback probes",
+    )
+    sb.add_argument("--repo", required=True)
+    sb.add_argument("--opencode-v2", required=True)
+    sb.add_argument("--ready-file", required=True)
+    sb.add_argument("--stop-file", required=True)
+    sb.add_argument("--max-wait", type=int, default=60)
+    sb.set_defaults(func=cmd_studio_bridge)
+
+    ss = sub.add_parser(
+        "session-sync",
+        help="Run full-profile tools/test_session_sync_podman.py inside WSL2",
+    )
+    ss.add_argument("--repo", required=True)
+    ss.add_argument("--expect-commit", required=True)
+    ss.add_argument("--opencode-v2", required=True)
+    ss.add_argument("--work-dir", required=True)
+    ss.add_argument("--report", required=True)
+    ss.add_argument("--native-version", default="2.2.6")
+    ss.add_argument("--distro", default="ubuntu")
+    ss.set_defaults(func=cmd_session_sync)
 
     args = parser.parse_args(argv)
     args.func(args)

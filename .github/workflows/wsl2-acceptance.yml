@@ -27,7 +27,7 @@ jobs:
   wsl2-bootstrap:
     name: WSL2 Ubuntu 24.04 rootless Podman (${{ inputs.profile || 'quick' }})
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -150,6 +150,179 @@ jobs:
           '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Phase 3a — Live rootless Podman fixtures and ext4 vs Windows DrvFs boundaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $drvfsWin = Join-Path $env:WSL_WORK_DIR 'drvfs-probe'
+          New-Item -ItemType Directory -Path $drvfsWin -Force | Out-Null
+          $drvfsWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($drvfsWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for drvfs-probe failed" }
+
+          wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase3 `
+            --repo /home/tester/src/oc-box `
+            --work-dir /home/tester/tmp/phase3-work `
+            --drvfs-dir $drvfsWsl `
+            --launcher /home/tester/tmp/phase2-work/install-home/.local/bin/oc-box `
+            --report /tmp/wsl2-phase3-report.json
+          if ($LASTEXITCODE -ne 0) { throw "phase3 checks failed with exit code $LASTEXITCODE" }
+
+          # Verify file written by rootless Podman container inside WSL2 is visible on Windows host.
+          $winSentinel = Join-Path $drvfsWin 'project\from-container.txt'
+          if (-not (Test-Path $winSentinel)) { throw "DrvFs container sentinel not visible on Windows host" }
+          $winContent = (Get-Content -Path $winSentinel -Raw).Trim()
+          if ($winContent -ne 'drvfs-ok') { throw "Unexpected DrvFs sentinel content on Windows: $winContent" }
+
+          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase3-report.json'
+          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for phase3 report failed" }
+          wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3-report.json $reportWsl
+          if ($LASTEXITCODE -ne 0) { throw "copying phase3 report failed" }
+
+          "### WSL2 Phase 3a Live Rootless Podman & ext4/DrvFs Boundaries" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content -Path $reportWin | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Phase 3b — Windows Host to WSL2 127.0.0.1 Studio loopback forwarding probe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bridgeWin = Join-Path $env:WSL_WORK_DIR 'studio-bridge'
+          New-Item -ItemType Directory -Path $bridgeWin -Force | Out-Null
+          $readyWin = Join-Path $bridgeWin 'ready.json'
+          $stopWin = Join-Path $bridgeWin 'stop.flag'
+          $stdoutLog = Join-Path $bridgeWin 'bridge-stdout.log'
+          $stderrLog = Join-Path $bridgeWin 'bridge-stderr.log'
+          $bridgeWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bridgeWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for studio-bridge failed" }
+
+          $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList @(
+            '-d', $env:WSL_DISTRO, '-u', 'tester', '--',
+            'python3', '-B', '/home/tester/src/oc-box/tools/wsl2_ci_checks.py', 'studio-bridge',
+            '--repo', '/home/tester/src/oc-box',
+            '--opencode-v2', '/home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode',
+            '--ready-file', "$bridgeWsl/ready.json",
+            '--stop-file', "$bridgeWsl/stop.flag",
+            '--max-wait', '60'
+          ) -PassThru -NoNewWindow -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path $readyWin)) {
+              if ($proc.HasExited) {
+                $errTail = if (Test-Path $stderrLog) { Get-Content $stderrLog -Raw } else { '' }
+                throw "studio-bridge exited prematurely (code=$($proc.ExitCode)): $errTail"
+              }
+              if ((Get-Date) -gt $deadline) {
+                throw "Timed out waiting for Studio loopback bridge readiness"
+              }
+              Start-Sleep -Milliseconds 250
+            }
+
+            $meta = Get-Content -Path $readyWin -Raw | ConvertFrom-Json
+            $mgrPort = [int]$meta.mgr_port
+            $mgrHost = [string]$meta.mgr_host
+            $mgrHostname = [string]$meta.mgr_hostname
+            $natPort = [int]$meta.nat_port
+            $natHost = [string]$meta.nat_host
+
+            # 1. Manager document over Windows -> WSL2 127.0.0.1 localhostForwarding
+            $studioResp = Invoke-WebRequest -Uri "http://127.0.0.1:$mgrPort/studio" `
+              -Headers @{ Host = $mgrHost } -UseBasicParsing -TimeoutSec 15
+            if ($studioResp.StatusCode -ne 200) { throw "GET /studio returned $($studioResp.StatusCode)" }
+            $html = [string]$studioResp.Content
+            foreach ($marker in @('data-auto-panels="true"', 'data-reattach="true"', 'data-live-operations="true"')) {
+              if (-not $html.Contains($marker)) { throw "Studio HTML missing marker: $marker" }
+            }
+            $cspPresent = $studioResp.Headers.ContainsKey('Content-Security-Policy')
+            $nosniffOk = ($studioResp.Headers['X-Content-Type-Options'] -join '') -match 'nosniff'
+            if (-not $cspPresent -or -not $nosniffOk) {
+              throw "Studio response missing security headers (csp=$cspPresent, nosniff=$nosniffOk)"
+            }
+
+            # 2. Native frame & bootstrap script over Windows -> WSL2 127.0.0.1
+            $frameResp = Invoke-WebRequest -Uri "http://127.0.0.1:$natPort/oc-box/studio/frame" `
+              -Headers @{ Host = $natHost } -UseBasicParsing -TimeoutSec 15
+            if ($frameResp.StatusCode -ne 200) { throw "GET /oc-box/studio/frame returned $($frameResp.StatusCode)" }
+
+            $bootResp = Invoke-WebRequest -Uri "http://127.0.0.1:$natPort/oc-box/studio/frame-bootstrap.mjs" `
+              -Headers @{ Host = $natHost } -UseBasicParsing -TimeoutSec 15
+            if ($bootResp.StatusCode -ne 200) { throw "GET frame-bootstrap.mjs returned $($bootResp.StatusCode)" }
+
+            # 3. Unauthenticated POST /studio must fail closed (400/403)
+            $unauthResp = Invoke-WebRequest -Uri "http://127.0.0.1:$mgrPort/studio" `
+              -Method Post `
+              -Headers @{ Host = $mgrHost; Origin = "http://$mgrHost" } `
+              -ContentType 'application/x-www-form-urlencoded' `
+              -Body 'invite=invalid&key=invalid' `
+              -SkipHttpErrorCheck -UseBasicParsing -TimeoutSec 15
+            if ($unauthResp.StatusCode -lt 400 -or $unauthResp.StatusCode -ge 500) {
+              throw "Unauthenticated POST /studio expected 4xx rejection, got $($unauthResp.StatusCode)"
+            }
+
+            # 4. Observe whether Windows DNS resolves *.localhost directly (informational)
+            $subLocalhostResolved = $false
+            try {
+              $addrs = [System.Net.Dns]::GetHostAddresses($mgrHostname)
+              if ($addrs | Where-Object { $_.IPAddressToString -eq '127.0.0.1' -or $_.IPAddressToString -eq '::1' }) {
+                $subLocalhostResolved = $true
+              }
+            } catch {
+              $subLocalhostResolved = $false
+            }
+
+            $loopbackReport = [ordered]@{
+              phase                                = 'phase-3b-windows-to-wsl2-studio-loopback'
+              manager_studio_http_status           = [int]$studioResp.StatusCode
+              manager_live_markers_present         = $true
+              manager_csp_and_nosniff_present      = $true
+              native_frame_http_status             = [int]$frameResp.StatusCode
+              native_bootstrap_http_status         = [int]$bootResp.StatusCode
+              unauthenticated_enroll_http_status   = [int]$unauthResp.StatusCode
+              unauthenticated_enroll_rejected      = $true
+              windows_sub_localhost_dns_resolved   = $subLocalhostResolved
+            } | ConvertTo-Json -Depth 4
+
+            $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase3-studio-loopback.json'
+            [System.IO.File]::WriteAllText($reportWin, $loopbackReport + "`n", [System.Text.UTF8Encoding]::new($false))
+
+            "### WSL2 Phase 3b Windows -> WSL2 Studio Loopback Probe" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            $loopbackReport | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } finally {
+            Set-Content -Path $stopWin -Value 'stop' -Encoding ascii
+            if (-not $proc.WaitForExit(20000)) {
+              $proc.Kill()
+              throw "studio-bridge did not exit cleanly after stop signal"
+            }
+          }
+          if ($proc.ExitCode -ne 0) {
+            $errTail = if (Test-Path $stderrLog) { Get-Content $stderrLog -Raw } else { '' }
+            throw "studio-bridge exited with $($proc.ExitCode): $errTail"
+          }
+
+      - name: Phase 3c (full profile) — Session sync live Podman suite inside WSL2
+        if: ${{ inputs.profile == 'full' }}
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py session-sync `
+            --repo /home/tester/src/oc-box `
+            --expect-commit $env:CANDIDATE_SHA `
+            --opencode-v2 /home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode `
+            --work-dir /home/tester/tmp/session-sync-work `
+            --report /tmp/wsl2-phase3c-report.json `
+            --native-version 2.2.6 `
+            --distro ubuntu
+          if ($LASTEXITCODE -ne 0) { throw "test_session_sync_podman failed with exit code $LASTEXITCODE" }
+
+          $reportWin = Join-Path $env:WSL_REPORT_DIR 'phase3c-session-sync.json'
+          $reportWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($reportWin -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "wslpath for phase3c report failed" }
+          wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3c-report.json $reportWsl
+          if ($LASTEXITCODE -ne 0) { throw "copying phase3c report failed" }
 
       - name: Teardown dedicated WSL2 distro
         if: always()
