@@ -594,9 +594,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Live Studio Questions**: Project only native question forms in the selected
   session, using the existing verified transcript peer. Signed opcode `16`
   requires live full mode and a fresh pending-form check for the same selection.
+  A failed refresh disables question actions without discarding the local draft.
   Answers use the private HTTP tunnel; a lost mutation receipt fences another
   send or form action. Native permission requests and unrelated form types use
   separate workflows.
+- **Live Studio selection**: Keep the composer bound to the session confirmed by
+  a transcript response. A lost or mismatched selection receipt blocks session
+  send and command actions until the user selects a verified session again.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native

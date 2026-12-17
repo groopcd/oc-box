@@ -199,6 +199,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   // Hiding the view is not loss of document/selection. The composer must not
   // discard its draft when the same exact root is shown again.
   let root = Object.freeze({ sessionID, generation: 0 });
+  let boundSession = liveRail ? null : sessionID;
+  let switching = false;
+  const canSend = () => !liveRail || (!switching && (
+    root.sessionID === NEW_DRAFT_ID || root.sessionID === boundSession
+  ));
   const selection = () => alive() ? root : null;
   const endpoint = `${location.origin}/oc-box/studio/chat`;
   const originalFrameURL = `${nativeOrigin}/oc-box/studio/original-frame`;
@@ -351,6 +356,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!current() || pending || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
     if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
+    if (liveRail && !canSend() && [2, 11, 13, 16].includes(kind)) {
+      return { status: "refused", message: "Select a session and wait for confirmation before sending." };
+    }
     pending = sample ?? {};
     controls();
     try {
@@ -493,6 +501,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   function openNewChatDraft() {
     if (!liveRail || !alive()) return;
     switchSeq += 1;
+    switching = false;
     stopObservations();
     stopChatPoll();
     slashApi?.hideAll();
@@ -511,6 +520,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   function promoteDraftSession(newSid, sessionItem = null, { noticeMessage = "" } = {}) {
     if (!/^ses[A-Za-z0-9_-]{1,125}$/u.test(newSid)) return false;
     switchSeq += 1;
+    switching = false;
+    boundSession = newSid;
     root = Object.freeze({ sessionID: newSid, generation: root.generation + 1 });
     chatChoice.dataset.session = newSid;
     draftModel = null;
@@ -530,7 +541,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
     const run = async () => {
-      if (!active() || pending || opening || sessionID !== root.sessionID ||
+      if (!active() || !canSend() || pending || opening || sessionID !== root.sessionID ||
           generation !== root.generation) return "refused";
       stopFollow();
       const epoch = viewEpoch;
@@ -608,14 +619,15 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const composer = readOnly ? null
     : (liveRail && livePanelsMod?.createLiveComposerView)
       ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend, {
+        canSend,
         onInput: (text, ed) => slashApi?.onInput(text, ed),
         onKeyDown: (ev, ed) => slashApi?.onKeyDown(ev, ed) === true,
       })
       : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
   if (liveRail && composer && livePanelsMod?.mountLiveQuestions) {
-    questions = livePanelsMod.mountLiveQuestions(composerMount, (scope, payload) =>
+    questions = livePanelsMod.mountLiveQuestions(composerMount, (scope, payload, current) =>
       withPriority(async () => {
-        if (!active() || root !== scope || pending || opening) return { status: "refused" };
+        if (!active() || !canSend() || !current() || root !== scope || pending || opening) return { status: "refused" };
         const body = JSON.stringify(payload);
         if (encoder.encode(body).length > 4096) return { status: "too-large" };
         try { return await action(16, body); }
@@ -638,12 +650,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function load(first, sample = null) {
     const current = () => sample === null ? active() : currentFollow(sample);
-    if (!current() || pending || opening) return;
+    if (!current() || switching || pending || opening) return;
+    const scope = root;
     const ticket = first ? transcript.begin() : transcript.beginRefresh() ?? transcript.begin();
     if (ticket === null) return;
     try {
       const value = await action(1, "", sample);
-      if (!current()) return;
+      if (!current() || root !== scope) return;
       if (sendOnly) {
         if (!value || !Object.hasOwn(value, "turnStatus")) throw new TypeError();
         const { turnStatus, ...snapshot } = value;
@@ -651,14 +664,17 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !transcript.commit(ticket, snapshot)) throw new TypeError();
         notice.textContent = turnNotices[turnStatus];
       } else if (transcript.commit(ticket, value)) {
+        boundSession = root.sessionID;
+        composer?.refresh();
         lastTranscriptKey = transcriptKey(root.sessionID, value);
         lastAssistantDigest = assistantDigest(value);
         syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
         if (first && liveRail) scrollTranscriptToEnd();
-      }
+      } else questions?.suspend();
     } catch {
-      if (current()) {
+      if (current() && root === scope) {
+        questions?.suspend();
         transcript.commit(ticket, null);
         notice.textContent = sample === null ? "The original native transcript could not be verified." :
           "The automatic transcript check could not be verified. Use Refresh transcript.";
@@ -674,13 +690,21 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function pollLiveTranscript() {
-    if (!liveRail || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (!liveRail || switching || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
-    const sid = root.sessionID;
+    const scope = root;
+    const sid = scope.sessionID;
     if (sid === NEW_DRAFT_ID) return;
     try {
       const value = await action(1);
-      if (!active() || root.sessionID !== sid) return;
+      if (!active() || root !== scope || switching) return;
+      if (value?.sessionID !== sid) {
+        boundSession = null;
+        composer?.refresh();
+        questions?.suspend();
+        notice.textContent = "Session selection could not be verified. Select a session to reconnect.";
+        return;
+      }
       syncActivity(value);
       const nextKey = transcriptKey(sid, value);
       if (nextKey === lastTranscriptKey) return;
@@ -692,6 +716,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const prevTop = transcriptMount.scrollTop;
       const ticket = transcript.beginRefresh() ?? transcript.begin();
       if (ticket !== null && transcript.commit(ticket, value)) {
+        boundSession = sid;
+        composer?.refresh();
         lastTranscriptKey = nextKey;
         lastAssistantDigest = nextAsst;
         notice.textContent = "";
@@ -700,7 +726,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         else transcriptMount.scrollTop = prevTop;
         if (refreshSidebar) void refreshSidebar();
       }
-    } catch { /* silent retry on next poll tick */ }
+    } catch {
+      if (root === scope) questions?.suspend();
+    }
   }
 
   function scheduleChatPoll(delayMs = null) {
@@ -825,6 +853,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (document.hidden) {
       stopFollow();
       stopChatPoll();
+      questions?.suspend();
     } else if (liveRail && alive()) {
       scheduleChatPoll(350);
     }
@@ -879,41 +908,48 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!alive() || typeof nextID !== "string" ||
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
     const seq = ++switchSeq;
+    switching = true;
+    boundSession = null;
+    composer?.refresh();
     slashApi?.hideAll();
-    questions?.clear();
+    questions?.suspend();
     syncRailActive(nextID, nextTitle);
     await withPriority(async () => {
-      if (seq !== switchSeq || !alive() || pending || opening) return;
+      if (seq !== switchSeq || !alive()) return;
       stopObservations();
       const prev = root;
-      draftModel = null;
-      draftAgent = "";
-      root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
-      chatChoice.dataset.session = nextID;
-      syncRailActive(nextID, nextTitle);
-      composer?.refresh();
-      const ticket = transcript.begin();
-      if (ticket === null) return;
       try {
+        if (pending || opening) throw new TypeError();
         const value = await action(4, nextID);
         if (!alive() || seq !== switchSeq) return;
-        if (transcript.commit(ticket, value)) {
-          lastTranscriptKey = transcriptKey(nextID, value);
-          lastAssistantDigest = assistantDigest(value);
-          syncActivity(value);
-          notice.textContent = "";
-          forceScrollEnd = false;
-          scrollTranscriptToEnd();
-        }
+        if (value?.sessionID !== nextID) throw new TypeError();
+        root = Object.freeze({ sessionID: nextID, generation: prev.generation + 1 });
+        const ticket = transcript.begin();
+        if (ticket === null || !transcript.commit(ticket, value)) throw new TypeError();
+        boundSession = nextID;
+        draftModel = null;
+        draftAgent = "";
+        chatChoice.dataset.session = nextID;
+        syncRailActive(nextID, nextTitle);
+        lastTranscriptKey = transcriptKey(nextID, value);
+        lastAssistantDigest = assistantDigest(value);
+        syncActivity(value);
+        notice.textContent = "";
+        forceScrollEnd = false;
+        scrollTranscriptToEnd();
         if (refreshSidebar) void refreshSidebar();
-        if (liveRail) scheduleChatPoll();
       } catch {
         if (alive() && seq === switchSeq) {
           root = prev;
-          if (prev.sessionID !== NEW_DRAFT_ID) chatChoice.dataset.session = prev.sessionID;
           syncRailActive(prev.sessionID, "");
-          transcript.commit(ticket, null);
-          notice.textContent = "Could not load the selected session transcript.";
+          notice.textContent = "Session switch could not be confirmed. Select a session to reconnect.";
+          stopChatPoll();
+        }
+      } finally {
+        if (alive() && seq === switchSeq) {
+          switching = false;
+          composer?.refresh();
+          if (boundSession !== null) scheduleChatPoll();
         }
       }
     });

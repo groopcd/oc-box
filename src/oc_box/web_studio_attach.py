@@ -399,11 +399,13 @@ class AttachedStudioOwner:
             snap = native_tabs.inspect(
                 self.owner.box, self.pinned_data(), connection=self._connection
             )
-            if snap.status == "valid" and snap.tabs:
+            if snap.status == "valid":
                 return list(snap.tabs), "saved", None
+            if snap.status == "missing":
+                return [], "missing", None
         except Exception:
             pass
-        return [], "missing", None
+        return [], "unavailable", None
 
     @staticmethod
     def _rail_item(row, tab_set, *, running_ids=(), assistant_map=None):
@@ -447,7 +449,7 @@ class AttachedStudioOwner:
         tab_set = set(tab_ids)
         rows = []
         try:
-            query = "/api/session?roots=true&limit=100&directory=" + quote(
+            query = "/api/session?parentID=null&limit=100&directory=" + quote(
                 self.workdir, safe=""
             )
             payload = self.api_request("GET", query)
@@ -1588,7 +1590,8 @@ class AttachedStudioOwner:
             if (
                 not isinstance(detail, dict)
                 or detail.get("id") != requested
-                or detail.get("parentID")
+                or detail.get("parentID") is not None
+                or (detail.get("time") or {}).get("archived") is not None
             ):
                 raise AttachedStudioError(
                     f"Session {requested} is not an active root session in this workspace."
@@ -1611,7 +1614,7 @@ class AttachedStudioOwner:
                     and not detail.get("parentID")
                     and not (
                         isinstance(detail.get("time"), dict)
-                        and detail["time"].get("archived")
+                        and detail["time"].get("archived") is not None
                     )
                 ):
                     return candidate
@@ -1619,8 +1622,9 @@ class AttachedStudioOwner:
                 pass
 
         try:
-            query = "/api/session?roots=true&limit=20&directory=" + quote(
-                self.workdir, safe=""
+            query = (
+                "/api/session?parentID=null&archived=false&limit=20&directory="
+                + quote(self.workdir, safe="")
             )
             payload = self.api_request("GET", query)
             rows = (
@@ -1643,7 +1647,7 @@ class AttachedStudioOwner:
                     row
                     for row in roots
                     if not isinstance(row.get("time"), dict)
-                    or not row["time"].get("archived")
+                    or row["time"].get("archived") is None
                 ]
                 if active:
                     return active[0]["id"]

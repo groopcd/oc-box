@@ -472,9 +472,12 @@ Switch session to reopen one.  OpenCode records tab membership/order,
 not the exact focused tab; oc-box chooses only a verified open,
 unarchived root.
 
-This behavior uses the audited native 2.2.6/2.2.7/2.3.0 storage
-contract.  Without saved native state for the current scope, V1 and
-legacy/first V2 launches retain latest-root selection.  Explicit
+This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and 2.6.1
+storage contracts.  OpenCode 2.6 saves tabs per server URL; oc-box keeps
+the normal workspace's private URL stable.  After upgrading from a build
+that changed the URL on every launch, reopen the tabs you want once from
+**Switch session**.  Without saved native state for the current scope,
+V1 and legacy/first V2 launches retain latest-root selection.  Explicit
 owning-launch ‘--resume’, import and model selections retain their
 deliberate selection behavior; ‘--new’ starts another conversation in
 the same environment.  Additional clients use only the existing owner's
@@ -6778,20 +6781,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200416
-Node: Lifecycle and persistence297338
-Node: Distribution images299757
-Node: Sessions and recovery305413
-Node: Devices and host permissions312099
-Node: Resource reports314456
-Node: Configuration and environment316796
-Node: Files328177
-Node: Exit status339087
-Node: Examples340495
-Node: Troubleshooting342663
-Node: Installation and manuals355330
-Node: Authors and license365914
-Node: See also366521
+Node: Options200647
+Node: Lifecycle and persistence297569
+Node: Distribution images299988
+Node: Sessions and recovery305644
+Node: Devices and host permissions312330
+Node: Resource reports314687
+Node: Configuration and environment317027
+Node: Files328408
+Node: Exit status339318
+Node: Examples340726
+Node: Troubleshooting342894
+Node: Installation and manuals355561
+Node: Authors and license366145
+Node: See also366752
 
 End Tag Table
 

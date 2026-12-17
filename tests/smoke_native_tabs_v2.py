@@ -1,4 +1,4 @@
-"""Provider-free native 2.3.0 PTY/tab-state integration, not host acceptance.
+"""Provider-free native PTY/tab-state integration, not host acceptance.
 
 python3 -B tests/smoke_native_tabs_v2.py --opencode /path/to/opencode-v2
 
@@ -240,7 +240,7 @@ def exercise(binary, root):
         )
     )
     release = opencode_compat.version(bounded([binary, "--version"], env, project))
-    require(release == "2.3.0", "This native tab fixture requires OpenCode 2.3.0.")
+    require(release in ("2.3.0", "2.6.1"), "Unexpected native tab fixture release.")
     data = {
         "id": "a" * 32,
         "project": str(project),
@@ -326,7 +326,7 @@ def exercise(binary, root):
             with client(selected, [keep]):
                 pass
             print(
-                "PASS: native 2.3.0 literal X close retains exact history; restart "
+                f"PASS: native {release} literal X close retains exact history; restart "
                 "selects only the remaining open root.",
                 flush=True,
             )

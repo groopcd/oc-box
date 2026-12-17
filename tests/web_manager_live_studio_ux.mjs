@@ -302,13 +302,15 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     assert.equal(currentSession, NEW_CHAT_DRAFT_ID);
     assert.equal(mainEl.findAll(n => n.dataset?.sessionId === NEW_CHAT_DRAFT_ID).length, 1);
 
-    // reportTuiSync(false) with valid TUI surfaces honest restart hint; true clears it
+    // A missing/unavailable TUI must not present local tab changes as synced.
     const footerEl = mainEl.findAll(n => n.classList.contains("studio-rail-footer"))[0];
     assert.ok(footerEl);
+    pollPayload.tuiStatus = "unavailable";
+    await shell.refreshRail();
     shell.reportTuiSync(false);
-    assert.ok(footerEl.textContent.includes("2.1.35+"));
+    assert.ok(footerEl.textContent.includes("not confirmed by the TUI"));
     shell.reportTuiSync(true);
-    assert.ok(!footerEl.textContent.includes("2.1.35+"));
+    assert.ok(!footerEl.textContent.includes("not confirmed by the TUI"));
 
     // Switch back to ses_tab1, then close ses_tab1 via its × button -> sends kind=14 close_tab & switches to ses_tab2
     shell.syncRailActive("ses_tab1", "Alpha");

@@ -1,6 +1,6 @@
 """Read-only native tab membership; never history inventory or last-active state.
 
-Contract checked in native v2.2.6, v2.2.7 and v2.3.0 sources:
+Contract checked in native v2.2.6, v2.2.7, v2.3.0 and v2.6.1:
 packages/tui/src/context/{session-tabs,storage}.tsx and config/index.tsx.
 Standard published builds use channel ``latest``. cli.json chooses the scope;
 state/opencode/latest/tui/tabs.json (or tabs-<server hash>.json from 2.6)
@@ -22,7 +22,8 @@ from pathlib import Path, PurePosixPath
 
 # Opening a browser is explicit browsing. Using saved membership to choose an
 # automatic startup/default session retains its separately audited versions.
-AUTO_RESUME_RELEASES = frozenset(("2.2.6", "2.2.7", "2.3.0"))
+LEGACY_AUTO_RESUME_RELEASES = frozenset(("2.2.6", "2.2.7", "2.3.0"))
+AUTO_RESUME_RELEASES = LEGACY_AUTO_RESUME_RELEASES | {"2.6.1"}
 MAX_PREFERENCES = 256 * 1024
 MAX_STATE = 1024 * 1024
 MAX_TABS = 4096

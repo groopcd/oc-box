@@ -2608,7 +2608,12 @@ export function mountLiveQuestions(mount, respond) {
   panel.append(heading, notice, cards);
   mount.parentNode.insertBefore(panel, mount);
   const displayed = new Map();
-  let currentScope = null;
+  let currentScope = null, fresh = false;
+
+  function setFresh(available) {
+    fresh = available;
+    for (const card of displayed.values()) card.refresh();
+  }
 
   function buildCard(item, scope) {
     const form = _liveEl(document, "form", "studio-question-card");
@@ -2663,45 +2668,56 @@ export function mountLiveQuestions(mount, respond) {
     dismiss.type = "button";
     buttons.append(submit, dismiss);
     form.append(buttons, status);
-    let writing = false;
+    let writing = false, unconfirmed = false;
+    const current = () => fresh && !unconfirmed && !form.hidden &&
+      currentScope === scope && form.isConnected;
+    const refresh = () => { submit.disabled = dismiss.disabled = writing || !current(); };
     async function send(event, answer) {
       event.preventDefault();
-      if (!event.isTrusted || writing || submit.disabled || currentScope !== scope || !form.isConnected) return;
-      writing = submit.disabled = dismiss.disabled = true;
+      if (!event.isTrusted || writing || !current()) return;
+      writing = true;
+      refresh();
       status.textContent = "";
       const payload = { sessionID: scope.sessionID, id: item.id };
       if (answer !== undefined) payload.answer = answer;
       let outcome;
-      try { outcome = await respond(scope, payload); }
+      try { outcome = await respond(scope, payload, current); }
       catch { outcome = { status: "unconfirmed" }; }
       if (currentScope !== scope || !form.isConnected) return;
       if (outcome?.status === "settled") {
         form.hidden = true;
         panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !notice.textContent;
       } else if (outcome?.status === "unconfirmed") {
+        unconfirmed = true;
         status.textContent = "The outcome could not be confirmed. Check this question in the OpenCode TUI.";
       } else {
         status.textContent = outcome?.status === "too-large"
           ? "The answers are too long. Shorten them or answer in the OpenCode TUI."
           : "OpenCode did not accept the action. The question may already have been resolved.";
-        submit.disabled = dismiss.disabled = false;
       }
       writing = false;
+      refresh();
     }
     form.addEventListener("submit", event => {
       const answer = Object.fromEntries(inputs.map(read => read()).filter(([, value]) => value?.length));
       void send(event, answer);
     });
     dismiss.addEventListener("click", event => { void send(event); });
-    return form;
+    return { form, refresh };
   }
 
   function clear() {
     currentScope = null;
+    fresh = false;
     displayed.clear();
     cards.replaceChildren();
     notice.textContent = "";
     panel.hidden = true;
+  }
+
+  function suspend() {
+    setFresh(false);
+    if (!panel.hidden) notice.textContent = "Pending questions could not be refreshed. Waiting for OpenCode.";
   }
 
   function update(scope, questions) {
@@ -2709,7 +2725,10 @@ export function mountLiveQuestions(mount, respond) {
       clear();
       currentScope = scope;
     }
-    if (!Array.isArray(questions?.items)) return;
+    if (!Array.isArray(questions?.items)) {
+      suspend();
+      return;
+    }
     const ids = new Set(questions.items.map(item => item.id));
     for (const [id, card] of displayed) {
       if (ids.has(id)) continue;
@@ -2720,15 +2739,16 @@ export function mountLiveQuestions(mount, respond) {
       const key = JSON.stringify(item.fields);
       const previous = displayed.get(item.id);
       if (previous?.key === key) continue;
-      const form = buildCard(item, scope);
-      if (previous) previous.form.replaceWith(form);
-      else cards.append(form);
-      displayed.set(item.id, { key, form });
+      const card = buildCard(item, scope);
+      if (previous) previous.form.replaceWith(card.form);
+      else cards.append(card.form);
+      displayed.set(item.id, { key, ...card });
     }
     notice.textContent = questions.more ? "Some questions are available only in the OpenCode TUI." : "";
     panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !questions.more;
+    setFresh(true);
   }
-  return { update, clear };
+  return { update, suspend, clear };
 }
 
 export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
@@ -3041,7 +3061,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     if (editor) editor.disabled = draft === null;
     const isSending = draft !== null && pending !== null && pending === draft;
     attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
-    button.disabled = !draft?.valid || pending !== null || staging || composing ||
+    button.disabled = options.canSend?.() === false || !draft?.valid || pending !== null || staging || composing ||
       (editor !== null && editor.value !== draft.text);
     button.classList.toggle("is-sending", isSending);
     button.setAttribute("aria-busy", String(isSending));
@@ -3113,7 +3133,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
 
   async function triggerSend() {
     const owner = draft;
-    if (owner === null || pending !== null || staging || composing ||
+    if (options.canSend?.() === false || owner === null || pending !== null || staging || composing ||
         !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
     const revision = owner.revision;
     const text = owner.text;
@@ -3310,7 +3330,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
       revalidate(draft);
       render();
       options.onInput?.(draft.text, editor);
-    }
+    } else render();
   }
 
   function focus() {
@@ -3538,8 +3558,8 @@ export function mountLiveStudioShell({
         tuiSyncHint = "";
         updateFooter();
       }
-    } else if (synced === false && railData.tuiStatus === "valid") {
-      tuiSyncHint = "TUI tab sync unavailable — restart workspace with oc-box 2.1.35+.";
+    } else if (synced === false) {
+      tuiSyncHint = "Tab change not confirmed by the TUI. Check its tab list before restarting.";
       updateFooter();
     }
   }
@@ -3743,8 +3763,8 @@ export function mountLiveStudioShell({
         if (!openTabs.some(t => t.id === target.id)) {
           markSessionOpened(target.id, target);
           void runLive(14, JSON.stringify({ action: "open_tab", sessionID: target.id }), { priority: true })
-            .then(res => reportTuiSync(res?.tuiSynced))
-            .catch(() => {});
+            .then(res => reportTuiSync(res?.tuiSynced === true))
+            .catch(() => reportTuiSync(false));
         }
         void switchSession(target.id, target.title);
       }
@@ -3763,8 +3783,8 @@ export function mountLiveStudioShell({
     renderRail(next ? next.id : (closingActive ? NEW_CHAT_DRAFT_ID : null));
     // FIFO-serialized with switchSession via withPriority so close_tab is never dropped.
     void runLive(14, JSON.stringify({ action: "close_tab", sessionID: sid }), { priority: true })
-      .then(res => reportTuiSync(res?.tuiSynced))
-      .catch(() => {});
+      .then(res => reportTuiSync(res?.tuiSynced === true))
+      .catch(() => reportTuiSync(false));
     if (closingActive) {
       if (next) {
         void switchSession(next.id, next.title);
@@ -3820,8 +3840,8 @@ export function mountLiveStudioShell({
         studioClosedTabs.delete(item.id);
         studioAddedTabs.set(item.id, item);
         void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { priority: true })
-          .then(res => reportTuiSync(res?.tuiSynced))
-          .catch(() => {});
+          .then(res => reportTuiSync(res?.tuiSynced === true))
+          .catch(() => reportTuiSync(false));
       }
       void switchSession(item.id, item.title);
     });
@@ -3845,7 +3865,9 @@ export function mountLiveStudioShell({
 
   let lastFooterBase = "Loading sessions…";
   function updateFooter() {
-    footer.textContent = tuiSyncHint ? `${lastFooterBase} ${tuiSyncHint}` : lastFooterBase;
+    footer.textContent = [lastFooterBase,
+      railData.tuiStatus === "unavailable" ? "Saved TUI tabs could not be verified." : "",
+      tuiSyncHint].filter(Boolean).join(" ");
   }
 
   function renderRail(overrideActiveId = null) {
@@ -3877,7 +3899,7 @@ export function mountLiveStudioShell({
 
     const layoutKey = JSON.stringify([
       isDraft,
-      railData.tuiStatus === "valid",
+      railData.tuiStatus,
       query,
       shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
       shownHist.map(it => [it.id, it.title]),
@@ -3892,7 +3914,8 @@ export function mountLiveStudioShell({
     if (isDraft || shownTabs.length > 0) {
       const h = document.createElement("p");
       h.className = "studio-rail-section";
-      h.textContent = railData.tuiStatus === "valid" ? "OPEN TUI TABS" : "OPEN TABS";
+      h.textContent = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs)
+        ? "OPEN TUI TABS" : "OPEN TABS";
       nodes.push(h);
       if (isDraft) {
         nodes.push(makeRailRow(

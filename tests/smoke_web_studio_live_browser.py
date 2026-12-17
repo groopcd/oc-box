@@ -34,6 +34,9 @@ import tempfile
 import termios
 import threading
 import time
+from urllib.parse import urlsplit
+
+from smoke_web_studio_live_v2 import http_req
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -340,7 +343,7 @@ def _measure_terminal(page) -> dict:
 def run_browser_smoke(
     opencode_bin: Path, browser_name: str, executable: Path | None
 ) -> dict:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     master, slave = pty.openpty()
 
@@ -415,6 +418,22 @@ def run_browser_smoke(
         native_version = re.search(rb"Native version: (2\.([0-9]+)\.[0-9]+)\r?\n", out)
         assert native_version, "Missing native OpenCode release in the fixture"
         expects_questions = int(native_version[2]) >= 6
+        manager = urlsplit(studio_url)
+        chat_path = "/oc-box/studio/chat"
+
+        def intercepted_chat(body):
+            return http_req(
+                manager.netloc,
+                manager.port,
+                "POST",
+                chat_path,
+                headers={
+                    "Origin": f"{manager.scheme}://{manager.netloc}",
+                    "Content-Type": "application/octet-stream",
+                },
+                body=body,
+            )
+
         threading.Thread(target=pump_tty, daemon=True).start()
 
         page_errors: list[str] = []
@@ -473,9 +492,41 @@ def run_browser_smoke(
                     answer.get_by_role("textbox", name="Type your own answer").fill(
                         "typed answer"
                     )
-                    answer.locator("xpath=ancestor::form").get_by_role(
+                    submit = answer.locator("xpath=ancestor::form").get_by_role(
                         "button", name="Submit answers"
-                    ).click()
+                    )
+
+                    def omit_questions(route):
+                        body = route.request.post_data_buffer
+                        if body and body[4] == 1:
+                            status, headers, raw = intercepted_chat(body)
+                            assert status == 200
+                            snapshot = json.loads(raw)
+                            snapshot.pop("questions", None)
+                            # Preserve native framing for the modified exact fixture body.
+                            data = json.dumps(snapshot, separators=(",", ":")).encode()
+                            route.fulfill(
+                                status=status,
+                                headers={
+                                    **{
+                                        name.lower(): value
+                                        for name, value in headers.items()
+                                    },
+                                    "content-length": str(len(data)),
+                                },
+                                body=data,
+                            )
+                        else:
+                            route.continue_()
+
+                    page.route("**" + chat_path, omit_questions)
+                    expect(submit).to_be_disabled(timeout=12_000)
+                    expect(
+                        answer.get_by_role("textbox", name="Type your own answer")
+                    ).to_have_value("typed answer")
+                    page.unroute("**" + chat_path, omit_questions)
+                    expect(submit).to_be_enabled(timeout=12_000)
+                    submit.click()
                     # The other native client cancels its form only after observing
                     # the exact answer; Studio must remove both cards without a reload.
                     questions.get_by_role(
@@ -695,10 +746,33 @@ def run_browser_smoke(
                 # 4d. First-click session switching + Option A per-session composer draft preservation
                 editor.click()
                 editor.type("UNSENT_TAB1_DRAFT")
-                page.locator(
+                second_tab = page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="second studio tab",
-                ).click()
+                )
+
+                def drop_switch_receipt(route):
+                    body = route.request.post_data_buffer
+                    if body and body[4] == 4:
+                        status, _, _ = intercepted_chat(body)
+                        assert status == 200, (
+                            "Synthetic native session switch was refused."
+                        )
+                        route.abort("failed")
+                    else:
+                        route.continue_()
+
+                page.route("**" + chat_path, drop_switch_receipt)
+                second_tab.click()
+                page.get_by_text(
+                    "Session switch could not be confirmed.", exact=False
+                ).wait_for(timeout=12_000)
+                assert page.locator(
+                    "#workspace-studio-composer button.send"
+                ).is_disabled()
+                assert editor.input_value() == "UNSENT_TAB1_DRAFT"
+                page.unroute("**" + chat_path, drop_switch_receipt)
+                second_tab.click()
                 one_click_check = page.evaluate(
                     """() => {
                       const cur = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]

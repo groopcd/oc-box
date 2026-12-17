@@ -94,15 +94,19 @@ class NativeTabRoutingTests(unittest.TestCase):
                 "ses_c",
             ),
         }
-        for name, (snapshot, options, expected) in cases.items():
-            with self.subTest(case=name):
+        matrix = [
+            (release, name, snapshot, options, expected)
+            for name, (snapshot, options, expected) in cases.items()
+            for release in (
+                ("2.3.2", "2.6.2")
+                if name == "newer-patch-no-auto-tab-selection"
+                else ("2.3.0", "2.6.1")
+            )
+        ]
+        for release, name, snapshot, options, expected in matrix:
+            with self.subTest(release=release, case=name):
                 newer_patch = name == "newer-patch-no-auto-tab-selection"
-                release = "2.3.2" if newer_patch else "2.3.0"
-                data = (
-                    {**self.data, "opencode_version": release}
-                    if newer_patch
-                    else self.data
-                )
+                data = {**self.data, "opencode_version": release}
                 args = box.parser().parse_args(["start", *options])
                 state = {
                     "last": "ses_c",
@@ -176,7 +180,8 @@ class NativeTabRoutingTests(unittest.TestCase):
         )
         for snapshot, current, expected in cases:
             with self.subTest(snapshot=snapshot, current=current):
-                owner = service.Owner(box, self.path, self.data)
+                data = {**self.data, "opencode_version": "2.6.1"}
+                owner = service.Owner(box, self.path, data)
                 owner.connection = self.connection
                 owner.publish(current)
                 observed, results, errors = [], [], []

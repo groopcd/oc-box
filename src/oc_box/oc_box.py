@@ -4125,7 +4125,7 @@ def config_archive(
     # Manual sync uses normal config transport but never needs the broader
     # reporting helper. Retain the pre-existing archive for its legacy releases.
     ui_reporting = native_tabs.supports_web_tabs(release) and (
-        not history_only or release in native_tabs.AUTO_RESUME_RELEASES
+        not history_only or release in native_tabs.LEGACY_AUTO_RESUME_RELEASES
     )
     preview_config = None
     if image_preview:
@@ -7271,7 +7271,8 @@ def launch_client(path, data, args, version, exported, owner=None):
         if (
             not isinstance(detail, dict)
             or detail.get("id") != explicit_web
-            or detail.get("parentID")
+            or detail.get("parentID") is not None
+            or (detail.get("time") or {}).get("archived") is not None
         ):
             raise BoxError(
                 f"Session {explicit_web} is not an active root session in this workspace."
