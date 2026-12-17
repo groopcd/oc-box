@@ -8,7 +8,7 @@ const MAX_ROWS = 512
 const MESSAGE_ID = /^msg[A-Za-z0-9_-]{1,125}$/
 const TOOL_ID = /^[A-Za-z0-9_.-]{1,128}$/
 const SESSION_ID = /^ses[A-Za-z0-9_-]{1,125}$/
-const COMPLETION_SOURCES = new Set(["shell", "subagent"])
+const COMPLETION_SOURCES = new Set(["shell", "subagent", "generate_image", "generate_video", "codemode"])
 
 function isID(value, pattern) {
   return typeof value === "string" && pattern.test(value)

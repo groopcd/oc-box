@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from urllib.parse import quote
 from urllib.request import Request, build_opener, ProxyHandler
 from unittest.mock import patch
 
@@ -28,6 +27,7 @@ APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(APP / "src"))
 from oc_box import oc_box as box, opencode_compat as compat, opencode_v2_io as bridge
+from smoke_session_sync_v2 import location_query, wait_catalog
 
 ACTION = "ocbox_permission_probe"
 BUILD_PLUGIN = "oc-box.build-permissions"
@@ -136,10 +136,6 @@ def write_plugin(directory, source):
     (directory / "index.js").write_text(source)
 
 
-def location_query(project):
-    return "?directory=" + quote(str(project), safe="")
-
-
 def session_info(request, ident):
     return request("GET", "/api/session/" + ident)["data"]
 
@@ -183,17 +179,34 @@ def evaluate(request, ident, expected, label, *, agent=None, resource="ask-targe
 
 
 def agents_snapshot(request, project):
+    rows = wait_catalog(
+        request,
+        "/api/agent" + location_query(project),
+        lambda rows: (
+            {"build", "plan", "fixture-child", "fixture-review", "fixture-hidden"}
+            <= {row["id"] for row in rows}
+        ),
+    )
     return {
         item["id"]: {key: item[key] for key in ("id", "mode", "hidden", "permissions")}
-        for item in request("GET", "/api/agent" + location_query(project))["data"]
+        for item in rows
     }
 
 
-def assert_plugins(request, project, *, generated):
+def assert_plugins(request, project, *, generated, removal=False):
     # As in smoke_v2.py and the production plugins readiness probe, force the
     # native location's integration/plugin initialization before reading state.
     request("GET", "/api/model/default" + location_query(project))
-    plugins = request("GET", "/api/plugin" + location_query(project))["data"]
+    if generated:
+        plugins = bridge.ready_plugins(request, str(project))
+    elif removal:
+        plugins = wait_catalog(
+            request,
+            "/api/plugin" + location_query(project),
+            lambda rows: any(row.get("id") == TOOL_PLUGIN for row in rows),
+        )
+    else:
+        plugins = request("GET", "/api/plugin" + location_query(project))["data"]
     indexed = {item["id"]: item for item in plugins}
     if generated:
         assert (
@@ -684,7 +697,7 @@ def main(binary):
         removed = {key: value for key, value in final.items() if key != "plugins"}
         removal_env = {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(removed)}
         with private_server(binary, removal_env, project) as request:
-            assert_plugins(request, project, generated=False)
+            assert_plugins(request, project, generated=False, removal=True)
             removal_control = create_session(
                 request, project, agent="build", permissions=ASK_RULES
             )
@@ -755,9 +768,11 @@ def main(binary):
                 )
                 selectable = [
                     item
-                    for item in request("GET", "/api/agent" + location_query(project))[
-                        "data"
-                    ]
+                    for item in wait_catalog(
+                        request,
+                        "/api/agent" + location_query(project),
+                        lambda rows: {"build", "plan"} <= {row["id"] for row in rows},
+                    )
                     if item["mode"] != "subagent" and not item["hidden"]
                 ]
                 assert selectable[0]["id"] == "build", selectable
@@ -817,14 +832,21 @@ def main(binary):
                     )
                 )
                 request("POST", "/api/location/reload")
-                selectable = [
-                    item
-                    for item in request("GET", "/api/agent" + location_query(project))[
-                        "data"
-                    ]
-                    if item["mode"] != "subagent" and not item["hidden"]
-                ]
-                assert selectable[0]["id"] == "plan", selectable
+                wait_catalog(
+                    request,
+                    "/api/agent" + location_query(project),
+                    lambda rows: (
+                        next(
+                            (
+                                row["id"]
+                                for row in rows
+                                if row["mode"] != "subagent" and not row["hidden"]
+                            ),
+                            None,
+                        )
+                        == "plan"
+                    ),
+                )
                 evaluator_matrix(
                     request,
                     project,

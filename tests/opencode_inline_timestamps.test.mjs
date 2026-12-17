@@ -170,9 +170,11 @@ test("finished notices use their own exact whole-message anchors and recorded ti
   const shell = row(undefined)
   const child = row(undefined)
   const script = row(undefined)
+  const image = row(undefined)
+  const video = row(undefined)
   const unknown = row("msg_unproved")
   const failed = row(undefined)
-  const root = frame([nativePrompt, shell, child, script, unknown, failed])
+  const root = frame([nativePrompt, shell, child, script, image, video, unknown, failed])
   const adapter = decorator()
   const notice = (id, source, created, state = "completed") => ({
     id, type: "synthetic", time: { created, completed: 100 }, metadata: { source, state },
@@ -183,10 +185,12 @@ test("finished notices use their own exact whole-message anchors and recorded ti
     notice("msg_shell", "shell", 4),
     notice("msg_child", "subagent", 5),
     notice("msg_script", "codemode", 6),
+    notice("msg_image", "generate_image", 9),
+    notice("msg_video", "generate_video", 10),
     notice("msg_unproved", "shell", 7),
     notice("msg_failed", "shell", 8, "error"),
   ]
-  const nodes = { msg_shell: shell, msg_child: child, msg_script: script, msg_failed: failed }
+  const nodes = { msg_shell: shell, msg_child: child, msg_script: script, msg_image: image, msg_video: video, msg_failed: failed }
   const anchors = {
     get(target) {
       const node = nodes[target.ref.messageID]
@@ -196,12 +200,15 @@ test("finished notices use their own exact whole-message anchors and recorded ti
   const input = { root, sessionID: "ses_example", messages }
   adapter.update({ ...input, completion: { anchors, pending: [{ id: "msg_child" }] } })
   assert.equal(shell.children[1].content, `${localTimestamp(4)} · notice recorded`)
+  assert.equal(script.children[1].content, `${localTimestamp(6)} · notice recorded`)
+  assert.equal(image.children[1].content, `${localTimestamp(9)} · notice recorded`)
+  assert.equal(video.children[1].content, `${localTimestamp(10)} · notice recorded`)
   assert.equal(nativePrompt.children[1].content, localTimestamp(1))
-  assert.deepEqual([child.children.length, script.children.length, unknown.children.length, failed.children.length], [1, 1, 1, 1])
+  assert.deepEqual([child.children.length, unknown.children.length, failed.children.length], [1, 1, 1])
   adapter.update({ ...input, completion: { anchors, pending: [] } })
   assert.equal(child.children[1].content, `${localTimestamp(5)} · notice recorded`)
   adapter.update({ ...input, completion: { anchors } })
-  assert.deepEqual([shell.children.length, child.children.length, script.children.length], [1, 1, 1])
+  assert.deepEqual([shell, child, script, image, video].map(item => item.children.length), [1, 1, 1, 1, 1])
   assert.equal(nativePrompt.children.length, 2)
 })
 

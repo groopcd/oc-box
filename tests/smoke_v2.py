@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import termios
-from urllib.parse import quote
+from urllib.parse import urlsplit
 from urllib.request import (
     Request,
     build_opener,
@@ -46,6 +46,7 @@ from oc_box import (
     workspace_service,
 )
 from interrupted_v1_fixture import create_interrupted_history
+from smoke_session_sync_v2 import location_query, wait_catalog
 
 
 def host_fixture_probe(binary):
@@ -449,10 +450,13 @@ export const Fixture = async () => ({
             )
         )
         with patch.dict(os.environ, env, clear=True), bridge.server(binary) as request:
-            query = "?directory=" + quote(str(project), safe="")
-            request("GET", "/api/model/default" + query)
-            agents = request("GET", "/api/agent" + query)["data"]
-            plugins = request("GET", "/api/plugin" + query)
+            query = location_query(project)
+            plugins = bridge.ready_plugins(request, str(project))
+            agents = wait_catalog(
+                request,
+                "/api/agent" + query,
+                lambda rows: {"build", "plan"} <= {item["id"] for item in rows},
+            )
         build = next(agent for agent in agents if agent["id"] == "build")
         plan = next(agent for agent in agents if agent["id"] == "plan")
         for action in ("shell", "edit", "read"):
@@ -754,9 +758,8 @@ export const Fixture = async () => ({
                 patch.dict(os.environ, env, clear=True),
                 bridge.server(binary) as request,
             ):
-                query = "?directory=" + quote(str(project), safe="")
-                request("GET", "/api/model/default" + query)
-                plugins = request("GET", "/api/plugin" + query)["data"]
+                query = location_query(project)
+                plugins = bridge.ready_plugins(request, str(project))
                 assert all(item["state"]["status"] == "active" for item in plugins), (
                     plugins
                 )
@@ -781,9 +784,8 @@ export const Fixture = async () => ({
                     patch.dict(os.environ, env, clear=True),
                     bridge.server(binary) as request,
                 ):
-                    query = "?directory=" + quote(str(project), safe="")
-                    request("GET", "/api/model/default" + query)
-                    plugins = request("GET", "/api/plugin" + query)["data"]
+                    query = location_query(project)
+                    plugins = bridge.ready_plugins(request, str(project))
                     failed = [
                         item for item in plugins if item["state"]["status"] == "failed"
                     ]
@@ -1389,10 +1391,29 @@ export const Fixture = async () => ({
                             ),
                             timeout=15,
                         ) as response:
-                            assert response.url.endswith(gateway.session_route()), (
-                                response.url
-                            )
+                            landed = urlsplit(response.url)
                             assert b"<html" in response.read().lower()
+                        if landed.fragment:
+                            assert landed.fragment == "pair=" + pair["code"]
+                            with browser.open(
+                                Request(
+                                    gateway.url + "/auth/connect/" + pair["code"],
+                                    headers={"Accept": "application/json"},
+                                ),
+                                timeout=10,
+                            ) as response:
+                                token = json.load(response)["token"]
+                            browser.addheaders.append(
+                                (
+                                    "Authorization",
+                                    "Basic "
+                                    + base64.b64encode(
+                                        ("opencode:" + token).encode()
+                                    ).decode(),
+                                )
+                            )
+                        else:
+                            assert landed.path == gateway.session_route()
                         with browser.open(
                             gateway.url + "/api/session/" + ident, timeout=10
                         ) as response:

@@ -121,9 +121,17 @@ def _rows(reply):
     for row in rows:
         if (
             type(row) is not dict
-            or set(row) != ROW_KEYS
+            or set(row) not in (ROW_KEYS, ROW_KEYS | {"root"})
             or any(not _matches(SESSION, row[key]) for key in ("session", "parent"))
             or row["session"] == row["parent"]
+            or (
+                "root" in row
+                and (
+                    not _matches(SESSION, row["root"])
+                    or not row["parent_is_child"]
+                    or row["root"] in (row["session"], row["parent"])
+                )
+            )
             or row["session"] in result
             or not _matches(AGENT, row["agent"])
             or not _matches(MESSAGE, row["message"])
@@ -172,14 +180,13 @@ def _orphan_shell_count(reply):
 
 
 def _quiet_leaf(row):
-    return not any(
+    return (not row["parent_is_child"] or "root" in row) and not any(
         row[key]
         for key in (
             "compacting",
             "archived",
             "child_revert",
             "parent_revert",
-            "parent_is_child",
             "parent_archived",
             "shell_or_compaction_running",
             "child_count",
@@ -415,7 +422,9 @@ class Owner:
             "target": None
             if target is None
             else {
-                key: target[key] for key in ("session", "parent", "agent", "message")
+                key: target[key]
+                for key in ("session", "parent", "root", "agent", "message")
+                if key in target
             },
             "expect": expect,
         }
@@ -503,7 +512,8 @@ class Owner:
         if (
             observed is None
             or any(
-                observed[key] != reviewed[key] for key in ("parent", "agent", "message")
+                observed.get(key) != reviewed.get(key)
+                for key in ("parent", "root", "agent", "message")
             )
             or not _quiet_leaf(observed)
         ):
@@ -954,7 +964,9 @@ def guide(box, args):
             candidates = [
                 row
                 for row in eligible_all
-                if not (active | recent).intersection((row["session"], row["parent"]))
+                if not (active | recent).intersection(
+                    (row["session"], row["parent"], row.get("root"))
+                )
             ]
             skipped_active = len(eligible_all) - len(candidates)
             if not candidates:

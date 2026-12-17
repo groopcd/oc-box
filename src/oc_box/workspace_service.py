@@ -1996,19 +1996,17 @@ def main():
                         if status in (200, 204):
                             cancelled += 1
 
-        # 3. Bounded second-pass foreground interrupt if Step 2 cancelled any
-        #    background jobs: catches newly-woken parent sessions without re-posting
-        #    to sessions already interrupted in Step 1.
-        if (
-            cancelled > 0
-            and active_supported
-            and not auth_failed
-            and len(attempted_sids) < MAX_SESSIONS
-        ):
+        # A cancelled child can wake its parent, whose interruption can wake
+        # the root of a depth-two tree. Later sweeps skip previously attempted IDs.
+        woke_parent = cancelled > 0
+        for _ in range(2):
             left = deadline - time.monotonic()
-            if left > 0.35:
-                time.sleep(min(0.15, left * 0.25))
-                interrupt_active_sessions(skip_attempted=True)
+            if not woke_parent or not active_supported or auth_failed or left <= 0.35:
+                break
+            before = interrupted
+            time.sleep(min(0.15, left * 0.25))
+            interrupt_active_sessions(skip_attempted=True)
+            woke_parent = interrupted > before
 
         emit(
             jobs_supported or active_supported,
@@ -2724,6 +2722,16 @@ class Owner:
         script = (box.PACKAGE / "opencode_v2_io.py").read_text()
         execution_data = self.data
         worker = [*_SYSTEM_PYTHON_HELPER, "-c", script, "lease", box.CONTAINER_OPENCODE]
+        if not (named or guest):
+            if __package__:
+                from . import native_tabs
+            else:
+                import native_tabs
+            port = native_tabs.owner_port(
+                self.data.get("opencode_version"), self.data["id"]
+            )
+            if port:
+                worker.append(str(port))
         if named:
             if __package__:
                 from . import web_named_protocol

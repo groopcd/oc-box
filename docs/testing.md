@@ -2119,6 +2119,9 @@ failure behavior. `test_native_tabs` checks bounded read-only native state and
 selection; `test_native_tab_routing` composes that policy with actual launcher
 selection and controller callbacks. Closing tabs must not remove exported
 sessions, invent a conversation at home or reactivate archived roots.
+On OpenCode 2.6 and later, `tests/smoke_ui_state_v2.py` also checks that the
+native client restores its saved tabs after the private server restarts on
+the same loopback URL. The reader selects only the file for that URL.
 
 Controller `info` refreshes hold a temporary metadata lease; only `attach`
 retains it after the reply. Admission inventory uses the isolated providerless

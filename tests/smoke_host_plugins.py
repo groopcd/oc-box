@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 from unittest.mock import patch
-from urllib.parse import quote
+from smoke_session_sync_v2 import location_query, wait_catalog
 
 APP = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
@@ -170,9 +170,15 @@ def main(binary, copied_sources=None):
                 patch.dict(os.environ, env, clear=True),
                 bridge.server(binary) as request,
             ):
-                query = "?directory=" + quote(str(project), safe="")
+                query = location_query(project)
                 request("GET", "/api/model/default" + query)
-                plugins = request("GET", "/api/plugin" + query)["data"]
+                plugins = wait_catalog(
+                    request,
+                    "/api/plugin" + query,
+                    lambda rows: any(
+                        item.get("id") == "oc-box.host-sandbox" for item in rows
+                    ),
+                )
                 assert all(item["state"]["status"] == "active" for item in plugins), [
                     (item.get("id"), item["state"]["status"]) for item in plugins
                 ]

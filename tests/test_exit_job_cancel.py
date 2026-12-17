@@ -688,7 +688,7 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                 )
             self.assertEqual(stopped, 1)
 
-    def test_second_pass_interrupts_parent_woken_by_job_cancel_and_records_journal(
+    def test_bounded_passes_interrupt_ancestors_woken_by_job_cancel_and_record_journal(
         self,
     ):
         from oc_box import activity_log, lifecycle_output
@@ -701,9 +701,9 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                 "status": "running",
             }
         ]
-        # Before job cancel, only ses_child_1 is active; once job cancel POST runs,
-        # ses_parent_wake_1 wakes up in /api/session/active!
-        cancelled_flag = [False]
+        # Cancelling the child's job wakes its parent. Interrupting the parent
+        # wakes the root on the next activity read.
+        woken = set()
         with _MockJobServer(
             active_body=json.dumps(
                 {"data": {"ses_child_1": {"type": "running"}}}
@@ -714,12 +714,12 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
             orig_do_post = srv.server.RequestHandlerClass.do_POST
 
             def _dynamic_get(handler_self):
-                if handler_self.path == "/api/session/active" and cancelled_flag[0]:
+                if handler_self.path == "/api/session/active" and woken:
                     body = json.dumps(
                         {
                             "data": {
                                 "ses_child_1": {"type": "running"},
-                                "ses_parent_wake_1": {"type": "running"},
+                                **{sid: {"type": "running"} for sid in sorted(woken)},
                             }
                         }
                     ).encode("utf-8")
@@ -734,7 +734,9 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
 
             def _track_cancel(handler_self):
                 if handler_self.path.endswith("/cancel"):
-                    cancelled_flag[0] = True
+                    woken.add("ses_parent_wake_1")
+                if handler_self.path == "/api/session/ses_parent_wake_1/interrupt":
+                    woken.add("ses_root_wake_1")
                 orig_do_post(handler_self)
 
             with tempfile.TemporaryDirectory() as tmp_root:
@@ -757,9 +759,7 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                     stopped = service.cancel_background_jobs_on_exit(
                         box, self.data, srv.connection(), timeout=6.0
                     )
-                # 1 child interrupt (Pass 1) + 1 job cancel + 1 woken parent interrupt (Pass 2) = 3!
-                # And ses_child_1 MUST NOT be double-interrupted in Pass 2!
-                self.assertEqual(stopped, 3)
+                self.assertEqual(stopped, 4)
                 int_posts = [
                     p
                     for m, p, *_ in srv.requests
@@ -770,6 +770,7 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                     [
                         "/api/session/ses_child_1/interrupt",
                         "/api/session/ses_parent_wake_1/interrupt",
+                        "/api/session/ses_root_wake_1/interrupt",
                     ],
                 )
                 events = [
@@ -781,7 +782,7 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                 self.assertEqual(events[0]["stage"], "history-cancel")
                 self.assertEqual(events[0]["outcome"], "success")
                 self.assertEqual(
-                    events[0]["metrics"], {"jobs_cancelled": 1, "interrupted": 2}
+                    events[0]["metrics"], {"jobs_cancelled": 1, "interrupted": 3}
                 )
 
     def test_wait_history_after_exit_cancel_fast_fails_on_static_retained_jobs_and_foreground(
