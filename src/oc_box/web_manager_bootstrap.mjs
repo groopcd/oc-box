@@ -335,7 +335,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   function controls() {
     chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
-      opening || (!stockMounted && attempted) || !frameHost.hidden;
+      opening || (!stockMounted && attempted) || !frameHost.hidden ||
+      (liveRail && root.sessionID !== sessionID);
     refresh.disabled = pending !== null || opening;
     if (checkTurn && turnStatus) {
       checkTurn.hidden = turnStatus.hidden = !originalVisible();
@@ -723,7 +724,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         !opening && stockMounted && mount.hidden) show(false);
   });
   stock.addEventListener("click", async event => {
-    if (!event.isTrusted || !active() || opening ||
+    if (!event.isTrusted || !active() || opening || (liveRail && root.sessionID !== sessionID) ||
         (pending && !(stockMounted && followingRead()))) return;
     if (stockMounted) {
       if (stockFrame.parentNode === frameHost && stockFrame.contentWindow) show(true);

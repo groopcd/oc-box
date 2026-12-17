@@ -138,6 +138,33 @@ def _workspace(home, endpoint, version="2.3.2"):
 
 
 class NativePairTests(unittest.TestCase):
+    def test_json_pairing_checks_identity_with_basic_and_keeps_cookie_off_the_wire(
+        self,
+    ):
+        version = "2.6.1"
+        with self._fixture(
+            version=version, override={3: _json_wire({"token": VALUE})}
+        ) as (
+            data,
+            connection,
+            requests,
+        ):
+            credential = self._pair(data, connection)
+            auth = "Basic " + base64.b64encode(f"opencode:{VALUE}".encode()).decode()
+            self.assertEqual(len(requests), 5)
+            self.assertEqual(requests[3][1]["accept"], "application/json")
+            self.assertEqual(requests[4][1]["authorization"], auth)
+            self.assertTrue(all("cookie" not in fields for _, fields in requests))
+            self.assertEqual(
+                credential.upstream_auth_header(
+                    binding=WebBinding(data["id"], "fixture-owner", ORIGIN.value),
+                    endpoint=connection["url"],
+                    origin=ORIGIN,
+                    version=version,
+                ),
+                ("Authorization", auth),
+            )
+
     def _pair(self, data, connection, origin=ORIGIN, owner_current=None):
         binding = WebBinding(data["id"], "fixture-owner", origin.value)
         if owner_current is None:

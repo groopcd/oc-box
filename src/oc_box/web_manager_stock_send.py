@@ -42,10 +42,15 @@ def target(selected):
     return selected.detail + b"/prompt"
 
 
-def request(site, selected, cookie, prompt):
+def request(site, selected, cookie, prompt, *, auth_header=None):
+    auth_line = (
+        f"{auth_header[0]}: {auth_header[1]}"
+        if auth_header is not None
+        else f"Cookie: {cookie}"
+    )
     head = (
         f"POST {target(selected).decode('ascii')} HTTP/1.1\r\n"
-        f"Host: {site.authority}\r\nOrigin: {site.origin}\r\nCookie: {cookie}\r\n"
+        f"Host: {site.authority}\r\nOrigin: {site.origin}\r\n{auth_line}\r\n"
         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
         f"Content-Type: application/json\r\nContent-Length: {len(prompt.raw)}\r\n\r\n"
     )

@@ -212,15 +212,15 @@ class NamedAppIngress:
             ):
                 raise StaleAppSessionError()
             try:
-                native_cookie = session.native_cookie.upstream_cookie(
+                auth_header = session.native_cookie.upstream_auth_header(
                     binding=self._binding,
                     endpoint=self._endpoint,
                     origin=self._origin,
                     version=self._native_version,
                 )
             except web_native_pair.NativePairError:
-                native_cookie = None
-            if native_cookie is None:
+                auth_header = None
+            if auth_header is None:
                 # A private credential that no longer matches this lease
                 # is not a reason to pair again or try another endpoint.
                 self.close()
@@ -237,7 +237,7 @@ class NamedAppIngress:
                     (
                         ("Host", self._origin.value.removeprefix("https://")),
                         ("Origin", self._origin.value),
-                        ("Cookie", native_cookie),
+                        auth_header,
                     ),
                     use,
                 )

@@ -30,10 +30,31 @@ class _Peer:
     """Bounded HTTP exchange on one already owned OGD pipe pair."""
 
     def __init__(
-        self, tunnel, binding, cookie, deadline, *, check, current, identity=None
+        self,
+        tunnel,
+        binding,
+        cookie,
+        deadline,
+        *,
+        check,
+        current,
+        identity=None,
+        auth_header=None,
     ):
         if web_studio_guest._native_headers(binding, cookie) is None:
             _refuse()
+        if auth_header is not None:
+            if (
+                type(auth_header) is not tuple
+                or len(auth_header) != 2
+                or auth_header[0] not in ("Authorization", "Cookie")
+                or type(auth_header[1]) is not str
+                or not auth_header[1]
+            ):
+                _refuse()
+            self._auth_line = f"{auth_header[0]}: {auth_header[1]}"
+        else:
+            self._auth_line = "Cookie: " + cookie
         self.tunnel = tunnel
         self._binding = binding
         self._cookie = cookie
@@ -90,7 +111,7 @@ class _Peer:
             f"{'POST' if post else 'GET'} {path} HTTP/1.1",
             "Host: " + self._binding.authority,
             "Origin: " + self._binding.origin,
-            "Cookie: " + self._cookie,
+            self._auth_line,
             "Accept: application/json",
             "Accept-Encoding: identity",
             "Connection: " + ("close" if closing else "keep-alive"),

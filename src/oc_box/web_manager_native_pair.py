@@ -5,7 +5,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
+import json
 import re
+import secrets
 import ssl
 from threading import Event, current_thread
 from time import monotonic, sleep
@@ -64,8 +66,12 @@ _ASSET_MIME = {
     b"ico": ("image/x-icon", "image/vnd.microsoft.icon"),
     b"png": ("image/png",),
     b"ttf": ("font/ttf",),
+    b"otf": ("font/otf",),
     b"woff": ("font/woff",),
     b"woff2": ("font/woff2",),
+    b"wasm": ("application/wasm",),
+    b"json": ("application/json",),
+    b"wav": ("audio/wav", "audio/x-wav"),
     b"webmanifest": ("application/manifest+json",),
 }
 _CSP_PREFIX = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
@@ -140,6 +146,38 @@ class _Counted:
         self.cancelled.set()
 
 
+def _uses_token_auth(transport):
+    return getattr(transport, "_native_token", None) is not None
+
+
+def _upstream_cred(transport, cookie):
+    return (
+        {"auth": native._basic_token_auth(transport._native_token)}
+        if _uses_token_auth(transport)
+        else {"cookie": cookie}
+    )
+
+
+def _token_auth_option(transport):
+    if _uses_token_auth(transport):
+        return {
+            "auth_header": (
+                "Authorization",
+                native._basic_token_auth(transport._native_token),
+            )
+        }
+    return {}
+
+
+def _hidden_credentials(transport, cookie):
+    password, auth = _auth(transport._owner)
+    hidden = (password, auth[6:], cookie.split("=", 1)[-1])
+    if _uses_token_auth(transport):
+        token = transport._native_token
+        hidden += (token, native._basic_token_auth(token)[6:])
+    return hidden
+
+
 def _wire(site, method, path, *, auth=None, cookie=None, accept=None, keep_alive=False):
     if accept is None:
         accept = (
@@ -182,6 +220,17 @@ def _identity(raw, scope):
     info = native._identity(native._reply(raw), identity.endpoint, identity.version)
     if info["pid"] != identity.native_pid:
         native._refuse()
+
+
+def _project_options(value, fields, limit):
+    return (
+        type(value) is dict
+        and value.keys() <= fields
+        and all(
+            type(text) is str and len(text.encode("utf-8")) <= limit
+            for text in value.values()
+        )
+    )
 
 
 def _checked_stock_reply(
@@ -236,6 +285,9 @@ def _checked_stock_reply(
         if (stock_entry or asset is not None)
         else set()
     )
+    rune = native._prefers_json_pair(version)
+    if rune and extra_headers:
+        extra_headers.add("etag")
     if chunked:
         if html and not stock_entry:
             native._refuse()
@@ -269,9 +321,9 @@ def _checked_stock_reply(
         native._refuse()
     mime = headers.get("content-type", [""])[0].lower()
     if asset is not None:
-        suffix = asset.rsplit(b".", 1)[1]
+        suffix = compat.stock_asset_suffix(asset)
         mimes = _ASSET_MIME[suffix]
-        if suffix in (b"js", b"css", b"webmanifest"):
+        if suffix in (b"js", b"css", b"webmanifest", b"json"):
             mimes += tuple(
                 base + charset
                 for base in mimes
@@ -287,7 +339,10 @@ def _checked_stock_reply(
         if (
             mime not in mimes
             or not body_ok
-            or cache != ["public, max-age=31536000, immutable"]
+            or (
+                cache != ["public, max-age=31536000, immutable"]
+                and not (rune and cache == ["no-cache"])
+            )
             or vary
             not in (
                 "accept-encoding",
@@ -387,7 +442,9 @@ def _checked_startup_metadata(raw, scope, path, *, max_body=None):
     for row in value:
         if (
             type(row) is not dict
-            or not required <= row.keys() <= required | {"name", "vcs"}
+            or not required
+            <= row.keys()
+            <= required | {"name", "vcs", "icon", "commands"}
             or type(ident := row["id"]) is not str
             or _PROJECT_ID.fullmatch(ident) is None
             or ident in seen
@@ -410,6 +467,16 @@ def _checked_startup_metadata(raw, scope, path, *, max_body=None):
             or (
                 "vcs" in row
                 and (type(row["vcs"]) is not str or _VCS.fullmatch(row["vcs"]) is None)
+            )
+            or (
+                "icon" in row
+                and not _project_options(
+                    row["icon"], {"url", "override", "color"}, 4096
+                )
+            )
+            or (
+                "commands" in row
+                and not _project_options(row["commands"], {"start"}, 4096)
             )
         ):
             native._refuse()
@@ -637,6 +704,7 @@ class OriginalPairTransport:
         self._return_enabled = False
         self._before_mount_enabled = False
         self._return_cookie_digest = None
+        self._native_token = None
         self._stock_mount = False
         self._stock_events = False
         self._selected = self._selected_project = None
@@ -646,6 +714,7 @@ class OriginalPairTransport:
         self._workspace_only = False
         self._native_turn_verified = False
         self._stock_cookie_digest = None
+        self._rune_view_digest = None
         self._asset_cookie_digest = None
         self._reserve_ttl = 30
 
@@ -943,6 +1012,8 @@ class OriginalPairTransport:
                 stock_session,
                 self._owner.owner.box.container_project(self._owner.pinned_data()),
                 live=owners._is_attached(self._owner),
+                rune=auto_panels
+                and native._prefers_json_pair(self._owner.identity.version),
             )
             self._active_chat_session = stock_session
         chat_handler = self._run_chat if chat else None
@@ -1129,7 +1200,17 @@ class OriginalPairTransport:
             )
 
         raw = exchange_one(
-            _wire(site, "GET", "/auth/connect/" + attempt.code), effect=True
+            _wire(
+                site,
+                "GET",
+                "/auth/connect/" + attempt.code,
+                accept=(
+                    "application/json"
+                    if native._prefers_json_pair(scope.identity.version)
+                    else "text/html"
+                ),
+            ),
+            effect=True,
         )
         password, auth = _auth(self._owner)
         if any(
@@ -1137,17 +1218,46 @@ class OriginalPairTransport:
             for secret in (password, auth[6:], attempt.code)
         ):
             native._refuse()
-        token = native._parse_cookie(native._reply(raw), site.authority)
+        parsed_reply = native._reply(raw)
+        token_mode = parsed_reply[0] == 200 and native._prefers_json_pair(
+            scope.identity.version
+        )
+        if not token_mode:
+            token = native._parse_cookie(parsed_reply, site.authority)
+            browser_raw = raw
+            cookie = native._cookie_name(site.authority) + "=" + token
+            upstream = {"cookie": cookie}
+        else:
+            token = native._parse_token(parsed_reply)
+            # The browser proves possession of a listener-local cookie. The
+            # redeemed credential is usable against the native server and stays
+            # entirely on this side of the relay.
+            cookie = f"{native._cookie_name(site.authority)}={secrets.token_urlsafe(7)}.{secrets.token_urlsafe(32)}"
+            upstream = {"auth": native._basic_token_auth(token)}
+            browser_raw = (
+                "HTTP/1.1 302 Found\r\n"
+                "Location: /\r\n"
+                f"Set-Cookie: {cookie}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax\r\n"
+                f"Access-Control-Allow-Origin: {site.origin}\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
         # Check the browser-facing envelope before using the cookie. Only
         # the later possession seam may write the unchanged checked bytes.
-        result = possession.NativeReply(attempt, raw)
-        if possession._checked_reply(result, attempt) is not raw:
+        result = possession.NativeReply(attempt, browser_raw)
+        if possession._checked_reply(result, attempt) is not browser_raw:
             native._refuse()
-        cookie = native._cookie_name(site.authority) + "=" + token
-        _identity(exchange_one(_wire(site, "GET", "/api/info", cookie=cookie)), scope)
+        _identity(
+            exchange_one(_wire(site, "GET", "/api/info", **upstream)),
+            scope,
+        )
+        if not checked(deadline):
+            native._refuse()
+        if token_mode:
+            self._native_token = token
         if self._document_enabled:
             self._checked_pairing = possession._CheckedPairing(
-                attempt.listening, attempt.exchange, sha256(raw).digest()
+                attempt.listening, attempt.exchange, sha256(browser_raw).digest()
             )
         if self._return_enabled or self._before_mount_enabled:
             # Keep only a comparison digest, never the issued raw cookie.
@@ -1246,6 +1356,8 @@ class OriginalPairTransport:
                     ):
                         native._refuse()
                     digest = self._stock_cookie_digest
+                if not asset_read and cookie.startswith("rune-"):
+                    digest = self._rune_view_digest
                 matches = (
                     state._stock_entry is attempt.entry
                     and digest is not None
@@ -1292,7 +1404,13 @@ class OriginalPairTransport:
         def fetch(path, *, max_body=native._MAX_BODY, accept=None, inspect=True):
             return self._exchange(
                 scope,
-                _wire(site, "GET", path, cookie=cookie, accept=accept),
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                    accept=accept,
+                ),
                 deadline,
                 cheap,
                 checked,
@@ -1303,10 +1421,9 @@ class OriginalPairTransport:
             )
 
         def checked_output(raw, *, assets_linked=False, session_project=None):
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             return possession._StockReply(
@@ -1323,7 +1440,7 @@ class OriginalPairTransport:
             raw = fetch(
                 path.decode("ascii"),
                 max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
-                accept=_ASSET_MIME[path.rsplit(b".", 1)[1]][0],
+                accept=_ASSET_MIME[compat.stock_asset_suffix(path)][0],
                 inspect=False,
             )
             try:
@@ -1358,7 +1475,24 @@ class OriginalPairTransport:
             profile, path = attempt.profile, attempt.path
             rule = profile.reads[path]
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
+            if rule.kind == "info":
+                raw = read_fetch("/api/info")
+                _identity(raw, scope)
+                _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
+                return checked_output(raw)
             _identity(read_fetch("/api/info"), scope)
+            if rule.kind == "roots":
+                # The Rune startup list must contain only the original mount's
+                # verified session, even when native has other workspace roots.
+                limit = profile.reads[profile.detail].max_body
+                detail = read_fetch(profile.detail.decode("ascii"), max_body=limit)
+                _checked_stock_reply(detail, site, html=False, session_limit=limit)
+                session_view.check_detail(detail, profile, attempt.project)
+                row = session_view._envelope(detail, limit)["data"]
+                body = json.dumps(
+                    {"data": [row], "cursor": {"next": None, "previous": None}}
+                ).encode("utf-8")
+                return checked_output(ingress.page.reply(body, b"application/json"))
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
             raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
@@ -1392,7 +1526,14 @@ class OriginalPairTransport:
                 project = _checked_selected(
                     fetch, site, profile, self._selected_project
                 )
-            mount = "/" if profile is None else profile.mount.decode("ascii")
+            rune = (
+                _uses_token_auth(self)
+                and profile is not None
+                and profile.live
+                and type(attempt) is possession._BeforeMountAttempt
+                and attempt.rune_proof is not None
+            )
+            mount = "/" if profile is None or rune else profile.mount.decode("ascii")
             ver = scope.identity.version
             limit = compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
             raw = fetch(mount, max_body=limit, accept="text/html")
@@ -1405,6 +1546,12 @@ class OriginalPairTransport:
                 raw, assets_linked=pinned_entry, session_project=project
             )
             self._stock_cookie_digest = sha256(cookie.encode("ascii")).digest()
+            if rune:
+                proof = sha256(
+                    b"oc-box/studio-manager/rune-view/v1\0" + attempt.rune_proof
+                )
+                word = b"rune-" + base64.urlsafe_b64encode(proof.digest()).rstrip(b"=")
+                self._rune_view_digest = sha256(word).digest()
             if pinned_entry:
                 self._asset_cookie_digest = self._stock_cookie_digest
             return result
@@ -1480,7 +1627,12 @@ class OriginalPairTransport:
         def get(path, limit):
             raw = self._exchange(
                 scope,
-                _wire(site, "GET", path.decode("ascii"), cookie=cookie),
+                _wire(
+                    site,
+                    "GET",
+                    path.decode("ascii"),
+                    **_upstream_cred(self, cookie),
+                ),
                 deadline,
                 cheap,
                 checked,
@@ -1614,7 +1766,13 @@ class OriginalPairTransport:
         def raw(path, limit, accept=None):
             return self._exchange(
                 turn.scope,
-                _wire(site, "GET", path, cookie=cookie, accept=accept),
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                    accept=accept,
+                ),
                 deadline,
                 lambda: workers.current(use),
                 checked,
@@ -1667,6 +1825,7 @@ class OriginalPairTransport:
                 check=verify,
                 current=verify,
                 identity=turn.scope.identity,
+                **_token_auth_option(self),
             )
             peer.open()
             get("/api/info")
@@ -2197,6 +2356,7 @@ class OriginalPairTransport:
                 check=checked,
                 current=checked,
                 identity=ident,
+                **_token_auth_option(self),
             )
             peer.open()
 
@@ -2232,13 +2392,12 @@ class OriginalPairTransport:
                 return value
 
             if attempt.text is None:
-                password, auth = _auth(self._owner)
                 result = conversation._conversation(
                     get,
                     ident.endpoint,
                     profile.directory,
                     target_session,
-                    (proof.cookie.partition("=")[2], password, auth[6:]),
+                    _hidden_credentials(self, proof.cookie),
                     expected_version=getattr(
                         ident, "version", conversation.NATIVE_VERSION
                     ),
@@ -2416,7 +2575,13 @@ class OriginalPairTransport:
 
         def send_prompt(before_dispatch=mark_dispatch):
             return exchange_one(
-                send.request(site, attempt.profile, cookie, prompt),
+                send.request(
+                    site,
+                    attempt.profile,
+                    cookie,
+                    prompt,
+                    **_token_auth_option(self),
+                ),
                 send.MAX_REPLY,
                 before_dispatch,
             )
@@ -2459,14 +2624,25 @@ class OriginalPairTransport:
             else:
                 _identity(
                     exchange_one(
-                        _wire(site, "GET", "/api/info", cookie=cookie), native._MAX_BODY
+                        _wire(
+                            site,
+                            "GET",
+                            "/api/info",
+                            **_upstream_cred(self, cookie),
+                        ),
+                        native._MAX_BODY,
                     ),
                     scope,
                 )
                 profile = attempt.profile
                 limit = profile.reads[profile.detail].max_body
                 detail = exchange_one(
-                    _wire(site, "GET", profile.detail.decode("ascii"), cookie=cookie),
+                    _wire(
+                        site,
+                        "GET",
+                        profile.detail.decode("ascii"),
+                        **_upstream_cred(self, cookie),
+                    ),
                     limit,
                 )
                 _checked_stock_reply(detail, site, html=False, session_limit=limit)
@@ -2478,10 +2654,9 @@ class OriginalPairTransport:
                 raw = send_prompt()
             _checked_stock_reply(raw, site, html=False, session_limit=send.MAX_REPLY)
             send.check_ack(raw, profile.session, prompt)
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             if turn is not None:
@@ -2673,7 +2848,15 @@ class OriginalPairTransport:
             )
 
         def get(path, limit=native._MAX_BODY):
-            return exchange_one(_wire(site, "GET", path, cookie=cookie), limit)
+            return exchange_one(
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                ),
+                limit,
+            )
 
         def get_catalog(catalog_kind):
             path = composer.target(profile, catalog_kind).decode("ascii")
@@ -2708,17 +2891,24 @@ class OriginalPairTransport:
                     native._refuse()
                 get_detail()
                 raw = exchange_one(
-                    composer.request(site, profile, cookie, choice), 0, mark_dispatch
+                    composer.request(
+                        site,
+                        profile,
+                        cookie,
+                        choice,
+                        **_token_auth_option(self),
+                    ),
+                    0,
+                    mark_dispatch,
                 )
                 composer.check_ack(raw, site)
                 if get_detail().get(kind) != choice.value:
                     native._refuse()
             else:
                 raw = composer.catalog_reply(catalog)
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             return possession._StockReply(attempt, raw)
@@ -2749,7 +2939,11 @@ class OriginalPairTransport:
         workers = coordinator._workers
 
         with state._lock:
-            digest = self._stock_cookie_digest
+            digest = (
+                self._rune_view_digest
+                if cookie.startswith("rune-")
+                else self._stock_cookie_digest
+            )
             if (
                 not state._live()
                 or not state._return_current(attempt)
@@ -2769,7 +2963,12 @@ class OriginalPairTransport:
         _identity(
             self._exchange(
                 scope,
-                _wire(site, "GET", "/api/info", cookie=cookie),
+                _wire(
+                    site,
+                    "GET",
+                    "/api/info",
+                    **_upstream_cred(self, cookie),
+                ),
                 setup_deadline,
                 lambda: alive(setup_deadline),
                 current,
@@ -2806,7 +3005,11 @@ class OriginalPairTransport:
             events.pump(
                 peer,
                 _wire(
-                    site, "GET", "/api/event", accept="text/event-stream", cookie=cookie
+                    site,
+                    "GET",
+                    "/api/event",
+                    accept="text/event-stream",
+                    **_upstream_cred(self, cookie),
                 ),
                 site.origin,
                 setup_deadline=setup_deadline,

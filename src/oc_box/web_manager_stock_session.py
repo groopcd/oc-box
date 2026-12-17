@@ -54,9 +54,10 @@ class SelectedSession:
     detail: bytes
     reads: MappingProxyType
     live: bool = False
+    rune: bool = False
 
 
-def selected_session(origin, session, directory, *, live=False):
+def selected_session(origin, session, directory, *, live=False, rune=False):
     if (
         not valid_session(session)
         or type(directory) is not str
@@ -74,22 +75,36 @@ def selected_session(origin, session, directory, *, live=False):
         "~", "%7E"
     ).encode("ascii")
     if live:
-        reads = MappingProxyType(
-            {
-                b"/api/session/active": Read("active", 65536, uses=64),
-                b"/api/project": Read("project", 262144, uses=64),
-                b"/api/location" + location: Read("location", 16384, uses=64),
-                b"/api/vcs" + location: Read("vcs", 16384, uses=64),
-                detail: Read("detail", 65536, uses=64),
-                b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
-                    "children", 1048576, uses=64
-                ),
-                detail + b"/message?limit=40&order=desc": Read(
-                    "messages", 8388608, uses=64
-                ),
-                detail + b"/inbox": Read("inbox", 262144, uses=64),
-            }
-        )
+        reads = {
+            b"/api/session/active": Read("active", 65536, uses=64),
+            b"/api/project": Read("project", 262144, uses=64),
+            b"/api/location" + location: Read("location", 16384, uses=64),
+            b"/api/vcs" + location: Read("vcs", 16384, uses=64),
+            detail: Read("detail", 65536, uses=64),
+            b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
+                "children", 1048576, uses=64
+            ),
+            detail + b"/message?limit=40&order=desc": Read(
+                "messages", 8388608, uses=64
+            ),
+            detail + b"/inbox": Read("inbox", 262144, uses=64),
+        }
+        if rune:
+            reads.update(
+                {
+                    b"/api/info": Read("info", 8192, uses=16),
+                    b"/api/session?parentID=null&archived=false&order=desc&limit=500": Read(
+                        "roots", 65536
+                    ),
+                    b"/api/session?parentID=" + sid + b"&order=desc&limit=200": Read(
+                        "children", 1048576, uses=64
+                    ),
+                    detail + b"/message?limit=12&order=desc": Read(
+                        "messages", 8388608, uses=64
+                    ),
+                }
+            )
+        reads = MappingProxyType(reads)
     else:
         reads = MappingProxyType(
             {
@@ -112,6 +127,7 @@ def selected_session(origin, session, directory, *, live=False):
         detail,
         reads,
         live,
+        rune,
     )
 
 

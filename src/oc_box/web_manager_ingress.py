@@ -366,9 +366,16 @@ def _same_stock_phase(before, now, operation):
     # GET /api/event latches session_ready False -> True on the exact same
     # listening pair and phase without altering any other permission.
     return (
-        operation in (Operation.STOCK_ASSET, Operation.STOCK_READ)
-        and type(before) is PhaseSnapshot
+        type(before) is PhaseSnapshot
         and type(now) is PhaseSnapshot
+        and (
+            operation in (Operation.STOCK_ASSET, Operation.STOCK_READ)
+            or (
+                operation is Operation.STOCK_SESSION
+                and before.selected_session is not None
+                and before.selected_session.rune
+            )
+        )
         and before.session_ready is False
         and now.session_ready is True
         and now.listening is before.listening
@@ -595,12 +602,46 @@ _ORIGINAL_OPERATIONS = (
 def _stock_asset_spec(path, selected, *, version=compat.PINNED_241_VERSION):
     if compat.is_supported_studio_version(
         version
-    ) and compat.is_canonical_stock_asset_path(path):
-        return (compat.MAX_DYNAMIC_ASSET_BYTES, None)
+    ) and compat.is_canonical_stock_asset_path(
+        path, rune=native._prefers_json_pair(version)
+    ):
+        cap = (
+            compat.MAX_DYNAMIC_WASM_ASSET_BYTES
+            if path.split(b"?", 1)[0] == b"/app_bg.wasm"
+            else compat.MAX_DYNAMIC_ASSET_BYTES
+        )
+        return (cap, None)
     return None
 
 
 _LOCALE_COOKIE = re.compile(r"[A-Za-z0-9_-]{2,16}")
+
+
+def _rune_view_proof(authorization):
+    """Parse the listener-local Rune view proof, not a native credential."""
+    if type(authorization) is not bytes or not authorization.startswith(b"Basic "):
+        raise IngressError()
+    encoded = authorization[6:]
+    if not 1 <= len(encoded) <= 256:
+        raise IngressError()
+    try:
+        decoded = base64.b64decode(encoded, validate=True).decode("ascii")
+    except (ValueError, UnicodeDecodeError):
+        raise IngressError() from None
+    user, sep, token = decoded.partition(":rune-")
+    if not sep or user != "opencode" or _WORD.fullmatch(token.encode("ascii")) is None:
+        raise IngressError()
+    return "rune-" + token
+
+
+def _issued_native_credential(site, fields, *, allow_basic=False):
+    cookie = fields.get(b"cookie")
+    authorization = fields.get(b"authorization")
+    if authorization is not None:
+        if not allow_basic or cookie is not None:
+            raise IngressError()
+        return _rune_view_proof(authorization)
+    return _issued_cookie(site, cookie)
 
 
 def _issued_cookie(site, cookie):
@@ -653,6 +694,9 @@ def _head(
     start, *lines = head.split(b"\r\n")
     if not 1 <= len(lines) <= 32:
         raise IngressError()
+    allow_native_basic = site.role is ports.Role.NATIVE and native._prefers_json_pair(
+        stock_version
+    )
     fields = {}
     for line in lines:
         name, colon, value = line.partition(b":")
@@ -661,7 +705,10 @@ def _head(
             not colon
             or _NAME.fullmatch(name) is None
             or name in fields
-            or name in _FORBIDDEN
+            or (
+                name in _FORBIDDEN
+                and not (allow_native_basic and name == b"authorization")
+            )
             or name.startswith((b"proxy-", b"x-forwarded-", b"sec-websocket-"))
             or any(not 32 <= ch <= 126 for ch in value)
         ):
@@ -787,7 +834,7 @@ def _head(
                 (),
                 size,
                 origin,
-                _issued_cookie(site, fields.get(b"cookie")),
+                _issued_native_credential(site, fields),
                 None,
                 path,
             )
@@ -806,7 +853,7 @@ def _head(
                 (),
                 size,
                 origin,
-                _issued_cookie(site, fields.get(b"cookie")),
+                _issued_native_credential(site, fields),
                 None,
                 stock_send.target(selected),
             )
@@ -817,7 +864,9 @@ def _head(
             (
                 ports.Role.NATIVE,
                 b"POST",
-                selected.mount,
+                b"/?session=" + selected.session.encode("ascii")
+                if selected.rune and original_mount
+                else selected.mount,
                 Operation.ORIGINAL_MOUNT if original_mount else Operation.STOCK_MOUNT,
                 (Phase.DOCUMENT_PROVED,)
                 if original_mount
@@ -830,11 +879,15 @@ def _head(
                 b"GET",
                 path,
                 Operation.STOCK_SESSION,
-                (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
+                (
+                    Phase.DOCUMENT_READY,
+                    Phase.DOCUMENT_CHALLENGE,
+                    Phase.DOCUMENT_PROVED,
+                ),
                 (),
             )
             for path in selected.reads
-            if path != b"/api/project" or session_ready
+            if path != b"/api/project" or session_ready or selected.rune
         )
     if (
         site.role is ports.Role.NATIVE
@@ -843,7 +896,7 @@ def _head(
         and start.endswith(b" HTTP/1.1")
     ):
         dyn_path = start[4:-9]
-        if compat.is_canonical_stock_asset_path(dyn_path):
+        if _stock_asset_spec(dyn_path, selected, version=stock_version) is not None:
             selected_rules += (
                 (
                     ports.Role.NATIVE,
@@ -903,8 +956,15 @@ def _head(
                 b"if-range",
             }:
                 raise IngressError()
-            observed_cookie = _issued_cookie(site, cookie)
-        elif cookie is not None:
+            basic_op = allow_native_basic and operation in (
+                Operation.STOCK_READ,
+                Operation.STOCK_EVENTS,
+                Operation.STOCK_SESSION,
+            )
+            observed_cookie = _issued_native_credential(
+                site, fields, allow_basic=basic_op
+            )
+        elif cookie is not None or b"authorization" in fields:
             raise IngressError()
         if not names:
             if (
@@ -1337,7 +1397,11 @@ def _exchange(
         )
         or (operation is Operation.STOCK_ASSET and snapshot.stock_assets is not True)
         or (operation is Operation.STOCK_EVENTS and snapshot.stock_events is not True)
-        or (operation is Operation.STOCK_SESSION and snapshot.session_ready is not True)
+        or (
+            operation is Operation.STOCK_SESSION
+            and snapshot.session_ready is not True
+            and not (selected.rune and cookie and cookie.startswith("rune-"))
+        )
         or (
             operation is Operation.STOCK_SEND
             and (snapshot.stock_send is not True or snapshot.session_ready is not True)
@@ -1791,7 +1855,9 @@ def _exchange(
                 elif operation is Operation.NATIVE_BOOTSTRAP and word is None:
                     raw = manager_page.frame_script
                 elif operation is Operation.ORIGINAL_DOCUMENT and fixed_word:
-                    raw = manager_page.original(word)
+                    raw = manager_page.original(
+                        word, rune=selected is not None and selected.rune
+                    )
                 elif operation is Operation.ORIGINAL_BOOTSTRAP and word is None:
                     raw = manager_page.frame_script
                 else:

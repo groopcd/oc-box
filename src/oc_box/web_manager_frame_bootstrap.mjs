@@ -110,7 +110,19 @@ async function mount() {
         parent.postMessage({ originalNonce }, manager);
       });
       check();
-      submit(`${origin}${mountPath}`, [["challenge", originalNonce], ["proof", proof]]);
+      const target = new URL(mountPath, origin);
+      if (notice.dataset.rune === "true") {
+        // The native client omits cookies from API requests. Give it a proof
+        // scoped to this verified Studio mount, never the upstream credential.
+        const digest = await crypto.subtle.digest("SHA-256",
+          input("oc-box/studio-manager/rune-view/v1\0", decode(proof)));
+        check();
+        // Rune resolves its preloads and server against this root document.
+        target.pathname = "/";
+        target.search = new URLSearchParams({ session: root }).toString();
+        target.hash = `token=rune-${encode(new Uint8Array(digest))}`;
+      }
+      submit(target.href, [["challenge", originalNonce], ["proof", proof]]);
       return;
     }
     const opening = crypto.getRandomValues(new Uint8Array(32)), slotBytes = decode(slot);

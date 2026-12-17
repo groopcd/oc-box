@@ -114,10 +114,13 @@ class _Page:
         )
         return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
 
-    def original(self, nonce):
+    def original(self, nonce, *, rune=False):
         body = self.frame_template.replace(
             b'data-slot=":slot:"',
-            b'data-original="' + base64.urlsafe_b64encode(nonce).rstrip(b"=") + b'"',
+            b'data-original="'
+            + base64.urlsafe_b64encode(nonce).rstrip(b"=")
+            + b'"'
+            + (b' data-rune="true"' if rune else b""),
         ).replace(FRAME_PATH, ORIGINAL_SCRIPT_PATH)
         return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
 
@@ -251,6 +254,7 @@ def load(
         + b'"'
         + (b' data-read-only="true"' if read_only_chat else b"")
         + (b' data-send-only="true"' if send_only_chat else b"")
+        + (b' data-rune="true"' if selected.rune else b"")
         + b' hidden><button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
         b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
         + turn_check

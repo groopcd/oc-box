@@ -49,6 +49,8 @@ _MAX_BODY = 8192
 _CODE = re.compile(r"[A-Za-z0-9_-]{22}")
 _VALUE = re.compile(r"[A-Za-z0-9_-]{10}\.[A-Za-z0-9_-]{43}")
 _VALUE_SIZE = 54
+_BASIC_PREFIX = "basic:"
+_BRIDGE_MAX = _VALUE_SIZE + len(_BASIC_PREFIX)
 _ATTRIBUTES = {"max-age=2592000", "path=/", "httponly", "samesite=lax"}
 _FIXED_COOKIE_ATTRIBUTES = frozenset(("path=/", "httponly", "samesite=lax"))
 _COOKIE_MAX_AGE = re.compile(r"max-age=([1-9][0-9]{0,8})")
@@ -111,12 +113,50 @@ def _cookie_name(authority):
     return f"opencode_session_{port_number & 0xFFFF}"
 
 
+def _prefers_json_pair(version):
+    if type(version) is not str:
+        return False
+    parts = version.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return False
+    return tuple(int(p) for p in parts) >= (2, 6, 0)
+
+
+def _basic_token_auth(token):
+    if type(token) is not str or _VALUE.fullmatch(token) is None:
+        _refuse()
+    return "Basic " + base64.b64encode(("opencode:" + token).encode("ascii")).decode(
+        "ascii"
+    )
+
+
+def _parse_token(reply):
+    data = _json_reply(reply)
+    if (
+        data.keys() != {"token"}
+        or type(value := data["token"]) is not str
+        or _VALUE.fullmatch(value) is None
+    ):
+        _refuse()
+    return value
+
+
 class NativeCookie:
     """Private upstream credential, not a browser cookie or an admission grant."""
 
-    __slots__ = ("_binding", "_owner_current", "_scope", "_value")
+    __slots__ = ("_auth_mode", "_binding", "_owner_current", "_scope", "_value")
 
-    def __init__(self, binding, endpoint, authority, value, *, version, owner_current):
+    def __init__(
+        self,
+        binding,
+        endpoint,
+        authority,
+        value,
+        *,
+        version,
+        owner_current,
+        auth_mode="cookie",
+    ):
         if (
             type(binding) is not WebBinding
             or binding.origin != "https://" + authority
@@ -124,12 +164,14 @@ class NativeCookie:
             or not callable(owner_current)
             or type(value) is not str
             or _VALUE.fullmatch(value) is None
+            or auth_mode not in ("cookie", "basic")
         ):
             _refuse()
         self._binding = binding
         self._scope = endpoint, authority, version
         self._value = value
         self._owner_current = owner_current
+        self._auth_mode = auth_mode
 
     def upstream_cookie(self, *, binding, endpoint, origin, version):
         """Return only the Cookie value for this trusted, still-leased upstream.
@@ -146,6 +188,19 @@ class NativeCookie:
         ):
             _refuse()
         return _cookie_name(authority) + "=" + self._value
+
+    def upstream_auth_header(self, *, binding, endpoint, origin, version):
+        """Return the exact native upstream auth (name, value) header pair.
+
+        Uses ``Cookie`` on OpenCode 2.3-2.5 cookie-mode daemons and
+        ``Authorization: Basic ...`` on OpenCode 2.6+ zero-cookie token daemons.
+        """
+        cookie = self.upstream_cookie(
+            binding=binding, endpoint=endpoint, origin=origin, version=version
+        )
+        if self._auth_mode == "basic":
+            return ("Authorization", _basic_token_auth(self._value))
+        return ("Cookie", cookie)
 
 
 def _remaining(deadline):
@@ -179,18 +234,26 @@ def _reply(raw, *, max_body=_MAX_BODY):
 
 
 def _exchange(
-    port, authority, deadline, route, *, method="GET", auth=None, cookie=None
+    port,
+    authority,
+    deadline,
+    route,
+    *,
+    method="GET",
+    auth=None,
+    cookie=None,
+    accept=None,
 ):
     # Standalone worker inside the providerless Podman exec bridge. Neither
     # Host nor Origin changes the literal loopback TCP destination. No client
     # headers, proxy discovery, HTTP library logging, redirects or retries.
+    if accept is None:
+        accept = "text/html" if route.startswith("/auth/") else "application/json"
     fields = [
         f"{method} {route} HTTP/1.1",
         f"Host: {authority}",
         f"Origin: https://{authority}",
-        "Accept: text/html"
-        if route.startswith("/auth/")
-        else "Accept: application/json",
+        "Accept: " + accept,
         "Accept-Encoding: identity",
         "Connection: close",
     ]
@@ -307,17 +370,34 @@ def _worker(endpoint, authority, version):
         or minted["expires_in"] != 300
     ):
         _refuse()
-    value = _parse_cookie(fetch("/auth/connect/" + code), authority)
+    redeemed = fetch(
+        "/auth/connect/" + code,
+        accept="application/json" if _prefers_json_pair(version) else "text/html",
+    )
+    if redeemed[0] == 302:
+        value = _parse_cookie(redeemed, authority)
+        auth_mode = "cookie"
+    else:
+        value = _parse_token(redeemed)
+        auth_mode = "basic"
     if any(secret in value for secret in (code, password, auth[6:])):
         _refuse()
     paired = _identity(
-        fetch("/api/info", cookie=_cookie_name(authority) + "=" + value),
+        fetch(
+            "/api/info",
+            **(
+                {"auth": _basic_token_auth(value)}
+                if auth_mode == "basic"
+                else {"cookie": _cookie_name(authority) + "=" + value}
+            ),
+        ),
         endpoint,
         version,
     )
     if paired != before:
         _refuse()
-    sys.stdout.buffer.write(value.encode("ascii"))
+    wire_out = (_BASIC_PREFIX + value) if auth_mode == "basic" else value
+    sys.stdout.buffer.write(wire_out.encode("ascii"))
 
 
 def _read_bridge(command):
@@ -336,18 +416,24 @@ def _read_bridge(command):
             while True:
                 if not select.select([stream], [], [], _remaining(deadline))[0]:
                     _refuse()
-                chunk = os.read(stream.fileno(), _VALUE_SIZE + 1 - len(output))
+                chunk = os.read(stream.fileno(), _BRIDGE_MAX + 1 - len(output))
                 if not chunk:
                     break
                 output.extend(chunk)
-                if len(output) > _VALUE_SIZE:
+                if len(output) > _BRIDGE_MAX:
                     _refuse()
-        if (
-            process.wait(timeout=_remaining(deadline)) != 0
-            or len(output) != _VALUE_SIZE
-        ):
+        if process.wait(timeout=_remaining(deadline)) != 0:
             _refuse()
-        return output.decode("ascii")
+        text = output.decode("ascii")
+        if len(text) == _VALUE_SIZE and _VALUE.fullmatch(text) is not None:
+            return "cookie", text
+        if (
+            len(text) == _BRIDGE_MAX
+            and text.startswith(_BASIC_PREFIX)
+            and _VALUE.fullmatch(text[len(_BASIC_PREFIX) :]) is not None
+        ):
+            return "basic", text[len(_BASIC_PREFIX) :]
+        _refuse()
     finally:
         if process.poll() is None:
             process.kill()
@@ -404,7 +490,7 @@ def pair_cookie(box, data, connection, *, origin, binding, owner_current):
                 version,
             ],
         )
-        value = _read_bridge(command)
+        auth_mode, value = _read_bridge(command)
         if not _owner_matches(owner_current, binding):
             _refuse()
         return NativeCookie(
@@ -414,6 +500,7 @@ def pair_cookie(box, data, connection, *, origin, binding, owner_current):
             value,
             version=version,
             owner_current=owner_current,
+            auth_mode=auth_mode,
         )
     except (
         box.BoxError,

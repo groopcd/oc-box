@@ -130,12 +130,16 @@ def _native_catalog(io, lease, browser, binding, origin, deadline, *, current, c
     cookie = browser.native_cookie.upstream_cookie(
         binding=binding, endpoint=owner.endpoint, origin=origin, version=owner.version
     )
+    auth_header = browser.native_cookie.upstream_auth_header(
+        binding=binding, endpoint=owner.endpoint, origin=origin, version=owner.version
+    )
     control_value = base64.b64encode(
         ("opencode:" + lease.native_password).encode("ascii")
     ).decode("ascii")
     hidden = (
         browser._token,
         cookie.split("=", 1)[1],
+        auth_header[1],
         lease.native_password,
         control_value,
     )
@@ -164,7 +168,7 @@ def _native_catalog(io, lease, browser, binding, origin, deadline, *, current, c
         current()
         wire = (
             f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin.value}\r\n"
-            f"Cookie: {cookie}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
+            f"{auth_header[0]}: {auth_header[1]}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
             f"Connection: {'close' if closing else 'keep-alive'}\r\n\r\n"
         ).encode("ascii")
         peer.settimeout(studio._remaining(deadline))

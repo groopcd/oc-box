@@ -64,6 +64,7 @@ _MESSAGE_FIELDS = {
         "tokens",
         "error",
         "retry",
+        "credentialID",
     },
     "agent-switched": {"agent", "previous"},
     "model-switched": {"model", "previous"},
@@ -80,6 +81,7 @@ _MESSAGE_FIELDS = {
         "error",
         "cost",
         "tokens",
+        "credentialID",
     },
     "idle": {"outcome", "error"},
 }
@@ -358,6 +360,14 @@ def _project_message(raw, seen, hidden):
         or not isinstance(kind := raw.get("type"), str)
         or kind not in _MESSAGE_FIELDS
         or not raw.keys() <= _BASE_MESSAGE | _MESSAGE_FIELDS[kind]
+        or (
+            "credentialID" in raw
+            and (
+                type(credential := raw["credentialID"]) is not str
+                or not credential.isprintable()
+                or not 1 <= len(credential.encode("utf-8")) <= 256
+            )
+        )
         or not isinstance(times := raw.get("time"), dict)
         or not _timestamp(times.get("created"))
     ):

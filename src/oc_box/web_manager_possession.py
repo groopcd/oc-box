@@ -168,6 +168,7 @@ class _BeforeMountAttempt(_NativeReturn):
 
     chat: bool = False
     original: "_ChatAdmission | None" = None
+    rune_proof: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -254,6 +255,7 @@ class _StockComposerAttempt(_StockReadAttempt):
 class _StockSessionAttempt(_StockReadAttempt):
     profile: SelectedSession
     project: str
+    rune_view: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -702,10 +704,16 @@ class _Possession:
             if op is ingress.Operation.STOCK_SESSION:
                 entry, path = self._stock_entry, request.stock_path
                 profile = self._selected_session
+                rune_view = (
+                    profile is not None
+                    and profile.rune
+                    and isinstance(request._native_cookie, str)
+                    and request._native_cookie.startswith("rune-")
+                )
                 if (
-                    not self._session_ready
-                    or entry is None
+                    entry is None
                     or profile is None
+                    or (not self._session_ready and not rune_view)
                     or self._session_project is None
                     or (rule := profile.reads.get(path)) is None
                     or self._session_reads_used.get(path, 0) >= rule.uses
@@ -722,6 +730,7 @@ class _Possession:
                     path,
                     profile,
                     self._session_project,
+                    rune_view=rune_view,
                 )
                 self._session_attempts[exchange.identity] = attempt
                 return attempt
@@ -1039,6 +1048,7 @@ class _Possession:
             self._pairing,
             request._exchange.identity,
             original=self._chat,
+            rune_proof=proof,
         )
         return self._native_return
 
@@ -1411,7 +1421,7 @@ class _Possession:
             return self._stock_read_attempts.get(attempt.path) is attempt
         if type(attempt) is _StockSessionAttempt:
             return (
-                self._session_ready
+                (self._session_ready or attempt.rune_view)
                 and self._selected_session is attempt.profile
                 and self._session_project == attempt.project
                 and self._session_attempts.get(attempt.exchange) is attempt

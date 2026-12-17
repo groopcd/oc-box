@@ -424,6 +424,28 @@ def run_browser_smoke(
                 )
 
                 # 2. Verify Markdown, XSS safety, unclipped >9 KiB, hidden Refresh, left-rail cleanup
+                original = page.locator("#studio-open-stock")
+                if original.is_visible():
+                    # Check real Rune data delivery as well as a visible canvas.
+                    # An iframe load alone can succeed before native auth fails.
+                    choice = page.locator("#studio-chat-choice")
+                    session = choice.get_attribute("data-session")
+                    native_origin = page.locator("#studio-frame").get_attribute(
+                        "data-native-origin"
+                    )
+                    messages = f"{native_origin}/api/session/{session}/message?limit=12&order=desc"
+                    with page.expect_response(
+                        lambda response: response.url == messages and response.ok,
+                        timeout=25_000,
+                    ) as snapshot:
+                        original.click()
+                    assert "END_UNCLIPPED_SENTINEL_OK" in snapshot.value.text()
+                    frame = page.frame_locator("#studio-frame iframe")
+                    frame.locator("canvas").first.wait_for(
+                        state="visible", timeout=25_000
+                    )
+                    page.locator("#studio-open-chat").click()
+
                 md_check = page.evaluate(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript");

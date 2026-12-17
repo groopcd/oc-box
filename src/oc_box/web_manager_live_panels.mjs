@@ -3985,8 +3985,7 @@ export function mountLiveStudioShell({
   chatChoice.insertBefore(toggleRail, viewStatus);
   chatChoice.insertBefore(toggleSidebar, viewStatus);
   chatChoice.insertBefore(toggleInspector, viewStatus);
-  chat.hidden = true;
-  stock.hidden = true;
+  chat.hidden = stock.hidden = chatChoice.dataset.rune !== "true";
   refresh.hidden = true;
 
   // Vertical resizer between chat transcript window and chat composer box (Item 4)

@@ -24,9 +24,10 @@ PINNED_241_DAEMON_SHA256 = (
     "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049"
 )
 
-# Bounded, non-hardcoded limits for dynamic 2.4.2+ / 2.5.x+ verification.
+# Bounded, non-hardcoded limits for dynamic 2.4.2+ / 2.5.x+ / 2.6.x+ verification.
 MAX_DYNAMIC_ENTRY_BYTES = 64 * 1024
 MAX_DYNAMIC_ASSET_BYTES = 4 * 1024 * 1024
+MAX_DYNAMIC_WASM_ASSET_BYTES = 32 * 1024 * 1024
 MAX_DYNAMIC_ENTRY_WIRE_BYTES = MAX_DYNAMIC_ENTRY_BYTES + 64
 MIN_COOKIE_MAX_AGE = 3600
 MAX_COOKIE_MAX_AGE = 34560000  # 400 days (RFC 6265bis / OpenCode 2.5.0).
@@ -43,6 +44,16 @@ _CANONICAL_ASSET = re.compile(
     rb"[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:js|css|ico|png|woff2?|ttf)"
     rb"|site\.webmanifest)$"
 )
+_RUNE_ASSET = re.compile(
+    rb"^/(?:manifest\.webmanifest"
+    rb"|favicon\.ico"
+    rb"|(?:boot|app|chunk-loader|warm)\.js"
+    rb"|split-manifest\.json"
+    rb"|app_bg\.wasm"
+    rb"|(?:fonts|icons|chunks|locales|snippets)/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/){0,6}"
+    rb"[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:js|css|wasm|json|ico|png|woff2?|ttf|otf|wav|webmanifest)"
+    rb")(?:\?v=[0-9a-f]{4,32})?$"
+)
 
 
 class _InlineScriptCollector(HTMLParser):
@@ -55,7 +66,17 @@ class _InlineScriptCollector(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag.lower() == "script":
             has_src = any(name.lower() == "src" for name, _ in attrs)
-            self._capture = not has_src
+            script_type = next(
+                (
+                    (val or "").strip().lower().split(";", 1)[0].strip()
+                    for name, val in attrs
+                    if name.lower() == "type"
+                ),
+                "",
+            )
+            # Non-executable JSON data blocks (e.g. Rune <script id="page" type="application/json">)
+            # are never executed by browsers and carry no CSP script hash.
+            self._capture = not has_src and script_type != "application/json"
             self._chunks = []
 
     def handle_data(self, data):
@@ -210,9 +231,26 @@ def validate_sse_connected_data(data):
     return False
 
 
-def is_canonical_stock_asset_path(path):
+def is_canonical_stock_asset_path(path, *, rune=False):
     """Return True if bytes path matches the closed local stock Web UI grammar."""
-    return type(path) is bytes and _CANONICAL_ASSET.fullmatch(path) is not None
+    return (
+        type(path) is bytes
+        and b".." not in path
+        and (
+            _CANONICAL_ASSET.fullmatch(path) is not None
+            or (rune and _RUNE_ASSET.fullmatch(path) is not None)
+        )
+    )
+
+
+def stock_asset_suffix(path):
+    """Extract lowercase file suffix from a canonical stock asset path (ignoring ?v=...)."""
+    if type(path) is not bytes:
+        return b""
+    bare = path.split(b"?", 1)[0]
+    if b"." not in bare:
+        return b""
+    return bare.rsplit(b".", 1)[1].lower()
 
 
 def _parse_csp(csp):
