@@ -1111,6 +1111,7 @@ class _Possession:
             live_send_attach = kind == 11 and live_panels
             live_command_op = kind in (13, 14) and live_panels
             live_preview_op = kind == 15 and live_panels
+            live_question_op = kind == 16 and live_panels
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
                 if (live_send_attach or live_command_op)
@@ -1120,7 +1121,7 @@ class _Possession:
                 return
             if (
                 (kind in (1, 3, 5, 6, 8, 10, 12) and len(body_view) != 0)
-                or (kind in (2, 4, 7, 9, 11, 13, 14, 15) and len(body_view) == 0)
+                or (kind in (2, 4, 7, 9, 11, 13, 14, 15, 16) and len(body_view) == 0)
                 or (
                     kind not in (1, 2, 3)
                     and not live_switch
@@ -1130,6 +1131,7 @@ class _Possession:
                     and not live_send_attach
                     and not live_command_op
                     and not live_preview_op
+                    and not live_question_op
                 )
             ):
                 return
@@ -1151,7 +1153,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11, 13, 14, 15):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -1164,7 +1166,7 @@ class _Possession:
             if body_view is not None:
                 body_view.release()
             view.release()
-        is_send = kind in (2, 11)
+        is_send = kind in (2, 11, 16)
         if kind in (13, 14) and isinstance(text, str):
             try:
                 parsed_cmd = json.loads(text)
@@ -1205,6 +1207,7 @@ class _Possession:
                 or live_send_attach
                 or live_command_op
                 or live_preview_op
+                or live_question_op
             )
             attempt = self._chat_active = _ChatAttempt(
                 grant,
@@ -1222,6 +1225,7 @@ class _Possession:
                             or live_send_attach
                             or live_command_op
                             or live_preview_op
+                            or live_question_op
                         )
                     )
                     else None
@@ -1279,9 +1283,10 @@ class _Possession:
                     if value == "unconfirmed":
                         self._chat_send_blocked = True
                 value = {"status": value}
-            elif kind == 11:
+            elif kind in (11, 16):
+                done = "queued" if kind == 11 else "settled"
                 if type(value) is not dict or value.get("status") not in (
-                    "queued",
+                    done,
                     "refused",
                     "unconfirmed",
                 ):
@@ -1323,7 +1328,7 @@ class _Possession:
             self._chat_active.text is not None
             or (
                 self._chat_active.live_action is not None
-                and self._chat_active.live_action[0] in (11, 13, 14)
+                and self._chat_active.live_action[0] in (11, 13, 14, 16)
             )
         )
 

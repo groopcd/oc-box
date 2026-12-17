@@ -591,6 +591,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
+- **Live Studio Questions**: Project only native question forms in the selected
+  session, using the existing verified transcript peer. Signed opcode `16`
+  requires live full mode and a fresh pending-form check for the same selection.
+  Answers use the private HTTP tunnel; a lost mutation receipt fences another
+  send or form action. Native permission requests and unrelated form types use
+  separate workflows.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. For native releases returning a JSON pairing token, keep the
   native token server-side and issue a listener-local HttpOnly cookie. The Rune

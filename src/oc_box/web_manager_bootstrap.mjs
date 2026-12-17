@@ -428,6 +428,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let applyStudioLayout = () => {};
   let focusRailSearch = () => {};
   let slashApi = null;
+  let questions = null;
   const navActionsByKind = new Map();
 
   function openInspectorTab(kind) {
@@ -498,6 +499,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     slashApi?.hideAll();
     if (mount.hidden) show(false);
     root = Object.freeze({ sessionID: NEW_DRAFT_ID, generation: root.generation + 1 });
+    questions?.clear();
     lastTranscriptKey = "";
     lastAssistantDigest = "";
     chatActive = false;
@@ -612,10 +614,20 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         onKeyDown: (ev, ed) => slashApi?.onKeyDown(ev, ed) === true,
       })
       : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
+  if (liveRail && composer && livePanelsMod?.mountLiveQuestions) {
+    questions = livePanelsMod.mountLiveQuestions(composerMount, (scope, payload) =>
+      withPriority(async () => {
+        if (!active() || root !== scope || pending || opening) return { status: "refused" };
+        const body = JSON.stringify(payload);
+        if (encoder.encode(body).length > 4096) return { status: "too-large" };
+        try { return await action(16, body); }
+        finally { if (alive()) scheduleChatPoll(200); }
+      }));
+  }
 
   function transcriptKey(sid, value) {
     if (!value || typeof value !== "object") return sid + "\0";
-    const { activity: _ignore, ...rest } = value;
+    const { activity: _activity, questions: _questions, ...rest } = value;
     return sid + "\0" + JSON.stringify(rest);
   }
 
@@ -623,6 +635,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const act = value?.activity ?? null;
     chatActive = Boolean(act?.running || (act?.jobs > 0));
     transcript.setActivity?.(act);
+    if (value?.sessionID === root.sessionID) questions?.update(root, value.questions);
   }
 
   async function load(first, sample = null) {
@@ -833,6 +846,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     key = null;
     transcript.clear();
     composer?.clear();
+    questions?.clear();
     if (draft) draft.value = "";
     mount.hidden = true;
   }, { once: true });
@@ -869,6 +883,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const seq = ++switchSeq;
     slashApi?.hideAll();
     if (mount.hidden) show(false);
+    questions?.clear();
     syncRailActive(nextID, nextTitle);
     await withPriority(async () => {
       if (seq !== switchSeq || !alive() || pending || opening) return;

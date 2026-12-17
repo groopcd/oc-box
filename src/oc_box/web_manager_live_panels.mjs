@@ -2250,6 +2250,7 @@ function _checkedLiveProjection(value, expectedID) {
   const topFields = ["sessionID", "title", "hasEarlier", "messages"];
   if (hasActivity) topFields.push("activity");
   if (hasRevert) topFields.push("revert");
+  if (Object.hasOwn(value, "questions")) topFields.push("questions");
   const checked = _liveFields(value, topFields);
   const { sessionID, title, hasEarlier, messages } = checked;
   if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
@@ -2592,6 +2593,142 @@ export function createLiveTranscriptView(mount, readSelection) {
   }
 
   return Object.freeze({ begin, beginRefresh, commit, clear, setActivity, showDraft, setInlineTimestamps });
+}
+
+export function mountLiveQuestions(mount, respond) {
+  const document = mount.ownerDocument;
+  const panel = _liveEl(document, "section", "studio-questions");
+  const heading = _liveEl(document, "h3", "", "Questions");
+  heading.id = "studio-questions-heading";
+  panel.setAttribute("aria-labelledby", heading.id);
+  panel.hidden = true;
+  const notice = _liveEl(document, "p", "studio-questions-notice");
+  notice.setAttribute("role", "status");
+  const cards = _liveEl(document, "div", "studio-question-cards");
+  panel.append(heading, notice, cards);
+  mount.parentNode.insertBefore(panel, mount);
+  const displayed = new Map();
+  let currentScope = null;
+
+  function buildCard(item, scope) {
+    const form = _liveEl(document, "form", "studio-question-card");
+    const status = _liveEl(document, "p", "studio-questions-notice");
+    status.setAttribute("role", "status");
+    const inputs = item.fields.map(field => {
+      const fieldset = _liveEl(document, "fieldset");
+      fieldset.append(_liveEl(document, "legend", "", field.title || "Question"));
+      if (field.description) fieldset.append(_liveEl(document, "p", "", field.description));
+      const group = `${item.id}-${field.key}`;
+      const options = field.options.map(option => {
+        const label = _liveEl(document, "label", "studio-question-option");
+        const input = _liveEl(document, "input");
+        input.type = field.multiple ? "checkbox" : "radio";
+        input.name = group;
+        label.append(input, _liveEl(document, "span", "", option.label || option.value));
+        if (option.description) label.append(_liveEl(document, "small", "", option.description));
+        fieldset.append(label);
+        return { input, value: option.value };
+      });
+      let custom, chooseCustom;
+      if (field.custom) {
+        const label = _liveEl(document, "label", "studio-question-custom");
+        label.append(_liveEl(document, "span", "", "Type your own answer"));
+        custom = _liveEl(document, "input");
+        custom.type = "text";
+        custom.maxLength = 1024;
+        custom.autocomplete = "off";
+        if (!field.multiple && options.length) {
+          chooseCustom = _liveEl(document, "input");
+          chooseCustom.type = "radio";
+          chooseCustom.name = group;
+          chooseCustom.setAttribute("aria-label", "Use your own answer");
+          custom.addEventListener("input", () => { chooseCustom.checked = true; });
+          label.prepend(chooseCustom);
+        }
+        label.append(custom);
+        fieldset.append(label);
+      }
+      form.append(fieldset);
+      return () => {
+        const values = options.filter(option => option.input.checked).map(option => option.value);
+        const typed = custom?.value.trim();
+        if (typed && (!chooseCustom || chooseCustom.checked) && !values.includes(typed)) values.push(typed);
+        return [field.key, field.multiple ? values : values[0]];
+      };
+    });
+    const buttons = _liveEl(document, "div", "studio-question-actions");
+    const submit = _liveEl(document, "button", "", "Submit answers");
+    submit.type = "submit";
+    const dismiss = _liveEl(document, "button", "", "Dismiss");
+    dismiss.type = "button";
+    buttons.append(submit, dismiss);
+    form.append(buttons, status);
+    let writing = false;
+    async function send(event, answer) {
+      event.preventDefault();
+      if (!event.isTrusted || writing || submit.disabled || currentScope !== scope || !form.isConnected) return;
+      writing = submit.disabled = dismiss.disabled = true;
+      status.textContent = "";
+      const payload = { sessionID: scope.sessionID, id: item.id };
+      if (answer !== undefined) payload.answer = answer;
+      let outcome;
+      try { outcome = await respond(scope, payload); }
+      catch { outcome = { status: "unconfirmed" }; }
+      if (currentScope !== scope || !form.isConnected) return;
+      if (outcome?.status === "settled") {
+        form.hidden = true;
+        panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !notice.textContent;
+      } else if (outcome?.status === "unconfirmed") {
+        status.textContent = "The outcome could not be confirmed. Check this question in the OpenCode TUI.";
+      } else {
+        status.textContent = outcome?.status === "too-large"
+          ? "The answers are too long. Shorten them or answer in the OpenCode TUI."
+          : "OpenCode did not accept the action. The question may already have been resolved.";
+        submit.disabled = dismiss.disabled = false;
+      }
+      writing = false;
+    }
+    form.addEventListener("submit", event => {
+      const answer = Object.fromEntries(inputs.map(read => read()).filter(([, value]) => value?.length));
+      void send(event, answer);
+    });
+    dismiss.addEventListener("click", event => { void send(event); });
+    return form;
+  }
+
+  function clear() {
+    currentScope = null;
+    displayed.clear();
+    cards.replaceChildren();
+    notice.textContent = "";
+    panel.hidden = true;
+  }
+
+  function update(scope, questions) {
+    if (scope !== currentScope) {
+      clear();
+      currentScope = scope;
+    }
+    if (!Array.isArray(questions?.items)) return;
+    const ids = new Set(questions.items.map(item => item.id));
+    for (const [id, card] of displayed) {
+      if (ids.has(id)) continue;
+      card.form.remove();
+      displayed.delete(id);
+    }
+    for (const item of questions.items) {
+      const key = JSON.stringify(item.fields);
+      const previous = displayed.get(item.id);
+      if (previous?.key === key) continue;
+      const form = buildCard(item, scope);
+      if (previous) previous.form.replaceWith(form);
+      else cards.append(form);
+      displayed.set(item.id, { key, form });
+    }
+    notice.textContent = questions.more ? "Some questions are available only in the OpenCode TUI." : "";
+    panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !questions.more;
+  }
+  return { update, clear };
 }
 
 export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {

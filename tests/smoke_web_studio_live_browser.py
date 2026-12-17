@@ -192,6 +192,31 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             capture_output=True, text=True, timeout=45, check=True,
         )
 
+        def verify_questions():
+            forms = f"/api/session/{{s1}}/form"
+            def seed_question(route, title, *, multiple=False):
+                return native_api(url, pw, "POST", route, {{
+                    "title": "Questions", "metadata": {{"kind": "question"}},
+                    "fields": [{{"key": "q0", "title": title, "description": "Choose an answer.",
+                                "type": "multiselect" if multiple else "string", "custom": True,
+                                "options": [{{"label": "Option A", "value": "a"}},
+                                            {{"label": "Option B", "value": "b"}}]}}],
+                }})["data"]["id"]
+
+            answer_id = seed_question(forms, "Browser answer", multiple=True)
+            external_id = seed_question(forms, "Native client dismissal")
+            seed_question(forms, "Browser dismissal")
+            seed_question(f"/api/session/{{s2}}/form", "Other session question")
+            assert len(native_api(url, pw, "GET", forms)["data"]) == 3, "Fixture questions did not remain pending"
+
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                detail = native_api(url, pw, "GET", f"{{forms}}/{{answer_id}}")
+                if detail["data"]["state"].get("answer") == {{"q0": ["a", "typed answer"]}}:
+                    native_api(url, pw, "DELETE", f"{{forms}}/{{external_id}}")
+                    return
+                time.sleep(0.2)
+
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
             time.sleep(3.5)
@@ -201,6 +226,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 cwd=str(proj), env=env_run, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=45, check=True,
             )
+            if int(version.split(".")[1]) >= 6:
+                verify_questions()
         threading.Thread(target=inject_second, daemon=True).start()
 
         with patch.dict(os.environ, {{"OC_BOX_STATE_HOME": str(state), "OC_BOX_CONTAINER": ""}}):
@@ -486,6 +513,29 @@ def run_browser_smoke(
                     chat.click()
                     original.evaluate("button => { button.hidden = true; }")
                     chat.evaluate("button => { button.hidden = true; }")
+
+                    questions = page.get_by_role("region", name="Questions")
+                    answer = questions.get_by_role("group", name="Browser answer")
+                    answer.wait_for(state="visible", timeout=12_000)
+                    assert not questions.get_by_text("Other session question").count()
+                    answer.get_by_role("checkbox", name="Option A").check()
+                    answer.get_by_role("textbox", name="Type your own answer").fill(
+                        "typed answer"
+                    )
+                    answer.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Submit answers"
+                    ).click()
+                    # The other native client cancels its form only after observing
+                    # the exact answer; Studio must remove both cards without a reload.
+                    questions.get_by_role(
+                        "group", name="Native client dismissal"
+                    ).wait_for(state="detached", timeout=15_000)
+                    answer.wait_for(state="detached", timeout=15_000)
+                    dismiss = questions.get_by_role("group", name="Browser dismissal")
+                    dismiss.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Dismiss"
+                    ).click()
+                    dismiss.wait_for(state="detached", timeout=15_000)
 
                 md_check = page.evaluate(
                     """() => {
@@ -1071,6 +1121,7 @@ def run_browser_smoke(
                     "browser": browser_name,
                     "version": browser_version,
                     "native_version": native_version[1].decode("ascii"),
+                    "questions_checked": expects_rune,
                     "original_rune": expects_rune,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],

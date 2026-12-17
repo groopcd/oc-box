@@ -564,6 +564,149 @@ def _job_is_live_running(job, session_id, active_sessions):
     return True
 
 
+_QUESTION_ID = re.compile(r"frm_[A-Za-z0-9_-]{1,120}")
+_QUESTION_LIMIT = 48 * 1024
+
+
+def _questions(fetch, route, session, hidden):
+    rows = _data(fetch(route + "/form"))
+    if type(rows) is not list:
+        _refuse()
+    if len(rows) > 16:
+        return {"items": [], "more": True}
+    items = []
+    more = False
+    seen = set()
+    for row in rows:
+        if (
+            type(row) is not dict
+            or row.get("sessionID") != session
+            or type(ident := row.get("id")) is not str
+            or not _QUESTION_ID.fullmatch(ident)
+            or any(secret in ident for secret in hidden)
+            or ident in seen
+        ):
+            _refuse()
+        seen.add(ident)
+        metadata = row.get("metadata")
+        if type(metadata) is not dict or metadata.get("kind") != "question":
+            continue
+        try:
+            fields = _question_fields(row.get("fields"), hidden)
+        except (ConversationError, UnicodeError):
+            more = True
+            continue
+        item = {"id": ident, "fields": fields}
+        if (
+            len(json.dumps([*items, item], ensure_ascii=False).encode())
+            > _QUESTION_LIMIT
+        ):
+            more = True
+            continue
+        items.append(item)
+    return {"items": items, "more": more}
+
+
+def _question_fields(fields, hidden):
+    if type(fields) is not list or not 1 <= len(fields) <= 16:
+        _refuse()
+    projected = []
+    for index, field in enumerate(fields):
+        if (
+            type(field) is not dict
+            or set(field) - {"type", "key", "title", "description", "options", "custom"}
+            or field.get("key") != f"q{index}"
+            or field.get("type") not in ("string", "multiselect")
+            or type(field.get("custom")) is not bool
+            or type(options := field.get("options")) is not list
+            or len(options) > 32
+        ):
+            _refuse()
+        choices = []
+        values = set()
+        for option in options:
+            if (
+                type(option) is not dict
+                or type(value := option.get("value")) is not str
+            ):
+                _refuse()
+            clean, clipped = _plain(value, 512, hidden)
+            if not clean or clean != value or clipped or value in values:
+                _refuse()
+            values.add(value)
+            choices.append(
+                {
+                    "value": value,
+                    "label": _plain(option.get("label"), 512, hidden)[0],
+                    "description": _plain(
+                        option.get("description", ""), 768, hidden, multiline=True
+                    )[0],
+                }
+            )
+        projected.append(
+            {
+                "key": field["key"],
+                "title": _plain(field.get("title", ""), 256, hidden)[0],
+                "description": _plain(
+                    field.get("description"), 4096, hidden, multiline=True
+                )[0],
+                "multiple": field["type"] == "multiselect",
+                "custom": field["custom"],
+                "options": choices,
+            }
+        )
+    return projected
+
+
+def _question_write(text, peer, route, session, hidden):
+    payload = _json(text.encode())
+    if (
+        type(payload) is not dict
+        or payload.keys() not in ({"sessionID", "id"}, {"sessionID", "id", "answer"})
+        or payload["sessionID"] != session
+        or type(ident := payload["id"]) is not str
+        or not _QUESTION_ID.fullmatch(ident)
+    ):
+        _refuse()
+    questions = _questions(
+        lambda path: peer.query(path, limit=64 * 1024), route, session, hidden
+    )
+    form = next((item for item in questions["items"] if item["id"] == ident), None)
+    if form is None:
+        _refuse()
+    target = f"{route}/form/{ident}"
+    if "answer" not in payload:
+        return peer.query(target, form_write=True)
+    answer = payload["answer"]
+    fields = {field["key"]: field for field in form["fields"]}
+    if type(answer) is not dict or not answer.keys() <= fields.keys():
+        _refuse()
+    for key, value in answer.items():
+        field = fields[key]
+        if field["multiple"] and type(value) is not list:
+            _refuse()
+        if not field["multiple"] and type(value) is not str:
+            _refuse()
+        values = value if field["multiple"] else [value]
+        options = {option["value"] for option in field["options"]}
+        if len(values) > len(options) + 1 or any(
+            type(item) is not str
+            or not item
+            or len(item.encode()) > 1024
+            or any(ord(char) < 32 or ord(char) == 127 for char in item)
+            or (not field["custom"] and item not in options)
+            for item in values
+        ):
+            _refuse()
+        if len(set(values)) != len(values) or len(set(values) - options) > int(
+            field["custom"]
+        ):
+            _refuse()
+    return peer.query(
+        target + "/reply", body=json.dumps({"answer": answer}).encode(), form_write=True
+    )
+
+
 def _conversation(
     request,
     origin,
@@ -573,6 +716,7 @@ def _conversation(
     expected_version=NATIVE_VERSION,
     *,
     live_attached=False,
+    live_questions=False,
 ):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
@@ -759,6 +903,15 @@ def _conversation(
                 "tools": active_tools,
                 "jobs": running_jobs,
             }
+        if live_questions:
+            try:
+                result["questions"] = _questions(
+                    lambda path: _json(request(path, 64 * 1024)), route, ident, hidden
+                )
+            except Exception:
+                # Optional endpoint; an unavailable read cannot erase the
+                # transcript or authorize a form action.
+                pass
         while (
             len(
                 json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(

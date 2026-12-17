@@ -120,6 +120,59 @@ class ConversationTests(unittest.TestCase):
             callback()
         self.assertTrue(raised.exception.__suppress_context__)
 
+    def test_questions_only_write_pending_question_forms_for_the_current_session(self):
+        questions_route = ROUTE + "/form"
+        question = {
+            "id": "frm_review",
+            "sessionID": ID,
+            "metadata": {"kind": "question"},
+            "fields": [
+                {
+                    "type": "string",
+                    "key": "q0",
+                    "description": "Choose an answer",
+                    "custom": False,
+                    "options": [{"value": "a", "label": "Option A"}],
+                }
+            ],
+        }
+        answer = {"id": "frm_review", "sessionID": ID, "answer": {"q0": "a"}}
+        peer = MagicMock()
+        peer.query.side_effect = [{"data": [question]}, True]
+        self.assertTrue(
+            studio._question_write(
+                encode(answer).decode(), peer, ROUTE, ID, (PASSWORD,)
+            )
+        )
+        self.assertEqual(
+            peer.query.call_args.args, (questions_route + "/frm_review/reply",)
+        )
+        self.assertEqual(
+            json.loads(peer.query.call_args.kwargs["body"]), {"answer": {"q0": "a"}}
+        )
+
+        for rows, request in (
+            ([], answer),
+            ([{**question, "sessionID": "ses_foreign"}], answer),
+            ([{**question, "metadata": {"kind": "credential"}}], answer),
+            ([question], {**answer, "sessionID": "ses_foreign"}),
+            ([question], {**answer, "answer": {"q0": "not an option"}}),
+        ):
+            with self.subTest(rows=rows, request=request):
+                peer = MagicMock()
+                peer.query.return_value = {"data": rows}
+                self.assert_refused(
+                    lambda: studio._question_write(
+                        encode(request).decode(), peer, ROUTE, ID, (PASSWORD,)
+                    )
+                )
+                self.assertTrue(
+                    all(
+                        call.args == (questions_route,)
+                        for call in peer.query.call_args_list
+                    )
+                )
+
     def test_exact_session_gets_only_bounded_plain_user_and_assistant_rows(self):
         fixture = Fixture()
         fixture.session.update(

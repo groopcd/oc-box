@@ -1121,7 +1121,9 @@ and panels after cryptographic enrollment completes:
 
 - **Chat** for the active session, with full agent/model composer switching.
   `--session ID` overrides automatic selection of the running owner's active
-  or most recent root session.
+  or most recent root session. On OpenCode releases with native question forms,
+  **Questions** appear above the composer. Choose or type answers, or dismiss
+  the question. Questions answered in the TUI also clear from Studio.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, session-tree delete with host-TTY confirmation,
   and `.ocsession` backup), **Logs** (private activity and preparation rings),

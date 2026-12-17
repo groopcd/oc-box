@@ -2234,7 +2234,10 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
-        if attempt.live_action is not None:
+        question_action = (
+            attempt.live_action is not None and attempt.live_action[0] == 16
+        )
+        if attempt.live_action is not None and not question_action:
             action_kind, action_text = attempt.live_action
             send_dispatched = False
             try:
@@ -2351,7 +2354,9 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
-        if attempt.select_session is not None and not live_panels_allowed:
+        if (
+            attempt.select_session is not None or question_action
+        ) and not live_panels_allowed:
             workers.complete(use, activity, confirmed=True)
             return None
         target_session = (
@@ -2412,7 +2417,33 @@ class OriginalPairTransport:
                         return b'{"data":[],"cursor":{"next":null,"previous":null}}'
                 return value
 
-            if attempt.text is None:
+            if question_action:
+                session_scope = studio_send.SendScope(
+                    ident.workspace_id,
+                    ident.generation,
+                    ident.container_id,
+                    ident.endpoint,
+                    profile.directory,
+                    ident.version,
+                    target_session,
+                    0,
+                    attempt.admission,
+                )
+                with workspace_control.admission(
+                    self._owner.owner.path,
+                    timeout=min(2.0, studio_send._remaining(deadline)),
+                ):
+                    checked()
+                    studio_send._preflight(get, session_scope, live_attached=True)
+                    settled = conversation._question_write(
+                        attempt.live_action[1],
+                        peer,
+                        target_detail,
+                        target_session,
+                        _hidden_credentials(self, proof.cookie),
+                    )
+                result = {"status": "settled" if settled else "refused"}
+            elif attempt.text is None:
                 result = conversation._conversation(
                     get,
                     ident.endpoint,
@@ -2423,6 +2454,7 @@ class OriginalPairTransport:
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
+                    live_questions=live_panels_allowed,
                 )
                 if (
                     result is not None
@@ -2514,6 +2546,12 @@ class OriginalPairTransport:
                 status = self._native_turn_status(scope, attempt, deadline, evidence)
                 result = {**result, "turnStatus": status}
             return result
+        if question_action:
+            return {
+                "status": "unconfirmed"
+                if peer is not None and peer.post_attempted
+                else "refused"
+            }
         if attempt.text is not None:
             return (
                 "unconfirmed" if peer is not None and peer.post_attempted else "refused"

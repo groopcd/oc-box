@@ -3322,6 +3322,57 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   }
 }
 
+.studio-questions {
+  padding: 10px 14px;
+  border-top: 1px solid var(--workspace-line);
+  background: var(--workspace-surface);
+  max-height: 36vh;
+  overflow: auto;
+  flex: 0 0 auto;
+}
+
+.studio-question-card fieldset {
+  min-width: 0;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 7px;
+}
+
+.studio-question-card legend {
+  font-weight: 650;
+}
+
+.studio-question-card p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.studio-question-option,
+.studio-question-custom,
+.studio-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 9px;
+  margin-top: 6px;
+}
+
+.studio-question-option small,
+.studio-questions-notice {
+  color: var(--workspace-muted);
+}
+
+.studio-question-custom input[type="text"] {
+  flex: 1 1 12em;
+  min-width: 0;
+  padding: 4px 8px;
+  color: var(--workspace-text);
+  background: var(--workspace-bg);
+  border: 1px solid var(--workspace-line);
+  border-radius: 5px;
+}
+
 /* Clickable workspace file links & in-Studio pure-DOM preview modal */
 #studio-chat .studio-file-link {
   display: inline;
