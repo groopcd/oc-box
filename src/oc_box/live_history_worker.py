@@ -2364,10 +2364,6 @@ class _StatusStore:
 
 
 def main():
-    os.environ.clear()
-    os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-    os.umask(0o077)
-
     incoming, outgoing = sys.stdin.fileno(), sys.stdout.fileno()
     os.set_blocking(incoming, False)
     os.set_blocking(outgoing, False)
@@ -2675,4 +2671,7 @@ def main():
 
 
 if __name__ == "__main__":
+    os.environ.clear()
+    os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    os.umask(0o077)
     main()
