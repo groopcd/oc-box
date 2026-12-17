@@ -5390,7 +5390,12 @@ def refresh_sessions(path, data, *, inventory=None, _inventory_out=None):
         )
     if roots:
         state["last"] = roots[0]["id"]
-    atomic_json(session_file(path), state)
+    with (
+        history_recovery.admit()
+        if history_recovery.FENCE.get() is not None
+        else contextlib.nullcontext()
+    ):
+        atomic_json(session_file(path), state)
     return state
 
 
@@ -6204,7 +6209,7 @@ _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
 def _write_history_archive(
-    path, archived, checkpoint, *, before_replace=None, publish_gate=None
+    path, archived, checkpoint, *, before_replace=None, publish_gate=None, encoding=None
 ):
     "Return the digest without replacing a verified unchanged private copy."
     return history_sync_cache._write_history_archive(
@@ -6214,7 +6219,11 @@ def _write_history_archive(
         checkpoint,
         before_replace=before_replace,
         publish_gate=publish_gate,
+        encoding=encoding,
     )
+
+
+_DEFAULT_WRITE_HISTORY_ARCHIVE = _write_history_archive
 
 
 _PREFETCH_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024

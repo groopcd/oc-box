@@ -29,7 +29,11 @@ class HistoryRecoveryTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         environment = patch.dict(
-            os.environ, {"OC_BOX_STATE_HOME": str(self.root / "state")}
+            os.environ,
+            {
+                "OC_BOX_STATE_HOME": str(self.root / "state"),
+                "XDG_STATE_HOME": str(self.root / "host-state"),
+            },
         )
         environment.start()
         self.addCleanup(environment.stop)

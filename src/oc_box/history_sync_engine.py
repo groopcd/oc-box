@@ -233,16 +233,16 @@ def _archive_host_session_direct(
             raise
         finally:
             del payload_bytes
-    if report is not None:
-        report.phase = "host archive verification"
-    try:
-        box._verify_host_projection(path, archived, readback)
-    except BaseException:
-        if state is not None and ident is not None:
-            box._record_mutated_direct_archive_failure(
-                path, state, ident, archive_id, recovery_fenced=recovery_fenced
-            )
-        raise
+        if report is not None:
+            report.phase = "host archive verification"
+        try:
+            box._verify_host_projection(path, archived, readback)
+        except BaseException:
+            if state is not None and ident is not None:
+                box._record_mutated_direct_archive_failure(
+                    path, state, ident, archive_id, recovery_fenced=recovery_fenced
+                )
+            raise
     return True
 
 
@@ -994,10 +994,9 @@ def _archive_to_host(
         fallback_lock_deadline = None
         if serialize_fallback and recovery_fenced:
             rem = history_recovery.remaining()
-            if rem is not None:
-                if rem <= 0:
-                    raise history_recovery.RecoveryError("deadline")
-                fallback_lock_deadline = time.monotonic() + float(rem)
+            if rem is None or rem <= 0:
+                raise history_recovery.RecoveryError("deadline")
+            fallback_lock_deadline = time.monotonic() + float(rem)
         fallback_lock = (
             box._acquired_host_archive_lock(
                 **(
@@ -1131,7 +1130,8 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
 
         @contextlib.contextmanager
         def publish_archive():
-            box.private_host_env(path, data)
+            if audited:
+                box.private_host_env(path, data)
             with history_recovery.admit():
                 yield
 
@@ -1556,7 +1556,7 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                     }
                     if guarded_purge is not None and checkpoint is not None
                     else {"publish_gate": publish_archive}
-                    if audited
+                    if audited or recovery_fenced
                     else {}
                 ),
             )
@@ -1674,7 +1674,11 @@ def _sync_sessions(box, path, data, started, source_mode, counts, *, timings=Non
                 )
             ):
                 state.pop("db_snapshot_stamp", None)
-            with history_recovery.admit() if audited else contextlib.nullcontext():
+            with (
+                history_recovery.admit()
+                if audited or recovery_fenced
+                else contextlib.nullcontext()
+            ):
                 box.atomic_json(box.session_file(path), state)
             digests_seeded = False
             if guarded_purge is not None:

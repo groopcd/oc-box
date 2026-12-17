@@ -1155,6 +1155,46 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             finally:
                 sync._close_worker()
 
+    def test_buffered_background_archive_encodes_once_and_hashes_unchanged_file_once(
+        self,
+    ):
+        self.srv.add_session("ses_buffered", title="Buffered", updated=300)
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=self._fake_archive_direct,
+            ),
+            patch.object(
+                box, "_json_byte_chunks", wraps=box._json_byte_chunks
+            ) as encode,
+            patch.object(
+                box,
+                "_archive_matches_checkpoint",
+                wraps=box._archive_matches_checkpoint,
+            ) as match,
+        ):
+            first = self._make_sync(cooldown_polls=1)
+            try:
+                first._cycle()
+            finally:
+                first._close_worker()
+            self.assertEqual(len(self.direct_calls), 1)
+            self.assertEqual(encode.call_count, 1)
+            self.assertEqual(match.call_count, 0)
+            state = box.session_state(self.ws_path)
+            state.pop("export_digests", None)
+            box.atomic_json(box.session_file(self.ws_path), state)
+
+            second = self._make_sync(cooldown_polls=1)
+            try:
+                second._cycle()
+            finally:
+                second._close_worker()
+            self.assertEqual(len(self.direct_calls), 1)
+            self.assertEqual(encode.call_count, 2)
+            match.assert_called_once()
+
     def test_mid_cycle_sibling_activity_tightens_write_budget_without_aborting_idle_candidate(
         self,
     ):

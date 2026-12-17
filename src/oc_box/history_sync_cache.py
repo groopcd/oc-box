@@ -10,6 +10,7 @@ import stat
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__:
     from . import (
@@ -369,10 +370,50 @@ def _archive_matches_checkpoint(path, checkpoint, size):
         return False
 
 
+class ArchiveEncoding(NamedTuple):
+    digest: str
+    size: int
+    chunks: tuple[bytes, ...] | None
+
+
+def measure_archive(chunks, buffer_limit):
+    """Measure the canonical archive, retaining only a bounded encoding."""
+    digest = hashlib.sha256()
+    size = 0
+    buffered = []
+    for chunk in chunks:
+        digest.update(chunk)
+        size += len(chunk)
+        if size > buffer_limit:
+            buffered = None
+        if buffered is not None:
+            buffered.append(chunk)
+    return ArchiveEncoding(
+        digest.hexdigest(), size, tuple(buffered) if buffered is not None else None
+    )
+
+
 def _write_history_archive(
-    box, path, archived, checkpoint, *, before_replace=None, publish_gate=None
+    box,
+    path,
+    archived,
+    checkpoint,
+    *,
+    before_replace=None,
+    publish_gate=None,
+    encoding=None,
 ):
     """Return the digest without replacing a verified unchanged private copy."""
+    if encoding is not None and encoding.chunks is not None:
+        if encoding.digest == checkpoint and box._archive_matches_checkpoint(
+            path, encoding.digest, encoding.size
+        ):
+            return encoding.digest
+        if before_replace is not None:
+            before_replace()
+        with box._atomic_json_file(path, binary=True, publish_gate=publish_gate) as out:
+            out.writelines(encoding.chunks)
+        return encoding.digest
     if not isinstance(checkpoint, str) and publish_gate is None:
         return box.atomic_json(path, archived, checksum=True)
     target = Path(path)
@@ -413,7 +454,7 @@ def _write_history_archive(
             stream.close()
             stream = None
         verified = digest.hexdigest()
-        if verified == checkpoint and _archive_matches_checkpoint(
+        if verified == checkpoint and box._archive_matches_checkpoint(
             target, verified, size
         ):
             return verified

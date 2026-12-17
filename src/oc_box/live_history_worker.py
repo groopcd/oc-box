@@ -1,10 +1,6 @@
 import base64, hashlib, http.client, json, math, os, re, select, socket, stat, sys, time
 from urllib.parse import quote, urlparse
 
-os.environ.clear()
-os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-os.umask(0o077)
-
 PROTOCOL = "oc-box.live-history/1"
 MAX_CONTROL = 65536
 MAX_ACTIVITY_PAYLOAD = 256 * 1024
@@ -2368,6 +2364,10 @@ class _StatusStore:
 
 
 def main():
+    os.environ.clear()
+    os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    os.umask(0o077)
+
     incoming, outgoing = sys.stdin.fileno(), sys.stdout.fileno()
     os.set_blocking(incoming, False)
     os.set_blocking(outgoing, False)

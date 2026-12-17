@@ -18,7 +18,6 @@ This module implements three cohesive stdlib-only components for V2 workspaces:
 import contextlib
 import contextvars
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -144,39 +143,8 @@ _UNSET = object()
 _WORKER_PATH = Path(__file__).resolve().parent / "live_history_worker.py"
 WORKER_SCRIPT = _WORKER_PATH.read_text(encoding="utf-8")
 
-# Unbuffered os.read(0, ...) loader: leaves FD 0 positioned at byte 0 of the
-# worker's framed stdin protocol with zero BufferedReader read-ahead.
-STDIN_BOOTSTRAP = (
-    "import os\n"
-    "h = bytearray()\n"
-    "while len(h) < 16:\n"
-    "    b = os.read(0, 1)\n"
-    "    if not b:\n"
-    "        raise EOFError()\n"
-    "    if b == b'\\n':\n"
-    "        break\n"
-    "    h.extend(b)\n"
-    "else:\n"
-    "    raise ValueError('header')\n"
-    "n = int(h)\n"
-    "if not (0 < n <= 1048576):\n"
-    "    raise ValueError('size')\n"
-    "buf = bytearray()\n"
-    "while len(buf) < n:\n"
-    "    c = os.read(0, n - len(buf))\n"
-    "    if not c:\n"
-    "        raise EOFError()\n"
-    "    buf.extend(c)\n"
-    "exec(compile(bytes(buf), '<oc-box-worker>', 'exec'), {'__name__': '__main__'})\n"
-)
-
-
-def encode_bootstrap_script(script):
-    """Frame a UTF-8 worker script for STDIN_BOOTSTRAP delivery."""
-    raw = script.encode("utf-8") if isinstance(script, str) else bytes(script)
-    if not (0 < len(raw) <= 1048576):
-        raise ValueError("Worker script size out of bounds")
-    return f"{len(raw)}\n".encode("ascii") + raw
+STDIN_BOOTSTRAP = history_reader._STDIN_BOOTSTRAP
+_WORKER_STDIN = history_reader._encode_bootstrap_script(WORKER_SCRIPT)
 
 
 def action_payload_limit(action):
@@ -552,12 +520,12 @@ class LiveExportWorker:
                 and self._explicit_command[-2] == "-c"
                 and self._explicit_command[-1] == STDIN_BOOTSTRAP
             ):
-                self._pending_stdin_prefix = encode_bootstrap_script(WORKER_SCRIPT)
+                self._pending_stdin_prefix = _WORKER_STDIN
             else:
                 self._pending_stdin_prefix = b""
             return self._explicit_command, env
         if self._local:
-            self._pending_stdin_prefix = encode_bootstrap_script(WORKER_SCRIPT)
+            self._pending_stdin_prefix = _WORKER_STDIN
             return (
                 [sys.executable, "-I", "-S", "-B", "-c", STDIN_BOOTSTRAP],
                 {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
@@ -573,9 +541,7 @@ class LiveExportWorker:
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             ),
         )
-        self._pending_stdin_prefix = getattr(
-            cmd, "stdin_prefix", b""
-        ) or encode_bootstrap_script(WORKER_SCRIPT)
+        self._pending_stdin_prefix = getattr(cmd, "stdin_prefix", b"") or _WORKER_STDIN
         return list(cmd), cmd.environment
 
     def _alive(self):
@@ -1493,20 +1459,15 @@ def _check_host_service(host_env, deadline):
     history_reader._check_24_host_service(deadline)
 
 
-def _archive_digest_and_size(box, archived):
-    """Compute exact canonical SHA-256 matching ``oc_box._write_history_archive``."""
+def _measure_archive(box, archived):
+    """Use the same canonical bytes for measurement and bounded publication."""
     chunker = getattr(box, "_json_byte_chunks", None)
-    digest = hashlib.sha256()
-    size = 0
     if callable(chunker):
-        for chunk in chunker(archived):
-            digest.update(chunk)
-            size += len(chunk)
-    else:
-        raw = (json.dumps(archived, indent=2) + "\n").encode("utf-8")
-        digest.update(raw)
-        size = len(raw)
-    return digest.hexdigest(), size
+        return history_sync_cache.measure_archive(
+            chunker(archived), getattr(box, "_HISTORY_ARCHIVE_BUFFER", 0)
+        )
+    raw = (json.dumps(archived, indent=2) + "\n").encode("utf-8")
+    return history_sync_cache.measure_archive((raw,), 0)
 
 
 class LiveBackgroundSync:
@@ -1683,24 +1644,15 @@ class LiveBackgroundSync:
         return True
 
     def _seed_export_digest_unchanged(
-        self,
-        sid,
-        archive_id,
-        digest,
-        size,
-        export_sha256,
-        target,
-        state_snapshot,
-        matcher,
-        *,
-        already_locked,
+        self, sid, archive_id, digest, export_sha256, target, state
     ):
+        """Record the digest of an archive just verified under the archive lock."""
         digest_builder = getattr(self._box, "_export_digest_entry", None)
         if (
             not callable(digest_builder)
             or not isinstance(export_sha256, str)
             or _SHA256_HEX_RE.fullmatch(export_sha256) is None
-            or state_snapshot.get("host_sessions", {}).get(sid) != archive_id
+            or state.get("host_sessions", {}).get(sid) != archive_id
         ):
             return
         entry = digest_builder(
@@ -1708,45 +1660,20 @@ class LiveBackgroundSync:
         )
         if entry is None:
             return
-        existing = state_snapshot.get("export_digests")
+        existing = state.get("export_digests")
         if isinstance(existing, dict) and existing.get(sid) == entry:
-            return
-
-        def persist(latest):
-            if (
-                latest.get("synced", {}).get(sid) != digest
-                or latest.get("host_sessions", {}).get(sid) != archive_id
-            ):
-                return
-            if callable(matcher) and not matcher(target, digest, size):
-                return
-            fresh = digest_builder(
-                self._data, sid, archive_id, digest, export_sha256, target
-            )
-            if fresh is None:
-                return
-            cur = latest.get("export_digests")
-            if isinstance(cur, dict) and cur.get(sid) == fresh:
-                return
-            if not isinstance(cur, dict):
-                latest["export_digests"] = {}
-            latest["export_digests"][sid] = fresh
-            try:
-                self._box.atomic_json(self._box.session_file(self._path), latest)
-            except BaseException:
-                with self._lock:
-                    self._write_clean = False
-                raise
-
-        if already_locked:
-            persist(state_snapshot)
             return
         if self._stop_event.is_set() or not self._stop_unchanged():
             return
-        with try_host_archive_lock(self._state_root) as locked:
-            if not locked or self._stop_event.is_set() or not self._stop_unchanged():
-                return
-            persist(self._box.session_state(self._path))
+        if not isinstance(existing, dict):
+            state["export_digests"] = {}
+        state["export_digests"][sid] = entry
+        try:
+            self._box.atomic_json(self._box.session_file(self._path), state)
+        except BaseException:
+            with self._lock:
+                self._write_clean = False
+            raise
 
     def _resolve_state_root(self, state_root):
         if state_root is not None:
@@ -2584,60 +2511,9 @@ class LiveBackgroundSync:
             archive_id = archived["info"]["id"]
             target = archives / (archive_id + ".json")
 
-            digest, size = _archive_digest_and_size(self._box, archived)
-            state_now = self._box.session_state(self._path)
-            checkpoint = state_now.get("synced", {}).get(sid)
+            encoding = _measure_archive(self._box, archived)
+            digest, size = encoding.digest, encoding.size
             matcher = getattr(self._box, "_archive_matches_checkpoint", None)
-            file_matches = (
-                bool(matcher(target, digest, size))
-                if callable(matcher)
-                else target.is_file()
-            )
-            if (
-                sid not in self._host_uncertain_sids
-                and checkpoint == digest
-                and file_matches
-            ):
-                self._seed_export_digest_unchanged(
-                    sid,
-                    archive_id,
-                    digest,
-                    size,
-                    export_sha256,
-                    target,
-                    state_now,
-                    matcher,
-                    already_locked=False,
-                )
-                self._clean_watermarks[sid] = (updated, digest)
-                self._failed_watermarks.pop(sid, None)
-                self._deferred_quit_watermarks.pop(sid, None)
-                self._deferred_unchanged_large.pop(sid, None)
-                self._dirty_sids.discard(sid)
-                pending_sids.discard(sid)
-                synced_sids.add(sid)
-                needs_summary_publish = True
-                continue
-
-            if size > bg_size_cap:
-                # Session archive exceeds the bounded background write budget;
-                # leave the existing private/host archive untouched and defer
-                # the up-to-300s import cleanly to foreground Quit/manual sync.
-                self._deferred_quit_watermarks[sid] = updated
-                self._dirty_sids.add(sid)
-                self._mark_touched(sid)
-                synced_sids.discard(sid)
-                pending_sids.add(sid)
-                deferred_quit = True
-                with self._lock:
-                    self._deferred_large += 1
-                needs_summary_publish = True
-                continue
-
-            if sid not in pending_sids:
-                synced_sids.discard(sid)
-                pending_sids.add(sid)
-                publish_counts("syncing")
 
             if self._stop_event.is_set() or not self._stop_unchanged():
                 self._stop_event.set()
@@ -2650,15 +2526,6 @@ class LiveBackgroundSync:
                     publish_counts("deferred", reason="lock-busy")
                     return
 
-                executable, host_env, cwd = self._resolve_host_target()
-                try:
-                    _check_host_service(self._host_env, time.monotonic() + 1.0)
-                except history_reader.Refusal:
-                    with self._lock:
-                        self._deferred_host_service += 1
-                    publish_counts("deferred", reason="host-service")
-                    return
-
                 self._box._require_resolved_history_write(self._path, self._data)
                 if not self._stop_unchanged():
                     self._stop_event.set()
@@ -2666,30 +2533,19 @@ class LiveBackgroundSync:
                 if self._stop_event.is_set():
                     return
 
-                # Once past this point, allow this single host write to drain
-                # cooperatively unless external stop intent changes.
                 latest_state = self._box.session_state(self._path)
                 latest_checkpoint = latest_state.get("synced", {}).get(sid)
-                file_matches_now = (
-                    bool(matcher(target, digest, size))
-                    if callable(matcher)
-                    else target.is_file()
-                )
                 if (
                     sid not in self._host_uncertain_sids
                     and latest_checkpoint == digest
-                    and file_matches_now
+                    and (
+                        matcher(target, digest, size)
+                        if callable(matcher)
+                        else target.is_file()
+                    )
                 ):
                     self._seed_export_digest_unchanged(
-                        sid,
-                        archive_id,
-                        digest,
-                        size,
-                        export_sha256,
-                        target,
-                        latest_state,
-                        matcher,
-                        already_locked=True,
+                        sid, archive_id, digest, export_sha256, target, latest_state
                     )
                     self._clean_watermarks[sid] = (updated, digest)
                     self._failed_watermarks.pop(sid, None)
@@ -2700,6 +2556,38 @@ class LiveBackgroundSync:
                     synced_sids.add(sid)
                     needs_summary_publish = True
                     continue
+
+                if size > bg_size_cap:
+                    # Preserve the last good archive; Quit can use its larger budget.
+                    self._deferred_quit_watermarks[sid] = updated
+                    self._dirty_sids.add(sid)
+                    self._mark_touched(sid)
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    deferred_quit = True
+                    with self._lock:
+                        self._deferred_large += 1
+                    needs_summary_publish = True
+                    continue
+
+                if sid not in pending_sids:
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    publish_counts("syncing")
+
+                executable, host_env, cwd = self._resolve_host_target()
+                try:
+                    _check_host_service(self._host_env, time.monotonic() + 1.0)
+                except history_reader.Refusal:
+                    with self._lock:
+                        self._deferred_host_service += 1
+                    publish_counts("deferred", reason="host-service")
+                    return
+                if self._stop_event.is_set() or not self._stop_unchanged():
+                    self._stop_event.set()
+                    return
+
+                # Let this single write drain unless external stop intent changes.
                 replace = (
                     sid in latest_state.get("host_sessions", {})
                     or sid in self._host_uncertain_sids
@@ -2733,9 +2621,17 @@ class LiveBackgroundSync:
                 self._mark_touched(sid)
 
                 try:
-                    written_digest = self._box._write_history_archive(
-                        target, archived, latest_checkpoint
-                    )
+                    write_archive = self._box._write_history_archive
+                    if write_archive is getattr(
+                        self._box, "_DEFAULT_WRITE_HISTORY_ARCHIVE", None
+                    ):
+                        written_digest = write_archive(
+                            target, archived, latest_checkpoint, encoding=encoding
+                        )
+                    else:
+                        written_digest = write_archive(
+                            target, archived, latest_checkpoint
+                        )
                 except BaseException:
                     with self._lock:
                         self._write_clean = False

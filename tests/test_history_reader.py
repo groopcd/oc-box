@@ -2744,7 +2744,9 @@ class PinnedDestinationVersionTests(unittest.TestCase):
                 *self.calls_for(get_call, delete_call, import_call, export_call),
             ],
         )
-        self.assertEqual(self.admissions, list(range(14)))
+        # Every native call has its own admission. Each pass also admits its
+        # inventory, private archive publication and verified checkpoint write.
+        self.assertEqual(self.admissions, [0, 0, *range(5), 5, 5, 5, *range(5, 14), 14])
         self.assertEqual(self.system.call_count, 6)
         self.assertEqual(
             self.archives[host_id]["info"]["title"], "[oc-box project] changed"

@@ -2999,11 +2999,10 @@ class Reader:
         if (
             len(args) == 6
             and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
-            and args[5] == self._live_worker_bootstrap()
+            and args[5] in (self._live_worker_bootstrap(), self._live_worker_script())
         ):
-            inner_prefix = _encode_bootstrap_script(
-                self._live_worker_script().encode("utf-8")
-            )
+            args[-1] = self._live_worker_bootstrap()
+            inner_prefix = _encode_bootstrap_script(self._live_worker_script())
         return self._helper_command("command", args, inner_stdin_prefix=inner_prefix)
 
     def _live_worker_script(self):
