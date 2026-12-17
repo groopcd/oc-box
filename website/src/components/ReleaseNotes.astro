@@ -1,0 +1,141 @@
+---
+interface Props {
+  channel: "stable" | "devel";
+}
+
+const { channel } = Astro.props;
+const stable = channel === "stable";
+const releases = "https://github.com/groopcd/oc-box/releases";
+---
+
+<div class="oc-release-notes" data-release-channel={channel}>
+  <p>{stable ? "Final releases from master." : "Development prereleases from devel."}</p>
+  <p role="status" data-release-status hidden></p>
+  <div data-release-content></div>
+  <p><a href={stable ? `${releases}/latest` : releases}>{stable ? "Latest stable release on GitHub" : "Browse development prereleases on GitHub"}</a></p>
+</div>
+
+<script>
+  import { fromMarkdown } from "mdast-util-from-markdown";
+
+  const releaseApi = "https://api.github.com/repos/groopcd/oc-box/releases";
+  const releasePage = "https://github.com/groopcd/oc-box/releases/tag/";
+  const tagPattern = /^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,8})(\.dev0)?$/;
+
+  function releaseOrder(release, channel) {
+    const tag = typeof release?.tag_name === "string" && tagPattern.exec(release.tag_name);
+    const prerelease = channel === "devel";
+    if (!tag || tag[0] !== release.tag_name || Boolean(tag[4]) !== prerelease ||
+        Number(tag[2]) % 2 !== Number(prerelease) || release.draft !== false ||
+        release.prerelease !== prerelease || release.immutable !== true ||
+        typeof release.published_at !== "string" || !Number.isFinite(Date.parse(release.published_at))) return null;
+    return tag.slice(1, 4).map(Number);
+  }
+
+  async function fetchReleases(path) {
+    const response = await fetch(`${releaseApi}${path}`, {
+      credentials: "omit",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(6000),
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!response.ok) throw new Error("Release notes unavailable");
+    return response.json();
+  }
+
+  async function latestRelease(channel) {
+    if (channel === "stable") {
+      const release = await fetchReleases("/latest");
+      return releaseOrder(release, channel) ? release : null;
+    }
+    for (let page = 1; page <= 4; page++) {
+      const releases = await fetchReleases(`?per_page=30&page=${page}`);
+      if (!Array.isArray(releases) || releases.length > 30) return null;
+      const candidates = releases.flatMap((release) => {
+        const order = releaseOrder(release, channel);
+        return order ? [{ release, order }] : [];
+      });
+      if (candidates.length) {
+        candidates.sort((a, b) => b.order[0] - a.order[0] || b.order[1] - a.order[1] || b.order[2] - a.order[2]);
+        return candidates[0].release;
+      }
+      if (releases.length < 30) break;
+    }
+    return null;
+  }
+
+  const markdownTags = new Map([
+    ["paragraph", "p"], ["strong", "strong"], ["emphasis", "em"], ["blockquote", "blockquote"],
+    ["listItem", "li"], ["thematicBreak", "hr"], ["break", "br"],
+    ["inlineCode", "code"], ["code", "pre"], ["link", "a"],
+  ]);
+
+  function renderMarkdown(node, container, releaseUrl) {
+    if (node.type === "html" || node.type === "definition") return;
+    if (node.type === "text") {
+      container.append(node.value);
+      return;
+    }
+    if (node.type === "image" || node.type === "imageReference") {
+      container.append(node.alt || "");
+      return;
+    }
+    const tag = node.type === "heading" ? `h${Math.min(6, node.depth + 2)}`
+      : node.type === "list" ? (node.ordered ? "ol" : "ul") : markdownTags.get(node.type);
+    let element = container;
+    if (tag === "a") {
+      try {
+        const link = new URL(node.url, releaseUrl);
+        if (link.protocol === "https:" && !link.username && !link.password) {
+          element = document.createElement("a");
+          element.href = link.href;
+        }
+      } catch { /* Leave malformed links as text. */ }
+    } else if (tag) {
+      element = document.createElement(tag);
+    }
+    if (element !== container) container.append(element);
+    if (node.type === "code" || node.type === "inlineCode") {
+      element.textContent = node.value;
+    } else {
+      for (const child of node.children || []) renderMarkdown(child, element, releaseUrl);
+    }
+  }
+
+  for (const panel of document.querySelectorAll<HTMLElement>("[data-release-channel]")) {
+    const channel = panel.dataset.releaseChannel;
+    if (channel !== "stable" && channel !== "devel") continue;
+    const status = panel.querySelector<HTMLElement>("[data-release-status]");
+    const content = panel.querySelector("[data-release-content]");
+    if (!status || !content) continue;
+    status.hidden = false;
+    status.textContent = "Loading release notes…";
+    latestRelease(channel).then((release) => {
+      if (!release) throw new Error("Release notes unavailable");
+      const url = `${releasePage}${release.tag_name}`;
+      const fragment = document.createDocumentFragment();
+      const heading = document.createElement("h2");
+      const link = document.createElement("a");
+      link.href = url;
+      link.textContent = typeof release.name === "string" && release.name.trim() ? release.name.slice(0, 250) : release.tag_name;
+      heading.append(link);
+      fragment.append(heading);
+      const published = document.createElement("time");
+      published.dateTime = release.published_at;
+      published.textContent = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZone: "UTC" }).format(new Date(release.published_at));
+      fragment.append(published);
+      if (typeof release.body === "string" && release.body.trim()) {
+        renderMarkdown(fromMarkdown(release.body.slice(0, 32_000)), fragment, url);
+      } else {
+        const empty = document.createElement("p");
+        empty.textContent = "No release notes were provided.";
+        fragment.append(empty);
+      }
+      content.replaceChildren(fragment);
+      status.hidden = true;
+    }).catch(() => {
+      status.textContent = "Release notes are temporarily unavailable. Open the GitHub releases link below.";
+    });
+  }
+</script>
