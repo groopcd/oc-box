@@ -299,16 +299,20 @@ oc-box manager.
 The ‘inline-timestamps’ add-on adds a separate date and time line below
 matched rows in the main transcript.  It uses stock OpenCode without a
 binary patch or an exact-version allowlist.  It can label prompt rows,
-tool rows with explicit native tool-call IDs, and shell and subagent
-‘finished’ notices that OpenCode maps to their exact transcript rows.  A
-finished notice shows when it was recorded in the conversation, which
-can differ from when the work ended.  The add-on skips pending notices,
-grouped summaries, ambiguous rows, and layouts it cannot recognize; it
-never matches displayed text or guesses by row order.  Native verbosity
-and grouping affect which tool rows are identifiable.  If a tool's
-invocation was not recorded, a displayed creation time is labeled.  It
-does not alter saved messages or add model tokens.  The separate
-Activity Timeline panel remains available.
+tool rows with explicit native tool-call IDs, and ‘finished’ notices
+that OpenCode maps to their exact transcript rows.  A finished notice
+shows when it was recorded in the conversation, which can differ from
+when the work ended.  Completed assistant replies show their recorded
+completion time below their last nonblank text row when its exact native
+anchor is available.
+
+The add-on skips streaming replies, pending notices, grouped summaries,
+ambiguous rows, and layouts it cannot recognize; it never matches
+displayed text or guesses by row order.  Native verbosity and grouping
+affect which tool rows are identifiable.  If a tool's invocation was not
+recorded, a displayed creation time is labeled.  It does not alter saved
+messages or add model tokens.  The separate Activity Timeline panel
+remains available.
 
 4.3 doctor
 ==========
@@ -6778,20 +6782,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200416
-Node: Lifecycle and persistence297338
-Node: Distribution images299757
-Node: Sessions and recovery305413
-Node: Devices and host permissions312099
-Node: Resource reports314456
-Node: Configuration and environment316796
-Node: Files328177
-Node: Exit status339087
-Node: Examples340495
-Node: Troubleshooting342663
-Node: Installation and manuals355330
-Node: Authors and license365914
-Node: See also366521
+Node: Options200559
+Node: Lifecycle and persistence297481
+Node: Distribution images299900
+Node: Sessions and recovery305556
+Node: Devices and host permissions312242
+Node: Resource reports314599
+Node: Configuration and environment316939
+Node: Files328320
+Node: Exit status339230
+Node: Examples340638
+Node: Troubleshooting342806
+Node: Installation and manuals355473
+Node: Authors and license366057
+Node: See also366664
 
 End Tag Table
 

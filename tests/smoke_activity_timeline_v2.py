@@ -307,6 +307,7 @@ def exercise_inline(binary, root):
             1,
             7,
             18,
+            49,
             *(second for _, _, second in FINISHED_NOTICES),
         )
     )
@@ -351,7 +352,7 @@ def exercise_inline(binary, root):
                     if enabled and not missing:
                         client.wait(
                             lambda: all(client.labels[stamp] for stamp in stamps),
-                            "inline prompt, tool and finished-notice timestamps",
+                            "inline prompt, assistant reply, tool and finished-notice timestamps",
                         )
                     else:
                         client.drain(0.3)
