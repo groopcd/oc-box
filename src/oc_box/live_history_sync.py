@@ -741,7 +741,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
         in_tx = True
 
         tracked = frozenset(
-            ("session_v2", "session_message", "session_part", "blob_v2", "blob_ref", "session_inbox")
+            ("session_v2", "session_message", "session_part", "blob_v2", "blob_ref", "blob_ref_v2", "session_inbox")
         )
         known_non_history = frozenset(
             (
@@ -773,6 +773,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 "project_directory",
                 "schedule",
                 "session",
+                "session_asset",
                 "session_context_epoch",
                 "session_input",
                 "session_search",
@@ -780,6 +781,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 "session_search_content",
                 "session_search_data",
                 "session_search_docsize",
+                "session_search_document",
                 "session_search_idx",
                 "session_share",
                 "space",
@@ -894,6 +896,11 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
         if not {"id", "session_id", "seq"} <= set(table_cols["session_message"]):
             return _unavail("schema-invalid")
         if not {"message_id", "session_id", "ordinal"} <= set(table_cols["session_part"]):
+            return _unavail("schema-invalid")
+        if "blob_ref_v2" in ddls and (
+            set(table_cols["blob_ref_v2"]) != {"session_id", "message_id", "blob_id", "seq"}
+            or not {"id", "session_id", "hash", "bytes"} <= set(table_cols.get("blob_v2", ()))
+        ):
             return _unavail("schema-invalid")
 
         schema_h = hashlib.sha256(b"oc-box-db-schema-v2\0")
@@ -1190,6 +1197,28 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
             if time.monotonic() > scan_deadline:
                 return _unavail("deadline")
 
+        # Native export hydrates media through blob IDs, including blobs with
+        # no owning session. Hash each reference and its verified blob for the
+        # referring session, even when the blob has a different owner.
+        referenced_sessions = {}
+        if "blob_ref_v2" in ddls and session_rows:
+            ref_table = ddls["blob_ref_v2"][0]
+            for row in conn.execute(
+                f'SELECT session_id, message_id, blob_id, seq FROM main."{ref_table}"'
+            ):
+                sid, mid, blob_id, seq = row
+                message_session = msg_to_sid.get(mid) if isinstance(mid, str) else None
+                if message_session != sid or sid not in all_sids:
+                    ineligible.update({sid, message_session} & session_rows.keys())
+                    continue
+                if sid not in session_rows or sid in ineligible:
+                    continue
+                if not isinstance(blob_id, str) or not blob_id or type(seq) is not int or seq < 0:
+                    ineligible.add(sid)
+                    continue
+                blob_ref_hashes.setdefault(sid, []).append(_hash_row(row))
+                referenced_sessions.setdefault(blob_id, set()).add(sid)
+
         def _finalize_session_digest(sid, msgs, parts):
             s_digest = session_rows[sid]
             if msgs:
@@ -1234,6 +1263,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 return None
             actual_bv2 = ddls["blob_v2"][0]
             bv2_cols = table_cols["blob_v2"]
+            bv2_id_idx = bv2_cols.index("id") if "blob_ref_v2" in ddls else None
             bv2_sid_idx = next(
                 (i for i, col in enumerate(bv2_cols) if col.lower() == "session_id"),
                 None,
@@ -1276,7 +1306,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                     for (bsid,) in conn.execute(
                         f'SELECT "{bv2_sid_col}" FROM main."{actual_bv2}"'
                     ):
-                        if bsid not in all_sids:
+                        if bsid not in all_sids and (bsid is not None or bv2_id_idx is None):
                             if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
                                 return "data-invalid"
                 else:
@@ -1286,12 +1316,9 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                         return "schema-invalid"
                     for row in cur:
                         bsid = row[bv2_sid_idx]
-                        if bsid not in all_sids:
+                        if bsid not in all_sids and (bsid is not None or bv2_id_idx is None):
                             if not isinstance(bsid, str) or sid_re.fullmatch(bsid) is None:
                                 return "data-invalid"
-                            if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str):
-                                bv2_owners_by_hash.setdefault(row[bv2_hash_idx], set()).add(bsid)
-                            continue
                         bhash = (
                             row[bv2_hash_idx]
                             if bv2_hash_idx is not None and isinstance(row[bv2_hash_idx], str)
@@ -1299,10 +1326,22 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                         )
                         if bhash is not None:
                             bv2_owners_by_hash.setdefault(bhash, set()).add(bsid)
-                        if bsid in session_rows and bsid not in ineligible:
+                        dependents = (
+                            referenced_sessions.pop(row[bv2_id_idx], set())
+                            if bv2_id_idx is not None else set()
+                        )
+                        if dependents and (
+                            not blobs_exists or bhash is None
+                            or type(row[bv2_bytes_idx]) is not int or row[bv2_bytes_idx] < 0
+                        ):
+                            ineligible.update(dependents)
+                        if bsid in session_rows:
+                            dependents.add(bsid)
+                        dependents.difference_update(ineligible)
+                        if dependents:
                             if blobs_exists and bhash is not None:
                                 if blobs_fd is None or re.fullmatch(r"[0-9a-f]{64}", bhash) is None:
-                                    ineligible.add(bsid)
+                                    ineligible.update(dependents)
                                     continue
                                 blob_ok = False
                                 for sub in (None, bhash[:2]):
@@ -1368,9 +1407,13 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                                             except OSError:
                                                 pass
                                 if not blob_ok:
-                                    ineligible.add(bsid)
+                                    ineligible.update(dependents)
                                     continue
-                            blob_v2_hashes.setdefault(bsid, []).append(_hash_row(row))
+                            digest = _hash_row(row)
+                            for sid in dependents:
+                                blob_v2_hashes.setdefault(sid, []).append(digest)
+                    for missing in referenced_sessions.values():
+                        ineligible.update(missing)
                     # Fail closed if a session's blob_ref points at a hash owned solely by
                     # another (or orphaned) session in blob_v2.
                     for rsid, rhashes in blob_ref_session_hashes.items():
