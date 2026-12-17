@@ -152,7 +152,7 @@ def select_command(client, query, title):
 
 
 @contextmanager
-def native_fixture(binary, root, *, include_addons, inline=False):
+def native_fixture(binary, root, *, include_addons, inline=False, dialog_mode=None):
     project = root / "project"
     project.mkdir()
     env = private_environment(root / "native")
@@ -170,7 +170,37 @@ def native_fixture(binary, root, *, include_addons, inline=False):
     # Use the same combined package discovery as the owning workspace. The
     # native service and its plugin policy are synthetic, with no providers.
     server_config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-    server_config.update({"plugins": [str(destination)], "policies": []})
+    plugins = [str(destination)]
+    if dialog_mode is not None:
+        probe = destination.parent / "oc-box-dialog-probe"
+        probe.mkdir()
+        (probe / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "oc-box-dialog-probe",
+                    "type": "module",
+                    "exports": {"./tui": "./tui.js"},
+                }
+            )
+        )
+        # Observe the real TUI input mode without recording any terminal output.
+        (probe / "tui.js").write_text(f"""\
+import {{ writeFileSync }} from "node:fs"
+import {{ Plugin }} from "@opencode/plugin/tui"
+import {{ createEffect }} from "solid-js"
+export default Plugin.define({{
+  id: "oc-box-dialog-probe",
+  setup(context) {{
+    return context.ui.slot({{ append: "app", render() {{
+      createEffect(() => writeFileSync({json.dumps(str(dialog_mode))},
+        context.keymap.mode.current() === "modal" ? "modal" : "other"))
+      return null
+    }} }})
+  }},
+}})
+""")
+        plugins.append(str(probe))
+    server_config.update({"plugins": plugins, "policies": []})
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(server_config)
     cli_config = config / "cli.json"
     cli_config.write_text(
@@ -211,7 +241,14 @@ def native_fixture(binary, root, *, include_addons, inline=False):
 
 
 def exercise(binary, root):
-    with native_fixture(binary, root, include_addons=True) as fixture:
+    dialog_mode = root / "dialog-mode"
+
+    def has_mode(expected):
+        return dialog_mode.is_file() and dialog_mode.read_text() == expected
+
+    with native_fixture(
+        binary, root, include_addons=True, dialog_mode=dialog_mode
+    ) as fixture:
         project, env, cli_config, native = fixture
         before = exported(native, SESSION)
         inbox = f"/api/session/{SESSION}/inbox"
@@ -260,22 +297,37 @@ def exercise(binary, root):
                         client.send(b"\r")
                         for label in labels:
                             client.wait(
-                                lambda: client.labels[label], "activity panel: " + label
+                                lambda: client.labels[label],
+                                "activity dialog: " + label,
                             )
+                        client.wait(
+                            lambda: has_mode("modal"), "activity dialog owns input"
+                        )
                         client.send(b"\x1b")
+                        client.wait(
+                            lambda: has_mode("other"),
+                            "Escape closes the activity dialog",
+                        )
                         client.watch("Open activity timeline")
                         client.send(b"/activity-time")
                         client.wait(
                             lambda: client.labels["Open activity timeline"],
-                            "slash command after closing the panel",
+                            "slash command after closing the dialog",
                         )
                         client.watch("Loaded transcript")
                         client.send(b"\r")
                         client.wait(
                             lambda: client.labels["Loaded transcript"],
-                            "activity panel from slash command",
+                            "activity dialog from slash command",
+                        )
+                        client.wait(
+                            lambda: has_mode("modal"),
+                            "reopened activity dialog owns input",
                         )
                     client.send(b"\x1b")
+                    client.wait(
+                        lambda: has_mode("other"), "Escape restores nonmodal input"
+                    )
                     select_command(client, "Exit the", "Exit the app")
                     client.send(b"\r", 0.6)
                 finally:
@@ -287,16 +339,16 @@ def exercise(binary, root):
         after = exported(native, SESSION)
         require(
             before["messages"] == after["messages"],
-            "Opening the panel changed native messages.",
+            "Opening the dialog changed native messages.",
         )
         require(
             before["info"]["tokens"] == after["info"]["tokens"],
-            "Opening the panel changed native token usage.",
+            "Opening the dialog changed native token usage.",
         )
         require(
             checks
             == [native("GET", route) for route in (inbox, "/api/session/active")],
-            "Opening the panel changed native work state.",
+            "Opening the dialog changed native work state.",
         )
 
 
@@ -479,11 +531,11 @@ def main():
             exercise(args.opencode, Path(directory))
     if args.inline:
         print(
-            "Stock inline timestamps verified; ambiguous rows skipped, panel retained, history and tokens unchanged."
+            "Stock inline timestamps verified; ambiguous rows skipped, activity dialog retained, history and tokens unchanged."
         )
         return 0
     print(
-        "Native activity panel: on/off, dates, invocation times and load-failure fallback verified; messages, tokens and work state unchanged."
+        "Native activity dialog: open, Escape, dates, invocation times and load-failure fallback verified; messages, tokens and work state unchanged."
     )
     return 0
 

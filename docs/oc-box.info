@@ -275,16 +275,17 @@ client or an attach-only client.  ‘off’ disables the add-on; no
 uninstall or config edit is needed.  When enabled, oc-box prints a
 one-line startup request, not a confirmation that the native TUI loaded
 it.  There is no exact-version requirement for the add-on.  If the
-native TUI cannot load it or lacks its session-panel APIs, the ordinary
+native TUI cannot load it or lacks the required TUI APIs, the ordinary
 launch continues and the saved switch is unchanged.
 
 In an open session, use ‘Ctrl+P’ and select ‘Open activity timeline’, or
-use ‘/activity-timeline’.  The panel shows full local dates, times to
-the second, and UTC offsets for prompt and assistant message creation
-and tool invocations.  A tool invocation timestamp is the native
-recorded call time, not an independently observed execution start.  If
-only creation was recorded, the panel labels the invocation time unknown
-rather than using the completion time.
+use ‘/activity-timeline’.  The timeline opens in a dialog like the
+session switcher; press ‘Esc’ to close it.  It shows full local dates,
+times to the second, and UTC offsets for prompt and assistant message
+creation and tool invocations.  A tool invocation timestamp is the
+native recorded call time, not an independently observed execution
+start.  If only creation was recorded, the timeline labels the
+invocation time unknown rather than using the completion time.
 
 This is a recent-activity view, not an audit log: it shows up to 200
 events from the newest 200 loaded messages in the current session,
@@ -292,7 +293,7 @@ considering the last 128 parts of each assistant message.  It does not
 fetch older messages, traverse child sessions, or display prompt text,
 tool arguments, or tool results.  It reads the TUI's existing message
 metadata without changing messages or making any requests to a model, so
-it adds no model tokens.  It uses the public V2 session-panel API when
+it adds no model tokens.  It uses the public V2 dialog API when
 available and does not affect OpenCode 1.x, the browser UI, or the
 oc-box manager.
 
@@ -311,7 +312,7 @@ ambiguous rows, and layouts it cannot recognize; it never matches
 displayed text or guesses by row order.  Native verbosity and grouping
 affect which tool rows are identifiable.  If a tool's invocation was not
 recorded, a displayed creation time is labeled.  It does not alter saved
-messages or add model tokens.  The separate Activity Timeline panel
+messages or add model tokens.  The separate Activity Timeline dialog
 remains available.
 
 4.3 doctor
@@ -6782,20 +6783,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200559
-Node: Lifecycle and persistence297481
-Node: Distribution images299900
-Node: Sessions and recovery305556
-Node: Devices and host permissions312242
-Node: Resource reports314599
-Node: Configuration and environment316939
-Node: Files328320
-Node: Exit status339230
-Node: Examples340638
-Node: Troubleshooting342806
-Node: Installation and manuals355473
-Node: Authors and license366057
-Node: See also366664
+Node: Options200636
+Node: Lifecycle and persistence297558
+Node: Distribution images299977
+Node: Sessions and recovery305633
+Node: Devices and host permissions312319
+Node: Resource reports314676
+Node: Configuration and environment317016
+Node: Files328397
+Node: Exit status339307
+Node: Examples340715
+Node: Troubleshooting342883
+Node: Installation and manuals355550
+Node: Authors and license366134
+Node: See also366741
 
 End Tag Table
 

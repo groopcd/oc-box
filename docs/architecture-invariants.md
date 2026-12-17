@@ -545,7 +545,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
 - **`activity_timeline_tui.tsx` / `activity_timeline_events.mjs`**: Optional
-  native TUI add-on using the public session panel and cached message metadata.
+  native TUI add-on using the public dialog API and cached message metadata.
+  Let OpenCode own Escape and focus restoration; close the dialog if its
+  session changes.
   `addon` lists defaults or saves a host-only workspace switch; it never mutates
   native config, starts a workspace, or changes running/attached clients. Load
   it only for opted-in future native TUI owners. Never change model input or
