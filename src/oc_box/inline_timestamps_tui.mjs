@@ -3,9 +3,8 @@ import { getOwner, onCleanup } from "solid-js"
 import { createInlineTimestamps } from "./inline_timestamps.mjs"
 
 function findSessionAnchors(owner, sessionID) {
-  // The composer slot runs inside the native Session's Solid provider. Only
-  // use the existing whole-message scroll anchors; never infer a notice's ID
-  // from its rendered text or position. The provider layout is private.
+  // The composer slot runs inside the native Session's Solid provider. Use
+  // exact notice and text-part scroll anchors from this private layout.
   const state = owner?.context
   if (!state) return
   const keys = Reflect.ownKeys(state)
@@ -43,12 +42,10 @@ export function install(context, unavailable) {
     if (!sessionID || composers.size > 32) return
     const matching = [...composers].filter((entry) => entry.sessionID === sessionID)
     if (matching.length !== 1) return
-    try {
-      return {
-        anchors: matching[0].anchors,
-        pending: context.data.session.pending?.list(sessionID),
-      }
-    } catch { /* No verified notice state; retain ordinary row-ID matching. */ }
+    let pending
+    try { pending = context.data.session.pending?.list(sessionID) }
+    catch { /* Reply anchors still work without verified notice state. */ }
+    return { anchors: matching[0].anchors, pending }
   }
   const stopApp = context.ui.slot({
     append: "app",

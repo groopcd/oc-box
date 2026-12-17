@@ -545,7 +545,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
 - **`activity_timeline_tui.tsx` / `activity_timeline_events.mjs`**: Optional
-  native TUI add-on using the public session panel and cached message metadata.
+  native TUI add-on using the public dialog API and cached message metadata.
+  Let OpenCode own Escape and focus restoration; close the dialog if its
+  session changes.
   `addon` lists defaults or saves a host-only workspace switch; it never mutates
   native config, starts a workspace, or changes running/attached clients. Load
   it only for opted-in future native TUI owners. Never change model input or
@@ -555,9 +557,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   prevent ordinary startup or relax unrelated runtime guards.
 - **`inline_timestamps*.mjs`**: Independently opted-in stock native TUI display.
   Add only owned, noninteractive labels inside positively identified main
-  transcript rows. Match the current session's exact prompt or tool IDs, or the
-  confirmed whole-message scroll anchor for a delivered shell/subagent
-  completion notice. Use its recorded notice time, not an inferred job end.
+  transcript rows. Match the current session's exact prompt or tool IDs,
+  confirmed whole-message anchors for delivered completion notices, or the
+  exact native anchor of a completed assistant message's last nonblank text
+  part. Use the notice's recorded time or the reply's recorded completion time.
   Never match rendered text, ordinal positions, enclosing assistant IDs, or
   groups. Bound renderer/cache traversal, remove only owned nodes, and leave an
   unfamiliar or ambiguous layout alone. Do not patch OpenCode, alter model

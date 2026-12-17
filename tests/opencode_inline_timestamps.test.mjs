@@ -63,6 +63,69 @@ test("exact metadata never matches an enclosing assistant, completion, or ambigu
   assert.equal(transcriptTimes([prompt, prompt, reply, reply]).size, 0)
 })
 
+test("completed replies use the last nonblank native text part and its completion time", () => {
+  const completed = {
+    ...reply,
+    time: { created: 4, completed: 9 },
+    content: [
+      { type: "text", text: "   " },
+      { type: "reasoning", text: "Synthetic reasoning" },
+      { type: "text", text: "First part" },
+      tool,
+      { type: "text", text: "Last part" },
+      { type: "text", text: "\n" },
+    ],
+  }
+  const times = transcriptTimes([
+    completed,
+    { ...completed, id: "msg_streaming", time: { created: 4 } },
+    { ...completed, id: "msg_blank", content: [{ type: "text", text: "  " }] },
+    { ...completed, id: "msg_duplicate" },
+    { ...completed, id: "msg_duplicate" },
+  ])
+  assert.deepEqual([...times].filter(([, stamp]) => stamp.replyRef), [[
+    "session-part:msg_reply:text:2",
+    { time: 9, unknown: false, replyRef: { messageID: "msg_reply", partID: "text:2" } },
+  ]])
+  assert.equal(times.get(toolRow).time, 3)
+})
+
+test("a reply label requires its exact anchor in the main transcript", () => {
+  const completed = {
+    ...reply,
+    time: { created: 4, completed: 9 },
+    content: [{ type: "text", text: "Completed synthetic reply" }],
+  }
+  const replyRow = row("msg_reply")
+  const matchingIDOnly = row("session-part:msg_reply:text:0")
+  const sidebarRow = row(undefined)
+  const root = frame([replyRow, matchingIDOnly], [new Node("sidebar", [sidebarRow])])
+  const adapter = decorator()
+  const input = { root, sessionID: "ses_example", messages: [completed] }
+
+  adapter.update(input)
+  assert.deepEqual([replyRow.children.length, matchingIDOnly.children.length], [1, 1])
+
+  // The native renderer may give a single-text reply the outer message ID.
+  // The verified part anchor is what identifies it; pending notice state is
+  // not required for an already-completed reply.
+  const anchors = { get(target) { return { target, node: replyRow } } }
+  adapter.update({ ...input, completion: { anchors } })
+  assert.equal(replyRow.children[1].content, localTimestamp(9))
+  assert.equal(matchingIDOnly.children.length, 1)
+
+  for (const get of [
+    (target) => ({ target, node: sidebarRow }),
+    (target) => {
+      target.ref.partID = "text:1"
+      return { target, node: replyRow }
+    },
+  ]) {
+    adapter.update({ ...input, completion: { anchors: { get } } })
+    assert.deepEqual([replyRow.children.length, sidebarRow.children.length], [1, 1])
+  }
+})
+
 test("only appends to exact visible column rows, and owns its annotations across updates", () => {
   const first = row("msg_prompt")
   const visibleTool = row(toolRow)
