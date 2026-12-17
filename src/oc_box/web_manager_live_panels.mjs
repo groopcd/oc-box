@@ -3357,7 +3357,7 @@ const _STUDIO_LAYOUT_NOTES = Object.freeze({
 });
 
 export function mountLiveStudioShell({
-  document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+  document, mainEl, status, tabs, chatChoice, refresh,
   alive, runLive, listenerOptions, getSessionId, switchSession,
   openNewChatDraft = null, createNewSession = null, onDashboardPrefsChange = null,
 }) {
@@ -4119,10 +4119,7 @@ export function mountLiveStudioShell({
   mainEl.insertBefore(rightDivider, tabs);
   mainEl.insertBefore(inspectorHead, tabs);
   chatChoice.insertBefore(convTitle, chatChoice.firstChild);
-  chatChoice.insertBefore(toggleRail, viewStatus);
-  chatChoice.insertBefore(toggleSidebar, viewStatus);
-  chatChoice.insertBefore(toggleInspector, viewStatus);
-  chat.hidden = stock.hidden = viewStatus.hidden = true;
+  chatChoice.append(toggleRail, toggleSidebar, toggleInspector);
   refresh.hidden = true;
 
   // Vertical resizer between chat transcript window and chat composer box (Item 4)

@@ -114,13 +114,10 @@ class _Page:
         )
         return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
 
-    def original(self, nonce, *, rune=False):
+    def original(self, nonce):
         body = self.frame_template.replace(
             b'data-slot=":slot:"',
-            b'data-original="'
-            + base64.urlsafe_b64encode(nonce).rstrip(b"=")
-            + b'"'
-            + (b' data-rune="true"' if rune else b""),
+            b'data-original="' + base64.urlsafe_b64encode(nonce).rstrip(b"=") + b'"',
         ).replace(FRAME_PATH, ORIGINAL_SCRIPT_PATH)
         return reply(body, b"text/html; charset=utf-8", policy=self.frame_policy)
 
@@ -248,17 +245,23 @@ def load(
         if send_only_chat
         else b""
     )
+    view_switcher = (
+        b""
+        if auto_panels
+        else b'<button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
+        b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
+        + turn_check
+        + b'<p id="studio-view-status" role="status"></p>'
+    )
     chat_html = (
         b'<div id="studio-chat-choice" data-session="'
         + selected.session.encode("ascii")
         + b'"'
         + (b' data-read-only="true"' if read_only_chat else b"")
         + (b' data-send-only="true"' if send_only_chat else b"")
-        + (b' data-rune="true"' if selected.rune else b"")
-        + b' hidden><button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
-        b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
-        + turn_check
-        + b'<p id="studio-view-status" role="status"></p></div>'
+        + b" hidden>"
+        + view_switcher
+        + b"</div>"
         b'<section id="studio-chat" aria-label="Chat" hidden>'
         b'<button type="button" id="studio-refresh-chat">Refresh transcript</button>'
         b'<p id="studio-chat-status" role="status"></p>'

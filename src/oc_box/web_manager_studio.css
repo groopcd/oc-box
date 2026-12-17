@@ -3192,10 +3192,6 @@ main[data-studio-rail="true"] #studio-chat-choice button {
     grid-row: 7;
   }
 
-  main[data-studio-rail="true"] #studio-view-status {
-    display: none;
-  }
-
   /* Right-pane Session Sidebar mode: replaces Inspector cleanly on right column */
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-inspector-head,
   main[data-studio-rail="true"][data-right-pane="sidebar"] #studio-approved-panels,

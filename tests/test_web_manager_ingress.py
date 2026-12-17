@@ -43,7 +43,7 @@ def wire(site, method, path, *, origin=None, body=b"", headers=()):
 
 
 class IngressTests(GuestOwnerFixture, unittest.TestCase):
-    def test_rune_view_proof_only_admits_scoped_native_reads(self):
+    def test_alternate_view_basic_credentials_are_no_longer_accepted(self):
         native_site = SimpleNamespace(
             role=ports.Role.NATIVE,
             authority="native." + "a" * 32 + ".localhost:13457",
@@ -59,7 +59,6 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             "ses_fixture",
             "/synthetic/project",
             live=True,
-            rune=True,
         )
         authorization = b"Authorization: Basic " + base64.b64encode(
             b"opencode:rune-" + _WORD
@@ -76,11 +75,9 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
                 chat=True,
             )
 
-        result = parse(native_site, b"GET", profile.detail)
-        self.assertIs(result[0], ingress.Operation.STOCK_SESSION)
-        self.assertEqual(result[5], "rune-" + _WORD.decode("ascii"))
         for site, verb, path in (
             (manager, b"GET", ingress.MANAGER_PATH),
+            (native_site, b"GET", profile.detail),
             (native_site, b"GET", b"/api/session/ses_foreign"),
             (native_site, b"GET", b"/boot.js?v=abcd"),
             (native_site, b"POST", b"/?session=ses_fixture"),
@@ -88,13 +85,13 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             with self.subTest(role=site.role, method=verb, path=path):
                 with self.assertRaises(ingress.IngressError):
                     parse(site, verb, path)
+        cookie = b"Cookie: opencode_session_13457=" + b"r" * 10 + b"." + b"s" * 43
+        self.assertIs(
+            parse(native_site, b"GET", profile.detail, headers=(cookie,))[0],
+            ingress.Operation.STOCK_SESSION,
+        )
         with self.assertRaises(ingress.IngressError):
-            parse(
-                native_site,
-                b"GET",
-                profile.detail,
-                headers=(authorization, b"Cookie: other=synthetic"),
-            )
+            parse(native_site, b"GET", profile.detail, headers=(authorization, cookie))
 
     def test_selected_send_only_frames_both_sends_and_only_its_model_prelude(self):
         manager = SimpleNamespace(

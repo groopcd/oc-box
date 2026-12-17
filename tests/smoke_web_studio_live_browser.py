@@ -414,7 +414,7 @@ def run_browser_smoke(
             )
         native_version = re.search(rb"Native version: (2\.([0-9]+)\.[0-9]+)\r?\n", out)
         assert native_version, "Missing native OpenCode release in the fixture"
-        expects_rune = int(native_version[2]) >= 6
+        expects_questions = int(native_version[2]) >= 6
         threading.Thread(target=pump_tty, daemon=True).start()
 
         page_errors: list[str] = []
@@ -429,8 +429,6 @@ def run_browser_smoke(
                     "--disable-dev-shm-usage",
                 ]
                 if executable is None:
-                    # The headless shell renderer crashes while loading Rune's
-                    # canvas with Chrome 160. Use the full browser in headless mode.
                     launch_kwargs["channel"] = "chromium"
                 browser = pw.chromium.launch(**launch_kwargs)
             elif browser_name == "firefox":
@@ -458,62 +456,15 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
-                # 2. Verify Markdown, XSS safety, unclipped >9 KiB, hidden Refresh, left-rail cleanup
+                # The default header has no alternate view, even during polling.
                 for selector in (
                     "#studio-open-chat",
                     "#studio-open-stock",
                     "#studio-view-status",
                 ):
-                    assert not page.locator(selector).is_visible(), selector
+                    assert page.locator(selector).count() == 0, selector
                 assert page.locator("#studio-frame iframe").count() == 0
-                if expects_rune:
-                    # Preserve the Rune transport check on a fixture-only reveal
-                    # after verifying that the live Studio switcher stays hidden.
-                    original = page.locator("#studio-open-stock")
-                    chat = page.locator("#studio-open-chat")
-                    original.evaluate("button => { button.hidden = false; }")
-                    chat.evaluate("button => { button.hidden = false; }")
-                    choice = page.locator("#studio-chat-choice")
-                    assert choice.get_attribute("data-rune") == "true"
-                    session = choice.get_attribute("data-session")
-                    native_origin = page.locator("#studio-frame").get_attribute(
-                        "data-native-origin"
-                    )
-                    messages = f"{native_origin}/api/session/{session}/message?limit=12&order=desc"
-                    roots = (
-                        f"{native_origin}/api/session"
-                        "?parentID=null&archived=false&order=desc&limit=500"
-                    )
-                    with (
-                        page.expect_response(
-                            lambda response: response.url == messages and response.ok,
-                            timeout=25_000,
-                        ) as snapshot,
-                        page.expect_response(
-                            lambda response: response.url == roots and response.ok,
-                            timeout=25_000,
-                        ) as root_list,
-                        page.expect_response(
-                            lambda response: (
-                                response.url == f"{native_origin}/api/event"
-                                and response.ok
-                            ),
-                            timeout=25_000,
-                        ),
-                    ):
-                        original.click()
-                    assert "END_UNCLIPPED_SENTINEL_OK" in snapshot.value.text()
-                    assert [row["id"] for row in root_list.value.json()["data"]] == [
-                        session
-                    ]
-                    frame = page.frame_locator("#studio-frame iframe")
-                    frame.locator("canvas").first.wait_for(
-                        state="visible", timeout=25_000
-                    )
-                    chat.click()
-                    original.evaluate("button => { button.hidden = true; }")
-                    chat.evaluate("button => { button.hidden = true; }")
-
+                if expects_questions:
                     questions = page.get_by_role("region", name="Questions")
                     answer = questions.get_by_role("group", name="Browser answer")
                     answer.wait_for(state="visible", timeout=12_000)
@@ -1121,8 +1072,8 @@ def run_browser_smoke(
                     "browser": browser_name,
                     "version": browser_version,
                     "native_version": native_version[1].decode("ascii"),
-                    "questions_checked": expects_rune,
-                    "original_rune": expects_rune,
+                    "questions_checked": expects_questions,
+                    "original_view_absent": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "term_rows_1600": term_1600["rows"],

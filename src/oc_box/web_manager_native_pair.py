@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
-import json
 import re
 import secrets
 import ssl
@@ -714,7 +713,6 @@ class OriginalPairTransport:
         self._workspace_only = False
         self._native_turn_verified = False
         self._stock_cookie_digest = None
-        self._rune_view_digest = None
         self._asset_cookie_digest = None
         self._reserve_ttl = 30
 
@@ -868,7 +866,10 @@ class OriginalPairTransport:
             or (stock_events and not stock_mount)
             or (
                 stock_session is not None
-                and (not stock_events or not session_view.valid_session(stock_session))
+                and (
+                    not (stock_events or (auto_panels and chat))
+                    or not session_view.valid_session(stock_session)
+                )
             )
             or type(stock_send) is not bool
             or type(chat) is not bool
@@ -878,7 +879,7 @@ class OriginalPairTransport:
             or type(manager_terminal) is not bool
             or type(auto_panels) is not bool
             or type(single_lifetime_terminal) is not bool
-            or (auto_panels and not attached)
+            or (auto_panels and (not attached or not before_mount or stock_mount))
             or (not single_lifetime_terminal and not attached)
             or (grant_seconds is not None and not attached)
             or (
@@ -946,7 +947,7 @@ class OriginalPairTransport:
                 and not (
                     (type(self._owner) is HeldResidentOwner or attached)
                     and manager_page
-                    and stock_mount
+                    and (stock_mount or auto_panels)
                     and stock_session is not None
                 )
             )
@@ -970,7 +971,7 @@ class OriginalPairTransport:
             or (stock_mount and not before_mount)
             or (
                 (manager_status or manager_workspace_reads)
-                and (not stock_mount or manager_read is not None)
+                and (not (stock_mount or auto_panels) or manager_read is not None)
             )
             or (native_return and before_mount)
             or (
@@ -1012,8 +1013,6 @@ class OriginalPairTransport:
                 stock_session,
                 self._owner.owner.box.container_project(self._owner.pinned_data()),
                 live=owners._is_attached(self._owner),
-                rune=auto_panels
-                and native._prefers_json_pair(self._owner.identity.version),
             )
             self._active_chat_session = stock_session
         chat_handler = self._run_chat if chat else None
@@ -1356,8 +1355,6 @@ class OriginalPairTransport:
                     ):
                         native._refuse()
                     digest = self._stock_cookie_digest
-                if not asset_read and cookie.startswith("rune-"):
-                    digest = self._rune_view_digest
                 matches = (
                     state._stock_entry is attempt.entry
                     and digest is not None
@@ -1475,55 +1472,18 @@ class OriginalPairTransport:
             profile, path = attempt.profile, attempt.path
             rule = profile.reads[path]
 
-            def projected(value):
-                body = json.dumps(value).encode("utf-8")
-                return checked_output(ingress.page.reply(body, b"application/json"))
-
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
-            if rule.kind == "info":
-                raw = read_fetch("/api/info")
-                _identity(raw, scope)
-                _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
-                return checked_output(raw)
             _identity(read_fetch("/api/info"), scope)
-            if rule.kind == "roots":
-                # The Rune startup list must contain only the original mount's
-                # verified session, even when native has other workspace roots.
-                limit = profile.reads[profile.detail].max_body
-                detail = read_fetch(profile.detail.decode("ascii"), max_body=limit)
-                _checked_stock_reply(detail, site, html=False, session_limit=limit)
-                session_view.check_detail(detail, profile, attempt.project)
-                row = session_view._envelope(detail, limit)["data"]
-                return projected(
-                    {"data": [row], "cursor": {"next": None, "previous": None}}
-                )
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
             raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
             _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
             if rule.kind == "project":
                 _checked_startup_metadata(raw, scope, path, max_body=rule.max_body)
-                if profile.rune:
-                    _, _, body = native._reply(raw, max_body=rule.max_body)
-                    projects = native.named_native_json(body)
-                    return projected(
-                        [row for row in projects if row["id"] == attempt.project]
-                    )
             else:
                 session_view.check_read(raw, profile, path, attempt.project)
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
-            if profile.rune and rule.kind == "active":
-                active = session_view._envelope(raw, rule.max_body)["data"]
-                return projected(
-                    {
-                        "data": {
-                            ident: status
-                            for ident, status in active.items()
-                            if ident == profile.session
-                        }
-                    }
-                )
             return checked_output(raw)
         raw = fetch("/api/info")
         _identity(raw, scope)
@@ -1547,14 +1507,7 @@ class OriginalPairTransport:
                 project = _checked_selected(
                     fetch, site, profile, self._selected_project
                 )
-            rune = (
-                _uses_token_auth(self)
-                and profile is not None
-                and profile.live
-                and type(attempt) is possession._BeforeMountAttempt
-                and attempt.rune_proof is not None
-            )
-            mount = "/" if profile is None or rune else profile.mount.decode("ascii")
+            mount = "/" if profile is None else profile.mount.decode("ascii")
             ver = scope.identity.version
             limit = compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
             raw = fetch(mount, max_body=limit, accept="text/html")
@@ -1567,12 +1520,6 @@ class OriginalPairTransport:
                 raw, assets_linked=pinned_entry, session_project=project
             )
             self._stock_cookie_digest = sha256(cookie.encode("ascii")).digest()
-            if rune:
-                proof = sha256(
-                    b"oc-box/studio-manager/rune-view/v1\0" + attempt.rune_proof
-                )
-                word = b"rune-" + base64.urlsafe_b64encode(proof.digest()).rstrip(b"=")
-                self._rune_view_digest = sha256(word).digest()
             if pinned_entry:
                 self._asset_cookie_digest = self._stock_cookie_digest
             return result
@@ -2998,11 +2945,7 @@ class OriginalPairTransport:
         workers = coordinator._workers
 
         with state._lock:
-            profile = state._selected_session
-            project = state._session_project
-            rune = profile is not None and profile.rune
-            proof = cookie.startswith("rune-")
-            digest = self._rune_view_digest if proof else self._stock_cookie_digest
+            digest = self._stock_cookie_digest
             if (
                 not state._live()
                 or not state._return_current(attempt)
@@ -3014,8 +2957,6 @@ class OriginalPairTransport:
                     digest, sha256(cookie.encode("ascii")).digest()
                 )
                 or not coordinator._worker_current(site, use)
-                or (proof and not rune)
-                or (rune and (profile is not self._selected or project is None))
             ):
                 native._refuse()
             state._event_used = True
@@ -3036,17 +2977,6 @@ class OriginalPairTransport:
             )
 
         _identity(preflight("/api/info"), scope)
-        selected = None
-        if rune:
-            _checked_selected(preflight, site, profile, project)
-            selected = events._SelectedEvents(
-                profile.session,
-                profile.directory,
-                tuple(
-                    secret.encode("ascii")
-                    for secret in _hidden_credentials(self, cookie)
-                ),
-            )
 
         counted = _Counted()
         activity = workers.admit(use, wake=counted.wake)
@@ -3086,7 +3016,6 @@ class OriginalPairTransport:
                 alive=streaming_alive,
                 current=streaming_current,
                 write=write,
-                selected=selected,
             )
         finally:
             retired = False

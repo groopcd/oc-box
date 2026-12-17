@@ -197,12 +197,7 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   const status = doc.createElement("div");
   const tabs = doc.createElement("nav");
   const chatChoice = doc.createElement("div");
-  chatChoice.dataset.rune = "true";
-  const viewStatus = doc.createElement("p");
-  const chat = doc.createElement("button");
-  const stock = doc.createElement("button");
   const refresh = doc.createElement("button");
-  chatChoice.append(viewStatus, chat, stock);
   mainEl.append(chatChoice, tabs, status);
 
   let currentSession = "ses_tab1";
@@ -232,9 +227,6 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     status,
     tabs,
     chatChoice,
-    viewStatus,
-    chat,
-    stock,
     refresh,
     alive: () => isAlive,
     runLive: async (kind, body) => {
@@ -257,9 +249,8 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   });
 
   try {
-    assert.equal(chat.hidden, true);
-    assert.equal(stock.hidden, true);
-    assert.equal(viewStatus.hidden, true);
+    assert.deepEqual(chatChoice.children.filter(node => node.localName === "button").map(node => node.textContent),
+      ["Sessions", "Sidebar", "Inspector"]);
 
     // Poll 1: baseline load — no false blink or unread!
     await shell.refreshRail({ wait: false });
@@ -622,11 +613,7 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
   const status = doc.createElement("div");
   const tabs = doc.createElement("nav");
   const chatChoice = doc.createElement("div");
-  const viewStatus = doc.createElement("p");
-  const chat = doc.createElement("button");
-  const stock = doc.createElement("button");
   const refresh = doc.createElement("button");
-  chatChoice.append(viewStatus, chat, stock);
 
   const chatSection = doc.createElement("section");
   chatSection.id = "studio-chat";
@@ -668,9 +655,6 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     status,
     tabs,
     chatChoice,
-    viewStatus,
-    chat,
-    stock,
     refresh,
     alive: () => isAlive,
     runLive: async (kind, body) => {

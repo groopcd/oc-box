@@ -54,10 +54,9 @@ class SelectedSession:
     detail: bytes
     reads: MappingProxyType
     live: bool = False
-    rune: bool = False
 
 
-def selected_session(origin, session, directory, *, live=False, rune=False):
+def selected_session(origin, session, directory, *, live=False):
     if (
         not valid_session(session)
         or type(directory) is not str
@@ -89,21 +88,6 @@ def selected_session(origin, session, directory, *, live=False, rune=False):
             ),
             detail + b"/inbox": Read("inbox", 262144, uses=64),
         }
-        if rune:
-            reads.update(
-                {
-                    b"/api/info": Read("info", 8192, uses=16),
-                    b"/api/session?parentID=null&archived=false&order=desc&limit=500": Read(
-                        "roots", 65536
-                    ),
-                    b"/api/session?parentID=" + sid + b"&order=desc&limit=200": Read(
-                        "children", 1048576, uses=64
-                    ),
-                    detail + b"/message?limit=12&order=desc": Read(
-                        "messages", 8388608, uses=64
-                    ),
-                }
-            )
         reads = MappingProxyType(reads)
     else:
         reads = MappingProxyType(
@@ -127,7 +111,6 @@ def selected_session(origin, session, directory, *, live=False, rune=False):
         detail,
         reads,
         live,
-        rune,
     )
 
 
@@ -248,7 +231,7 @@ def check_read(raw, plan, path, project):
     elif kind == "children":
         seen = set()
         for row in _page(value, limit=200):
-            if plan.live and not plan.rune:
+            if plan.live:
                 if type(row) is not dict or not valid_session(row.get("id")):
                     native._refuse()
             else:

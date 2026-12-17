@@ -598,14 +598,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   send or form action. Native permission requests and unrelated form types use
   separate workflows.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
-  owner lease. For native releases returning a JSON pairing token, keep the
-  native token server-side and issue a listener-local HttpOnly cookie. The Rune
-  view derives a separate proof from the spent original-mount challenge for
-  the few native-origin reads it sends without cookies. It is not accepted for
-  enrollment, mounting, manager actions, or stock writes. Keep the selected
-  root, asset bounds, and owner checks in place. Limit root lists, active status,
-  and live events to the verified session (plus the SSE handshake and heartbeat).
-  The Rune client is served without patching its code.
+  owner lease. Default live Studio confirms the native pairing without mounting
+  or serving Original OpenCode. Restricted Studio keeps the reviewed native
+  view. For native releases returning a JSON pairing token, keep the
+  native token server-side and issue a listener-local HttpOnly cookie. Keep the
+  selected root, asset bounds, and owner checks in place for restricted Studio.
 - **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
   `web_attachments.js`**: One first-party tabstrip around one unmodified native
   iframe, never private native-store seeding, asset patches, or nested wrappers.

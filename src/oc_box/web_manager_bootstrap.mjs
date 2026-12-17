@@ -182,9 +182,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
   const notice = document.getElementById("studio-chat-status");
-  const chat = document.getElementById("studio-open-chat");
-  const stock = document.getElementById("studio-open-stock");
-  const viewStatus = document.getElementById("studio-view-status");
+  const chat = liveRail ? null : document.getElementById("studio-open-chat");
+  const stock = liveRail ? null : document.getElementById("studio-open-stock");
+  const viewStatus = liveRail ? null : document.getElementById("studio-view-status");
   const checkTurn = sendOnly ? document.getElementById("studio-check-turn") : null;
   const turnStatus = sendOnly ? document.getElementById("studio-original-turn-status") : null;
   const transcriptMount = document.getElementById("workspace-studio-transcript");
@@ -333,11 +333,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   function controls() {
+    refresh.disabled = pending !== null || opening;
+    if (liveRail) return;
     chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
-      opening || (!stockMounted && attempted) || !frameHost.hidden ||
-      (liveRail && root.sessionID !== sessionID);
-    refresh.disabled = pending !== null || opening;
+      opening || (!stockMounted && attempted) || !frameHost.hidden;
     if (checkTurn && turnStatus) {
       checkTurn.hidden = turnStatus.hidden = !originalVisible();
       checkTurn.disabled = checkTurn.hidden || pending !== null;
@@ -469,7 +469,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   async function createNewSession() {
     if (!liveRail || !alive()) return;
     slashApi?.hideAll();
-    if (mount.hidden) show(false);
     const ok = await withPriority(async () => {
       if (!alive() || pending || opening) return false;
       const created = await action(14, JSON.stringify({ action: "create" }));
@@ -497,7 +496,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     stopObservations();
     stopChatPoll();
     slashApi?.hideAll();
-    if (mount.hidden) show(false);
     root = Object.freeze({ sessionID: NEW_DRAFT_ID, generation: root.generation + 1 });
     questions?.clear();
     lastTranscriptKey = "";
@@ -732,12 +730,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     (original ? chat : stock).focus();
   }
 
-  chat.addEventListener("click", event => {
+  chat?.addEventListener("click", event => {
     if (event.isTrusted && alive() && (!pending || checkingOriginal()) &&
         !opening && stockMounted && mount.hidden) show(false);
   });
-  stock.addEventListener("click", async event => {
-    if (!event.isTrusted || !active() || opening || (liveRail && root.sessionID !== sessionID) ||
+  stock?.addEventListener("click", async event => {
+    if (!event.isTrusted || !active() || opening ||
         (pending && !(stockMounted && followingRead()))) return;
     if (stockMounted) {
       if (stockFrame.parentNode === frameHost && stockFrame.contentWindow) show(true);
@@ -882,7 +880,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
     const seq = ++switchSeq;
     slashApi?.hideAll();
-    if (mount.hidden) show(false);
     questions?.clear();
     syncRailActive(nextID, nextTitle);
     await withPriority(async () => {
@@ -927,7 +924,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const mainEl = document.querySelector("main");
     if (mainEl) {
       const shell = livePanelsMod.mountLiveStudioShell({
-        document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+        document, mainEl, status, tabs, chatChoice, refresh,
         alive, runLive, listenerOptions, getSessionId: () => root.sessionID, switchSession,
         openNewChatDraft,
         createNewSession,
@@ -990,7 +987,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   chatChoice.hidden = false;
   mount.hidden = mount.inert = false;
   frameHost.hidden = frameHost.inert = true;
-  viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
+  if (viewStatus) viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
   void load(true).finally(() => {
@@ -1098,11 +1095,11 @@ async function enroll() {
     const approvalRequired = readOnly || sendOnly;
     let chatKey;
     const autoPanels = approval.dataset.autoPanels === "true";
+    const confirmOnly = chatMode || autoPanels;
     const session = chatChoice?.dataset.session;
     if (chatChoice) {
-      const chat = document.getElementById("studio-open-chat");
-      const stock = document.getElementById("studio-open-stock");
-      if (!chat || !stock || /^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session) throw new TypeError();
+      if (/^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session ||
+          (!autoPanels && ["studio-open-chat", "studio-open-stock", "studio-view-status"].some(id => !document.getElementById(id)))) throw new TypeError();
     }
     if (autoPanels && launch) launch.textContent = "Loading Studio modules…";
     const [chatModules, settings, livePanelsMod, slashMod, terminal] = await Promise.all([
@@ -1155,7 +1152,7 @@ async function enroll() {
     }
     const frame = document.createElement("iframe");
     frame.title = "Original Studio workspace";
-    frame.hidden = chatMode;
+    frame.hidden = confirmOnly;
     const tlsRetryAbort = new AbortController();
     let committedValue = null;
     let navLoadDone = false;
@@ -1258,11 +1255,11 @@ async function enroll() {
       await post(endpoint, `slot=${slot}&commitment=${commitment}&proof=${pin}`), endpoint, current);
     current();
     if (frame.parentNode !== frameHost || !frame.contentWindow) throw new TypeError();
-    const nextLoad = chatMode ? once(window, "message", event =>
+    const nextLoad = confirmOnly ? once(window, "message", event =>
       event.origin === nativeOrigin && event.source === frame.contentWindow &&
       event.data?.slot === slot && event.data?.chatReady === true, controller.signal)
       : once(frame, "load", () => true, controller.signal);
-    frame.contentWindow.postMessage({ slot, binding, view: chatMode ? "chat" : "stock" }, nativeOrigin);
+    frame.contentWindow.postMessage({ slot, binding, view: confirmOnly ? "chat" : "stock" }, nativeOrigin);
     await nextLoad;
     current();
     if (frame.parentNode !== frameHost) throw new TypeError();
@@ -1281,8 +1278,8 @@ async function enroll() {
         reply.headers.get("cache-control") !== "no-store" || reply.headers.has("content-length") ||
         reply.headers.has("content-type") || reply.headers.has("content-encoding")) throw new TypeError();
     proofSent = true;
+    if (confirmOnly) frame.remove();
     if (chatMode) {
-      frame.remove();
       if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod, slashMod);
     }
     const mainEl = document.querySelector("main");

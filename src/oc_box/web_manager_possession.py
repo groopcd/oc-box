@@ -168,7 +168,6 @@ class _BeforeMountAttempt(_NativeReturn):
 
     chat: bool = False
     original: "_ChatAdmission | None" = None
-    rune_proof: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -255,7 +254,6 @@ class _StockComposerAttempt(_StockReadAttempt):
 class _StockSessionAttempt(_StockReadAttempt):
     profile: SelectedSession
     project: str
-    rune_view: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -704,16 +702,10 @@ class _Possession:
             if op is ingress.Operation.STOCK_SESSION:
                 entry, path = self._stock_entry, request.stock_path
                 profile = self._selected_session
-                rune_view = (
-                    profile is not None
-                    and profile.rune
-                    and isinstance(request._native_cookie, str)
-                    and request._native_cookie.startswith("rune-")
-                )
                 if (
                     entry is None
                     or profile is None
-                    or (not self._session_ready and not rune_view)
+                    or not self._session_ready
                     or self._session_project is None
                     or (rule := profile.reads.get(path)) is None
                     or self._session_reads_used.get(path, 0) >= rule.uses
@@ -730,7 +722,6 @@ class _Possession:
                     path,
                     profile,
                     self._session_project,
-                    rune_view=rune_view,
                 )
                 self._session_attempts[exchange.identity] = attempt
                 return attempt
@@ -920,8 +911,8 @@ class _Possession:
     def _apply_mount(self, request):
         challenge = self._mount
         if challenge is None or (
-            self._chat_requires_read_grant
-            and request.operation is ingress.Operation.STOCK_MOUNT
+            request.operation is ingress.Operation.STOCK_MOUNT
+            and (not self._stock_mount or self._chat_requires_read_grant)
         ):
             return None
         if (
@@ -1006,7 +997,9 @@ class _Possession:
         """Under the possession lock; cookie alone is not mount authority."""
         chat = self._chat
         return (
-            self._live()
+            self._stock_mount
+            and not self._auto_panels_enabled
+            and self._live()
             and not self._original_spent
             and self._stock_entry is None
             and type(chat) is _ChatAdmission
@@ -1048,7 +1041,6 @@ class _Possession:
             self._pairing,
             request._exchange.identity,
             original=self._chat,
-            rune_proof=proof,
         )
         return self._native_return
 
@@ -1357,6 +1349,7 @@ class _Possession:
         self._phase(
             ingress.Phase.DOCUMENT_PROVED
             if self._stock_mount
+            or self._auto_panels_enabled
             or (self._observe_return is not None and self._match_mount_cookie is None)
             else ingress.Phase.CLOSED
         )
@@ -1426,7 +1419,7 @@ class _Possession:
             return self._stock_read_attempts.get(attempt.path) is attempt
         if type(attempt) is _StockSessionAttempt:
             return (
-                (self._session_ready or attempt.rune_view)
+                self._session_ready
                 and self._selected_session is attempt.profile
                 and self._session_project == attempt.project
                 and self._session_attempts.get(attempt.exchange) is attempt
@@ -1967,10 +1960,9 @@ class _Possession:
                 self._clear()
                 return None
             key = self._read_key
-            if self._stock_mount:
-                # Spend both review records without retiring the independently
-                # bounded native entry/API role. Its lifetime and pairing
-                # still end on the same original expiry or owner/role loss.
+            if self._stock_mount or self._auto_panels_enabled:
+                # Spend both review records while the independently bounded
+                # browser role remains tied to the same pairing and owner.
                 self._mount_receipt = self._document = self._read_key = None
                 self._document_deadline = None
             else:
@@ -2141,8 +2133,10 @@ def bind_possession(
             _stock_session is not None
             and (
                 type(_stock_session) is not SelectedSession
-                or not _stock_mount
-                or _observe_events is None
+                or not (
+                    (_stock_mount and _observe_events is not None)
+                    or (_auto_panels and _chat is not None)
+                )
             )
         )
         or type(_stock_send) is not bool
@@ -2158,7 +2152,10 @@ def bind_possession(
         or type(_live_operations) is not bool
         or type(_tls_bounce) is not bool
         or (_tls_bounce and _tls is None)
-        or (_auto_panels and not attached)
+        or (
+            _auto_panels
+            and (not attached or _match_mount_cookie is None or _stock_mount)
+        )
         or (not _single_lifetime_terminal and not attached)
         or (_live_operations and not attached)
         or (_grant_seconds is not None and not attached)
@@ -2184,7 +2181,7 @@ def bind_possession(
                 callable(_chat)
                 and (_resident is not None or attached)
                 and _manager_page
-                and _stock_mount
+                and (_stock_mount or _auto_panels)
                 and _stock_session is not None
             )
         )
@@ -2200,7 +2197,7 @@ def bind_possession(
         or (_stock_mount and _match_mount_cookie is None)
         or (
             (_manager_status or _manager_workspace_reads)
-            and (not _stock_mount or _manager_read is not None)
+            and (not (_stock_mount or _auto_panels) or _manager_read is not None)
         )
         or (
             _manager_read is not None

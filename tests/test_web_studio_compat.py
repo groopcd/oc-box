@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import json
 import os
 import tempfile
 import unittest
@@ -80,7 +79,7 @@ class StudioCompatTests(unittest.TestCase):
         ):
             self.assertFalse(compat.validate_sse_connected_data(bad), bad)
 
-    def test_rune_events_keep_only_the_selected_session_across_fragments(self):
+    def test_stock_event_framing_preserves_the_native_stream_across_fragments(self):
         head = (
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Transfer-Encoding: chunked\r\nCache-Control: no-cache, no-transform\r\n"
@@ -91,62 +90,24 @@ class StudioCompatTests(unittest.TestCase):
         )
         heartbeat = b": heartbeat\n\n"
 
-        def event(kind, session, title, **fields):
-            value = {
-                "type": kind,
-                "data": {"sessionID": session, "title": title},
-                **fields,
-            }
-            return b"data: " + json.dumps(value).encode("ascii") + b"\n\n"
-
-        chosen = event("session.renamed", "ses_chosen", "visible before move")
-        payload = b"".join(
-            (
-                connected,
-                event("session.renamed", "ses_other", "other transcript"),
-                event("credential.updated", "ses_chosen", "workspace event"),
-                event("session.renamed", "ses_chosen", "synthetic-private-token"),
-                event(
-                    "session.renamed",
-                    "ses_chosen",
-                    "other directory",
-                    location={"directory": "/other"},
-                ),
-                event(
-                    "session.renamed",
-                    "ses_chosen",
-                    "other aggregate",
-                    durable={"aggregateID": "ses_other"},
-                ),
-                chosen,
-                event("session.moved", "ses_chosen", "scope retired"),
-                event("session.renamed", "ses_chosen", "after move"),
-                heartbeat,
-            )
+        renamed = (
+            b'data: {"type":"session.renamed","data":{"sessionID":"ses_fixture"}}\n\n'
         )
+        payload = connected + renamed + heartbeat
         wire = (
             head
             + b"".join(
                 f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n"
-                for part in (payload[:67], payload[67:243], payload[243:])
+                for part in (payload[:11], payload[11:77], payload[77:])
             )
             + b"0\r\n\r\n"
         )
-        response = events._Response(
-            "http://native.example.invalid",
-            events._SelectedEvents(
-                "ses_chosen", "/project", (b"synthetic-private-token",)
-            ),
-        )
+        response = events._Response("http://native.example.invalid")
         result = b"".join(
             response.feed(wire[i : i + 13]) or b"" for i in range(0, len(wire), 13)
         )
         self.assertTrue(response.chunks.ended)
-        self.assertTrue(result.startswith(head))
-        self.assertEqual(
-            compat.decode_chunked_body(result[len(head) :]),
-            connected + chosen + heartbeat,
-        )
+        self.assertEqual(result, wire)
 
     def test_dynamic_stock_csp_and_inline_script_hash_validation(self):
         inline = b"window.__oc = 1;"
