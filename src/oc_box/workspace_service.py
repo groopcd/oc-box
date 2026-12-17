@@ -3430,11 +3430,12 @@ class NativeResponseHeaders:
 
     LIMIT = 65536
 
-    def __init__(self, pairing_route=None):
+    def __init__(self, pairing_route=None, *, rune_redirect=None):
         self.pending = bytearray()
         self.header_bytes = 0
         self.complete = False
         self.pairing_route = pairing_route
+        self.rune_redirect = rune_redirect
 
     def feed(self, data):
         if self.complete:
@@ -3475,14 +3476,18 @@ class NativeResponseHeaders:
                     name = name.lower()
                     if name in (b"connection", b"keep-alive"):
                         continue
-                    if (
-                        self.pairing_route is not None
-                        and not paired
-                        and name == b"location"
-                        and value.strip() == b"/"
-                    ):
-                        field = b"Location: " + self.pairing_route().encode()
-                        paired = True
+                    if not paired and name == b"location":
+                        location = value.strip()
+                        if self.pairing_route is not None and location == b"/":
+                            field = b"Location: " + self.pairing_route().encode()
+                            paired = True
+                        elif (
+                            status == 302
+                            and self.rune_redirect is not None
+                            and location == self.rune_redirect[0]
+                        ):
+                            field = b"Location: " + self.rune_redirect[1]
+                            paired = True
                     rewritten.append(field)
                 rewritten.append(b"Connection: close")
                 output.extend(b"\r\n".join(rewritten) + b"\r\n\r\n")
@@ -3789,10 +3794,31 @@ class Gateway:
                     headers.extend(data)
                 if b"\r\n\r\n" not in headers:
                     return
+                pairing = headers.startswith(b"GET /auth/connect/")
+                rune_redirect = None
+                override = self.connection.get("web_session_override")
+                if (
+                    pairing
+                    and override
+                    and (
+                        request := re.match(
+                            rb"GET /auth/connect/([A-Za-z0-9_-]{22}) HTTP/1\.[01]\r\n",
+                            headers,
+                        )
+                    )
+                ):
+                    if not self.box.valid_session_id(override):
+                        return
+                    # Rune reads the selection from the query and redeems the
+                    # one-use code from the fragment in the stock browser.
+                    fragment = b"#pair=" + request[1]
+                    rune_redirect = (
+                        b"/" + fragment,
+                        b"/?session=" + override.encode("ascii") + fragment,
+                    )
                 response = NativeResponseHeaders(
-                    self.session_route
-                    if bytes(headers).startswith(b"GET /auth/connect/")
-                    else None
+                    self.session_route if pairing else None,
+                    rune_redirect=rune_redirect,
                 )
                 child.stdin.write(headers)
                 child.stdin.flush()

@@ -160,6 +160,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
     srv, url, pw = start_native_server({opencode_bin!r}, home, proj)
     try:
         version = native_api(url, pw, "GET", "/api/info")["version"]
+        print(f"Native version: {{version}}", flush=True)
         env_run = {{
             **os.environ,
             "HOME": str(home),
@@ -384,6 +385,9 @@ def run_browser_smoke(
             raise AssertionError(
                 f"Live Studio URL did not appear:\n{out.decode('utf-8', errors='replace')[-2000:]}"
             )
+        native_version = re.search(rb"Native version: (2\.([0-9]+)\.[0-9]+)\r?\n", out)
+        assert native_version, "Missing native OpenCode release in the fixture"
+        expects_rune = int(native_version[2]) >= 6
         threading.Thread(target=pump_tty, daemon=True).start()
 
         page_errors: list[str] = []
@@ -424,11 +428,12 @@ def run_browser_smoke(
                 )
 
                 # 2. Verify Markdown, XSS safety, unclipped >9 KiB, hidden Refresh, left-rail cleanup
-                original = page.locator("#studio-open-stock")
-                if original.is_visible():
+                if expects_rune:
                     # Check real Rune data delivery as well as a visible canvas.
                     # An iframe load alone can succeed before native auth fails.
+                    original = page.locator("#studio-open-stock")
                     choice = page.locator("#studio-chat-choice")
+                    assert choice.get_attribute("data-rune") == "true"
                     session = choice.get_attribute("data-session")
                     native_origin = page.locator("#studio-frame").get_attribute(
                         "data-native-origin"
@@ -1029,6 +1034,8 @@ def run_browser_smoke(
                 return {
                     "browser": browser_name,
                     "version": browser_version,
+                    "native_version": native_version[1].decode("ascii"),
+                    "original_rune": expects_rune,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "term_rows_1600": term_1600["rows"],
