@@ -6481,6 +6481,29 @@ def _acquired_host_archive_lock(*, deadline=None):
         cm.__exit__(None, None, None)
 
 
+def _record_mutated_direct_archive_failure(
+    path, state, ident, archive_id, *, recovery_fenced
+):
+    """Durably record host ownership and clear stale checkpoints after mutated write failure."""
+    if not isinstance(state, dict) or ident is None:
+        return
+    state.setdefault("host_sessions", {})[ident] = archive_id
+    if isinstance(state.get("synced"), dict):
+        state["synced"].pop(ident, None)
+    if isinstance(state.get("export_digests"), dict):
+        state["export_digests"].pop(ident, None)
+    if isinstance(state.get("db_hashes"), dict):
+        state["db_hashes"].pop(ident, None)
+    state.pop("db_snapshot_stamp", None)
+    with contextlib.suppress(
+        OSError,
+        history_recovery.RecoveryError,
+        workspace_control.ControlError,
+    ):
+        with history_recovery.admit() if recovery_fenced else contextlib.nullcontext():
+            atomic_json(session_file(path), state)
+
+
 def _archive_host_session_direct(
     path,
     data,
@@ -6613,19 +6636,10 @@ def _archive_host_session_direct(
                 and not exc.history_destination_cleanup_failed
             ):
                 return False
-            if exc.mutated and not replace and state is not None and ident is not None:
-                state.setdefault("host_sessions", {})[ident] = archive_id
-                with contextlib.suppress(
-                    OSError,
-                    history_recovery.RecoveryError,
-                    workspace_control.ControlError,
-                ):
-                    with (
-                        history_recovery.admit()
-                        if recovery_fenced
-                        else contextlib.nullcontext()
-                    ):
-                        atomic_json(session_file(path), state)
+            if exc.mutated and state is not None and ident is not None:
+                _record_mutated_direct_archive_failure(
+                    path, state, ident, archive_id, recovery_fenced=recovery_fenced
+                )
             if recovery_fenced and not exc.history_destination_cleanup_failed:
                 if captured_gate_exc[0] is not None:
                     raise captured_gate_exc[0] from None
@@ -6650,22 +6664,12 @@ def _archive_host_session_direct(
         except BaseException as exc:
             if (
                 (write_completed[0] or getattr(exc, "mutated", False))
-                and not replace
                 and state is not None
                 and ident is not None
             ):
-                state.setdefault("host_sessions", {})[ident] = archive_id
-                with contextlib.suppress(
-                    OSError,
-                    history_recovery.RecoveryError,
-                    workspace_control.ControlError,
-                ):
-                    with (
-                        history_recovery.admit()
-                        if recovery_fenced
-                        else contextlib.nullcontext()
-                    ):
-                        atomic_json(session_file(path), state)
+                _record_mutated_direct_archive_failure(
+                    path, state, ident, archive_id, recovery_fenced=recovery_fenced
+                )
             raise
         finally:
             del payload_bytes
@@ -6674,19 +6678,10 @@ def _archive_host_session_direct(
     try:
         _verify_host_projection(path, archived, readback)
     except BaseException:
-        if not replace and state is not None and ident is not None:
-            state.setdefault("host_sessions", {})[ident] = archive_id
-            with contextlib.suppress(
-                OSError,
-                history_recovery.RecoveryError,
-                workspace_control.ControlError,
-            ):
-                with (
-                    history_recovery.admit()
-                    if recovery_fenced
-                    else contextlib.nullcontext()
-                ):
-                    atomic_json(session_file(path), state)
+        if state is not None and ident is not None:
+            _record_mutated_direct_archive_failure(
+                path, state, ident, archive_id, recovery_fenced=recovery_fenced
+            )
         raise
     return True
 
@@ -7351,6 +7346,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
     phase = time.monotonic()
     guarded_purge = _GUARDED_PURGE_HISTORY.get()
     audited = getattr(history_reader.current(), "audited_host", None) is not None
+    recovery_fenced = history_recovery.FENCE.get() is not None
     worker = _LIVE_EXPORT_WORKER.get()
     live = workspace_service.live_connection()
     raw_force_full = _QUIT_FORCE_FULL_SESSIONS.get()
@@ -7382,6 +7378,7 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
     archive_seconds = 0.0
     destination_seconds = 0.0
     db_fastpath_hits = 0
+    pass_pending_reasons = {}
 
     def _record_timings():
         if isinstance(timings, dict):
@@ -7392,6 +7389,10 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
             timings["archive_ms"] = int(max(0.0, archive_seconds) * 1000)
             timings["destination_ms"] = int(max(0.0, destination_seconds) * 1000)
             timings["db_fastpath_hits"] = min(max(0, int(db_fastpath_hits)), 9999)
+            for p_reason, p_count in pass_pending_reasons.items():
+                if p_reason in opencode_v2_io.PENDING_REASONS and p_count > 0:
+                    metric_key = "pending_" + p_reason.replace("-", "_")
+                    timings[metric_key] = min(max(0, int(p_count)), 9999)
 
     try:
         inventory_items = [] if use_db_hash_fastpath else None
@@ -8045,13 +8046,19 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                         and runtime_safeguard.current() is None
                     ):
                         report.review_interrupted = True
+                    normalized_reason = (
+                        reason
+                        if type(reason) is str
+                        and reason in opencode_v2_io.PENDING_REASONS
+                        else "unavailable"
+                    )
+                    pass_pending_reasons[normalized_reason] = (
+                        pass_pending_reasons.get(normalized_reason, 0) + 1
+                    )
                     if pending_reasons is not None:
-                        if (
-                            type(reason) is not str
-                            or reason not in opencode_v2_io.PENDING_REASONS
-                        ):
-                            reason = "unavailable"
-                        pending_reasons[reason] = pending_reasons.get(reason, 0) + 1
+                        pending_reasons[normalized_reason] = (
+                            pending_reasons.get(normalized_reason, 0) + 1
+                        )
                     counts["pending"] += 1
                     continue
                 finally:
@@ -8200,13 +8207,25 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                     opencode_compat.native(archived)
                     and guarded_purge is None
                     and not audited
-                    and history_reader.current() is None
-                    and history_recovery.FENCE.get() is None
                     and runtime_safeguard.current() is None
                     and run is _DEFAULT_RUN
+                    and _run_host_archive is _DEFAULT_RUN_HOST_ARCHIVE
                 )
+                fallback_lock_deadline = None
+                if serialize_fallback and recovery_fenced:
+                    rem = history_recovery.remaining()
+                    if rem is not None:
+                        if rem <= 0:
+                            raise history_recovery.RecoveryError("deadline")
+                        fallback_lock_deadline = time.monotonic() + float(rem)
                 fallback_lock = (
-                    _acquired_host_archive_lock()
+                    _acquired_host_archive_lock(
+                        **(
+                            {"deadline": fallback_lock_deadline}
+                            if fallback_lock_deadline is not None
+                            else {}
+                        )
+                    )
                     if serialize_fallback
                     else contextlib.nullcontext()
                 )
@@ -9409,20 +9428,32 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
             report.recovery_attempted = True
             if getattr(failure, "history_audited_disconnect", False):
                 recovery_stop = history_recovery.FinalStop()
-            recovered = (
-                history_recovery.recover(
-                    sys.modules[__name__],
-                    path,
-                    data,
-                    source,
-                    **(
-                        {"audited_disconnect": True, "final_stop": recovery_stop}
-                        if recovery_stop is not None
-                        else {}
-                    ),
+            handoff = getattr(owner, "_live_sync_handoff", None) if owner else None
+            rec_force_token = None
+            rec_reimport_token = None
+            if isinstance(handoff, tuple) and len(handoff) == 2:
+                rec_force_token = _QUIT_FORCE_FULL_SESSIONS.set(handoff[0])
+                rec_reimport_token = _QUIT_FORCE_REIMPORT_SESSIONS.set(handoff[1])
+            try:
+                recovered = (
+                    history_recovery.recover(
+                        sys.modules[__name__],
+                        path,
+                        data,
+                        source,
+                        **(
+                            {"audited_disconnect": True, "final_stop": recovery_stop}
+                            if recovery_stop is not None
+                            else {}
+                        ),
+                    )
+                    is True
                 )
-                is True
-            )
+            finally:
+                if rec_reimport_token is not None:
+                    _QUIT_FORCE_REIMPORT_SESSIONS.reset(rec_reimport_token)
+                if rec_force_token is not None:
+                    _QUIT_FORCE_FULL_SESSIONS.reset(rec_force_token)
             if recovered:
                 # Archival can recover without completing interrupted execution.
                 # Never clear a real client failure or an observed foreground
@@ -9881,6 +9912,58 @@ def launch_client(path, data, args, version, exported, owner=None):
                 live_sync_stop = live_sync.stop(timeout=35.0)
     if owner:
         owner._client_exit_code = code
+    live_sync_clean = live_sync is None or bool(
+        not live_sync.is_alive()
+        and isinstance(live_sync_stop, dict)
+        and live_sync_stop.get("write_clean", live_sync_stop.get("clean_stop", False))
+        is True
+    )
+    force_reimport_sids = set()
+    if isinstance(live_sync_stop, dict):
+        touched = live_sync_stop.get("touched_sessions")
+        if isinstance(touched, (list, set, frozenset, tuple)):
+            force_full_sids.update(sid for sid in touched if valid_session_id(sid))
+        uncertain_sids = live_sync_stop.get("host_uncertain_sessions")
+        if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
+            force_reimport_sids.update(
+                sid for sid in uncertain_sids if valid_session_id(sid)
+            )
+    if live_sync is not None and callable(getattr(live_sync, "touched_sessions", None)):
+        touched = live_sync.touched_sessions()
+        if isinstance(touched, (list, set, frozenset, tuple)):
+            force_full_sids.update(sid for sid in touched if valid_session_id(sid))
+    if live_sync is not None and callable(
+        getattr(live_sync, "host_uncertain_sessions", None)
+    ):
+        uncertain_sids = live_sync.host_uncertain_sessions()
+        if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
+            force_reimport_sids.update(
+                sid for sid in uncertain_sids if valid_session_id(sid)
+            )
+    force_full_sids.update(force_reimport_sids)
+    handoff_force_full = (
+        frozenset(force_full_sids) if live_sync_clean else _QUIT_FORCE_ALL
+    )
+    handoff_force_reimport = frozenset(force_reimport_sids)
+    if owner is not None:
+        owner._live_sync_handoff = (handoff_force_full, handoff_force_reimport)
+    bg_metrics = None
+    if live_sync is not None and isinstance(live_sync_stop, dict):
+        bg_map = (
+            ("bg_synced", "synced_count"),
+            ("bg_cli_fallback", "cli_fallback_count"),
+            ("bg_skipped_busy", "skipped_busy"),
+            ("bg_deferred_host", "deferred_host_service"),
+            ("bg_deferred_large", "deferred_large"),
+            ("bg_errors", "errors"),
+        )
+        parsed_bg = {}
+        for metric_name, src_key in bg_map:
+            raw_val = live_sync_stop.get(src_key)
+            if type(raw_val) is int and raw_val >= 0:
+                parsed_bg[metric_name] = min(raw_val, 9999)
+        if parsed_bg:
+            bg_metrics = parsed_bg
     source_ready = False
     try:
         if live_sync is not None and live_sync.is_alive():
@@ -9898,6 +9981,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                 stage="private-endpoint",
                 reason="cleanup-unverified",
                 outcome="failure",
+                **({"metrics": bg_metrics} if bg_metrics is not None else {}),
             )
         elif live_sync is not None and not (
             isinstance(live_sync_stop, dict)
@@ -9912,6 +9996,15 @@ def launch_client(path, data, args, version, exported, owner=None):
                 stage="private-endpoint",
                 reason="write-unclean",
                 outcome="failure",
+                **({"metrics": bg_metrics} if bg_metrics is not None else {}),
+            )
+        elif live_sync is not None and bg_metrics is not None:
+            lifecycle_output.record(
+                "history.pass",
+                level="debug",
+                stage="private-endpoint",
+                outcome="success",
+                metrics=bg_metrics,
             )
         if owner:
             owner_child = getattr(owner, "child", None)
@@ -9980,50 +10073,9 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and runtime_safeguard.current() is None
                 else None
             )
-            live_sync_clean = live_sync is None or bool(
-                not live_sync.is_alive()
-                and isinstance(live_sync_stop, dict)
-                and live_sync_stop.get(
-                    "write_clean", live_sync_stop.get("clean_stop", False)
-                )
-                is True
-            )
-            force_reimport_sids = set()
-            if isinstance(live_sync_stop, dict):
-                touched = live_sync_stop.get("touched_sessions")
-                if isinstance(touched, (list, set, frozenset, tuple)):
-                    force_full_sids.update(
-                        sid for sid in touched if valid_session_id(sid)
-                    )
-                uncertain_sids = live_sync_stop.get("host_uncertain_sessions")
-                if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
-                    force_reimport_sids.update(
-                        sid for sid in uncertain_sids if valid_session_id(sid)
-                    )
-            if live_sync is not None and callable(
-                getattr(live_sync, "touched_sessions", None)
-            ):
-                touched = live_sync.touched_sessions()
-                if isinstance(touched, (list, set, frozenset, tuple)):
-                    force_full_sids.update(
-                        sid for sid in touched if valid_session_id(sid)
-                    )
-            if live_sync is not None and callable(
-                getattr(live_sync, "host_uncertain_sessions", None)
-            ):
-                uncertain_sids = live_sync.host_uncertain_sessions()
-                if isinstance(uncertain_sids, (list, set, frozenset, tuple)):
-                    force_reimport_sids.update(
-                        sid for sid in uncertain_sids if valid_session_id(sid)
-                    )
-            force_full_sids.update(force_reimport_sids)
             token = _QUIT_EXPORT_CONNECTION.set(quit_connection)
-            force_token = _QUIT_FORCE_FULL_SESSIONS.set(
-                frozenset(force_full_sids) if live_sync_clean else _QUIT_FORCE_ALL
-            )
-            reimport_token = _QUIT_FORCE_REIMPORT_SESSIONS.set(
-                frozenset(force_reimport_sids)
-            )
+            force_token = _QUIT_FORCE_FULL_SESSIONS.set(handoff_force_full)
+            reimport_token = _QUIT_FORCE_REIMPORT_SESSIONS.set(handoff_force_reimport)
             try:
                 sync_sessions(path, data)
             finally:

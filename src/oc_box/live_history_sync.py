@@ -780,6 +780,7 @@ def _db_session_hashes(db_path, deadline, directory=None, if_unchanged_disk_stat
                 "session_search_content",
                 "session_search_data",
                 "session_search_docsize",
+                "session_search_document",
                 "session_search_idx",
                 "session_share",
                 "space",
@@ -4084,8 +4085,8 @@ def _archive_digest_and_size(box, archived):
 class LiveBackgroundSync:
     """Paced on-the-fly background sync daemon owned by an active V2 Owner.
 
-    Runs in daemon thread ``oc-box-live-sync``, emits ZERO stdout/stderr
-    (debug ``lifecycle_output.record`` only), and holds 1 ``LiveExportWorker``.
+    Runs in daemon thread ``oc-box-live-sync``, emits ZERO stdout/stderr,
+    and holds 1 ``LiveExportWorker``.
     """
 
     def __init__(
@@ -4336,17 +4337,6 @@ class LiveBackgroundSync:
         if callable(getter):
             return Path(getter())
         return self._path.parent
-
-    def _record_debug(self, *, outcome="success", reason=None, metrics=None):
-        with contextlib.suppress(Exception):
-            lifecycle_output.record(
-                "history.pass",
-                level="debug",
-                stage="private-endpoint",
-                reason=reason,
-                outcome=outcome,
-                metrics=metrics,
-            )
 
     def _stop_unchanged(self):
         if self._stop_token is None:
@@ -5042,12 +5032,6 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._skipped_busy += 1
                 publish_counts("paused", reason="active")
-                if no_candidates:
-                    self._record_debug(
-                        outcome="success",
-                        reason="holder-active",
-                        metrics={"foreground": min(len(active), 9999)},
-                    )
             elif in_progress:
                 publish_counts("syncing")
             elif (
@@ -5270,7 +5254,6 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._skipped_busy += 1
                     publish_counts("deferred", reason="lock-busy")
-                    self._record_debug(outcome="success", reason="holder-active")
                     return
 
                 executable, host_env, cwd = self._resolve_host_target()
@@ -5280,7 +5263,6 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._deferred_host_service += 1
                     publish_counts("deferred", reason="host-service")
-                    self._record_debug(outcome="success", reason="host-service-state")
                     return
 
                 self._box._require_resolved_history_write(self._path, self._data)
@@ -5350,7 +5332,6 @@ class LiveBackgroundSync:
                     cycle_had_error = True
                     with self._lock:
                         self._errors += 1
-                    self._record_debug(outcome="failure", reason="sync-failed")
                     publish_counts("error", reason="error")
                     needs_summary_publish = False
                     continue
@@ -5528,7 +5509,6 @@ class LiveBackgroundSync:
                         if self._stop_event.is_set() or not self._stop_unchanged():
                             self._stop_event.set()
                             return
-                        self._record_debug(outcome="failure", reason="timeout")
                         publish_summary()
                         needs_summary_publish = False
                         continue
@@ -5570,7 +5550,6 @@ class LiveBackgroundSync:
                     cycle_had_error = True
                     with self._lock:
                         self._errors += 1
-                    self._record_debug(outcome="failure", reason="sync-failed")
                     publish_counts("error", reason="error")
                     needs_summary_publish = False
                     continue
@@ -5629,10 +5608,6 @@ class LiveBackgroundSync:
                 needs_summary_publish = bool(
                     pending_sids and writes_done < write_budget
                 )
-                self._record_debug(
-                    outcome="success",
-                    metrics={"updated": 1, "sessions": min(len(sessions), 9999)},
-                )
 
         if needs_summary_publish and not self._stop_event.is_set():
             publish_summary()
@@ -5647,12 +5622,6 @@ class LiveBackgroundSync:
                         break
                     with self._lock:
                         self._errors += 1
-                    self._record_debug(
-                        outcome="failure",
-                        reason="transport"
-                        if exc.category == "transport"
-                        else "sync-failed",
-                    )
                     if (
                         self._worker is not None
                         and not getattr(self._worker, "_failed", False)
@@ -5665,7 +5634,6 @@ class LiveBackgroundSync:
                         break
                     with self._lock:
                         self._errors += 1
-                    self._record_debug(outcome="failure", reason="sync-failed")
                     if (
                         self._worker is not None
                         and self._worker._alive()

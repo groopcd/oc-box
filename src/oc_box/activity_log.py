@@ -215,6 +215,18 @@ METRICS = frozenset(
         "opencode_major",
         "opencode_minor",
         "opencode_patch",
+        "pending_assistant_tail",
+        "pending_running_shell",
+        "pending_running_compaction",
+        "pending_active_session",
+        "pending_source_changed",
+        "pending_unavailable",
+        "bg_synced",
+        "bg_cli_fallback",
+        "bg_skipped_busy",
+        "bg_deferred_host",
+        "bg_deferred_large",
+        "bg_errors",
     }
 )
 MAX_METRIC_VALUE = 2**31 - 1

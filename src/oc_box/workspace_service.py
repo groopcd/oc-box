@@ -1702,6 +1702,16 @@ def read_bounded(resp, sock, limit, deadline):
     return b"".join(chunks)
 
 
+def _is_resource_404(body):
+    if not body:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(parsed, dict) and bool(parsed)
+
+
 def main():
     raw = sys.stdin.buffer.read(MAX_STDIN + 1)
     if not raw or len(raw) > MAX_STDIN:
@@ -1802,11 +1812,20 @@ def main():
             resp = conn.getresponse()
             status = resp.status
             if (method == "GET" and status != 200) or (
-                method == "POST" and status not in (200, 204)
+                method == "POST" and status not in (200, 204, 404)
             ):
                 close_conn()
                 return status, b""
-            data = read_bounded(resp, conn.sock, limit, deadline)
+            if method == "POST" and status == 404:
+                try:
+                    data = read_bounded(resp, conn.sock, limit, deadline)
+                except TimeoutError:
+                    raise
+                except Exception:
+                    close_conn()
+                    return status, b""
+            else:
+                data = read_bounded(resp, conn.sock, limit, deadline)
             if (
                 resp.will_close
                 or (resp.getheader("connection") or "").lower() == "close"
@@ -1907,10 +1926,10 @@ def main():
                         active_supported = False
                     break
                 if istatus == 404:
-                    if not seen_any_interrupt:
-                        active_supported = False
-                        break
-                    continue
+                    if seen_any_interrupt or _is_resource_404(ibody):
+                        continue
+                    active_supported = False
+                    break
                 if istatus in (401, 403):
                     auth_failed = True
                     break
@@ -1935,6 +1954,7 @@ def main():
         # 2. Best-effort capability-checked cancellation of running background jobs.
         cancelled = 0
         jobs_supported = False
+        seen_any_cancel = False
         if not auth_failed and time.monotonic() < deadline:
             try:
                 status, body = request_with_retry(
@@ -1976,25 +1996,43 @@ def main():
                             break
                         path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
                         try:
-                            status, _ = request_with_retry(
+                            status, cbody = request_with_retry(
                                 "POST", path, MAX_CANCEL_BODY
                             )
                         except Exception:
                             break
                         if status in (405, 501):
-                            if cancelled == 0:
+                            if not seen_any_cancel:
                                 jobs_supported = False
                             break
                         if status == 404:
-                            if cancelled == 0:
-                                jobs_supported = False
-                                break
-                            continue
+                            if seen_any_cancel or _is_resource_404(cbody):
+                                continue
+                            jobs_supported = False
+                            break
                         if status in (401, 403):
                             auth_failed = True
                             break
                         if status in (200, 204):
-                            cancelled += 1
+                            seen_any_cancel = True
+                            did_cancel = True
+                            if status == 200 and cbody:
+                                try:
+                                    creply = json.loads(cbody.decode("utf-8"))
+                                    if isinstance(creply, dict) and (
+                                        creply.get("cancelled") is False
+                                        or creply.get("ok") is False
+                                        or (
+                                            isinstance(creply.get("error"), str)
+                                            and bool(creply.get("error").strip())
+                                        )
+                                        or creply.get("error") is True
+                                    ):
+                                        did_cancel = False
+                                except Exception:
+                                    pass
+                            if did_cancel:
+                                cancelled += 1
 
         # 3. Bounded second-pass foreground interrupt if Step 2 cancelled any
         #    background jobs: catches newly-woken parent sessions without re-posting
