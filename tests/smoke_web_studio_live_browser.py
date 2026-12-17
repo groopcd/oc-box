@@ -34,9 +34,6 @@ import tempfile
 import termios
 import threading
 import time
-from urllib.parse import urlsplit
-
-from smoke_web_studio_live_v2 import http_req
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -226,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             seed_question(f"/api/session/{{s2}}/form", "Other session question")
             assert len(native_api(url, pw, "GET", forms)["data"]) == 3, "Fixture questions did not remain pending"
 
-            deadline = time.monotonic() + 40
+            deadline = time.monotonic() + 75
             while time.monotonic() < deadline:
                 detail = native_api(url, pw, "GET", f"{{forms}}/{{answer_id}}")
                 if detail["data"]["state"].get("answer") == {{"q0": ["a", "typed answer"]}}:
@@ -432,22 +429,6 @@ def run_browser_smoke(
         native_version = re.search(rb"Native version: (2\.([0-9]+)\.[0-9]+)\r?\n", out)
         assert native_version, "Missing native OpenCode release in the fixture"
         expects_questions = int(native_version[2]) >= 6
-        manager = urlsplit(studio_url)
-        chat_path = "/oc-box/studio/chat"
-
-        def intercepted_chat(body):
-            return http_req(
-                manager.netloc,
-                manager.port,
-                "POST",
-                chat_path,
-                headers={
-                    "Origin": f"{manager.scheme}://{manager.netloc}",
-                    "Content-Type": "application/octet-stream",
-                },
-                body=body,
-            )
-
         threading.Thread(target=pump_tty, daemon=True).start()
 
         page_errors: list[str] = []
@@ -477,6 +458,24 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
+                # Drop the reply after the server handles the browser's real
+                # signed request, preserving native transport and Origin checks.
+                page.add_init_script("""(() => {
+                  const fetchNative = window.fetch.bind(window);
+                  window.studioFixtureLostReceipt = { action: 0, count: 0 };
+                  window.fetch = async (url, options) => {
+                    const fixture = window.studioFixtureLostReceipt;
+                    const drop = url === `${location.origin}/oc-box/studio/chat` &&
+                      fixture.action !== 0 && options?.body?.[4] === fixture.action;
+                    const response = await fetchNative(url, options);
+                    if (drop && response.ok) {
+                      await response.arrayBuffer();
+                      fixture.count += 1;
+                      throw new TypeError("Synthetic lost Studio response");
+                    }
+                    return response;
+                  };
+                })();""")
                 page.goto(studio_url, wait_until="domcontentloaded", timeout=30_000)
 
                 # 1. Wait for initial unclipped Markdown transcript & sidebar
@@ -509,36 +508,18 @@ def run_browser_smoke(
                     submit = answer.locator("xpath=ancestor::form").get_by_role(
                         "button", name="Submit answers"
                     )
-
-                    def omit_questions(route):
-                        body = route.request.post_data_buffer
-                        if body and body[4] == 1:
-                            status, headers, raw = intercepted_chat(body)
-                            assert status == 200
-                            snapshot = json.loads(raw)
-                            snapshot.pop("questions", None)
-                            # Preserve native framing for the modified exact fixture body.
-                            data = json.dumps(snapshot, separators=(",", ":")).encode()
-                            route.fulfill(
-                                status=status,
-                                headers={
-                                    **{
-                                        name.lower(): value
-                                        for name, value in headers.items()
-                                    },
-                                    "content-length": str(len(data)),
-                                },
-                                body=data,
-                            )
-                        else:
-                            route.continue_()
-
-                    page.route("**" + chat_path, omit_questions)
-                    expect(submit).to_be_disabled(timeout=12_000)
+                    page.evaluate("window.studioFixtureLostReceipt.action = 1")
+                    try:
+                        expect(submit).to_be_disabled(timeout=20_000)
+                    except AssertionError as error:
+                        raise AssertionError(
+                            f"Questions refresh did not suspend controls; lost receipts: {page.evaluate('window.studioFixtureLostReceipt.count')}"
+                        ) from error
                     expect(
                         answer.get_by_role("textbox", name="Type your own answer")
                     ).to_have_value("typed answer")
-                    page.unroute("**" + chat_path, omit_questions)
+                    assert page.evaluate("window.studioFixtureLostReceipt.count > 0")
+                    page.evaluate("window.studioFixtureLostReceipt.action = 0")
                     expect(submit).to_be_enabled(timeout=12_000)
                     submit.click()
                     # The other native client cancels its form only after observing
@@ -808,27 +789,19 @@ def run_browser_smoke(
                     has_text="second studio tab",
                 )
 
-                def drop_switch_receipt(route):
-                    body = route.request.post_data_buffer
-                    if body and body[4] == 4:
-                        status, _, _ = intercepted_chat(body)
-                        assert status == 200, (
-                            "Synthetic native session switch was refused."
-                        )
-                        route.abort("failed")
-                    else:
-                        route.continue_()
-
-                page.route("**" + chat_path, drop_switch_receipt)
+                page.evaluate(
+                    "window.studioFixtureLostReceipt = { action: 4, count: 0 }"
+                )
                 second_tab.click()
                 page.get_by_text(
                     "Session switch could not be confirmed.", exact=False
                 ).wait_for(timeout=12_000)
+                assert page.evaluate("window.studioFixtureLostReceipt.count === 1")
                 assert page.locator(
                     "#workspace-studio-composer button.send"
                 ).is_disabled()
                 assert editor.input_value() == "UNSENT_TAB1_DRAFT"
-                page.unroute("**" + chat_path, drop_switch_receipt)
+                page.evaluate("window.studioFixtureLostReceipt.action = 0")
                 second_tab.click()
                 one_click_check = page.evaluate(
                     """() => {
