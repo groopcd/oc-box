@@ -628,6 +628,9 @@ def run_browser_smoke(
                         .find(b => (b.textContent || "").includes("second studio tab")) || null;
                     }"""
                 )
+                # 4d. First-click session switching + Option A per-session composer draft preservation
+                editor.click()
+                editor.type("UNSENT_TAB1_DRAFT")
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="second studio tab",
@@ -647,6 +650,7 @@ def run_browser_smoke(
                     """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SECOND_TAB_READY_OK")""",
                     timeout=20_000,
                 )
+                assert editor.input_value() == "", editor.input_value()
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="web studio",
@@ -668,6 +672,8 @@ def run_browser_smoke(
                     }""",
                     timeout=20_000,
                 )
+                assert editor.input_value() == "UNSENT_TAB1_DRAFT", editor.input_value()
+                editor.fill("")
 
                 # 5. Switch back to Studio -> verify Status, Settings, Logs, Storage + Measure usage!
                 page.locator(".studio-layout-picker button", has_text="Studio").click()

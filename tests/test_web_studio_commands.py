@@ -689,6 +689,17 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                     res = wfp.live_file_preview(fake, {"path": bad_path})
                     self.assertFalse(res["ok"], (bad_path, res))
 
+                # Missing file returns clear not-found vs symlink escape refusal
+                missing = wfp.live_file_preview(
+                    fake, {"path": "uploaded_attachment.pdf"}
+                )
+                self.assertFalse(missing["ok"])
+                self.assertEqual(missing["reason"], "not-found")
+                self.assertIn("not found in this workspace", missing["message"].lower())
+                sym = wfp.live_file_preview(fake, {"path": "escape.txt"})
+                self.assertFalse(sym["ok"])
+                self.assertEqual(sym["reason"], "refused")
+
                 # 3. open_host refused when disabled
                 refused_open = wfp.live_file_preview(
                     fake, {"action": "open_host", "path": "shot.png"}

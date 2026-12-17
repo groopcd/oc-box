@@ -5,6 +5,7 @@ import {
   createLiveComposerView,
   createLiveTranscriptView,
   mountLiveStudioShell,
+  parsePreviewableFileRef,
   renderMarkdown,
 } from "../src/oc_box/web_manager_live_panels.mjs";
 import {
@@ -374,6 +375,55 @@ test("createLiveComposerView animates Send spinner while in flight and stops on 
   releaseSend({ status: "handled", message: "Done." });
   for (let i = 0; i < 4; i++) await Promise.resolve();
   assert.equal(composer.getText(), "");
+
+  // Option A: Per-session in-memory drafts survive tab switches with stable <textarea> DOM node
+  sel = { sessionID: "ses_alpha", generation: 2 };
+  composer.refresh();
+  const editorNode = mount.findAll(n => n.localName === "textarea")[0];
+  composer.setText("unfinished note for alpha");
+  assert.equal(composer.getText(), "unfinished note for alpha");
+
+  // Switch to ses_beta -> starts clean for beta without destroying <textarea>
+  sel = { sessionID: "ses_beta", generation: 3 };
+  composer.refresh();
+  assert.strictEqual(mount.findAll(n => n.localName === "textarea")[0], editorNode);
+  assert.equal(composer.getText(), "");
+  composer.setText("beta message");
+
+  // Switch back to ses_alpha -> restores alpha's exact draft
+  sel = { sessionID: "ses_alpha", generation: 4 };
+  composer.refresh();
+  assert.equal(composer.getText(), "unfinished note for alpha");
+  assert.equal(editorNode.value, "unfinished note for alpha");
+
+  // Switch to ses_beta and send -> clears beta's draft permanently while keeping alpha's draft
+  sel = { sessionID: "ses_beta", generation: 5 };
+  composer.refresh();
+  assert.equal(composer.getText(), "beta message");
+  const betaSend = composer.triggerSend();
+  releaseSend({ status: "queued" });
+  await betaSend;
+  assert.equal(composer.getText(), "");
+
+  sel = { sessionID: "ses_alpha", generation: 6 };
+  composer.refresh();
+  assert.equal(composer.getText(), "unfinished note for alpha");
+  sel = { sessionID: "ses_beta", generation: 7 };
+  composer.refresh();
+  assert.equal(composer.getText(), "");
+
+  // clear() (pagehide / teardown) wipes all saved in-memory drafts
+  composer.clear();
+  sel = { sessionID: "ses_alpha", generation: 8 };
+  composer.refresh();
+  assert.equal(composer.getText(), "");
+
+  // Bare uploaded attachment filenames without / do not auto-link in inline code spans,
+  // while paths with /, :line refs, and known root project files still link cleanly.
+  assert.equal(parsePreviewableFileRef("uploaded_deck.pdf", { requirePath: true }), null);
+  assert.deepEqual(parsePreviewableFileRef("uploaded_deck.pdf"), { path: "uploaded_deck.pdf", line: null });
+  assert.deepEqual(parsePreviewableFileRef("src/oc_box/app.py:12", { requirePath: true }), { path: "src/oc_box/app.py", line: 12 });
+  assert.deepEqual(parsePreviewableFileRef("README.md", { requirePath: true }), { path: "README.md", line: null });
 });
 
 test("createLiveTranscriptView renders draft welcome state and staged revert banner", () => {

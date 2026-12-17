@@ -8,6 +8,8 @@ to ``file_preview_host.open_artifact`` when the workspace enables ``host_file_op
 """
 
 import base64
+import ctypes
+import errno
 import os
 from pathlib import Path
 import posixpath
@@ -310,19 +312,42 @@ def _classify_file(basename):
     return None, None, None, 0
 
 
+def _openat2_confined(root_fd, rel_bytes):
+    """Confined Linux openat2 preserving only ENOENT vs uniform refusal."""
+    how = file_preview_io._OpenHow(
+        os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+        0,
+        file_preview_io.CONFINED | file_preview_io.NO_XDEV,
+    )
+    libc = ctypes.CDLL(None, use_errno=True)
+    ctypes.set_errno(0)
+    fd = libc.syscall(
+        ctypes.c_long(437),
+        ctypes.c_int(root_fd),
+        ctypes.c_char_p(rel_bytes),
+        ctypes.byref(how),
+        ctypes.sizeof(how),
+    )
+    if fd < 0:
+        err = ctypes.get_errno()
+        if err == errno.ENOENT:
+            return (
+                None,
+                "not-found",
+                "File not found in this workspace (browser-uploaded attachments are not stored in your project folder).",
+            )
+        return None, "refused", "File cannot be opened inside the workspace."
+    return fd, None, None
+
+
 def _read_confined_file(host_root, rel_path, max_bytes):
     """Read a regular file strictly beneath host_root without following symlinks."""
     root_fd = os.open(host_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         rel_bytes = rel_path.encode("utf-8")
-        try:
-            fd = file_preview_io._openat2(
-                root_fd,
-                rel_bytes,
-                os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
-            )
-        except file_preview_io.Refused:
-            return None, "refused", "File cannot be opened inside the workspace."
+        fd, open_reason, open_msg = _openat2_confined(root_fd, rel_bytes)
+        if open_reason is not None or fd is None:
+            return None, open_reason, open_msg
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):

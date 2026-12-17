@@ -1487,7 +1487,13 @@ const _SENSITIVE_FILE_BASES = new Set([
 const _SENSITIVE_FILE_SUFS = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ocbox", ".age", ".secret"];
 const _SENSITIVE_FILE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
 
-export function parsePreviewableFileRef(raw) {
+const _ROOT_BARE_FILES = new Set([
+  "readme.md", "agents.md", "contributing.md", "changelog.md", "security.md",
+  "license", "notice", "pyproject.toml", "setup.py", "package.json",
+  "cargo.toml", "go.mod", "dockerfile", "containerfile", "makefile", "gnumakefile",
+]);
+
+export function parsePreviewableFileRef(raw, { requirePath = false } = {}) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512 || /[\s<>"'`\\]/u.test(trimmed)) return null;
@@ -1524,6 +1530,9 @@ export function parsePreviewableFileRef(raw) {
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot) : (base.startsWith(".") ? base : "");
   if (!_PREVIEW_EXTS.has(ext) && !_PREVIEW_BASENAMES.has(base)) return null;
+  if (requirePath && !pathPart.includes("/") && line === null && !_ROOT_BARE_FILES.has(base)) {
+    return null;
+  }
   return { path: pathPart, line };
 }
 
@@ -1595,7 +1604,7 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         if (raw.length >= 2 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim() !== "") {
           raw = raw.slice(1, -1);
         }
-        const fileRef = !inLink ? parsePreviewableFileRef(raw) : null;
+        const fileRef = !inLink ? parsePreviewableFileRef(raw, { requirePath: true }) : null;
         if (fileRef) {
           parent.append(_makeFileLinkBtn(document, raw, fileRef));
         } else {
@@ -2819,11 +2828,28 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     return null;
   }
 
+  const _COMP_MAX_SAVED_DRAFTS = 64;
+  const savedDrafts = new Map(); // sessionID -> { text, files } (memory-only; wiped on clear/pagehide)
+
+  function saveDraftForSession(owner) {
+    if (!owner || !owner.selection?.sessionID || pending === owner) return;
+    const sid = owner.selection.sessionID;
+    savedDrafts.delete(sid);
+    if (owner.text.length > 0 || owner.files.length > 0) {
+      savedDrafts.set(sid, { text: owner.text, files: owner.files.slice() });
+      while (savedDrafts.size > _COMP_MAX_SAVED_DRAFTS) {
+        const oldest = savedDrafts.keys().next().value;
+        savedDrafts.delete(oldest);
+      }
+    }
+  }
+
   function stillCurrent(owner) {
     const sel = current();
     if (draft !== owner) return false;
     if (sameSel(owner.selection, sel)) return true;
-    clear();
+    if (sel === null) clear();
+    else refresh();
     return false;
   }
 
@@ -2977,6 +3003,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     if (visible === owner) {
       const code = typeof result === "string" ? result : result?.status;
       if (code === "queued" || code === "handled") {
+        savedDrafts.delete(owner.selection.sessionID);
         if (owner.revision === revision && editor.value === text) {
           editor.value = owner.text = "";
           owner.files = [];
@@ -2991,11 +3018,19 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
       } else {
         owner.notice = "Send unconfirmed. Check the transcript to see whether the message was queued.";
       }
+    } else {
+      const code = typeof result === "string" ? result : result?.status;
+      if (code === "queued" || code === "handled") {
+        savedDrafts.delete(owner.selection.sessionID);
+      } else if (code === "refused" && !savedDrafts.has(owner.selection.sessionID)) {
+        saveDraftForSession(owner);
+      }
     }
     render();
   }
 
   function clear() {
+    savedDrafts.clear();
     draft = null;
     composing = false;
     staging = false;
@@ -3113,12 +3148,31 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   function refresh() {
     const sel = current();
     if (draft === null && sel === null) return;
-    if (!sameSel(draft?.selection ?? null, sel)) {
+    if (sel === null) {
       clear();
-      if (sel !== null) {
-        draft = { selection: sel, text: "", files: [], revision: null, valid: false, notice: "" };
-        render();
-      }
+      return;
+    }
+    if (!sameSel(draft?.selection ?? null, sel)) {
+      if (draft !== null) saveDraftForSession(draft);
+      composing = false;
+      staging = false;
+      fileInput.value = "";
+      setUploadProgress(null);
+      const saved = savedDrafts.get(sel.sessionID);
+      const nextText = saved ? saved.text : "";
+      const nextFiles = saved ? saved.files.slice() : [];
+      draft = {
+        selection: sel,
+        text: nextText,
+        files: nextFiles,
+        revision: {},
+        valid: false,
+        notice: "",
+      };
+      if (editor !== null) editor.value = nextText;
+      revalidate(draft);
+      render();
+      options.onInput?.(draft.text, editor);
     }
   }
 
