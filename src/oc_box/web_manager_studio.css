@@ -3327,6 +3327,28 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   flex: 0 0 auto;
 }
 
+.studio-answered-questions {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 7px;
+}
+
+.studio-answered-questions dl {
+  margin: 0;
+}
+
+.studio-answered-questions dt,
+.studio-answered-questions dd {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.studio-answered-questions dt {
+  color: var(--workspace-muted);
+}
+
 .studio-question-card fieldset {
   min-width: 0;
   margin: 8px 0;

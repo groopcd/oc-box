@@ -2269,10 +2269,12 @@ function _checkedLiveProjection(value, expectedID) {
     const hasFiles = Object.hasOwn(rawRow, "files");
     const hasCreated = Object.hasOwn(rawRow, "created");
     const hasCompleted = Object.hasOwn(rawRow, "completed");
+    const hasBlocks = Object.hasOwn(rawRow, "blocks");
     const rowFields = ["id", "role", "text", "truncated"];
     if (hasFiles) rowFields.push("files");
     if (hasCreated) rowFields.push("created");
     if (hasCompleted) rowFields.push("completed");
+    if (hasBlocks) rowFields.push("blocks");
     const row = _liveFields(rawRow, rowFields);
     if (typeof row.id !== "string" || !_LIVE_MSG_RE.test(row.id) || seen.has(row.id) ||
         (row.role !== "user" && row.role !== "assistant") || typeof row.truncated !== "boolean") {
@@ -2297,7 +2299,21 @@ function _checkedLiveProjection(value, expectedID) {
       });
       row.files = cleanFiles;
     }
-    _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
+    if (hasBlocks) {
+      if (row.role !== "assistant" || row.text !== "" || !Array.isArray(row.blocks) ||
+          !row.blocks.length || row.blocks.length > 32) throw new TypeError();
+      row.blocks = row.blocks.map(block => {
+        if (block && Object.hasOwn(block, "text")) {
+          const value = _liveFields(block, ["text"]);
+          _liveText(value.text, _LIVE_MAX_TEXT, true);
+          return value;
+        }
+        const value = _liveFields(block, ["question", "answer"]);
+        _liveText(value.question, 2048, true);
+        _liveText(value.answer, 2048, true, true);
+        return value;
+      });
+    } else _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
     seen.add(row.id);
     checked.messages.push(row);
   }
@@ -2351,7 +2367,23 @@ function _liveMessage(document, row) {
   }
   entry.append(by);
   if (row.role === "assistant") {
-    entry.append(renderMarkdown(document, row.text));
+    let questions = null;
+    for (const block of row.blocks ?? [{ text: row.text }]) {
+      if (Object.hasOwn(block, "text")) {
+        questions = null;
+        entry.append(renderMarkdown(document, block.text));
+      } else {
+        if (questions === null) {
+          const group = _liveEl(document, "section", "studio-answered-questions");
+          group.append(_liveEl(document, "h3", "", "Questions"));
+          questions = _liveEl(document, "dl");
+          group.append(questions);
+          entry.append(group);
+        }
+        questions.append(_liveEl(document, "dt", "", block.question),
+          _liveEl(document, "dd", "", block.answer || "(no answer)"));
+      }
+    }
   } else {
     if (Array.isArray(row.files) && row.files.length > 0) {
       const tray = _liveEl(document, "div", "studio-msg-files");

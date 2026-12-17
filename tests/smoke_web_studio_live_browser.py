@@ -93,6 +93,8 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             "",
         )
         u_str = str(last_user)
+        delta = None
+        finish = "stop"
         if "SLOW_THINK_PROBE" in u_str:
             time.sleep(2.2)
             reply = "SLOW_THINK_ACK_OK"
@@ -111,8 +113,20 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "ATTACH_SEND_ACK_OK"
         elif "SECOND_TURN_TRIGGER" in u_str:
             reply = "AUTO_POLL_ARRIVED_OK"
+        elif "NATIVE_QUESTION_PROBE" in u_str:
+            if msgs and msgs[-1].get("role") == "tool":
+                reply = "NATIVE_QUESTION_COMPLETED_OK"
+            else:
+                arguments = {{"questions": [{{"header": "Timeline check", "question": "Which <fixture> value?",
+                                "options": [{{"label": "Option A", "description": "First option"}},
+                                            {{"label": "Option B", "description": "Second option"}}]}}]}}
+                delta = {{"role": "assistant", "tool_calls": [{{"index": 0, "id": "call_studio_fixture_question",
+                          "type": "function", "function": {{"name": "question", "arguments": json.dumps(arguments)}}}}]}}
+                finish = "tool_calls"
         else:
             reply = LONG_MD
+        if delta is None:
+            delta = {{"role": "assistant", "content": reply}}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -122,14 +136,14 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
                 "object": "chat.completion.chunk",
                 "created": 1700000000,
                 "model": "mock-model",
-                "choices": [{{"index": 0, "delta": {{"role": "assistant", "content": reply}}, "finish_reason": None}}],
+                "choices": [{{"index": 0, "delta": delta, "finish_reason": None}}],
             }},
             {{
                 "id": "c1",
                 "object": "chat.completion.chunk",
                 "created": 1700000000,
                 "model": "mock-model",
-                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
+                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": finish}}],
             }},
         ):
             self.wfile.write(f"data: {{json.dumps(ch)}}\\n\\n".encode())
@@ -538,6 +552,49 @@ def run_browser_smoke(
                         "button", name="Dismiss"
                     ).click()
                     dismiss.wait_for(state="detached", timeout=15_000)
+
+                    editor = page.get_by_role("textbox", name="Message")
+                    editor.fill("NATIVE_QUESTION_PROBE")
+                    editor.press("Enter")
+                    native_question = questions.get_by_role(
+                        "group", name="Timeline check"
+                    )
+                    native_question.get_by_role("radio", name="Option B").check(
+                        timeout=20_000
+                    )
+                    native_question.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Submit answers"
+                    ).click()
+                    saved_question = page.locator(
+                        "#workspace-studio-transcript .studio-answered-questions"
+                    )
+                    expect(
+                        saved_question.get_by_text("Which <fixture> value?", exact=True)
+                    ).to_be_visible(timeout=20_000)
+                    expect(
+                        saved_question.get_by_text("Option B", exact=True)
+                    ).to_be_visible()
+                    expect(
+                        page.get_by_text("NATIVE_QUESTION_COMPLETED_OK", exact=True)
+                    ).to_be_visible(timeout=20_000)
+                    # The card comes from native transcript data, so it remains when a
+                    # fresh session snapshot replaces the entire browser transcript DOM.
+                    for title in ("second studio tab", "web studio"):
+                        page.locator(
+                            "#studio-sessions-rail button.studio-rail-item",
+                            has_text=title,
+                        ).click()
+                        marker = (
+                            "SECOND_TAB_READY_OK"
+                            if title == "second studio tab"
+                            else "NATIVE_QUESTION_COMPLETED_OK"
+                        )
+                        expect(page.get_by_text(marker, exact=True)).to_be_visible(
+                            timeout=20_000
+                        )
+                    expect(
+                        saved_question.get_by_text("Option B", exact=True)
+                    ).to_be_visible()
 
                 md_check = page.evaluate(
                     """() => {

@@ -431,6 +431,45 @@ def _snapshot_scope(snapshot):
     )
 
 
+def _answered_questions(part, hidden):
+    state = part.get("state")
+    if (
+        part.get("type") != "tool"
+        or part.get("name") != "question"
+        or not isinstance(state, dict)
+        or state.get("status") != "completed"
+    ):
+        return []
+    inputs, metadata = state.get("input"), state.get("metadata")
+    if not isinstance(inputs, dict) or not isinstance(metadata, dict):
+        return []
+    questions, answers = inputs.get("questions"), metadata.get("answers")
+    if (
+        not isinstance(questions, list)
+        or not isinstance(answers, list)
+        or len(questions) != len(answers)
+    ):
+        return []
+    rows = []
+    for question, selected in zip(questions[:16], answers[:16]):
+        if (
+            not isinstance(question, dict)
+            or not isinstance(selected, list)
+            or not isinstance(prompt := question.get("question"), str)
+            or not prompt.strip()
+            or any(not isinstance(value, str) for value in selected[:16])
+        ):
+            continue
+        try:
+            clean, _ = _plain(prompt, 2048, hidden, multiline=True)
+            answer, _ = _plain(", ".join(selected[:16]), 2048, hidden, multiline=True)
+            if clean.strip():
+                rows.append({"question": clean, "answer": answer})
+        except (ConversationError, UnicodeError):
+            continue
+    return rows
+
+
 def _project_live_message(raw, seen, hidden):
     """Project verified user/assistant text on a live attached Studio workspace."""
     if (
@@ -444,6 +483,8 @@ def _project_live_message(raw, seen, hidden):
         _refuse()
     seen.add(ident)
     files_meta = []
+    blocks = []
+    clipped = False
     if kind == "user":
         text = raw.get("text")
         if text is None:
@@ -472,14 +513,42 @@ def _project_live_message(raw, seen, hidden):
         if not isinstance(parts, list):
             return None
         text_parts = []
+        remaining = LIVE_MAX_TEXT_BYTES
         for part in parts[:MAX_PARTS]:
-            if (
-                isinstance(part, dict)
-                and part.get("type") == "text"
-                and isinstance(part.get("text"), str)
-            ):
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
+                continue
+            questions = _answered_questions(part, hidden)
+            if not questions:
+                continue
+            if text_parts:
+                segment, shortened = _plain(
+                    "\n\n".join(text_parts), remaining, hidden, multiline=True
+                )
+                remaining -= len(segment.encode())
+                clipped |= shortened
+                if segment.strip():
+                    blocks.append({"text": segment})
+                text_parts.clear()
+            for question in questions:
+                size = sum(len(value.encode()) for value in question.values())
+                if size > remaining or len(blocks) >= 31:
+                    clipped = True
+                    break
+                remaining -= size
+                blocks.append(question)
+            if len(blocks) >= 31:
+                clipped = True
+                break
         text = "\n\n".join(text_parts)
+        if blocks:
+            segment, shortened = _plain(text, remaining, hidden, multiline=True)
+            clipped |= shortened
+            if segment.strip():
+                blocks.append({"text": segment})
+            text = ""
     elif kind == "shell":
         cmd = raw.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
@@ -509,22 +578,24 @@ def _project_live_message(raw, seen, hidden):
         kind = "assistant"
     else:
         return None
-    text, clipped = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
+    text, shortened = _plain(text, LIVE_MAX_TEXT_BYTES, hidden, multiline=True)
     if any(secret in ident for secret in hidden):
         _refuse()
-    if not text.strip() and not files_meta:
+    if not text.strip() and not files_meta and not blocks:
         return None
     row = {
         "id": ident,
         "role": kind,
         "text": text,
-        "truncated": clipped,
+        "truncated": clipped or shortened,
         "created": times["created"],
     }
     if _timestamp(times.get("completed")):
         row["completed"] = times["completed"]
     if files_meta:
         row["files"] = files_meta
+    if blocks:
+        row["blocks"] = blocks
     return row
 
 

@@ -1278,16 +1278,17 @@ switching.  ‘--session ID’ overrides automatic selection of the running
 owner's active or most recent root session.  On OpenCode releases with
 native question forms, **Questions** appear above the composer.  Choose
 or type answers, or dismiss the question.  Questions answered in the TUI
-also clear from Studio.  - **Status**, **Sessions** (paginated workspace
-catalog, favorites, archive, unarchive, tree inspection, session-tree
-delete with host-TTY confirmation, and ‘.ocsession’ backup), **Logs**
-(private activity and preparation rings), and **Storage** (with explicit
-measurement).  - **Terminals** (persistent native session shell PTY with
-resize, pop-out, docking, detach, and reconnect).  - **Settings**
-(host-reviewed saves of the five future-client workspace preference
-booleans in ‘ui-preferences.json’).  - **Backup/Restore** (live
-read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
-backup/restore, and new-directory workspace restore).
+also clear from Studio.  Completed questions and their answers stay
+visible in the conversation timeline.  - **Status**, **Sessions**
+(paginated workspace catalog, favorites, archive, unarchive, tree
+inspection, session-tree delete with host-TTY confirmation, and
+‘.ocsession’ backup), **Logs** (private activity and preparation rings),
+and **Storage** (with explicit measurement).  - **Terminals**
+(persistent native session shell PTY with resize, pop-out, docking,
+detach, and reconnect).  - **Settings** (host-reviewed saves of the five
+future-client workspace preference booleans in ‘ui-preferences.json’).
+- **Backup/Restore** (live read-only ‘.ocbox’/‘.ocsession’ inspection,
+live ‘.ocsession’ backup/restore, and new-directory workspace restore).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (‘full’/‘portable’) and **Workspace purge** never stop or mutate an
@@ -6781,20 +6782,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200647
-Node: Lifecycle and persistence297569
-Node: Distribution images299988
-Node: Sessions and recovery305644
-Node: Devices and host permissions312330
-Node: Resource reports314687
-Node: Configuration and environment317027
-Node: Files328408
-Node: Exit status339318
-Node: Examples340726
-Node: Troubleshooting342894
-Node: Installation and manuals355561
-Node: Authors and license366145
-Node: See also366752
+Node: Options200728
+Node: Lifecycle and persistence297650
+Node: Distribution images300069
+Node: Sessions and recovery305725
+Node: Devices and host permissions312411
+Node: Resource reports314768
+Node: Configuration and environment317108
+Node: Files328489
+Node: Exit status339399
+Node: Examples340807
+Node: Troubleshooting342975
+Node: Installation and manuals355642
+Node: Authors and license366226
+Node: See also366833
 
 End Tag Table
 

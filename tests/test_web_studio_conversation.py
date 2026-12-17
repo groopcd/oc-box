@@ -112,6 +112,70 @@ class Fixture:
 
 
 class ConversationTests(unittest.TestCase):
+    def test_live_transcript_renders_only_completed_question_results_in_part_order(
+        self,
+    ):
+        tool = {
+            "type": "tool",
+            "name": "question",
+            "state": {
+                "status": "completed",
+                "input": {
+                    "questions": [
+                        {"question": "Which <choice>?"},
+                        {"question": "Second?"},
+                    ]
+                },
+                "metadata": {"answers": [["<literal>", "Other"], []]},
+            },
+        }
+
+        def text(value):
+            return {"type": "text", "text": value}
+
+        row = studio._project_live_message(
+            assistant(
+                [
+                    text("Before"),
+                    {**tool, "state": {**tool["state"], "status": "running"}},
+                    {**tool, "name": "unrelated"},
+                    tool,
+                    text("After"),
+                ]
+            ),
+            set(),
+            (PASSWORD,),
+        )
+        self.assertEqual(
+            row["blocks"],
+            [
+                {"text": "Before"},
+                {"question": "Which <choice>?", "answer": "<literal>, Other"},
+                {"question": "Second?", "answer": ""},
+                {"text": "After"},
+            ],
+        )
+        self.assertEqual(row["text"], "")
+        self.assertIsNotNone(
+            studio._project_live_message(assistant([tool]), set(), (PASSWORD,))
+        )
+        separate = studio._project_live_message(
+            assistant(
+                [
+                    {
+                        **tool,
+                        "state": {
+                            **tool["state"],
+                            "metadata": {"answers": [[PASSWORD], ["One"]]},
+                        },
+                    }
+                ]
+            ),
+            set(),
+            (PASSWORD,),
+        )
+        self.assertEqual(separate["blocks"], [{"question": "Second?", "answer": "One"}])
+
     def assert_refused(self, callback):
         with self.assertRaisesRegex(
             studio.ConversationError,

@@ -1127,6 +1127,7 @@ and panels after cryptographic enrollment completes:
   or most recent root session. On OpenCode releases with native question forms,
   **Questions** appear above the composer. Choose or type answers, or dismiss
   the question. Questions answered in the TUI also clear from Studio.
+  Completed questions and their answers stay visible in the conversation timeline.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, session-tree delete with host-TTY confirmation,
   and `.ocsession` backup), **Logs** (private activity and preparation rings),
