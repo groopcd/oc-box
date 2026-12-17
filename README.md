@@ -57,6 +57,12 @@ sidebar status, captured with synthetic `orbit-web` data.
 - **Native OpenCode integrations.** MCP servers, formatters and plugins run
   alongside OpenCode. See the [2.x capability reference](docs/opencode-2.md) for
   version-specific limits.
+- **Standalone mode — no host OpenCode required.** Create self-contained
+  workspaces (`oc-box create --standalone`) with OpenCode installed and
+  optionally version-pinned (`--opencode-version`) and SHA-256 verified
+  (`--verify-runtime`) inside the container, keeping config, auth, and
+  conversations completely isolated from your host. See
+  [`create --standalone`](docs/cli.md#create).
 - **Your choice of Linux.** Tumbleweed, Leap, Ubuntu, Debian, Fedora, Arch or Alpine.
 - **Works out of the box on Windows WSL2.** Runs natively on the same Linux
   codepath with `systemd=true` and rootless Podman — no separate Windows build
