@@ -401,6 +401,10 @@ def run_browser_smoke(
                     "--disable-gpu",
                     "--disable-dev-shm-usage",
                 ]
+                if executable is None:
+                    # The headless shell renderer crashes while loading Rune's
+                    # canvas with Chrome 160. Use the full browser in headless mode.
+                    launch_kwargs["channel"] = "chromium"
                 browser = pw.chromium.launch(**launch_kwargs)
             elif browser_name == "firefox":
                 launch_kwargs["firefox_user_prefs"] = {
@@ -439,12 +443,32 @@ def run_browser_smoke(
                         "data-native-origin"
                     )
                     messages = f"{native_origin}/api/session/{session}/message?limit=12&order=desc"
-                    with page.expect_response(
-                        lambda response: response.url == messages and response.ok,
-                        timeout=25_000,
-                    ) as snapshot:
+                    roots = (
+                        f"{native_origin}/api/session"
+                        "?parentID=null&archived=false&order=desc&limit=500"
+                    )
+                    with (
+                        page.expect_response(
+                            lambda response: response.url == messages and response.ok,
+                            timeout=25_000,
+                        ) as snapshot,
+                        page.expect_response(
+                            lambda response: response.url == roots and response.ok,
+                            timeout=25_000,
+                        ) as root_list,
+                        page.expect_response(
+                            lambda response: (
+                                response.url == f"{native_origin}/api/event"
+                                and response.ok
+                            ),
+                            timeout=25_000,
+                        ),
+                    ):
                         original.click()
                     assert "END_UNCLIPPED_SENTINEL_OK" in snapshot.value.text()
+                    assert [row["id"] for row in root_list.value.json()["data"]] == [
+                        session
+                    ]
                     frame = page.frame_locator("#studio-frame iframe")
                     frame.locator("canvas").first.wait_for(
                         state="visible", timeout=25_000

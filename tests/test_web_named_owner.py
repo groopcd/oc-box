@@ -22,6 +22,7 @@ from oc_box import (
 
 _PASSWORD = "x" * 43  # Synthetic native control secret, not an account password.
 _VALUE = "K" * 10 + "." + "s" * 43
+_BRIDGE_CREDENTIAL = ("cookie", _VALUE)
 _TIMEOUT = 2
 _TARGET = "/api/session/active"
 _BODY = b'{"data":{"ses_synthetic":{"type":"running"}}}'
@@ -162,7 +163,9 @@ class NamedOwnerTests(unittest.TestCase):
     def test_confirm_and_metadata_use_same_pins_and_upstream_only_native_cookie(self):
         bound = self.bind()
         with (
-            patch.object(web_native_pair, "_read_bridge", return_value=_VALUE) as mint,
+            patch.object(
+                web_native_pair, "_read_bridge", return_value=_BRIDGE_CREDENTIAL
+            ) as mint,
             patch.dict(os.environ, {"SYNTHETIC_VAULT_TOKEN": "not-forwarded"}),
         ):
             app, nonce, ticket = self.compose(bound)
@@ -227,7 +230,9 @@ class NamedOwnerTests(unittest.TestCase):
                 control, _ = self.socketpair()
                 bound = self.bind(replace(self.lease, control=control))
                 app, nonce, ticket = self.compose(bound)
-                with patch.object(web_native_pair, "_read_bridge", return_value=_VALUE):
+                with patch.object(
+                    web_native_pair, "_read_bridge", return_value=_BRIDGE_CREDENTIAL
+                ):
                     token = self.confirm(app, nonce, ticket)
                 session = app.sign_in.admission.lookup(bound.binding, token)
                 self.assertIn(_VALUE, self.cookie(bound, session))
@@ -248,7 +253,7 @@ class NamedOwnerTests(unittest.TestCase):
 
         def mint(_command):
             self.controller.close()
-            return _VALUE
+            return _BRIDGE_CREDENTIAL
 
         with patch.object(web_native_pair, "_read_bridge", side_effect=mint) as attempt:
             with self.assertRaises(ingress.StaleAppStateError):
@@ -261,7 +266,9 @@ class NamedOwnerTests(unittest.TestCase):
     def test_owner_loss_during_connect_closes_tracked_stream_before_writing(self):
         bound = self.bind()
         app, nonce, ticket = self.compose(bound)
-        with patch.object(web_native_pair, "_read_bridge", return_value=_VALUE):
+        with patch.object(
+            web_native_pair, "_read_bridge", return_value=_BRIDGE_CREDENTIAL
+        ):
             token = self.confirm(app, nonce, ticket)
         stream, browser_peer, native_peer = self.relay_peers(
             reply=False, on_connect=self.controller.close
@@ -275,7 +282,9 @@ class NamedOwnerTests(unittest.TestCase):
     def test_close_cancels_admission_not_the_callers_attach_socket(self):
         bound = self.bind()
         app, nonce, ticket = self.compose(bound)
-        with patch.object(web_native_pair, "_read_bridge", return_value=_VALUE):
+        with patch.object(
+            web_native_pair, "_read_bridge", return_value=_BRIDGE_CREDENTIAL
+        ):
             token = self.confirm(app, nonce, ticket)
         session = app.sign_in.admission.lookup(bound.binding, token)
         cancel = Mock()

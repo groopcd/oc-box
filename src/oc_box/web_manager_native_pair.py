@@ -1474,6 +1474,11 @@ class OriginalPairTransport:
         if session_read:
             profile, path = attempt.profile, attempt.path
             rule = profile.reads[path]
+
+            def projected(value):
+                body = json.dumps(value).encode("utf-8")
+                return checked_output(ingress.page.reply(body, b"application/json"))
+
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
             if rule.kind == "info":
                 raw = read_fetch("/api/info")
@@ -1489,20 +1494,36 @@ class OriginalPairTransport:
                 _checked_stock_reply(detail, site, html=False, session_limit=limit)
                 session_view.check_detail(detail, profile, attempt.project)
                 row = session_view._envelope(detail, limit)["data"]
-                body = json.dumps(
+                return projected(
                     {"data": [row], "cursor": {"next": None, "previous": None}}
-                ).encode("utf-8")
-                return checked_output(ingress.page.reply(body, b"application/json"))
+                )
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
             raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
             _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
             if rule.kind == "project":
                 _checked_startup_metadata(raw, scope, path, max_body=rule.max_body)
+                if profile.rune:
+                    _, _, body = native._reply(raw, max_body=rule.max_body)
+                    projects = native.named_native_json(body)
+                    return projected(
+                        [row for row in projects if row["id"] == attempt.project]
+                    )
             else:
                 session_view.check_read(raw, profile, path, attempt.project)
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
+            if profile.rune and rule.kind == "active":
+                active = session_view._envelope(raw, rule.max_body)["data"]
+                return projected(
+                    {
+                        "data": {
+                            ident: status
+                            for ident, status in active.items()
+                            if ident == profile.session
+                        }
+                    }
+                )
             return checked_output(raw)
         raw = fetch("/api/info")
         _identity(raw, scope)
@@ -2939,11 +2960,11 @@ class OriginalPairTransport:
         workers = coordinator._workers
 
         with state._lock:
-            digest = (
-                self._rune_view_digest
-                if cookie.startswith("rune-")
-                else self._stock_cookie_digest
-            )
+            profile = state._selected_session
+            project = state._session_project
+            rune = profile is not None and profile.rune
+            proof = cookie.startswith("rune-")
+            digest = self._rune_view_digest if proof else self._stock_cookie_digest
             if (
                 not state._live()
                 or not state._return_current(attempt)
@@ -2955,29 +2976,39 @@ class OriginalPairTransport:
                     digest, sha256(cookie.encode("ascii")).digest()
                 )
                 or not coordinator._worker_current(site, use)
+                or (proof and not rune)
+                or (rune and (profile is not self._selected or project is None))
             ):
                 native._refuse()
             state._event_used = True
 
         scope = self._relay_scope(self._listening._scope)
-        _identity(
-            self._exchange(
+
+        def preflight(path, *, max_body=native._MAX_BODY):
+            return self._exchange(
                 scope,
-                _wire(
-                    site,
-                    "GET",
-                    "/api/info",
-                    **_upstream_cred(self, cookie),
-                ),
+                _wire(site, "GET", path, **_upstream_cred(self, cookie)),
                 setup_deadline,
                 lambda: alive(setup_deadline),
                 current,
                 workers=workers,
                 use=use,
+                reply_limit=native._MAX_HEAD + 4 + max_body,
                 inspect=False,
-            ),
-            scope,
-        )
+            )
+
+        _identity(preflight("/api/info"), scope)
+        selected = None
+        if rune:
+            _checked_selected(preflight, site, profile, project)
+            selected = events._SelectedEvents(
+                profile.session,
+                profile.directory,
+                tuple(
+                    secret.encode("ascii")
+                    for secret in _hidden_credentials(self, cookie)
+                ),
+            )
 
         counted = _Counted()
         activity = workers.admit(use, wake=counted.wake)
@@ -3017,6 +3048,7 @@ class OriginalPairTransport:
                 alive=streaming_alive,
                 current=streaming_current,
                 write=write,
+                selected=selected,
             )
         finally:
             retired = False

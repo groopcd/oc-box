@@ -597,8 +597,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   view derives a separate proof from the spent original-mount challenge for
   the few native-origin reads it sends without cookies. It is not accepted for
   enrollment, mounting, manager actions, or stock writes. Keep the selected
-  root, asset bounds, and owner checks in place; project the initial root list
-  to the verified session. The Rune client is served without patching its code.
+  root, asset bounds, and owner checks in place. Limit root lists, active status,
+  and live events to the verified session (plus the SSE handshake and heartbeat).
+  The Rune client is served without patching its code.
 - **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
   `web_attachments.js`**: One first-party tabstrip around one unmodified native
   iframe, never private native-store seeding, asset patches, or nested wrappers.

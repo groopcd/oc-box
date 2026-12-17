@@ -248,7 +248,7 @@ def check_read(raw, plan, path, project):
     elif kind == "children":
         seen = set()
         for row in _page(value, limit=200):
-            if plan.live:
+            if plan.live and not plan.rune:
                 if type(row) is not dict or not valid_session(row.get("id")):
                     native._refuse()
             else:

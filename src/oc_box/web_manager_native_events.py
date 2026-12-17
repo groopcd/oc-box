@@ -28,6 +28,85 @@ _DATE = re.compile(
 )
 
 
+class _SelectedEvents:
+    """Project complete native SSE records onto the verified Rune session."""
+
+    def __init__(self, session, directory, hidden):
+        self.session = session
+        self.directory = directory
+        self.hidden = hidden
+        self.pending = bytearray()
+        self.output = bytearray()
+        self.connected = False
+        self.retired = False
+
+    def feed(self, data):
+        self.pending.extend(data)
+        while (end := self.pending.find(b"\n\n")) >= 0:
+            if end > _CHUNK_LIMIT:
+                native._refuse()
+            record = bytes(self.pending[:end])
+            del self.pending[: end + 2]
+            if self._allowed(record):
+                self.output.extend(record + b"\n\n")
+        if len(self.pending) > _CHUNK_LIMIT:
+            native._refuse()
+
+    def _allowed(self, record):
+        if not self.connected:
+            # The framing reader independently checks the exact connected preface.
+            if any(secret in record for secret in self.hidden):
+                native._refuse()
+            self.connected = True
+            return True
+        if record == b": heartbeat":
+            return True
+        if (
+            self.retired
+            or not record.startswith(b"data: ")
+            or b"\n" in record
+            or b"\r" in record
+            or any(secret in record for secret in self.hidden)
+        ):
+            return False
+        value = native.named_native_json(record[6:])
+        if (
+            type(value) is not dict
+            or type(kind := value.get("type")) is not str
+            or not kind.startswith("session.")
+            or type(data := value.get("data")) is not dict
+            or data.get("sessionID") != self.session
+        ):
+            return False
+        if kind in ("session.moved", "session.archived", "session.deleted"):
+            self.retired = True
+            return False
+        return (
+            "location" not in value
+            or (
+                type(location := value["location"]) is dict
+                and location.get("directory") == self.directory
+            )
+        ) and (
+            "durable" not in value
+            or (
+                type(durable := value["durable"]) is dict
+                and durable.get("aggregateID") == self.session
+            )
+        )
+
+    def take(self, ended):
+        output = b""
+        if self.output:
+            output = f"{len(self.output):x}\r\n".encode("ascii") + self.output + b"\r\n"
+            self.output.clear()
+        if ended:
+            if self.pending:
+                native._refuse()
+            output += b"0\r\n\r\n"
+        return output
+
+
 def _check_head(raw, origin):
     status, headers, _ = native._reply(raw + _HEAD_END)
     if (
@@ -68,7 +147,7 @@ def _check_head(raw, origin):
 class _Chunks:
     """Validate framing without holding a whole chunk or changing its bytes."""
 
-    def __init__(self):
+    def __init__(self, selected=None):
         self._size = bytearray()
         self._remaining = 0
         self._suffix = b""
@@ -76,6 +155,7 @@ class _Chunks:
         self.ended = False
         self._first = bytearray()
         self.connected = False
+        self.selected = selected
 
     def _payload(self, data):
         if self.connected:
@@ -117,7 +197,10 @@ class _Chunks:
                     self.ended = True
             elif self._remaining:
                 count = min(self._remaining, len(data) - offset)
-                self._payload(data[offset : offset + count])
+                payload = data[offset : offset + count]
+                self._payload(payload)
+                if self.selected is not None:
+                    self.selected.feed(payload)
                 self._remaining -= count
                 offset += count
                 if not self._remaining:
@@ -140,15 +223,20 @@ class _Chunks:
 
 
 class _Response:
-    def __init__(self, origin):
+    def __init__(self, origin, selected=None):
         self.origin = origin
         self.prefix = bytearray()
         self.chunks = None
+        self.selected = selected
 
     def feed(self, frame):
         if self.prefix is None:
             self.chunks.feed(frame)
-            return frame
+            return (
+                frame
+                if self.selected is None
+                else self.selected.take(self.chunks.ended)
+            )
         if len(frame) > _PREFIX_LIMIT - len(self.prefix):
             native._refuse()
         self.prefix.extend(frame)
@@ -159,7 +247,7 @@ class _Response:
                     native._refuse()
                 return None
             _check_head(bytes(self.prefix[:end]), self.origin)
-            self.chunks = _Chunks()
+            self.chunks = _Chunks(self.selected)
             self.chunks.feed(self.prefix[end + 4 :])
         else:
             self.chunks.feed(frame)
@@ -167,18 +255,36 @@ class _Response:
             if self.chunks.ended:
                 native._refuse()
             return None
-        result = bytes(self.prefix)
+        if self.selected is None:
+            result = bytes(self.prefix)
+        else:
+            end = self.prefix.index(_HEAD_END) + len(_HEAD_END)
+            head = bytes(self.prefix[:end])
+            if any(secret in head for secret in self.selected.hidden):
+                native._refuse()
+            result = head + self.selected.take(self.chunks.ended)
         self.prefix = None
         return result
 
 
-def pump(peer, request, origin, *, setup_deadline, deadline, alive, current, write):
+def pump(
+    peer,
+    request,
+    origin,
+    *,
+    setup_deadline,
+    deadline,
+    alive,
+    current,
+    write,
+    selected=None,
+):
     """Pump only the fixed event request and its checked chunked response.
 
     The counted caller alone owns cancellation, strict EOF and exact reap.
     No input arrives from the browser here.
     """
-    response = _Response(origin)
+    response = _Response(origin, selected)
     if not current(setup_deadline):
         return
     peer.open()
@@ -205,7 +311,7 @@ def pump(peer, request, origin, *, setup_deadline, deadline, alive, current, wri
             if peer._queued_data is not None:
                 native._refuse()
             output = response.feed(frame)
-            if output is not None and not write(output, limit):
+            if output and not write(output, limit):
                 return
             # Only credit a complete socket write or a bounded prefix copy.
             peer.consumed()
