@@ -2585,6 +2585,39 @@ class ProbeActivityWorkerTests(unittest.TestCase):
                 worker_factory=self._factory(),
             )
 
+    def test_both_activity_transports_reject_boolean_wait_options(self):
+        for field in ("timeout", "interval"):
+            for wait in (lhs.probe_activity_worker, box.workspace_service.wait_history):
+                with self.subTest(field=field, transport=wait.__name__):
+                    with self.assertRaisesRegex(box.BoxError, "invalid-wait-options"):
+                        wait(box, self.data, self.srv.endpoint, **{field: True})
+
+    def test_malformed_active_response_skips_jobs_query(self):
+        self.srv.active = {"invalid-session-id": {"type": "running"}}
+        with lhs.LiveExportWorker(
+            self.srv.endpoint, self.project_dir, local=True
+        ) as worker:
+            reply = worker.activity(timeout=2)
+        self.assertIn("active", reply)
+        self.assertNotIn("jobs", reply)
+
+    def test_malformed_worker_json_is_a_compatibility_refusal(self):
+        worker = lhs.LiveExportWorker(self.srv.endpoint, self.project_dir, local=True)
+        with (
+            patch.object(worker, "start"),
+            patch.object(
+                worker, "run", return_value=subprocess.CompletedProcess([], 0, "{", "")
+            ),
+            self.assertRaises(box.BoxError) as raised,
+        ):
+            lhs.probe_activity_worker(
+                box, self.data, self.srv.endpoint, worker_factory=lambda: worker
+            )
+        self.assertEqual(
+            raised.exception.history_compatibility_category, "invalid-active-response"
+        )
+        self.assertFalse(raised.exception.history_retryable)
+
 
 class LauncherWiringTests(unittest.TestCase):
     def setUp(self):

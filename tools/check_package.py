@@ -60,6 +60,7 @@ _HISTORY_RUNTIME = (
     "host_archive_service.py",
     "live_history_sync.py",
     "live_history_worker.py",
+    "history_activity_wait.py",
     "history_write_intent.py",
 )
 

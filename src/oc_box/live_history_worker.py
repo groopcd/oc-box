@@ -2055,33 +2055,97 @@ def _activity_probe(client, deadline):
     try:
         active = client.get("/api/session/active", deadline, activity=True)
     except (TimeoutError, socket.timeout):
-        return None, {"phase": "foreground", "kind": "timeout", "elapsed_s": max(0.0, time.monotonic() - t0)}
+        return None, {
+            "phase": "foreground",
+            "kind": "timeout",
+            "elapsed_s": max(0.0, time.monotonic() - t0),
+        }
     except FixedError as exc:
         kind = "timeout" if str(exc) == NOT_READY else "transport"
-        return None, {"phase": "foreground", "kind": kind, "elapsed_s": max(0.0, time.monotonic() - t0)}
+        return None, {
+            "phase": "foreground",
+            "kind": kind,
+            "elapsed_s": max(0.0, time.monotonic() - t0),
+        }
     except _HTTPStatus:
-        return None, {"phase": "foreground", "kind": "http", "elapsed_s": max(0.0, time.monotonic() - t0)}
-    except ValueError:
-        return None, {"phase": "foreground", "kind": "json", "elapsed_s": max(0.0, time.monotonic() - t0)}
+        return None, {
+            "phase": "foreground",
+            "kind": "http",
+            "elapsed_s": max(0.0, time.monotonic() - t0),
+        }
+    except (ValueError, RecursionError):
+        return None, {
+            "phase": "foreground",
+            "kind": "json",
+            "elapsed_s": max(0.0, time.monotonic() - t0),
+        }
     except Exception:
-        return None, {"phase": "foreground", "kind": "transport", "elapsed_s": max(0.0, time.monotonic() - t0)}
+        return None, {
+            "phase": "foreground",
+            "kind": "transport",
+            "elapsed_s": max(0.0, time.monotonic() - t0),
+        }
     fg_s = max(0.0, time.monotonic() - t0)
+    active_data = active.get("data") if isinstance(active, dict) else None
+    if not isinstance(active_data, dict) or any(
+        not isinstance(ident, str)
+        or re.fullmatch(r"ses[A-Za-z0-9_-]+", ident) is None
+        or not isinstance(state, dict)
+        or state.get("type") != "running"
+        for ident, state in active_data.items()
+    ):
+        return {"active": active, "foreground_s": fg_s}, None
     t1 = time.monotonic()
     try:
         jobs = client.get("/api/experimental/job", deadline, activity=True)
     except (TimeoutError, socket.timeout):
-        return None, {"phase": "background", "kind": "timeout", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+        return None, {
+            "phase": "background",
+            "kind": "timeout",
+            "elapsed_s": max(0.0, time.monotonic() - t1),
+            "foreground_s": fg_s,
+            "active": active,
+        }
     except FixedError as exc:
         kind = "timeout" if str(exc) == NOT_READY else "transport"
-        return None, {"phase": "background", "kind": kind, "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+        return None, {
+            "phase": "background",
+            "kind": kind,
+            "elapsed_s": max(0.0, time.monotonic() - t1),
+            "foreground_s": fg_s,
+            "active": active,
+        }
     except _HTTPStatus:
-        return None, {"phase": "background", "kind": "http", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
-    except ValueError:
-        return None, {"phase": "background", "kind": "json", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+        return None, {
+            "phase": "background",
+            "kind": "http",
+            "elapsed_s": max(0.0, time.monotonic() - t1),
+            "foreground_s": fg_s,
+            "active": active,
+        }
+    except (ValueError, RecursionError):
+        return None, {
+            "phase": "background",
+            "kind": "json",
+            "elapsed_s": max(0.0, time.monotonic() - t1),
+            "foreground_s": fg_s,
+            "active": active,
+        }
     except Exception:
-        return None, {"phase": "background", "kind": "transport", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+        return None, {
+            "phase": "background",
+            "kind": "transport",
+            "elapsed_s": max(0.0, time.monotonic() - t1),
+            "foreground_s": fg_s,
+            "active": active,
+        }
     bg_s = max(0.0, time.monotonic() - t1)
-    return {"active": active, "jobs": jobs, "foreground_s": fg_s, "background_s": bg_s}, None
+    return {
+        "active": active,
+        "jobs": jobs,
+        "foreground_s": fg_s,
+        "background_s": bg_s,
+    }, None
 
 
 def _on_fs(fd, magic):

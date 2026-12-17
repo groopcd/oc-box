@@ -82,6 +82,7 @@ CORE_RUNTIME_FILES = (
     "host_archive_service.py",
     "live_history_sync.py",
     "live_history_worker.py",
+    "history_activity_wait.py",
     "history_reader.py",
     "history_recovery.py",
     "history_write_intent.py",

@@ -35,9 +35,9 @@ from urllib.parse import quote, urlparse
 
 if __package__:
     from . import (
+        history_activity_wait,
         history_reader,
         host_archive_service,
-        lifecycle_output,
         opencode_compat,
         opencode_v2_io,
         runtime_safeguard,
@@ -45,9 +45,9 @@ if __package__:
         workspace_service,
     )
 else:
+    import history_activity_wait
     import history_reader
     import host_archive_service
-    import lifecycle_output
     import opencode_compat
     import opencode_v2_io
     import runtime_safeguard
@@ -1054,11 +1054,12 @@ class LiveExportWorker:
         try:
             data = json.loads(result.stdout)
         except (ValueError, RecursionError):
-            self._failed = True
-            raise LiveWorkerError("protocol") from None
+            data = None
         if not isinstance(data, dict):
             self._failed = True
-            raise LiveWorkerError("protocol")
+            error = LiveWorkerError("protocol")
+            error.history_compatibility_category = "invalid-active-response"
+            raise error from None
         return data
 
     def db_session_hashes(
@@ -3173,207 +3174,15 @@ def probe_activity_worker(
     compatibility-category contract of ``workspace_service.wait_history``
     without cold native CLI boots.
     """
-    phase = "foreground-query"
-    observation = "unavailable"
-    kind_observation = "unavailable"
-    last_counts = {}
-    profile = history_reader.snapshot_profile(data.get("opencode_version"))
-    kinds = history_reader.SNAPSHOT_JOB_KINDS.get(profile, frozenset(("shell",)))
-    recognized_kinds = ("shell", "subagent", "image")
-    if profile in history_reader.SNAPSHOT_24_PLUS:
-        recognized_kinds += ("video", "codemode")
-    insufficient = (
-        "insufficient-job-observations"
-        if "subagent" in kinds
-        else "insufficient-shell-observations"
+    waiter = history_activity_wait.ActivityWaiter(
+        box,
+        data.get("opencode_version"),
+        timeout=timeout,
+        interval=interval,
+        after_exit_cancel=after_exit_cancel,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
     )
-    job_pairs = 0
-    foreground_pairs = 0
-    foreground_observed = False
-    compatibility_reason = None
-    recovery_reason = insufficient
-    complete_pairs = 0
-    last_complete = None
-    last_query = "unavailable"
-    last_query_budget = None
-    last_query_outcome = "unavailable"
-    queries = {
-        name: {"count": 0, "total": 0.0, "max": 0.0}
-        for name in ("foreground-query", "background-query")
-    }
-
-    def timing_diagnostic():
-        def count(value):
-            return str(value) if value < 10000 else "9999+"
-
-        def duration(value):
-            if value is None:
-                return "unavailable"
-            return f"{max(0, value):.3f}s" if value < 10000 else "9999+s"
-
-        summary = "; ".join(
-            f"{name}-queries={count(query['count'])}, "
-            f"total={duration(query['total'])}, max={duration(query['max'])}"
-            for name in ("foreground", "background")
-            for query in (queries[name + "-query"],)
-        )
-        age = None if last_complete is None else time.monotonic() - last_complete
-        metrics = {
-            "complete_pairs": min(complete_pairs, 9999),
-            **last_counts,
-        }
-        for name in ("foreground", "background"):
-            query = queries[name + "-query"]
-            metrics[name + "_queries"] = min(query["count"], 9999)
-            for aggregate in ("total", "max"):
-                metrics[name + "_" + aggregate + "_ms"] = int(
-                    max(0, min(query[aggregate], 9999)) * 1000
-                )
-        for name, value in (
-            ("remaining_ms", last_query_budget),
-            ("last_complete_age_ms", age),
-        ):
-            if value is not None:
-                metrics[name] = int(max(0, min(value, 9999)) * 1000)
-        lifecycle_output.record(
-            "history.wait",
-            level="debug",
-            stage=phase,
-            reason="timeout",
-            outcome="failure",
-            metrics=metrics,
-        )
-        return (
-            f"History wait timing: complete-pairs={count(complete_pairs)}; {summary}; "
-            f"last-query={last_query}, remaining-at-start={duration(last_query_budget)}, "
-            f"outcome={last_query_outcome}; last-complete-age={duration(age)}."
-        )
-
-    def record_query(query_name, elapsed, outcome):
-        nonlocal last_query, last_query_outcome
-        elapsed = max(0.0, float(elapsed))
-        last_query = query_name
-        query = queries[query_name]
-        query["count"] += 1
-        query["total"] += elapsed
-        query["max"] = max(query["max"], elapsed)
-        last_query_outcome = outcome
-
-    def fail(category):
-        if category == "activity-timeout":
-            diagnostic = (
-                f"History wait timeout: phase={phase}; "
-                f"last complete job kinds: {kind_observation}; "
-                f"last complete observation: {observation}."
-            )
-            timing = timing_diagnostic()
-            lifecycle_output.fixed_detail("debug", diagnostic)
-            lifecycle_output.fixed_detail("debug", timing)
-            error = box.HistoryWaitTimeout(
-                diagnostic,
-                recovery_eligible=job_pairs >= 2 or foreground_pairs >= 2,
-                recovery_reason=recovery_reason,
-                timing_diagnostic=timing,
-                interrupted_foreground=foreground_observed,
-            )
-            if compatibility_reason is not None:
-                error.history_compatibility_category = compatibility_reason
-            raise error from None
-        error = box.BoxError(f"OpenCode 2.x history wait failed ({category}).")
-        error.interrupted_foreground = foreground_observed
-        error.history_retryable = (
-            category == "activity-api-failed" and compatibility_reason is None
-        )
-        if category in ("invalid-active-response", "invalid-jobs-response"):
-            error.history_compatibility_category = category
-        elif compatibility_reason is not None:
-            error.history_compatibility_category = compatibility_reason
-        lifecycle_output.record(
-            "history.wait",
-            level="debug",
-            stage=phase,
-            reason=(
-                "schema"
-                if getattr(error, "history_compatibility_category", None) is not None
-                else "transport"
-                if category == "activity-api-failed"
-                else "refused"
-            ),
-            outcome="failure",
-        )
-        raise error from None
-
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout < 0
-        or isinstance(interval, bool)
-        or not isinstance(interval, (int, float))
-        or not math.isfinite(interval)
-        or interval <= 0
-    ):
-        fail("invalid-wait-options")
-
-    deadline = time.monotonic() + timeout
-
-    def remaining():
-        budget = deadline - time.monotonic()
-        if budget <= 0:
-            fail("activity-timeout")
-        return budget
-
-    def active_items(response):
-        value = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(value, dict) or any(
-            not box.valid_session_id(ident)
-            or not isinstance(state, dict)
-            or state.get("type") != "running"
-            for ident, state in value.items()
-        ):
-            return None
-        return value
-
-    def job_items(response):
-        value = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(value, list) or any(
-            not isinstance(job, dict)
-            or not isinstance(job.get("id"), str)
-            or not job["id"]
-            or not box.valid_session_id(job.get("sessionID"))
-            or job.get("kind") not in recognized_kinds
-            or job.get("status") not in ("running", "completed", "error", "cancelled")
-            for job in value
-        ):
-            return None
-        return value
-
-    def validate_active(response):
-        nonlocal foreground_observed, foreground_pairs, job_pairs, recovery_reason
-        value = active_items(response)
-        if value is not None:
-            foreground_observed = bool(value)
-        if value is None or not value:
-            foreground_pairs = 0
-        if value is None or bool(value):
-            job_pairs = 0
-            recovery_reason = (
-                "invalid-active-response" if value is None else "foreground-active"
-            )
-        return value
-
-    def validate_jobs(response):
-        nonlocal foreground_pairs, job_pairs, recovery_reason
-        value = job_items(response)
-        if value is None or any(job["kind"] not in kinds for job in value):
-            foreground_pairs = 0
-        if value is None or not value or any(job["kind"] not in kinds for job in value):
-            job_pairs = 0
-            if value is None:
-                recovery_reason = "invalid-jobs-response"
-            else:
-                recovery_reason = "jobs-empty" if not value else "non-shell-jobs"
-        return value
 
     worker = None
     if callable(worker_factory):
@@ -3394,10 +3203,7 @@ def probe_activity_worker(
 
     caught = None
     try:
-        budget = remaining()
-        phase = "foreground-query"
-        last_query, last_query_budget = phase, budget
-        started_start = time.monotonic()
+        _, started_start = waiter.begin_query("foreground-query")
         try:
             worker.start()
         except (
@@ -3408,27 +3214,14 @@ def probe_activity_worker(
             subprocess.SubprocessError,
         ) as err:
             timed_out = getattr(err, "category", None) == "timeout"
-            record_query(
+            waiter.fail_query(
                 "foreground-query",
                 time.monotonic() - started_start,
-                "subprocess-timeout" if timed_out else "failed",
+                timed_out=timed_out,
             )
-            if not timed_out:
-                job_pairs = 0
-                foreground_pairs = 0
-                recovery_reason = "activity-api-failed"
-            remaining()
-            fail("activity-api-failed")
 
-        quiet = 0
-        last_static_sig = None
-        static_pairs = 0
-        static_since = None
         while True:
-            budget = remaining()
-            phase = "foreground-query"
-            last_query, last_query_budget = phase, budget
-            started = time.monotonic()
+            budget, started = waiter.begin_query("foreground-query")
             try:
                 reply = worker.activity(timeout=min(60.0, budget))
             except (
@@ -3439,140 +3232,87 @@ def probe_activity_worker(
                 subprocess.SubprocessError,
             ) as err:
                 timed_out = getattr(err, "category", None) == "timeout"
-                record_query(
+                compat = (
+                    "invalid-active-response"
+                    if isinstance(err, (ValueError, RecursionError))
+                    else getattr(err, "history_compatibility_category", None)
+                )
+                waiter.fail_query(
                     "foreground-query",
                     time.monotonic() - started,
-                    "subprocess-timeout" if timed_out else "failed",
+                    timed_out=timed_out,
+                    compatibility_reason=compat,
                 )
-                if not timed_out:
-                    job_pairs = 0
-                    foreground_pairs = 0
-                    recovery_reason = "activity-api-failed"
-                remaining()
-                fail("activity-api-failed")
+
+            if not isinstance(reply, dict):
+                waiter.fail_query(
+                    "foreground-query",
+                    time.monotonic() - started,
+                    timed_out=False,
+                )
 
             if "activity_error" in reply:
                 err_info = reply["activity_error"]
+                if not isinstance(err_info, dict):
+                    waiter.fail_query(
+                        "foreground-query",
+                        time.monotonic() - started,
+                        timed_out=False,
+                    )
                 err_phase = err_info.get("phase")
                 err_kind = err_info.get("kind")
                 timed_out = err_kind == "timeout"
                 if err_phase == "background":
-                    record_query(
-                        "foreground-query",
-                        err_info.get("foreground_s", 0.0),
-                        "returned",
+                    fg_s = history_activity_wait.non_negative_duration(
+                        err_info.get("foreground_s", 0.0)
                     )
-                    active = validate_active(err_info.get("active"))
+                    waiter.record_query("foreground-query", fg_s, "returned")
+                    active = waiter.validate_active(err_info.get("active"))
                     if active is None:
-                        remaining()
-                        fail("invalid-active-response")
-                    phase = "background-query"
-                    last_query_budget = max(0.0, deadline - time.monotonic())
-                    record_query(
+                        waiter.remaining()
+                        waiter.fail("invalid-active-response")
+                    waiter.begin_query(
+                        "background-query", budget=max(0.0, budget - fg_s)
+                    )
+                    waiter.fail_query(
                         "background-query",
                         err_info.get("elapsed_s", 0.0),
-                        "subprocess-timeout" if timed_out else "failed",
+                        timed_out=timed_out,
+                        compatibility_reason=(
+                            "invalid-jobs-response" if err_kind == "json" else None
+                        ),
                     )
-                    if err_kind == "json":
-                        compatibility_reason = "invalid-jobs-response"
                 else:
-                    record_query(
+                    waiter.fail_query(
                         "foreground-query",
                         err_info.get("elapsed_s", 0.0),
-                        "subprocess-timeout" if timed_out else "failed",
+                        timed_out=timed_out,
+                        compatibility_reason=(
+                            "invalid-active-response" if err_kind == "json" else None
+                        ),
                     )
-                    if err_kind == "json":
-                        compatibility_reason = "invalid-active-response"
-                if not timed_out:
-                    job_pairs = 0
-                    foreground_pairs = 0
-                    recovery_reason = "activity-api-failed"
-                remaining()
-                fail("activity-api-failed")
 
-            record_query("foreground-query", reply.get("foreground_s", 0.0), "returned")
-            active = validate_active(reply.get("active"))
+            fg_s = history_activity_wait.non_negative_duration(
+                reply.get("foreground_s", 0.0)
+            )
+            waiter.record_query("foreground-query", fg_s, "returned")
+            active = waiter.validate_active(reply.get("active"))
             if active is None:
-                remaining()
-                fail("invalid-active-response")
+                waiter.remaining()
+                waiter.fail("invalid-active-response")
 
-            phase = "background-query"
-            last_query_budget = max(0.0, deadline - time.monotonic())
-            record_query("background-query", reply.get("background_s", 0.0), "returned")
-            jobs = validate_jobs(reply.get("jobs"))
-            remaining()
+            waiter.begin_query("background-query", budget=max(0.0, budget - fg_s))
+            waiter.record_query(
+                "background-query", reply.get("background_s", 0.0), "returned"
+            )
+            jobs = waiter.validate_jobs(reply.get("jobs"))
+            waiter.remaining()
             if jobs is None:
-                fail("invalid-jobs-response")
+                waiter.fail("invalid-jobs-response")
 
-            counts = {"foreground": len(active)}
-            for status in ("running", "completed", "error", "cancelled"):
-                counts["jobs-" + status] = sum(job["status"] == status for job in jobs)
-            observation = ", ".join(
-                f"{name}={value if value < 10000 else '9999+'}"
-                for name, value in counts.items()
-            )
-            kind_counts = {
-                kind: sum(job["kind"] == kind for job in jobs)
-                for kind in recognized_kinds
-            }
-            kind_observation = ", ".join(
-                f"{kind}={count if count < 10000 else '9999+'}"
-                for kind, count in kind_counts.items()
-            )
-            last_counts = {
-                name.replace("-", "_"): min(count, 9999)
-                for name, count in (counts | kind_counts).items()
-            }
-            complete_pairs += 1
-            last_complete = time.monotonic()
-            job_pairs = (
-                job_pairs + 1
-                if not active and jobs and all(job["kind"] in kinds for job in jobs)
-                else 0
-            )
-            foreground_pairs = (
-                foreground_pairs + 1
-                if profile in history_reader.SUBAGENT_SNAPSHOT_PROFILES
-                and active
-                and all(job["kind"] in kinds for job in jobs)
-                else 0
-            )
-            if job_pairs:
-                recovery_reason = insufficient
-            quiet = quiet + 1 if not active and not jobs else 0
-            if quiet == 2:
+            if waiter.record_pair(active, jobs):
                 return
-            if after_exit_cancel and (active or jobs):
-                sig = (
-                    frozenset(active.keys()),
-                    frozenset((job["id"], job["kind"], job["status"]) for job in jobs),
-                )
-                if sig == last_static_sig:
-                    static_pairs += 1
-                else:
-                    last_static_sig = sig
-                    static_pairs = 1
-                    static_since = last_complete
-                static_elapsed = last_complete - static_since
-                if (
-                    not active
-                    and job_pairs >= 10
-                    and static_pairs >= 10
-                    and static_elapsed >= 2.0
-                ) or (
-                    active
-                    and foreground_pairs >= 15
-                    and static_pairs >= 15
-                    and static_elapsed >= 3.0
-                ):
-                    phase = "poll-delay"
-                    fail("activity-timeout")
-            elif after_exit_cancel:
-                last_static_sig = None
-                static_pairs = 0
-                static_since = None
-            phase = "poll-delay"
-            time.sleep(min(interval, remaining()))
+            waiter.sleep_poll_delay()
     except BaseException as exc:
         caught = exc
         raise
