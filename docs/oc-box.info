@@ -1270,19 +1270,18 @@ JavaScript or storage.
 In default interactive mode, Studio automatically activates all
 workspace views and panels after cryptographic enrollment completes:
 
-- **Chat** and **Original OpenCode** views for the active session (with
-full agent/model composer switching in default mode; ‘--session ID’
-overrides automatic selection of the running owner's active or most
-recent root session).  - **Status**, **Sessions** (paginated workspace
-catalog, favorites, archive, unarchive, tree inspection, session-tree
-delete with host-TTY confirmation, and ‘.ocsession’ backup), **Logs**
-(private activity and preparation rings), and **Storage** (with explicit
-measurement).  - **Terminals** (persistent native session shell PTY with
-resize, pop-out, docking, detach, and reconnect).  - **Settings**
-(host-reviewed saves of the five future-client workspace preference
-booleans in ‘ui-preferences.json’).  - **Backup/Restore** (live
-read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
-backup/restore, and new-directory workspace restore).
+- **Chat** for the active session, with full agent/model composer
+switching.  ‘--session ID’ overrides automatic selection of the running
+owner's active or most recent root session.  - **Status**, **Sessions**
+(paginated workspace catalog, favorites, archive, unarchive, tree
+inspection, session-tree delete with host-TTY confirmation, and
+‘.ocsession’ backup), **Logs** (private activity and preparation rings),
+and **Storage** (with explicit measurement).  - **Terminals**
+(persistent native session shell PTY with resize, pop-out, docking,
+detach, and reconnect).  - **Settings** (host-reviewed saves of the five
+future-client workspace preference booleans in ‘ui-preferences.json’).
+- **Backup/Restore** (live read-only ‘.ocbox’/‘.ocsession’ inspection,
+live ‘.ocsession’ backup/restore, and new-directory workspace restore).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (‘full’/‘portable’) and **Workspace purge** never stop or mutate an
@@ -1297,11 +1296,12 @@ cross browser DOM or HTTP/WebSocket payloads.
 
 Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
-without composer setters, terminals, or manager writes.  ‘--no-open’
-prints the one-use Studio link without launching a host browser, and
-‘--port N’ selects the manager loopback port (‘0’ by default).  Press
-‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to disconnect Studio
-cleanly.
+without composer setters, terminals, or manager writes.  These modes
+offer **Chat** and **Original OpenCode** views for the selected session.
+‘--no-open’ prints the one-use Studio link without launching a host
+browser, and ‘--port N’ selects the manager loopback port (‘0’ by
+default).  Press ‘Ctrl-C’ (or ‘Enter’ on an interactive terminal) to
+disconnect Studio cleanly.
 
 **Accessing Studio over SSH**
 
@@ -6775,20 +6775,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200183
-Node: Lifecycle and persistence297105
-Node: Distribution images299524
-Node: Sessions and recovery305180
-Node: Devices and host permissions311866
-Node: Resource reports314223
-Node: Configuration and environment316563
-Node: Files327944
-Node: Exit status338854
-Node: Examples340262
-Node: Troubleshooting342430
-Node: Installation and manuals355097
-Node: Authors and license365681
-Node: See also366288
+Node: Options200219
+Node: Lifecycle and persistence297141
+Node: Distribution images299560
+Node: Sessions and recovery305216
+Node: Devices and host permissions311902
+Node: Resource reports314259
+Node: Configuration and environment316599
+Node: Files327980
+Node: Exit status338890
+Node: Examples340298
+Node: Troubleshooting342466
+Node: Installation and manuals355133
+Node: Authors and license365717
+Node: See also366324
 
 End Tag Table
 

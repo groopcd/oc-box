@@ -197,6 +197,7 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   const status = doc.createElement("div");
   const tabs = doc.createElement("nav");
   const chatChoice = doc.createElement("div");
+  chatChoice.dataset.rune = "true";
   const viewStatus = doc.createElement("p");
   const chat = doc.createElement("button");
   const stock = doc.createElement("button");
@@ -256,6 +257,10 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   });
 
   try {
+    assert.equal(chat.hidden, true);
+    assert.equal(stock.hidden, true);
+    assert.equal(viewStatus.hidden, true);
+
     // Poll 1: baseline load — no false blink or unread!
     await shell.refreshRail({ wait: false });
     const railItems1 = mainEl.findAll(n => n.localName === "button" && n.classList.contains("studio-rail-item"));

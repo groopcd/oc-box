@@ -1119,10 +1119,9 @@ host process to browser JavaScript or storage.
 In default interactive mode, Studio automatically activates all workspace views
 and panels after cryptographic enrollment completes:
 
-- **Chat** and **Original OpenCode** views for the active session (with full
-  agent/model composer switching in default mode; `--session ID` overrides
-  automatic selection of the running owner's active or most recent root
-  session).
+- **Chat** for the active session, with full agent/model composer switching.
+  `--session ID` overrides automatic selection of the running owner's active
+  or most recent root session.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, session-tree delete with host-TTY confirmation,
   and `.ocsession` backup), **Logs** (private activity and preparation rings),
@@ -1146,8 +1145,9 @@ and never cross browser DOM or HTTP/WebSocket payloads.
 
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
-setters, terminals, or manager writes. `--no-open` prints the one-use Studio
-link without launching a host browser, and `--port N` selects the manager
+setters, terminals, or manager writes. These modes offer **Chat** and
+**Original OpenCode** views for the selected session. `--no-open` prints the
+one-use Studio link without launching a host browser, and `--port N` selects the manager
 loopback port (`0` by default). Press `Ctrl-C` (or `Enter` on an interactive
 terminal) to disconnect Studio cleanly.
 

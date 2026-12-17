@@ -432,10 +432,20 @@ def run_browser_smoke(
                 )
 
                 # 2. Verify Markdown, XSS safety, unclipped >9 KiB, hidden Refresh, left-rail cleanup
+                for selector in (
+                    "#studio-open-chat",
+                    "#studio-open-stock",
+                    "#studio-view-status",
+                ):
+                    assert not page.locator(selector).is_visible(), selector
+                assert page.locator("#studio-frame iframe").count() == 0
                 if expects_rune:
-                    # Check real Rune data delivery as well as a visible canvas.
-                    # An iframe load alone can succeed before native auth fails.
+                    # Preserve the Rune transport check on a fixture-only reveal
+                    # after verifying that the live Studio switcher stays hidden.
                     original = page.locator("#studio-open-stock")
+                    chat = page.locator("#studio-open-chat")
+                    original.evaluate("button => { button.hidden = false; }")
+                    chat.evaluate("button => { button.hidden = false; }")
                     choice = page.locator("#studio-chat-choice")
                     assert choice.get_attribute("data-rune") == "true"
                     session = choice.get_attribute("data-session")
@@ -473,7 +483,9 @@ def run_browser_smoke(
                     frame.locator("canvas").first.wait_for(
                         state="visible", timeout=25_000
                     )
-                    page.locator("#studio-open-chat").click()
+                    chat.click()
+                    original.evaluate("button => { button.hidden = true; }")
+                    chat.evaluate("button => { button.hidden = true; }")
 
                 md_check = page.evaluate(
                     """() => {
