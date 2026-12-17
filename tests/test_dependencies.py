@@ -36,7 +36,13 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual(deps.install_commands(distro, keys), [command])
                 for feature, (_, required) in deps.FEATURES.items():
                     for key in required:
-                        if key not in ("linux", "memfd", "opencode", "cryptography"):
+                        if key not in (
+                            "linux",
+                            "memfd",
+                            "opencode",
+                            "cryptography",
+                            "studio",
+                        ):
                             self.assertTrue(
                                 deps.package_names(distro, [key]), (feature, key)
                             )

@@ -432,7 +432,7 @@ class OwnerProtocolTests(unittest.TestCase):
             self.lease(owner) as lease,
             patch.object(web_pake_profile, "LocalPakeProfile", return_value=backend),
             patch.object(
-                web_native_pair, "_read_bridge", return_value=native_cookie
+                web_native_pair, "_read_bridge", return_value=("cookie", native_cookie)
             ) as mint,
         ):
             services = web_named_services.prepare_services(

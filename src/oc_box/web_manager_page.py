@@ -27,6 +27,7 @@ STUDIO_STYLE_PATH = b"/oc-box/studio/web_manager_studio.css"
 CHAT_TRANSCRIPT_STYLE_PATH = b"/oc-box/studio/web_studio_transcript.css"
 CHAT_COMPOSER_STYLE_PATH = b"/oc-box/studio/web_studio_composer.css"
 LIVE_PANELS_PATH = b"/oc-box/studio/web_manager_live_panels.mjs"
+SLASH_PATH = b"/oc-box/studio/web_manager_slash.mjs"
 TERMINAL_ASSETS = (
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_window.mjs",
@@ -105,6 +106,7 @@ class _Page:
     chat_transcript_style: bytes | None = None
     chat_composer_style: bytes | None = None
     live_panels: bytes | None = None
+    slash_panel: bytes | None = None
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -194,9 +196,14 @@ def load(
         result_attribute = b' data-archive-result="' + result + b'"'
     if terminal:
         connections.append(ws_scheme + b"://" + manager.split(b"://", 1)[1])
-    manager_csp = _CSP.replace(
-        b"script-src 'self';", b"script-src 'self'; style-src 'self';"
-    ).replace(b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";")
+    live_img_csp = (
+        b"script-src 'self'; style-src 'self'; img-src 'self' blob:;"
+        if (auto_panels and not read_only_chat and not send_only_chat)
+        else b"script-src 'self'; style-src 'self';"
+    )
+    manager_csp = _CSP.replace(b"script-src 'self';", live_img_csp).replace(
+        b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";"
+    )
     mount = b"/"
     if selected is not None:
         if type(selected) is not SelectedSession or not valid_session(selected.session):
@@ -238,16 +245,23 @@ def load(
         if send_only_chat
         else b""
     )
+    view_switcher = (
+        b""
+        if auto_panels
+        else b'<button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
+        b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
+        + turn_check
+        + b'<p id="studio-view-status" role="status"></p>'
+    )
     chat_html = (
         b'<div id="studio-chat-choice" data-session="'
         + selected.session.encode("ascii")
         + b'"'
         + (b' data-read-only="true"' if read_only_chat else b"")
         + (b' data-send-only="true"' if send_only_chat else b"")
-        + b' hidden><button type="button" id="studio-open-chat" aria-pressed="true">Chat</button> '
-        b'<button type="button" id="studio-open-stock" aria-pressed="false">Original OpenCode</button>'
-        + turn_check
-        + b'<p id="studio-view-status" role="status"></p></div>'
+        + b" hidden>"
+        + view_switcher
+        + b"</div>"
         b'<section id="studio-chat" aria-label="Chat" hidden>'
         b'<button type="button" id="studio-refresh-chat">Refresh transcript</button>'
         b'<p id="studio-chat-status" role="status"></p>'
@@ -348,7 +362,10 @@ def load(
         style("web_manager_studio.css", limit=_READ_PANELS_LIMIT),
         style("web_studio_transcript.css"),
         style("web_studio_composer.css"),
-        script("web_manager_live_panels.mjs", limit=160 * 1024)
+        script("web_manager_live_panels.mjs", limit=192 * 1024)
         if auto_panels
+        else None,
+        script("web_manager_slash.mjs", limit=_READ_PANELS_LIMIT)
+        if auto_panels and chat and not read_only_chat and not send_only_chat
         else None,
     )

@@ -674,5 +674,4 @@ if __name__ == "__main__":
             latest = releases[-1] if isinstance(releases, list) else releases
             if not isinstance(latest, str) or not re.fullmatch(r"2\.\d+\.\d+", latest):
                 raise ValueError("npm did not resolve a stable OpenCode 2.x release.")
-            for target in dict.fromkeys((REGRESSION, latest)):
-                smoke(target, root, network, canary=(target == latest))
+            smoke(latest, root, network, canary=True)

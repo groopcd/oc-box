@@ -87,32 +87,40 @@ oc-box --version
 oc-box doctor
 ```
 
-Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web`, `vault`,
-and `tui` by default** on both GitHub (`install.sh` / `install.py`) and PyPI
-(`pipx install oc-box` / `uv tool install oc-box`). Pass `--no-vault` or
-`--no-tui` to `install.sh` / `install.py` if you prefer a minimal CLI install
-without them (`--with-vault` and `--with-tui` remain accepted for backwards
-compatibility). Dependencies stay private to the installation and load lazily on
-demand. Installing does not initialize or unlock a vault, change credential
-policy, launch the dashboard, or start a workspace. The command downloads and
-runs the public installer; review it first if preferred.
+Stable `2.0` (`master`) and development `2.1` (`devel`) install **`web` (Studio),
+`vault`, and `tui` by default** on both GitHub (`install.sh` / `install.py`) and
+PyPI (`pipx install oc-box` / `uv tool install oc-box`). Pass `--no-vault`,
+`--no-tui`, or `--no-studio` to `install.sh` / `install.py` if you prefer a
+minimal CLI install without them (`--with-vault`, `--with-tui`, and
+`--with-studio` remain accepted for explicit selection). Dependencies stay
+private to the installation and load lazily on demand. Installing does not
+initialize or unlock a vault, change credential policy, launch the dashboard, or
+start a workspace. The command downloads and runs the public installer; review
+it first if preferred.
 
-**Already installed?** Upgrade through your existing installation owner
-(upgrading to `2.0`+ installs `web`, `vault`, and `tui` by default):
+**Already installed?** Upgrade in place through your existing installation owner
+(upgrading to `2.0`+ installs `web`, `vault`, and `tui` by default, while GitHub
+installs preserve explicit opt-outs and can add or remove optional features in
+place):
 
 ```sh
-oc-box upgrade                # Update on the saved channel (stable by default)
-oc-box upgrade --devel        # Switch to the 2.1.x development channel
-oc-box upgrade --vault --tui  # Backwards-compatible explicit extras request
+oc-box upgrade                     # Update on the saved channel (stable by default)
+oc-box upgrade --devel             # Switch to the 2.1.x development channel
+oc-box upgrade --without-studio    # Remove Studio web files on a GitHub install
+oc-box upgrade --prune             # Reclaim disk space from unused old local releases
+oc-box upgrade --studio            # Reinstall Studio web files on a GitHub install
+oc-box upgrade --vault --tui       # Explicit optional feature requests
 ```
 
 These upgrade flags require a launcher release that supports them and a
-published target supporting the requested extras. On an older channel-aware
-launcher, upgrade normally first, then request extras. A source merge does not
-make that release available. Requests are additive: omitted extras are not
-removed, the same release can gain extras, and repeating a satisfied request is
-a no-op. The command uses the verified existing installation owner; it does not
-create a second copy.
+published target supporting the requested options. On an older channel-aware
+launcher, upgrade normally first, then request feature changes. A source merge
+does not make that release available. Omitted feature flags keep previously
+selected choices, the same release can add or remove optional features (on
+GitHub installs), and repeating a satisfied request is a no-op. Removing a
+feature never deletes user state (vault files, workspaces, history, or a local
+Studio CA). The command uses the verified existing installation owner; it does
+not create a second copy.
 
 Continue with [credentials and first launch](getting-started.md). Genuinely
 pre-channel launchers have a separate
@@ -122,7 +130,7 @@ pre-channel launchers have a separate
 
 | Method | Install | Ordinary update |
 | --- | --- | --- |
-| **GitHub — recommended for newcomers** | One-line installer above, including vault and TUI | `oc-box upgrade` |
+| **GitHub — recommended for newcomers** | One-line installer above, including Studio (`web`), vault, and TUI | `oc-box upgrade` |
 | pipx: isolated CLI from [PyPI](https://pypi.org/project/oc-box/) | `pipx install oc-box` | `pipx upgrade oc-box` |
 | uv: isolated CLI from PyPI | `uv tool install oc-box` | `uv tool upgrade oc-box` |
 | pip: activated dedicated virtual environment | `python -m pip install oc-box` | `python -m pip install --upgrade oc-box` |
@@ -146,9 +154,11 @@ pipx ensurepath
 oc-box --version
 ```
 
-For V2 environment-variable credentials from the first project launch, install
-`pipx install 'oc-box[vault]'` instead, then initialize the vault before opening
-the project. See [getting started](getting-started.md).
+Starting with `2.0`/`2.1`, `pipx install oc-box` includes `web` (Studio),
+`vault`, and `tui` by default (`pipx install 'oc-box[vault]'` remains accepted
+as a backwards-compatible alias). Initialize the vault before opening your first
+project if you need environment-variable credentials; see
+[getting started](getting-started.md).
 
 ### uv
 
@@ -158,8 +168,10 @@ uv tool update-shell
 oc-box --version
 ```
 
-Use `uv tool install 'oc-box[vault]'` when vault support is wanted. Neither the
-standard pipx nor uv installation automatically installs optional extras.
+`uv tool install oc-box` also includes `web` (Studio), `vault`, and `tui` by
+default (`'oc-box[vault]'` and `'oc-box[tui]'` remain accepted aliases). For a
+minimal CLI installation without Studio, vault, or TUI, use the GitHub installer
+with `--no-studio`, `--no-vault`, or `--no-tui`.
 
 Open a new terminal if the tool manager just added its bin directory to PATH.
 Both methods install published releases from
@@ -182,12 +194,8 @@ for sudo pip or a system/user-site pip installation.
 
 ### Published GitHub release
 
-For vault and the dashboard together, use the
-[recommended first-install command](#recommended-first-install) above.
-The alternative below omits the TUI:
-
-The one-line installer selects stable by default, or reuses the saved GitHub
-channel:
+The one-line installer selects stable by default (or reuses the saved GitHub
+channel) and installs Studio (`web`), `vault`, and `tui` privately by default:
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh
@@ -195,8 +203,8 @@ curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/
 
 This downloads and runs the public installer, trusting the published GitHub
 source. To inspect it first, download `install.sh`, review it, then run
-`sh install.sh`. Add `--with-vault` for optional crypto support; the piped form is
-`sh -s -- --with-vault`.
+`sh install.sh`. Pass `--no-vault`, `--no-tui`, or `--no-studio` to opt out of
+individual features (piped form: `sh -s -- --no-studio --no-tui`).
 
 The bootstrap resolves the published release and verifies its tag/commit against
 the selected channel branch. It fetches full Git history anonymously into a
@@ -218,8 +226,9 @@ oc-box --version
 
 The installer copies the launcher to `~/.local/share/oc-box` and creates
 `~/.local/bin/oc-box`. Add the bin directory to PATH if needed.
-The ordinary CLI needs no third-party Python/npm dependencies or documentation
-build tools; vault/TUI support is an explicit optional installation.
+The ordinary CLI loads only Python's standard library at startup and needs no
+documentation build tools; `vault`, `tui`, and Studio (`web`) are installed by
+default and can be omitted or removed with `--no-*` / `oc-box upgrade --without-*`.
 
 A complete versioned copy is staged under `~/.local/share/oc-box/releases/`,
 then the launcher is switched atomically. Active sessions keep their original
@@ -309,33 +318,43 @@ new flags; exact v1.6.60 needs one plain upgrade first. See
 
 <a id="enable-optional-development-features"></a>
 
-## Enable optional features
+## Enable or remove optional features
 
-On a launcher release supporting the extras flags, add optional dependencies to
-the existing GitHub, verified uv tool or verified pipx installation:
+On a launcher release supporting the feature flags, add optional features to
+the existing GitHub, verified uv tool, or verified pipx installation — or remove
+them on a GitHub installation:
 
 ```sh
-oc-box upgrade --devel --vault --check  # Validate/preview; change nothing
-oc-box upgrade --devel --vault         # Vault dependencies only
-oc-box upgrade --devel --tui           # Dashboard dependencies only
-oc-box upgrade --devel --vault --tui   # Both
+oc-box upgrade --devel --vault --check     # Validate/preview; change nothing
+oc-box upgrade --devel --vault             # Vault dependencies only
+oc-box upgrade --devel --tui               # Dashboard dependencies only
+oc-box upgrade --devel --studio            # Studio web interface files
+oc-box upgrade --devel --without-studio    # Remove Studio web files (GitHub install)
+oc-box upgrade --devel --without-tui       # Remove dashboard dependencies (GitHub install)
+oc-box upgrade --devel --without-vault     # Remove vault dependencies (GitHub install)
+oc-box upgrade --devel --vault --tui --studio
 ```
 
 These work from stable or development installations without switching owners.
-Use `oc-box upgrade --vault` or `oc-box upgrade --tui` to follow the saved channel.
-Starting with `2.0` (`master`) and `2.1` (`devel`), `web`, `vault`, and `tui`
-are installed by default (with `--vault` / `--tui` kept backwards-compatible);
+Use `oc-box upgrade --vault`, `--tui`, `--studio`, or `--without-*` to follow
+the saved channel. Starting with `2.0` (`master`) and `2.1` (`devel`), Studio
+(`web`), `vault`, and `tui` are installed by default when no opt-out is saved;
 earlier `1.8`/`1.9` required opt-in, and older stable `1.6` targets refuse an
-explicit `--tui` request. Selecting a channel alone does not remove saved extras.
-Existing extras remain requested, but only supported extras are installed in each target.
+explicit `--tui` request. Selecting a channel alone does not clear saved feature
+preferences or opt-outs. On Python-package (`pipx`/`uv`/`pip`) installs, `web`,
+`vault`, and `tui` are core wheel dependencies, so `--without-*` refuses with
+guidance to use a GitHub installation if a minimal CLI setup is desired.
 
-No newer release is required to add an extra to the selected release. A repeated
-satisfied request is a no-op; `--check` validates support without installing or
-saving requests. GitHub dependencies remain in immutable private releases;
-verified uv/pipx owners receive package-extra requests through their own manager.
-Plain pip installations with ambiguous extras receive manual guidance rather
-than a guessed update. No flags change credentials, initialize/unlock the vault
-or launch the dashboard.
+No newer release is required to add or remove a feature on the selected GitHub
+release. A repeated satisfied request is a no-op; `--check` validates support
+without installing dependencies or saving requests. GitHub dependencies remain
+in immutable private releases; removing Studio omits Studio server/UI files from
+the newly staged release while keeping `oc-box web --ssl-remove-ca` available to
+clean up any persistent local Studio CA. Verified uv/pipx owners receive
+package-extra requests through their own manager. Plain pip installations with
+ambiguous extras receive manual guidance rather than a guessed update. No flags
+change credentials, delete vault files/workspaces/history, initialize/unlock the
+vault, or launch the dashboard or Studio.
 
 If the installed parser does not recognize these flags, upgrade normally to a
 supporting published release first. Do not install a second copy or assume

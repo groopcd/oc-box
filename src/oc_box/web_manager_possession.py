@@ -703,9 +703,9 @@ class _Possession:
                 entry, path = self._stock_entry, request.stock_path
                 profile = self._selected_session
                 if (
-                    not self._session_ready
-                    or entry is None
+                    entry is None
                     or profile is None
+                    or not self._session_ready
                     or self._session_project is None
                     or (rule := profile.reads.get(path)) is None
                     or self._session_reads_used.get(path, 0) >= rule.uses
@@ -911,8 +911,8 @@ class _Possession:
     def _apply_mount(self, request):
         challenge = self._mount
         if challenge is None or (
-            self._chat_requires_read_grant
-            and request.operation is ingress.Operation.STOCK_MOUNT
+            request.operation is ingress.Operation.STOCK_MOUNT
+            and (not self._stock_mount or self._chat_requires_read_grant)
         ):
             return None
         if (
@@ -997,7 +997,9 @@ class _Possession:
         """Under the possession lock; cookie alone is not mount authority."""
         chat = self._chat
         return (
-            self._live()
+            self._stock_mount
+            and not self._auto_panels_enabled
+            and self._live()
             and not self._original_spent
             and self._stock_entry is None
             and type(chat) is _ChatAdmission
@@ -1044,7 +1046,7 @@ class _Possession:
 
     def _chat_large_admissible(self, ordinal, kind, size):
         if (
-            kind != 11
+            kind not in (11, 13, 14)
             or not ingress._CHAT_HEADER
             < size
             <= ingress._CHAT_HEADER + ingress._CHAT_LIVE_ATTACH_MAX
@@ -1096,19 +1098,22 @@ class _Possession:
             live_panels = attached_full and self._auto_panels_enabled
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
-            live_read_op = kind in (6, 8, 10) and live_panels
+            live_read_op = kind in (6, 8, 10, 12) and live_panels
             live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
             live_send_attach = kind == 11 and live_panels
+            live_command_op = kind in (13, 14) and live_panels
+            live_preview_op = kind == 15 and live_panels
+            live_question_op = kind == 16 and live_panels
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
-                if live_send_attach
+                if (live_send_attach or live_command_op)
                 else ingress._CHAT_TEXT_MAX
             )
             if len(body_view) > max_body:
                 return
             if (
-                (kind in (1, 3, 5, 6, 8, 10) and len(body_view) != 0)
-                or (kind in (2, 4, 7, 9, 11) and len(body_view) == 0)
+                (kind in (1, 3, 5, 6, 8, 10, 12) and len(body_view) != 0)
+                or (kind in (2, 4, 7, 9, 11, 13, 14, 15, 16) and len(body_view) == 0)
                 or (
                     kind not in (1, 2, 3)
                     and not live_switch
@@ -1116,6 +1121,9 @@ class _Possession:
                     and not live_read_op
                     and not live_write_op
                     and not live_send_attach
+                    and not live_command_op
+                    and not live_preview_op
+                    and not live_question_op
                 )
             ):
                 return
@@ -1137,7 +1145,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -1150,7 +1158,19 @@ class _Possession:
             if body_view is not None:
                 body_view.release()
             view.release()
-        is_send = kind in (2, 11)
+        is_send = kind in (2, 11, 16)
+        if kind in (13, 14) and isinstance(text, str):
+            try:
+                parsed_cmd = json.loads(text)
+            except ValueError:
+                return
+            if not isinstance(parsed_cmd, dict):
+                return
+            cmd_action = parsed_cmd.get("action")
+            if (
+                kind == 13 and cmd_action in ("command", "compact", "skill", "shell")
+            ) or (kind == 14 and cmd_action == "create_and_send"):
+                is_send = True
         with self._lock:
             if (
                 not self._live()
@@ -1177,6 +1197,9 @@ class _Possession:
                 or live_read_op
                 or live_write_op
                 or live_send_attach
+                or live_command_op
+                or live_preview_op
+                or live_question_op
             )
             attempt = self._chat_active = _ChatAttempt(
                 grant,
@@ -1188,7 +1211,14 @@ class _Possession:
                     (kind, text)
                     if (
                         not blocked
-                        and (live_read_op or live_write_op or live_send_attach)
+                        and (
+                            live_read_op
+                            or live_write_op
+                            or live_send_attach
+                            or live_command_op
+                            or live_preview_op
+                            or live_question_op
+                        )
                     )
                     else None
                 ),
@@ -1222,7 +1252,17 @@ class _Possession:
                 accounted = True  # No native work attempted.
                 return
             if blocked:
-                value = "refused" if kind == 2 else {"status": "refused"}
+                value = (
+                    "refused"
+                    if kind == 2
+                    else {
+                        "ok": False,
+                        "status": "refused",
+                        "message": "Send blocked after an unconfirmed send.",
+                    }
+                    if kind in (13, 14)
+                    else {"status": "refused"}
+                )
             elif kind == 3:
                 with self._lock:
                     value = {"mounted": self._stock_entry is not None}
@@ -1235,12 +1275,19 @@ class _Possession:
                     if value == "unconfirmed":
                         self._chat_send_blocked = True
                 value = {"status": value}
-            elif kind == 11:
+            elif kind in (11, 16):
+                done = "queued" if kind == 11 else "settled"
                 if type(value) is not dict or value.get("status") not in (
-                    "queued",
+                    done,
                     "refused",
                     "unconfirmed",
                 ):
+                    return
+                if value.get("status") == "unconfirmed":
+                    with self._lock:
+                        self._chat_send_blocked = True
+            elif kind in (13, 14):
+                if type(value) is not dict:
                     return
                 if value.get("status") == "unconfirmed":
                     with self._lock:
@@ -1251,7 +1298,14 @@ class _Possession:
                 "utf-8"
             )
             with self._lock:
-                if exact() and exchange._write_chat(request, reply, deadline):
+                wrote = (
+                    exchange._write_chat(
+                        request, reply, deadline, ingress._CHAT_PREVIEW_REPLY_MAX
+                    )
+                    if kind == 15
+                    else exchange._write_chat(request, reply, deadline)
+                )
+                if exact() and wrote:
                     accounted = True
         finally:
             with self._lock:
@@ -1266,7 +1320,7 @@ class _Possession:
             self._chat_active.text is not None
             or (
                 self._chat_active.live_action is not None
-                and self._chat_active.live_action[0] == 11
+                and self._chat_active.live_action[0] in (11, 13, 14, 16)
             )
         )
 
@@ -1295,6 +1349,7 @@ class _Possession:
         self._phase(
             ingress.Phase.DOCUMENT_PROVED
             if self._stock_mount
+            or self._auto_panels_enabled
             or (self._observe_return is not None and self._match_mount_cookie is None)
             else ingress.Phase.CLOSED
         )
@@ -1905,10 +1960,9 @@ class _Possession:
                 self._clear()
                 return None
             key = self._read_key
-            if self._stock_mount:
-                # Spend both review records without retiring the independently
-                # bounded native entry/API role. Its lifetime and pairing
-                # still end on the same original expiry or owner/role loss.
+            if self._stock_mount or self._auto_panels_enabled:
+                # Spend both review records while the independently bounded
+                # browser role remains tied to the same pairing and owner.
                 self._mount_receipt = self._document = self._read_key = None
                 self._document_deadline = None
             else:
@@ -2079,8 +2133,10 @@ def bind_possession(
             _stock_session is not None
             and (
                 type(_stock_session) is not SelectedSession
-                or not _stock_mount
-                or _observe_events is None
+                or not (
+                    (_stock_mount and _observe_events is not None)
+                    or (_auto_panels and _chat is not None)
+                )
             )
         )
         or type(_stock_send) is not bool
@@ -2096,7 +2152,10 @@ def bind_possession(
         or type(_live_operations) is not bool
         or type(_tls_bounce) is not bool
         or (_tls_bounce and _tls is None)
-        or (_auto_panels and not attached)
+        or (
+            _auto_panels
+            and (not attached or _match_mount_cookie is None or _stock_mount)
+        )
         or (not _single_lifetime_terminal and not attached)
         or (_live_operations and not attached)
         or (_grant_seconds is not None and not attached)
@@ -2122,7 +2181,7 @@ def bind_possession(
                 callable(_chat)
                 and (_resident is not None or attached)
                 and _manager_page
-                and _stock_mount
+                and (_stock_mount or _auto_panels)
                 and _stock_session is not None
             )
         )
@@ -2138,7 +2197,7 @@ def bind_possession(
         or (_stock_mount and _match_mount_cookie is None)
         or (
             (_manager_status or _manager_workspace_reads)
-            and (not _stock_mount or _manager_read is not None)
+            and (not (_stock_mount or _auto_panels) or _manager_read is not None)
         )
         or (
             _manager_read is not None

@@ -90,9 +90,14 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             "",
         )
         u_str = str(last_user)
+        delta = None
+        finish = "stop"
         if "SLOW_THINK_PROBE" in u_str:
             time.sleep(2.2)
             reply = "SLOW_THINK_ACK_OK"
+        elif "BTW_ENTER_PROBE" in u_str:
+            time.sleep(0.9)
+            reply = "BTW_ENTER_ACK_OK"
         elif "QUEUED_WHILE_THINKING_PROBE" in u_str:
             reply = "QUEUED_WHILE_THINKING_ACK_OK"
         elif "SECOND_TAB_SEED" in u_str:
@@ -105,8 +110,20 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "ATTACH_SEND_ACK_OK"
         elif "SECOND_TURN_TRIGGER" in u_str:
             reply = "AUTO_POLL_ARRIVED_OK"
+        elif "NATIVE_QUESTION_PROBE" in u_str:
+            if msgs and msgs[-1].get("role") == "tool":
+                reply = "NATIVE_QUESTION_COMPLETED_OK"
+            else:
+                arguments = {{"questions": [{{"header": "Timeline check", "question": "Which <fixture> value?",
+                                "options": [{{"label": "Option A", "description": "First option"}},
+                                            {{"label": "Option B", "description": "Second option"}}]}}]}}
+                delta = {{"role": "assistant", "tool_calls": [{{"index": 0, "id": "call_studio_fixture_question",
+                          "type": "function", "function": {{"name": "question", "arguments": json.dumps(arguments)}}}}]}}
+                finish = "tool_calls"
         else:
             reply = LONG_MD
+        if delta is None:
+            delta = {{"role": "assistant", "content": reply}}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -116,14 +133,14 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
                 "object": "chat.completion.chunk",
                 "created": 1700000000,
                 "model": "mock-model",
-                "choices": [{{"index": 0, "delta": {{"role": "assistant", "content": reply}}, "finish_reason": None}}],
+                "choices": [{{"index": 0, "delta": delta, "finish_reason": None}}],
             }},
             {{
                 "id": "c1",
                 "object": "chat.completion.chunk",
                 "created": 1700000000,
                 "model": "mock-model",
-                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
+                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": finish}}],
             }},
         ):
             self.wfile.write(f"data: {{json.dumps(ch)}}\\n\\n".encode())
@@ -141,6 +158,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
     state = root / "state"
     for d in (home / ".config/opencode", proj, state):
         d.mkdir(parents=True, mode=0o700)
+    (proj / "src/oc_box").mkdir(parents=True, exist_ok=True)
+    (proj / "src/oc_box/web_manager_studio.css").write_text("/* preview line 1 */\\n.ok {{ color: cyan; }}\\n")
     (home / ".config/opencode/opencode.json").write_text(json.dumps({{
         "provider": {{
             "mockprov": {{
@@ -155,6 +174,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
     srv, url, pw = start_native_server({opencode_bin!r}, home, proj)
     try:
         version = native_api(url, pw, "GET", "/api/info")["version"]
+        print(f"Native version: {{version}}", flush=True)
         env_run = {{
             **os.environ,
             "HOME": str(home),
@@ -186,6 +206,31 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             capture_output=True, text=True, timeout=45, check=True,
         )
 
+        def verify_questions():
+            forms = f"/api/session/{{s1}}/form"
+            def seed_question(route, title, *, multiple=False):
+                return native_api(url, pw, "POST", route, {{
+                    "title": "Questions", "metadata": {{"kind": "question"}},
+                    "fields": [{{"key": "q0", "title": title, "description": "Choose an answer.",
+                                "type": "multiselect" if multiple else "string", "custom": True,
+                                "options": [{{"label": "Option A", "value": "a"}},
+                                            {{"label": "Option B", "value": "b"}}]}}],
+                }})["data"]["id"]
+
+            answer_id = seed_question(forms, "Browser answer", multiple=True)
+            external_id = seed_question(forms, "Native client dismissal")
+            seed_question(forms, "Browser dismissal")
+            seed_question(f"/api/session/{{s2}}/form", "Other session question")
+            assert len(native_api(url, pw, "GET", forms)["data"]) == 3, "Fixture questions did not remain pending"
+
+            deadline = time.monotonic() + 75
+            while time.monotonic() < deadline:
+                detail = native_api(url, pw, "GET", f"{{forms}}/{{answer_id}}")
+                if detail["data"]["state"].get("answer") == {{"q0": ["a", "typed answer"]}}:
+                    native_api(url, pw, "DELETE", f"{{forms}}/{{external_id}}")
+                    return
+                time.sleep(0.2)
+
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
             time.sleep(3.5)
@@ -195,6 +240,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 cwd=str(proj), env=env_run, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=45, check=True,
             )
+            if int(version.split(".")[1]) >= 6:
+                verify_questions()
         threading.Thread(target=inject_second, daemon=True).start()
 
         with patch.dict(os.environ, {{"OC_BOX_STATE_HOME": str(state), "OC_BOX_CONTAINER": ""}}):
@@ -307,7 +354,7 @@ def _measure_terminal(page) -> dict:
 def run_browser_smoke(
     opencode_bin: Path, browser_name: str, executable: Path | None
 ) -> dict:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     master, slave = pty.openpty()
 
@@ -379,6 +426,9 @@ def run_browser_smoke(
             raise AssertionError(
                 f"Live Studio URL did not appear:\n{out.decode('utf-8', errors='replace')[-2000:]}"
             )
+        native_version = re.search(rb"Native version: (2\.([0-9]+)\.[0-9]+)\r?\n", out)
+        assert native_version, "Missing native OpenCode release in the fixture"
+        expects_questions = int(native_version[2]) >= 6
         threading.Thread(target=pump_tty, daemon=True).start()
 
         page_errors: list[str] = []
@@ -392,6 +442,8 @@ def run_browser_smoke(
                     "--disable-gpu",
                     "--disable-dev-shm-usage",
                 ]
+                if executable is None:
+                    launch_kwargs["channel"] = "chromium"
                 browser = pw.chromium.launch(**launch_kwargs)
             elif browser_name == "firefox":
                 launch_kwargs["firefox_user_prefs"] = {
@@ -406,6 +458,24 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
+                # Drop the reply after the server handles the browser's real
+                # signed request, preserving native transport and Origin checks.
+                page.add_init_script("""(() => {
+                  const fetchNative = window.fetch.bind(window);
+                  window.studioFixtureLostReceipt = { action: 0, count: 0 };
+                  window.fetch = async (url, options) => {
+                    const fixture = window.studioFixtureLostReceipt;
+                    const drop = url === `${location.origin}/oc-box/studio/chat` &&
+                      fixture.action !== 0 && options?.body?.[4] === fixture.action;
+                    const response = await fetchNative(url, options);
+                    if (drop && response.ok) {
+                      await response.arrayBuffer();
+                      fixture.count += 1;
+                      throw new TypeError("Synthetic lost Studio response");
+                    }
+                    return response;
+                  };
+                })();""")
                 page.goto(studio_url, wait_until="domcontentloaded", timeout=30_000)
 
                 # 1. Wait for initial unclipped Markdown transcript & sidebar
@@ -418,7 +488,95 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
-                # 2. Verify Markdown, XSS safety, unclipped >9 KiB, hidden Refresh, left-rail cleanup
+                # The default header has no alternate view, even during polling.
+                for selector in (
+                    "#studio-open-chat",
+                    "#studio-open-stock",
+                    "#studio-view-status",
+                ):
+                    assert page.locator(selector).count() == 0, selector
+                assert page.locator("#studio-frame iframe").count() == 0
+                if expects_questions:
+                    questions = page.get_by_role("region", name="Questions")
+                    answer = questions.get_by_role("group", name="Browser answer")
+                    answer.wait_for(state="visible", timeout=12_000)
+                    assert not questions.get_by_text("Other session question").count()
+                    answer.get_by_role("checkbox", name="Option A").check()
+                    answer.get_by_role("textbox", name="Type your own answer").fill(
+                        "typed answer"
+                    )
+                    submit = answer.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Submit answers"
+                    )
+                    page.evaluate("window.studioFixtureLostReceipt.action = 1")
+                    try:
+                        expect(submit).to_be_disabled(timeout=20_000)
+                    except AssertionError as error:
+                        raise AssertionError(
+                            f"Questions refresh did not suspend controls; lost receipts: {page.evaluate('window.studioFixtureLostReceipt.count')}"
+                        ) from error
+                    expect(
+                        answer.get_by_role("textbox", name="Type your own answer")
+                    ).to_have_value("typed answer")
+                    assert page.evaluate("window.studioFixtureLostReceipt.count > 0")
+                    page.evaluate("window.studioFixtureLostReceipt.action = 0")
+                    expect(submit).to_be_enabled(timeout=12_000)
+                    submit.click()
+                    # The other native client cancels its form only after observing
+                    # the exact answer; Studio must remove both cards without a reload.
+                    questions.get_by_role(
+                        "group", name="Native client dismissal"
+                    ).wait_for(state="detached", timeout=15_000)
+                    answer.wait_for(state="detached", timeout=15_000)
+                    dismiss = questions.get_by_role("group", name="Browser dismissal")
+                    dismiss.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Dismiss"
+                    ).click()
+                    dismiss.wait_for(state="detached", timeout=15_000)
+
+                    editor = page.get_by_role("textbox", name="Message")
+                    editor.fill("NATIVE_QUESTION_PROBE")
+                    editor.press("Enter")
+                    native_question = questions.get_by_role(
+                        "group", name="Timeline check"
+                    )
+                    native_question.get_by_role("radio", name="Option B").check(
+                        timeout=20_000
+                    )
+                    native_question.locator("xpath=ancestor::form").get_by_role(
+                        "button", name="Submit answers"
+                    ).click()
+                    saved_question = page.locator(
+                        "#workspace-studio-transcript .studio-answered-questions"
+                    )
+                    expect(
+                        saved_question.get_by_text("Which <fixture> value?", exact=True)
+                    ).to_be_visible(timeout=20_000)
+                    expect(
+                        saved_question.get_by_text("Option B", exact=True)
+                    ).to_be_visible()
+                    expect(
+                        page.get_by_text("NATIVE_QUESTION_COMPLETED_OK", exact=True)
+                    ).to_be_visible(timeout=20_000)
+                    # The card comes from native transcript data, so it remains when a
+                    # fresh session snapshot replaces the entire browser transcript DOM.
+                    for title in ("second studio tab", "web studio"):
+                        page.locator(
+                            "#studio-sessions-rail button.studio-rail-item",
+                            has_text=title,
+                        ).click()
+                        marker = (
+                            "SECOND_TAB_READY_OK"
+                            if title == "second studio tab"
+                            else "NATIVE_QUESTION_COMPLETED_OK"
+                        )
+                        expect(page.get_by_text(marker, exact=True)).to_be_visible(
+                            timeout=20_000
+                        )
+                    expect(
+                        saved_question.get_by_text("Option B", exact=True)
+                    ).to_be_visible()
+
                 md_check = page.evaluate(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript");
@@ -597,7 +755,9 @@ def run_browser_smoke(
                     """() => {
                       const bar = document.getElementById("studio-thinking-bar");
                       const ta = document.querySelector("#workspace-studio-composer textarea");
-                      return bar !== null && bar.hidden === false && ta !== null && ta.disabled === false;
+                      const curTab = document.querySelector("#studio-sessions-rail button.studio-rail-item[aria-current='true']");
+                      return bar !== null && bar.hidden === false && ta !== null && ta.disabled === false &&
+                        curTab !== null && !curTab.classList.contains("is-talking") && !curTab.classList.contains("is-blink");
                     }""",
                     timeout=10_000,
                 )
@@ -614,19 +774,63 @@ def run_browser_smoke(
                     timeout=35_000,
                 )
 
-                # 4d. First-click session switching (never dropped by background pollers!)
-                page.locator(
+                # 4d. First-click session switching: 1 click immediately highlights & focuses (no 2x click!)
+                page.evaluate(
+                    """() => {
+                      window.__tab2Node = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("second studio tab")) || null;
+                    }"""
+                )
+                # 4d. First-click session switching + Option A per-session composer draft preservation
+                editor.click()
+                editor.type("UNSENT_TAB1_DRAFT")
+                second_tab = page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="second studio tab",
-                ).click()
+                )
+
+                page.evaluate(
+                    "window.studioFixtureLostReceipt = { action: 4, count: 0 }"
+                )
+                second_tab.click()
+                page.get_by_text(
+                    "Session switch could not be confirmed.", exact=False
+                ).wait_for(timeout=12_000)
+                assert page.evaluate("window.studioFixtureLostReceipt.count === 1")
+                assert page.locator(
+                    "#workspace-studio-composer button.send"
+                ).is_disabled()
+                assert editor.input_value() == "UNSENT_TAB1_DRAFT"
+                page.evaluate("window.studioFixtureLostReceipt.action = 0")
+                second_tab.click()
+                one_click_check = page.evaluate(
+                    """() => {
+                      const cur = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("second studio tab")) || null;
+                      return {
+                        ariaCurrent: cur?.getAttribute("aria-current"),
+                        sameNode: cur !== null && cur === window.__tab2Node,
+                      };
+                    }"""
+                )
+                assert one_click_check["ariaCurrent"] == "true", one_click_check
                 page.wait_for_function(
                     """() => (document.getElementById("workspace-studio-transcript")?.textContent || "").includes("SECOND_TAB_READY_OK")""",
                     timeout=20_000,
                 )
+                assert editor.input_value() == "", editor.input_value()
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="web studio",
                 ).click()
+                one_click_back = page.evaluate(
+                    """() => {
+                      const cur = [...document.querySelectorAll("#studio-sessions-rail button.studio-rail-item")]
+                        .find(b => (b.textContent || "").includes("web studio")) || null;
+                      return cur?.getAttribute("aria-current");
+                    }"""
+                )
+                assert one_click_back == "true", one_click_back
                 page.wait_for_function(
                     """() => {
                       const el = document.getElementById("workspace-studio-transcript");
@@ -636,6 +840,8 @@ def run_browser_smoke(
                     }""",
                     timeout=20_000,
                 )
+                assert editor.input_value() == "UNSENT_TAB1_DRAFT", editor.input_value()
+                editor.fill("")
 
                 # 5. Switch back to Studio -> verify Status, Settings, Logs, Storage + Measure usage!
                 page.locator(".studio-layout-picker button", has_text="Studio").click()
@@ -792,11 +998,186 @@ def run_browser_smoke(
                     assert (
                         t["termNoVScroll"] and t["cardNoVScroll"] and t["docNoVScroll"]
                     ), (label, t)
+
+                # 8. Verify new Live Studio UX: OpenCode-only inline timestamps,
+                #    vertical composer resizer drag/reset, slash popover + /rename
+                #    + /settings inspector title + persistent dashboard prefs,
+                #    lazy + new-chat draft & × close-tab.
+                ts_check = page.evaluate(
+                    """() => {
+                      const tr = document.getElementById("workspace-studio-transcript");
+                      const all = [...tr.querySelectorAll("article.message time.studio-msg-time")];
+                      const user = [...tr.querySelectorAll("article.message.you time.studio-msg-time")];
+                      const asst = [...tr.querySelectorAll("article.message:not(.you) time.studio-msg-time")];
+                      const utcRe = /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} \\+00:00$/;
+                      const ta = document.querySelector("#workspace-studio-composer textarea");
+                      ta?.focus();
+                      return {
+                        attr: tr.dataset.inlineTimestamps,
+                        asst: asst.length,
+                        user: user.length,
+                        visible: all.every(el => getComputedStyle(el).display !== "none"),
+                        allUtc: all.every(el => utcRe.test((el.textContent || "").trim())),
+                        taOutline: ta ? getComputedStyle(ta).outlineStyle : "",
+                      };
+                    }"""
+                )
+                assert (
+                    ts_check["attr"] == "true"
+                    and ts_check["asst"] >= 1
+                    and ts_check["user"] >= 1
+                    and ts_check["visible"]
+                    and ts_check["allUtc"]
+                    and ts_check["taOutline"] == "none"
+                ), ts_check
+
+                # Clickable workspace file link opens pure-DOM preview modal & closes cleanly
+                page.locator(
+                    "#workspace-studio-transcript button.studio-file-link[data-file-path='src/oc_box/web_manager_studio.css']"
+                ).first.click()
+                page.wait_for_function(
+                    """() => {
+                      const m = document.getElementById("studio-file-preview-modal");
+                      return m && !m.hidden && (m.textContent || "").includes("preview line 1");
+                    }""",
+                    timeout=15_000,
+                )
+                page.locator("#studio-file-preview-modal .studio-fp-close").click()
+                page.wait_for_function(
+                    """() => document.getElementById("studio-file-preview-modal")?.hidden === true""",
+                    timeout=5_000,
+                )
+
+                h0 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                div_box = page.locator("#studio-divider-composer").bounding_box()
+                cx, cy = (
+                    div_box["x"] + div_box["width"] / 2,
+                    div_box["y"] + div_box["height"] / 2,
+                )
+                page.mouse.move(cx, cy)
+                page.mouse.down()
+                page.mouse.move(cx, cy - 100, steps=6)
+                page.mouse.up()
+                page.wait_for_timeout(120)
+                h1 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                assert h1 >= h0 + 60, (h0, h1)
+                page.locator("#studio-divider-composer").dblclick()
+                page.wait_for_timeout(100)
+                h2 = page.evaluate(
+                    """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""
+                )
+                assert h2 < h1 - 40, (h1, h2)
+
+                page.locator("#studio-slash-trigger").click()
+                page.wait_for_function(
+                    """() => {
+                      const p = document.getElementById("studio-slash-popover");
+                      return p && !p.hidden && p.textContent.includes("/compact") && p.textContent.includes("/btw");
+                    }""",
+                    timeout=15_000,
+                )
+                # Char-by-char /btw Enter submission + Send spinning wheel until acknowledged!
+                page.locator(".studio-slash-option", has_text="/btw").click()
+                page.keyboard.type("BTW_ENTER_PROBE")
+                page.keyboard.press("Enter")
+                page.wait_for_function(
+                    """() => {
+                      const btn = document.querySelector("#workspace-studio-composer button.send");
+                      return btn !== null && btn.classList.contains("is-sending") && btn.getAttribute("aria-busy") === "true";
+                    }""",
+                    timeout=10_000,
+                )
+                page.wait_for_function(
+                    """() => {
+                      const card = document.getElementById("studio-slash-card");
+                      const btn = document.querySelector("#workspace-studio-composer button.send");
+                      return card && !card.hidden && (card.textContent || "").includes("BTW_ENTER_ACK_OK") &&
+                        btn && !btn.classList.contains("is-sending") && btn.getAttribute("aria-busy") === "false";
+                    }""",
+                    timeout=25_000,
+                )
+                page.locator("#studio-slash-card .studio-slash-card-close").click()
+
+                editor.fill("/rename Smoke Renamed Chat")
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => (document.getElementById("studio-conversation-title")?.textContent || "").includes("Smoke Renamed Chat")""",
+                    timeout=15_000,
+                )
+                editor.fill("/settings")
+                editor.press("Enter")
+                page.wait_for_function(
+                    """() => document.getElementById("studio-inspector-title")?.textContent === "Settings" && !!document.getElementById("studio-pref-web-inline-timestamps") && !!document.getElementById("studio-pref-web-session-blink")""",
+                    timeout=15_000,
+                )
+                page.locator("#studio-pref-web-inline-timestamps").uncheck()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.querySelector("#workspace-studio-transcript time.studio-msg-time");
+                      return t && getComputedStyle(t).display === "none";
+                    }""",
+                    timeout=10_000,
+                )
+                page.locator("#studio-pref-web-session-blink").uncheck()
+                page.wait_for_function(
+                    """() => document.getElementById("studio-sessions-rail")?.dataset?.sessionBlink === "false" """,
+                    timeout=10_000,
+                )
+                page.locator("#studio-live-settings select").first.select_option(
+                    "slate"
+                )
+                page.wait_for_function(
+                    """() => document.documentElement.dataset.studioTheme === "slate" && (document.getElementById("studio-live-settings")?.textContent || "").includes("Saved dashboard preferences.")""",
+                    timeout=15_000,
+                )
+
+                # Eager + creates a real new ses... session immediately and switches to it;
+                # closing that active tab via × sends close_tab and returns cleanly!
+                prev_sid = page.evaluate(
+                    """() => document.getElementById("studio-chat-choice")?.dataset?.session || "" """
+                )
+                page.locator("#studio-rail-new-chat").click()
+                page.wait_for_function(
+                    """(prev) => {
+                      const cur = document.getElementById("studio-chat-choice")?.dataset?.session || "";
+                      const activeBtn = document.querySelector("#studio-sessions-rail button.studio-rail-item[aria-current='true']");
+                      return cur.startsWith("ses") && cur !== prev && activeBtn?.dataset?.sessionId === cur;
+                    }""",
+                    arg=prev_sid,
+                    timeout=20_000,
+                )
+                new_sid = page.evaluate(
+                    """() => document.getElementById("studio-chat-choice")?.dataset?.session || "" """
+                )
+                assert new_sid.startswith("ses") and new_sid != prev_sid, (
+                    prev_sid,
+                    new_sid,
+                )
+                page.locator(
+                    f"#studio-sessions-rail .studio-rail-row:has(button[data-session-id='{new_sid}']) .studio-rail-close"
+                ).click()
+                page.wait_for_function(
+                    """(closed) => {
+                      const cur = document.getElementById("studio-chat-choice")?.dataset?.session || "";
+                      return cur.startsWith("ses") && cur !== closed &&
+                        !document.querySelector(`#studio-sessions-rail button[data-session-id="${closed}"]`);
+                    }""",
+                    arg=new_sid,
+                    timeout=20_000,
+                )
+
                 assert page_errors == [], f"Uncaught browser page errors: {page_errors}"
 
                 return {
                     "browser": browser_name,
                     "version": browser_version,
+                    "native_version": native_version[1].decode("ascii"),
+                    "questions_checked": expects_questions,
+                    "original_view_absent": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "term_rows_1600": term_1600["rows"],

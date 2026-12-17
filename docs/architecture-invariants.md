@@ -457,9 +457,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   composer draft or an inactivity guarantee. The broker admits eligible stable
   V2 only after a verified ClientMCP handshake on the existing authenticated
   private owner. Keep direct queue admission limited to tested scheduler
-  semantics; API declarations alone do not prove `resume: false` behavior.
-  Refuse observed staged reverts and document the residual native
-  check/admission race; no host acceptance follows from offline probes.
+  semantics (`DIRECT_RELEASES` fast-path or container-side isolated behavioral
+  probing via `probe_direct_queue_capability` verifying `resume: false` inbox
+  queuing without activation or context drain, preserving guarded
+  `/proc/<self>/fd/<n>` executable pins); API declarations alone do not prove
+  `resume: false` behavior. Refuse observed staged reverts and document the
+  residual native check/admission race; no host acceptance follows from offline
+  probes.
 - **`host_drop.py` / `host_drop_input.py` / `host_drop_io.py` /
   `workspace_preferences.py`**: Native TUI input bridge, enabled by default per
   workspace on supported clients. `workspace_preferences.py` stores private
@@ -541,7 +545,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
 - **`activity_timeline_tui.tsx` / `activity_timeline_events.mjs`**: Optional
-  native TUI add-on using the public session panel and cached message metadata.
+  native TUI add-on using the public dialog API and cached message metadata.
+  Let OpenCode own Escape and focus restoration; close the dialog if its
+  session changes.
   `addon` lists defaults or saves a host-only workspace switch; it never mutates
   native config, starts a workspace, or changes running/attached clients. Load
   it only for opted-in future native TUI owners. Never change model input or
@@ -551,9 +557,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   prevent ordinary startup or relax unrelated runtime guards.
 - **`inline_timestamps*.mjs`**: Independently opted-in stock native TUI display.
   Add only owned, noninteractive labels inside positively identified main
-  transcript rows. Match the current session's exact prompt or tool IDs, or the
-  confirmed whole-message scroll anchor for a delivered shell/subagent
-  completion notice. Use its recorded notice time, not an inferred job end.
+  transcript rows. Match the current session's exact prompt or tool IDs,
+  confirmed whole-message anchors for delivered completion notices, or the
+  exact native anchor of a completed assistant message's last nonblank text
+  part. Use the notice's recorded time or the reply's recorded completion time.
   Never match rendered text, ordinal positions, enclosing assistant IDs, or
   groups. Bound renderer/cache traversal, remove only owned nodes, and leave an
   unfamiliar or ambiguous layout alone. Do not patch OpenCode, alter model
@@ -572,17 +579,51 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   host authority. Prefer the fresh owner even when blurred; missing, expired, or
   ambiguous reports never justify focus guesses. Bound receipt freshness, retain
   sequence/release high-water history through expiry, and fail closed at
-  capacity without evicting replay protection.
+  capacity without evicting replay protection. The optional `tabAction` RPC
+  event (`open`/`close`) forwards only to the verified fresh `owner-tui` or
+  unambiguous `single-tui` with `tabsEnabled === true`, matching generation and
+  exact client ID; native TUI remains the sole writer of tab state and `close`
+  never archives or deletes a session.
+- **Live Web Studio chat extensions (`web_studio_commands.py` /
+  `web_manager_slash.mjs`)**: Served and dispatched only in live full mode
+  (`auto_panels=True`, neither `--read-only` nor `--send-only`) over signed
+  `/oc-box/studio/chat` opcodes `12`–`14`. User-authored prompt, slash-command,
+  shell, `/btw`, and session-title payloads cross private stdin
+  (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
+  the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
+  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  (`web` key in `ui-preferences.json`) remain strictly validated and separate
+  from `BOOLEAN_FIELDS`.
+- **Live Studio Questions**: Project only native question forms in the selected
+  session, using the existing verified transcript peer. Signed opcode `16`
+  requires live full mode and a fresh pending-form check for the same selection.
+  A failed refresh disables question actions without discarding the local draft.
+  Answers use the private HTTP tunnel; a lost mutation receipt fences another
+  send or form action. Native permission requests and unrelated form types use
+  separate workflows.
+- **Live Studio selection**: Keep the composer bound to the session confirmed by
+  a transcript response. A lost or mismatched selection receipt blocks session
+  send and command actions until the user selects a verified session again.
+- **Local Studio pairing and Original OpenCode**: Redeem once under the verified
+  owner lease. Default live Studio confirms the native pairing without mounting
+  or serving Original OpenCode. Restricted Studio keeps the reviewed native
+  view. For native releases returning a JSON pairing token, keep the
+  native token server-side and issue a listener-local HttpOnly cookie. Keep the
+  selected root, asset bounds, and owner checks in place for restricted Studio.
 - **`web_sessions.py` / `web_sessions.js` / `web_attachments.py` /
   `web_attachments.js`**: One first-party tabstrip around one unmodified native
   iframe, never private native-store seeding, asset patches, or nested wrappers.
   Preserve authenticated `/auth/` routing and native cookie/Origin checks.
   Explicit session selection wins; fresh reports supply ordered membership and
   exact selection. The web-only saved fallback attempts the pinned private
-  native `tabs.json` layout on canonical stable `2.x.y`, rechecks state, and
+  native tab layout on canonical stable `2.x.y`, rechecks state, and
   verifies displayed IDs through the same private service. It never indicates
-  focus, guesses a path/session, or substitutes history. Refusals retain the
-  existing unavailable/index behavior and native Home option. Keep the exact
+  focus, guesses a path/session, or substitutes history. OpenCode 2.6+ uses a
+  file keyed by the exact private server URL; the normal owner keeps that
+  loopback URL stable across launches. Never enumerate remote tab stores or
+  create a native service registration to influence the storage key.
+  Refusals retain the existing unavailable/index behavior and native Home
+  option. Keep the exact
   automatic owner startup/default-session allowlist and the separate history,
   recovery, sharing, and authentication guards independent. Public SDK and
   private layout compatibility are not established for all 2.x. Browser

@@ -1428,15 +1428,22 @@ MAX_STDIN = 38 * 1024 * 1024
 MAX_REPLY = 48 * 1024 * 1024
 
 
-def emit(ok, dispatched, status=0, data=None):
+def emit(ok, dispatched, status=0, data=None, *, full_data=False):
     out = {"ok": bool(ok), "dispatched": bool(dispatched), "status": int(status)}
     if isinstance(data, dict):
-        out["data"] = {
-            k: data.get(k)
-            for k in ("id", "sessionID", "type", "delivery")
-            if k in data
-        }
-    sys.stdout.write(json.dumps(out, separators=(",", ":")))
+        if full_data:
+            out["data"] = data
+        else:
+            out["data"] = {
+                k: data.get(k)
+                for k in ("id", "sessionID", "type", "delivery")
+                if k in data
+            }
+    encoded_out = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    if full_data and len(encoded_out.encode("utf-8")) > 256 * 1024:
+        out = {"ok": False, "dispatched": bool(dispatched), "status": int(status)}
+        encoded_out = json.dumps(out, separators=(",", ":"))
+    sys.stdout.write(encoded_out)
     sys.stdout.flush()
 
 
@@ -1509,9 +1516,13 @@ def main():
             return
         if conn.sock is not None:
             conn.sock.settimeout(left)
+        method = cfg.get("method", "POST")
+        if method not in ("POST", "PATCH"):
+            emit(False, False)
+            return
         dispatched = True
         conn.request(
-            "POST",
+            method,
             path,
             body=encoded,
             headers={
@@ -1540,12 +1551,21 @@ def main():
                 emit(False, dispatched, resp.status)
                 return
             chunks.append(chunk)
+        if resp.status == 204:
+            emit(True, dispatched, 204, None)
+            return
         if resp.status != 200:
             emit(False, dispatched, resp.status)
             return
         parsed_reply = json.loads(b"".join(chunks).decode("utf-8"))
         admitted = parsed_reply.get("data") if isinstance(parsed_reply, dict) else None
-        emit(isinstance(admitted, dict), dispatched, resp.status, admitted)
+        emit(
+            isinstance(admitted, dict),
+            dispatched,
+            resp.status,
+            admitted,
+            full_data=bool(cfg.get("return_data")),
+        )
     except Exception:
         emit(False, dispatched)
     finally:
@@ -1560,12 +1580,23 @@ main()
 """
 
 
-def api_post_stdin(box, data, connection, target, value, *, timeout=60):
-    """POST large JSON payloads over private stdin (never argv or container env)."""
+def api_post_stdin(
+    box,
+    data,
+    connection,
+    target,
+    value,
+    *,
+    timeout=60,
+    return_data=False,
+    method="POST",
+):
+    """POST/PATCH JSON payloads over private stdin (never argv or container env)."""
     url = connection.get("url") if isinstance(connection, dict) else None
     password = connection.get("password") if isinstance(connection, dict) else None
     if (
-        not isinstance(url, str)
+        method not in ("POST", "PATCH")
+        or not isinstance(url, str)
         or not isinstance(password, str)
         or not password
         or not isinstance(target, str)
@@ -1580,8 +1611,10 @@ def api_post_stdin(box, data, connection, target, value, *, timeout=60):
             "url": url,
             "password": password,
             "path": target,
+            "method": method,
             "body": value,
             "timeout": worker_timeout,
+            "return_data": bool(return_data),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -1603,7 +1636,8 @@ def api_post_stdin(box, data, connection, target, value, *, timeout=60):
         return {"ok": False, "dispatched": True, "status": 0}
     except OSError:
         return {"ok": False, "dispatched": False, "status": 0}
-    if result.returncode != 0 or not result.stdout or len(result.stdout) > MAX_CONTROL:
+    max_stdout = 262144 if return_data else MAX_CONTROL
+    if result.returncode != 0 or not result.stdout or len(result.stdout) > max_stdout:
         return {"ok": False, "dispatched": True, "status": 0}
     try:
         parsed = json.loads(result.stdout.decode("utf-8"))
@@ -1666,6 +1700,16 @@ def read_bounded(resp, sock, limit, deadline):
             raise ValueError("oversized")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _is_resource_404(body):
+    if not body:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(parsed, dict) and bool(parsed)
 
 
 def main():
@@ -1768,11 +1812,20 @@ def main():
             resp = conn.getresponse()
             status = resp.status
             if (method == "GET" and status != 200) or (
-                method == "POST" and status not in (200, 204)
+                method == "POST" and status not in (200, 204, 404)
             ):
                 close_conn()
                 return status, b""
-            data = read_bounded(resp, conn.sock, limit, deadline)
+            if method == "POST" and status == 404:
+                try:
+                    data = read_bounded(resp, conn.sock, limit, deadline)
+                except TimeoutError:
+                    raise
+                except Exception:
+                    close_conn()
+                    return status, b""
+            else:
+                data = read_bounded(resp, conn.sock, limit, deadline)
             if (
                 resp.will_close
                 or (resp.getheader("connection") or "").lower() == "close"
@@ -1873,10 +1926,10 @@ def main():
                         active_supported = False
                     break
                 if istatus == 404:
-                    if not seen_any_interrupt:
-                        active_supported = False
-                        break
-                    continue
+                    if seen_any_interrupt or _is_resource_404(ibody):
+                        continue
+                    active_supported = False
+                    break
                 if istatus in (401, 403):
                     auth_failed = True
                     break
@@ -1901,6 +1954,7 @@ def main():
         # 2. Best-effort capability-checked cancellation of running background jobs.
         cancelled = 0
         jobs_supported = False
+        seen_any_cancel = False
         if not auth_failed and time.monotonic() < deadline:
             try:
                 status, body = request_with_retry(
@@ -1942,39 +1996,55 @@ def main():
                             break
                         path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
                         try:
-                            status, _ = request_with_retry(
+                            status, cbody = request_with_retry(
                                 "POST", path, MAX_CANCEL_BODY
                             )
                         except Exception:
                             break
                         if status in (405, 501):
-                            if cancelled == 0:
+                            if not seen_any_cancel:
                                 jobs_supported = False
                             break
                         if status == 404:
-                            if cancelled == 0:
-                                jobs_supported = False
-                                break
-                            continue
+                            if seen_any_cancel or _is_resource_404(cbody):
+                                continue
+                            jobs_supported = False
+                            break
                         if status in (401, 403):
                             auth_failed = True
                             break
                         if status in (200, 204):
-                            cancelled += 1
+                            seen_any_cancel = True
+                            did_cancel = True
+                            if status == 200 and cbody:
+                                try:
+                                    creply = json.loads(cbody.decode("utf-8"))
+                                    if isinstance(creply, dict) and (
+                                        creply.get("cancelled") is False
+                                        or creply.get("ok") is False
+                                        or (
+                                            isinstance(creply.get("error"), str)
+                                            and bool(creply.get("error").strip())
+                                        )
+                                        or creply.get("error") is True
+                                    ):
+                                        did_cancel = False
+                                except Exception:
+                                    pass
+                            if did_cancel:
+                                cancelled += 1
 
-        # 3. Bounded second-pass foreground interrupt if Step 2 cancelled any
-        #    background jobs: catches newly-woken parent sessions without re-posting
-        #    to sessions already interrupted in Step 1.
-        if (
-            cancelled > 0
-            and active_supported
-            and not auth_failed
-            and len(attempted_sids) < MAX_SESSIONS
-        ):
+        # A cancelled child can wake its parent, whose interruption can wake
+        # the root of a depth-two tree. Later sweeps skip previously attempted IDs.
+        woke_parent = cancelled > 0
+        for _ in range(2):
             left = deadline - time.monotonic()
-            if left > 0.35:
-                time.sleep(min(0.15, left * 0.25))
-                interrupt_active_sessions(skip_attempted=True)
+            if not woke_parent or not active_supported or auth_failed or left <= 0.35:
+                break
+            before = interrupted
+            time.sleep(min(0.15, left * 0.25))
+            interrupt_active_sessions(skip_attempted=True)
+            woke_parent = interrupted > before
 
         emit(
             jobs_supported or active_supported,
@@ -2218,11 +2288,6 @@ def wait_history(
     Audited native subagent profiles may route retained shell/subagent jobs to
     a guarded unregistered reader; older/unknown versions retain shell-only hints.
     """
-    if __package__:
-        from . import history_reader
-    else:
-        import history_reader
-
     default_run = getattr(box, "_DEFAULT_RUN", None)
     if (
         live_worker_eligible(connection)
@@ -2243,194 +2308,25 @@ def wait_history(
         )
         return
 
-    phase = "foreground-query"
-    observation = "unavailable"
-    kind_observation = "unavailable"
-    last_counts = {}
-    profile = history_reader.snapshot_profile(data.get("opencode_version"))
-    kinds = history_reader.SNAPSHOT_JOB_KINDS.get(profile, frozenset(("shell",)))
-    recognized_kinds = ("shell", "subagent", "image")
-    if profile in history_reader.SNAPSHOT_24_PLUS:
-        # Native recognizes these, but the history reader must not resume them.
-        recognized_kinds += ("video", "codemode")
-    insufficient = (
-        "insufficient-job-observations"
-        if "subagent" in kinds
-        else "insufficient-shell-observations"
+    if __package__:
+        from . import history_activity_wait
+    else:
+        import history_activity_wait
+
+    waiter = history_activity_wait.ActivityWaiter(
+        box,
+        data.get("opencode_version"),
+        timeout=timeout,
+        interval=interval,
+        after_exit_cancel=after_exit_cancel,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
     )
-    job_pairs = 0
-    foreground_pairs = 0
-    foreground_observed = False
-    compatibility_reason = None
-    recovery_reason = insufficient
-    complete_pairs = 0
-    last_complete = None
-    last_query = "unavailable"
-    last_query_budget = None
-    last_query_outcome = "unavailable"
-    queries = {
-        name: {"count": 0, "total": 0.0, "max": 0.0}
-        for name in ("foreground-query", "background-query")
-    }
-
-    def timing_diagnostic():
-        def count(value):
-            return str(value) if value < 10000 else "9999+"
-
-        def duration(value):
-            if value is None:
-                return "unavailable"
-            return f"{max(0, value):.3f}s" if value < 10000 else "9999+s"
-
-        summary = "; ".join(
-            f"{name}-queries={count(query['count'])}, "
-            f"total={duration(query['total'])}, max={duration(query['max'])}"
-            for name in ("foreground", "background")
-            for query in (queries[name + "-query"],)
-        )
-        age = None if last_complete is None else time.monotonic() - last_complete
-        metrics = {
-            "complete_pairs": min(complete_pairs, 9999),
-            **last_counts,
-        }
-        for name in ("foreground", "background"):
-            query = queries[name + "-query"]
-            metrics[name + "_queries"] = min(query["count"], 9999)
-            for aggregate in ("total", "max"):
-                metrics[name + "_" + aggregate + "_ms"] = int(
-                    max(0, min(query[aggregate], 9999)) * 1000
-                )
-        for name, value in (
-            ("remaining_ms", last_query_budget),
-            ("last_complete_age_ms", age),
-        ):
-            if value is not None:
-                metrics[name] = int(max(0, min(value, 9999)) * 1000)
-        lifecycle_output.record(
-            "history.wait",
-            level="debug",
-            stage=phase,
-            reason="timeout",
-            outcome="failure",
-            metrics=metrics,
-        )
-        return (
-            f"History wait timing: complete-pairs={count(complete_pairs)}; {summary}; "
-            f"last-query={last_query}, remaining-at-start={duration(last_query_budget)}, "
-            f"outcome={last_query_outcome}; last-complete-age={duration(age)}."
-        )
-
-    def record_query(started, outcome):
-        nonlocal last_query_outcome
-        elapsed = max(0, time.monotonic() - started)
-        query = queries[last_query]
-        query["count"] += 1
-        query["total"] += elapsed
-        query["max"] = max(query["max"], elapsed)
-        last_query_outcome = outcome
-
-    def fail(category):
-        if category == "activity-timeout":
-            diagnostic = (
-                f"History wait timeout: phase={phase}; "
-                f"last complete job kinds: {kind_observation}; "
-                f"last complete observation: {observation}."
-            )
-            timing = timing_diagnostic()
-            # These strings contain only the fixed query phases and validated
-            # counts above, never a native payload or an exception's text.
-            lifecycle_output.fixed_detail("debug", diagnostic)
-            lifecycle_output.fixed_detail("debug", timing)
-            error = box.HistoryWaitTimeout(
-                diagnostic,
-                recovery_eligible=job_pairs >= 2 or foreground_pairs >= 2,
-                recovery_reason=recovery_reason,
-                timing_diagnostic=timing,
-                interrupted_foreground=foreground_observed,
-            )
-            # Keep the deadline and routing diagnostics; a native response
-            # decode failure is still a known compatibility refusal.
-            if compatibility_reason is not None:
-                error.history_compatibility_category = compatibility_reason
-            raise error from None
-        error = box.BoxError(f"OpenCode 2.x history wait failed ({category}).")
-        error.interrupted_foreground = foreground_observed
-        error.history_retryable = (
-            category == "activity-api-failed" and compatibility_reason is None
-        )
-        if category in ("invalid-active-response", "invalid-jobs-response"):
-            error.history_compatibility_category = category
-        elif compatibility_reason is not None:
-            error.history_compatibility_category = compatibility_reason
-        lifecycle_output.record(
-            "history.wait",
-            level="debug",
-            stage=phase,
-            reason=(
-                "schema"
-                if getattr(error, "history_compatibility_category", None) is not None
-                else "transport"
-                if category == "activity-api-failed"
-                else "refused"
-            ),
-            outcome="failure",
-        )
-        raise error from None
-
-    if (
-        not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout < 0
-        or not isinstance(interval, (int, float))
-        or not math.isfinite(interval)
-        or interval <= 0
-    ):
-        fail("invalid-wait-options")
-    deadline = time.monotonic() + timeout
-
-    def remaining():
-        budget = deadline - time.monotonic()
-        if budget <= 0:
-            fail("activity-timeout")
-        return budget
-
-    def active_items(response):
-        value = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(value, dict) or any(
-            not box.valid_session_id(ident)
-            or not isinstance(state, dict)
-            or state.get("type") != "running"
-            for ident, state in value.items()
-        ):
-            return None
-        return value
-
-    def job_items(response):
-        value = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(value, list) or any(
-            not isinstance(job, dict)
-            or not isinstance(job.get("id"), str)
-            or not job["id"]
-            or not box.valid_session_id(job.get("sessionID"))
-            or job.get("kind") not in recognized_kinds
-            or job.get("status") not in ("running", "completed", "error", "cancelled")
-            for job in value
-        ):
-            return None
-        return value
 
     def request(target):
-        nonlocal phase, job_pairs, foreground_pairs, recovery_reason
-        nonlocal last_query, last_query_budget
-        nonlocal foreground_observed, compatibility_reason
-        budget = remaining()
-        phase = (
-            "foreground-query"
-            if target == "/api/session/active"
-            else "background-query"
-        )
-        last_query, last_query_budget = phase, budget
-        started = time.monotonic()
+        is_active = target == "/api/session/active"
+        query_name = "foreground-query" if is_active else "background-query"
+        budget, started = waiter.begin_query(query_name)
         try:
             result = api(
                 box,
@@ -2440,7 +2336,13 @@ def wait_history(
                 target,
                 timeout=min(60, budget),
             )
-        except (box.BoxError, OSError, ValueError, subprocess.SubprocessError) as error:
+        except (
+            box.BoxError,
+            OSError,
+            ValueError,
+            RecursionError,
+            subprocess.SubprocessError,
+        ) as error:
             # Never include native errors: they can contain commands, provider
             # values, or private response bodies. Preserve the legacy public
             # deadline category, but a known non-timeout failure invalidates the
@@ -2449,147 +2351,40 @@ def wait_history(
             timed_out = isinstance(error, subprocess.TimeoutExpired) or isinstance(
                 error.__cause__, subprocess.TimeoutExpired
             )
-            record_query(started, "subprocess-timeout" if timed_out else "failed")
-            if isinstance(error, ValueError):
-                compatibility_reason = (
-                    "invalid-active-response"
-                    if target == "/api/session/active"
-                    else "invalid-jobs-response"
-                )
-            if not timed_out:
-                job_pairs = 0
-                foreground_pairs = 0
-                recovery_reason = "activity-api-failed"
-            remaining()
-            fail("activity-api-failed")
-        record_query(started, "returned")
+            compat = (
+                ("invalid-active-response" if is_active else "invalid-jobs-response")
+                if isinstance(error, (ValueError, RecursionError))
+                else None
+            )
+            waiter.fail_query(
+                query_name,
+                time.monotonic() - started,
+                timed_out=timed_out,
+                compatibility_reason=compat,
+            )
+        waiter.record_query_elapsed(query_name, started, "returned")
         value = (
-            active_items(result)
-            if target == "/api/session/active"
-            else job_items(result)
+            waiter.validate_active(result)
+            if is_active
+            else waiter.validate_jobs(result)
         )
-        if target == "/api/session/active" and value is not None:
-            # Keep execution outcome separate from authorization counters. A
-            # later API error cannot prove previously observed work completed.
-            foreground_observed = bool(value)
-        if value is None or (
-            not value
-            if target == "/api/session/active"
-            else any(job["kind"] not in kinds for job in value)
-        ):
-            # A foreground-interruption hint also needs consecutive complete
-            # observations, and must not survive contradictory partial replies.
-            foreground_pairs = 0
-        if value is None or (
-            bool(value)
-            if target == "/api/session/active"
-            else not value or any(job["kind"] not in kinds for job in value)
-        ):
-            # A late successful response can contradict the last complete pair.
-            # Validate/reset BEFORE checking the deadline; it must never leave a
-            # stale routing hint behind. A real request timeout cannot manufacture
-            # a qualifying pair, but does not erase prior validated observations.
-            job_pairs = 0
-            if value is None:
-                recovery_reason = (
-                    "invalid-active-response"
-                    if target == "/api/session/active"
-                    else "invalid-jobs-response"
-                )
-            elif target == "/api/session/active":
-                recovery_reason = "foreground-active"
-            else:
-                recovery_reason = "jobs-empty" if not value else "non-shell-jobs"
-        remaining()
+        waiter.remaining()
         return value
 
-    quiet = 0
-    last_static_sig = None
-    static_pairs = 0
-    static_since = None
     while True:
         active = request("/api/session/active")
         if active is None:
-            fail("invalid-active-response")
+            waiter.fail("invalid-active-response")
 
         jobs = request("/api/experimental/job")
         if jobs is None:
-            fail("invalid-jobs-response")
+            waiter.fail("invalid-jobs-response")
         # A terminal job can still have an unconsumed completion notice. Native
         # reload can also retain cancelled shell jobs indefinitely. Neither age
         # nor status proves it safe to ignore one: report counts, do not waive it.
-        counts = {"foreground": len(active)}
-        for status in ("running", "completed", "error", "cancelled"):
-            counts["jobs-" + status] = sum(job["status"] == status for job in jobs)
-        observation = ", ".join(
-            f"{name}={value if value < 10000 else '9999+'}"
-            for name, value in counts.items()
-        )
-        kind_counts = {
-            kind: sum(job["kind"] == kind for job in jobs) for kind in recognized_kinds
-        }
-        kind_observation = ", ".join(
-            f"{kind}={count if count < 10000 else '9999+'}"
-            for kind, count in kind_counts.items()
-        )
-        last_counts = {
-            name.replace("-", "_"): min(count, 9999)
-            for name, count in (counts | kind_counts).items()
-        }
-        complete_pairs += 1
-        last_complete = time.monotonic()
-        # This requests only a post-STOP snapshot, never a live readiness waiver.
-        # Durable shell rows can hydrate as running on the next owner. The
-        # ordinary timeout already stops genuine pending work too; recovery must
-        # preserve that failure/interruption result, irrespective of job status.
-        job_pairs = (
-            job_pairs + 1
-            if not active and jobs and all(job["kind"] in kinds for job in jobs)
-            else 0
-        )
-        foreground_pairs = (
-            foreground_pairs + 1
-            if profile in history_reader.SUBAGENT_SNAPSHOT_PROFILES
-            and active
-            and all(job["kind"] in kinds for job in jobs)
-            else 0
-        )
-        if job_pairs:
-            recovery_reason = insufficient
-        quiet = quiet + 1 if not active and not jobs else 0
-        if quiet == 2:
+        if waiter.record_pair(active, jobs):
             return
-        if after_exit_cancel and (active or jobs):
-            sig = (
-                frozenset(active.keys()),
-                frozenset((job["id"], job["kind"], job["status"]) for job in jobs),
-            )
-            if sig == last_static_sig:
-                static_pairs += 1
-            else:
-                last_static_sig = sig
-                static_pairs = 1
-                static_since = last_complete
-            static_elapsed = last_complete - static_since
-            if (
-                not active
-                and job_pairs >= 10
-                and static_pairs >= 10
-                and static_elapsed >= 2.0
-            ) or (
-                active
-                and foreground_pairs >= 15
-                and static_pairs >= 15
-                and static_elapsed >= 3.0
-            ):
-                phase = "poll-delay"
-                fail("activity-timeout")
-        elif after_exit_cancel:
-            last_static_sig = None
-            static_pairs = 0
-            static_since = None
-        phase = "poll-delay"
-        time.sleep(min(interval, remaining()))
+        waiter.sleep_poll_delay()
 
 
 class Owner:
@@ -2690,6 +2485,16 @@ class Owner:
         script = (box.PACKAGE / "opencode_v2_io.py").read_text()
         execution_data = self.data
         worker = [*_SYSTEM_PYTHON_HELPER, "-c", script, "lease", box.CONTAINER_OPENCODE]
+        if not (named or guest):
+            if __package__:
+                from . import native_tabs
+            else:
+                import native_tabs
+            port = native_tabs.owner_port(
+                self.data.get("opencode_version"), self.data["id"]
+            )
+            if port:
+                worker.append(str(port))
         if named:
             if __package__:
                 from . import web_named_protocol
@@ -3388,11 +3193,12 @@ class NativeResponseHeaders:
 
     LIMIT = 65536
 
-    def __init__(self, pairing_route=None):
+    def __init__(self, pairing_route=None, *, rune_redirect=None):
         self.pending = bytearray()
         self.header_bytes = 0
         self.complete = False
         self.pairing_route = pairing_route
+        self.rune_redirect = rune_redirect
 
     def feed(self, data):
         if self.complete:
@@ -3433,14 +3239,18 @@ class NativeResponseHeaders:
                     name = name.lower()
                     if name in (b"connection", b"keep-alive"):
                         continue
-                    if (
-                        self.pairing_route is not None
-                        and not paired
-                        and name == b"location"
-                        and value.strip() == b"/"
-                    ):
-                        field = b"Location: " + self.pairing_route().encode()
-                        paired = True
+                    if not paired and name == b"location":
+                        location = value.strip()
+                        if self.pairing_route is not None and location == b"/":
+                            field = b"Location: " + self.pairing_route().encode()
+                            paired = True
+                        elif (
+                            status == 302
+                            and self.rune_redirect is not None
+                            and location == self.rune_redirect[0]
+                        ):
+                            field = b"Location: " + self.rune_redirect[1]
+                            paired = True
                     rewritten.append(field)
                 rewritten.append(b"Connection: close")
                 output.extend(b"\r\n".join(rewritten) + b"\r\n\r\n")
@@ -3747,10 +3557,31 @@ class Gateway:
                     headers.extend(data)
                 if b"\r\n\r\n" not in headers:
                     return
+                pairing = headers.startswith(b"GET /auth/connect/")
+                rune_redirect = None
+                override = self.connection.get("web_session_override")
+                if (
+                    pairing
+                    and override
+                    and (
+                        request := re.match(
+                            rb"GET /auth/connect/([A-Za-z0-9_-]{22}) HTTP/1\.[01]\r\n",
+                            headers,
+                        )
+                    )
+                ):
+                    if not self.box.valid_session_id(override):
+                        return
+                    # Rune reads the selection from the query and redeems the
+                    # one-use code from the fragment in the stock browser.
+                    fragment = b"#pair=" + request[1]
+                    rune_redirect = (
+                        b"/" + fragment,
+                        b"/?session=" + override.encode("ascii") + fragment,
+                    )
                 response = NativeResponseHeaders(
-                    self.session_route
-                    if bytes(headers).startswith(b"GET /auth/connect/")
-                    else None
+                    self.session_route if pairing else None,
+                    rune_redirect=rune_redirect,
                 )
                 child.stdin.write(headers)
                 child.stdin.flush()
@@ -3802,11 +3633,7 @@ class Gateway:
         """A selected native row, never the default chooser/entry route."""
         if not self.box.valid_session_id(ident):
             raise self.box.BoxError("Invalid native web session ID.")
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        return web_sessions.native_session_route(self.url, ident)
+        return native_session_route(self.url, ident)
 
     def __exit__(self, *_):
         self.closed.set()
@@ -3822,6 +3649,34 @@ class Gateway:
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=3)
+
+
+def native_session_route(url, ident):
+    """Build the native OpenCode /server/:serverKey/session/:id route."""
+    encoded = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    return "/server/" + encoded + "/session/" + ident
+
+
+def explicit_session(box, data, connection, ident, *, timeout=None):
+    """Explicit selection only; existing identity in this private DB, not history guessing."""
+    if not box.valid_session_id(ident):
+        raise box.BoxError("Invalid explicit web session ID.")
+    if __package__:
+        from . import opencode_v2_io
+    else:
+        import opencode_v2_io
+    found = box.workspace_service.web_session_catalog(
+        box,
+        data,
+        connection,
+        [ident],
+        **({"timeout": timeout} if timeout is not None else {}),
+    )
+    if len(found) != 1 or opencode_v2_io.web_session_info(found[0])["id"] != ident:
+        raise box.BoxError(
+            "Explicit web session is unavailable in this private service."
+        )
+    return found[0]
 
 
 @contextlib.contextmanager
@@ -3844,11 +3699,7 @@ def open_web_session(box, data, connection, args):
     options = {"selection_snapshot_reader": ui_state.read_snapshot}
     override = getattr(args, "web_session", None)
     if override is not None:
-        if __package__:
-            from . import web_sessions
-        else:
-            import web_sessions
-        web_sessions.explicit_session(box, data, connection, override)
+        explicit_session(box, data, connection, override)
         connection = {**connection, "web_session_override": override}
     with Gateway(box, data, connection, args.port, **options) as gateway:
         pair = api(box, data, connection, "POST", "/api/pair")

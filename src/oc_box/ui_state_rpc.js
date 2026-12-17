@@ -1,5 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc"
-import { nonce, validReport } from "./ui_state_memory.js"
+import { nonce, sessionID, validReport } from "./ui_state_memory.js"
 
 // Standard Schema V1 is a public portable RPC schema, without a dependency or
 // a transforming JSON-Schema decoder. Never strip or echo unrecognized fields.
@@ -40,6 +40,18 @@ export const UIState = Rpc.define({
         nonce(value.generation) && nonce(value.ownerClient)),
       output: snapshot,
     },
+    tabAction: {
+      input: schema((value) => object(value, ["generation", "ownerClient", "action", "sessionID"]) &&
+        nonce(value.generation) && nonce(value.ownerClient) &&
+        ["close", "open"].includes(value.action) && sessionID(value.sessionID)),
+      output: accepted,
+    },
   },
-  events: {},
+  events: {
+    tabAction: {
+      schema: schema((value) => object(value, ["generation", "targetClient", "action", "sessionID"]) &&
+        nonce(value.generation) && nonce(value.targetClient) &&
+        ["close", "open"].includes(value.action) && sessionID(value.sessionID)),
+    },
+  },
 })

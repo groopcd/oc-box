@@ -248,11 +248,16 @@ class LocalExec:
         )
         command = command[index + 1 :]
         if self.history_only:
+            marker = (
+                history_reader._STDIN_BOOTSTRAP
+                if history_reader._STDIN_BOOTSTRAP in command
+                else self.reader_script
+            )
             require(
-                self.reader_script in command,
+                marker in command,
                 "Source action escaped the production history reader.",
             )
-            action = command[command.index(self.reader_script) + 1]
+            action = command[command.index(marker) + 1]
             require(action in ("lease", "command"), "Unexpected reader helper action.")
             self.leases += action == "lease"
         kwargs.update(env=env, cwd=cwd)
@@ -288,6 +293,8 @@ def scheduler_layout(connection):
     columns = {
         row[1]: row for row in connection.execute(f'PRAGMA table_xinfo("{table}")')
     }
+    if table == "automation" and "timeout" in columns:
+        expected["timeout"] = "TEXT"
     require(
         set(columns) == set(expected)
         and all(

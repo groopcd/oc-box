@@ -103,7 +103,9 @@ class NamedStudioChatTests(unittest.TestCase):
             challenge_id=challenge.challenge_id,
             ke3=pake.PROOF,
         ).value.encode("ascii")
-        with patch.object(web_native_pair, "_read_bridge", return_value=_COOKIE):
+        with patch.object(
+            web_native_pair, "_read_bridge", return_value=("cookie", _COOKIE)
+        ):
             self.token = app.ingress.confirm(
                 method="POST",
                 target=web_app_ingress.CONFIRM_PATH,

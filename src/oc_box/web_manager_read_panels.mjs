@@ -59,7 +59,9 @@ const logMetrics = words(`sessions exported unchanged updated pending interrupte
   archive_check_ms export_ms archive_ms destination_ms db_fastpath_hits foreground jobs_running
   jobs_completed jobs_error jobs_cancelled shell subagent image video codemode complete_pairs foreground_queries
   background_queries foreground_total_ms foreground_max_ms background_total_ms background_max_ms remaining_ms
-  last_complete_age_ms opencode_major opencode_minor opencode_patch`);
+  last_complete_age_ms opencode_major opencode_minor opencode_patch pending_assistant_tail pending_running_shell
+  pending_running_compaction pending_active_session pending_source_changed pending_unavailable
+  bg_synced bg_cli_fallback bg_skipped_busy bg_deferred_host bg_deferred_large bg_errors`);
 
 const containerStates = ["configured", "created", "running", "stopped", "paused", "exited",
   "removing", "stopping", "missing", "unavailable"];

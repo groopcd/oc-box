@@ -59,6 +59,12 @@ _HISTORY_RUNTIME = (
     "history_overlap_writer.py",
     "host_archive_service.py",
     "live_history_sync.py",
+    "live_history_worker.py",
+    "history_activity_wait.py",
+    "history_sync_cache.py",
+    "history_sync_engine.py",
+    "history_sync_policy.py",
+    "history_sync_reporting.py",
     "history_write_intent.py",
 )
 
@@ -80,6 +86,7 @@ _WEB_RUNTIME_FILES = (
     "web_manager_page.py",
     "web_manager_bootstrap.mjs",
     "web_manager_live_panels.mjs",
+    "web_manager_slash.mjs",
     "web_manager_studio.css",
     "web_manager_frame_bootstrap.mjs",
     "web_manager_session_panel.mjs",
@@ -133,6 +140,7 @@ _WEB_RUNTIME_FILES = (
     "web_guest_worker_drain.py",
     "web_studio_guest.py",
     "web_studio_attach.py",
+    "web_studio_commands.py",
     "web_studio_attach_exchange.py",
     "web_studio_guest_binding.py",
     "web_studio_guest_cookie_duplex.py",

@@ -43,6 +43,56 @@ def wire(site, method, path, *, origin=None, body=b"", headers=()):
 
 
 class IngressTests(GuestOwnerFixture, unittest.TestCase):
+    def test_alternate_view_basic_credentials_are_no_longer_accepted(self):
+        native_site = SimpleNamespace(
+            role=ports.Role.NATIVE,
+            authority="native." + "a" * 32 + ".localhost:13457",
+        )
+        native_site.origin = "http://" + native_site.authority
+        manager = SimpleNamespace(
+            role=ports.Role.MANAGER,
+            authority="manager." + "a" * 32 + ".localhost:13456",
+        )
+        manager.origin = "http://" + manager.authority
+        profile = stock_session.selected_session(
+            native_site.origin,
+            "ses_fixture",
+            "/synthetic/project",
+            live=True,
+        )
+        authorization = b"Authorization: Basic " + base64.b64encode(
+            b"opencode:rune-" + _WORD
+        )
+
+        def parse(site, method, path, *, headers=(authorization,)):
+            request = wire(site, method, path, headers=headers)
+            return ingress._head(
+                request.partition(b"\r\n\r\n")[0],
+                site,
+                stock_version="2.6.1",
+                selected=profile,
+                deferred_mount=True,
+                chat=True,
+            )
+
+        for site, verb, path in (
+            (manager, b"GET", ingress.MANAGER_PATH),
+            (native_site, b"GET", profile.detail),
+            (native_site, b"GET", b"/api/session/ses_foreign"),
+            (native_site, b"GET", b"/boot.js?v=abcd"),
+            (native_site, b"POST", b"/?session=ses_fixture"),
+        ):
+            with self.subTest(role=site.role, method=verb, path=path):
+                with self.assertRaises(ingress.IngressError):
+                    parse(site, verb, path)
+        cookie = b"Cookie: opencode_session_13457=" + b"r" * 10 + b"." + b"s" * 43
+        self.assertIs(
+            parse(native_site, b"GET", profile.detail, headers=(cookie,))[0],
+            ingress.Operation.STOCK_SESSION,
+        )
+        with self.assertRaises(ingress.IngressError):
+            parse(native_site, b"GET", profile.detail, headers=(authorization, cookie))
+
     def test_selected_send_only_frames_both_sends_and_only_its_model_prelude(self):
         manager = SimpleNamespace(
             role=ports.Role.MANAGER,

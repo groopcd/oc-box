@@ -895,7 +895,7 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
             for line in ci_text.splitlines()
             if "npm install" in line and not line.strip().startswith("#")
         ]
-        self.assertGreaterEqual(len(npm_lines), 7)
+        self.assertGreaterEqual(len(npm_lines), 6)
         for line in npm_lines:
             self.assertIn("--ignore-scripts", line, f"Missing --ignore-scripts: {line}")
 

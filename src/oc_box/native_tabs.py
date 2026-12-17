@@ -1,12 +1,14 @@
 """Read-only native tab membership; never history inventory or last-active state.
 
-Contract checked in native v2.2.6, v2.2.7 and v2.3.0 sources:
+Contract checked in native v2.2.6, v2.2.7, v2.3.0 and v2.6.1:
 packages/tui/src/context/{session-tabs,storage}.tsx and config/index.tsx.
 Standard published builds use channel ``latest``. cli.json chooses the scope;
-state/opencode/latest/tui/tabs.json stores ordered membership, NOT active focus.
+state/opencode/latest/tui/tabs.json (or tabs-<server hash>.json from 2.6)
+stores ordered membership, NOT active focus.
 Only the separate private container home is inspected. Native owns every write.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -20,7 +22,8 @@ from pathlib import Path, PurePosixPath
 
 # Opening a browser is explicit browsing. Using saved membership to choose an
 # automatic startup/default session retains its separately audited versions.
-AUTO_RESUME_RELEASES = frozenset(("2.2.6", "2.2.7", "2.3.0"))
+LEGACY_AUTO_RESUME_RELEASES = frozenset(("2.2.6", "2.2.7", "2.3.0"))
+AUTO_RESUME_RELEASES = LEGACY_AUTO_RESUME_RELEASES | {"2.6.1"}
 MAX_PREFERENCES = 256 * 1024
 MAX_STATE = 1024 * 1024
 MAX_TABS = 4096
@@ -62,6 +65,19 @@ def supports_web_tabs(release):
         and re.fullmatch(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", release)
         is not None
     )
+
+
+def _per_server(release):
+    return supports_web_tabs(release) and int(release.split(".")[1]) >= 6
+
+
+def owner_port(release, workspace):
+    """Keep the normal workspace owner's private loopback URL stable across runs."""
+    if not _per_server(release):
+        return 0
+    if not isinstance(workspace, str) or not re.fullmatch(r"[0-9a-f]{32}", workspace):
+        raise TabError("Native tab state needs a verified workspace ID.")
+    return 20000 + int(workspace[:4], 16) % 10000
 
 
 def _id(value):
@@ -166,7 +182,7 @@ def _read(home, relative, limit):
         return b"".join(chunks).decode("utf-8")
 
 
-def read_snapshot(home, directory, release):
+def read_snapshot(home, directory, release, server_url=None):
     """Local/container file probe. No native CLI/API, environment read or writes.
 
     ``missing`` alone permits the legacy selection policy. A saved empty active
@@ -205,10 +221,19 @@ def read_snapshot(home, directory, release):
             return Snapshot("missing", scope=scope, reason="disabled")
     except (ValueError, TypeError, RecursionError):
         return _bad("invalid-preferences")
+    filename = "tabs.json"
+    if server_url is not None and _per_server(release):
+        if not isinstance(server_url, str):
+            return _bad("transport")
+        match = re.fullmatch(r"(http://127\.0\.0\.1:[1-9][0-9]{0,4})/?", server_url)
+        if match is None or int(match[1].rsplit(":", 1)[1]) > 65535:
+            return _bad("transport")
+        key = hashlib.sha256(match[1].encode("ascii")).hexdigest()
+        filename = f"tabs-{key}.json"
     try:
         text = _read(
             home,
-            (".local", "state", "opencode", "latest", "tui", "tabs.json"),
+            (".local", "state", "opencode", "latest", "tui", filename),
             MAX_STATE,
         )
     except FileNotFoundError:
@@ -313,6 +338,7 @@ def inspect(box, data, *, connection, timeout=2, engine_env=None):
                         "home": data["home"],
                         "directory": box.container_project(data),
                         "release": release,
+                        "server_url": connection["url"],
                     }
                 ),
             ],

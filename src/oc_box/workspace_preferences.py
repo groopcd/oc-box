@@ -39,6 +39,14 @@ DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
+WEB_THEMES = ("navy", "slate", "contrast")
+WEB_DEFAULTS = {
+    "auto_refresh": True,
+    "refresh_interval": 2,
+    "theme": "navy",
+    "inline_timestamps": True,
+    "session_blink": True,
+}
 FILE_NAME = "ui-preferences.json"
 LOCK_NAME = ".ui-preferences.lock"
 MAX_BYTES = 16 * 1024
@@ -66,6 +74,7 @@ INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
 INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
+INVALID_WEB = "Web Studio preferences are invalid or out of bounds."
 UNSAFE_STORAGE = "Workspace preference storage is unsafe or unavailable."
 BUSY = "Workspace preferences are busy; retry the command."
 SAVE_UNVERIFIED = "Workspace preference saving could not be verified; read preferences before retrying."
@@ -390,12 +399,32 @@ def _bounded_tree(value):
         raise PreferenceError(INVALID_DATA) from None
 
 
+def _valid_web(web):
+    if not isinstance(web, dict):
+        return False
+    if "auto_refresh" in web and type(web["auto_refresh"]) is not bool:
+        return False
+    if "refresh_interval" in web and (
+        type(web["refresh_interval"]) is not int
+        or not 1 <= web["refresh_interval"] <= 60
+    ):
+        return False
+    if "theme" in web and web["theme"] not in WEB_THEMES:
+        return False
+    if "inline_timestamps" in web and type(web["inline_timestamps"]) is not bool:
+        return False
+    if "session_blink" in web and type(web["session_blink"]) is not bool:
+        return False
+    return True
+
+
 def _preferences(directory):
     raw, info = _read_file(directory, FILE_NAME, private=True, maximum=MAX_BYTES)
     if raw is None:
         return {"host_drop": DEFAULT_HOST_DROP}, None, None
     value = _decode(raw)
     addons = value.get("addons", {}) if isinstance(value, dict) else None
+    web = value.get("web", {}) if isinstance(value, dict) else None
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
@@ -407,6 +436,7 @@ def _preferences(directory):
         or any(
             name in addons and type(addons[name]) is not bool for name in ADDON_DEFAULTS
         )
+        or not _valid_web(web)
         or any(
             name in value and type(value[name]) is not bool
             for name in (
@@ -831,6 +861,7 @@ def set_preferences(
     features_sidebar=None,
     startup_logo=None,
     addon=None,
+    web=None,
 ):
     """Atomically save explicit choices, preserving other fields under the lock."""
     updates = {}
@@ -868,12 +899,20 @@ def set_preferences(
         or type(addon[1]) is not bool
     ):
         raise PreferenceError(INVALID_ADDON)
+    if web is not None and (
+        not isinstance(web, dict)
+        or any(key not in WEB_DEFAULTS for key in web)
+        or not _valid_web(web)
+    ):
+        raise PreferenceError(INVALID_WEB)
 
     def apply(current):
         value = {**current, "version": 1, "workspace": workspace_id, **updates}
         if addon is not None:
             name, enabled = addon
             value["addons"] = {**current.get("addons", {}), name: enabled}
+        if web is not None:
+            value["web"] = {**current.get("web", {}), **web}
         return value
 
     with _directory(workspace_path, workspace_id) as directory:

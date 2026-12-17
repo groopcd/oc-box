@@ -294,9 +294,19 @@ export function adapt(module, id) {
             ? content.filter(item => item.type === "text").map(item => item.text).join("\n") : ""
           const value = { title: event.result.metadata?.title || event.tool, output: text, metadata: { ...event.result.metadata } }
           await hooks["tool.execute.after"]({ tool: alias(event.tool), sessionID: event.sessionID, callID: event.id, args: event.input }, value)
-          if (value.output !== text) event.result.content = typeof content === "string" ? value.output : [
-            { type: "text", text: value.output }, ...(Array.isArray(content) ? content.filter(item => item.type !== "text") : []),
-          ]
+          if (value.output !== text) {
+            event.result.content = typeof content === "string" ? value.output : [
+              { type: "text", text: value.output }, ...(Array.isArray(content) ? content.filter(item => item.type !== "text") : []),
+            ]
+            // Code Mode reads structured output before rendered content. Only
+            // rewrite recognized text representations and retain other fields.
+            const structured = event.result.output
+            if (structured === text) event.result.output = value.output
+            else if (event.tool === "shell" && typeof structured?.output === "string" &&
+                     structured.output && (text === structured.output || text.startsWith(structured.output + "\n"))) {
+              event.result.output = { ...structured, output: value.output }
+            }
+          }
           event.result.metadata = { ...value.metadata, title: value.title }
         })
       }

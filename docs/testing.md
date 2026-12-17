@@ -76,17 +76,18 @@ not a deprecated feature that can be removed from the regression suite.
 ### Current OpenCode npm upgrade and advisories
 
 The reusable source CI runs `tests/smoke_runtime_upgrade_v2.py` in addition
-to the pinned integration and 2.3 history suites. It checks cold `2.2.6`
-owning preparation and warm reuse, then installs OpenCode 2.3.0, upgrades the
-same private npm global prefix, and runs owning
-preparation against 2.4.0 and the latest stable 2.x resolved by npm (once
-if they match). It checks that a synthetic session survives, the required
+to the floor (`1.19.5` + `2.2.6`, `2.3.0`), series (`~2.3.0`, `~2.4.0`), and
+current (`@opencode/cli@2`) integration suites. It checks cold `2.2.6`
+owning preparation and warm reuse, runs the `2.3.2 → 2.4.0` incident regression
+with scoped SDK override and native registry plugin verification, and upgrades
+`2.3.0 → latest` stable 2.x resolved by npm with the `@latest` canary checks
+(`db_session_hashes`, `history_reader` 2.x schema, and `host_archive_service`).
+It checks that a synthetic session survives, the required
 Build plugin becomes active, and a second launch does not reinstall the CLI
 or SDK. It substitutes a local process for `podman exec`; distro package
 selection and live Podman behavior still need their own checks.
 
-The exact incident regression also runs `2.3.2 → 2.4.0` in that native
-fixture. A focused native `2.4.1 → 2.4.2` run also verified the scoped SDK
+A focused native `2.4.1 → 2.4.2` run also verified the scoped SDK
 overrides, retained session, Build plugin, and warm cache. The runtime
 safeguard unit fixtures separately exercise ordinary startup without enrollment
 (including saved device mappings), strict opt-in preflight, and warning-only
@@ -259,29 +260,34 @@ and MCP dependency graphs; no private dependency names are sent to npm audit.
 The launcher still matches the exact host OpenCode version rather than
 silently switching the workspace to whatever npm currently labels latest.
 
-The latest-stable-2.x web job also runs the production session archive sync
-fixture against the resolved native executable. This covers scoped native
-exports/imports, retained and pending history, and actual quiet detection
-after a held shell. It uses synthetic databases and substituted transport,
-not rootless Podman.
+The current-stable-2.x CI job (`opencode-v2-current`, resolving `@opencode/cli@2`)
+runs Studio live attach, public TUI reports, Ctrl-click handoff, host drop,
+image preview preferences, host credential round trip, session archive sync,
+activity timeline / inline timestamps, quiet history source lease, attachment
+broker / direct-queue probe, and all three retained-subagent/foreground/abrupt
+Reader recovery regressions against the resolved native executable. It uses
+synthetic databases and substituted transport, not rootless Podman.
 
-The 2.4 recovery CI job pins public Linux x64 executables for 2.4.0 and 2.4.1 and runs
-the retained-subagent, graceful foreground/queued-input and abrupt foreground
-Reader regressions. This does not replace the older native matrix or the
-source-pinned external-host gate. Read-only guard tests separately cover
-machine state, unsafe/stale blobs and durable video keys (including WAL-only
-rows with an empty `job` table). A successful snapshot archives settled
-history; it does not clear jobs, consume inbox entries, or prove that an
-interrupted response completed.
+The maintained series CI matrix (`opencode-v2-series`, resolving `~2.3.0` and
+`~2.4.0`) covers the latest patches of the 2.3.x (full three-mode Reader
+recovery on the `automation` layout) and 2.4.x (`SNAPSHOT_24` Reader recovery,
+quiet history source lease, activity timeline / inline timestamps, and
+direct-queue probe attachments) series without per-patch workflow pins. This
+does not replace the floor native checks or the source-pinned external-host
+gate. Read-only guard tests separately cover machine state, unsafe/stale blobs
+and durable video keys (including WAL-only rows with an empty `job` table). A
+successful snapshot archives settled history; it does not clear jobs, consume
+inbox entries, or prove that an interrupted response completed.
 
-The exact OpenCode 2.3.0 V2-only CI job also runs the native smoke and the
-offline native contracts for `tools/test_v2_lifecycle_podman.py` and the
-exact-version global-vault helpers. The lifecycle host
-runner separately covers encrypted full and portable restores, refusal before
-destructive actions, retained sessions and reset on disposable rootless Podman
-state. The CI job neither requires OpenCode 1.x nor exercises those live
-Podman operations. It does not replace the pinned dual-version regressions or
-the current-2.3 history job.
+The combined OpenCode 2.3.0 floor CI job (`opencode-v23-floor`) runs the
+V2-only native smoke, the offline native contracts for
+`tools/test_v2_lifecycle_podman.py` and the exact-version global-vault helpers,
+and the 2.3.0 `schedule`-table retained-subagent Reader regression. The
+lifecycle host runner separately covers encrypted full and portable restores,
+refusal before destructive actions, retained sessions and reset on disposable
+rootless Podman state. The CI job neither requires OpenCode 1.x nor exercises
+those live Podman operations. It does not replace the pinned dual-version
+regressions or the `~2.3.0` / `~2.4.0` / `@opencode/cli@2` series jobs.
 
 ### Command help
 
@@ -2113,6 +2119,9 @@ failure behavior. `test_native_tabs` checks bounded read-only native state and
 selection; `test_native_tab_routing` composes that policy with actual launcher
 selection and controller callbacks. Closing tabs must not remove exported
 sessions, invent a conversation at home or reactivate archived roots.
+On OpenCode 2.6 and later, `tests/smoke_ui_state_v2.py` also checks that the
+native client restores its saved tabs after the private server restarts on
+the same loopback URL. The reader selects only the file for that URL.
 
 Controller `info` refreshes hold a temporary metadata lease; only `attach`
 retains it after the reply. Admission inventory uses the isolated providerless
@@ -2120,10 +2129,11 @@ client transport with an explicit existing endpoint, never owner credential
 forwarding or an implicitly discovered source. Session-bound clients refuse
 an unbound home state; location/catalog clients may retain their normal lease.
 
-The provider-free native 2.3.0 PTY fixtures exercise literal rendered X-close,
-final-tab close, quit/relaunch, explicit picker reopening, and real preference
-changes followed by production config refresh. Native owns every tab/preference
-write. Messages and source/host preservation are independently checked:
+The provider-free native tab PTY fixture exercises literal rendered X-close,
+final-tab close, quit/relaunch, and explicit picker reopening on 2.3.0 and
+2.6.1. The preference fixtures verify real changes followed by production
+config refresh on 2.3.0. Native owns every tab/preference write. Messages and
+source/host preservation are independently checked:
 
 ```sh
 python3 -B tests/smoke_native_tabs_v2.py --opencode /srv/native/opencode-2.3.0

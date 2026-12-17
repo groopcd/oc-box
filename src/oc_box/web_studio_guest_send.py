@@ -30,10 +30,31 @@ class _Peer:
     """Bounded HTTP exchange on one already owned OGD pipe pair."""
 
     def __init__(
-        self, tunnel, binding, cookie, deadline, *, check, current, identity=None
+        self,
+        tunnel,
+        binding,
+        cookie,
+        deadline,
+        *,
+        check,
+        current,
+        identity=None,
+        auth_header=None,
     ):
         if web_studio_guest._native_headers(binding, cookie) is None:
             _refuse()
+        if auth_header is not None:
+            if (
+                type(auth_header) is not tuple
+                or len(auth_header) != 2
+                or auth_header[0] not in ("Authorization", "Cookie")
+                or type(auth_header[1]) is not str
+                or not auth_header[1]
+            ):
+                _refuse()
+            self._auth_line = f"{auth_header[0]}: {auth_header[1]}"
+        else:
+            self._auth_line = "Cookie: " + cookie
         self.tunnel = tunnel
         self._binding = binding
         self._cookie = cookie
@@ -80,22 +101,23 @@ class _Peer:
         closing=False,
         limit=web_studio_send._MAX_REPLY,
         raw=False,
+        form_write=False,
     ):
         if self._pending or self.post_attempted:
             _refuse()
         self._current()
-        post = body is not None
-        closing = closing or post
+        method = "POST" if body is not None else "DELETE" if form_write else "GET"
+        closing = closing or method != "GET"
         fields = [
-            f"{'POST' if post else 'GET'} {path} HTTP/1.1",
+            f"{method} {path} HTTP/1.1",
             "Host: " + self._binding.authority,
             "Origin: " + self._binding.origin,
-            "Cookie: " + self._cookie,
+            self._auth_line,
             "Accept: application/json",
             "Accept-Encoding: identity",
             "Connection: " + ("close" if closing else "keep-alive"),
         ]
-        if post:
+        if body is not None:
             fields += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
         wire = ("\r\n".join(fields) + "\r\n\r\n").encode("ascii") + (body or b"")
         if len(wire) > web_guest_duplex_worker.MAX_DATA:
@@ -107,12 +129,12 @@ class _Peer:
         self._current()
         if self.tunnel.ended or not self.tunnel.send(wire):
             _refuse()
-        if post:
+        if method != "GET":
             # The next poll can put bytes on the native socket. From here,
             # uncertainty is not grounds for retry or replay.
             self.post_attempted = True
         response = web_studio_send._read_reply(
-            self._recv, closing=closing, limit=limit, raw=raw
+            self._recv, closing=closing, limit=limit, raw=raw, no_content=form_write
         )
         if self._pending:
             _refuse()

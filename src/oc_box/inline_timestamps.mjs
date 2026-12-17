@@ -8,7 +8,7 @@ const MAX_ROWS = 512
 const MESSAGE_ID = /^msg[A-Za-z0-9_-]{1,125}$/
 const TOOL_ID = /^[A-Za-z0-9_.-]{1,128}$/
 const SESSION_ID = /^ses[A-Za-z0-9_-]{1,125}$/
-const COMPLETION_SOURCES = new Set(["shell", "subagent"])
+const COMPLETION_SOURCES = new Set(["shell", "subagent", "generate_image", "generate_video", "codemode"])
 
 function isID(value, pattern) {
   return typeof value === "string" && pattern.test(value)
@@ -41,14 +41,32 @@ export function transcriptTimes(messages) {
       times.set(id, { time: message.time.created, unknown: false, notice: true })
     }
     if (message?.type !== "assistant" || !Array.isArray(message.content) || message.content.length > MAX_PARTS) continue
+    const completed = message.time?.completed
+    const canLabelReply = validTime(completed)
     const parts = new Map()
+    let textIndex = 0
+    let lastTextPart
     for (const part of message.content) {
+      if (part?.type === "text") {
+        // Native part IDs count all text parts, including blank ones that
+        // the transcript does not render. Look up the exact anchor below.
+        const partID = `text:${textIndex++}`
+        if (canLabelReply && typeof part.text === "string" && /\S/u.test(part.text)) {
+          lastTextPart = partID
+        }
+        continue
+      }
       if (part?.type !== "tool" || !isID(part.id, TOOL_ID)) continue
       const key = `session-part:${id}:${part.id}`
       parts.set(key, parts.has(key) ? undefined : toolTime(part.time))
     }
     for (const [key, value] of parts) {
       if (value) times.set(key, value)
+    }
+    if (lastTextPart !== undefined) {
+      times.set(`session-part:${id}:${lastTextPart}`, {
+        time: completed, unknown: false, replyRef: { messageID: id, partID: lastTextPart },
+      })
     }
   }
   return times
@@ -80,23 +98,34 @@ function findOne(root, matches) {
   return match
 }
 
+function pendingNoticeIDs(pending) {
+  if (!Array.isArray(pending) || pending.length > MAX_ROWS) return
+  const ids = new Set()
+  for (const item of pending) {
+    if (typeof item?.id !== "string") return
+    ids.add(item.id)
+  }
+  return ids
+}
+
 function completionRows(times, anchors, pending) {
   const rows = new Map()
-  if (!anchors || !Array.isArray(pending) || pending.length > MAX_ROWS) return rows
-  const pendingIDs = new Set()
-  for (const item of pending) {
-    if (typeof item?.id !== "string") return rows
-    pendingIDs.add(item.id)
-  }
+  if (!anchors) return rows
+  const pendingIDs = pendingNoticeIDs(pending)
   for (const [id, stamp] of times) {
-    // The projected creation timestamp can change when a queued notice is
-    // delivered. Wait for the settled transcript record.
-    if (!stamp.notice || pendingIDs.has(id)) continue
-    const anchor = anchors.get({ type: "part", ref: { messageID: id, partID: "message" } })
-    const ref = anchor?.target?.ref
+    // Queued notices can change timestamp on delivery. Assistant replies
+    // instead have their own recorded completion time and text-part anchor.
+    let ref = stamp.replyRef
+    if (stamp.notice && pendingIDs && !pendingIDs.has(id)) {
+      ref = { messageID: id, partID: "message" }
+    }
+    if (!ref) continue
+    const anchor = anchors.get({ type: "part", ref: { ...ref } })
+    const target = anchor?.target
     const row = anchor?.node
-    if (anchor?.target?.type !== "part" || ref?.messageID !== id || ref.partID !== "message" ||
-        !visible(row) || (row.id != null && row.id !== id)) continue
+    if (target?.type !== "part" || target.ref?.messageID !== ref.messageID ||
+        target.ref?.partID !== ref.partID || !visible(row) ||
+        (row.id != null && row.id !== ref.messageID && row.id !== id)) continue
     rows.set(row, rows.has(row) ? undefined : id)
   }
   return rows
@@ -105,12 +134,12 @@ function completionRows(times, anchors, pending) {
 function placements(root, times, column, decorations, completion) {
   const result = new Map()
   if (!times.size) return result
-  let notices
-  try { notices = completionRows(times, completion?.anchors, completion?.pending) } catch { notices = new Map() }
+  let anchored
+  try { anchored = completionRows(times, completion?.anchors, completion?.pending) } catch { anchored = new Map() }
   const rowID = (row) => {
-    if (notices.has(row)) return notices.get(row)
+    if (anchored.has(row)) return anchored.get(row)
     const stamp = times.get(row.id)
-    if (stamp && !stamp.notice) return row.id
+    if (stamp && !stamp.notice && !stamp.replyRef) return row.id
   }
   // This is a private layout, not a native plugin slot. Require one visible
   // session pane and a unique scrollbox with matching *direct* transcript rows.

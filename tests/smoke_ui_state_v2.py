@@ -358,7 +358,8 @@ class LocalTransport:
 class Client(PreferencesClient):
     def __init__(self, transport, selected, observer, *, owner):
         binary = transport.box.CONTAINER_OPENCODE
-        connection = {**transport.connection, "url": observer.url}
+        url = observer.url if observer is not None else transport.connection["url"]
+        connection = {**transport.connection, "url": url}
         command = transport.command(
             transport.box,
             transport.data,
@@ -367,7 +368,7 @@ class Client(PreferencesClient):
                 binary,
                 str(transport.project),
                 "--server",
-                observer.url,
+                url,
                 "--session",
                 selected,
             ],
@@ -525,10 +526,11 @@ def exercise(binary, root):
     previous = Path.cwd()
     os.chdir(project)
     exit_info = {}
+    port = native_tabs.owner_port(release, "b" * 32)
     try:
         with (
             patch.dict(os.environ, env, clear=True),
-            bridge.server(binary, exit_info=exit_info) as native,
+            bridge.server(binary, exit_info=exit_info, port=port) as native,
         ):
             connection = {
                 **native.endpoint,
@@ -934,6 +936,54 @@ def exercise(binary, root):
             )
             require(
                 native("GET", "/api/credential")["data"] == [], "no-real-credentials"
+            )
+            if port:
+                client = Client(transport, first, None, owner=True)
+                client.native = native
+                try:
+                    client.ready()
+                    client.control(native, "select", second)
+                    client.wait(
+                        lambda: second in transport.snapshot().tabs,
+                        "persistent-tab-open",
+                    )
+                finally:
+                    client.close()
+                original_url = connection["url"]
+                saved = native_tabs.read_snapshot(
+                    str(home), str(project), release, original_url
+                )
+                require(
+                    saved.status == "valid" and second in saved.tabs,
+                    "persistent-tab-saved",
+                )
+        if port:
+            require(
+                exit_info == {"code": 0, "forced": False},
+                "original-stdio-server-clean-exit",
+            )
+            with (
+                patch.dict(os.environ, env, clear=True),
+                bridge.server(binary, port=port, exit_info=exit_info) as native,
+            ):
+                require(
+                    native.endpoint["url"] == original_url, "stable-private-owner-url"
+                )
+                restarted = {**connection, **native.endpoint}
+                transport = LocalTransport(binary, env, project, restarted)
+                client = Client(transport, first, None, owner=True)
+                client.native = native
+                try:
+                    client.ready()
+                    client.wait(
+                        lambda: second in transport.snapshot().tabs,
+                        "persistent-tab-restored",
+                    )
+                finally:
+                    client.close()
+            print(
+                "PASS: native per-server tabs restored after restarting the private owner.",
+                flush=True,
             )
     finally:
         os.chdir(previous)

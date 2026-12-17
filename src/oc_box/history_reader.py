@@ -55,6 +55,40 @@ MAX_PAYLOAD = 131072
 MAX_PEER_CONTROLLERS = 128
 PATH = "/opt/oc-box/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MARKER = "oc-box-history-reader: "
+# Unbuffered os.read(0, ...) loader delivering history_reader.py over private
+# stdin so container helper argv never approaches Linux's 128 KiB MAX_ARG_STRLEN.
+_STDIN_BOOTSTRAP = (
+    "import os\n"
+    "h = bytearray()\n"
+    "while len(h) < 16:\n"
+    "    b = os.read(0, 1)\n"
+    "    if not b:\n"
+    "        raise EOFError()\n"
+    "    if b == b'\\n':\n"
+    "        break\n"
+    "    h.extend(b)\n"
+    "else:\n"
+    "    raise ValueError('header')\n"
+    "n = int(h)\n"
+    "if not (0 < n <= 1048576):\n"
+    "    raise ValueError('size')\n"
+    "buf = bytearray()\n"
+    "while len(buf) < n:\n"
+    "    c = os.read(0, n - len(buf))\n"
+    "    if not c:\n"
+    "        raise EOFError()\n"
+    "    buf.extend(c)\n"
+    "exec(compile(bytes(buf), '<oc-box-helper>', 'exec'), {'__name__': '__main__'})\n"
+)
+
+
+def _encode_bootstrap_script(raw_bytes):
+    raw = raw_bytes.encode("utf-8") if isinstance(raw_bytes, str) else bytes(raw_bytes)
+    if not (0 < len(raw) <= 1048576):
+        raise ValueError("Helper script size out of bounds")
+    return f"{len(raw)}\n".encode("ascii") + raw
+
+
 GUARD_CATEGORIES = frozenset(
     (
         "database-missing",
@@ -197,6 +231,31 @@ def _budget(remaining, maximum):
     return min(value, maximum)
 
 
+def _columns(
+    *,
+    text="",
+    integers="",
+    nullable_text="",
+    nullable_integers="",
+    blobs="",
+    primary="",
+    primary_not_null="",
+):
+    return {
+        name: definition
+        for names, definition in (
+            (text, ("TEXT", True, False)),
+            (integers, ("INTEGER", True, False)),
+            (nullable_text, ("TEXT", False, False)),
+            (nullable_integers, ("INTEGER", False, False)),
+            (blobs, ("BLOB", True, False)),
+            (primary, ("TEXT", None, True)),
+            (primary_not_null, ("TEXT", True, True)),
+        )
+        for name in names.split()
+    }
+
+
 def _table_schema(connection, name, expected, category):
     """Recognize a complete audited layout, never a view or unknown extension."""
     if connection.execute(
@@ -259,6 +318,7 @@ _AUDITED_2X_TABLES = frozenset(
         "automation",
         "blob",
         "blob_ref",
+        "blob_ref_v2",
         "blob_v2",
         "codemode_repl_blob",
         "codemode_repl_blob_ref",
@@ -279,6 +339,7 @@ _AUDITED_2X_TABLES = frozenset(
         "project",
         "project_directory",
         "schedule",
+        "session_asset",
         "session_inbox",
         "session_message",
         "session_part",
@@ -860,12 +921,9 @@ def _check_2x_capability_tables(connection):
         _table_schema(
             connection,
             "space",
-            {
-                "space": ("TEXT", True, True),
-                "key": ("TEXT", True, True),
-                "value": ("TEXT", False, False),
-                "revision": ("INTEGER", True, False),
-            },
+            _columns(
+                primary_not_null="space key", nullable_text="value", integers="revision"
+            ),
             "space-schema",
         )
         pks = {
@@ -892,26 +950,19 @@ def _check_2x_capability_tables(connection):
         _table_schema(
             connection,
             "blob_v2",
-            {
-                "id": ("TEXT", None, True),
-                "session_id": ("TEXT", False, False),
-                "hash": ("TEXT", True, False),
-                "mime": ("TEXT", True, False),
-                "bytes": ("INTEGER", True, False),
-                "name": ("TEXT", False, False),
-                "width": ("INTEGER", False, False),
-                "height": ("INTEGER", False, False),
-                "duration_ms": ("INTEGER", False, False),
-                "metadata": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-                "time_updated": ("INTEGER", True, False),
-            },
+            _columns(
+                primary="id",
+                text="hash mime",
+                integers="bytes time_created time_updated",
+                nullable_text="session_id name metadata",
+                nullable_integers="width height duration_ms",
+            ),
             "blob-schema",
         )
         _table_schema(
             connection,
             "migration",
-            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            _columns(primary="id", integers="time_completed"),
             "migration-state",
         )
         cleanup = connection.execute(
@@ -950,22 +1001,12 @@ def _check_2x_capability_tables(connection):
         _table_schema(
             connection,
             "artifact",
-            {
-                "id": ("TEXT", None, True),
-                "project_id": ("TEXT", True, False),
-                "session_id": ("TEXT", False, False),
-                "directory": ("TEXT", True, False),
-                "provider": ("TEXT", True, False),
-                "title": ("TEXT", True, False),
-                "entry": ("TEXT", True, False),
-                "url": ("TEXT", True, False),
-                "visibility": ("TEXT", False, False),
-                "destination": ("TEXT", False, False),
-                "manifest": ("TEXT", True, False),
-                "receipt": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-                "time_updated": ("INTEGER", True, False),
-            },
+            _columns(
+                primary="id",
+                text="project_id directory provider title entry url manifest",
+                nullable_text="session_id visibility destination receipt",
+                integers="time_created time_updated",
+            ),
             "database-schema",
         )
     if names & _CODEMODE_REPL_TABLES:
@@ -974,33 +1015,24 @@ def _check_2x_capability_tables(connection):
         _table_schema(
             connection,
             "codemode_repl_session",
-            {
-                "session_id": ("TEXT", None, True),
-                "visible_seq": ("INTEGER", True, False),
-                "root_blob": ("BLOB", True, False),
-                "bytes": ("INTEGER", True, False),
-                "metadata": ("TEXT", False, False),
-                "time_updated": ("INTEGER", True, False),
-            },
+            _columns(
+                primary="session_id",
+                integers="visible_seq bytes time_updated",
+                blobs="root_blob",
+                nullable_text="metadata",
+            ),
             "database-schema",
         )
         _table_schema(
             connection,
             "codemode_repl_blob",
-            {
-                "hash": ("TEXT", None, True),
-                "bytes": ("INTEGER", True, False),
-                "data": ("BLOB", True, False),
-            },
+            _columns(primary="hash", integers="bytes", blobs="data"),
             "database-schema",
         )
         _table_schema(
             connection,
             "codemode_repl_blob_ref",
-            {
-                "session_id": ("TEXT", True, True),
-                "hash": ("TEXT", True, True),
-            },
+            _columns(primary_not_null="session_id hash"),
             "database-schema",
         )
         ref_pks = {
@@ -1015,16 +1047,44 @@ def _check_2x_capability_tables(connection):
         _table_schema(
             connection,
             "env_secret",
-            {
-                "id": ("TEXT", None, True),
-                "name": ("TEXT", True, False),
-                "scope": ("TEXT", True, False),
-                "scope_key": ("TEXT", True, False),
-                "project_id": ("TEXT", False, False),
-                "value": ("TEXT", True, False),
-                "time_created": ("INTEGER", True, False),
-                "time_updated": ("INTEGER", True, False),
-            },
+            _columns(
+                primary="id",
+                text="name scope scope_key value",
+                nullable_text="project_id",
+                integers="time_created time_updated",
+            ),
+            "database-schema",
+        )
+    if "blob_ref_v2" in names:
+        if "blob_v2" not in names:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "blob_ref_v2",
+            _columns(primary_not_null="session_id message_id blob_id", integers="seq"),
+            "database-schema",
+        )
+        blob_ref_pks = {
+            row[1]: row[5]
+            for row in connection.execute("PRAGMA table_xinfo('blob_ref_v2')")
+        }
+        if (
+            blob_ref_pks.get("session_id") != 1
+            or blob_ref_pks.get("message_id") != 2
+            or blob_ref_pks.get("blob_id") != 3
+        ):
+            raise Refusal("database-schema")
+    if "session_asset" in names:
+        _table_schema(
+            connection,
+            "session_asset",
+            _columns(
+                primary="id",
+                text="session_id message_id source type mime key",
+                integers="seq position time_created time_updated",
+                nullable_text="call_id name blob_id path environment_id text",
+                nullable_integers="bytes width height duration_ms",
+            ),
             "database-schema",
         )
     return names
@@ -1125,33 +1185,23 @@ def _startup_state_refusal(
         _table_schema(
             connection,
             "project",
-            {
-                "id": ("TEXT", None, True),
-                "worktree": ("TEXT", True, False),
-                "vcs": ("TEXT", False, False),
-                "name": ("TEXT", False, False),
-                "icon_url": ("TEXT", False, False),
-                "icon_url_override": ("TEXT", False, False),
-                "icon_color": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-                "time_updated": ("INTEGER", True, False),
-                "time_initialized": ("INTEGER", False, False),
-                "time_active": ("INTEGER", True, False),
-                "time_archived": ("INTEGER", False, False),
-                "sandboxes": ("TEXT", True, False),
-                "commands": ("TEXT", False, False),
-            },
+            _columns(
+                primary="id",
+                text="worktree sandboxes",
+                nullable_text="vcs name icon_url icon_url_override icon_color commands",
+                integers="time_created time_updated time_active",
+                nullable_integers="time_initialized time_archived",
+            ),
             "project-state",
         )
         _table_schema(
             connection,
             "worktree",
-            {
-                "project_id": ("TEXT", True, True),
-                "directory": ("TEXT", True, True),
-                "strategy": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-            },
+            _columns(
+                primary_not_null="project_id directory",
+                nullable_text="strategy",
+                integers="time_created",
+            ),
             "project-state",
         )
         if deadline is not None:
@@ -1271,41 +1321,38 @@ def _check_scheduler(connection, profile):
         # 2.3.0's schedule and 2.3.1+'s automation are the two known contracts.
         # Empty old stores may migrate forward; missing/ambiguous/new shapes
         # never inherit a pass merely because the native version is 2.3.x.
-        common = {
-            "id": ("TEXT", None, True),
-            "session_id": ("TEXT", False, False),
-            "name": ("TEXT", table == "automation", False),
-            "action": ("TEXT", True, False),
-            "tz": ("TEXT", True, False),
-            "status": ("TEXT", True, False),
-            "next_due_at": ("INTEGER", False, False),
-            "run_count": ("INTEGER", True, False),
-            "failures": ("INTEGER", True, False),
-            "last_message_id": ("TEXT", False, False),
-            "last_outcome": ("TEXT", False, False),
-            "retry_at": ("INTEGER", False, False),
-            "state": ("TEXT", False, False),
-            "time_created": ("INTEGER", True, False),
-            "time_updated": ("INTEGER", True, False),
-        }
+        common = _columns(
+            primary="id",
+            text="action tz status",
+            integers="run_count failures time_created time_updated",
+            nullable_text="session_id last_message_id last_outcome state",
+            nullable_integers="next_due_at retry_at",
+        )
+        common["name"] = ("TEXT", table == "automation", False)
         specific = (
-            {
-                "check": ("TEXT", False, False),
-                "when": ("TEXT", True, False),
-                "ends_at": ("INTEGER", False, False),
-                "remaining_runs": ("INTEGER", False, False),
-                "checks": ("INTEGER", True, False),
-                "last_fired_at": ("INTEGER", False, False),
-            }
+            _columns(
+                text="when",
+                nullable_text="check",
+                integers="checks",
+                nullable_integers="ends_at remaining_runs last_fired_at",
+            )
             if table == "schedule"
             else {
-                "project_id": ("TEXT", True, False),
-                "directory": ("TEXT", True, False),
-                "trigger": ("TEXT", True, False),
-                "expires_at": ("INTEGER", False, False),
-                "last_run_at": ("INTEGER", False, False),
-                "last_output": ("TEXT", False, False),
-                "event_position": ("TEXT", False, False),
+                **_columns(
+                    text="project_id directory trigger",
+                    nullable_text="last_output event_position",
+                    nullable_integers="expires_at last_run_at",
+                ),
+                **(
+                    {"timeout": ("TEXT", False, False)}
+                    if any(
+                        row[1] == "timeout"
+                        for row in connection.execute(
+                            "PRAGMA table_xinfo('automation')"
+                        )
+                    )
+                    else {}
+                ),
             }
         )
         _table_schema(connection, table, {**common, **specific}, "schedule-schema")
@@ -1355,31 +1402,18 @@ def _check_job_tables(connection):
     _table_schema(
         connection,
         "job",
-        {
-            "notification_id": ("TEXT", None, True),
-            "id": ("TEXT", True, False),
-            "session_id": ("TEXT", True, False),
-            "child_session_id": ("TEXT", False, False),
-            "kind": ("TEXT", True, False),
-            "title": ("TEXT", False, False),
-            "status": ("TEXT", True, False),
-            "output": ("TEXT", False, False),
-            "error": ("TEXT", False, False),
-            "recovery": ("TEXT", True, False),
-            "time_created": ("INTEGER", True, False),
-            "time_updated": ("INTEGER", True, False),
-        },
+        _columns(
+            primary="notification_id",
+            text="id session_id kind status recovery",
+            nullable_text="child_session_id title output error",
+            integers="time_created time_updated",
+        ),
         "job-schema",
     )
     _table_schema(
         connection,
         "kv",
-        {
-            "key": ("TEXT", None, True),
-            "value": ("TEXT", True, False),
-            "time_created": ("INTEGER", True, False),
-            "time_updated": ("INTEGER", True, False),
-        },
+        _columns(primary="key", text="value", integers="time_created time_updated"),
         "job-schema",
     )
 
@@ -1435,9 +1469,16 @@ def _check_jobs(connection, deadline):
                 if kind == "shell"
                 else {"kind", "sessionID", "childSessionID", "agent", "description"}
             )
+            if kind == "shell" and "persistent" in item:
+                keys = keys | {"persistent"}
             if (
                 set(item) != keys
-                or any(not isinstance(value, str) for value in item.values())
+                or any(
+                    not isinstance(value, str)
+                    for key, value in item.items()
+                    if key != "persistent"
+                )
+                or ("persistent" in item and type(item["persistent"]) is not bool)
                 or not identity(item["sessionID"], "ses")
             ):
                 raise Refusal("job-metadata")
@@ -1517,19 +1558,25 @@ def _check_jobs(connection, deadline):
             if kind == "shell"
             else {"kind", "parentSessionID", "childSessionID", "agent", "description"}
         )
-        if (
-            kind == "subagent"
-            and isinstance(recovery, dict)
-            and "outstanding" in recovery
-        ):
-            keys = keys | {"outstanding"}
+        if kind == "shell" and isinstance(recovery, dict) and "persistent" in recovery:
+            keys = keys | {"persistent"}
+        if kind == "subagent" and isinstance(recovery, dict):
+            if "outstanding" in recovery:
+                keys = keys | {"outstanding"}
+            if "afterSeq" in recovery:
+                keys = keys | {"afterSeq"}
         if (
             not isinstance(recovery, dict)
             or set(recovery) != keys
             or any(
                 not isinstance(value, str)
                 for key, value in recovery.items()
-                if key != "outstanding"
+                if key not in ("outstanding", "persistent", "afterSeq")
+            )
+            or ("persistent" in recovery and type(recovery["persistent"]) is not bool)
+            or (
+                "afterSeq" in recovery
+                and (type(recovery["afterSeq"]) is not int or recovery["afterSeq"] < 0)
             )
             or recovery["kind"] != kind
         ):
@@ -1820,11 +1867,12 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
         raise Refusal("blob-state") from None
 
 
-def _check_24_host_service(deadline):
-    """Best-effort refusal, not a DB lock. Never read the registration body."""
-    root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+def host_service_registration_present(deadline, *, root=None):
+    """Check registration names; raise if the directory cannot be verified."""
+    if root is None:
+        state = os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")
+        root = Path(state) / "opencode"
     category = "host-service-state"
-    root /= "opencode"
     with _native_directory(root, deadline, category) as fd:
         identity = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
@@ -1834,16 +1882,23 @@ def _check_24_host_service(deadline):
                 for count, entry in enumerate(entries, 1):
                     if time.monotonic() >= deadline:
                         raise Refusal("deadline")
-                    if count > MAX_SERVICE_ENTRIES or re.fullmatch(
-                        r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name
-                    ):
+                    if count > MAX_SERVICE_ENTRIES:
                         raise Refusal(category)
+                    if re.fullmatch(r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name):
+                        return True
     with _native_directory(root, deadline, category) as fd:
         current = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
         )
         if current != identity:
             raise Refusal(category)
+    return False
+
+
+def _check_24_host_service(deadline):
+    """Best-effort refusal, not a DB lock. Never read the registration body."""
+    if host_service_registration_present(deadline):
+        raise Refusal("host-service-state")
 
 
 def _require_completed_legacy_auth_import(connection):
@@ -2096,7 +2151,9 @@ def fence_environment(env, *, version=None):
     if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
         result["OPENCODE_FLAGS"] = (
             "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-            "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
+            "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets,"
+            "-media_blob,-session_asset,-codemode_agents,-codemode_shell_timeout,"
+            "-subagent_join,-compaction_jobs,-idle_compaction"
         )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
@@ -2657,8 +2714,9 @@ class _Exports:
         if len(payload) > bridge.HISTORY_WORKER_CONTROL:
             raise self.fail("history-command")
         # Admission covers each bounded write, not the subsequent history read.
+        wire = getattr(command, "stdin_prefix", b"") + payload
         with self.box.history_recovery.admit():
-            self.write(payload, min(deadline, time.monotonic() + 5))
+            self.write(wire, min(deadline, time.monotonic() + 10))
         if _json(self.read(4096, deadline, line=True), "history-response") != {
             "protocol": bridge.HISTORY_WORKER_PROTOCOL
         }:
@@ -2947,11 +3005,20 @@ class Reader:
                     and self._runtime_digest is None
                     and len(args) == 6
                     and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
-                    and args[5] == self._live_worker_script()
+                    and args[5]
+                    in (self._live_worker_bootstrap(), self._live_worker_script())
                 )
             ):
                 raise _boxed(self.box, "client-command")
-        return self._helper_command("command", args)
+        inner_prefix = b""
+        if (
+            len(args) == 6
+            and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
+            and args[5] in (self._live_worker_bootstrap(), self._live_worker_script())
+        ):
+            args[-1] = self._live_worker_bootstrap()
+            inner_prefix = _encode_bootstrap_script(self._live_worker_script())
+        return self._helper_command("command", args, inner_stdin_prefix=inner_prefix)
 
     def _live_worker_script(self):
         if __package__:
@@ -2959,6 +3026,13 @@ class Reader:
         else:
             import live_history_sync
         return live_history_sync.WORKER_SCRIPT
+
+    def _live_worker_bootstrap(self):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        return live_history_sync.STDIN_BOOTSTRAP
 
     def _container_command(self, arguments):
         # Lease and worker spawns bypass box.run, so build the same engine-bound
@@ -2986,14 +3060,15 @@ class Reader:
         command.extend([self.data["container"], *prefix, *arguments])
         return self.box.ContainerCommand(command, env)
 
-    def _helper_command(self, action, arguments):
+    def _helper_command(self, action, arguments, *, inner_stdin_prefix=b""):
+        source_bytes = (self.box.PACKAGE / "history_reader.py").read_bytes()
         command = [
             "/usr/bin/python3",
             "-I",
             "-S",
             "-B",
             "-c",
-            (self.box.PACKAGE / "history_reader.py").read_text(),
+            _STDIN_BOOTSTRAP,
             action,
             self.data["home"],
             *arguments,
@@ -3032,7 +3107,11 @@ class Reader:
             command = runtime_safeguard.bound_command(
                 command, self._runtime_digest, layout=self._runtime_layout
             )
-        return self._container_command(command)
+        result = self._container_command(command)
+        result.stdin_prefix = _encode_bootstrap_script(source_bytes) + bytes(
+            inner_stdin_prefix or b""
+        )
+        return result
 
     def _startup_category(self):
         self.error_file.seek(0)
@@ -3152,7 +3231,9 @@ class Reader:
             )
             if len(payload) > MAX_PAYLOAD:
                 raise Refusal("startup-payload")
-            self._write_payload(payload, deadline)
+            self._write_payload(
+                getattr(command, "stdin_prefix", b"") + payload, deadline
+            )
             output = bytearray()
             while b"\n" not in output:
                 budget = min(_budget(self.remaining, 45), deadline - time.monotonic())

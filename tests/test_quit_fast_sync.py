@@ -407,6 +407,44 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         ) as worker:
             return worker.db_session_hashes()
 
+    def test_blob_ref_v2_tracks_shared_media_and_requires_verifiable_bytes(self):
+        _insert_session(self.conn, "ses_media", str(self.project))
+        _insert_session(self.conn, "ses_other", str(self.project))
+        self.conn.executescript("""
+            ALTER TABLE blob_v2 ADD COLUMN bytes INTEGER;
+            CREATE TABLE blob_ref_v2 (
+                session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                blob_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                PRIMARY KEY (session_id, message_id, blob_id)
+            );
+            CREATE TABLE session_asset (session_id TEXT REFERENCES session_v2(id));
+        """)
+        media = b"synthetic media"
+        digest = hashlib.sha256(media).hexdigest()
+        blobs = self.root / "blobs"
+        blobs.mkdir()
+        content = blobs / digest
+        content.write_bytes(media)
+        self.conn.execute(
+            "INSERT INTO blob_v2 VALUES ('blob_test', NULL, ?, ?)", (digest, len(media))
+        )
+        self.conn.commit()
+        before = self._query_hashes()["hashes"]
+        self.conn.execute(
+            "INSERT INTO blob_ref_v2 VALUES ('ses_media', 'msg_ses_media_1', 'blob_test', 1)"
+        )
+        self.conn.commit()
+        after = self._query_hashes()["hashes"]
+        self.assertNotEqual(before["ses_media"], after["ses_media"])
+        self.assertEqual(before["ses_other"], after["ses_other"])
+        self.conn.execute("INSERT INTO session_asset VALUES ('ses_media')")
+        self.conn.commit()
+        self.assertEqual(self._query_hashes()["hashes"], after)
+        content.write_bytes(b"!" + media[1:])
+        result = self._query_hashes()
+        self.assertEqual(result["ineligible"], ["ses_media"])
+        self.assertEqual(result["hashes"], {"ses_other": before["ses_other"]})
+
     def test_one_bit_mutations_in_all_three_tables_and_type_changes_invalidate_hash(
         self,
     ):
@@ -4791,6 +4829,381 @@ class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
             self.assertEqual(cm3.exception.category, "admission")
             self.assertFalse(cm3.exception.mutated)
             self.assertEqual(state3, {})
+
+
+class Phase1SyncHardeningTests(unittest.TestCase):
+    """Phase 1 regression tests: mutated replace invalidation, recovery handoff, flock, telemetry."""
+
+    def test_archive_host_session_direct_replace_mutated_invalidates_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_path = root / "workspaces" / ("a" * 32) / "workspace.json"
+            ws_path.parent.mkdir(parents=True)
+            data = {
+                "id": "a" * 32,
+                "project": str(root / "proj"),
+                "opencode_version": "2.5.1",
+            }
+            (root / "proj").mkdir()
+            archived = {
+                "info": {
+                    "id": "ses_arc_rep",
+                    "directory": str(root / "proj"),
+                    "version": "2.5.1",
+                },
+                "messages": [],
+            }
+            target = ws_path.parent / "history" / "ses_arc_rep.json"
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(archived), encoding="utf-8")
+
+            for fail_kind in ("direct_error", "verify_error"):
+                with self.subTest(fail_kind=fail_kind):
+                    state = {
+                        "sessions": ["ses_orig"],
+                        "host_sessions": {"ses_orig": "ses_arc_rep"},
+                        "synced": {"ses_orig": "a" * 64},
+                        "export_digests": {"ses_orig": {"sha256": "b" * 64}},
+                        "db_hashes": {"ses_orig": {"row_hash": "c" * 64}},
+                        "db_snapshot_stamp": {"disk_state_sha256": "d" * 64},
+                    }
+                    box.atomic_json(box.session_file(ws_path), state)
+
+                    if fail_kind == "direct_error":
+
+                        def fake_direct(*_a, **_kw):
+                            raise host_archive_service.DirectArchiveError(
+                                "conflict", mutated=True
+                            )
+
+                        verify_patch = contextlib.nullcontext()
+                    else:
+
+                        def fake_direct(*_a, **_kw):
+                            return archived
+
+                        verify_patch = patch.object(
+                            box,
+                            "_verify_host_projection",
+                            side_effect=box.BoxError("mismatch"),
+                        )
+
+                    with (
+                        patch.object(
+                            box, "host_command", return_value=["/usr/bin/true"]
+                        ),
+                        patch.object(box, "private_host_env", return_value={}),
+                        patch.object(box, "state_root", return_value=root),
+                        patch.object(
+                            host_archive_service,
+                            "archive_session_direct",
+                            side_effect=fake_direct,
+                        ),
+                        verify_patch,
+                    ):
+                        with self.assertRaises(box.BoxError):
+                            box._archive_host_session_direct(
+                                ws_path,
+                                data,
+                                archived,
+                                replace=True,
+                                state=state,
+                                ident="ses_orig",
+                                target=target,
+                            )
+                    persisted = box.session_state(ws_path)
+                    self.assertEqual(
+                        persisted.get("host_sessions", {}).get("ses_orig"),
+                        "ses_arc_rep",
+                    )
+                    self.assertNotIn("ses_orig", persisted.get("synced", {}))
+                    self.assertNotIn("ses_orig", persisted.get("export_digests", {}))
+                    self.assertNotIn("ses_orig", persisted.get("db_hashes", {}))
+                    self.assertNotIn("db_snapshot_stamp", persisted)
+
+    def test_launch_client_records_bg_summary_and_preserves_handoff_on_wait_timeout(
+        self,
+    ):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            project.mkdir()
+            ws_path = root / "workspaces" / ("b" * 32) / "workspace.json"
+            ws_path.parent.mkdir(parents=True)
+            data = {
+                "id": "b" * 32,
+                "name": "demo",
+                "container": "oc-box-demo",
+                "home": "oc-box-home",
+                "project": str(project),
+                "distro": "ubuntu",
+                "opencode_version": "2.5.1",
+            }
+            owner = object.__new__(workspace_service.Owner)
+            owner.connection = {
+                "url": "http://127.0.0.1:4096",
+                "password": "pw",
+                "workspace": data["id"],
+            }
+            owner.ready = True
+            owner.closing = True
+            owner.clients = 0
+            owner.child = SimpleNamespace(poll=lambda: None, returncode=0)
+            owner._history_source = object()
+            owner._named_stop_token = None
+            owner._guest_stop_token = None
+            owner._stop_token = None
+            owner.wait_clients = lambda: None
+            owner.set_live_history_sync = lambda _v: None
+            owner.publish = lambda *_a, **_kw: None
+
+            fake_live = SimpleNamespace(
+                _stop_event=threading.Event(),
+                start=lambda: None,
+                is_alive=lambda: False,
+                stop=lambda timeout=35.0: {
+                    "synced_count": 3,
+                    "cli_fallback_count": 1,
+                    "skipped_busy": 2,
+                    "deferred_host_service": 0,
+                    "deferred_large": 1,
+                    "errors": 0,
+                    "clean_stop": True,
+                    "write_clean": False,
+                    "touched_sessions": ["ses_touch1"],
+                    "host_uncertain_sessions": ["ses_uncert1"],
+                },
+                touched_sessions=lambda: frozenset({"ses_touch1"}),
+                host_uncertain_sessions=lambda: frozenset({"ses_uncert1"}),
+            )
+            args = SimpleNamespace(
+                command="start",
+                attach=False,
+                new=False,
+                model=None,
+                resume=True,
+                web_session=None,
+                live_history_sync=True,
+                live_history_sync_sidebar=False,
+                host_clipboard=None,
+                host_drop=None,
+                host_file_open=None,
+                image_preview=None,
+                features_sidebar=None,
+                startup_logo=None,
+                _activity_timeline=False,
+                _inline_timestamps=False,
+            )
+            recorded = []
+            timeout_exc = box.HistoryWaitTimeout("still busy")
+            with (
+                patch.object(
+                    box, "refresh_sessions", return_value={"last": "ses_selected"}
+                ),
+                patch.object(box, "effective_live_history_sync", return_value=True),
+                patch.object(
+                    box, "effective_live_history_sync_sidebar", return_value=False
+                ),
+                patch.object(box, "effective_host_file_open", return_value=False),
+                patch.object(box, "effective_host_drop", return_value=False),
+                patch.object(box, "effective_host_clipboard", return_value=False),
+                patch.object(
+                    box, "_client_features_sidebar_payload", return_value=None
+                ),
+                patch.object(
+                    workspace_service, "live_worker_eligible", return_value=True
+                ),
+                patch.object(host_archive_service, "_can_pin_child", return_value=True),
+                patch.object(lhs, "LiveBackgroundSync", return_value=fake_live),
+                patch.object(
+                    workspace_service, "client_command", return_value=["true"]
+                ),
+                patch.object(box, "run_native_tui", return_value=0),
+                patch.object(
+                    workspace_service, "cancel_background_jobs_on_exit", return_value=0
+                ),
+                patch.object(
+                    workspace_service, "wait_history", side_effect=timeout_exc
+                ),
+                patch.object(
+                    history_recovery, "exit_retry_eligible", return_value=True
+                ),
+                patch.object(
+                    box.lifecycle_output,
+                    "record",
+                    side_effect=lambda ev, **kw: recorded.append((ev, kw)),
+                ),
+            ):
+                rc = box.launch_client(ws_path, data, args, "2.5.1", None, owner=owner)
+            self.assertEqual(rc, 1)
+            self.assertIs(owner._history_failure, timeout_exc)
+            # Handoff MUST be captured even though wait_history timed out before sync_sessions!
+            self.assertEqual(
+                owner._live_sync_handoff,
+                (box._QUIT_FORCE_ALL, frozenset({"ses_uncert1"})),
+            )
+            bg_events = [
+                kw
+                for ev, kw in recorded
+                if ev == "history.pass" and kw.get("reason") == "write-unclean"
+            ]
+            self.assertEqual(len(bg_events), 1)
+            self.assertEqual(
+                bg_events[0]["metrics"],
+                {
+                    "bg_synced": 3,
+                    "bg_cli_fallback": 1,
+                    "bg_skipped_busy": 2,
+                    "bg_deferred_host": 0,
+                    "bg_deferred_large": 1,
+                    "bg_errors": 0,
+                },
+            )
+
+    def test_sync_sessions_records_pending_reason_metrics_and_non_audited_recovery_flock(
+        self,
+    ):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            project.mkdir()
+            ws_path = root / "workspaces" / ("c" * 32) / "workspace.json"
+            ws_path.parent.mkdir(parents=True)
+            data = {
+                "id": "c" * 32,
+                "name": "demo",
+                "container": "oc-box-demo",
+                "home": "oc-box-home",
+                "project": str(project),
+                "opencode_version": "2.5.1",
+            }
+            # 1. Pending reason metrics emitted on history.pass even on non-manual pass.
+            pend_exc = box.HistoryPending("still running")
+            pend_exc.history_pending_reason = "assistant-tail"
+            recorded = []
+            with (
+                patch.object(box, "state_root", return_value=root),
+                patch.object(
+                    box,
+                    "refresh_sessions",
+                    return_value={
+                        "sessions": ["ses_p1"],
+                        "synced": {},
+                        "host_sessions": {},
+                    },
+                ),
+                patch.object(box, "export_container_session", side_effect=pend_exc),
+                patch.object(
+                    box.lifecycle_output,
+                    "record",
+                    side_effect=lambda ev, **kw: recorded.append((ev, kw)),
+                ),
+            ):
+                with self.assertRaises(box.HistoryPending):
+                    box.sync_sessions(ws_path, data, announce=False)
+            pass_events = [kw for ev, kw in recorded if ev == "history.pass"]
+            self.assertEqual(len(pass_events), 1)
+            self.assertEqual(pass_events[0]["metrics"].get("pending"), 1)
+            self.assertEqual(pass_events[0]["metrics"].get("pending_assistant_tail"), 1)
+
+            # 2. Non-audited recovery CLI fallback acquires deadline-bounded host archive flock.
+            exported = {
+                "info": {
+                    "id": "ses_rec1",
+                    "location": {"directory": str(project)},
+                    "version": "2.5.1",
+                    "time": {"created": 1, "updated": 2},
+                },
+                "messages": [],
+            }
+            lock_deadlines = []
+
+            @contextlib.contextmanager
+            def track_lock(*, deadline=None):
+                lock_deadlines.append(deadline)
+                yield
+
+            fake_reader = SimpleNamespace(
+                audited_host=None,
+                data=data,
+                audited_startup=False,
+                _runtime_digest=None,
+                connection=None,
+                child=None,
+            )
+            with contextlib.ExitStack() as stack:
+                stack.callback(
+                    history_recovery.FENCE.reset,
+                    history_recovery.FENCE.set((ws_path, object())),
+                )
+                stack.callback(
+                    history_reader.CURRENT.reset,
+                    history_reader.CURRENT.set(fake_reader),
+                )
+                stack.enter_context(
+                    patch.object(
+                        history_reader,
+                        "export_pass",
+                        return_value=contextlib.nullcontext(),
+                    )
+                )
+                stack.enter_context(patch.object(box, "state_root", return_value=root))
+                stack.enter_context(
+                    patch.object(
+                        box,
+                        "list_container_sessions",
+                        return_value=[exported["info"]],
+                    )
+                )
+                stack.enter_context(
+                    patch.object(box, "export_container_session", return_value=exported)
+                )
+                stack.enter_context(
+                    patch.object(
+                        box, "_direct_host_archive_eligible", return_value=False
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        box,
+                        "_acquired_host_archive_lock",
+                        side_effect=track_lock,
+                    )
+                )
+                stack.enter_context(
+                    patch.object(history_recovery, "remaining", return_value=45.0)
+                )
+                stack.enter_context(
+                    patch.object(
+                        history_recovery,
+                        "admit",
+                        side_effect=lambda: contextlib.nullcontext(),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(box, "host_command", return_value=["/usr/bin/true"])
+                )
+                stack.enter_context(
+                    patch.object(box, "private_host_env", return_value={})
+                )
+                stack.enter_context(
+                    patch.object(box, "verify_host_archive", return_value=None)
+                )
+                stack.enter_context(
+                    patch.object(
+                        history_recovery,
+                        "run_admitted",
+                        return_value=subprocess.CompletedProcess(["true"], 0, "", ""),
+                    )
+                )
+                box.sync_sessions(ws_path, data, announce=False)
+
+            self.assertEqual(len(lock_deadlines), 1)
+            self.assertIsNotNone(lock_deadlines[0])
 
 
 if __name__ == "__main__":

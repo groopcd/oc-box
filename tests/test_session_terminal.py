@@ -781,6 +781,7 @@ class SessionTerminalTests(unittest.TestCase):
                         self.assertTrue(saw_checkpoint.wait(4))
                         peer.sendall(
                             frame(json.dumps(exited).encode(), opcode=1)
+                            + frame(b'{"type":"keepalive"}', opcode=1)
                             + frame(b"\x03\xe8", opcode=8)
                         )
                 except Exception as error:

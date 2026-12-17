@@ -677,7 +677,6 @@ class AttachmentCLITests(unittest.TestCase):
             None,
             {},
             {"opencode_version": "1.19.5"},
-            {"opencode_version": "2.99.0"},
             {"opencode_version": "2.4.1-rc.1"},
             {"opencode_version": "2.04.1"},
             {"opencode_version": {}},
@@ -691,12 +690,24 @@ class AttachmentCLITests(unittest.TestCase):
         self.facade.check_backend.assert_not_called()
         self.facade.workspace_service.attach.assert_not_called()
 
-    def test_future_stable_release_uses_broker_but_never_direct_preflight(self):
+    def test_future_stable_release_probes_container_binary_and_fails_closed_before_host_read(
+        self,
+    ):
         self.data["opencode_version"] = "2.99.0"
-        with self.assertRaisesRegex(box.BoxError, "Use 'oc-box attach --broker'"):
+        self.native.side_effect = attachments.AttachmentError(
+            attachments.DIRECT_UNVERIFIED
+        )
+        with (
+            patch.object(sharing, "Export") as opened,
+            self.assertRaisesRegex(box.BoxError, "Use 'oc-box attach --broker'"),
+        ):
             self.cli(str(self.image), "--acknowledge-risk")
-        self.facade.workspace_service.attach.assert_not_called()
-        self.native.assert_not_called()
+        opened.assert_not_called()
+        self.native.assert_called_once_with(
+            self.facade, self.data, self.connection, SESSION, broker=False
+        )
+        self.native.reset_mock(side_effect=True)
+        self.native.return_value = {"ok": True}
         with (
             patch.object(attachments.sys.stdin, "isatty", return_value=True),
             patch.object(attachments.sys.stderr, "isatty", return_value=True),
@@ -707,6 +718,39 @@ class AttachmentCLITests(unittest.TestCase):
             self.facade, self.data, self.connection, SESSION, broker=True
         )
         serve.assert_called_once()
+
+    def test_native_adapter_passes_container_binary_only_for_unlisted_direct_releases(
+        self,
+    ):
+        self.facade.run.return_value = subprocess.CompletedProcess(
+            [], 0, json.dumps({"ok": True}), ""
+        )
+        # Listed DIRECT_RELEASES fast-path never appends CONTAINER_OPENCODE.
+        self.data["opencode_version"] = "2.3.0"
+        REAL_NATIVE(self.facade, self.data, self.connection, SESSION, broker=False)
+        listed_cmd = list(self.facade.run.call_args.args[0])
+        self.assertNotIn(self.facade.CONTAINER_OPENCODE, listed_cmd)
+
+        # Unlisted canonical 2.x direct checks pass CONTAINER_OPENCODE for probing.
+        self.data["opencode_version"] = "2.5.1"
+        REAL_NATIVE(self.facade, self.data, self.connection, SESSION, broker=False)
+        probed_cmd = list(self.facade.run.call_args.args[0])
+        self.assertEqual(probed_cmd[-1], self.facade.CONTAINER_OPENCODE)
+        self.assertEqual(self.facade.run.call_args.kwargs["timeout"], 50)
+
+        # Unlisted canonical 2.x broker-check never passes CONTAINER_OPENCODE.
+        REAL_NATIVE(self.facade, self.data, self.connection, SESSION, broker=True)
+        broker_cmd = list(self.facade.run.call_args.args[0])
+        self.assertNotIn(self.facade.CONTAINER_OPENCODE, broker_cmd)
+
+        # A container-side direct-unverified refusal surfaces DIRECT_UNVERIFIED.
+        self.facade.run.return_value = subprocess.CompletedProcess(
+            [], 1, json.dumps({"ok": False, "category": "direct-unverified"}), ""
+        )
+        with self.assertRaisesRegex(
+            attachments.AttachmentError, "Use 'oc-box attach --broker'"
+        ):
+            REAL_NATIVE(self.facade, self.data, self.connection, SESSION, broker=False)
 
     def test_lease_failure_is_distinct_from_unverified_admission(self):
         self.facade.workspace_service.attach.side_effect = box.BoxError(
@@ -1395,3 +1439,80 @@ sys.exit(EXIT_CODE)
         )
         with attachment_io._DIRECT_QUEUE_PROBE_LOCK:
             self.assertEqual(attachment_io._DIRECT_QUEUE_PROBE_CACHE, {})
+
+    def test_deliver_wires_probe_for_unlisted_canonical_v2_and_fails_closed(self):
+        good = self._make_fake_binary(
+            "opencode-deliver-ok", mode="pass", reported_version="2.5.1"
+        )
+        bad = self._make_fake_binary(
+            "opencode-deliver-bad",
+            mode="activate-on-resume-false",
+            reported_version="2.5.1",
+        )
+        value = {
+            "operation": "check",
+            "session": SESSION,
+            "directory": "/synthetic/project",
+            "version": "2.5.1",
+        }
+        request = Mock(
+            side_effect=[
+                {"version": "2.5.1"},
+                {
+                    "data": {
+                        "id": SESSION,
+                        "location": {"directory": "/synthetic/project"},
+                        "time": {},
+                    }
+                },
+            ]
+        )
+        self.assertEqual(
+            attachment_io.deliver(request, value, executable=str(good)), {"ok": True}
+        )
+        self.assertEqual(
+            [call.args for call in request.call_args_list],
+            [("GET", "/api/info"), ("GET", "/api/session/" + SESSION)],
+        )
+
+        # Broken resume:false semantics must refuse with direct-unverified before
+        # even inspecting the target session.
+        request.reset_mock(side_effect=True)
+        request.return_value = {"version": "2.5.1"}
+        with self.assertRaisesRegex(attachment_io.Refused, "^direct-unverified$"):
+            attachment_io.deliver(request, value, executable=str(bad))
+        request.assert_called_once_with("GET", "/api/info")
+
+        # Missing executable refuses immediately before any HTTP call.
+        request.reset_mock()
+        with self.assertRaisesRegex(attachment_io.Refused, "^invalid-request$"):
+            attachment_io.deliver(request, value)
+        request.assert_not_called()
+
+    def test_probe_accepts_own_proc_fd_pin_and_rejects_foreign_pid_fd(self):
+        fake = self._make_fake_binary(
+            "opencode-fd-pin", mode="pass", reported_version="2.5.1"
+        )
+        fd = os.open(fake, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            for fd_path in (f"/proc/self/fd/{fd}", f"/proc/{os.getpid()}/fd/{fd}"):
+                with self.subTest(fd_path=fd_path):
+                    cache = {}
+                    self.assertTrue(
+                        attachment_io.probe_direct_queue_capability(
+                            fd_path, version="2.5.1", timeout=10.0, cache=cache
+                        )
+                    )
+                    self.assertEqual(len(cache), 1)
+            # Another PID's /proc/<pid>/fd/<n> must always be refused.
+            foreign_pid = 1 if os.getpid() != 1 else 2
+            self.assertFalse(
+                attachment_io.probe_direct_queue_capability(
+                    f"/proc/{foreign_pid}/fd/{fd}",
+                    version="2.5.1",
+                    timeout=5.0,
+                    cache={},
+                )
+            )
+        finally:
+            os.close(fd)

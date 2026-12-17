@@ -335,6 +335,71 @@ class ChannelUpdaterTests(unittest.TestCase):
         self.assertFalse(self.installs)
         self.assertFalse(channels.config_path().exists())
 
+    def test_without_studio_refuses_against_target_lacking_no_studio_and_preserves_opt_out_fence(
+        self,
+    ):
+        for name in ("web_studio_attach.py", "web_studio_installed.py", "web_ssh.py"):
+            (self.target / "current" / name).write_text("# present\n")
+        for check in (False, True):
+            with (
+                self.subTest(check=check),
+                self.assertRaisesRegex(
+                    updater.UpdateError, "removing optional studio support"
+                ),
+            ):
+                self.run_upgrade(check=check, channel="stable", without_studio=True)
+        self.assertFalse(self.installs)
+        # Saved studio opt-out refuses downgrading to a target that cannot honor --no-studio.
+        for name in ("web_studio_attach.py", "web_studio_installed.py", "web_ssh.py"):
+            (self.target / "current" / name).unlink()
+        (self.target / "update-features.json").write_text(
+            '{"vault":true,"tui":false,"studio":false,"studio_opt_out":true}\n'
+        )
+        with self.assertRaisesRegex(
+            updater.UpdateError, "preserve the optional studio opt-out"
+        ):
+            self.run_upgrade(channel="stable")
+        self.assertFalse(self.installs)
+        # Passing explicit --studio against a target that ships Studio natively (e.g. 2.0.x
+        # without --with-studio) succeeds in a single step and verifies Studio presence!
+        original_git = self.git
+        original_install = self.install
+
+        def git_with_native_studio(args, work, **kwargs):
+            out = original_git(args, work, **kwargs)
+            if args[0] == "clone":
+                pkg = Path(args[-1]) / "src/oc_box"
+                pkg.mkdir(parents=True, exist_ok=True)
+                for name in (
+                    "web_studio_attach.py",
+                    "web_studio_installed.py",
+                    "web_ssh.py",
+                ):
+                    (pkg / name).write_text("# native 2.0 studio\n")
+            return out
+
+        def install_with_native_studio(command, **kwargs):
+            res = original_install(command, **kwargs)
+            for name in (
+                "web_studio_attach.py",
+                "web_studio_installed.py",
+                "web_ssh.py",
+            ):
+                (self.target / "current" / name).write_text("# native 2.0 studio\n")
+            return res
+
+        with (
+            patch.object(updater, "git", side_effect=git_with_native_studio),
+            patch.object(
+                updater.subprocess, "run", side_effect=install_with_native_studio
+            ),
+        ):
+            self.run_upgrade(channel="stable", with_studio=True)
+        self.assertEqual(len(self.installs), 1)
+        saved = json.loads((self.target / "update-features.json").read_text())
+        self.assertIs(saved["studio"], True)
+        self.assertNotIn("studio_opt_out", saved)
+
     def test_release_source_policy_binds_public_version_baseline_and_channel(self):
         source = self.home / "policy-source"
         source.mkdir()

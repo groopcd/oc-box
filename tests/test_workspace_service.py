@@ -2692,6 +2692,42 @@ class GatewayHTTPTests(unittest.TestCase):
             self.assertEqual(len(accepted), 4)
             client.close()
 
+    def test_rune_pairing_redirect_preserves_the_code_and_selects_the_session(self):
+        code = "a" * 22
+        pair_path = "/auth/connect/" + code
+        landing = "/#pair=" + code
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(handler):
+                handler.send_response(302)
+                handler.send_header("Location", landing)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+
+        with (
+            self.relay(Handler) as gateway,
+            contextlib.closing(
+                HTTPConnection("127.0.0.1", urlparse(gateway.url).port, timeout=5)
+            ) as client,
+        ):
+            for override, path, expected in (
+                (None, pair_path, landing),
+                ("ses_parent", pair_path, "/?session=ses_parent#pair=" + code),
+                ("ses_parent", "/auth/connect/" + "b" * 22, landing),
+                ("ses_parent", "/native-page", landing),
+            ):
+                with self.subTest(override=override, path=path):
+                    gateway.connection["web_session_override"] = override
+                    client.request("GET", path, headers={"Accept": "text/html"})
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 302)
+                    self.assertEqual(response.getheader("Location"), expected)
+                    self.assertIsNone(response.getheader("Set-Cookie"))
+                    response.read()
+
     def test_head_204_download_and_expect_continue_upload_are_not_truncated(self):
         payload = (bytes(range(256)) + b"\r\nLocation: /\r\n\r\n") * 4096
         interims = (

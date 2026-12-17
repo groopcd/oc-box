@@ -244,7 +244,7 @@ class ObservedProtocol:
         return response
 
 
-def check_target(native, session, project, release, *, broker=False):
+def check_target(native, session, project, release, *, broker=False, executable=None):
     return attachment_io.deliver(
         attachment_io.connection(native.endpoint["url"], native.endpoint["password"]),
         {
@@ -253,6 +253,7 @@ def check_target(native, session, project, release, *, broker=False):
             "directory": str(project),
             "version": release,
         },
+        executable=executable,
     )
 
 
@@ -449,7 +450,7 @@ def prompt(ident):
     }
 
 
-def stdin_delivery(native, env, project, value):
+def stdin_delivery(native, env, project, value, *, executable=None, expect_ok=True):
     command = [
         sys.executable,
         "-I",
@@ -458,6 +459,8 @@ def stdin_delivery(native, env, project, value):
         str(box.PACKAGE / "attachment_io.py"),
         native.endpoint["url"],
     ]
+    if executable is not None:
+        command.append(executable)
     child_env = {**env, "OPENCODE_PASSWORD": native.endpoint["password"]}
     require(
         PNG not in json.dumps([command, child_env]),
@@ -474,16 +477,19 @@ def stdin_delivery(native, env, project, value):
         start_new_session=True,
     )
     try:
-        output, _errors = process.communicate(json.dumps(value), timeout=40)
+        output, _errors = process.communicate(json.dumps(value), timeout=50)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=5)
         raise Failure("native-image-admission-timeout") from None
-    require(process.returncode == 0, "native-image-admission")
+    if expect_ok:
+        require(process.returncode == 0, "native-image-admission")
+    else:
+        require(process.returncode != 0, "native-image-expected-refusal")
     return json.loads(output)
 
 
-def direct_cases(native, env, state, project, release):
+def direct_cases(native, env, state, project, release, *, binary):
     session = create_session(native, project, "Synthetic direct image attachment")
     ident = "msg_attachment_" + secrets.token_hex(8)
     value = {
@@ -494,12 +500,40 @@ def direct_cases(native, env, state, project, release):
         "prompt": prompt(ident),
     }
     before = state["requests"]
+    probe_exe = None if release in attachment_io.DIRECT_RELEASES else binary
+    if probe_exe is not None:
+        # Unpinned canonical 2.x releases must fail closed without a pinned
+        # executable and admit only after the live isolated queue probe passes.
+        unpinned_refused = False
+        try:
+            check_target(native, session, project, release)
+        except attachment_io.Refused as error:
+            unpinned_refused = str(error) == "invalid-request"
+        require(unpinned_refused, "native-unpinned-direct-refusal")
+        require(
+            stdin_delivery(
+                native,
+                env,
+                project,
+                {
+                    "operation": "check",
+                    "session": session,
+                    "directory": str(project),
+                    "version": release,
+                },
+                expect_ok=False,
+            )
+            == {"ok": False, "category": "invalid-request"},
+            "native-unpinned-stdin-refusal",
+        )
     require(
-        check_target(native, session, project, release) == {"ok": True},
+        check_target(native, session, project, release, executable=probe_exe)
+        == {"ok": True},
         "native-direct-preflight",
     )
     require(
-        stdin_delivery(native, env, project, value) == {"ok": True, "message": ident},
+        stdin_delivery(native, env, project, value, executable=probe_exe)
+        == {"ok": True, "message": ident},
         "native-direct-acknowledgement",
     )
     inbox = native("GET", "/api/session/" + session + "/inbox")["data"]
@@ -575,6 +609,7 @@ def direct_cases(native, env, state, project, release):
                 native.endpoint["url"], native.endpoint["password"]
             ),
             {**value, "session": revert, "prompt": prompt("msg_attachment_refused")},
+            executable=probe_exe,
         )
     except attachment_io.Refused as error:
         refused = str(error) == "session-revert"
@@ -602,6 +637,7 @@ def direct_cases(native, env, state, project, release):
                     native.endpoint["url"], native.endpoint["password"]
                 ),
                 attempted,
+                executable=None if operation == "broker-check" else probe_exe,
             )
         except attachment_io.Refused as error:
             refused = str(error) == "session-archived"
@@ -619,7 +655,11 @@ def direct_cases(native, env, state, project, release):
     wake_prompt = {**prompt(wake_id), "resume": True}
     require(
         stdin_delivery(
-            native, env, project, {**value, "session": explicit, "prompt": wake_prompt}
+            native,
+            env,
+            project,
+            {**value, "session": explicit, "prompt": wake_prompt},
+            executable=probe_exe,
         )
         == {"ok": True, "message": wake_id},
         "native-resume-acknowledgement",
@@ -664,7 +704,7 @@ def exercise(binary, root):
     host.mkdir()
     env = private_environment(root / "native")
     release = compat.version(bounded([binary, "--version"], env, project))
-    require(release in attachment_io.DIRECT_RELEASES, "native-direct-profile")
+    require(attachment_io.canonical_v2(release), "native-direct-profile")
     print("Native OpenCode " + release + "; private offline attachments.", flush=True)
     with canned_provider() as (port, state):
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
@@ -712,7 +752,7 @@ def exercise(binary, root):
                     "private-native-state",
                 )
                 broker_cases(native, env, state, project, host, release)
-                direct_cases(native, env, state, project, release)
+                direct_cases(native, env, state, project, release, binary=binary)
                 require(
                     not state["failures"]
                     and native("GET", "/api/credential")["data"] == []

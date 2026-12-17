@@ -369,7 +369,11 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
         allowed_cmd = reader.command(
             ["python3", "-I", "-S", "-B", "-c", live_history_sync.WORKER_SCRIPT]
         )
-        self.assertIn(live_history_sync.WORKER_SCRIPT, list(allowed_cmd))
+        self.assertIn(live_history_sync.STDIN_BOOTSTRAP, list(allowed_cmd))
+        self.assertNotIn(live_history_sync.WORKER_SCRIPT, list(allowed_cmd))
+        self.assertTrue(
+            allowed_cmd.stdin_prefix.endswith(live_history_sync._WORKER_STDIN)
+        )
         with self.assertRaises(box.BoxError):
             audited_reader.command(
                 ["python3", "-I", "-S", "-B", "-c", live_history_sync.WORKER_SCRIPT]
@@ -875,7 +879,7 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
 
             real_source = history_recovery.Source(
                 container_id=data["container"],
-                stop_token="tok_rec",
+                stop_token=history_recovery.workspace_control.capture(ws_path),
                 mount_signature=(),
             )
             t_live = workspace_service.CONNECTION.set(live)
@@ -892,6 +896,8 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                     "interrupted": 0,
                 }
                 with (
+                    history_recovery.budget(120),
+                    patch.object(history_recovery, "_unchanged"),
                     patch.object(box, "run_v2_history", side_effect=fake_run_v2),
                     patch.object(
                         live_history_sync, "LiveExportWorker", _FakeReaderDbWorker
@@ -927,6 +933,8 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                         )
 
                 with (
+                    history_recovery.budget(120),
+                    patch.object(history_recovery, "_unchanged"),
                     patch.object(box, "run_v2_history", side_effect=fake_run_v2),
                     patch.object(
                         live_history_sync, "LiveExportWorker", _CleanupFailWorker
@@ -1155,6 +1163,7 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                 separators=(",", ":"),
             ).encode("utf-8")
             target.write_bytes(arch_bytes)
+            target.chmod(0o600)
             checkpoint = hashlib.sha256(arch_bytes).hexdigest()
             exp_sha = "7" * 64
             state = {
@@ -1224,14 +1233,22 @@ class FutureOpencodePerfIntegrationTests(unittest.TestCase):
                     events.append(("close", None))
 
             real_source = history_recovery.Source(
-                container_id=data["container"], stop_token="tok_p", mount_signature=()
+                container_id=data["container"],
+                stop_token=history_recovery.workspace_control.capture(ws_path),
+                mount_signature=(),
             )
             t_live = workspace_service.CONNECTION.set(live)
             t_fence = history_recovery.FENCE.set((ws_path, real_source))
             t_reader = history_reader.CURRENT.set(reader)
             try:
-                with patch.object(
-                    live_history_sync, "LiveExportWorker", _OnePersistentRecoveryWorker
+                with (
+                    history_recovery.budget(120),
+                    patch.object(history_recovery, "_unchanged"),
+                    patch.object(
+                        live_history_sync,
+                        "LiveExportWorker",
+                        _OnePersistentRecoveryWorker,
+                    ),
                 ):
                     with box._live_export_pass(data):
                         counts = {

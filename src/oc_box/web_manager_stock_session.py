@@ -74,22 +74,21 @@ def selected_session(origin, session, directory, *, live=False):
         "~", "%7E"
     ).encode("ascii")
     if live:
-        reads = MappingProxyType(
-            {
-                b"/api/session/active": Read("active", 65536, uses=64),
-                b"/api/project": Read("project", 262144, uses=64),
-                b"/api/location" + location: Read("location", 16384, uses=64),
-                b"/api/vcs" + location: Read("vcs", 16384, uses=64),
-                detail: Read("detail", 65536, uses=64),
-                b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
-                    "children", 1048576, uses=64
-                ),
-                detail + b"/message?limit=40&order=desc": Read(
-                    "messages", 8388608, uses=64
-                ),
-                detail + b"/inbox": Read("inbox", 262144, uses=64),
-            }
-        )
+        reads = {
+            b"/api/session/active": Read("active", 65536, uses=64),
+            b"/api/project": Read("project", 262144, uses=64),
+            b"/api/location" + location: Read("location", 16384, uses=64),
+            b"/api/vcs" + location: Read("vcs", 16384, uses=64),
+            detail: Read("detail", 65536, uses=64),
+            b"/api/session?limit=200&order=desc&parentID=" + sid: Read(
+                "children", 1048576, uses=64
+            ),
+            detail + b"/message?limit=40&order=desc": Read(
+                "messages", 8388608, uses=64
+            ),
+            detail + b"/inbox": Read("inbox", 262144, uses=64),
+        }
+        reads = MappingProxyType(reads)
     else:
         reads = MappingProxyType(
             {

@@ -29,7 +29,11 @@ class HistoryRecoveryTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         environment = patch.dict(
-            os.environ, {"OC_BOX_STATE_HOME": str(self.root / "state")}
+            os.environ,
+            {
+                "OC_BOX_STATE_HOME": str(self.root / "state"),
+                "XDG_STATE_HOME": str(self.root / "host-state"),
+            },
         )
         environment.start()
         self.addCleanup(environment.stop)
@@ -569,13 +573,24 @@ class HistoryRecoveryTests(unittest.TestCase):
                 self.assertEqual(args[:4], ["exec", "-i", "--workdir", "/"])
                 self.assertIn(digest, args)
                 self.assertNotIn(password, " ".join(command))
+                drain_boot = (
+                    "import os, sys\n"
+                    "n = int(sys.stdin.buffer.readline())\n"
+                    "rem = n\n"
+                    "while rem > 0:\n"
+                    "    c = sys.stdin.buffer.read(rem)\n"
+                    "    if not c: break\n"
+                    "    rem -= len(c)\n"
+                )
                 if "lease" in args:
                     self.record("lease")
                     self.assertEqual(env, engine)
                     self.assertEqual(args[4], self.ident)
                     program = (
-                        f"import sys; sys.stdin.readline(); "
-                        f"print({json.dumps(endpoint)!r}, flush=True); sys.stdin.read()"
+                        drain_boot
+                        + f"sys.stdin.buffer.readline()\n"
+                        + f"print({json.dumps(endpoint)!r}, flush=True)\n"
+                        + "sys.stdin.buffer.read()\n"
                     )
                 else:
                     self.assertEqual(
@@ -584,19 +599,22 @@ class HistoryRecoveryTests(unittest.TestCase):
                     self.assertEqual(env, {**engine, "OPENCODE_PASSWORD": password})
                     if "/api/session/active" in args:
                         self.record("idle")
-                        program = """print('{"data":{}}')"""
+                        program = drain_boot + """print('{"data":{}}')"""
                     elif "history-worker" in args:
                         self.record("worker")
                         handshake = json.dumps(
                             {"protocol": box.opencode_v2_io.HISTORY_WORKER_PROTOCOL}
                         )
-                        program = f"""import json, sys
-sys.stdin.readline()
+                        program = (
+                            drain_boot
+                            + f"""import json
+sys.stdin.buffer.readline()
 print({handshake!r}, flush=True)
-for line in sys.stdin:
+for line in sys.stdin.buffer:
     print(json.dumps({{"id": json.loads(line)["id"], "size": 2}}))
     print("[]", end="", flush=True)
 """
+                        )
                     else:
                         self.assertIn("sessions", args)
                         self.record("one-shot")

@@ -35,6 +35,7 @@ _MAX_PROBE_EXECUTABLE = 512 * 1024 * 1024
 _MAX_PROBE_READY = 8192
 _MAX_PROBE_REPLY = 1024 * 1024
 _MAX_PROBE_CACHE = 64
+_PROC_SELF_FD_RE = re.compile(r"^/proc/(self|[1-9][0-9]*)/fd/(0|[1-9][0-9]*)$")
 _PROBE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
     "+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -54,6 +55,7 @@ CATEGORIES = frozenset(
         "session-archived",
         "private-auth",
         "native-version",
+        "direct-unverified",
         "delivery-unverified",
     )
 )
@@ -91,7 +93,7 @@ def target(request, session, directory):
         raise Refused("session-archived")
 
 
-def deliver(request, value):
+def deliver(request, value, *, executable=None):
     """Validate a fixed operation; only `send` can admit one native input."""
     if not isinstance(value, dict) or set(value) - {
         "operation",
@@ -114,7 +116,11 @@ def deliver(request, value):
         or len(directory.encode()) > 4096
         or not canonical_v2(version)
         or operation not in ("check", "send", "broker-check")
-        or (operation != "broker-check" and version not in DIRECT_RELEASES)
+        or (
+            operation != "broker-check"
+            and version not in DIRECT_RELEASES
+            and executable is None
+        )
         or (operation != "send" and "prompt" in value)
     ):
         raise Refused("invalid-request")
@@ -123,6 +129,9 @@ def deliver(request, value):
     # supported native releases, not a {"data": ...} envelope.
     if not isinstance(info, dict) or info.get("version") != version:
         raise Refused("native-version")
+    if operation != "broker-check" and version not in DIRECT_RELEASES:
+        if not probe_direct_queue_capability(executable, version=version):
+            raise Refused("direct-unverified")
     target(request, session, directory)
     if operation != "send":
         return {"ok": True}
@@ -259,7 +268,7 @@ def connection(address, password):
 
 
 def _probe_executable_identity(executable, deadline):
-    """Pin an explicit executable path to (resolved, dev, ino, size, mtime_ns, sha256)."""
+    """Pin an explicit executable path or inherited /proc/<self>/fd/<n>."""
     try:
         raw = os.fspath(executable)
     except TypeError:
@@ -272,20 +281,53 @@ def _probe_executable_identity(executable, deadline):
         or len(os.fsencode(raw)) > 4096
     ):
         return None
-    resolved = os.path.realpath(raw)
-    if not os.path.isabs(resolved):
-        return None
+    fd_match = _PROC_SELF_FD_RE.fullmatch(raw)
+    fd_num = None
+    if fd_match is not None:
+        pid_part, fd_part = fd_match.groups()
+        if pid_part != "self" and int(pid_part) != os.getpid():
+            return None
+        fd_num = int(fd_part)
+        resolved = f"/proc/self/fd/{fd_num}"
+    else:
+        resolved = os.path.realpath(raw)
+        if not os.path.isabs(resolved):
+            return None
     fd = None
     try:
-        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        before = os.fstat(fd)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or not (before.st_mode & 0o111)
-            or not os.access(resolved, os.X_OK)
-            or not 0 < before.st_size <= _MAX_PROBE_EXECUTABLE
-        ):
-            return None
+        if fd_num is not None:
+            pinned_stat = os.fstat(fd_num)
+            if (
+                not stat.S_ISREG(pinned_stat.st_mode)
+                or not (pinned_stat.st_mode & 0o111)
+                or not os.access(raw, os.X_OK)
+                or not 0 < pinned_stat.st_size <= _MAX_PROBE_EXECUTABLE
+            ):
+                return None
+            fd = os.open(raw, os.O_RDONLY | os.O_CLOEXEC)
+            before = os.fstat(fd)
+            if (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+            ) != (
+                pinned_stat.st_dev,
+                pinned_stat.st_ino,
+                pinned_stat.st_size,
+                pinned_stat.st_mtime_ns,
+            ):
+                return None
+        else:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not (before.st_mode & 0o111)
+                or not os.access(resolved, os.X_OK)
+                or not 0 < before.st_size <= _MAX_PROBE_EXECUTABLE
+            ):
+                return None
         digest = hashlib.sha256()
         remaining = before.st_size
         magic = b""
@@ -303,7 +345,7 @@ def _probe_executable_identity(executable, deadline):
         stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
         if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != stamp:
             return None
-        return resolved, (*stamp, digest.hexdigest()), magic == b"\x7fELF"
+        return resolved, (*stamp, digest.hexdigest()), magic == b"\x7fELF", fd_num
     except OSError:
         return None
     finally:
@@ -617,7 +659,7 @@ def probe_direct_queue_capability(
     pinned = _probe_executable_identity(executable, deadline)
     if pinned is None:
         return False
-    resolved, identity, is_elf = pinned
+    resolved, identity, is_elf, fd_num = pinned
     cache_key = (*identity, version)
 
     if cache is None:
@@ -710,6 +752,7 @@ def probe_direct_queue_capability(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    pass_fds=(fd_num,) if fd_num is not None else (),
                 )
                 parsed = _probe_read_ready(child, deadline)
                 if parsed is not None:
@@ -738,7 +781,7 @@ def probe_direct_queue_capability(
     # Re-verify executable metadata did not change mid-probe (without following
     # symlinks) before caching.
     try:
-        after = os.lstat(resolved)
+        after = os.fstat(fd_num) if fd_num is not None else os.lstat(resolved)
     except OSError:
         return False
     if (
@@ -769,13 +812,16 @@ def probe_direct_queue_capability(
 def main():
     sending = False
     try:
+        if len(sys.argv) not in (2, 3):
+            raise Refused("invalid-request")
+        executable = sys.argv[2] if len(sys.argv) == 3 else None
         raw = sys.stdin.buffer.read(MAX_BODY + 1)
         if len(raw) > MAX_BODY:
             raise Refused("invalid-request")
         value = json.loads(raw)
         sending = isinstance(value, dict) and value.get("operation") == "send"
         request = connection(sys.argv[1], os.environ.pop("OPENCODE_PASSWORD"))
-        result = deliver(request, value)
+        result = deliver(request, value, executable=executable)
     except Exception as error:
         category = (
             str(error)

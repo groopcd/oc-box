@@ -698,6 +698,7 @@ def server(
     startup_deadline=None,
     strict_reap=False,
     exact_history_source=False,
+    port=0,
 ):
     strict_reap = strict_reap or exact_history_source
     if startup_deadline is not None:
@@ -709,7 +710,7 @@ def server(
     descriptor = os.memfd_create("oc-box-v2-errors", os.MFD_CLOEXEC)
     with os.fdopen(descriptor, "w+b") as errors:
         child = subprocess.Popen(
-            [binary, "serve", "--stdio", "--port", "0"],
+            [binary, "serve", "--stdio", "--port", str(port)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
@@ -749,6 +750,8 @@ def server(
                     raise HistorySourceError("identity") from None
             else:
                 address = json.loads(line)["url"]
+            if port and address.rstrip("/") != f"http://127.0.0.1:{port}":
+                raise FixedError(READINESS)
             request = endpoint_request(
                 {"url": address, "password": password},
                 **({"no_redirect": True} if exact_history_source else {}),
@@ -2179,7 +2182,7 @@ def history_worker():
 
 def ready_plugins(request, directory, *, startup_deadline=None):
     """Wait for the required plugin, not merely for the HTTP server to answer."""
-    query = "?directory=" + quote(directory, safe="")
+    query = "?location%5Bdirectory%5D=" + quote(directory, safe="")
     deadline = time.monotonic() + 60
     if startup_deadline is not None:
         deadline = min(deadline, startup_deadline)
@@ -2258,12 +2261,17 @@ def _guest_owner_record(request, deadline, version=GUEST_OWNER_VERSION):
 
 def main(argv):
     action, binary, *identity = argv
+    owner_port = 0
     if action == "named-lease":
         if len(identity) != 1 or not named_native_supports(identity[0]):
             raise FixedError(READINESS)
     elif action == "guest-proof-lease":
         if len(identity) != 1 or not is_studio_version(identity[0]):
             raise FixedError(READINESS)
+    elif action == "lease" and identity:
+        if len(identity) != 1 or re.fullmatch(r"2[0-9]{4}", identity[0]) is None:
+            raise FixedError(READINESS)
+        owner_port = int(identity[0])
     elif identity:
         raise ValueError("Invalid private OpenCode arguments.")
     if action == "seed":
@@ -2332,6 +2340,7 @@ def main(argv):
         with server(
             binary,
             startup_deadline=deadline,
+            **({"port": owner_port} if owner_port else {}),
             **({"exit_info": exit_info, "strict_reap": True} if guest else {}),
         ) as request:
             ready_plugins(request, os.getcwd(), startup_deadline=deadline)
@@ -2388,8 +2397,6 @@ def main(argv):
                     )
                     error = str(state.get("error", ""))
                     if "oc-box V1 adapter: unsupported hooks " in error:
-                        import re
-
                         match = re.search(
                             r"oc-box V1 adapter: unsupported hooks ([A-Za-z0-9., _-]+)",
                             error,

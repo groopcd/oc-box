@@ -1,6 +1,7 @@
 """Bounded native tab-state reading and pure, source-bound session selection."""
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -101,6 +102,26 @@ class NativeTabsTests(unittest.TestCase):
             tabs.choose(snapshot, inventory, "ses_closed", directory=self.directory)
         )
         self.assertEqual(self.state.read_bytes(), before)
+
+    def test_remote_tab_lookup_never_uses_another_endpoint_or_the_legacy_file(self):
+        server = "http://127.0.0.1:23456"
+        key = hashlib.sha256(server.encode()).hexdigest()
+        self.write(self.state, self.saved(["ses_legacy"]))
+        self.write(
+            self.state.with_name(f"tabs-{key}.json"), self.saved(["ses_current"])
+        )
+        self.assertEqual(
+            tabs.read_snapshot(
+                str(self.home), self.directory, "2.6.1", server + "/"
+            ).tabs,
+            ("ses_current",),
+        )
+        self.assertEqual(
+            tabs.read_snapshot(
+                str(self.home), self.directory, "2.6.1", "http://127.0.0.1:23457"
+            ).reason,
+            "absent",
+        )
 
     def test_default_cwd_jsonc_and_global_scope_read_order_without_active_guess(self):
         value = self.saved(["ses_second", "ses_first"])

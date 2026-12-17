@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import hmac
 import re
+import secrets
 import ssl
 from threading import Event, current_thread
 from time import monotonic, sleep
@@ -64,8 +65,12 @@ _ASSET_MIME = {
     b"ico": ("image/x-icon", "image/vnd.microsoft.icon"),
     b"png": ("image/png",),
     b"ttf": ("font/ttf",),
+    b"otf": ("font/otf",),
     b"woff": ("font/woff",),
     b"woff2": ("font/woff2",),
+    b"wasm": ("application/wasm",),
+    b"json": ("application/json",),
+    b"wav": ("audio/wav", "audio/x-wav"),
     b"webmanifest": ("application/manifest+json",),
 }
 _CSP_PREFIX = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
@@ -140,6 +145,38 @@ class _Counted:
         self.cancelled.set()
 
 
+def _uses_token_auth(transport):
+    return getattr(transport, "_native_token", None) is not None
+
+
+def _upstream_cred(transport, cookie):
+    return (
+        {"auth": native._basic_token_auth(transport._native_token)}
+        if _uses_token_auth(transport)
+        else {"cookie": cookie}
+    )
+
+
+def _token_auth_option(transport):
+    if _uses_token_auth(transport):
+        return {
+            "auth_header": (
+                "Authorization",
+                native._basic_token_auth(transport._native_token),
+            )
+        }
+    return {}
+
+
+def _hidden_credentials(transport, cookie):
+    password, auth = _auth(transport._owner)
+    hidden = (password, auth[6:], cookie.split("=", 1)[-1])
+    if _uses_token_auth(transport):
+        token = transport._native_token
+        hidden += (token, native._basic_token_auth(token)[6:])
+    return hidden
+
+
 def _wire(site, method, path, *, auth=None, cookie=None, accept=None, keep_alive=False):
     if accept is None:
         accept = (
@@ -182,6 +219,17 @@ def _identity(raw, scope):
     info = native._identity(native._reply(raw), identity.endpoint, identity.version)
     if info["pid"] != identity.native_pid:
         native._refuse()
+
+
+def _project_options(value, fields, limit):
+    return (
+        type(value) is dict
+        and value.keys() <= fields
+        and all(
+            type(text) is str and len(text.encode("utf-8")) <= limit
+            for text in value.values()
+        )
+    )
 
 
 def _checked_stock_reply(
@@ -236,6 +284,9 @@ def _checked_stock_reply(
         if (stock_entry or asset is not None)
         else set()
     )
+    rune = native._prefers_json_pair(version)
+    if rune and extra_headers:
+        extra_headers.add("etag")
     if chunked:
         if html and not stock_entry:
             native._refuse()
@@ -269,9 +320,9 @@ def _checked_stock_reply(
         native._refuse()
     mime = headers.get("content-type", [""])[0].lower()
     if asset is not None:
-        suffix = asset.rsplit(b".", 1)[1]
+        suffix = compat.stock_asset_suffix(asset)
         mimes = _ASSET_MIME[suffix]
-        if suffix in (b"js", b"css", b"webmanifest"):
+        if suffix in (b"js", b"css", b"webmanifest", b"json"):
             mimes += tuple(
                 base + charset
                 for base in mimes
@@ -287,7 +338,10 @@ def _checked_stock_reply(
         if (
             mime not in mimes
             or not body_ok
-            or cache != ["public, max-age=31536000, immutable"]
+            or (
+                cache != ["public, max-age=31536000, immutable"]
+                and not (rune and cache == ["no-cache"])
+            )
             or vary
             not in (
                 "accept-encoding",
@@ -387,7 +441,9 @@ def _checked_startup_metadata(raw, scope, path, *, max_body=None):
     for row in value:
         if (
             type(row) is not dict
-            or not required <= row.keys() <= required | {"name", "vcs"}
+            or not required
+            <= row.keys()
+            <= required | {"name", "vcs", "icon", "commands"}
             or type(ident := row["id"]) is not str
             or _PROJECT_ID.fullmatch(ident) is None
             or ident in seen
@@ -410,6 +466,16 @@ def _checked_startup_metadata(raw, scope, path, *, max_body=None):
             or (
                 "vcs" in row
                 and (type(row["vcs"]) is not str or _VCS.fullmatch(row["vcs"]) is None)
+            )
+            or (
+                "icon" in row
+                and not _project_options(
+                    row["icon"], {"url", "override", "color"}, 4096
+                )
+            )
+            or (
+                "commands" in row
+                and not _project_options(row["commands"], {"start"}, 4096)
             )
         ):
             native._refuse()
@@ -637,6 +703,7 @@ class OriginalPairTransport:
         self._return_enabled = False
         self._before_mount_enabled = False
         self._return_cookie_digest = None
+        self._native_token = None
         self._stock_mount = False
         self._stock_events = False
         self._selected = self._selected_project = None
@@ -799,7 +866,10 @@ class OriginalPairTransport:
             or (stock_events and not stock_mount)
             or (
                 stock_session is not None
-                and (not stock_events or not session_view.valid_session(stock_session))
+                and (
+                    not (stock_events or (auto_panels and chat))
+                    or not session_view.valid_session(stock_session)
+                )
             )
             or type(stock_send) is not bool
             or type(chat) is not bool
@@ -809,7 +879,7 @@ class OriginalPairTransport:
             or type(manager_terminal) is not bool
             or type(auto_panels) is not bool
             or type(single_lifetime_terminal) is not bool
-            or (auto_panels and not attached)
+            or (auto_panels and (not attached or not before_mount or stock_mount))
             or (not single_lifetime_terminal and not attached)
             or (grant_seconds is not None and not attached)
             or (
@@ -877,7 +947,7 @@ class OriginalPairTransport:
                 and not (
                     (type(self._owner) is HeldResidentOwner or attached)
                     and manager_page
-                    and stock_mount
+                    and (stock_mount or auto_panels)
                     and stock_session is not None
                 )
             )
@@ -901,7 +971,7 @@ class OriginalPairTransport:
             or (stock_mount and not before_mount)
             or (
                 (manager_status or manager_workspace_reads)
-                and (not stock_mount or manager_read is not None)
+                and (not (stock_mount or auto_panels) or manager_read is not None)
             )
             or (native_return and before_mount)
             or (
@@ -1129,7 +1199,17 @@ class OriginalPairTransport:
             )
 
         raw = exchange_one(
-            _wire(site, "GET", "/auth/connect/" + attempt.code), effect=True
+            _wire(
+                site,
+                "GET",
+                "/auth/connect/" + attempt.code,
+                accept=(
+                    "application/json"
+                    if native._prefers_json_pair(scope.identity.version)
+                    else "text/html"
+                ),
+            ),
+            effect=True,
         )
         password, auth = _auth(self._owner)
         if any(
@@ -1137,17 +1217,46 @@ class OriginalPairTransport:
             for secret in (password, auth[6:], attempt.code)
         ):
             native._refuse()
-        token = native._parse_cookie(native._reply(raw), site.authority)
+        parsed_reply = native._reply(raw)
+        token_mode = parsed_reply[0] == 200 and native._prefers_json_pair(
+            scope.identity.version
+        )
+        if not token_mode:
+            token = native._parse_cookie(parsed_reply, site.authority)
+            browser_raw = raw
+            cookie = native._cookie_name(site.authority) + "=" + token
+            upstream = {"cookie": cookie}
+        else:
+            token = native._parse_token(parsed_reply)
+            # The browser proves possession of a listener-local cookie. The
+            # redeemed credential is usable against the native server and stays
+            # entirely on this side of the relay.
+            cookie = f"{native._cookie_name(site.authority)}={secrets.token_urlsafe(7)}.{secrets.token_urlsafe(32)}"
+            upstream = {"auth": native._basic_token_auth(token)}
+            browser_raw = (
+                "HTTP/1.1 302 Found\r\n"
+                "Location: /\r\n"
+                f"Set-Cookie: {cookie}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax\r\n"
+                f"Access-Control-Allow-Origin: {site.origin}\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
         # Check the browser-facing envelope before using the cookie. Only
         # the later possession seam may write the unchanged checked bytes.
-        result = possession.NativeReply(attempt, raw)
-        if possession._checked_reply(result, attempt) is not raw:
+        result = possession.NativeReply(attempt, browser_raw)
+        if possession._checked_reply(result, attempt) is not browser_raw:
             native._refuse()
-        cookie = native._cookie_name(site.authority) + "=" + token
-        _identity(exchange_one(_wire(site, "GET", "/api/info", cookie=cookie)), scope)
+        _identity(
+            exchange_one(_wire(site, "GET", "/api/info", **upstream)),
+            scope,
+        )
+        if not checked(deadline):
+            native._refuse()
+        if token_mode:
+            self._native_token = token
         if self._document_enabled:
             self._checked_pairing = possession._CheckedPairing(
-                attempt.listening, attempt.exchange, sha256(raw).digest()
+                attempt.listening, attempt.exchange, sha256(browser_raw).digest()
             )
         if self._return_enabled or self._before_mount_enabled:
             # Keep only a comparison digest, never the issued raw cookie.
@@ -1292,7 +1401,13 @@ class OriginalPairTransport:
         def fetch(path, *, max_body=native._MAX_BODY, accept=None, inspect=True):
             return self._exchange(
                 scope,
-                _wire(site, "GET", path, cookie=cookie, accept=accept),
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                    accept=accept,
+                ),
                 deadline,
                 cheap,
                 checked,
@@ -1303,10 +1418,9 @@ class OriginalPairTransport:
             )
 
         def checked_output(raw, *, assets_linked=False, session_project=None):
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             return possession._StockReply(
@@ -1323,7 +1437,7 @@ class OriginalPairTransport:
             raw = fetch(
                 path.decode("ascii"),
                 max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
-                accept=_ASSET_MIME[path.rsplit(b".", 1)[1]][0],
+                accept=_ASSET_MIME[compat.stock_asset_suffix(path)][0],
                 inspect=False,
             )
             try:
@@ -1357,6 +1471,7 @@ class OriginalPairTransport:
         if session_read:
             profile, path = attempt.profile, attempt.path
             rule = profile.reads[path]
+
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
             _identity(read_fetch("/api/info"), scope)
             if check_root:
@@ -1480,7 +1595,12 @@ class OriginalPairTransport:
         def get(path, limit):
             raw = self._exchange(
                 scope,
-                _wire(site, "GET", path.decode("ascii"), cookie=cookie),
+                _wire(
+                    site,
+                    "GET",
+                    path.decode("ascii"),
+                    **_upstream_cred(self, cookie),
+                ),
                 deadline,
                 cheap,
                 checked,
@@ -1614,7 +1734,13 @@ class OriginalPairTransport:
         def raw(path, limit, accept=None):
             return self._exchange(
                 turn.scope,
-                _wire(site, "GET", path, cookie=cookie, accept=accept),
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                    accept=accept,
+                ),
                 deadline,
                 lambda: workers.current(use),
                 checked,
@@ -1667,6 +1793,7 @@ class OriginalPairTransport:
                 check=verify,
                 current=verify,
                 identity=turn.scope.identity,
+                **_token_auth_option(self),
             )
             peer.open()
             get("/api/info")
@@ -2054,7 +2181,10 @@ class OriginalPairTransport:
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
-        if attempt.live_action is not None:
+        question_action = (
+            attempt.live_action is not None and attempt.live_action[0] == 16
+        )
+        if attempt.live_action is not None and not question_action:
             action_kind, action_text = attempt.live_action
             send_dispatched = False
             try:
@@ -2084,6 +2214,73 @@ class OriginalPairTransport:
                     result = self._owner.live_send_with_files(active_sid, payload)
                     if isinstance(result, dict) and result.get("status") == "refused":
                         send_dispatched = False
+                elif action_kind == 12 and live_panels_allowed:
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    result = self._owner.live_command_catalog(active_session=active_sid)
+                elif action_kind == 13 and live_panels_allowed:
+                    import json as _json
+
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    payload = _json.loads(action_text)
+                    mutating_cmd = isinstance(payload, dict) and payload.get(
+                        "action"
+                    ) in (
+                        "command",
+                        "compact",
+                        "skill",
+                        "shell",
+                    )
+                    checked()
+                    if mutating_cmd:
+                        send_dispatched = True
+                    result = self._owner.live_run_command(active_sid, payload)
+                    if isinstance(result, dict) and result.get("status") == "refused":
+                        send_dispatched = False
+                    if isinstance(result, dict):
+                        next_sid = result.get("switchSession")
+                        if isinstance(next_sid, str) and session_view.valid_session(
+                            next_sid
+                        ):
+                            self._active_chat_session = next_sid
+                            broker = getattr(self._state, "_terminal_broker", None)
+                            if broker is not None:
+                                if hasattr(broker, "set_session"):
+                                    broker.set_session(next_sid)
+                                else:
+                                    broker._session_id = next_sid
+                elif action_kind == 14 and live_panels_allowed:
+                    import json as _json
+
+                    active_sid = getattr(self, "_active_chat_session", profile.session)
+                    payload = _json.loads(action_text)
+                    mutating_tab = (
+                        isinstance(payload, dict)
+                        and payload.get("action") == "create_and_send"
+                    )
+                    checked()
+                    if mutating_tab:
+                        send_dispatched = True
+                    result = self._owner.live_session_tab_action(active_sid, payload)
+                    if isinstance(result, dict) and result.get("status") == "refused":
+                        send_dispatched = False
+                    if isinstance(result, dict):
+                        next_sid = result.get("switchSession")
+                        if isinstance(next_sid, str) and session_view.valid_session(
+                            next_sid
+                        ):
+                            self._active_chat_session = next_sid
+                            broker = getattr(self._state, "_terminal_broker", None)
+                            if broker is not None:
+                                if hasattr(broker, "set_session"):
+                                    broker.set_session(next_sid)
+                                else:
+                                    broker._session_id = next_sid
+                elif action_kind == 15 and live_panels_allowed:
+                    import json as _json
+
+                    payload = _json.loads(action_text)
+                    checked()
+                    result = self._owner.live_file_preview(payload)
                 else:
                     result = None
                 checked()
@@ -2091,14 +2288,22 @@ class OriginalPairTransport:
                 result = (
                     {"status": "unconfirmed" if send_dispatched else "refused"}
                     if action_kind == 11
+                    else {
+                        "ok": False,
+                        "status": "unconfirmed" if send_dispatched else "refused",
+                        "message": "Live workspace action failed.",
+                    }
+                    if action_kind in (13, 14) and send_dispatched
                     else {"ok": False, "message": "Live workspace action failed."}
-                    if action_kind in (7, 9)
+                    if action_kind in (7, 9, 13, 14, 15)
                     else None
                 )
             finally:
                 workers.complete(use, activity, confirmed=True)
             return result
-        if attempt.select_session is not None and not live_panels_allowed:
+        if (
+            attempt.select_session is not None or question_action
+        ) and not live_panels_allowed:
             workers.complete(use, activity, confirmed=True)
             return None
         target_session = (
@@ -2124,16 +2329,24 @@ class OriginalPairTransport:
                 check=checked,
                 current=checked,
                 identity=ident,
+                **_token_auth_option(self),
             )
             peer.open()
 
+            target_has_revert = False
+
             def get(path, limit=None):
+                nonlocal target_has_revert
                 options = {} if limit is None else {"limit": limit, "raw": True}
                 value = peer.query(path, **options)
                 if path == target_detail:
                     detail = conversation._data(
                         value if limit is None else conversation._json(value)
                     )
+                    if isinstance(detail.get("revert"), dict) and detail["revert"].get(
+                        "messageID"
+                    ):
+                        target_has_revert = True
                     if (
                         (not is_attached and detail.get("projectID") != proof.project)
                         or (not is_attached and "parentID" in detail)
@@ -2151,18 +2364,44 @@ class OriginalPairTransport:
                         return b'{"data":[],"cursor":{"next":null,"previous":null}}'
                 return value
 
-            if attempt.text is None:
-                password, auth = _auth(self._owner)
+            if question_action:
+                session_scope = studio_send.SendScope(
+                    ident.workspace_id,
+                    ident.generation,
+                    ident.container_id,
+                    ident.endpoint,
+                    profile.directory,
+                    ident.version,
+                    target_session,
+                    0,
+                    attempt.admission,
+                )
+                with workspace_control.admission(
+                    self._owner.owner.path,
+                    timeout=min(2.0, studio_send._remaining(deadline)),
+                ):
+                    checked()
+                    studio_send._preflight(get, session_scope, live_attached=True)
+                    settled = conversation._question_write(
+                        attempt.live_action[1],
+                        peer,
+                        target_detail,
+                        target_session,
+                        _hidden_credentials(self, proof.cookie),
+                    )
+                result = {"status": "settled" if settled else "refused"}
+            elif attempt.text is None:
                 result = conversation._conversation(
                     get,
                     ident.endpoint,
                     profile.directory,
                     target_session,
-                    (proof.cookie.partition("=")[2], password, auth[6:]),
+                    _hidden_credentials(self, proof.cookie),
                     expected_version=getattr(
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
+                    live_questions=live_panels_allowed,
                 )
                 if (
                     result is not None
@@ -2228,6 +2467,13 @@ class OriginalPairTransport:
                         and scope.owner.native_send_review is not turn.review
                     ):
                         native._refuse()
+                    if (
+                        live_panels_allowed
+                        and target_has_revert
+                        and hasattr(self._owner, "commit_staged_revert")
+                    ):
+                        self._owner.commit_staged_revert(target_session)
+                        checked()
                     reply = peer.query(route, body=body)
                 ack_id = studio_send._acknowledged(reply, target_session, attempt.text)
                 result = "queued"
@@ -2247,6 +2493,12 @@ class OriginalPairTransport:
                 status = self._native_turn_status(scope, attempt, deadline, evidence)
                 result = {**result, "turnStatus": status}
             return result
+        if question_action:
+            return {
+                "status": "unconfirmed"
+                if peer is not None and peer.post_attempted
+                else "refused"
+            }
         if attempt.text is not None:
             return (
                 "unconfirmed" if peer is not None and peer.post_attempted else "refused"
@@ -2329,7 +2581,13 @@ class OriginalPairTransport:
 
         def send_prompt(before_dispatch=mark_dispatch):
             return exchange_one(
-                send.request(site, attempt.profile, cookie, prompt),
+                send.request(
+                    site,
+                    attempt.profile,
+                    cookie,
+                    prompt,
+                    **_token_auth_option(self),
+                ),
                 send.MAX_REPLY,
                 before_dispatch,
             )
@@ -2372,14 +2630,25 @@ class OriginalPairTransport:
             else:
                 _identity(
                     exchange_one(
-                        _wire(site, "GET", "/api/info", cookie=cookie), native._MAX_BODY
+                        _wire(
+                            site,
+                            "GET",
+                            "/api/info",
+                            **_upstream_cred(self, cookie),
+                        ),
+                        native._MAX_BODY,
                     ),
                     scope,
                 )
                 profile = attempt.profile
                 limit = profile.reads[profile.detail].max_body
                 detail = exchange_one(
-                    _wire(site, "GET", profile.detail.decode("ascii"), cookie=cookie),
+                    _wire(
+                        site,
+                        "GET",
+                        profile.detail.decode("ascii"),
+                        **_upstream_cred(self, cookie),
+                    ),
                     limit,
                 )
                 _checked_stock_reply(detail, site, html=False, session_limit=limit)
@@ -2391,10 +2660,9 @@ class OriginalPairTransport:
                 raw = send_prompt()
             _checked_stock_reply(raw, site, html=False, session_limit=send.MAX_REPLY)
             send.check_ack(raw, profile.session, prompt)
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             if turn is not None:
@@ -2586,7 +2854,15 @@ class OriginalPairTransport:
             )
 
         def get(path, limit=native._MAX_BODY):
-            return exchange_one(_wire(site, "GET", path, cookie=cookie), limit)
+            return exchange_one(
+                _wire(
+                    site,
+                    "GET",
+                    path,
+                    **_upstream_cred(self, cookie),
+                ),
+                limit,
+            )
 
         def get_catalog(catalog_kind):
             path = composer.target(profile, catalog_kind).decode("ascii")
@@ -2621,17 +2897,24 @@ class OriginalPairTransport:
                     native._refuse()
                 get_detail()
                 raw = exchange_one(
-                    composer.request(site, profile, cookie, choice), 0, mark_dispatch
+                    composer.request(
+                        site,
+                        profile,
+                        cookie,
+                        choice,
+                        **_token_auth_option(self),
+                    ),
+                    0,
+                    mark_dispatch,
                 )
                 composer.check_ack(raw, site)
                 if get_detail().get(kind) != choice.value:
                     native._refuse()
             else:
                 raw = composer.catalog_reply(catalog)
-            password, auth = _auth(self._owner)
             if any(
                 value.encode("ascii") in raw
-                for value in (password, auth[6:], cookie.partition("=")[2])
+                for value in _hidden_credentials(self, cookie)
             ):
                 native._refuse()
             return possession._StockReply(attempt, raw)
@@ -2679,19 +2962,21 @@ class OriginalPairTransport:
             state._event_used = True
 
         scope = self._relay_scope(self._listening._scope)
-        _identity(
-            self._exchange(
+
+        def preflight(path, *, max_body=native._MAX_BODY):
+            return self._exchange(
                 scope,
-                _wire(site, "GET", "/api/info", cookie=cookie),
+                _wire(site, "GET", path, **_upstream_cred(self, cookie)),
                 setup_deadline,
                 lambda: alive(setup_deadline),
                 current,
                 workers=workers,
                 use=use,
+                reply_limit=native._MAX_HEAD + 4 + max_body,
                 inspect=False,
-            ),
-            scope,
-        )
+            )
+
+        _identity(preflight("/api/info"), scope)
 
         counted = _Counted()
         activity = workers.admit(use, wake=counted.wake)
@@ -2719,7 +3004,11 @@ class OriginalPairTransport:
             events.pump(
                 peer,
                 _wire(
-                    site, "GET", "/api/event", accept="text/event-stream", cookie=cookie
+                    site,
+                    "GET",
+                    "/api/event",
+                    accept="text/event-stream",
+                    **_upstream_cred(self, cookie),
                 ),
                 site.origin,
                 setup_deadline=setup_deadline,

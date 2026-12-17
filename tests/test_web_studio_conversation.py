@@ -112,6 +112,70 @@ class Fixture:
 
 
 class ConversationTests(unittest.TestCase):
+    def test_live_transcript_renders_only_completed_question_results_in_part_order(
+        self,
+    ):
+        tool = {
+            "type": "tool",
+            "name": "question",
+            "state": {
+                "status": "completed",
+                "input": {
+                    "questions": [
+                        {"question": "Which <choice>?"},
+                        {"question": "Second?"},
+                    ]
+                },
+                "metadata": {"answers": [["<literal>", "Other"], []]},
+            },
+        }
+
+        def text(value):
+            return {"type": "text", "text": value}
+
+        row = studio._project_live_message(
+            assistant(
+                [
+                    text("Before"),
+                    {**tool, "state": {**tool["state"], "status": "running"}},
+                    {**tool, "name": "unrelated"},
+                    tool,
+                    text("After"),
+                ]
+            ),
+            set(),
+            (PASSWORD,),
+        )
+        self.assertEqual(
+            row["blocks"],
+            [
+                {"text": "Before"},
+                {"question": "Which <choice>?", "answer": "<literal>, Other"},
+                {"question": "Second?", "answer": ""},
+                {"text": "After"},
+            ],
+        )
+        self.assertEqual(row["text"], "")
+        self.assertIsNotNone(
+            studio._project_live_message(assistant([tool]), set(), (PASSWORD,))
+        )
+        separate = studio._project_live_message(
+            assistant(
+                [
+                    {
+                        **tool,
+                        "state": {
+                            **tool["state"],
+                            "metadata": {"answers": [[PASSWORD], ["One"]]},
+                        },
+                    }
+                ]
+            ),
+            set(),
+            (PASSWORD,),
+        )
+        self.assertEqual(separate["blocks"], [{"question": "Second?", "answer": "One"}])
+
     def assert_refused(self, callback):
         with self.assertRaisesRegex(
             studio.ConversationError,
@@ -119,6 +183,59 @@ class ConversationTests(unittest.TestCase):
         ) as raised:
             callback()
         self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_questions_only_write_pending_question_forms_for_the_current_session(self):
+        questions_route = ROUTE + "/form"
+        question = {
+            "id": "frm_review",
+            "sessionID": ID,
+            "metadata": {"kind": "question"},
+            "fields": [
+                {
+                    "type": "string",
+                    "key": "q0",
+                    "description": "Choose an answer",
+                    "custom": False,
+                    "options": [{"value": "a", "label": "Option A"}],
+                }
+            ],
+        }
+        answer = {"id": "frm_review", "sessionID": ID, "answer": {"q0": "a"}}
+        peer = MagicMock()
+        peer.query.side_effect = [{"data": [question]}, True]
+        self.assertTrue(
+            studio._question_write(
+                encode(answer).decode(), peer, ROUTE, ID, (PASSWORD,)
+            )
+        )
+        self.assertEqual(
+            peer.query.call_args.args, (questions_route + "/frm_review/reply",)
+        )
+        self.assertEqual(
+            json.loads(peer.query.call_args.kwargs["body"]), {"answer": {"q0": "a"}}
+        )
+
+        for rows, request in (
+            ([], answer),
+            ([{**question, "sessionID": "ses_foreign"}], answer),
+            ([{**question, "metadata": {"kind": "credential"}}], answer),
+            ([question], {**answer, "sessionID": "ses_foreign"}),
+            ([question], {**answer, "answer": {"q0": "not an option"}}),
+        ):
+            with self.subTest(rows=rows, request=request):
+                peer = MagicMock()
+                peer.query.return_value = {"data": rows}
+                self.assert_refused(
+                    lambda: studio._question_write(
+                        encode(request).decode(), peer, ROUTE, ID, (PASSWORD,)
+                    )
+                )
+                self.assertTrue(
+                    all(
+                        call.args == (questions_route,)
+                        for call in peer.query.call_args_list
+                    )
+                )
 
     def test_exact_session_gets_only_bounded_plain_user_and_assistant_rows(self):
         fixture = Fixture()

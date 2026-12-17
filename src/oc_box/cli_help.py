@@ -190,9 +190,14 @@ _OPTION_GROUPS = {
             "check",
             "upgrade_force",
             "upgrade_rollback",
+            "upgrade_prune",
             "update_channel",
             "upgrade_vault",
+            "upgrade_without_vault",
             "upgrade_tui",
+            "upgrade_without_tui",
+            "upgrade_studio",
+            "upgrade_without_studio",
         ),
     ),
     "auto-update": ("Automatic updates", ("auto_update",)),
@@ -393,6 +398,9 @@ class LauncherParser(argparse.ArgumentParser):
             elif arg.partition("=")[0] == "--t":
                 # This spelling selected upgrade --tui before --table existed.
                 args[index] = "--tui" + arg[len("--t") :]
+            elif arg.partition("=")[0] == "--w":
+                # Preserve the historical --w shorthand for --workspace alongside --without-*.
+                args[index] = "--workspace" + arg[len("--w") :]
             elif (
                 arg in ("--verb", "--verbo", "--verbos", "--verbose")
                 and index + 1 < len(args)

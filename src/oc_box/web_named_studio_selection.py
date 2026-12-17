@@ -72,7 +72,7 @@ def _native_selection(
     owner = lease.identity
     if type(browser.native_cookie) is not web_native_pair.NativeCookie:
         _refuse()
-    cookie = browser.native_cookie.upstream_cookie(
+    auth_header = browser.native_cookie.upstream_auth_header(
         binding=binding,
         endpoint=owner.endpoint,
         origin=origin,
@@ -101,7 +101,7 @@ def _native_selection(
         current()
         wire = (
             f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin.value}\r\n"
-            f"Cookie: {cookie}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
+            f"{auth_header[0]}: {auth_header[1]}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n"
             f"Connection: {'close' if closing else 'keep-alive'}\r\n\r\n"
         ).encode("ascii")
         peer.settimeout(web_named_transport._remaining(deadline))

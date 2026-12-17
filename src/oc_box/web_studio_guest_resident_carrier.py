@@ -28,7 +28,9 @@ _LIMIT = 96 * 1024  # Also bound the single interpreter argv payload.
 _PREPARED_ARGV_LIMIT = 127 * 1024  # Leave room below Linux's 128 KiB per argument.
 # Bound canonical source separately from its argv encoding.
 _PREPARED_SOURCE_LIMIT = 288 * 1024
-_PAYLOAD_SHA256 = "73d2ac2d2f52947965258a13b880df61010a9cfcc1c36cf6c81a181d0d3c7e23"
+# The Reader is parsed locally; only its selected storage guards reach argv.
+_HISTORY_READER_SOURCE_LIMIT = 160 * 1024
+_PAYLOAD_SHA256 = "b455965b81297b018bbde123ec351083d69747f0f9db471d13621724a5e1fa69"
 _RESIDENT_MODULES = (
     "web_studio_guest_native_retirement",
     "web_studio_guest_native_startup",
@@ -119,6 +121,7 @@ _HISTORY_STORE = (
     "SNAPSHOT_24_PLUS",
     "SUBAGENT_SNAPSHOT_PROFILES",
     "MAX_DONE_AUTOMATIONS",
+    "_columns",
     "_table_schema",
     "_check_scheduler",
     "_check_job_tables",
@@ -360,8 +363,8 @@ def _source_payload(*, prepared=False, fixture=False):
     limit = _PREPARED_ARGV_LIMIT if prepared else _LIMIT
     with _package_directory() as directory:
 
-        def read(name):
-            raw, _ = _read_package_file(directory, name + ".py", limit)
+        def read(name, *, source_limit=limit):
+            raw, _ = _read_package_file(directory, name + ".py", source_limit)
             return raw.decode("utf-8")
 
         sources = {
@@ -399,7 +402,10 @@ def _source_payload(*, prepared=False, fixture=False):
                 "import contextlib, os, stat, time\n"
                 "from pathlib import Path\n"
                 "Refusal = ValueError\n"
-                + _project(read("history_reader"), _HISTORY_STORE)
+                + _project(
+                    read("history_reader", source_limit=_HISTORY_READER_SOURCE_LIMIT),
+                    _HISTORY_STORE,
+                )
             )
             sources["tui_sessions"] = (
                 "from collections import defaultdict\n"

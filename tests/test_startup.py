@@ -447,7 +447,8 @@ class V2PluginReadinessTests(unittest.TestCase):
             self.assertEqual(v2.ready_plugins(request, "/demo project"), [active])
         self.assertEqual(request.call_count, 3)
         self.assertEqual(
-            request.call_args.args[1], "/api/plugin?directory=%2Fdemo%20project"
+            request.call_args.args[1],
+            "/api/plugin?location%5Bdirectory%5D=%2Fdemo%20project",
         )
         self.assertEqual(
             request.call_args_list[0].kwargs["deadline"],

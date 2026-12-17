@@ -57,6 +57,16 @@ async function load(name, overrides = {}) {
     assert.equal(event.result.metadata.kept, true)
     if (Buffer.byteLength(text) > 8192) assert.equal(writes.at(-1).data, text)
   }
+  const shellOutput = "shell output\n".repeat(1600)
+  const structured = {
+    tool: "shell", status: "completed", input: {},
+    result: { content: "short preview", output: { output: shellOutput, exitCode: 0 } },
+  }
+  await hooks.get("tool.execute.after")(structured)
+  assert.equal(structured.result.content, "short preview")
+  assert.equal(structured.result.output.exitCode, 0)
+  assert.ok(Buffer.byteLength(structured.result.output.output) <= 8192)
+  assert.equal(writes.at(-1).data, shellOutput)
   const exempt = { tool: "read", status: "completed", input: {}, result: { content: "long".repeat(5000) } }
   const before = exempt.result.content
   await hooks.get("tool.execute.after")(exempt)

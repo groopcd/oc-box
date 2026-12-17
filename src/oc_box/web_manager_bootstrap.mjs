@@ -116,7 +116,7 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
           if (!selected.isTrusted) return;
           activatePanel();
         });
-        navActions.push({ label: captions[kind], button, activate: activatePanel });
+        navActions.push({ kind, label: captions[kind], button, activate: activatePanel });
         return button;
       });
       if (onPanelChange?.(panels[0]) === true) {
@@ -153,7 +153,7 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
           if (!selected.isTrusted) return;
           activateSettings();
         });
-        navActions.push({ label: "Settings", button, activate: activateSettings });
+        navActions.push({ kind: "settings", label: "Settings", button, activate: activateSettings });
         tabs.append(button);
       }
       onPanelsReady?.(navActions);
@@ -178,13 +178,13 @@ const turnNotices = Object.freeze({
   verified: "Native turn verified.",
 });
 
-function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null) {
+function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
   const notice = document.getElementById("studio-chat-status");
-  const chat = document.getElementById("studio-open-chat");
-  const stock = document.getElementById("studio-open-stock");
-  const viewStatus = document.getElementById("studio-view-status");
+  const chat = liveRail ? null : document.getElementById("studio-open-chat");
+  const stock = liveRail ? null : document.getElementById("studio-open-stock");
+  const viewStatus = liveRail ? null : document.getElementById("studio-view-status");
   const checkTurn = sendOnly ? document.getElementById("studio-check-turn") : null;
   const turnStatus = sendOnly ? document.getElementById("studio-original-turn-status") : null;
   const transcriptMount = document.getElementById("workspace-studio-transcript");
@@ -199,6 +199,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   // Hiding the view is not loss of document/selection. The composer must not
   // discard its draft when the same exact root is shown again.
   let root = Object.freeze({ sessionID, generation: 0 });
+  let boundSession = liveRail ? null : sessionID;
+  let switching = false;
+  const canSend = () => !liveRail || (!switching && (
+    root.sessionID === NEW_DRAFT_ID || root.sessionID === boundSession
+  ));
   const selection = () => alive() ? root : null;
   const endpoint = `${location.origin}/oc-box/studio/chat`;
   const originalFrameURL = `${nativeOrigin}/oc-box/studio/original-frame`;
@@ -246,17 +251,23 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     });
   }
 
-  async function withPriority(fn) {
+  let priorityChain = Promise.resolve();
+  function withPriority(fn) {
     priorityOps += 1;
-    try {
-      const dl = performance.now() + 10000;
-      while ((pending || opening) && alive() && performance.now() < dl) {
-        await waitForIdle(Math.max(50, dl - performance.now()));
+    const run = async () => {
+      try {
+        const dl = performance.now() + 10000;
+        while ((pending || opening) && alive() && performance.now() < dl) {
+          await waitForIdle(Math.max(50, dl - performance.now()));
+        }
+        return await fn();
+      } finally {
+        priorityOps -= 1;
       }
-      return await fn();
-    } finally {
-      priorityOps -= 1;
-    }
+    };
+    const next = priorityChain.then(run, run);
+    priorityChain = next.then(() => {}, () => {});
+    return next;
   }
   let stockFrame = null, stockMounted = false, stockWindow = null;
   let originalCheck = null;
@@ -327,10 +338,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   function controls() {
+    refresh.disabled = pending !== null || opening;
+    if (liveRail) return;
     chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
       opening || (!stockMounted && attempted) || !frameHost.hidden;
-    refresh.disabled = pending !== null || opening;
     if (checkTurn && turnStatus) {
       checkTurn.hidden = turnStatus.hidden = !originalVisible();
       checkTurn.disabled = checkTurn.hidden || pending !== null;
@@ -344,11 +356,15 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!current() || pending || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
     if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
+    if (liveRail && !canSend() && [2, 11, 13, 16].includes(kind)) {
+      return { status: "refused", message: "Select a session and wait for confirmation before sending." };
+    }
     pending = sample ?? {};
     controls();
     try {
       const value = encoder.encode(text);
-      if (value.length > (kind === 11 ? 36 * 1024 * 1024 : 4096)) throw new TypeError();
+      const allowLarge = kind === 11 || kind === 13 || kind === 14;
+      if (value.length > (allowLarge ? 36 * 1024 * 1024 : 4096)) throw new TypeError();
       const prefix = new Uint8Array(5);
       new DataView(prefix.buffer).setUint32(0, ++ordinal);
       prefix[4] = kind;
@@ -356,7 +372,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       if (!current()) throw new TypeError();
       const body = concatBytes(prefix, tag, value);
       let buffer;
-      if (kind === 11 && onProgress && livePanelsMod?.postBinaryWithProgress) {
+      if (allowLarge && onProgress && livePanelsMod?.postBinaryWithProgress) {
         buffer = await livePanelsMod.postBinaryWithProgress(
           endpoint, body, (sample?.abort ?? controller).signal, onProgress, 512 * 1024,
         );
@@ -372,8 +388,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !response.body) throw new TypeError();
         const sizeText = response.headers.get("content-length");
         const size = Number(sizeText);
+        const maxReply = kind === 15 ? 6 * 1024 * 1024 : (kind === 1 || kind >= 4) ? 512 * 1024 : 64;
         if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-            size > ((kind === 1 || kind >= 4) ? 512 * 1024 : 64)) throw new TypeError();
+            size > maxReply) throw new TypeError();
         buffer = new Uint8Array(size);
         const reader = response.body.getReader();
         let n = 0, ended = false;
@@ -408,16 +425,171 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     }
   }
 
+  const NEW_DRAFT_ID = livePanelsMod?.NEW_CHAT_DRAFT_ID || "__new__";
+  let draftModel = null;
+  let draftAgent = "";
+  let lastAssistantDigest = "";
+  let markSessionOpened = () => {};
+  let renameSessionLocal = () => {};
+  let setSessionBlink = () => {};
+  let reportTuiSync = () => {};
+  let applyStudioLayout = () => {};
+  let focusRailSearch = () => {};
+  let slashApi = null;
+  let questions = null;
+  const navActionsByKind = new Map();
+
+  function openInspectorTab(kind) {
+    setTimeout(() => {
+      if (!alive()) return;
+      applyStudioLayout("studio", "inspector");
+      const entry = navActionsByKind.get(kind);
+      if (entry?.activate) {
+        entry.activate();
+        const titleEl = document.getElementById("studio-inspector-title");
+        if (titleEl && entry.label) titleEl.textContent = entry.label;
+      } else {
+        handleLivePanel?.(kind);
+      }
+    }, 0);
+  }
+
+  function markChatActive() {
+    if (!liveRail || !active()) return;
+    notice.textContent = manual;
+    chatActive = true;
+    forceScrollEnd = true;
+    transcript.setActivity?.({
+      running: true, phase: "thinking", label: "Queued · waiting for OpenCode…", tools: [], jobs: 0,
+    });
+    scrollTranscriptToEnd();
+    scheduleChatPoll(450);
+  }
+
+  function assistantDigest(value) {
+    if (!value || !Array.isArray(value.messages)) return "";
+    return value.messages
+      .filter(m => m && m.role === "assistant")
+      .map(m => `${m.id}:${typeof m.text === "string" ? m.text.length : 0}`)
+      .join("|");
+  }
+
+  async function createNewSession() {
+    if (!liveRail || !alive()) return;
+    slashApi?.hideAll();
+    const ok = await withPriority(async () => {
+      if (!alive() || pending || opening) return false;
+      const created = await action(14, JSON.stringify({ action: "create" }));
+      if (!alive() || !created?.ok || typeof created.switchSession !== "string") return false;
+      reportTuiSync(created.tuiSynced);
+      if (!promoteDraftSession(created.switchSession, created.session || null)) return false;
+      await load(true);
+      return true;
+    });
+    if (!alive()) return;
+    if (ok) {
+      composer?.focus?.();
+      if (refreshRail) void refreshRail({ wait: true });
+      if (refreshSidebar) void refreshSidebar();
+      if (liveRail) scheduleChatPoll(2500);
+      return;
+    }
+    // Fallback to local draft if session creation was unavailable.
+    openNewChatDraft();
+  }
+
+  function openNewChatDraft() {
+    if (!liveRail || !alive()) return;
+    switchSeq += 1;
+    switching = false;
+    stopObservations();
+    stopChatPoll();
+    slashApi?.hideAll();
+    root = Object.freeze({ sessionID: NEW_DRAFT_ID, generation: root.generation + 1 });
+    questions?.clear();
+    lastTranscriptKey = "";
+    lastAssistantDigest = "";
+    chatActive = false;
+    transcript.showDraft?.({ model: draftModel, agent: draftAgent });
+    notice.textContent = "";
+    composer?.refresh();
+    composer?.focus?.();
+    syncRailActive(NEW_DRAFT_ID, "New chat");
+  }
+
+  function promoteDraftSession(newSid, sessionItem = null, { noticeMessage = "" } = {}) {
+    if (!/^ses[A-Za-z0-9_-]{1,125}$/u.test(newSid)) return false;
+    switchSeq += 1;
+    switching = false;
+    boundSession = newSid;
+    root = Object.freeze({ sessionID: newSid, generation: root.generation + 1 });
+    chatChoice.dataset.session = newSid;
+    draftModel = null;
+    draftAgent = "";
+    lastTranscriptKey = "";
+    lastAssistantDigest = "";
+    markSessionOpened(newSid, sessionItem);
+    syncRailActive(newSid, sessionItem?.title || "New chat");
+    composer?.refresh();
+    if (noticeMessage) composer?.setNotice?.(noticeMessage);
+    return true;
+  }
+
   const transcript = (liveRail && livePanelsMod?.createLiveTranscriptView)
     ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection)
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
     const run = async () => {
-      if (!active() || pending || opening || sessionID !== root.sessionID ||
+      if (!active() || !canSend() || pending || opening || sessionID !== root.sessionID ||
           generation !== root.generation) return "refused";
       stopFollow();
       const epoch = viewEpoch;
+      if (liveRail && slashApi && typeof text === "string") {
+        const trimmed = text.trim();
+        if (trimmed.startsWith("/") || (trimmed.startsWith("!") && !trimmed.includes("\n") && trimmed.length > 1)) {
+          const slashRes = await slashApi.executeSlash(text, files, onProgress);
+          if (slashRes !== null) return slashRes;
+        }
+      }
+      if (liveRail && root.sessionID === NEW_DRAFT_ID) {
+        const payload = {
+          action: "create_and_send",
+          text,
+          ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
+          ...(draftModel ? { model: draftModel } : {}),
+          ...(draftAgent ? { agent: draftAgent } : {}),
+        };
+        const result = await action(14, JSON.stringify(payload), null, onProgress);
+        const code = result?.status;
+        if (!result || typeof code !== "string" || !["queued", "refused", "unconfirmed"].includes(code)) {
+          throw new TypeError();
+        }
+        if (typeof result.switchSession === "string") {
+          const errNotice = code === "queued"
+            ? ""
+            : (result.message || (code === "refused"
+              ? "Session created, but message was refused."
+              : "Session created, but send delivery could not be confirmed."));
+          if (promoteDraftSession(result.switchSession, result.session || null, { noticeMessage: errNotice })) {
+            if (code === "queued" && active()) {
+              notice.textContent = manual;
+              chatActive = true;
+              forceScrollEnd = true;
+              transcript.setActivity?.({
+                running: true, phase: "thinking", label: "Queued · waiting for OpenCode…", tools: [], jobs: 0,
+              });
+              scheduleChatPoll(350);
+            }
+            setTimeout(() => {
+              if (!alive()) return;
+              if (refreshRail) void refreshRail({ wait: true });
+              if (refreshSidebar) void refreshSidebar();
+            }, 0);
+          }
+        }
+        return result;
+      }
       const result = (liveRail && Array.isArray(files) && files.length > 0)
         ? await action(11, JSON.stringify({ text, files }), null, onProgress)
         : await action(2, text);
@@ -446,12 +618,26 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   };
   const composer = readOnly ? null
     : (liveRail && livePanelsMod?.createLiveComposerView)
-      ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend)
+      ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend, {
+        canSend,
+        onInput: (text, ed) => slashApi?.onInput(text, ed),
+        onKeyDown: (ev, ed) => slashApi?.onKeyDown(ev, ed) === true,
+      })
       : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
+  if (liveRail && composer && livePanelsMod?.mountLiveQuestions) {
+    questions = livePanelsMod.mountLiveQuestions(composerMount, (scope, payload, current) =>
+      withPriority(async () => {
+        if (!active() || !canSend() || !current() || root !== scope || pending || opening) return { status: "refused" };
+        const body = JSON.stringify(payload);
+        if (encoder.encode(body).length > 4096) return { status: "too-large" };
+        try { return await action(16, body); }
+        finally { if (alive()) scheduleChatPoll(200); }
+      }));
+  }
 
   function transcriptKey(sid, value) {
     if (!value || typeof value !== "object") return sid + "\0";
-    const { activity: _ignore, ...rest } = value;
+    const { activity: _activity, questions: _questions, ...rest } = value;
     return sid + "\0" + JSON.stringify(rest);
   }
 
@@ -459,16 +645,18 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const act = value?.activity ?? null;
     chatActive = Boolean(act?.running || (act?.jobs > 0));
     transcript.setActivity?.(act);
+    if (value?.sessionID === root.sessionID) questions?.update(root, value.questions);
   }
 
   async function load(first, sample = null) {
     const current = () => sample === null ? active() : currentFollow(sample);
-    if (!current() || pending || opening) return;
+    if (!current() || switching || pending || opening) return;
+    const scope = root;
     const ticket = first ? transcript.begin() : transcript.beginRefresh() ?? transcript.begin();
     if (ticket === null) return;
     try {
       const value = await action(1, "", sample);
-      if (!current()) return;
+      if (!current() || root !== scope) return;
       if (sendOnly) {
         if (!value || !Object.hasOwn(value, "turnStatus")) throw new TypeError();
         const { turnStatus, ...snapshot } = value;
@@ -476,13 +664,17 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !transcript.commit(ticket, snapshot)) throw new TypeError();
         notice.textContent = turnNotices[turnStatus];
       } else if (transcript.commit(ticket, value)) {
+        boundSession = root.sessionID;
+        composer?.refresh();
         lastTranscriptKey = transcriptKey(root.sessionID, value);
+        lastAssistantDigest = assistantDigest(value);
         syncActivity(value);
         notice.textContent = sample === null ? "" : manual;
         if (first && liveRail) scrollTranscriptToEnd();
-      }
+      } else questions?.suspend();
     } catch {
-      if (current()) {
+      if (current() && root === scope) {
+        questions?.suspend();
         transcript.commit(ticket, null);
         notice.textContent = sample === null ? "The original native transcript could not be verified." :
           "The automatic transcript check could not be verified. Use Refresh transcript.";
@@ -498,28 +690,45 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function pollLiveTranscript() {
-    if (!liveRail || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (!liveRail || switching || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
-    const sid = root.sessionID;
+    const scope = root;
+    const sid = scope.sessionID;
+    if (sid === NEW_DRAFT_ID) return;
     try {
       const value = await action(1);
-      if (!active() || root.sessionID !== sid) return;
+      if (!active() || root !== scope || switching) return;
+      if (value?.sessionID !== sid) {
+        boundSession = null;
+        composer?.refresh();
+        questions?.suspend();
+        notice.textContent = "Session selection could not be verified. Select a session to reconnect.";
+        return;
+      }
       syncActivity(value);
       const nextKey = transcriptKey(sid, value);
       if (nextKey === lastTranscriptKey) return;
+      const nextAsst = assistantDigest(value);
+      const hadPrevKey = lastTranscriptKey.startsWith(sid + "\0");
+      const assistantSpoke = hadPrevKey && nextAsst !== lastAssistantDigest && nextAsst.length > 0;
       const stick = forceScrollEnd ||
         (transcriptMount.scrollHeight - transcriptMount.scrollTop - transcriptMount.clientHeight) < 90;
       const prevTop = transcriptMount.scrollTop;
       const ticket = transcript.beginRefresh() ?? transcript.begin();
       if (ticket !== null && transcript.commit(ticket, value)) {
+        boundSession = sid;
+        composer?.refresh();
         lastTranscriptKey = nextKey;
+        lastAssistantDigest = nextAsst;
         notice.textContent = "";
         forceScrollEnd = false;
         if (stick) scrollTranscriptToEnd();
         else transcriptMount.scrollTop = prevTop;
         if (refreshSidebar) void refreshSidebar();
       }
-    } catch { /* silent retry on next poll tick */ }
+    } catch {
+      if (root === scope) questions?.suspend();
+    }
   }
 
   function scheduleChatPoll(delayMs = null) {
@@ -549,11 +758,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     (original ? chat : stock).focus();
   }
 
-  chat.addEventListener("click", event => {
+  chat?.addEventListener("click", event => {
     if (event.isTrusted && alive() && (!pending || checkingOriginal()) &&
         !opening && stockMounted && mount.hidden) show(false);
   });
-  stock.addEventListener("click", async event => {
+  stock?.addEventListener("click", async event => {
     if (!event.isTrusted || !active() || opening ||
         (pending && !(stockMounted && followingRead()))) return;
     if (stockMounted) {
@@ -644,6 +853,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (document.hidden) {
       stopFollow();
       stopChatPoll();
+      questions?.suspend();
     } else if (liveRail && alive()) {
       scheduleChatPoll(350);
     }
@@ -663,6 +873,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     key = null;
     transcript.clear();
     composer?.clear();
+    questions?.clear();
     if (draft) draft.value = "";
     mount.hidden = true;
   }, { once: true });
@@ -697,72 +908,144 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!alive() || typeof nextID !== "string" ||
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
     const seq = ++switchSeq;
-    if (mount.hidden) show(false);
+    switching = true;
+    boundSession = null;
+    composer?.refresh();
+    slashApi?.hideAll();
+    questions?.suspend();
     syncRailActive(nextID, nextTitle);
     await withPriority(async () => {
-      if (seq !== switchSeq || !alive() || pending || opening) return;
+      if (seq !== switchSeq || !alive()) return;
       stopObservations();
       const prev = root;
-      root = Object.freeze({ sessionID: nextID, generation: root.generation + 1 });
-      chatChoice.dataset.session = nextID;
-      composer?.refresh();
-      const ticket = transcript.begin();
-      if (ticket === null) return;
       try {
+        if (pending || opening) throw new TypeError();
         const value = await action(4, nextID);
         if (!alive() || seq !== switchSeq) return;
-        if (transcript.commit(ticket, value)) {
-          lastTranscriptKey = transcriptKey(nextID, value);
-          syncActivity(value);
-          notice.textContent = "";
-          forceScrollEnd = false;
-          scrollTranscriptToEnd();
-        }
+        if (value?.sessionID !== nextID) throw new TypeError();
+        root = Object.freeze({ sessionID: nextID, generation: prev.generation + 1 });
+        const ticket = transcript.begin();
+        if (ticket === null || !transcript.commit(ticket, value)) throw new TypeError();
+        boundSession = nextID;
+        draftModel = null;
+        draftAgent = "";
+        chatChoice.dataset.session = nextID;
+        syncRailActive(nextID, nextTitle);
+        lastTranscriptKey = transcriptKey(nextID, value);
+        lastAssistantDigest = assistantDigest(value);
+        syncActivity(value);
+        notice.textContent = "";
+        forceScrollEnd = false;
+        scrollTranscriptToEnd();
         if (refreshSidebar) void refreshSidebar();
-        if (liveRail) scheduleChatPoll();
       } catch {
         if (alive() && seq === switchSeq) {
           root = prev;
-          chatChoice.dataset.session = prev.sessionID;
           syncRailActive(prev.sessionID, "");
-          transcript.commit(ticket, null);
-          notice.textContent = "Could not load the selected session transcript.";
+          notice.textContent = "Session switch could not be confirmed. Select a session to reconnect.";
+          stopChatPoll();
+        }
+      } finally {
+        if (alive() && seq === switchSeq) {
+          switching = false;
+          composer?.refresh();
+          if (boundSession !== null) scheduleChatPoll();
         }
       }
     });
   }
 
+  let hydrateDashboardPrefs = null;
   if (liveRail && livePanelsMod?.mountLiveStudioShell) {
     const mainEl = document.querySelector("main");
     if (mainEl) {
       const shell = livePanelsMod.mountLiveStudioShell({
-        document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+        document, mainEl, status, tabs, chatChoice, refresh,
         alive, runLive, listenerOptions, getSessionId: () => root.sessionID, switchSession,
+        openNewChatDraft,
+        createNewSession,
+        onDashboardPrefsChange: p => {
+          transcript.setInlineTimestamps?.(p?.inlineTimestamps !== false);
+          setSessionBlink(p?.sessionBlink !== false);
+        },
       });
       syncRailActive = shell.syncRailActive;
       syncRailManagerNav = shell.syncRailManagerNav;
       refreshRail = shell.refreshRail;
       refreshSidebar = shell.refreshSidebar;
       handleLivePanel = shell.handleLivePanel;
+      hydrateDashboardPrefs = shell.hydrateDashboardPrefs || null;
+      markSessionOpened = shell.markSessionOpened || (() => {});
+      renameSessionLocal = shell.renameSessionLocal || (() => {});
+      setSessionBlink = shell.setSessionBlink || (() => {});
+      reportTuiSync = shell.reportTuiSync || (() => {});
+      applyStudioLayout = shell.applyLayout || (() => {});
+      focusRailSearch = shell.focusRailSearch || (() => {});
     }
+  }
+
+  if (liveRail && composer && slashMod?.mountLiveSlashCommands) {
+    slashApi = slashMod.mountLiveSlashCommands({
+      document,
+      composerMount,
+      composer,
+      alive,
+      runLive,
+      action,
+      renderMarkdown: livePanelsMod?.renderMarkdown,
+      isDraft: () => root.sessionID === NEW_DRAFT_ID,
+      getSessionId: () => root.sessionID,
+      openNewChatDraft: () => { setTimeout(() => { if (alive()) void createNewSession(); }, 0); },
+      promoteDraftSession,
+      switchSession,
+      reloadTranscript: () => { setTimeout(() => { if (alive()) void load(false); }, 0); },
+      refreshRail: opts => {
+        setTimeout(() => { if (alive() && refreshRail) void refreshRail({ wait: true, ...(opts || {}) }); }, 0);
+        return Promise.resolve();
+      },
+      refreshSidebar: () => { setTimeout(() => { if (alive() && refreshSidebar) void refreshSidebar(); }, 0); },
+      renameSessionLocal,
+      setDraftModel: ref => {
+        draftModel = ref;
+        if (root.sessionID === NEW_DRAFT_ID) transcript.showDraft?.({ model: draftModel, agent: draftAgent });
+      },
+      setDraftAgent: name => {
+        draftAgent = name;
+        if (root.sessionID === NEW_DRAFT_ID) transcript.showDraft?.({ model: draftModel, agent: draftAgent });
+      },
+      getDraftPrefs: () => ({ model: draftModel, agent: draftAgent }),
+      openInspectorTab,
+      focusRailSearch,
+      markChatActive,
+    });
   }
 
   chatChoice.hidden = false;
   mount.hidden = mount.inert = false;
   frameHost.hidden = frameHost.inert = true;
-  viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
+  if (viewStatus) viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
   void load(true).finally(() => {
     if (refreshRail) void refreshRail({ wait: true }).finally(() => {
       if (refreshSidebar) void refreshSidebar();
+      if (hydrateDashboardPrefs) void hydrateDashboardPrefs();
+      if (slashApi) void slashApi.ensureCatalog(false);
       if (liveRail) scheduleChatPoll(2500);
     });
   });
   return Object.freeze({
     openSession: switchSession,
     refreshRail: () => { if (refreshRail) void refreshRail(); },
-    syncManagerNav: navActions => syncRailManagerNav(navActions),
+    syncManagerNav: navActions => {
+      navActionsByKind.clear();
+      if (Array.isArray(navActions)) {
+        for (const item of navActions) {
+          if (item?.kind) navActionsByKind.set(item.kind, item);
+        }
+      }
+      syncRailManagerNav(navActions);
+    },
     handleLivePanel: kind => handleLivePanel?.(kind) === true,
   });
 }
@@ -848,14 +1131,14 @@ async function enroll() {
     const approvalRequired = readOnly || sendOnly;
     let chatKey;
     const autoPanels = approval.dataset.autoPanels === "true";
+    const confirmOnly = chatMode || autoPanels;
     const session = chatChoice?.dataset.session;
     if (chatChoice) {
-      const chat = document.getElementById("studio-open-chat");
-      const stock = document.getElementById("studio-open-stock");
-      if (!chat || !stock || /^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session) throw new TypeError();
+      if (/^ses[A-Za-z0-9_-]{1,125}$/u.exec(session)?.[0] !== session ||
+          (!autoPanels && ["studio-open-chat", "studio-open-stock", "studio-view-status"].some(id => !document.getElementById(id)))) throw new TypeError();
     }
     if (autoPanels && launch) launch.textContent = "Loading Studio modules…";
-    const [chatModules, settings, livePanelsMod, terminal] = await Promise.all([
+    const [chatModules, settings, livePanelsMod, slashMod, terminal] = await Promise.all([
       chatChoice
         ? Promise.all([
             import("./web_studio_transcript.mjs"),
@@ -864,6 +1147,7 @@ async function enroll() {
         : null,
       settingsMount ? import("./web_manager_settings_panel.mjs") : null,
       autoPanels ? import("./web_manager_live_panels.mjs") : null,
+      (autoPanels && chatChoice && !readOnly && !sendOnly) ? import("./web_manager_slash.mjs") : null,
       terminalMount ? import("./web_manager_terminal_panel.mjs") : null,
     ]);
     current();
@@ -904,7 +1188,7 @@ async function enroll() {
     }
     const frame = document.createElement("iframe");
     frame.title = "Original Studio workspace";
-    frame.hidden = chatMode;
+    frame.hidden = confirmOnly;
     const tlsRetryAbort = new AbortController();
     let committedValue = null;
     let navLoadDone = false;
@@ -1007,11 +1291,11 @@ async function enroll() {
       await post(endpoint, `slot=${slot}&commitment=${commitment}&proof=${pin}`), endpoint, current);
     current();
     if (frame.parentNode !== frameHost || !frame.contentWindow) throw new TypeError();
-    const nextLoad = chatMode ? once(window, "message", event =>
+    const nextLoad = confirmOnly ? once(window, "message", event =>
       event.origin === nativeOrigin && event.source === frame.contentWindow &&
       event.data?.slot === slot && event.data?.chatReady === true, controller.signal)
       : once(frame, "load", () => true, controller.signal);
-    frame.contentWindow.postMessage({ slot, binding, view: chatMode ? "chat" : "stock" }, nativeOrigin);
+    frame.contentWindow.postMessage({ slot, binding, view: confirmOnly ? "chat" : "stock" }, nativeOrigin);
     await nextLoad;
     current();
     if (frame.parentNode !== frameHost) throw new TypeError();
@@ -1030,9 +1314,9 @@ async function enroll() {
         reply.headers.get("cache-control") !== "no-store" || reply.headers.has("content-length") ||
         reply.headers.has("content-type") || reply.headers.has("content-encoding")) throw new TypeError();
     proofSent = true;
+    if (confirmOnly) frame.remove();
     if (chatMode) {
-      frame.remove();
-      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod);
+      if (!approvalRequired) chatApi = offerChat(chatModules, chatKey, session, nativeOrigin, currentPage, false, false, autoPanels, livePanelsMod, slashMod);
     }
     const mainEl = document.querySelector("main");
     if (mainEl && mainEl.dataset.studioRail !== "true" && typeof PointerEvent === "function") {

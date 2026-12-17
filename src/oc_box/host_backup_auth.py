@@ -393,19 +393,20 @@ def _memory_stage():
         yield stage
 
 
-def _environment(stage):
-    for name in (
-        "home",
-        "config",
-        "data",
-        "state",
-        "cache",
-        "runtime",
-        "system",
-        "cwd",
-        "tmp",
-    ):
-        (stage / name).mkdir(mode=0o700)
+def _environment(stage, version=None):
+    if version is None:
+        for name in (
+            "home",
+            "config",
+            "data",
+            "state",
+            "cache",
+            "runtime",
+            "system",
+            "cwd",
+            "tmp",
+        ):
+            (stage / name).mkdir(mode=0o700)
     return history_reader.fence_environment(
         {
             "PATH": "/usr/bin:/bin",
@@ -418,6 +419,7 @@ def _environment(stage):
                 for name in ("config", "data", "state", "cache")
             },
         },
+        version=version,
     ) | {
         "XDG_CONFIG_DIRS": str(stage / "system"),
         "XDG_DATA_DIRS": str(stage / "system"),
@@ -654,6 +656,19 @@ def _fresh_database(
                         [(str(stage / "config/opencode"), None, "[]")],
                     ):
                         _fail("native-operation")
+                elif name == "kv":
+                    # Native 2.6 records completion of stock icon discovery in
+                    # an empty store. Any other row may represent saved work.
+                    markers = database.execute(
+                        "SELECT typeof(key) = 'text' AND "
+                        "key COLLATE BINARY = 'project.icon.discovery_version' AND "
+                        "typeof(value) = 'text' AND value COLLATE BINARY = '2' AND "
+                        "typeof(time_created) = 'integer' AND time_created >= 0 AND "
+                        "typeof(time_updated) = 'integer' AND time_updated >= time_created "
+                        'FROM "kv" NOT INDEXED LIMIT 2'
+                    ).fetchall()
+                    if markers not in ([], [(1,)]):
+                        _fail("native-operation")
                 elif database.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
                     # Preserve the empty-table rule. Admit only the audited
                     # stock epoch as an exception for any other table.
@@ -694,6 +709,7 @@ def _stage_database(stage, binary, rows, canonical, version):
     detected = match[1].decode("ascii") if match else None
     if detected is None or (version is not None and version != detected):
         _fail("native-version")
+    native.env = _environment(stage, detected)
     db = stage / "data" / "opencode" / _DATABASE
     if native.call("debug", "paths", "db", limit=4096) != os.fsencode(db) + b"\n":
         _fail("native-version")

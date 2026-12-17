@@ -4,7 +4,7 @@
 Starts one unmodified native OpenCode 2.x server in isolated temporary storage,
 binds `AttachedStudioOwner` + `OriginalPairTransport` over a local loopback
 relay (no Podman), completes Studio's cryptographic dual-origin enrollment
-handshake, verifies Chat transcript, Original OpenCode entry, Status/Sessions/
+handshake, verifies Chat transcript, Status/Sessions/
 Logs/Storage reads, Session archive/unarchive, Settings availability, and
 honest stopped-only backup/purge refusal.
 """
@@ -228,11 +228,7 @@ def main():
                     attached._reviewed_gateway = transport
                     state_obj = transport.bind(
                         before_mount=True,
-                        stock_mount=True,
-                        stock_events=True,
                         stock_session=session_id,
-                        stock_send=True,
-                        stock_composer=True,
                         manager_page=True,
                         manager_workspace_reads=True,
                         manager_settings=True,
@@ -418,6 +414,32 @@ def main():
                             body=f"challenge={dc_str}&proof={b64u(dp)}".encode(),
                         )
                         require(st == 204, f"document proof -> {st}")
+
+                        # The native launch cookie still cannot open the stock view.
+                        snapshot = state_obj._snapshot
+                        require(
+                            not snapshot.stock_mount,
+                            "Live Studio enabled stock mounting.",
+                        )
+                        for path in (
+                            "/oc-box/studio/original-frame",
+                            "/oc-box/studio/original-bootstrap.mjs",
+                        ):
+                            try:
+                                http_req(
+                                    nat_host,
+                                    nat_port,
+                                    "GET",
+                                    path,
+                                    headers={"Cookie": cookie_pair},
+                                    timeout=5,
+                                )
+                            except http.client.RemoteDisconnected:
+                                pass
+                            else:
+                                raise AssertionError(
+                                    "Live Studio served an original-view route."
+                                )
 
                         # 3. Auto-approve read capabilities + arm all panels immediately
                         grant = state_obj.approve_manager_reads(

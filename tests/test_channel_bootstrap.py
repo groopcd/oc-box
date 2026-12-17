@@ -561,6 +561,57 @@ class ChannelBootstrapTests(unittest.TestCase):
             json.loads(self.installed.read_text())["argv"],
             ["--stable", "--release-version", "2.0.0", "--no-vault", "--no-tui"],
         )
+        # Explicit --no-studio or --with-studio against a target lacking them must refuse.
+        self.installed.unlink()
+        self.assert_refused(
+            self.run_bootstrap("--stable", "--no-studio"),
+            "does not support --no-studio",
+        )
+        self.assert_refused(
+            self.run_bootstrap("--stable", "--with-studio"),
+            "does not support --with-studio",
+        )
+        # Newer target declaring --with-studio / --no-studio accepts both and forwards cleanly.
+        with (self.remote / "src/oc_box/install.py").open("a") as installer:
+            installer.write('STUDIO_OPTS = ("--with-studio", "--no-studio")\n')
+        self.git("commit", "--quiet", "-am", "Support studio opt-out flags")
+        self.git("tag", "v2.1.0")
+        self.discovery["latest"] = release("v2.1.0")
+        result = self.run_bootstrap("--stable", "--no-vault", "--no-tui", "--no-studio")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(self.installed.read_text())["argv"],
+            [
+                "--stable",
+                "--release-version",
+                "2.1.0",
+                "--no-vault",
+                "--no-tui",
+                "--no-studio",
+            ],
+        )
+        result = self.run_bootstrap("--stable", "--with-studio")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(self.installed.read_text())["argv"],
+            [
+                "--stable",
+                "--release-version",
+                "2.1.0",
+                "--with-vault",
+                "--with-tui",
+                "--with-studio",
+            ],
+        )
+        # Contradictory feature toggles refuse before discovery.
+        for bad in (
+            ("--with-vault", "--no-vault"),
+            ("--with-tui", "--no-tui"),
+            ("--with-studio", "--no-studio"),
+        ):
+            with self.subTest(bad=bad):
+                self.installed.unlink(missing_ok=True)
+                self.assert_refused(self.run_bootstrap(*bad), "mutually exclusive")
 
     def test_devel_tui_checks_package_installer_not_root_or_channel(self):
         self.git("checkout", "--quiet", "devel")

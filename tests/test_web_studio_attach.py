@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    native_tabs,
     oc_box as box,
     web_manager_access as access,
     web_manager_native_pair as pairing,
@@ -130,7 +131,10 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 return {"data": {"id": "ses_explicit"}}
             if path == "/api/session/ses_child":
                 return {"data": {"id": "ses_child", "parentID": "ses_explicit"}}
+            if path == "/api/session/ses_archived":
+                return {"data": {"id": "ses_archived", "time": {"archived": 0}}}
             if path.startswith("/api/session?"):
+                self.assertIn("parentID=null&archived=false", path)
                 return {
                     "data": [
                         {"id": "ses_archived", "time": {"archived": 1}},
@@ -143,12 +147,35 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertEqual(owner.resolve_session("ses_explicit"), "ses_explicit")
             with self.assertRaises(attach.AttachedStudioError):
                 owner.resolve_session("ses_child")
+            with self.assertRaises(attach.AttachedStudioError):
+                owner.resolve_session("ses_archived")
             # Active connection session missing -> falls back to latest non-archived root.
             self.assertEqual(owner.resolve_session(None), "ses_fresh_root")
 
     def test_live_studio_omits_backup_restore_brokers(self):
         self.assertFalse(hasattr(attach, "AttachedWorkspaceActions"))
         self.assertFalse(hasattr(attach, "PendingOwnedBackup"))
+
+    def test_tab_status_distinguishes_empty_saved_missing_and_unavailable(self):
+        owner = self._make_owner()
+        for snapshot, expected in (
+            (native_tabs.Snapshot("valid"), ([], "saved", None)),
+            (
+                native_tabs.Snapshot("valid", ("ses_saved",)),
+                (["ses_saved"], "saved", None),
+            ),
+            (native_tabs.Snapshot("missing", reason="absent"), ([], "missing", None)),
+            (
+                native_tabs.Snapshot("invalid", reason="transport"),
+                ([], "unavailable", None),
+            ),
+        ):
+            with (
+                self.subTest(snapshot=snapshot),
+                patch.object(attach.ui_state, "_metadata", return_value=None),
+                patch.object(native_tabs, "inspect", return_value=snapshot),
+            ):
+                self.assertEqual(owner._open_tui_tabs(), expected)
 
     def test_dual_reservations_supports_explicit_manager_port(self):
         with socket.socket() as probe:
@@ -182,6 +209,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertIn(b'data-auto-panels="true"', loaded.html)
             self.assertIn(b'data-reattach="true"', loaded.html)
             self.assertIn(b'data-live-operations="true"', loaded.html)
+            self.assertNotIn(b"studio-open-chat", loaded.html)
+            self.assertNotIn(b"studio-open-stock", loaded.html)
+            self.assertNotIn(b"studio-view-status", loaded.html)
             self.assertIn(b"style-src 'self';", loaded.html)
             self.assertIn(b"/oc-box/studio/web_manager_studio.css", loaded.html)
             self.assertIn(b"/oc-box/studio/web_studio_transcript.css", loaded.html)
@@ -434,6 +464,7 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
 
         def fake_api(method, path, value=None):
             if path.startswith("/api/session?"):
+                self.assertIn("parentID=null", path)
                 return {"data": rows}
             if path == "/api/session/ses_tab3":
                 return {

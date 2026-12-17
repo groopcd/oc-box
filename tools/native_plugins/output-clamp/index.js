@@ -28,14 +28,16 @@ export default {
       const limit = limits.get(event.tool)
       if (event.status !== "completed" || limit === undefined) return
       const content = event.result.content
-      const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter(item => item.type === "text").map(item => item.text).join("\n") : ""
+      const structured = event.result.output
+      const rendered = typeof content === "string" ? content : Array.isArray(content) ? content.filter(item => item.type === "text").map(item => item.text).join("\n") : ""
+      const shellText = event.tool === "shell" && typeof structured?.output === "string" ? structured.output : undefined
+      const nativeText = typeof structured === "string" ? structured : shellText
+      const needsClamp = text => typeof text === "string" && Buffer.byteLength(text) > limit
       let inputText = ""
       try { inputText = JSON.stringify(event.input || {}) } catch {}
-      if (Buffer.byteLength(text, "utf8") <= limit || inputText.includes("full-output-ok")) return
-      try {
-        await mkdir(directory, { recursive: true, mode: 0o700 })
+      if ((!needsClamp(rendered) && !needsClamp(nativeText)) || inputText.includes("full-output-ok")) return
+      const spill = async text => {
         const file = path.join(directory, "clamp_" + randomUUID() + ".txt")
-        await writeFile(file, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
         const head = utf8Slice(text, 5000)
         const tail = utf8Slice(text, 2000, true)
         const total = Buffer.byteLength(text)
@@ -44,9 +46,24 @@ export default {
           const excess = Buffer.byteLength(shown) - limit
           shown = utf8Slice(head, Math.max(0, 5000 - excess - 32)) + shown.slice(head.length)
         }
-        if (Buffer.byteLength(shown) > limit) return // Never discard unrecoverable content.
-        event.result.content = typeof content === "string" ? shown : [{ type: "text", text: shown }, ...content.filter(item => item.type !== "text")]
-        event.result.metadata = { ...event.result.metadata, outputClamp: { bytes: total, spillPath: file } }
+        if (Buffer.byteLength(shown) > limit) return
+        await writeFile(file, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
+        return { shown, bytes: total, spillPath: file }
+      }
+      try {
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+        const display = needsClamp(rendered) ? await spill(rendered) : undefined
+        const code = rendered === nativeText ? display : needsClamp(nativeText) ? await spill(nativeText) : undefined
+        if (display) {
+          event.result.content = typeof content === "string" ? display.shown : [{ type: "text", text: display.shown }, ...content.filter(item => item.type !== "text")]
+        }
+        if (code) {
+          event.result.output = typeof structured === "string" ? code.shown : { ...structured, output: code.shown }
+        }
+        if (display || code) {
+          const { bytes, spillPath } = display || code
+          event.result.metadata = { ...event.result.metadata, outputClamp: { bytes, spillPath } }
+        }
       } catch {
         // Failure to preserve the full output leaves the native result intact.
       }

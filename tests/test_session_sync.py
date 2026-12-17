@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 
 from oc_box import (
     history_overlap_writer,
+    history_sync_reporting,
     lifecycle_output,
     oc_box as box,
     opencode_v2_io as v2,
@@ -28,6 +29,28 @@ from oc_box import (
 
 
 class SessionSyncTests(unittest.TestCase):
+    def test_startup_warning_only_reports_a_host_registration_for_v2(self):
+        state = self.root / "host-warning-state"
+        state.mkdir(mode=0o700)
+        native = state / "opencode"
+        native.mkdir(mode=0o700)
+        with (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            patch.object(lifecycle_output, "record") as record,
+        ):
+            history_sync_reporting.warn_host_service("2.5.1")
+            self.assertEqual(stderr.getvalue(), "")
+            # A dangling registration proves the check does not need its body.
+            (native / "service-demo.json").symlink_to(native / "missing")
+            history_sync_reporting.warn_host_service("1.2.0")
+            self.assertEqual(stderr.getvalue(), "")
+            history_sync_reporting.warn_host_service("2.5.1")
+        self.assertIn("Background history sync may defer", stderr.getvalue())
+        record.assert_called_once_with(
+            "lifecycle.notice", level="warn", reason="host-service-state"
+        )
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="oc-box-session-sync-")
         self.addCleanup(temporary.cleanup)
@@ -640,37 +663,55 @@ class SessionSyncTests(unittest.TestCase):
                         self.assertEqual(events[-2], "final stop")
 
                 stdout, stderr = io.StringIO(), io.StringIO()
-                with (
-                    lifecycle_output.invocation(
-                        command, self.root / "state", verbose=verbose
-                    ),
-                    contextlib.redirect_stdout(stdout),
-                    contextlib.redirect_stderr(stderr),
-                    patch.object(
-                        lifecycle_output, "record", side_effect=record
-                    ) as journal,
-                    patch.object(
-                        box, "loading_stage", return_value=contextlib.nullcontext()
-                    ),
-                    patch.object(box, "check_private_output"),
-                    patch.object(box, "start_container"),
-                    patch.object(box, "prepare_runtime"),
-                    patch.object(box, "run_native_tui", return_value=0),
-                    patch.object(workspace_service, "Owner", side_effect=source),
-                    patch.object(workspace_service, "client_command", return_value=[]),
-                    patch.object(
-                        workspace_service, "history_source", side_effect=source
-                    ),
-                    patch.object(
-                        workspace_service,
-                        "wait_history",
-                        side_effect=KeyboardInterrupt if case == "interrupt" else None,
-                    ),
-                    patch.object(box, "list_container_sessions", return_value=infos),
-                    patch.object(box, "export_container_session", side_effect=export),
-                    patch.object(box, "run", side_effect=host_run),
-                    patch.object(box, "stop_container", side_effect=stop),
-                ):
+                with contextlib.ExitStack() as fixture:
+                    fixture.enter_context(
+                        lifecycle_output.invocation(
+                            command, self.root / "state", verbose=verbose
+                        )
+                    )
+                    fixture.enter_context(contextlib.redirect_stdout(stdout))
+                    fixture.enter_context(contextlib.redirect_stderr(stderr))
+                    fixture.enter_context(
+                        patch.dict(
+                            os.environ,
+                            {"XDG_STATE_HOME": str(self.root / "host-state")},
+                        )
+                    )
+                    journal = fixture.enter_context(
+                        patch.object(lifecycle_output, "record", side_effect=record)
+                    )
+                    for mock in (
+                        patch.object(
+                            box, "loading_stage", return_value=contextlib.nullcontext()
+                        ),
+                        patch.object(box, "check_private_output"),
+                        patch.object(box, "start_container"),
+                        patch.object(box, "prepare_runtime"),
+                        patch.object(box, "run_native_tui", return_value=0),
+                        patch.object(workspace_service, "Owner", side_effect=source),
+                        patch.object(
+                            workspace_service, "client_command", return_value=[]
+                        ),
+                        patch.object(
+                            workspace_service, "history_source", side_effect=source
+                        ),
+                        patch.object(
+                            workspace_service,
+                            "wait_history",
+                            side_effect=KeyboardInterrupt
+                            if case == "interrupt"
+                            else None,
+                        ),
+                        patch.object(
+                            box, "list_container_sessions", return_value=infos
+                        ),
+                        patch.object(
+                            box, "export_container_session", side_effect=export
+                        ),
+                        patch.object(box, "run", side_effect=host_run),
+                        patch.object(box, "stop_container", side_effect=stop),
+                    ):
+                        fixture.enter_context(mock)
                     if error is None:
                         self.assertEqual(
                             box.launch_environment(self.path, self.data, args), 0

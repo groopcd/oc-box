@@ -369,6 +369,42 @@ def verified_snapshot(settings, request):
     return snapshot
 
 
+def request_tab_action(metadata, directory, action, session_id, request):
+    """Best-effort cooperative TUI tab open/close over the verified ui-state RPC."""
+    if (
+        not isinstance(metadata, dict)
+        or not _nonce(metadata.get("generation"))
+        or not _nonce(metadata.get("ownerClient"))
+        or not isinstance(directory, str)
+        or not directory.startswith("/")
+        or action not in ("close", "open")
+        or not _id(session_id)
+    ):
+        return False
+    try:
+        reply = _output(
+            request(
+                "POST",
+                _target("tabAction", directory),
+                {
+                    "input": {
+                        "generation": metadata["generation"],
+                        "ownerClient": metadata["ownerClient"],
+                        "action": action,
+                        "sessionID": session_id,
+                    }
+                },
+            )
+        )
+        return (
+            isinstance(reply, dict)
+            and set(reply) == {"accepted"}
+            and reply["accepted"] is True
+        )
+    except Exception:
+        return False
+
+
 def read_snapshot(box, data, connection, *, timeout=4):
     """Read-only private-lease consumer; absence never elects/refreshes a server."""
     try:

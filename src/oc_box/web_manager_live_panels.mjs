@@ -93,8 +93,32 @@ function makeGauge(document, pct, tone) {
   return wrap;
 }
 
-export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive, listenerOptions }) {
-  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy" };
+export function mountLiveStudioPanels({
+  document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange = null,
+}) {
+  const livePrefs = { autoRefresh: true, intervalSec: 2, theme: "navy", inlineTimestamps: true, sessionBlink: true };
+
+  function applyDashboardPrefs(raw) {
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.auto_refresh === "boolean") livePrefs.autoRefresh = raw.auto_refresh;
+    if (typeof raw.refresh_interval === "number" && Number.isFinite(raw.refresh_interval)) {
+      livePrefs.intervalSec = Math.max(1, Math.min(60, Math.round(raw.refresh_interval)));
+    }
+    if (raw.theme === "navy" || raw.theme === "slate" || raw.theme === "contrast") {
+      livePrefs.theme = raw.theme;
+    }
+    if (typeof raw.inline_timestamps === "boolean") {
+      livePrefs.inlineTimestamps = raw.inline_timestamps;
+    }
+    if (typeof raw.session_blink === "boolean") {
+      livePrefs.sessionBlink = raw.session_blink;
+    }
+    if (document.documentElement?.dataset) {
+      document.documentElement.dataset.studioTheme = livePrefs.theme;
+    }
+    onDashboardPrefsChange?.({ ...livePrefs });
+    updateLiveBar();
+  }
 
   // 1. Live Auto-Updating TUI-Grade Status Dashboard (#studio-live-status)
   const liveStatusMount = document.createElement("section");
@@ -704,6 +728,9 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
   let settingsLoaded = false;
 
   function renderLiveSettings(data) {
+    if (data.dashboard && typeof data.dashboard === "object") {
+      applyDashboardPrefs(data.dashboard);
+    }
     const prefs = data.preferences || {};
     const logData = data.logging || {};
     const ceil = data.ceilings || {};
@@ -731,8 +758,8 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
       return [lbl, inp];
     };
 
-    // Card 1: Dashboard & Monitoring
-    const dashCard = makeCard("Dashboard & monitoring (this browser)");
+    // Card 1: Dashboard & Chat (persisted in workspace ui-preferences.json)
+    const dashCard = makeCard("Dashboard & chat (saved per workspace)");
     const [autoRefLbl, autoRefInp] = makeCheck("Auto-refresh Status cards", livePrefs.autoRefresh);
     const intLbl = document.createElement("label");
     intLbl.className = "workspace-manager-field";
@@ -750,23 +777,54 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
     themeSel.value = livePrefs.theme;
     themeLbl.append(themeSp, themeSel);
+    const [tsLbl, tsInp] = makeCheck("Show inline timestamps in chat (UTC)", livePrefs.inlineTimestamps);
+    tsInp.id = "studio-pref-web-inline-timestamps";
+    const [blinkLbl, blinkInp] = makeCheck("Blink background sessions when OpenCode talks", livePrefs.sessionBlink);
+    blinkInp.id = "studio-pref-web-session-blink";
     const dashNotice = document.createElement("p");
     dashNotice.className = "studio-settings-note";
     dashNotice.setAttribute("role", "status");
-    const applyDash = () => {
-      livePrefs.autoRefresh = autoRefInp.checked;
-      const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
-      livePrefs.intervalSec = sec;
-      intInp.value = String(sec);
-      livePrefs.theme = themeSel.value;
-      document.documentElement.dataset.studioTheme = livePrefs.theme;
-      updateLiveBar();
-      dashNotice.textContent = "Dashboard preferences updated.";
+    let dashSaving = false;
+    let dashDirty = false;
+    const applyDash = async () => {
+      const readValues = () => {
+        const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
+        intInp.value = String(sec);
+        return {
+          auto_refresh: autoRefInp.checked,
+          refresh_interval: sec,
+          theme: themeSel.value,
+          inline_timestamps: tsInp.checked,
+          session_blink: blinkInp.checked,
+        };
+      };
+      applyDashboardPrefs(readValues());
+      dashDirty = true;
+      dashNotice.textContent = "Saving…";
+      if (dashSaving) return;
+      dashSaving = true;
+      try {
+        while (dashDirty && alive()) {
+          dashDirty = false;
+          const values = readValues();
+          applyDashboardPrefs(values);
+          const res = await runLive(9, JSON.stringify({ section: "dashboard", values }), { priority: true });
+          if (!dashDirty) {
+            dashNotice.textContent = res?.ok ? "Saved dashboard preferences." : (res?.message || "Save failed.");
+          }
+        }
+      } catch {
+        dashNotice.textContent = "Applied for this session; save failed.";
+      } finally {
+        dashSaving = false;
+      }
     };
-    autoRefInp.addEventListener("change", applyDash);
-    intInp.addEventListener("change", applyDash);
-    themeSel.addEventListener("change", applyDash);
-    dashCard.append(autoRefLbl, intLbl, themeLbl, dashNotice);
+    autoRefInp.addEventListener("change", () => { void applyDash(); });
+    intInp.addEventListener("change", () => { void applyDash(); });
+    themeSel.addEventListener("change", () => { void applyDash(); });
+    tsInp.addEventListener("change", () => { void applyDash(); });
+    blinkInp.addEventListener("change", () => { void applyDash(); });
+    dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, blinkLbl, dashNotice);
 
     // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
     const prefCard = makeCard("Workspace preferences (future client launches)");
@@ -928,10 +986,23 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
   }
 
+  async function hydrateDashboardPrefs() {
+    try {
+      const data = await runLive(8, "", { wait: true });
+      if (data && alive() && data.dashboard) {
+        applyDashboardPrefs(data.dashboard);
+        if (!settingsLoaded) {
+          settingsLoaded = true;
+          renderLiveSettings(data);
+        }
+      }
+    } catch { /* retain default dashboard prefs */ }
+  }
+
   mainEl.insertBefore(liveStatusMount, status);
   mainEl.insertBefore(liveSettingsMount, status);
 
-  return kind => {
+  const handlePanel = kind => {
     const isStatus = kind === "status";
     const isSettings = kind === "settings";
     statusVisible = isStatus;
@@ -949,6 +1020,8 @@ export function mountLiveStudioPanels({ document, mainEl, status, alive, runLive
     }
     return isStatus || isSettings;
   };
+  handlePanel.hydrateDashboardPrefs = hydrateDashboardPrefs;
+  return handlePanel;
 }
 
 function fmtTokens(n) {
@@ -1390,6 +1463,92 @@ function _findDelimClose(src, start, delim, boundary, findTickClose) {
   return -1;
 }
 
+const _PREVIEW_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".md", ".markdown", ".html", ".htm", ".pdf",
+  ".txt", ".log", ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+  ".css", ".scss", ".less", ".json", ".jsonc", ".toml", ".yaml", ".yml",
+  ".sh", ".bash", ".zsh", ".fish", ".diff", ".patch", ".csv", ".tsv", ".xml", ".svg",
+  ".sql", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".rb", ".php",
+  ".lua", ".r", ".ini", ".cfg", ".conf", ".gitignore", ".gitattributes", ".dockerignore",
+  ".editorconfig", ".service", ".socket", ".timer", ".astro", ".svelte", ".vue",
+  ".mdx", ".rst", ".tex", ".texi", ".nix", ".tf", ".hcl", ".proto", ".graphql", ".gql",
+  ".makefile", ".mk", ".cmake", ".dockerfile",
+]);
+const _PREVIEW_BASENAMES = new Set([
+  "dockerfile", "containerfile", "makefile", "gnumakefile", "license", "notice",
+  "readme", "changelog", "procfile", "justfile", "brewfile", "cmakelists.txt",
+]);
+const _SENSITIVE_FILE_BASES = new Set([
+  ".env", "auth.json", "vault.json", "mcp-auth.json", "credentials.json",
+  "secrets.json", "secret.json", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+  "backup-age-key.txt", "identity.txt", ".oc-box-id",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "shadow", "master.key",
+]);
+const _SENSITIVE_FILE_SUFS = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ocbox", ".age", ".secret"];
+const _SENSITIVE_FILE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+
+const _ROOT_BARE_FILES = new Set([
+  "readme.md", "agents.md", "contributing.md", "changelog.md", "security.md",
+  "license", "notice", "pyproject.toml", "setup.py", "package.json",
+  "cargo.toml", "go.mod", "dockerfile", "containerfile", "makefile", "gnumakefile",
+]);
+
+export function parsePreviewableFileRef(raw, { requirePath = false } = {}) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /[\s<>"'`\\]/u.test(trimmed)) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed)) return null;
+  let pathPart = trimmed;
+  let line = null;
+  const hashLine = /^(.*?)#L([1-9][0-9]{0,5})(?:-L?[0-9]+)?$/u.exec(pathPart);
+  if (hashLine) {
+    pathPart = hashLine[1];
+    line = Number(hashLine[2]);
+  } else {
+    const colonLine = /^(.*?):([1-9][0-9]{0,5})(?::[1-9][0-9]{0,5})?$/u.exec(pathPart);
+    if (colonLine) {
+      pathPart = colonLine[1];
+      line = Number(colonLine[2]);
+    }
+  }
+  if (!pathPart || pathPart.startsWith("//") || pathPart.endsWith("/")) return null;
+  const parts = pathPart.split("/").filter(Boolean);
+  if (parts.length === 0 || parts.some(p => p === "..")) return null;
+  const lowParts = parts.map(p => p.toLowerCase());
+  for (let idx = 0; idx < lowParts.length - 1; idx++) {
+    if (_SENSITIVE_FILE_DIRS.has(lowParts[idx])) return null;
+  }
+  if (lowParts.slice(0, -1).includes(".git") && ["config", "credentials", "netrc"].includes(lowParts.at(-1))) {
+    return null;
+  }
+  const base = lowParts.at(-1);
+  if (_SENSITIVE_FILE_BASES.has(base) || base.startsWith(".env.") ||
+      base.startsWith("id_rsa.") || base.startsWith("id_ed25519.") || base.startsWith("id_ecdsa.") ||
+      _SENSITIVE_FILE_SUFS.some(s => base.endsWith(s))) {
+    return null;
+  }
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot) : (base.startsWith(".") ? base : "");
+  if (!_PREVIEW_EXTS.has(ext) && !_PREVIEW_BASENAMES.has(base)) return null;
+  if (requirePath && !pathPart.includes("/") && line === null && !_ROOT_BARE_FILES.has(base)) {
+    return null;
+  }
+  return { path: pathPart, line };
+}
+
+function _makeFileLinkBtn(document, label, ref) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "studio-file-link";
+  btn.setAttribute("data-file-path", ref.path);
+  if (ref.line !== null) btn.setAttribute("data-file-line", String(ref.line));
+  btn.title = ref.line !== null
+    ? `Preview ${ref.path} at line ${ref.line}`
+    : `Preview ${ref.path}`;
+  btn.textContent = label;
+  return btn;
+}
+
 function _appendInline(document, parent, src, inLink = false, depth = 0) {
   if (!src) return;
   if (depth > 8) {
@@ -1445,10 +1604,15 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         if (raw.length >= 2 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim() !== "") {
           raw = raw.slice(1, -1);
         }
-        const code = document.createElement("code");
-        code.className = "studio-md-code";
-        code.textContent = raw;
-        parent.append(code);
+        const fileRef = !inLink ? parsePreviewableFileRef(raw, { requirePath: true }) : null;
+        if (fileRef) {
+          parent.append(_makeFileLinkBtn(document, raw, fileRef));
+        } else {
+          const code = document.createElement("code");
+          code.className = "studio-md-code";
+          code.textContent = raw;
+          parent.append(code);
+        }
         i = end + ticks;
         continue;
       }
@@ -1456,11 +1620,11 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       i += ticks;
       continue;
     }
-    // 3. Markdown link [label](url)
+    // 3. Markdown link [label](url) — http(s) external link OR safe workspace file preview link
     if (ch === "[" && !inLink) {
       if (bracketMap === null) bracketMap = _buildBracketMap(src, findTickClose);
       const closeBracket = bracketMap[i];
-      if (closeBracket !== -1 && src[closeBracket + 1] === "(" && _hasHttpUrlPrefix(src, closeBracket + 1)) {
+      if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
         const closeParen = findClosingParen(closeBracket + 1);
         if (closeParen !== -1) {
           let uStart = closeBracket + 2;
@@ -1468,8 +1632,11 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
           let uEnd = uStart;
           const uLimit = Math.min(closeParen, uStart + 2056);
           while (uEnd < uLimit && !_isSpace(src[uEnd])) uEnd++;
-          const safe = (uEnd === closeParen || _isSpace(src[uEnd]))
-            ? _safeHttpUrl(src.slice(uStart, uEnd).replace(/^<|>$/gu, ""))
+          const rawTarget = (uEnd === closeParen || _isSpace(src[uEnd]))
+            ? src.slice(uStart, uEnd).replace(/^<|>$/gu, "")
+            : "";
+          const safe = rawTarget && _hasHttpUrlPrefix(src, closeBracket + 1)
+            ? _safeHttpUrl(rawTarget)
             : null;
           if (safe) {
             const label = src.slice(i + 1, closeBracket);
@@ -1484,10 +1651,42 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
             i = closeParen + 1;
             continue;
           }
+          const localRef = rawTarget ? parsePreviewableFileRef(rawTarget) : null;
+          if (localRef) {
+            const label = src.slice(i + 1, closeBracket) || rawTarget;
+            flush();
+            parent.append(_makeFileLinkBtn(document, label, localRef));
+            i = closeParen + 1;
+            continue;
+          }
         }
       }
     }
-    // 4. Bare http(s) autolink
+    // 4. Bare http(s) autolink OR bare workspace file path (with /)
+    if (!inLink && (i === 0 || _MD_PUNCT.test(src[i - 1])) &&
+        !src.startsWith("http://", i) && !src.startsWith("https://", i) &&
+        (ch === "/" || /[A-Za-z0-9._-]/u.test(ch))) {
+      let j = i;
+      let sawSlash = ch === "/";
+      while (j < src.length && j - i < 320 && !/[\s<>"'`()[\]{}]/u.test(src[j])) {
+        if (src[j] === "/") sawSlash = true;
+        j++;
+      }
+      if (sawSlash) {
+        let k = j;
+        while (k > i && /[.,;!?]/u.test(src[k - 1])) k--;
+        if (k > i + 2) {
+          const cand = src.slice(i, k);
+          const fRef = parsePreviewableFileRef(cand);
+          if (fRef) {
+            flush();
+            parent.append(_makeFileLinkBtn(document, cand, fRef));
+            i = k;
+            continue;
+          }
+        }
+      }
+    }
     if (ch === "h" && !inLink && (src.startsWith("https://", i) || src.startsWith("http://", i)) &&
         (i === 0 || _MD_PUNCT.test(src[i - 1]))) {
       if (i >= urlBreakEnd) {
@@ -2047,12 +2246,12 @@ function _checkedActivity(raw) {
 function _checkedLiveProjection(value, expectedID) {
   if (!value || typeof value !== "object") throw new TypeError();
   const hasActivity = Object.hasOwn(value, "activity");
-  const checked = _liveFields(
-    value,
-    hasActivity
-      ? ["sessionID", "title", "hasEarlier", "messages", "activity"]
-      : ["sessionID", "title", "hasEarlier", "messages"],
-  );
+  const hasRevert = Object.hasOwn(value, "revert");
+  const topFields = ["sessionID", "title", "hasEarlier", "messages"];
+  if (hasActivity) topFields.push("activity");
+  if (hasRevert) topFields.push("revert");
+  if (Object.hasOwn(value, "questions")) topFields.push("questions");
+  const checked = _liveFields(value, topFields);
   const { sessionID, title, hasEarlier, messages } = checked;
   if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
       !Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype) {
@@ -2068,12 +2267,23 @@ function _checkedLiveProjection(value, expectedID) {
     const rawRow = _liveDataValue(messages, String(i));
     if (!rawRow || typeof rawRow !== "object") throw new TypeError();
     const hasFiles = Object.hasOwn(rawRow, "files");
-    const row = _liveFields(
-      rawRow,
-      hasFiles ? ["id", "role", "text", "truncated", "files"] : ["id", "role", "text", "truncated"],
-    );
+    const hasCreated = Object.hasOwn(rawRow, "created");
+    const hasCompleted = Object.hasOwn(rawRow, "completed");
+    const hasBlocks = Object.hasOwn(rawRow, "blocks");
+    const rowFields = ["id", "role", "text", "truncated"];
+    if (hasFiles) rowFields.push("files");
+    if (hasCreated) rowFields.push("created");
+    if (hasCompleted) rowFields.push("completed");
+    if (hasBlocks) rowFields.push("blocks");
+    const row = _liveFields(rawRow, rowFields);
     if (typeof row.id !== "string" || !_LIVE_MSG_RE.test(row.id) || seen.has(row.id) ||
         (row.role !== "user" && row.role !== "assistant") || typeof row.truncated !== "boolean") {
+      throw new TypeError();
+    }
+    if (hasCreated && (!Number.isSafeInteger(row.created) || row.created < 0)) {
+      throw new TypeError();
+    }
+    if (hasCompleted && (!Number.isSafeInteger(row.completed) || row.completed < 0)) {
       throw new TypeError();
     }
     let cleanFiles = null;
@@ -2089,11 +2299,34 @@ function _checkedLiveProjection(value, expectedID) {
       });
       row.files = cleanFiles;
     }
-    _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
+    if (hasBlocks) {
+      if (row.role !== "assistant" || row.text !== "" || !Array.isArray(row.blocks) ||
+          !row.blocks.length || row.blocks.length > 32) throw new TypeError();
+      row.blocks = row.blocks.map(block => {
+        if (block && Object.hasOwn(block, "text")) {
+          const value = _liveFields(block, ["text"]);
+          _liveText(value.text, _LIVE_MAX_TEXT, true);
+          return value;
+        }
+        const value = _liveFields(block, ["question", "answer"]);
+        _liveText(value.question, 2048, true);
+        _liveText(value.answer, 2048, true, true);
+        return value;
+      });
+    } else _liveText(row.text, _LIVE_MAX_TEXT, true, Boolean(cleanFiles?.length));
     seen.add(row.id);
     checked.messages.push(row);
   }
   checked.activity = hasActivity ? _checkedActivity(checked.activity) : null;
+  if (hasRevert) {
+    const rev = _liveFields(checked.revert, ["messageID"]);
+    if (typeof rev.messageID !== "string" || !_LIVE_MSG_RE.test(rev.messageID)) {
+      throw new TypeError();
+    }
+    checked.revert = rev;
+  } else {
+    checked.revert = null;
+  }
   if (_LIVE_ENCODER.encode(JSON.stringify(checked)).byteLength > _LIVE_MAX_OUTPUT) throw new TypeError();
   return checked;
 }
@@ -2105,6 +2338,17 @@ function _liveEl(document, tag, className = "", copy = "") {
   return node;
 }
 
+function _formatInlineTime(ms) {
+  if (!Number.isSafeInteger(ms) || ms < 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = v => String(v).padStart(2, "0");
+  const ymd = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
+  const hms = `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+  const label = `${ymd} ${hms} +00:00`;
+  return { label, full: label, iso: date.toISOString() };
+}
+
 function _liveMessage(document, row) {
   const name = row.role === "user" ? "You" : "OpenCode";
   const entry = _liveEl(document, "article", row.role === "user" ? "message you" : "message");
@@ -2112,9 +2356,34 @@ function _liveMessage(document, row) {
   const badge = _liveEl(document, "span", "avatar", name[0]);
   badge.setAttribute("aria-hidden", "true");
   by.append(badge, _liveEl(document, "strong", "", name));
+  if (Number.isSafeInteger(row.created)) {
+    const fmt = _formatInlineTime(row.created);
+    if (fmt) {
+      const timeEl = _liveEl(document, "time", "studio-msg-time", fmt.label);
+      timeEl.setAttribute("datetime", fmt.iso);
+      timeEl.title = fmt.full;
+      by.append(timeEl);
+    }
+  }
   entry.append(by);
   if (row.role === "assistant") {
-    entry.append(renderMarkdown(document, row.text));
+    let questions = null;
+    for (const block of row.blocks ?? [{ text: row.text }]) {
+      if (Object.hasOwn(block, "text")) {
+        questions = null;
+        entry.append(renderMarkdown(document, block.text));
+      } else {
+        if (questions === null) {
+          const group = _liveEl(document, "section", "studio-answered-questions");
+          group.append(_liveEl(document, "h3", "", "Questions"));
+          questions = _liveEl(document, "dl");
+          group.append(questions);
+          entry.append(group);
+        }
+        questions.append(_liveEl(document, "dt", "", block.question),
+          _liveEl(document, "dd", "", block.answer || "(no answer)"));
+      }
+    }
   } else {
     if (Array.isArray(row.files) && row.files.length > 0) {
       const tray = _liveEl(document, "div", "studio-msg-files");
@@ -2159,6 +2428,15 @@ function _liveTranscriptSection(document, projection) {
     body.append(_liveEl(document, "p", "transcript-notice transcript-earlier",
       "Earlier messages in this session are not shown in this recent window."));
   }
+  const revertId = projection.revert?.messageID || null;
+  if (revertId) {
+    body.append(_liveEl(
+      document,
+      "p",
+      "transcript-notice studio-revert-banner",
+      "Reverted turn staged — run /redo to restore, or send a new message to commit.",
+    ));
+  }
   if (projection.messages.length === 0) {
     body.append(_liveEl(document, "p", "transcript-notice",
       "No text messages yet in this session."));
@@ -2167,7 +2445,13 @@ function _liveTranscriptSection(document, projection) {
   const list = _liveEl(document, "ol", "transcript");
   list.setAttribute("role", "list");
   list.setAttribute("aria-label", "Conversation messages");
-  for (const row of projection.messages) list.append(_liveMessage(document, row));
+  let afterRevert = false;
+  for (const row of projection.messages) {
+    if (revertId && row.id === revertId) afterRevert = true;
+    const item = _liveMessage(document, row);
+    if (afterRevert) item.firstChild?.classList?.add("is-reverted");
+    list.append(item);
+  }
   body.append(list);
   return section;
 }
@@ -2179,6 +2463,7 @@ export function createLiveTranscriptView(mount, readSelection) {
   }
   _LIVE_MOUNTED.add(mount);
   const document = mount.ownerDocument;
+  if (mount.dataset) mount.dataset.inlineTimestamps = "true";
   let pending = null;
   let shown = null;
   let lastActivityKey = "";
@@ -2302,7 +2587,200 @@ export function createLiveTranscriptView(mount, readSelection) {
     return checked !== null;
   }
 
-  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity });
+  function showDraft({ model = null, agent = "" } = {}) {
+    clear();
+    const section = _liveEl(document, "section", "studio-draft-section");
+    section.setAttribute("aria-labelledby", _LIVE_TITLE_ID);
+    const header = _liveEl(document, "header", "chat-head");
+    const heading = _liveEl(document, "div");
+    const title = _liveEl(document, "h2", "", "New chat");
+    title.id = _LIVE_TITLE_ID;
+    heading.append(_liveEl(document, "p", "eyebrow", "OpenCode / Draft session"), title);
+    header.append(heading);
+    const body = _liveEl(document, "div", "chat-body studio-draft-empty");
+    body.append(
+      _liveEl(document, "p", "studio-draft-lead", "Start a fresh conversation in this workspace."),
+      _liveEl(
+        document,
+        "p",
+        "transcript-notice",
+        "Send a message, attach files, or type / for slash commands. The session is created on your first message.",
+      ),
+    );
+    if (agent || model) {
+      const meta = _liveEl(document, "div", "studio-draft-meta");
+      if (agent) meta.append(_liveEl(document, "span", "studio-sb-badge", `Agent: ${agent}`));
+      if (model?.providerID && model?.id) {
+        const suffix = model.variant ? `#${model.variant}` : "";
+        meta.append(_liveEl(document, "span", "studio-sb-badge", `Model: ${model.providerID}/${model.id}${suffix}`));
+      }
+      body.append(meta);
+    }
+    section.append(header, body);
+    mount.replaceChildren(section);
+  }
+
+  function setInlineTimestamps(enabled) {
+    if (mount.dataset) mount.dataset.inlineTimestamps = enabled ? "true" : "false";
+  }
+
+  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity, showDraft, setInlineTimestamps });
+}
+
+export function mountLiveQuestions(mount, respond) {
+  const document = mount.ownerDocument;
+  const panel = _liveEl(document, "section", "studio-questions");
+  const heading = _liveEl(document, "h3", "", "Questions");
+  heading.id = "studio-questions-heading";
+  panel.setAttribute("aria-labelledby", heading.id);
+  panel.hidden = true;
+  const notice = _liveEl(document, "p", "studio-questions-notice");
+  notice.setAttribute("role", "status");
+  const cards = _liveEl(document, "div", "studio-question-cards");
+  panel.append(heading, notice, cards);
+  mount.parentNode.insertBefore(panel, mount);
+  const displayed = new Map();
+  let currentScope = null, fresh = false;
+
+  function setFresh(available) {
+    fresh = available;
+    for (const card of displayed.values()) card.refresh();
+  }
+
+  function buildCard(item, scope) {
+    const form = _liveEl(document, "form", "studio-question-card");
+    const status = _liveEl(document, "p", "studio-questions-notice");
+    status.setAttribute("role", "status");
+    const inputs = item.fields.map(field => {
+      const fieldset = _liveEl(document, "fieldset");
+      fieldset.append(_liveEl(document, "legend", "", field.title || "Question"));
+      if (field.description) fieldset.append(_liveEl(document, "p", "", field.description));
+      const group = `${item.id}-${field.key}`;
+      const options = field.options.map(option => {
+        const label = _liveEl(document, "label", "studio-question-option");
+        const input = _liveEl(document, "input");
+        input.type = field.multiple ? "checkbox" : "radio";
+        input.name = group;
+        label.append(input, _liveEl(document, "span", "", option.label || option.value));
+        if (option.description) label.append(_liveEl(document, "small", "", option.description));
+        fieldset.append(label);
+        return { input, value: option.value };
+      });
+      let custom, chooseCustom;
+      if (field.custom) {
+        const label = _liveEl(document, "label", "studio-question-custom");
+        label.append(_liveEl(document, "span", "", "Type your own answer"));
+        custom = _liveEl(document, "input");
+        custom.type = "text";
+        custom.maxLength = 1024;
+        custom.autocomplete = "off";
+        if (!field.multiple && options.length) {
+          chooseCustom = _liveEl(document, "input");
+          chooseCustom.type = "radio";
+          chooseCustom.name = group;
+          chooseCustom.setAttribute("aria-label", "Use your own answer");
+          custom.addEventListener("input", () => { chooseCustom.checked = true; });
+          label.prepend(chooseCustom);
+        }
+        label.append(custom);
+        fieldset.append(label);
+      }
+      form.append(fieldset);
+      return () => {
+        const values = options.filter(option => option.input.checked).map(option => option.value);
+        const typed = custom?.value.trim();
+        if (typed && (!chooseCustom || chooseCustom.checked) && !values.includes(typed)) values.push(typed);
+        return [field.key, field.multiple ? values : values[0]];
+      };
+    });
+    const buttons = _liveEl(document, "div", "studio-question-actions");
+    const submit = _liveEl(document, "button", "", "Submit answers");
+    submit.type = "submit";
+    const dismiss = _liveEl(document, "button", "", "Dismiss");
+    dismiss.type = "button";
+    buttons.append(submit, dismiss);
+    form.append(buttons, status);
+    let writing = false, unconfirmed = false;
+    const current = () => fresh && !unconfirmed && !form.hidden &&
+      currentScope === scope && form.isConnected;
+    const refresh = () => { submit.disabled = dismiss.disabled = writing || !current(); };
+    async function send(event, answer) {
+      event.preventDefault();
+      if (!event.isTrusted || writing || !current()) return;
+      writing = true;
+      refresh();
+      status.textContent = "";
+      const payload = { sessionID: scope.sessionID, id: item.id };
+      if (answer !== undefined) payload.answer = answer;
+      let outcome;
+      try { outcome = await respond(scope, payload, current); }
+      catch { outcome = { status: "unconfirmed" }; }
+      if (currentScope !== scope || !form.isConnected) return;
+      if (outcome?.status === "settled") {
+        form.hidden = true;
+        panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !notice.textContent;
+      } else if (outcome?.status === "unconfirmed") {
+        unconfirmed = true;
+        status.textContent = "The outcome could not be confirmed. Check this question in the OpenCode TUI.";
+      } else {
+        status.textContent = outcome?.status === "too-large"
+          ? "The answers are too long. Shorten them or answer in the OpenCode TUI."
+          : "OpenCode did not accept the action. The question may already have been resolved.";
+      }
+      writing = false;
+      refresh();
+    }
+    form.addEventListener("submit", event => {
+      const answer = Object.fromEntries(inputs.map(read => read()).filter(([, value]) => value?.length));
+      void send(event, answer);
+    });
+    dismiss.addEventListener("click", event => { void send(event); });
+    return { form, refresh };
+  }
+
+  function clear() {
+    currentScope = null;
+    fresh = false;
+    displayed.clear();
+    cards.replaceChildren();
+    notice.textContent = "";
+    panel.hidden = true;
+  }
+
+  function suspend() {
+    setFresh(false);
+    if (!panel.hidden) notice.textContent = "Pending questions could not be refreshed. Waiting for OpenCode.";
+  }
+
+  function update(scope, questions) {
+    if (scope !== currentScope) {
+      clear();
+      currentScope = scope;
+    }
+    if (!Array.isArray(questions?.items)) {
+      suspend();
+      return;
+    }
+    const ids = new Set(questions.items.map(item => item.id));
+    for (const [id, card] of displayed) {
+      if (ids.has(id)) continue;
+      card.form.remove();
+      displayed.delete(id);
+    }
+    for (const item of questions.items) {
+      const key = JSON.stringify(item.fields);
+      const previous = displayed.get(item.id);
+      if (previous?.key === key) continue;
+      const card = buildCard(item, scope);
+      if (previous) previous.form.replaceWith(card.form);
+      else cards.append(card.form);
+      displayed.set(item.id, { key, ...card });
+    }
+    notice.textContent = questions.more ? "Some questions are available only in the OpenCode TUI." : "";
+    panel.hidden = [...displayed.values()].every(card => card.form.hidden) && !questions.more;
+    setFresh(true);
+  }
+  return { update, suspend, clear };
 }
 
 export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
@@ -2361,6 +2839,8 @@ export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBy
 // =========================================================================
 // Live Studio Composer — Enter to send, Shift+Enter newline, Attach/Drop/Paste
 // =========================================================================
+
+export const NEW_CHAT_DRAFT_ID = "__new__";
 
 const _COMP_MOUNT_ID = "workspace-studio-composer";
 const _COMP_MOUNTED = new WeakSet();
@@ -2428,7 +2908,7 @@ function _readFileBase64(file, onProgress = null) {
   });
 }
 
-export function createLiveComposerView(mount, readSelection, send) {
+export function createLiveComposerView(mount, readSelection, send, options = {}) {
   if (mount?.localName !== "div" || mount.id !== _COMP_MOUNT_ID ||
       mount.hasChildNodes() || _COMP_MOUNTED.has(mount) || mount.closest("form") ||
       typeof readSelection !== "function" || typeof send !== "function") {
@@ -2473,7 +2953,15 @@ export function createLiveComposerView(mount, readSelection, send) {
   const button = document.createElement("button");
   button.className = "send";
   button.type = "button";
-  button.append(_compSvg(document, "M12 20V4m-6 6 6-6 6 6"), " Send");
+  const sendIcon = _compSvg(document, "M12 20V4m-6 6 6-6 6 6");
+  sendIcon.setAttribute("class", "icon send-icon");
+  const sendSpinner = document.createElement("span");
+  sendSpinner.className = "send-spinner";
+  sendSpinner.setAttribute("aria-hidden", "true");
+  const sendLabel = document.createElement("span");
+  sendLabel.className = "send-label";
+  sendLabel.textContent = "Send";
+  button.append(sendIcon, sendSpinner, sendLabel);
   foot.append(attachBtn, fileInput, button);
   const note = document.createElement("p");
   note.id = noteID;
@@ -2522,17 +3010,35 @@ export function createLiveComposerView(mount, readSelection, send) {
     if (!mount.isConnected || mount.ownerDocument !== document || mount.closest("form")) return null;
     try {
       const { sessionID, generation } = readSelection() ?? {};
-      if (typeof sessionID === "string" && _LIVE_SESSION_RE.test(sessionID) &&
+      if (typeof sessionID === "string" &&
+          (_LIVE_SESSION_RE.test(sessionID) || sessionID === NEW_CHAT_DRAFT_ID) &&
           Number.isSafeInteger(generation) && generation >= 0) return { sessionID, generation };
     } catch { /* ignore */ }
     return null;
+  }
+
+  const _COMP_MAX_SAVED_DRAFTS = 64;
+  const savedDrafts = new Map(); // sessionID -> { text, files } (memory-only; wiped on clear/pagehide)
+
+  function saveDraftForSession(owner) {
+    if (!owner || !owner.selection?.sessionID || pending === owner) return;
+    const sid = owner.selection.sessionID;
+    savedDrafts.delete(sid);
+    if (owner.text.length > 0 || owner.files.length > 0) {
+      savedDrafts.set(sid, { text: owner.text, files: owner.files.slice() });
+      while (savedDrafts.size > _COMP_MAX_SAVED_DRAFTS) {
+        const oldest = savedDrafts.keys().next().value;
+        savedDrafts.delete(oldest);
+      }
+    }
   }
 
   function stillCurrent(owner) {
     const sel = current();
     if (draft !== owner) return false;
     if (sameSel(owner.selection, sel)) return true;
-    clear();
+    if (sel === null) clear();
+    else refresh();
     return false;
   }
 
@@ -2585,14 +3091,18 @@ export function createLiveComposerView(mount, readSelection, send) {
   function render() {
     mount.hidden = draft === null;
     if (editor) editor.disabled = draft === null;
+    const isSending = draft !== null && pending !== null && pending === draft;
     attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
-    button.disabled = !draft?.valid || pending !== null || staging || composing ||
+    button.disabled = options.canSend?.() === false || !draft?.valid || pending !== null || staging || composing ||
       (editor !== null && editor.value !== draft.text);
+    button.classList.toggle("is-sending", isSending);
+    button.setAttribute("aria-busy", String(isSending));
+    sendLabel.textContent = isSending ? "Sending…" : "Send";
     renderTray();
     const copy = draft === null ? ""
       : staging ? "Reading attachment…"
       : pending === null ? draft.notice
-      : pending === draft ? "Sending to native OpenCode…" : "Waiting for a previous Send to settle…";
+      : pending === draft ? (draft.notice || "Sending to native OpenCode…") : "Waiting for a previous Send to settle…";
     if (status.textContent !== copy) status.textContent = copy;
   }
 
@@ -2655,7 +3165,7 @@ export function createLiveComposerView(mount, readSelection, send) {
 
   async function triggerSend() {
     const owner = draft;
-    if (owner === null || pending !== null || staging || composing ||
+    if (options.canSend?.() === false || owner === null || pending !== null || staging || composing ||
         !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
     const revision = owner.revision;
     const text = owner.text;
@@ -2681,24 +3191,35 @@ export function createLiveComposerView(mount, readSelection, send) {
     if (visible !== null && !stillCurrent(visible)) return;
     if (visible === owner) {
       const code = typeof result === "string" ? result : result?.status;
-      if (code === "queued") {
+      if (code === "queued" || code === "handled") {
+        savedDrafts.delete(owner.selection.sessionID);
         if (owner.revision === revision && editor.value === text) {
           editor.value = owner.text = "";
           owner.files = [];
           owner.valid = false;
+          options.onInput?.("", editor);
         }
-        owner.notice = "";
+        owner.notice = code === "handled" && typeof result === "object" && typeof result?.message === "string"
+          ? result.message : "";
       } else if (code === "refused") {
         owner.notice = (typeof result === "object" && result?.message)
           || "Not sent. Native OpenCode was not asked to queue this message.";
       } else {
         owner.notice = "Send unconfirmed. Check the transcript to see whether the message was queued.";
       }
+    } else {
+      const code = typeof result === "string" ? result : result?.status;
+      if (code === "queued" || code === "handled") {
+        savedDrafts.delete(owner.selection.sessionID);
+      } else if (code === "refused" && !savedDrafts.has(owner.selection.sessionID)) {
+        saveDraftForSession(owner);
+      }
     }
     render();
   }
 
   function clear() {
+    savedDrafts.clear();
     draft = null;
     composing = false;
     staging = false;
@@ -2714,6 +3235,7 @@ export function createLiveComposerView(mount, readSelection, send) {
     editor.placeholder = "Ask about the workspace… (Enter to send, Shift+Enter for newline, drop/paste images or files)";
     editor.addEventListener("input", ev => {
       if (!ev.isTrusted || draft === null || !stillCurrent(draft)) return;
+      if (!ev.isComposing) composing = false;
       const val = editor.value;
       if (val !== draft.text) draft.revision = {};
       if (val.length > _COMP_MAX_TEXT) {
@@ -2725,6 +3247,13 @@ export function createLiveComposerView(mount, readSelection, send) {
       }
       revalidate(draft);
       render();
+      options.onInput?.(draft.text, editor);
+    });
+    editor.addEventListener("blur", () => {
+      if (composing) {
+        composing = false;
+        render();
+      }
     });
     editor.addEventListener("compositionstart", ev => {
       if (!ev.isTrusted || draft === null) return;
@@ -2737,8 +3266,10 @@ export function createLiveComposerView(mount, readSelection, send) {
       render();
     });
     editor.addEventListener("keydown", ev => {
-      if (!ev.isTrusted || ev.key !== "Enter" || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey ||
-          ev.isComposing || composing) return;
+      if (!ev.isTrusted || composing || (ev.isComposing && ev.keyCode === 229)) return;
+      if (options.onKeyDown?.(ev, editor) === true) return;
+      const isEnter = ev.key === "Enter" || ev.key === "Return" || ev.code === "Enter" || ev.code === "NumpadEnter";
+      if (!isEnter || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
       void triggerSend();
     });
@@ -2762,6 +3293,7 @@ export function createLiveComposerView(mount, readSelection, send) {
     compose.replaceChildren(tray, uploadBar, editor, foot);
     setUploadProgress(null);
     render();
+    options.onInput?.("", editor);
   }
 
   attachBtn.addEventListener("click", ev => {
@@ -2805,18 +3337,69 @@ export function createLiveComposerView(mount, readSelection, send) {
   function refresh() {
     const sel = current();
     if (draft === null && sel === null) return;
-    if (!sameSel(draft?.selection ?? null, sel)) {
+    if (sel === null) {
       clear();
-      if (sel !== null) {
-        draft = { selection: sel, text: "", files: [], revision: null, valid: false, notice: "" };
-        render();
-      }
+      return;
+    }
+    if (!sameSel(draft?.selection ?? null, sel)) {
+      if (draft !== null) saveDraftForSession(draft);
+      composing = false;
+      staging = false;
+      fileInput.value = "";
+      setUploadProgress(null);
+      const saved = savedDrafts.get(sel.sessionID);
+      const nextText = saved ? saved.text : "";
+      const nextFiles = saved ? saved.files.slice() : [];
+      draft = {
+        selection: sel,
+        text: nextText,
+        files: nextFiles,
+        revision: {},
+        valid: false,
+        notice: "",
+      };
+      if (editor !== null) editor.value = nextText;
+      revalidate(draft);
+      render();
+      options.onInput?.(draft.text, editor);
+    } else render();
+  }
+
+  function focus() {
+    if (editor && !editor.disabled) editor.focus();
+  }
+
+  function setText(nextText, { focusEditor = true } = {}) {
+    if (!draft || !editor || pending !== null) return;
+    const str = String(nextText ?? "");
+    if (str.length > _COMP_MAX_TEXT) return;
+    editor.value = str;
+    draft.text = editor.value;
+    draft.revision = {};
+    draft.notice = "";
+    revalidate(draft);
+    render();
+    options.onInput?.(draft.text, editor);
+    if (focusEditor) {
+      editor.focus();
+      try { editor.setSelectionRange(str.length, str.length); } catch { /* ignore */ }
     }
   }
 
+  function setNotice(msg) {
+    if (!draft) return;
+    draft.notice = String(msg ?? "");
+    render();
+  }
+
+  function getText() { return draft?.text ?? ""; }
+  function getFiles() { return draft ? draft.files.map(({ name, mime, data }) => ({ name, mime, data })) : []; }
+
   clear();
   mount.append(compose, note, status);
-  return Object.freeze({ refresh, clear });
+  return Object.freeze({
+    refresh, clear, focus, setText, setNotice, getText, getFiles, triggerSend, composeEl: compose,
+  });
 }
 
 const _STUDIO_LAYOUT_NOTES = Object.freeze({
@@ -2826,8 +3409,9 @@ const _STUDIO_LAYOUT_NOTES = Object.freeze({
 });
 
 export function mountLiveStudioShell({
-  document, mainEl, status, tabs, chatChoice, viewStatus, chat, stock, refresh,
+  document, mainEl, status, tabs, chatChoice, refresh,
   alive, runLive, listenerOptions, getSessionId, switchSession,
+  openNewChatDraft = null, createNewSession = null, onDashboardPrefsChange = null,
 }) {
   const svgNS = "http://www.w3.org/2000/svg";
   const icon = pathD => {
@@ -2926,14 +3510,44 @@ export function mountLiveStudioShell({
   const rail = document.createElement("aside");
   rail.id = "studio-sessions-rail";
   rail.setAttribute("aria-label", "Workspace sessions");
+  rail.dataset.sessionBlink = "true";
   const railHead = document.createElement("div");
   railHead.className = "studio-rail-head";
   const railHeading = document.createElement("h2");
   railHeading.textContent = "Sessions";
+  const railHeadActions = document.createElement("div");
+  railHeadActions.className = "studio-rail-head-actions";
   const railLive = document.createElement("span");
   railLive.className = "studio-sidebar-state is-running";
   railLive.textContent = "● Live";
-  railHead.append(railHeading, railLive);
+  const newChatBtn = document.createElement("button");
+  newChatBtn.type = "button";
+  newChatBtn.id = "studio-rail-new-chat";
+  newChatBtn.className = "studio-rail-new-btn";
+  newChatBtn.textContent = "+";
+  newChatBtn.title = "New chat (/new)";
+  newChatBtn.setAttribute("aria-label", "New chat");
+  let creatingChat = false;
+  newChatBtn.addEventListener("click", async ev => {
+    if (!ev.isTrusted || !alive() || creatingChat) return;
+    if (mainEl.dataset.layout === "manager") applyLayout("studio");
+    if (typeof createNewSession === "function") {
+      creatingChat = true;
+      newChatBtn.disabled = true;
+      newChatBtn.textContent = "…";
+      try {
+        await createNewSession();
+      } finally {
+        creatingChat = false;
+        newChatBtn.disabled = false;
+        newChatBtn.textContent = "+";
+      }
+      return;
+    }
+    openNewChatDraft?.();
+  });
+  railHeadActions.append(railLive, newChatBtn);
+  railHead.append(railHeading, railHeadActions);
 
   const search = document.createElement("input");
   search.type = "search";
@@ -2944,6 +3558,97 @@ export function mountLiveStudioShell({
 
   let historyOpen = null;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
+  let lastRailLayoutKey = "";
+  let tuiSyncHint = "";
+  let sessionBlinkEnabled = true;
+  // Studio open-tabs overlay (Option 2B): synced with live TUI tabs via ui-state
+  // RPC when available, with immediate local open/close state in Web Studio.
+  const studioAddedTabs = new Map(); // id -> cached item metadata
+  const studioClosedTabs = new Set();
+  let lastTuiTabSet = new Set();
+  let lastNonDraftSession = null;
+
+  // Background-only session activity / blink state (Bug 4 + persistent setting):
+  // never blinks the currently open chat; only blinks non-current background sessions
+  // when OpenCode talks and keeps a subtle unread dot until opened.
+  let railInitialized = false;
+  const prevRunning = new Map();
+  const prevAssistant = new Map();
+  const blinkingUntil = new Map();
+  const unreadSessions = new Set();
+  let blinkClearTimer = null;
+
+  function setSessionBlink(enabled) {
+    sessionBlinkEnabled = Boolean(enabled);
+    if (rail.dataset) rail.dataset.sessionBlink = sessionBlinkEnabled ? "true" : "false";
+    applyRowActivityClasses();
+  }
+
+  function reportTuiSync(synced) {
+    if (synced === true) {
+      if (tuiSyncHint) {
+        tuiSyncHint = "";
+        updateFooter();
+      }
+    } else if (synced === false) {
+      tuiSyncHint = "Tab change not confirmed by the TUI. Check its tab list before restarting.";
+      updateFooter();
+    }
+  }
+
+  function scheduleBlinkClear() {
+    if (blinkClearTimer !== null) {
+      clearTimeout(blinkClearTimer);
+      blinkClearTimer = null;
+    }
+    const now = Date.now();
+    let soonest = Infinity;
+    for (const [sid, until] of blinkingUntil.entries()) {
+      if (until <= now) blinkingUntil.delete(sid);
+      else if (until < soonest) soonest = until;
+    }
+    if (!Number.isFinite(soonest)) return;
+    blinkClearTimer = setTimeout(() => {
+      blinkClearTimer = null;
+      const t = Date.now();
+      for (const [sid, until] of blinkingUntil.entries()) {
+        if (until <= t) blinkingUntil.delete(sid);
+      }
+      applyRowActivityClasses();
+      scheduleBlinkClear();
+    }, Math.max(120, soonest - now + 40));
+  }
+
+  function applyRowActivityClasses(overrideActiveId = null) {
+    const now = Date.now();
+    const activeId = overrideActiveId || getSessionId();
+    for (const btn of list.querySelectorAll("button.studio-rail-item")) {
+      const sid = btn.dataset.sessionId;
+      if (!sid) continue;
+      const isCur = sid === activeId;
+      btn.setAttribute("aria-current", String(isCur));
+      if (sid === NEW_CHAT_DRAFT_ID) continue;
+      const isRunning = prevRunning.get(sid) === true;
+      const showAlerts = !isCur && sessionBlinkEnabled;
+      const isBlink = showAlerts && (blinkingUntil.get(sid) ?? 0) > now;
+      const isUnread = showAlerts && unreadSessions.has(sid);
+      btn.classList.toggle("is-talking", showAlerts && isRunning);
+      btn.classList.toggle("is-blink", isBlink);
+      btn.classList.toggle("is-unread", isUnread);
+      const subEl = btn.querySelector?.("small");
+      if (subEl && btn.dataset.baseSubtitle) {
+        subEl.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : btn.dataset.baseSubtitle;
+      }
+    }
+  }
+
+  function notifyAssistantTalked(sid) {
+    if (!sid || sid === NEW_CHAT_DRAFT_ID || sid === getSessionId()) return;
+    blinkingUntil.set(sid, Date.now() + 3800);
+    unreadSessions.add(sid);
+    applyRowActivityClasses();
+    scheduleBlinkClear();
+  }
 
   const list = document.createElement("div");
   list.className = "studio-rail-list";
@@ -3045,43 +3750,217 @@ export function mountLiveStudioShell({
   convTitle.setAttribute("dir", "auto");
   convTitle.textContent = "";
 
-  function makeRailRow(item, subtitle) {
+  function computeOpenTabs() {
+    const byId = new Map();
+    for (const it of railData.history) byId.set(it.id, it);
+    for (const it of railData.tuiTabs) byId.set(it.id, it);
+    const ordered = [];
+    const seen = new Set();
+    for (const it of railData.tuiTabs) {
+      if (studioClosedTabs.has(it.id) || seen.has(it.id)) continue;
+      seen.add(it.id);
+      ordered.push(it);
+    }
+    for (const [sid, cached] of studioAddedTabs.entries()) {
+      if (studioClosedTabs.has(sid) || seen.has(sid)) continue;
+      const fresh = byId.get(sid);
+      if (fresh?.archived) {
+        studioAddedTabs.delete(sid);
+        continue;
+      }
+      seen.add(sid);
+      ordered.push(fresh || cached);
+    }
+    // If no TUI tabs are reported yet and we haven't closed the active real session,
+    // keep the active real session visible in the open tabs section so it has an × button.
+    const activeId = getSessionId();
+    if (activeId && activeId !== NEW_CHAT_DRAFT_ID && !seen.has(activeId) && !studioClosedTabs.has(activeId)) {
+      const cur = byId.get(activeId);
+      if (cur && !cur.archived) {
+        seen.add(activeId);
+        ordered.unshift(cur);
+      }
+    }
+    return ordered;
+  }
+
+  function closeTab(sid) {
+    if (!alive()) return;
+    if (sid === NEW_CHAT_DRAFT_ID) {
+      const openTabs = computeOpenTabs();
+      const target = (lastNonDraftSession && [...openTabs, ...railData.history].find(t => t.id === lastNonDraftSession))
+        || openTabs[0]
+        || railData.history[0];
+      if (target) {
+        if (!openTabs.some(t => t.id === target.id)) {
+          markSessionOpened(target.id, target);
+          void runLive(14, JSON.stringify({ action: "open_tab", sessionID: target.id }), { priority: true })
+            .then(res => reportTuiSync(res?.tuiSynced === true))
+            .catch(() => reportTuiSync(false));
+        }
+        void switchSession(target.id, target.title);
+      }
+      return;
+    }
+    const before = computeOpenTabs();
+    const closedIdx = before.findIndex(t => t.id === sid);
+    studioAddedTabs.delete(sid);
+    studioClosedTabs.add(sid);
+    unreadSessions.delete(sid);
+    const remaining = computeOpenTabs();
+    const closingActive = sid === getSessionId();
+    const next = closingActive
+      ? (remaining[closedIdx] ?? remaining[closedIdx - 1] ?? remaining[0] ?? null)
+      : null;
+    renderRail(next ? next.id : (closingActive ? NEW_CHAT_DRAFT_ID : null));
+    // FIFO-serialized with switchSession via withPriority so close_tab is never dropped.
+    void runLive(14, JSON.stringify({ action: "close_tab", sessionID: sid }), { priority: true })
+      .then(res => reportTuiSync(res?.tuiSynced === true))
+      .catch(() => reportTuiSync(false));
+    if (closingActive) {
+      if (next) {
+        void switchSession(next.id, next.title);
+      } else if (openNewChatDraft) {
+        openNewChatDraft();
+      }
+    }
+  }
+
+  function makeRailRow(item, subtitle, { closable = false, fromHistory = false, isDraft = false, activeId = null } = {}) {
+    const row = document.createElement("div");
+    row.className = "studio-rail-row";
+    if (closable) row.classList.add("is-closable");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "studio-rail-item";
     btn.dataset.sessionId = item.id;
-    btn.title = item.id;
-    btn.setAttribute("aria-current", String(item.id === getSessionId()));
+    btn.dataset.baseSubtitle = subtitle;
+    btn.title = isDraft ? "Unsaved new chat draft" : item.id;
+    const isCur = item.id === (activeId || getSessionId());
+    btn.setAttribute("aria-current", String(isCur));
+    const isRunning = !isDraft && (item.running || prevRunning.get(item.id) === true);
+    const showAlerts = !isDraft && !isCur && sessionBlinkEnabled;
+    if (showAlerts) {
+      const now = Date.now();
+      if (isRunning) btn.classList.add("is-talking");
+      if ((blinkingUntil.get(item.id) ?? 0) > now) btn.classList.add("is-blink");
+      if (unreadSessions.has(item.id)) btn.classList.add("is-unread");
+    }
+    const top = document.createElement("span");
+    top.className = "studio-rail-item-top";
     const titleSpan = document.createElement("span");
     titleSpan.className = "studio-rail-title";
     titleSpan.setAttribute("dir", "auto");
     titleSpan.textContent = item.title;
+    const dot = document.createElement("span");
+    dot.className = "studio-rail-indicator";
+    dot.setAttribute("aria-hidden", "true");
+    top.append(titleSpan, dot);
     const meta = document.createElement("small");
-    meta.textContent = subtitle;
-    btn.append(titleSpan, meta);
+    meta.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : subtitle;
+    btn.append(top, meta);
     btn.addEventListener("click", ev => {
       if (!ev.isTrusted || !alive()) return;
       if (mainEl.dataset.layout === "manager") applyLayout("studio");
+      if (isDraft) {
+        openNewChatDraft?.();
+        return;
+      }
+      unreadSessions.delete(item.id);
+      blinkingUntil.delete(item.id);
+      if (fromHistory) {
+        studioClosedTabs.delete(item.id);
+        studioAddedTabs.set(item.id, item);
+        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { priority: true })
+          .then(res => reportTuiSync(res?.tuiSynced === true))
+          .catch(() => reportTuiSync(false));
+      }
       void switchSession(item.id, item.title);
     });
-    return btn;
+    row.append(btn);
+    if (closable) {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "studio-rail-close";
+      closeBtn.textContent = "×";
+      closeBtn.title = isDraft ? "Close new chat draft" : "Close chat tab (keeps history)";
+      closeBtn.setAttribute("aria-label", isDraft ? "Close new chat draft" : `Close chat ${item.title}`);
+      closeBtn.addEventListener("click", ev => {
+        if (!ev.isTrusted || !alive()) return;
+        ev.stopPropagation();
+        closeTab(item.id);
+      });
+      row.append(closeBtn);
+    }
+    return row;
   }
 
-  function renderRail() {
+  let lastFooterBase = "Loading sessions…";
+  function updateFooter() {
+    footer.textContent = [lastFooterBase,
+      railData.tuiStatus === "unavailable" ? "Saved TUI tabs could not be verified." : "",
+      tuiSyncHint].filter(Boolean).join(" ");
+  }
+
+  function renderRail(overrideActiveId = null) {
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
-    const activeId = getSessionId();
-    const tabSet = new Set(railData.tuiTabs.map(it => it.id));
-    const shownTabs = railData.tuiTabs.filter(match);
-    const nonTabHist = railData.history.filter(it => !tabSet.has(it.id));
+    const activeId = overrideActiveId || getSessionId();
+    const isDraft = activeId === NEW_CHAT_DRAFT_ID;
+    const openTabs = computeOpenTabs();
+    const openSet = new Set(openTabs.map(it => it.id));
+    const shownTabs = openTabs.filter(match);
+    const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
 
+    if (openTabs.length > 0) {
+      lastFooterBase = nonTabHist.length > 0
+        ? `${shownTabs.length} of ${openTabs.length} open tab(s) · ${shownHist.length} history.`
+        : `${shownTabs.length} of ${openTabs.length} open tab(s).`;
+    } else {
+      lastFooterBase = `${shownHist.length} recent session(s).`;
+    }
+    updateFooter();
+
+    if (isDraft) {
+      convTitle.textContent = "New chat";
+    } else {
+      const cur = [...openTabs, ...railData.history].find(x => x.id === activeId);
+      if (cur) convTitle.textContent = cur.title;
+    }
+
+    const layoutKey = JSON.stringify([
+      isDraft,
+      railData.tuiStatus,
+      query,
+      shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
+      shownHist.map(it => [it.id, it.title]),
+    ]);
+    if (layoutKey === lastRailLayoutKey && list.querySelectorAll("button.studio-rail-item").length > 0) {
+      applyRowActivityClasses(activeId);
+      return;
+    }
+    lastRailLayoutKey = layoutKey;
+
     const nodes = [];
-    if (shownTabs.length > 0) {
+    if (isDraft || shownTabs.length > 0) {
       const h = document.createElement("p");
       h.className = "studio-rail-section";
-      h.textContent = "OPEN TUI TABS";
-      nodes.push(h, ...shownTabs.map(it => makeRailRow(it, "Open TUI tab")));
+      h.textContent = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs)
+        ? "OPEN TUI TABS" : "OPEN TABS";
+      nodes.push(h);
+      if (isDraft) {
+        nodes.push(makeRailRow(
+          { id: NEW_CHAT_DRAFT_ID, title: "New chat" },
+          "Draft · not yet sent",
+          { closable: openTabs.length > 0 || railData.history.length > 0, isDraft: true, activeId },
+        ));
+      }
+      nodes.push(...shownTabs.map(it => makeRailRow(
+        it,
+        it.inTabs ? "Open TUI tab" : "Open chat tab",
+        { closable: true, activeId },
+      )));
     }
 
     if (shownHist.length > 0) {
@@ -3103,33 +3982,53 @@ export function mountLiveStudioShell({
       sum.append(label, badge);
       const body = document.createElement("div");
       body.className = "studio-rail-history-list";
-      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history")));
+      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history", { fromHistory: true, activeId })));
       det.append(sum, body);
       nodes.push(det);
     }
 
-    if (railData.tuiTabs.length > 0) {
-      footer.textContent = nonTabHist.length > 0
-        ? `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s) · ${shownHist.length} history.`
-        : `${shownTabs.length} of ${railData.tuiTabs.length} open TUI tab(s).`;
-    } else {
-      footer.textContent = `${shownHist.length} recent session(s).`;
-    }
     list.replaceChildren(...nodes);
-    const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
-    if (cur) convTitle.textContent = cur.title;
   }
 
   search.addEventListener("input", () => renderRail());
   const syncRailActive = (activeId, nextTitle = "") => {
-    for (const btn of list.querySelectorAll("button.studio-rail-item")) {
-      btn.setAttribute("aria-current", String(btn.dataset.sessionId === activeId));
+    if (activeId && activeId !== NEW_CHAT_DRAFT_ID) {
+      lastNonDraftSession = activeId;
+      unreadSessions.delete(activeId);
+      blinkingUntil.delete(activeId);
     }
+    renderRail(activeId);
     if (nextTitle) convTitle.textContent = nextTitle;
+    else if (activeId === NEW_CHAT_DRAFT_ID) convTitle.textContent = "New chat";
     else {
-      const cur = [...railData.tuiTabs, ...railData.history].find(x => x.id === activeId);
+      const cur = [...railData.tuiTabs, ...railData.history, ...studioAddedTabs.values()].find(x => x.id === activeId);
       if (cur) convTitle.textContent = cur.title;
     }
+  };
+
+  const markSessionOpened = (sid, item = null) => {
+    if (!sid || sid === NEW_CHAT_DRAFT_ID) return;
+    studioClosedTabs.delete(sid);
+    const existing = item || [...railData.tuiTabs, ...railData.history].find(x => x.id === sid);
+    studioAddedTabs.set(sid, existing || {
+      id: sid, title: item?.title || sid, archived: false, inTabs: false, updated: 0, running: false, lastAssistant: "",
+    });
+    lastNonDraftSession = sid;
+    unreadSessions.delete(sid);
+    renderRail();
+  };
+
+  const renameSessionLocal = (sid, newTitle) => {
+    if (!sid || !newTitle) return;
+    for (const arr of [railData.tuiTabs, railData.history]) {
+      for (const it of arr) {
+        if (it.id === sid) it.title = newTitle;
+      }
+    }
+    const cached = studioAddedTabs.get(sid);
+    if (cached) cached.title = newTitle;
+    if (getSessionId() === sid) convTitle.textContent = newTitle;
+    renderRail();
   };
 
   const syncRailManagerNav = (navActions = []) => {
@@ -3148,14 +4047,61 @@ export function mountLiveStudioShell({
     try {
       const data = await runLive(5, "", { wait });
       if (!alive() || !data || typeof data !== "object") return;
+      const nextTuiTabs = Array.isArray(data.tuiTabs) ? data.tuiTabs : [];
+      const nextHistory = Array.isArray(data.history) ? data.history : [];
+      const nextTuiSet = new Set(nextTuiTabs.map(it => it.id));
+
+      // Reconcile TUI tab reopen/close events cleanly:
+      for (const sid of nextTuiSet) {
+        if (!lastTuiTabSet.has(sid) && studioClosedTabs.has(sid)) {
+          studioClosedTabs.delete(sid);
+        }
+        if (studioAddedTabs.has(sid)) studioAddedTabs.delete(sid);
+      }
+      for (const sid of Array.from(studioClosedTabs)) {
+        if (lastTuiTabSet.has(sid) && !nextTuiSet.has(sid)) {
+          studioClosedTabs.delete(sid);
+        }
+      }
+      lastTuiTabSet = nextTuiSet;
+
+      // Detect OpenCode talking / replying on BACKGROUND (non-current) sessions only
+      const activeId = getSessionId();
+      const now = Date.now();
+      const allItems = new Map();
+      for (const it of nextHistory) allItems.set(it.id, it);
+      for (const it of nextTuiTabs) allItems.set(it.id, it);
+      let blinkChanged = false;
+      for (const [sid, it] of allItems.entries()) {
+        const isRunning = Boolean(it.running);
+        const asstId = typeof it.lastAssistant === "string" ? it.lastAssistant : "";
+        if (railInitialized && sid !== activeId) {
+          const wasRunning = prevRunning.get(sid) === true;
+          const oldAsst = prevAssistant.get(sid) || "";
+          if (isRunning) {
+            blinkingUntil.set(sid, now + 3800);
+            blinkChanged = true;
+            unreadSessions.add(sid);
+          } else if (wasRunning || (asstId && asstId !== oldAsst)) {
+            blinkingUntil.set(sid, now + 4000);
+            blinkChanged = true;
+            unreadSessions.add(sid);
+          }
+        }
+        prevRunning.set(sid, isRunning);
+        if (asstId) prevAssistant.set(sid, asstId);
+      }
+      railInitialized = true;
+
       railData = {
-        tuiTabs: Array.isArray(data.tuiTabs) ? data.tuiTabs : [],
-        history: Array.isArray(data.history) ? data.history : [],
+        tuiTabs: nextTuiTabs,
+        history: nextHistory,
         tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
         workspace: typeof data.workspace === "string" ? data.workspace : "",
       };
       if (railData.workspace) projName.textContent = railData.workspace;
       renderRail();
+      if (blinkChanged) scheduleBlinkClear();
     } catch {
       if (alive() && !railData.tuiTabs.length && !railData.history.length) {
         footer.textContent = "Could not load workspace sessions.";
@@ -3163,14 +4109,14 @@ export function mountLiveStudioShell({
     }
   };
   let railTimer = null;
-  const scheduleRailPoll = (delayMs = 5000) => {
+  const scheduleRailPoll = (delayMs = 2500) => {
     if (railTimer !== null) clearTimeout(railTimer);
     railTimer = null;
     if (!alive() || document.hidden) return;
     railTimer = setTimeout(async () => {
       railTimer = null;
       await refreshRail({ wait: false });
-      if (alive() && !document.hidden) scheduleRailPoll(5000);
+      if (alive() && !document.hidden) scheduleRailPoll(2500);
     }, delayMs);
   };
   document.addEventListener("visibilitychange", () => {
@@ -3178,10 +4124,14 @@ export function mountLiveStudioShell({
       clearTimeout(railTimer);
       railTimer = null;
     } else if (!document.hidden && alive()) {
-      scheduleRailPoll(500);
+      scheduleRailPoll(400);
     }
   }, listenerOptions);
-  scheduleRailPoll(4500);
+  listenerOptions?.signal?.addEventListener?.("abort", () => {
+    if (railTimer !== null) { clearTimeout(railTimer); railTimer = null; }
+    if (blinkClearTimer !== null) { clearTimeout(blinkClearTimer); blinkClearTimer = null; }
+  }, { once: true });
+  scheduleRailPoll(2500);
 
   rail.append(railHead, search, list, footer);
 
@@ -3224,15 +4174,76 @@ export function mountLiveStudioShell({
   mainEl.insertBefore(rightDivider, tabs);
   mainEl.insertBefore(inspectorHead, tabs);
   chatChoice.insertBefore(convTitle, chatChoice.firstChild);
-  chatChoice.insertBefore(toggleRail, viewStatus);
-  chatChoice.insertBefore(toggleSidebar, viewStatus);
-  chatChoice.insertBefore(toggleInspector, viewStatus);
-  chat.hidden = true;
-  stock.hidden = true;
+  chatChoice.append(toggleRail, toggleSidebar, toggleInspector);
   refresh.hidden = true;
 
+  // Vertical resizer between chat transcript window and chat composer box (Item 4)
+  const chatSection = document.getElementById("studio-chat");
+  const composerEl = document.getElementById("workspace-studio-composer");
+  if (chatSection && composerEl && composerEl.parentNode === chatSection &&
+      !document.getElementById("studio-divider-composer")) {
+    const compDiv = document.createElement("div");
+    compDiv.id = "studio-divider-composer";
+    compDiv.className = "studio-chat-hsplit";
+    compDiv.setAttribute("role", "separator");
+    compDiv.setAttribute("aria-orientation", "horizontal");
+    compDiv.setAttribute("aria-label", "Resize chat composer");
+    compDiv.title = "Drag or focus and use Up/Down arrows; double-click or Enter to reset";
+    compDiv.tabIndex = 0;
+    const clampComposer = nextH => {
+      const maxH = Math.max(180, Math.round((chatSection.clientHeight || 640) * 0.65));
+      return Math.min(maxH, Math.max(96, Math.round(nextH)));
+    };
+    compDiv.addEventListener("pointerdown", ev => {
+      if (!ev.isTrusted || ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const win = document.defaultView;
+      const box = composerEl.querySelector?.(".compose") || composerEl;
+      const startY = ev.clientY;
+      const startH = box.getBoundingClientRect().height || 116;
+      const onMove = me => {
+        if (!(me.buttons & 1)) { stopDrag(); return; }
+        chatSection.style.setProperty("--studio-composer-h", `${clampComposer(startH - (me.clientY - startY))}px`);
+      };
+      const stopDrag = () => {
+        win?.removeEventListener("pointermove", onMove);
+        win?.removeEventListener("pointerup", stopDrag);
+        win?.removeEventListener("pointercancel", stopDrag);
+        win?.removeEventListener("blur", stopDrag);
+      };
+      win?.addEventListener("pointermove", onMove);
+      win?.addEventListener("pointerup", stopDrag);
+      win?.addEventListener("pointercancel", stopDrag);
+      win?.addEventListener("blur", stopDrag);
+    });
+    compDiv.addEventListener("dblclick", ev => {
+      if (!ev.isTrusted) return;
+      chatSection.style.removeProperty("--studio-composer-h");
+    });
+    compDiv.addEventListener("keydown", ev => {
+      if (!ev.isTrusted) return;
+      if (ev.key === "Enter") {
+        chatSection.style.removeProperty("--studio-composer-h");
+        return;
+      }
+      if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+      ev.preventDefault();
+      const dir = ev.key === "ArrowUp" ? 1 : -1;
+      const win = document.defaultView;
+      const box = composerEl.querySelector?.(".compose") || composerEl;
+      const cur = parseFloat(win?.getComputedStyle(chatSection).getPropertyValue("--studio-composer-h"))
+        || box.getBoundingClientRect().height || 116;
+      chatSection.style.setProperty("--studio-composer-h", `${clampComposer(cur + dir * 20)}px`);
+    });
+    chatSection.insertBefore(compDiv, composerEl);
+  }
+
+  const filePreviewApi = mountLiveFilePreview({
+    document, mainEl, alive, runLive, listenerOptions,
+  });
   const handleLivePanel = mountLiveStudioPanels({
-    document, mainEl, status, alive, runLive, listenerOptions,
+    document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange,
   });
   sessionSidebarApi = mountSessionSidebar({
     document, rail, beforeNode: footer, alive, runLive,
@@ -3244,5 +4255,341 @@ export function mountLiveStudioShell({
     refreshRail,
     refreshSidebar: sessionSidebarApi.refresh,
     handleLivePanel,
+    hydrateDashboardPrefs: handleLivePanel.hydrateDashboardPrefs,
+    markSessionOpened,
+    renameSessionLocal,
+    notifyAssistantTalked,
+    setSessionBlink,
+    reportTuiSync,
+    applyLayout,
+    focusRailSearch: () => {
+      if (rail.hidden) {
+        rail.hidden = false;
+        mainEl.dataset.railHidden = "false";
+        toggleRail.setAttribute("aria-pressed", "true");
+      }
+      search.focus();
+    },
+    filePreview: filePreviewApi,
   });
+}
+
+function _b64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || "application/octet-stream" });
+}
+
+export function mountLiveFilePreview({ document, mainEl, alive, runLive, listenerOptions }) {
+  const win = document.defaultView;
+  let activeBlobUrl = null;
+  let reqSeq = 0;
+
+  const modal = document.createElement("div");
+  modal.id = "studio-file-preview-modal";
+  modal.className = "studio-fp-backdrop";
+  modal.hidden = true;
+  const dialog = document.createElement("section");
+  dialog.className = "studio-fp-dialog";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "studio-fp-title");
+
+  const head = document.createElement("header");
+  head.className = "studio-fp-head";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "studio-fp-title-wrap";
+  const titleEl = document.createElement("h3");
+  titleEl.id = "studio-fp-title";
+  titleEl.className = "studio-fp-title";
+  const metaEl = document.createElement("span");
+  metaEl.className = "studio-fp-meta";
+  titleWrap.append(titleEl, metaEl);
+  const actions = document.createElement("div");
+  actions.className = "studio-fp-actions";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "studio-fp-close";
+  closeBtn.textContent = "×";
+  closeBtn.setAttribute("aria-label", "Close file preview");
+  head.append(titleWrap, actions, closeBtn);
+
+  const statusBar = document.createElement("p");
+  statusBar.className = "studio-fp-status";
+  statusBar.setAttribute("role", "status");
+  statusBar.hidden = true;
+
+  const body = document.createElement("div");
+  body.className = "studio-fp-body";
+  dialog.append(head, statusBar, body);
+  modal.append(dialog);
+  mainEl.append(modal);
+
+  function revokeBlob() {
+    if (activeBlobUrl && win?.URL?.revokeObjectURL) {
+      try { win.URL.revokeObjectURL(activeBlobUrl); } catch { /* ignore */ }
+    }
+    activeBlobUrl = null;
+  }
+
+  function close() {
+    reqSeq += 1;
+    revokeBlob();
+    modal.hidden = true;
+    statusBar.hidden = true;
+    statusBar.textContent = "";
+    actions.replaceChildren();
+    body.replaceChildren();
+  }
+
+  closeBtn.addEventListener("click", ev => { if (ev.isTrusted) close(); });
+  modal.addEventListener("click", ev => {
+    if (ev.isTrusted && ev.target === modal) close();
+  });
+  document.addEventListener("keydown", ev => {
+    if (!modal.hidden && ev.key === "Escape") {
+      ev.preventDefault();
+      close();
+    }
+  }, listenerOptions);
+  if (win?.addEventListener) {
+    win.addEventListener("pagehide", revokeBlob, { once: true });
+  }
+
+  function setStatus(msg) {
+    if (!msg) {
+      statusBar.hidden = true;
+      statusBar.textContent = "";
+    } else {
+      statusBar.textContent = msg;
+      statusBar.hidden = false;
+    }
+  }
+
+  function renderCodeLines(text, highlightLine = null) {
+    const ol = document.createElement("ol");
+    ol.className = "studio-fp-code";
+    const lines = String(text ?? "").replace(/\r\n?/gu, "\n").split("\n");
+    let targetEl = null;
+    for (let i = 0; i < lines.length; i++) {
+      const li = document.createElement("li");
+      li.className = "studio-fp-line";
+      const ln = document.createElement("span");
+      ln.className = "studio-fp-ln";
+      ln.textContent = String(i + 1);
+      const code = document.createElement("span");
+      code.className = "studio-fp-src";
+      code.textContent = lines[i] || " ";
+      li.append(ln, code);
+      if (highlightLine === i + 1) {
+        li.classList.add("is-highlight");
+        targetEl = li;
+      }
+      ol.append(li);
+    }
+    return { ol, targetEl };
+  }
+
+  function makeBtn(label, onClick, cls = "studio-fp-btn") {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls;
+    b.textContent = label;
+    b.addEventListener("click", ev => { if (ev.isTrusted) void onClick(b); });
+    return b;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    if (!win?.URL?.createObjectURL) return;
+    const href = win.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = filename || "file";
+    document.body?.appendChild?.(a);
+    a.click();
+    a.remove?.();
+    setTimeout(() => { try { win.URL.revokeObjectURL(href); } catch { /* ignore */ } }, 2000);
+  }
+
+  async function open(path, line = null) {
+    if (!alive() || typeof path !== "string" || !path) return;
+    const seq = ++reqSeq;
+    revokeBlob();
+    titleEl.textContent = line ? `${path}:${line}` : path;
+    metaEl.textContent = "Loading…";
+    setStatus("");
+    actions.replaceChildren();
+    body.replaceChildren(_liveEl(document, "p", "studio-fp-loading", "Loading workspace file…"));
+    modal.hidden = false;
+    closeBtn.focus?.();
+
+    let res;
+    try {
+      res = await runLive(
+        15,
+        JSON.stringify(line ? { action: "preview", path, line } : { action: "preview", path }),
+        { priority: true },
+      );
+    } catch {
+      res = null;
+    }
+    if (!alive() || seq !== reqSeq) return;
+    if (!res || res.ok !== true) {
+      metaEl.textContent = "Unavailable";
+      body.replaceChildren(_liveEl(
+        document,
+        "p",
+        "studio-fp-error",
+        res?.message || "Workspace file could not be previewed.",
+      ));
+      return;
+    }
+
+    const displayPath = res.line ? `${res.relPath}:${res.line}` : res.relPath;
+    titleEl.textContent = displayPath;
+    metaEl.textContent = `${res.mime || res.kind} · ${_formatBytesShort(res.size || 0)}`;
+
+    const actionBtns = [];
+    actionBtns.push(makeBtn("Copy path", async btn => {
+      try {
+        await win?.navigator?.clipboard?.writeText?.(res.relPath);
+        btn.textContent = "Copied";
+        setTimeout(() => { if (alive()) btn.textContent = "Copy path"; }, 1400);
+      } catch {
+        setStatus("Clipboard copy unavailable in this browser.");
+      }
+    }));
+
+    let fileBlob = null;
+    if (res.kind === "image" || res.kind === "pdf") {
+      fileBlob = _b64ToBlob(res.dataB64 || "", res.mime);
+      if (win?.URL?.createObjectURL) activeBlobUrl = win.URL.createObjectURL(fileBlob);
+    } else if (typeof res.text === "string") {
+      fileBlob = new Blob([res.text], { type: `${res.mime || "text/plain"};charset=utf-8` });
+    }
+
+    if (fileBlob) {
+      actionBtns.push(makeBtn("Download", () => triggerBlobDownload(fileBlob, res.name)));
+    }
+    if ((res.kind === "image" || res.kind === "pdf") && activeBlobUrl) {
+      const openTab = document.createElement("a");
+      openTab.className = "studio-fp-btn";
+      openTab.href = activeBlobUrl;
+      openTab.target = "_blank";
+      openTab.rel = "noopener noreferrer";
+      openTab.textContent = "Open in tab";
+      actionBtns.push(openTab);
+    }
+    if (res.hostOpenAllowed === true) {
+      actionBtns.push(makeBtn("Open on Host", async btn => {
+        btn.disabled = true;
+        setStatus("Opening verified copy on host…");
+        try {
+          const r = await runLive(
+            15,
+            JSON.stringify({ action: "open_host", path: res.relPath }),
+            { priority: true },
+          );
+          setStatus(r?.message || (r?.ok ? "Opened on host." : "Host open refused."));
+        } catch {
+          setStatus("Host open failed.");
+        } finally {
+          btn.disabled = false;
+        }
+      }, "studio-fp-btn is-accent"));
+    }
+
+    if (res.kind === "image" && activeBlobUrl) {
+      const stage = document.createElement("div");
+      stage.className = "studio-fp-image-stage";
+      const img = document.createElement("img");
+      img.className = "studio-fp-img";
+      img.alt = res.name || "Workspace image";
+      img.src = activeBlobUrl;
+      img.addEventListener("load", () => {
+        if (seq === reqSeq && img.naturalWidth > 0) {
+          metaEl.textContent = `${res.mime} · ${img.naturalWidth}×${img.naturalHeight} · ${_formatBytesShort(res.size || 0)}`;
+        }
+      });
+      stage.append(img);
+      body.replaceChildren(stage);
+    } else if (res.kind === "markdown") {
+      let mode = "rendered";
+      const drawMd = () => {
+        if (mode === "rendered") {
+          const wrap = document.createElement("div");
+          wrap.className = "studio-fp-md";
+          wrap.append(renderMarkdown(document, res.text || ""));
+          body.replaceChildren(wrap);
+        } else {
+          const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+          body.replaceChildren(ol);
+          targetEl?.scrollIntoView?.({ block: "center" });
+        }
+      };
+      const toggleBtn = makeBtn("Source", btn => {
+        mode = mode === "rendered" ? "source" : "rendered";
+        btn.textContent = mode === "rendered" ? "Source" : "Rendered";
+        drawMd();
+      });
+      actionBtns.unshift(toggleBtn);
+      drawMd();
+    } else if (res.kind === "html") {
+      let mode = "source";
+      const drawHtml = () => {
+        if (mode === "preview" && typeof res.sanitizedHtml === "string") {
+          const frame = document.createElement("iframe");
+          frame.className = "studio-fp-iframe";
+          frame.setAttribute("sandbox", "");
+          frame.title = `Sanitized preview of ${res.name}`;
+          frame.srcdoc = res.sanitizedHtml;
+          body.replaceChildren(frame);
+        } else {
+          const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+          body.replaceChildren(ol);
+          targetEl?.scrollIntoView?.({ block: "center" });
+        }
+      };
+      if (typeof res.sanitizedHtml === "string") {
+        actionBtns.unshift(makeBtn("Sanitized preview", btn => {
+          mode = mode === "source" ? "preview" : "source";
+          btn.textContent = mode === "source" ? "Sanitized preview" : "Source";
+          drawHtml();
+        }));
+      }
+      drawHtml();
+    } else if (res.kind === "pdf") {
+      const card = document.createElement("div");
+      card.className = "studio-fp-pdf-card";
+      card.append(
+        _liveEl(document, "p", "", `${res.name} (${_formatBytesShort(res.size || 0)})`),
+        _liveEl(document, "p", "studio-fp-pdf-note", "PDFs open in your browser's native viewer tab or can be downloaded directly."),
+      );
+      body.replaceChildren(card);
+    } else {
+      const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+      body.replaceChildren(ol);
+      targetEl?.scrollIntoView?.({ block: "center" });
+    }
+
+    actions.replaceChildren(...actionBtns);
+  }
+
+  // Delegated click listener on #studio-chat: zero auto-fetch on render; strictly on trusted user click!
+  const chatEl = document.getElementById("studio-chat") || mainEl;
+  chatEl.addEventListener("click", ev => {
+    if (!ev.isTrusted || !alive()) return;
+    const btn = ev.target?.closest?.("button.studio-file-link[data-file-path]");
+    if (!btn) return;
+    const fpath = btn.getAttribute?.("data-file-path") || btn.dataset?.filePath;
+    const rawLine = btn.getAttribute?.("data-file-line") || btn.dataset?.fileLine;
+    const fline = rawLine ? Number(rawLine) : null;
+    if (fpath) {
+      ev.preventDefault();
+      void open(fpath, Number.isSafeInteger(fline) && fline > 0 ? fline : null);
+    }
+  }, listenerOptions);
+
+  return Object.freeze({ open, close, modal });
 }

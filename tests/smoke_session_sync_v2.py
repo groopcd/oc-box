@@ -22,6 +22,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from oc_box import oc_box as box
@@ -37,6 +38,21 @@ class FixtureFailure(AssertionError):
 def require(condition, message):
     if not condition:
         raise FixtureFailure(message)
+
+
+def location_query(project):
+    return "?location%5Bdirectory%5D=" + quote(str(project), safe="")
+
+
+def wait_catalog(request, path, ready):
+    """A 200 from model/default can precede agent and plugin registration."""
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        rows = request("GET", path, deadline=deadline)["data"]
+        if ready(rows):
+            return rows
+        time.sleep(0.1)
+    raise FixtureFailure("Native location catalog did not become ready.")
 
 
 def bounded(command, env, cwd, timeout=30):

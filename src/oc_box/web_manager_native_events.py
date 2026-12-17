@@ -117,7 +117,8 @@ class _Chunks:
                     self.ended = True
             elif self._remaining:
                 count = min(self._remaining, len(data) - offset)
-                self._payload(data[offset : offset + count])
+                payload = data[offset : offset + count]
+                self._payload(payload)
                 self._remaining -= count
                 offset += count
                 if not self._remaining:
@@ -172,7 +173,17 @@ class _Response:
         return result
 
 
-def pump(peer, request, origin, *, setup_deadline, deadline, alive, current, write):
+def pump(
+    peer,
+    request,
+    origin,
+    *,
+    setup_deadline,
+    deadline,
+    alive,
+    current,
+    write,
+):
     """Pump only the fixed event request and its checked chunked response.
 
     The counted caller alone owns cancellation, strict EOF and exact reap.
@@ -205,7 +216,7 @@ def pump(peer, request, origin, *, setup_deadline, deadline, alive, current, wri
             if peer._queued_data is not None:
                 native._refuse()
             output = response.feed(frame)
-            if output is not None and not write(output, limit):
+            if output and not write(output, limit):
                 return
             # Only credit a complete socket write or a bounded prefix copy.
             peer.consumed()

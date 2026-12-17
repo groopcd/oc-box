@@ -1656,9 +1656,8 @@ class ObserverOrphanJobCountTests(unittest.TestCase):
             reply = json.loads(res.stdout)
             self.assertTrue(reply["supported"])
             self.assertEqual(reply["rows"], [])
-            # 2 job-backed (direct + recovery-only, neither double-counted) + 2 jobless quiet leaf = 4.
-            # Malformed/scalar JSON, archived, non-leaf, grandchild, and settled are all excluded safely.
-            self.assertEqual(reply["unfinished_subagents"], 4)
+            # Two job-backed children and three jobless leaves, including a grandchild.
+            self.assertEqual(reply["unfinished_subagents"], 5)
 
     def test_auto_clear_stopped_orphaned_jobs_clears_only_dead_rows_and_fails_closed(
         self,

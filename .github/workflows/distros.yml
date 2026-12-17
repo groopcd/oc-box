@@ -23,15 +23,15 @@ jobs:
           - distro: leap
             image: registry.opensuse.org/opensuse/leap:latest
           - distro: ubuntu
-            image: docker.io/library/ubuntu:26.04
+            image: public.ecr.aws/docker/library/ubuntu:26.04
           - distro: debian
-            image: docker.io/library/debian:stable
+            image: public.ecr.aws/docker/library/debian:stable
           - distro: fedora
             image: registry.fedoraproject.org/fedora:latest
           - distro: arch
-            image: docker.io/library/archlinux:base
+            image: quay.io/archlinux/archlinux:base
           - distro: alpine
-            image: docker.io/library/alpine:latest
+            image: public.ecr.aws/docker/library/alpine:latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

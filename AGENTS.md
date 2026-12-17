@@ -32,7 +32,7 @@ Every agent working in this repository must always follow these rules:
   to the user what you are doing, why you chose that approach, which agents,
   skills, tools, or VMs are being used, what evidence was found, and what comes
   next. Never leave the user guessing with terse status updates.
-- **Always report after each milestone:** At the completion of every milestone,
+- **Always report after each phase:** At the completion of every phase,
   report: (1) what was completed, (2) exact verification performed (including
   tested commit and working-tree state when relevant), (3) any open risks or
   concrete blockers (never treat partial work as complete), and (4) what comes
@@ -69,7 +69,7 @@ Every agent working in this repository must always follow these rules:
   gated actions up front (for example, *"work to completion, publish when
   ready"* or *"merge when verified"*), proceed through those authorized actions
   without pausing to ask again—while still reporting verbosely after each
-  milestone, passing every verification/safety/credential check, and stopping to
+  phase, passing every verification/safety/credential check, and stopping to
   ask if a concrete blocker, failure, or unrequested gated action arises.
 
 ### Coordination and delegation hygiene
@@ -117,9 +117,10 @@ Every agent working in this repository must always follow these rules:
 ### Cross-cutting guardrails
 
 - **Stdlib-only lazy CLI:** Keep ordinary CLI imports stdlib-only and load
-  `cryptography`, `textual`, and `pyte` lazily on demand (`web`, `vault`, and
-  `tui` are installed by default from `2.0` / `2.1` onward, with `--no-vault` /
-  `--no-tui` opt-outs for GitHub/source installs).
+  `cryptography`, `textual`, and `pyte` lazily on demand (`web` / Studio,
+  `vault`, and `tui` are installed by default from `2.0` / `2.1` onward, with
+  `--no-vault` / `--no-tui` / `--no-studio` opt-outs and `oc-box upgrade
+  --without-*` removal for GitHub/source installs).
 - **Secret and log hygiene:** Never put vault values, passphrases, auth tokens,
   raw errors, argv, env, stdout/stderr, prompts, transcripts, or clipboard data
   into argv, logs, project files, registry metadata, plaintext temp files, or
@@ -198,6 +199,12 @@ python3 -B tests/smoke_v2.py --opencode /path/to/opencode-v2
   verify live rootless-Podman isolation. Never run host-only Podman acceptance
   fixtures inside `oc-box` or another container/sandbox, and never relabel
   historical or failed evidence.
+- When working inside an `oc-box` container and a host-side check outside the
+  container is required (such as live rootless-Podman acceptance, host
+  filesystem/service checks, or desktop/host environment validation), run it in
+  a disposable VM (e.g., via QEMU/KVM when available, following the
+  `host-vm-testing` skill and its mandatory VM cleanup rules) rather than
+  running host-only checks directly inside the container.
 - Update `docs/cli.md` when command-line behavior changes, then regenerate
   prebuilt manuals with `python3 tools/build_docs.py` (requires GNU `makeinfo`;
   installing `oc-box` must not require doc build tools).

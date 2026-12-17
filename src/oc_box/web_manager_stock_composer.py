@@ -353,11 +353,16 @@ def advertises(choice, catalog, providers=None):
     )
 
 
-def request(site, profile, cookie, choice):
+def request(site, profile, cookie, choice, *, auth_header=None):
     path = target(profile, choice.kind, mutation=True).decode("ascii")
+    auth_line = (
+        f"{auth_header[0]}: {auth_header[1]}"
+        if auth_header is not None
+        else f"Cookie: {cookie}"
+    )
     head = (
         f"POST {path} HTTP/1.1\r\nHost: {site.authority}\r\n"
-        f"Origin: {site.origin}\r\nCookie: {cookie}\r\n"
+        f"Origin: {site.origin}\r\n{auth_line}\r\n"
         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
         f"Content-Type: application/json\r\nContent-Length: {len(choice.raw)}\r\n\r\n"
     )

@@ -15,7 +15,7 @@ import shutil
 import sys
 import tempfile
 from unittest.mock import patch
-from urllib.parse import quote
+from smoke_session_sync_v2 import location_query, wait_catalog
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
@@ -310,22 +310,26 @@ def main(binary):
                 patch.dict(os.environ, env, clear=True),
                 bridge.server(binary) as request,
             ):
-                query = "?directory=" + quote(str(project), safe="")
+                query = location_query(project)
                 request("GET", "/api/model/default" + query)
-                plugins = request("GET", "/api/plugin" + query)["data"]
-                assert all(item["state"]["status"] == "active" for item in plugins), [
-                    (item.get("id"), item["state"]["status"]) for item in plugins
-                ]
-                ids = {item.get("id") for item in plugins}
-                assert set(port.RETIRE).isdisjoint(ids)
-                assert {
+                required = {
                     "python-isolation",
                     "pdf-to-text",
                     "output-clamp",
                     "lemonade-models",
                     "no-nested-sandbox",
                     "oc-box.host-sandbox",
-                }.issubset(ids), ids
+                }
+                plugins = wait_catalog(
+                    request,
+                    "/api/plugin" + query,
+                    lambda rows: required <= {item.get("id") for item in rows},
+                )
+                assert all(item["state"]["status"] == "active" for item in plugins), [
+                    (item.get("id"), item["state"]["status"]) for item in plugins
+                ]
+                ids = {item.get("id") for item in plugins}
+                assert set(port.RETIRE).isdisjoint(ids)
                 models = request("GET", "/api/model" + query)["data"]
                 model = next(
                     item for item in models if item["providerID"] == "lemonade"

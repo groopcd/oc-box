@@ -62,7 +62,9 @@ STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
 STABLE_2X_VERSIONS = ("2.6.0", "2.6.1", "2.10.0", "2.99.9999")
 FENCED_24_PLUS_FLAGS = (
     "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
+    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets,"
+    "-media_blob,-session_asset,-codemode_agents,-codemode_shell_timeout,"
+    "-subagent_join,-compaction_jobs,-idle_compaction"
 )
 WORKSPACE_SCHEMA = """CREATE TABLE workspace (
 id TEXT PRIMARY KEY, provider TEXT NOT NULL, binding TEXT,
@@ -2081,6 +2083,44 @@ class EnvironmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(reader.Refusal, "database-schema"):
                     reader._check_2x_capability_tables(con)
                 con.execute("DROP TABLE env_secret")
+                # Audited v2.6.x blob_ref_v2 and session_asset tables are admitted
+                # with exact schemas/PKs; wrong schemas or missing blob_v2 fail closed.
+                con.execute(
+                    "CREATE TABLE blob_ref_v2 ("
+                    "session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "blob_id TEXT NOT NULL, seq INTEGER NOT NULL, "
+                    "PRIMARY KEY (session_id, message_id, blob_id))"
+                )
+                con.execute(
+                    "CREATE TABLE session_asset ("
+                    "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "seq INTEGER NOT NULL, position INTEGER NOT NULL, call_id TEXT, "
+                    "source TEXT NOT NULL, type TEXT NOT NULL, mime TEXT NOT NULL, name TEXT, "
+                    "key TEXT NOT NULL, blob_id TEXT, path TEXT, environment_id TEXT, "
+                    "bytes INTEGER, width INTEGER, height INTEGER, duration_ms INTEGER, "
+                    "text TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+                )
+                found = reader._check_2x_capability_tables(con)
+                self.assertIn("blob_ref_v2", found)
+                self.assertIn("session_asset", found)
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                con.execute("DROP TABLE session_asset")
+                con.execute("CREATE TABLE session_asset (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE session_asset")
+                con.execute("DROP TABLE blob_ref_v2")
+                con.execute(
+                    "CREATE TABLE blob_ref_v2 ("
+                    "session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "blob_id TEXT NOT NULL, seq INTEGER NOT NULL, "
+                    "PRIMARY KEY (blob_id, session_id, message_id))"
+                )
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE blob_ref_v2")
                 # Unknown tables still fail closed with database-schema.
                 con.execute("CREATE TABLE future_legacy_extra (id TEXT PRIMARY KEY)")
                 with self.assertRaisesRegex(reader.Refusal, "database-schema"):
@@ -2089,6 +2129,149 @@ class EnvironmentTests(unittest.TestCase):
                     reader._history_source_2x_refusal(con, str(project_dir)),
                     "database-schema",
                 )
+
+    def test_26x_automation_timeout_and_job_recovery_extensions(self):
+        # 2.6.x automation.timeout nullable TEXT column is admitted; wrong type refuses.
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout TEXT, "
+                )
+            )
+            self.assertEqual(
+                reader._check_scheduler(con, reader.SNAPSHOT_2X), "automation"
+            )
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout INTEGER, "
+                )
+            )
+            with self.assertRaisesRegex(reader.Refusal, "schedule-schema"):
+                reader._check_scheduler(con, reader.SNAPSHOT_2X)
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout TEXT NOT NULL, "
+                )
+            )
+            with self.assertRaisesRegex(reader.Refusal, "schedule-schema"):
+                reader._check_scheduler(con, reader.SNAPSHOT_2X)
+
+        # 2.6.x shell.persistent (bool) and subagent.afterSeq (non-negative int) are
+        # admitted; invalid types and non-shell/subagent kinds (video/codemode) refuse.
+        def check_job(kind, ident, child, recovery):
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                con.execute(JOB_SCHEMA)
+                con.execute(KV_SCHEMA)
+                con.execute(
+                    "INSERT INTO job VALUES ("
+                    "'msg_1', ?, 'ses_parent', ?, ?, NULL, 'running', NULL, NULL, ?, 1, 1)",
+                    (ident, child, kind, json.dumps(recovery)),
+                )
+                reader._check_jobs(con, time.monotonic() + 5)
+
+        check_job(
+            "shell",
+            "sh_1",
+            None,
+            {
+                "kind": "shell",
+                "sessionID": "ses_parent",
+                "shellID": "sh_1",
+                "command": "echo hi",
+                "persistent": True,
+            },
+        )
+        check_job(
+            "subagent",
+            "ses_child",
+            "ses_child",
+            {
+                "kind": "subagent",
+                "parentSessionID": "ses_parent",
+                "childSessionID": "ses_child",
+                "agent": "explore",
+                "description": "scan",
+                "afterSeq": 4,
+                "outstanding": [
+                    {
+                        "kind": "shell",
+                        "sessionID": "ses_child",
+                        "shellID": "sh_2",
+                        "command": "pwd",
+                        "persistent": False,
+                    }
+                ],
+            },
+        )
+        for bad_kind, bad_ident, bad_child, bad_recovery, expected in (
+            (
+                "shell",
+                "sh_1",
+                None,
+                {
+                    "kind": "shell",
+                    "sessionID": "ses_parent",
+                    "shellID": "sh_1",
+                    "command": "echo hi",
+                    "persistent": 1,
+                },
+                "job-metadata",
+            ),
+            (
+                "subagent",
+                "ses_child",
+                "ses_child",
+                {
+                    "kind": "subagent",
+                    "parentSessionID": "ses_parent",
+                    "childSessionID": "ses_child",
+                    "agent": "explore",
+                    "description": "scan",
+                    "afterSeq": True,
+                },
+                "job-metadata",
+            ),
+            (
+                "subagent",
+                "ses_child",
+                "ses_child",
+                {
+                    "kind": "subagent",
+                    "parentSessionID": "ses_parent",
+                    "childSessionID": "ses_child",
+                    "agent": "explore",
+                    "description": "scan",
+                    "afterSeq": -1,
+                },
+                "job-metadata",
+            ),
+            (
+                "video",
+                "vid_1",
+                None,
+                {
+                    "kind": "video",
+                    "sessionID": "ses_parent",
+                    "path": "a.mp4",
+                    "videoID": "vid_1",
+                },
+                "job-kind",
+            ),
+            (
+                "codemode",
+                "cm_1",
+                None,
+                {"kind": "codemode", "sessionID": "ses_parent", "jobID": "cm_1"},
+                "job-kind",
+            ),
+        ):
+            with self.subTest(
+                bad_kind=bad_kind, expected=expected, bad_recovery=bad_recovery
+            ):
+                with self.assertRaisesRegex(reader.Refusal, expected):
+                    check_job(bad_kind, bad_ident, bad_child, bad_recovery)
 
     def test_2x_capability_tables_admit_inert_legacy_drizzle_migrations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2744,7 +2927,9 @@ class PinnedDestinationVersionTests(unittest.TestCase):
                 *self.calls_for(get_call, delete_call, import_call, export_call),
             ],
         )
-        self.assertEqual(self.admissions, list(range(14)))
+        # Every native call has its own admission. Each pass also admits its
+        # inventory, private archive publication and verified checkpoint write.
+        self.assertEqual(self.admissions, [0, 0, *range(5), 5, 5, 5, *range(5, 14), 14])
         self.assertEqual(self.system.call_count, 6)
         self.assertEqual(
             self.archives[host_id]["info"]["title"], "[oc-box project] changed"
@@ -2947,9 +3132,19 @@ class ReaderTests(unittest.TestCase):
                         with self.assertRaisesRegex(BoxError, "foreground-active"):
                             lease.assert_idle()
                         self.box.run.return_value.stdout = '{"data":{}}'
-                self.assertEqual(json.loads(child.stdin.saved)["version"], release)
+                self.assertEqual(
+                    self._decode_lease_stdin(child.stdin.saved)["version"], release
+                )
                 self.assertIsNone(reader.current())
                 self.assertEqual(child.timeouts, [10])
+
+    def _decode_lease_stdin(self, raw):
+        header, rest = raw.split(b"\n", 1)
+        size = int(header)
+        source_bytes = (self.box.PACKAGE / "history_reader.py").read_bytes()
+        self.assertEqual(size, len(source_bytes))
+        self.assertEqual(rest[:size], source_bytes)
+        return json.loads(rest[size:])
 
     def test_one_private_lease_scoped_connections_idle_boundaries_and_no_election(self):
         child = self.child()
@@ -2981,7 +3176,7 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(child.stdin.closed)
         self.assertTrue(child.stdout.closed)
         self.assertEqual(child.timeouts, [10])
-        payload = json.loads(child.stdin.saved)
+        payload = self._decode_lease_stdin(child.stdin.saved)
         self.assertEqual(set(payload), {"bridge", "version"})
         self.assertEqual(payload["version"], DATA["opencode_version"])
         self.assertEqual(
@@ -3039,7 +3234,7 @@ class ReaderTests(unittest.TestCase):
                     lease,
                 ):
                     pass
-                payload = json.loads(child.stdin.saved)
+                payload = self._decode_lease_stdin(child.stdin.saved)
                 self.assertIs(payload["audited_startup"], True)
                 self.assertEqual(payload["project"], "/example/project")
                 namespace = {"__name__": "oc_box_history_bridge"}
@@ -4036,18 +4231,102 @@ _STOCK_FTS_TRIGGERS = {
 class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
     def test_python_c_inline_modules_stay_below_linux_max_arg_strlen(self):
         # Linux MAX_ARG_STRLEN is 131,072 bytes (128 KiB) for a single argv string.
-        from oc_box import live_history_sync
+        # history_reader.py and live_history_worker.py are delivered via tiny
+        # stdin-bootstrap loaders (< 1 KiB argv) so argv never approaches E2BIG.
+        from oc_box import live_history_sync, opencode_v2_io
 
         pkg = Path(reader.__file__).resolve().parent
-        for name in ("history_reader.py", "opencode_v2_io.py"):
-            size = (pkg / name).stat().st_size
-            self.assertLess(
-                size,
-                126 * 1024,
-                f"{name} ({size} B) approaches Linux 128 KiB python -c MAX_ARG_STRLEN",
-            )
-        worker_size = len(live_history_sync.WORKER_SCRIPT.encode("utf-8"))
-        self.assertLess(worker_size, 126 * 1024)
+        opencode_io_size = (pkg / "opencode_v2_io.py").stat().st_size
+        self.assertLess(
+            opencode_io_size,
+            124 * 1024,
+            f"opencode_v2_io.py ({opencode_io_size} B) approaches Linux 128 KiB MAX_ARG_STRLEN",
+        )
+        self.assertLess(
+            (pkg / "history_reader.py").stat().st_size,
+            opencode_v2_io.HISTORY_SOURCE_MAX_PAYLOAD,
+        )
+        self.assertLess(len(reader._STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertLess(len(live_history_sync.STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertEqual(
+            live_history_sync.WORKER_SCRIPT,
+            (pkg / "live_history_worker.py").read_text(encoding="utf-8"),
+        )
+
+    def test_nested_stdin_bootstrap_executes_history_reader_and_live_worker_with_tiny_argv(
+        self,
+    ):
+        import sys
+        from oc_box import live_history_sync, oc_box as box
+
+        data = {
+            "id": "e" * 32,
+            "container": "c" * 64,
+            "home": self.tmp.name,
+            "opencode_version": "2.5.1",
+            "project": self.tmp.name,
+        }
+        fake_box = SimpleNamespace(
+            PACKAGE=box.PACKAGE,
+            CONTAINER_OPENCODE=box.CONTAINER_OPENCODE,
+            ContainerCommand=box.ContainerCommand,
+            BoxError=box.BoxError,
+            maintenance_host_env=lambda: {"PATH": "/usr/bin:/bin"},
+        )
+        lease = reader.Reader(fake_box, data, remaining=lambda: 60.0)
+        lease.child = SimpleNamespace(poll=lambda: None)
+        lease.connection = {
+            "url": "http://127.0.0.1:4096",
+            "password": "pw",
+            "workspace": data["id"],
+        }
+        cmd = lease.command(
+            [
+                "python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                live_history_sync.STDIN_BOOTSTRAP,
+            ]
+        )
+        # Every single argv element must be tiny (< 1 KiB), eliminating E2BIG.
+        self.assertLess(max(len(str(a).encode("utf-8")) for a in cmd), 1024)
+        self.assertTrue(cmd.stdin_prefix)
+
+        # Execute the real outer history_reader._STDIN_BOOTSTRAP -> inner
+        # live_history_sync.STDIN_BOOTSTRAP pipeline with a real LiveExportWorker
+        # handshake over OS pipes to prove zero BufferedReader read-ahead loss.
+        outer_cmd = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            reader._STDIN_BOOTSTRAP,
+            "command",
+            self.tmp.name,
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            live_history_sync.STDIN_BOOTSTRAP,
+        ]
+        wrapped = box.ContainerCommand(
+            outer_cmd,
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin_prefix=cmd.stdin_prefix,
+        )
+        with live_history_sync.LiveExportWorker(
+            {"url": "http://127.0.0.1:1", "password": "pw"},
+            self.tmp.name,
+            command=wrapped,
+            command_env=wrapped.environment,
+            version="2.5.1",
+            startup_timeout=10.0,
+        ) as worker:
+            self.assertTrue(worker._alive())
 
     def setUp(self):
         system = patch.object(reader, "_check_system_config")

@@ -514,7 +514,8 @@ def _count_jobless_unfinished_subagents(
         return 0
     where = [
         "s.id != p.id",
-        "p.parent_id IS NULL",
+        "(p.parent_id IS NULL OR (g.id IS NOT NULL AND g.parent_id IS NULL "
+        "AND g.id != p.id AND g.id != s.id))",
         "m.type = 'assistant'",
         "CASE WHEN typeof(m.data) = 'text' AND json_valid(m.data) "
         "AND json_type(m.data) = 'object' "
@@ -525,10 +526,13 @@ def _count_jobless_unfinished_subagents(
     if container_project is not None and schema["has_session_directory"]:
         where.append("s.directory = ? AND p.directory = ?")
         params.extend((container_project, container_project))
+        where.append("(g.id IS NULL OR g.directory = s.directory)")
     if schema["has_session_archived"]:
-        where.append("s.time_archived IS NULL AND p.time_archived IS NULL")
+        where.append(
+            "s.time_archived IS NULL AND p.time_archived IS NULL AND g.time_archived IS NULL"
+        )
     if schema["has_session_revert"]:
-        where.append("s.revert IS NULL AND p.revert IS NULL")
+        where.append("s.revert IS NULL AND p.revert IS NULL AND g.revert IS NULL")
     if schema["has_session_agent"]:
         where.append("typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64")
     job_terms = ["j.session_id = s.id", "j.id = s.id"]
@@ -547,6 +551,7 @@ def _count_jobless_unfinished_subagents(
         "  SELECT DISTINCT s.id "
         "  FROM main.session_v2 AS s "
         "  JOIN main.session_v2 AS p ON p.id = s.parent_id "
+        "  LEFT JOIN main.session_v2 AS g ON g.id = p.parent_id "
         "  JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = ("
         "    SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id"
         "  ) "

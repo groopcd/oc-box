@@ -430,7 +430,7 @@ class NamedNativeRelay:
                 if type(session.native_cookie) is not pair.NativeCookie:
                     _refuse()
                 try:
-                    cookie = session.native_cookie.upstream_cookie(
+                    auth_header = session.native_cookie.upstream_auth_header(
                         binding=ingress._binding,
                         endpoint=ingress._endpoint,
                         origin=ingress._origin,
@@ -449,7 +449,9 @@ class NamedNativeRelay:
                 current()
                 if outcome is not None or io.upstream is None:
                     _refuse()
-                self._exchange(io, request.target, deadline, cookie, check, current)
+                self._exchange(
+                    io, request.target, deadline, auth_header, check, current
+                )
             finally:
                 try:
                     io.close()
@@ -462,14 +464,14 @@ class NamedNativeRelay:
                         ingress.close()
                         _refuse()
 
-    def _exchange(self, io, target, deadline, cookie, check, current):
+    def _exchange(self, io, target, deadline, auth_header, check, current):
         ingress = self._ingress
         origin = ingress._origin.value
         fields = (
             f"GET {target} HTTP/1.1",
             f"Host: {origin.removeprefix('https://')}",
             f"Origin: {origin}",
-            f"Cookie: {cookie}",
+            f"{auth_header[0]}: {auth_header[1]}",
             "Accept: application/json",
             "Accept-Encoding: identity",
             "Connection: close",

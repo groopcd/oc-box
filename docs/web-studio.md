@@ -34,9 +34,14 @@ oc-box web --ssh --project ~/devel/demo
 ## 1. Status tab (default 3-pane Studio)
 
 The default **Studio** layout pairs the left **Sessions** rail (`OPEN TUI TABS`
-pinned at top + collapsible `Recent history` + live `Session Sidebar`), the
-center **Markdown Chat** pane (always unlocked while the model is thinking,
-auto-scrolling to the latest message on tab switch or send), and the right
+pinned at top with a **`+`** new-chat draft button, **`×`** close-tab controls
+synced cooperatively with a live OpenCode TUI, live blinking/unread indicators
+whenever OpenCode talks in active or background chats, collapsible `Recent
+history`, and live `Session Sidebar`), the center **Markdown Chat** pane (always
+unlocked while the model is thinking, auto-scrolling to the latest message on
+tab switch or send, with a draggable vertical resizer above the composer,
+toggleable inline timestamps on OpenCode responses, and full `/` slash-command
+autocomplete, pickers, and server/MCP command execution), and the right
 **Workspace Inspector → Status** card deck with live 2-second SVG sparklines for
 workspace CPU/memory, host CPU/RAM, limits, and healthy/warning resource
 pressure badges.
@@ -88,11 +93,13 @@ and optional pop-out window support).
 
 ## 6. Settings tab
 
-Configure browser dashboard refresh intervals & themes, host activity logging
-(`journald` / private log directory), saved workspace UI preferences (`Host
-drop`, `Host clipboard`, `Image preview`, `Live history sync`, `Features
-sidebar`, `Activity timeline` and `Inline timestamps` add-ons, `Host file open`,
-and `TUI startup logo`), and saved auto-scaling CPU/memory/PID ceilings.
+Configure persisted workspace-scoped browser dashboard preferences (Status
+auto-refresh, refresh interval, theme, and inline OpenCode chat timestamps), host
+activity logging (`journald` / private log directory), saved workspace UI
+preferences (`Host drop`, `Host clipboard`, `Image preview`, `Live history sync`,
+`Features sidebar`, `Activity timeline` and `Inline timestamps` add-ons, `Host
+file open`, and `TUI startup logo`), and saved auto-scaling CPU/memory/PID
+ceilings.
 
 ![Live oc-box web Studio Settings tab showing dashboard, host logging, workspace preferences, add-ons, and auto-scaling ceiling cards](assets/web/settings.png)
 

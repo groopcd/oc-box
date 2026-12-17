@@ -79,6 +79,36 @@ class StudioCompatTests(unittest.TestCase):
         ):
             self.assertFalse(compat.validate_sse_connected_data(bad), bad)
 
+    def test_stock_event_framing_preserves_the_native_stream_across_fragments(self):
+        head = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nCache-Control: no-cache, no-transform\r\n"
+            b"X-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+        )
+        connected = (
+            b'data: {"id":"evt_fixture","type":"server.connected","data":{}}\n\n'
+        )
+        heartbeat = b": heartbeat\n\n"
+
+        renamed = (
+            b'data: {"type":"session.renamed","data":{"sessionID":"ses_fixture"}}\n\n'
+        )
+        payload = connected + renamed + heartbeat
+        wire = (
+            head
+            + b"".join(
+                f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n"
+                for part in (payload[:11], payload[11:77], payload[77:])
+            )
+            + b"0\r\n\r\n"
+        )
+        response = events._Response("http://native.example.invalid")
+        result = b"".join(
+            response.feed(wire[i : i + 13]) or b"" for i in range(0, len(wire), 13)
+        )
+        self.assertTrue(response.chunks.ended)
+        self.assertEqual(result, wire)
+
     def test_dynamic_stock_csp_and_inline_script_hash_validation(self):
         inline = b"window.__oc = 1;"
         h = base64.b64encode(hashlib.sha256(inline).digest()).decode("ascii")
