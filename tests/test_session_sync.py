@@ -663,40 +663,55 @@ class SessionSyncTests(unittest.TestCase):
                         self.assertEqual(events[-2], "final stop")
 
                 stdout, stderr = io.StringIO(), io.StringIO()
-                with (
-                    lifecycle_output.invocation(
-                        command, self.root / "state", verbose=verbose
-                    ),
-                    contextlib.redirect_stdout(stdout),
-                    contextlib.redirect_stderr(stderr),
-                    patch.dict(
-                        os.environ, {"XDG_STATE_HOME": str(self.root / "host-state")}
-                    ),
-                    patch.object(
-                        lifecycle_output, "record", side_effect=record
-                    ) as journal,
-                    patch.object(
-                        box, "loading_stage", return_value=contextlib.nullcontext()
-                    ),
-                    patch.object(box, "check_private_output"),
-                    patch.object(box, "start_container"),
-                    patch.object(box, "prepare_runtime"),
-                    patch.object(box, "run_native_tui", return_value=0),
-                    patch.object(workspace_service, "Owner", side_effect=source),
-                    patch.object(workspace_service, "client_command", return_value=[]),
-                    patch.object(
-                        workspace_service, "history_source", side_effect=source
-                    ),
-                    patch.object(
-                        workspace_service,
-                        "wait_history",
-                        side_effect=KeyboardInterrupt if case == "interrupt" else None,
-                    ),
-                    patch.object(box, "list_container_sessions", return_value=infos),
-                    patch.object(box, "export_container_session", side_effect=export),
-                    patch.object(box, "run", side_effect=host_run),
-                    patch.object(box, "stop_container", side_effect=stop),
-                ):
+                with contextlib.ExitStack() as fixture:
+                    fixture.enter_context(
+                        lifecycle_output.invocation(
+                            command, self.root / "state", verbose=verbose
+                        )
+                    )
+                    fixture.enter_context(contextlib.redirect_stdout(stdout))
+                    fixture.enter_context(contextlib.redirect_stderr(stderr))
+                    fixture.enter_context(
+                        patch.dict(
+                            os.environ,
+                            {"XDG_STATE_HOME": str(self.root / "host-state")},
+                        )
+                    )
+                    journal = fixture.enter_context(
+                        patch.object(lifecycle_output, "record", side_effect=record)
+                    )
+                    for mock in (
+                        patch.object(
+                            box, "loading_stage", return_value=contextlib.nullcontext()
+                        ),
+                        patch.object(box, "check_private_output"),
+                        patch.object(box, "start_container"),
+                        patch.object(box, "prepare_runtime"),
+                        patch.object(box, "run_native_tui", return_value=0),
+                        patch.object(workspace_service, "Owner", side_effect=source),
+                        patch.object(
+                            workspace_service, "client_command", return_value=[]
+                        ),
+                        patch.object(
+                            workspace_service, "history_source", side_effect=source
+                        ),
+                        patch.object(
+                            workspace_service,
+                            "wait_history",
+                            side_effect=KeyboardInterrupt
+                            if case == "interrupt"
+                            else None,
+                        ),
+                        patch.object(
+                            box, "list_container_sessions", return_value=infos
+                        ),
+                        patch.object(
+                            box, "export_container_session", side_effect=export
+                        ),
+                        patch.object(box, "run", side_effect=host_run),
+                        patch.object(box, "stop_container", side_effect=stop),
+                    ):
+                        fixture.enter_context(mock)
                     if error is None:
                         self.assertEqual(
                             box.launch_environment(self.path, self.data, args), 0
