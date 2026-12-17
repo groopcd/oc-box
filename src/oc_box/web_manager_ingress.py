@@ -42,6 +42,7 @@ _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
 _CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
+_CHAT_PREVIEW_REPLY_MAX = 6 * 1024 * 1024
 _LARGE_CHAT_READ_SECONDS = 15.0
 _LARGE_CHAT_STALL_SECONDS = 3.0
 _LARGE_CHAT_GRACE_SECONDS = 2.0
@@ -991,7 +992,7 @@ def _validate_chat_prefix(
     manager_settings,
     live_attach_chat,
 ):
-    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -999,13 +1000,13 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14) and (
+    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15) and (
         not live_attach_chat or read_only_chat or send_only_chat
     ):
         raise IngressError()
     if kind in (1, 3, 5, 6, 8, 10, 12) and size != _CHAT_HEADER:
         raise IngressError()
-    if kind in (2, 4, 7, 9, 11, 13, 14) and size <= _CHAT_HEADER:
+    if kind in (2, 4, 7, 9, 11, 13, 14, 15) and size <= _CHAT_HEADER:
         raise IngressError()
     if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
         raise IngressError()
@@ -1429,7 +1430,7 @@ def _exchange(
                         raise IngressError()
                     if kind in (13, 14):
                         deadline = max(deadline, monotonic() + 45.0)
-                    elif kind == 12:
+                    elif kind in (12, 15):
                         deadline = max(deadline, monotonic() + 15.0)
             else:
                 while len(body) < size:
@@ -1684,12 +1685,12 @@ def _exchange(
                 return False
             return write(candidate, raw, effect_deadline)
 
-        def write_chat(candidate, body, effect_deadline):
+        def write_chat(candidate, body, effect_deadline, max_bytes=_CHAT_REPLY_MAX):
             return (
                 operation is Operation.CHAT
                 and site.role is ports.Role.MANAGER
                 and type(body) is bytes
-                and 0 < len(body) <= _CHAT_REPLY_MAX
+                and 0 < len(body) <= max_bytes
                 and write(
                     candidate, page.reply(body, b"application/json"), effect_deadline
                 )

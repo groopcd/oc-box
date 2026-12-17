@@ -777,7 +777,7 @@ export function mountLiveStudioPanels({
     }
     themeSel.value = livePrefs.theme;
     themeLbl.append(themeSp, themeSel);
-    const [tsLbl, tsInp] = makeCheck("Show inline timestamps when OpenCode talks", livePrefs.inlineTimestamps);
+    const [tsLbl, tsInp] = makeCheck("Show inline timestamps in chat (UTC)", livePrefs.inlineTimestamps);
     tsInp.id = "studio-pref-web-inline-timestamps";
     const [blinkLbl, blinkInp] = makeCheck("Blink background sessions when OpenCode talks", livePrefs.sessionBlink);
     blinkInp.id = "studio-pref-web-session-blink";
@@ -1463,6 +1463,83 @@ function _findDelimClose(src, start, delim, boundary, findTickClose) {
   return -1;
 }
 
+const _PREVIEW_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".md", ".markdown", ".html", ".htm", ".pdf",
+  ".txt", ".log", ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+  ".css", ".scss", ".less", ".json", ".jsonc", ".toml", ".yaml", ".yml",
+  ".sh", ".bash", ".zsh", ".fish", ".diff", ".patch", ".csv", ".tsv", ".xml", ".svg",
+  ".sql", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".rb", ".php",
+  ".lua", ".r", ".ini", ".cfg", ".conf", ".gitignore", ".gitattributes", ".dockerignore",
+  ".editorconfig", ".service", ".socket", ".timer", ".astro", ".svelte", ".vue",
+  ".mdx", ".rst", ".tex", ".texi", ".nix", ".tf", ".hcl", ".proto", ".graphql", ".gql",
+  ".makefile", ".mk", ".cmake", ".dockerfile",
+]);
+const _PREVIEW_BASENAMES = new Set([
+  "dockerfile", "containerfile", "makefile", "gnumakefile", "license", "notice",
+  "readme", "changelog", "procfile", "justfile", "brewfile", "cmakelists.txt",
+]);
+const _SENSITIVE_FILE_BASES = new Set([
+  ".env", "auth.json", "vault.json", "mcp-auth.json", "credentials.json",
+  "secrets.json", "secret.json", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+  "backup-age-key.txt", "identity.txt", ".oc-box-id",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "shadow", "master.key",
+]);
+const _SENSITIVE_FILE_SUFS = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ocbox", ".age", ".secret"];
+const _SENSITIVE_FILE_DIRS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+
+export function parsePreviewableFileRef(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || /[\s<>"'`\\]/u.test(trimmed)) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed)) return null;
+  let pathPart = trimmed;
+  let line = null;
+  const hashLine = /^(.*?)#L([1-9][0-9]{0,5})(?:-L?[0-9]+)?$/u.exec(pathPart);
+  if (hashLine) {
+    pathPart = hashLine[1];
+    line = Number(hashLine[2]);
+  } else {
+    const colonLine = /^(.*?):([1-9][0-9]{0,5})(?::[1-9][0-9]{0,5})?$/u.exec(pathPart);
+    if (colonLine) {
+      pathPart = colonLine[1];
+      line = Number(colonLine[2]);
+    }
+  }
+  if (!pathPart || pathPart.startsWith("//") || pathPart.endsWith("/")) return null;
+  const parts = pathPart.split("/").filter(Boolean);
+  if (parts.length === 0 || parts.some(p => p === "..")) return null;
+  const lowParts = parts.map(p => p.toLowerCase());
+  for (let idx = 0; idx < lowParts.length - 1; idx++) {
+    if (_SENSITIVE_FILE_DIRS.has(lowParts[idx])) return null;
+  }
+  if (lowParts.slice(0, -1).includes(".git") && ["config", "credentials", "netrc"].includes(lowParts.at(-1))) {
+    return null;
+  }
+  const base = lowParts.at(-1);
+  if (_SENSITIVE_FILE_BASES.has(base) || base.startsWith(".env.") ||
+      base.startsWith("id_rsa.") || base.startsWith("id_ed25519.") || base.startsWith("id_ecdsa.") ||
+      _SENSITIVE_FILE_SUFS.some(s => base.endsWith(s))) {
+    return null;
+  }
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot) : (base.startsWith(".") ? base : "");
+  if (!_PREVIEW_EXTS.has(ext) && !_PREVIEW_BASENAMES.has(base)) return null;
+  return { path: pathPart, line };
+}
+
+function _makeFileLinkBtn(document, label, ref) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "studio-file-link";
+  btn.setAttribute("data-file-path", ref.path);
+  if (ref.line !== null) btn.setAttribute("data-file-line", String(ref.line));
+  btn.title = ref.line !== null
+    ? `Preview ${ref.path} at line ${ref.line}`
+    : `Preview ${ref.path}`;
+  btn.textContent = label;
+  return btn;
+}
+
 function _appendInline(document, parent, src, inLink = false, depth = 0) {
   if (!src) return;
   if (depth > 8) {
@@ -1518,10 +1595,15 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
         if (raw.length >= 2 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim() !== "") {
           raw = raw.slice(1, -1);
         }
-        const code = document.createElement("code");
-        code.className = "studio-md-code";
-        code.textContent = raw;
-        parent.append(code);
+        const fileRef = !inLink ? parsePreviewableFileRef(raw) : null;
+        if (fileRef) {
+          parent.append(_makeFileLinkBtn(document, raw, fileRef));
+        } else {
+          const code = document.createElement("code");
+          code.className = "studio-md-code";
+          code.textContent = raw;
+          parent.append(code);
+        }
         i = end + ticks;
         continue;
       }
@@ -1529,11 +1611,11 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
       i += ticks;
       continue;
     }
-    // 3. Markdown link [label](url)
+    // 3. Markdown link [label](url) — http(s) external link OR safe workspace file preview link
     if (ch === "[" && !inLink) {
       if (bracketMap === null) bracketMap = _buildBracketMap(src, findTickClose);
       const closeBracket = bracketMap[i];
-      if (closeBracket !== -1 && src[closeBracket + 1] === "(" && _hasHttpUrlPrefix(src, closeBracket + 1)) {
+      if (closeBracket !== -1 && src[closeBracket + 1] === "(") {
         const closeParen = findClosingParen(closeBracket + 1);
         if (closeParen !== -1) {
           let uStart = closeBracket + 2;
@@ -1541,8 +1623,11 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
           let uEnd = uStart;
           const uLimit = Math.min(closeParen, uStart + 2056);
           while (uEnd < uLimit && !_isSpace(src[uEnd])) uEnd++;
-          const safe = (uEnd === closeParen || _isSpace(src[uEnd]))
-            ? _safeHttpUrl(src.slice(uStart, uEnd).replace(/^<|>$/gu, ""))
+          const rawTarget = (uEnd === closeParen || _isSpace(src[uEnd]))
+            ? src.slice(uStart, uEnd).replace(/^<|>$/gu, "")
+            : "";
+          const safe = rawTarget && _hasHttpUrlPrefix(src, closeBracket + 1)
+            ? _safeHttpUrl(rawTarget)
             : null;
           if (safe) {
             const label = src.slice(i + 1, closeBracket);
@@ -1557,10 +1642,42 @@ function _appendInline(document, parent, src, inLink = false, depth = 0) {
             i = closeParen + 1;
             continue;
           }
+          const localRef = rawTarget ? parsePreviewableFileRef(rawTarget) : null;
+          if (localRef) {
+            const label = src.slice(i + 1, closeBracket) || rawTarget;
+            flush();
+            parent.append(_makeFileLinkBtn(document, label, localRef));
+            i = closeParen + 1;
+            continue;
+          }
         }
       }
     }
-    // 4. Bare http(s) autolink
+    // 4. Bare http(s) autolink OR bare workspace file path (with /)
+    if (!inLink && (i === 0 || _MD_PUNCT.test(src[i - 1])) &&
+        !src.startsWith("http://", i) && !src.startsWith("https://", i) &&
+        (ch === "/" || /[A-Za-z0-9._-]/u.test(ch))) {
+      let j = i;
+      let sawSlash = ch === "/";
+      while (j < src.length && j - i < 320 && !/[\s<>"'`()[\]{}]/u.test(src[j])) {
+        if (src[j] === "/") sawSlash = true;
+        j++;
+      }
+      if (sawSlash) {
+        let k = j;
+        while (k > i && /[.,;!?]/u.test(src[k - 1])) k--;
+        if (k > i + 2) {
+          const cand = src.slice(i, k);
+          const fRef = parsePreviewableFileRef(cand);
+          if (fRef) {
+            flush();
+            parent.append(_makeFileLinkBtn(document, cand, fRef));
+            i = k;
+            continue;
+          }
+        }
+      }
+    }
     if (ch === "h" && !inLink && (src.startsWith("https://", i) || src.startsWith("http://", i)) &&
         (i === 0 || _MD_PUNCT.test(src[i - 1]))) {
       if (i >= urlBreakEnd) {
@@ -2200,14 +2317,10 @@ function _formatInlineTime(ms) {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return null;
   const pad = v => String(v).padStart(2, "0");
-  const now = new Date();
-  const hms = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-  const ymd = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-  const full = `${ymd} ${hms}`;
-  const sameDay = date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  return { label: sameDay ? hms : full, full, iso: date.toISOString() };
+  const ymd = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
+  const hms = `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+  const label = `${ymd} ${hms} +00:00`;
+  return { label, full: label, iso: date.toISOString() };
 }
 
 function _liveMessage(document, row) {
@@ -2217,7 +2330,7 @@ function _liveMessage(document, row) {
   const badge = _liveEl(document, "span", "avatar", name[0]);
   badge.setAttribute("aria-hidden", "true");
   by.append(badge, _liveEl(document, "strong", "", name));
-  if (row.role === "assistant" && Number.isSafeInteger(row.created)) {
+  if (Number.isSafeInteger(row.created)) {
     const fmt = _formatInlineTime(row.created);
     if (fmt) {
       const timeEl = _liveEl(document, "time", "studio-msg-time", fmt.label);
@@ -3884,6 +3997,9 @@ export function mountLiveStudioShell({
     chatSection.insertBefore(compDiv, composerEl);
   }
 
+  const filePreviewApi = mountLiveFilePreview({
+    document, mainEl, alive, runLive, listenerOptions,
+  });
   const handleLivePanel = mountLiveStudioPanels({
     document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange,
   });
@@ -3912,5 +4028,326 @@ export function mountLiveStudioShell({
       }
       search.focus();
     },
+    filePreview: filePreviewApi,
   });
+}
+
+function _b64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || "application/octet-stream" });
+}
+
+export function mountLiveFilePreview({ document, mainEl, alive, runLive, listenerOptions }) {
+  const win = document.defaultView;
+  let activeBlobUrl = null;
+  let reqSeq = 0;
+
+  const modal = document.createElement("div");
+  modal.id = "studio-file-preview-modal";
+  modal.className = "studio-fp-backdrop";
+  modal.hidden = true;
+  const dialog = document.createElement("section");
+  dialog.className = "studio-fp-dialog";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "studio-fp-title");
+
+  const head = document.createElement("header");
+  head.className = "studio-fp-head";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "studio-fp-title-wrap";
+  const titleEl = document.createElement("h3");
+  titleEl.id = "studio-fp-title";
+  titleEl.className = "studio-fp-title";
+  const metaEl = document.createElement("span");
+  metaEl.className = "studio-fp-meta";
+  titleWrap.append(titleEl, metaEl);
+  const actions = document.createElement("div");
+  actions.className = "studio-fp-actions";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "studio-fp-close";
+  closeBtn.textContent = "×";
+  closeBtn.setAttribute("aria-label", "Close file preview");
+  head.append(titleWrap, actions, closeBtn);
+
+  const statusBar = document.createElement("p");
+  statusBar.className = "studio-fp-status";
+  statusBar.setAttribute("role", "status");
+  statusBar.hidden = true;
+
+  const body = document.createElement("div");
+  body.className = "studio-fp-body";
+  dialog.append(head, statusBar, body);
+  modal.append(dialog);
+  mainEl.append(modal);
+
+  function revokeBlob() {
+    if (activeBlobUrl && win?.URL?.revokeObjectURL) {
+      try { win.URL.revokeObjectURL(activeBlobUrl); } catch { /* ignore */ }
+    }
+    activeBlobUrl = null;
+  }
+
+  function close() {
+    reqSeq += 1;
+    revokeBlob();
+    modal.hidden = true;
+    statusBar.hidden = true;
+    statusBar.textContent = "";
+    actions.replaceChildren();
+    body.replaceChildren();
+  }
+
+  closeBtn.addEventListener("click", ev => { if (ev.isTrusted) close(); });
+  modal.addEventListener("click", ev => {
+    if (ev.isTrusted && ev.target === modal) close();
+  });
+  document.addEventListener("keydown", ev => {
+    if (!modal.hidden && ev.key === "Escape") {
+      ev.preventDefault();
+      close();
+    }
+  }, listenerOptions);
+  if (win?.addEventListener) {
+    win.addEventListener("pagehide", revokeBlob, { once: true });
+  }
+
+  function setStatus(msg) {
+    if (!msg) {
+      statusBar.hidden = true;
+      statusBar.textContent = "";
+    } else {
+      statusBar.textContent = msg;
+      statusBar.hidden = false;
+    }
+  }
+
+  function renderCodeLines(text, highlightLine = null) {
+    const ol = document.createElement("ol");
+    ol.className = "studio-fp-code";
+    const lines = String(text ?? "").replace(/\r\n?/gu, "\n").split("\n");
+    let targetEl = null;
+    for (let i = 0; i < lines.length; i++) {
+      const li = document.createElement("li");
+      li.className = "studio-fp-line";
+      const ln = document.createElement("span");
+      ln.className = "studio-fp-ln";
+      ln.textContent = String(i + 1);
+      const code = document.createElement("span");
+      code.className = "studio-fp-src";
+      code.textContent = lines[i] || " ";
+      li.append(ln, code);
+      if (highlightLine === i + 1) {
+        li.classList.add("is-highlight");
+        targetEl = li;
+      }
+      ol.append(li);
+    }
+    return { ol, targetEl };
+  }
+
+  function makeBtn(label, onClick, cls = "studio-fp-btn") {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls;
+    b.textContent = label;
+    b.addEventListener("click", ev => { if (ev.isTrusted) void onClick(b); });
+    return b;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    if (!win?.URL?.createObjectURL) return;
+    const href = win.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = filename || "file";
+    document.body?.appendChild?.(a);
+    a.click();
+    a.remove?.();
+    setTimeout(() => { try { win.URL.revokeObjectURL(href); } catch { /* ignore */ } }, 2000);
+  }
+
+  async function open(path, line = null) {
+    if (!alive() || typeof path !== "string" || !path) return;
+    const seq = ++reqSeq;
+    revokeBlob();
+    titleEl.textContent = line ? `${path}:${line}` : path;
+    metaEl.textContent = "Loading…";
+    setStatus("");
+    actions.replaceChildren();
+    body.replaceChildren(_liveEl(document, "p", "studio-fp-loading", "Loading workspace file…"));
+    modal.hidden = false;
+    closeBtn.focus?.();
+
+    let res;
+    try {
+      res = await runLive(
+        15,
+        JSON.stringify(line ? { action: "preview", path, line } : { action: "preview", path }),
+        { priority: true },
+      );
+    } catch {
+      res = null;
+    }
+    if (!alive() || seq !== reqSeq) return;
+    if (!res || res.ok !== true) {
+      metaEl.textContent = "Unavailable";
+      body.replaceChildren(_liveEl(
+        document,
+        "p",
+        "studio-fp-error",
+        res?.message || "Workspace file could not be previewed.",
+      ));
+      return;
+    }
+
+    const displayPath = res.line ? `${res.relPath}:${res.line}` : res.relPath;
+    titleEl.textContent = displayPath;
+    metaEl.textContent = `${res.mime || res.kind} · ${_formatBytesShort(res.size || 0)}`;
+
+    const actionBtns = [];
+    actionBtns.push(makeBtn("Copy path", async btn => {
+      try {
+        await win?.navigator?.clipboard?.writeText?.(res.relPath);
+        btn.textContent = "Copied";
+        setTimeout(() => { if (alive()) btn.textContent = "Copy path"; }, 1400);
+      } catch {
+        setStatus("Clipboard copy unavailable in this browser.");
+      }
+    }));
+
+    let fileBlob = null;
+    if (res.kind === "image" || res.kind === "pdf") {
+      fileBlob = _b64ToBlob(res.dataB64 || "", res.mime);
+      if (win?.URL?.createObjectURL) activeBlobUrl = win.URL.createObjectURL(fileBlob);
+    } else if (typeof res.text === "string") {
+      fileBlob = new Blob([res.text], { type: `${res.mime || "text/plain"};charset=utf-8` });
+    }
+
+    if (fileBlob) {
+      actionBtns.push(makeBtn("Download", () => triggerBlobDownload(fileBlob, res.name)));
+    }
+    if ((res.kind === "image" || res.kind === "pdf") && activeBlobUrl) {
+      const openTab = document.createElement("a");
+      openTab.className = "studio-fp-btn";
+      openTab.href = activeBlobUrl;
+      openTab.target = "_blank";
+      openTab.rel = "noopener noreferrer";
+      openTab.textContent = "Open in tab";
+      actionBtns.push(openTab);
+    }
+    if (res.hostOpenAllowed === true) {
+      actionBtns.push(makeBtn("Open on Host", async btn => {
+        btn.disabled = true;
+        setStatus("Opening verified copy on host…");
+        try {
+          const r = await runLive(
+            15,
+            JSON.stringify({ action: "open_host", path: res.relPath }),
+            { priority: true },
+          );
+          setStatus(r?.message || (r?.ok ? "Opened on host." : "Host open refused."));
+        } catch {
+          setStatus("Host open failed.");
+        } finally {
+          btn.disabled = false;
+        }
+      }, "studio-fp-btn is-accent"));
+    }
+
+    if (res.kind === "image" && activeBlobUrl) {
+      const stage = document.createElement("div");
+      stage.className = "studio-fp-image-stage";
+      const img = document.createElement("img");
+      img.className = "studio-fp-img";
+      img.alt = res.name || "Workspace image";
+      img.src = activeBlobUrl;
+      img.addEventListener("load", () => {
+        if (seq === reqSeq && img.naturalWidth > 0) {
+          metaEl.textContent = `${res.mime} · ${img.naturalWidth}×${img.naturalHeight} · ${_formatBytesShort(res.size || 0)}`;
+        }
+      });
+      stage.append(img);
+      body.replaceChildren(stage);
+    } else if (res.kind === "markdown") {
+      let mode = "rendered";
+      const drawMd = () => {
+        if (mode === "rendered") {
+          const wrap = document.createElement("div");
+          wrap.className = "studio-fp-md";
+          wrap.append(renderMarkdown(document, res.text || ""));
+          body.replaceChildren(wrap);
+        } else {
+          const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+          body.replaceChildren(ol);
+          targetEl?.scrollIntoView?.({ block: "center" });
+        }
+      };
+      const toggleBtn = makeBtn("Source", btn => {
+        mode = mode === "rendered" ? "source" : "rendered";
+        btn.textContent = mode === "rendered" ? "Source" : "Rendered";
+        drawMd();
+      });
+      actionBtns.unshift(toggleBtn);
+      drawMd();
+    } else if (res.kind === "html") {
+      let mode = "source";
+      const drawHtml = () => {
+        if (mode === "preview" && typeof res.sanitizedHtml === "string") {
+          const frame = document.createElement("iframe");
+          frame.className = "studio-fp-iframe";
+          frame.setAttribute("sandbox", "");
+          frame.title = `Sanitized preview of ${res.name}`;
+          frame.srcdoc = res.sanitizedHtml;
+          body.replaceChildren(frame);
+        } else {
+          const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+          body.replaceChildren(ol);
+          targetEl?.scrollIntoView?.({ block: "center" });
+        }
+      };
+      if (typeof res.sanitizedHtml === "string") {
+        actionBtns.unshift(makeBtn("Sanitized preview", btn => {
+          mode = mode === "source" ? "preview" : "source";
+          btn.textContent = mode === "source" ? "Sanitized preview" : "Source";
+          drawHtml();
+        }));
+      }
+      drawHtml();
+    } else if (res.kind === "pdf") {
+      const card = document.createElement("div");
+      card.className = "studio-fp-pdf-card";
+      card.append(
+        _liveEl(document, "p", "", `${res.name} (${_formatBytesShort(res.size || 0)})`),
+        _liveEl(document, "p", "studio-fp-pdf-note", "PDFs open in your browser's native viewer tab or can be downloaded directly."),
+      );
+      body.replaceChildren(card);
+    } else {
+      const { ol, targetEl } = renderCodeLines(res.text || "", res.line || null);
+      body.replaceChildren(ol);
+      targetEl?.scrollIntoView?.({ block: "center" });
+    }
+
+    actions.replaceChildren(...actionBtns);
+  }
+
+  // Delegated click listener on #studio-chat: zero auto-fetch on render; strictly on trusted user click!
+  const chatEl = document.getElementById("studio-chat") || mainEl;
+  chatEl.addEventListener("click", ev => {
+    if (!ev.isTrusted || !alive()) return;
+    const btn = ev.target?.closest?.("button.studio-file-link[data-file-path]");
+    if (!btn) return;
+    const fpath = btn.getAttribute?.("data-file-path") || btn.dataset?.filePath;
+    const rawLine = btn.getAttribute?.("data-file-line") || btn.dataset?.fileLine;
+    const fline = rawLine ? Number(rawLine) : null;
+    if (fpath) {
+      ev.preventDefault();
+      void open(fpath, Number.isSafeInteger(fline) && fline > 0 ? fline : null);
+    }
+  }, listenerOptions);
+
+  return Object.freeze({ open, close, modal });
 }

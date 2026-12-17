@@ -56,7 +56,7 @@ export function install(context, unavailable) {
       const decorator = createInlineTimestamps({
         column,
         makeLabel: (id, content, fg) => new TextRenderable(renderer, {
-          id, content, fg, flexShrink: 0, paddingLeft: 3, wrapMode: "word", selectable: false,
+          id, content, fg, flexShrink: 0, alignSelf: "flex-end", paddingRight: 2, wrapMode: "word", selectable: false,
         }),
       })
       let stopped = false

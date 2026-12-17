@@ -196,9 +196,14 @@ def load(
         result_attribute = b' data-archive-result="' + result + b'"'
     if terminal:
         connections.append(ws_scheme + b"://" + manager.split(b"://", 1)[1])
-    manager_csp = _CSP.replace(
-        b"script-src 'self';", b"script-src 'self'; style-src 'self';"
-    ).replace(b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";")
+    live_img_csp = (
+        b"script-src 'self'; style-src 'self'; img-src 'self' blob:;"
+        if (auto_panels and not read_only_chat and not send_only_chat)
+        else b"script-src 'self'; style-src 'self';"
+    )
+    manager_csp = _CSP.replace(b"script-src 'self';", live_img_csp).replace(
+        b"connect-src 'self';", b"connect-src " + b" ".join(connections) + b";"
+    )
     mount = b"/"
     if selected is not None:
         if type(selected) is not SelectedSession or not valid_session(selected.session):

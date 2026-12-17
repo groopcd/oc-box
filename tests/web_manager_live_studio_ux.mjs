@@ -600,7 +600,9 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     ],
   });
   const times = transcriptMount.findAll(n => n.localName === "time" && n.classList.contains("studio-msg-time"));
-  assert.equal(times.length, 1); // Only OpenCode (assistant) messages carry inline timestamps
+  assert.equal(times.length, 2); // Both You and OpenCode messages carry right-aligned UTC pill timestamps
+  assert.equal(times[0].textContent, "2023-11-14 22:13:21 +00:00");
+  assert.equal(times[1].textContent, "2023-11-14 22:13:25 +00:00");
 
   const savedCalls = [];
   const ac = new AbortController();

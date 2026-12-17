@@ -201,6 +201,7 @@ STUDIO_RUNTIME_FILES = (
     "web_sessions.css",
     "web_studio_attach.py",
     "web_studio_commands.py",
+    "web_studio_file_preview.py",
     "web_ssh.py",
     "web_manager_access.py",
     "web_manager_join.py",

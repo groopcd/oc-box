@@ -1100,6 +1100,7 @@ class _Possession:
             live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
             live_send_attach = kind == 11 and live_panels
             live_command_op = kind in (13, 14) and live_panels
+            live_preview_op = kind == 15 and live_panels
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
                 if (live_send_attach or live_command_op)
@@ -1109,7 +1110,7 @@ class _Possession:
                 return
             if (
                 (kind in (1, 3, 5, 6, 8, 10, 12) and len(body_view) != 0)
-                or (kind in (2, 4, 7, 9, 11, 13, 14) and len(body_view) == 0)
+                or (kind in (2, 4, 7, 9, 11, 13, 14, 15) and len(body_view) == 0)
                 or (
                     kind not in (1, 2, 3)
                     and not live_switch
@@ -1118,6 +1119,7 @@ class _Possession:
                     and not live_write_op
                     and not live_send_attach
                     and not live_command_op
+                    and not live_preview_op
                 )
             ):
                 return
@@ -1139,7 +1141,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11, 13, 14):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -1192,6 +1194,7 @@ class _Possession:
                 or live_write_op
                 or live_send_attach
                 or live_command_op
+                or live_preview_op
             )
             attempt = self._chat_active = _ChatAttempt(
                 grant,
@@ -1208,6 +1211,7 @@ class _Possession:
                             or live_write_op
                             or live_send_attach
                             or live_command_op
+                            or live_preview_op
                         )
                     )
                     else None
@@ -1287,7 +1291,14 @@ class _Possession:
                 "utf-8"
             )
             with self._lock:
-                if exact() and exchange._write_chat(request, reply, deadline):
+                wrote = (
+                    exchange._write_chat(
+                        request, reply, deadline, ingress._CHAT_PREVIEW_REPLY_MAX
+                    )
+                    if kind == 15
+                    else exchange._write_chat(request, reply, deadline)
+                )
+                if exact() and wrote:
                     accounted = True
         finally:
             with self._lock:

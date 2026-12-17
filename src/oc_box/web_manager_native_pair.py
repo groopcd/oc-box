@@ -2145,6 +2145,12 @@ class OriginalPairTransport:
                                     broker.set_session(next_sid)
                                 else:
                                     broker._session_id = next_sid
+                elif action_kind == 15 and live_panels_allowed:
+                    import json as _json
+
+                    payload = _json.loads(action_text)
+                    checked()
+                    result = self._owner.live_file_preview(payload)
                 else:
                     result = None
                 checked()
@@ -2159,7 +2165,7 @@ class OriginalPairTransport:
                     }
                     if action_kind in (13, 14) and send_dispatched
                     else {"ok": False, "message": "Live workspace action failed."}
-                    if action_kind in (7, 9, 13, 14)
+                    if action_kind in (7, 9, 13, 14, 15)
                     else None
                 )
             finally:

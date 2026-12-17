@@ -379,8 +379,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
             !response.body) throw new TypeError();
         const sizeText = response.headers.get("content-length");
         const size = Number(sizeText);
+        const maxReply = kind === 15 ? 6 * 1024 * 1024 : (kind === 1 || kind >= 4) ? 512 * 1024 : 64;
         if (String(size) !== sizeText || !Number.isSafeInteger(size) || size <= 0 ||
-            size > ((kind === 1 || kind >= 4) ? 512 * 1024 : 64)) throw new TypeError();
+            size > maxReply) throw new TypeError();
         buffer = new Uint8Array(size);
         const reader = response.body.getReader();
         let n = 0, ended = false;

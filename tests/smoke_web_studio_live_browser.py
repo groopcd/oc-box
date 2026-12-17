@@ -144,6 +144,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
     state = root / "state"
     for d in (home / ".config/opencode", proj, state):
         d.mkdir(parents=True, mode=0o700)
+    (proj / "src/oc_box").mkdir(parents=True, exist_ok=True)
+    (proj / "src/oc_box/web_manager_studio.css").write_text("/* preview line 1 */\\n.ok {{ color: cyan; }}\\n")
     (home / ".config/opencode/opencode.json").write_text(json.dumps({{
         "provider": {{
             "mockprov": {{
@@ -830,22 +832,47 @@ def run_browser_smoke(
                 ts_check = page.evaluate(
                     """() => {
                       const tr = document.getElementById("workspace-studio-transcript");
-                      const asst = [...tr.querySelectorAll("article.message:not(.you) time.studio-msg-time")];
+                      const all = [...tr.querySelectorAll("article.message time.studio-msg-time")];
                       const user = [...tr.querySelectorAll("article.message.you time.studio-msg-time")];
+                      const asst = [...tr.querySelectorAll("article.message:not(.you) time.studio-msg-time")];
+                      const utcRe = /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} \\+00:00$/;
+                      const ta = document.querySelector("#workspace-studio-composer textarea");
+                      ta?.focus();
                       return {
                         attr: tr.dataset.inlineTimestamps,
                         asst: asst.length,
-                        visible: asst.every(el => getComputedStyle(el).display !== "none"),
                         user: user.length,
+                        visible: all.every(el => getComputedStyle(el).display !== "none"),
+                        allUtc: all.every(el => utcRe.test((el.textContent || "").trim())),
+                        taOutline: ta ? getComputedStyle(ta).outlineStyle : "",
                       };
                     }"""
                 )
                 assert (
                     ts_check["attr"] == "true"
                     and ts_check["asst"] >= 1
+                    and ts_check["user"] >= 1
                     and ts_check["visible"]
-                    and ts_check["user"] == 0
+                    and ts_check["allUtc"]
+                    and ts_check["taOutline"] == "none"
                 ), ts_check
+
+                # Clickable workspace file link opens pure-DOM preview modal & closes cleanly
+                page.locator(
+                    "#workspace-studio-transcript button.studio-file-link[data-file-path='src/oc_box/web_manager_studio.css']"
+                ).first.click()
+                page.wait_for_function(
+                    """() => {
+                      const m = document.getElementById("studio-file-preview-modal");
+                      return m && !m.hidden && (m.textContent || "").includes("preview line 1");
+                    }""",
+                    timeout=15_000,
+                )
+                page.locator("#studio-file-preview-modal .studio-fp-close").click()
+                page.wait_for_function(
+                    """() => document.getElementById("studio-file-preview-modal")?.hidden === true""",
+                    timeout=5_000,
+                )
 
                 h0 = page.evaluate(
                     """() => Math.round(document.querySelector("#workspace-studio-composer .compose").getBoundingClientRect().height)"""

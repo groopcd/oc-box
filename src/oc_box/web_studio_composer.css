@@ -16,8 +16,12 @@
   background: var(--workspace-panel, #0e1824);
   border-radius: 9px;
   padding: 8px 10px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
-#workspace-studio-composer .compose:focus-within { border-color: var(--workspace-accent, #78e0e6); }
+#workspace-studio-composer .compose:focus-within {
+  border-color: var(--workspace-accent, #78e0e6);
+  box-shadow: 0 0 0 1px rgba(120, 224, 230, 0.42), 0 0 0 3px rgba(120, 224, 230, 0.12);
+}
 #workspace-studio-composer textarea {
   width: 100%;
   min-height: 54px;
@@ -28,6 +32,10 @@
   resize: vertical;
   color: inherit;
   font: inherit;
+}
+#workspace-studio-composer textarea:focus,
+#workspace-studio-composer textarea:focus-visible {
+  outline: none;
 }
 #workspace-studio-composer textarea::placeholder { color: var(--workspace-muted, #a1b3c7); }
 #workspace-studio-composer .compose-foot {
@@ -49,7 +57,7 @@
 }
 #workspace-studio-composer .send:not(:disabled):hover { background: #b3f4f0; }
 #workspace-studio-composer .send:disabled { cursor: default; opacity: .65; }
-#workspace-studio-composer :is(textarea, .send):focus-visible {
+#workspace-studio-composer .send:focus-visible {
   outline: 2px solid var(--workspace-accent, #78e0e6);
   outline-offset: 3px;
 }

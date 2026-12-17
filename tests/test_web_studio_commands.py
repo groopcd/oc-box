@@ -598,5 +598,117 @@ class LiveSlashCommandsAndTabsTests(unittest.TestCase):
         self.assertEqual(bad_skill["status"], "refused")
 
 
+class WebStudioFilePreviewTests(unittest.TestCase):
+    def test_confined_preview_formats_secret_refusal_and_optional_host_open(self):
+        import base64
+        import struct
+        import zlib
+        from oc_box import file_preview_host, web_studio_file_preview as wfp
+
+        def _tiny_png():
+            def chunk(tag, data):
+                return (
+                    struct.pack(">I", len(data))
+                    + tag
+                    + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                )
+
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(b"\x00\x00\xff\x00"))
+                + chunk(b"IEND", b"")
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            proj = root / "proj"
+            outside = root / "outside.txt"
+            outside.write_text("outside secret\n", encoding="utf-8")
+            (proj / "src").mkdir(parents=True)
+            (proj / "shot.png").write_bytes(_tiny_png())
+            (proj / "README.md").write_text("# Hello\n\nBody\n", encoding="utf-8")
+            (proj / "src/app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+            (proj / "icon.svg").write_text(
+                "<svg><script>alert(1)</script></svg>", encoding="utf-8"
+            )
+            (proj / "page.html").write_text(
+                "<h1>Hi</h1><script>alert(1)</script>", encoding="utf-8"
+            )
+            (proj / "doc.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            (proj / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+            (proj / ".env.local").write_text("API_KEY=secret\n", encoding="utf-8")
+            (proj / "vault.json").write_text("{}", encoding="utf-8")
+            (proj / "priv.pem").write_text("PRIVATE", encoding="utf-8")
+            os.symlink(str(outside), str(proj / "escape.txt"))
+
+            fake = _make_fake_owner(lambda *_a: {})
+            fake.data = {"project": str(proj), "container_project": str(proj)}
+
+            with patch.object(wfp, "_host_open_enabled", return_value=False):
+                # 1. Valid formats inside workspace (relative and absolute)
+                png = wfp.live_file_preview(fake, {"path": f"{proj}/shot.png"})
+                self.assertTrue(png["ok"], png)
+                self.assertEqual(png["kind"], "image")
+                self.assertEqual(png["mime"], "image/png")
+                self.assertTrue(base64.b64decode(png["dataB64"]).startswith(b"\x89PNG"))
+                self.assertFalse(png["hostOpenAllowed"])
+
+                md = wfp.live_file_preview(fake, {"path": "README.md"})
+                self.assertTrue(md["ok"] and md["kind"] == "markdown")
+
+                code = wfp.live_file_preview(fake, {"path": "src/app.py", "line": 2})
+                self.assertTrue(
+                    code["ok"] and code["kind"] == "text" and code["line"] == 2
+                )
+
+                svg = wfp.live_file_preview(fake, {"path": "icon.svg"})
+                self.assertTrue(
+                    svg["ok"] and svg["kind"] == "text"
+                )  # NEVER active image
+
+                html = wfp.live_file_preview(fake, {"path": "page.html"})
+                self.assertTrue(html["ok"] and html["kind"] == "html")
+                self.assertNotIn("<script>", html["sanitizedHtml"])
+
+                pdf = wfp.live_file_preview(fake, {"path": "doc.pdf"})
+                self.assertTrue(pdf["ok"] and pdf["kind"] == "pdf")
+
+                # 2. Security boundaries fail closed
+                for bad_path in (
+                    "../outside.txt",
+                    str(outside),
+                    "/etc/passwd",
+                    "escape.txt",
+                    ".env",
+                    ".env.local",
+                    "vault.json",
+                    "priv.pem",
+                ):
+                    res = wfp.live_file_preview(fake, {"path": bad_path})
+                    self.assertFalse(res["ok"], (bad_path, res))
+
+                # 3. open_host refused when disabled
+                refused_open = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "shot.png"}
+                )
+                self.assertFalse(refused_open["ok"])
+
+            # 4. open_host delegates to file_preview_host.open_artifact when enabled
+            with (
+                patch.object(wfp, "_host_open_enabled", return_value=True),
+                patch.object(file_preview_host, "open_artifact") as mock_open,
+            ):
+                png2 = wfp.live_file_preview(fake, {"path": "shot.png"})
+                self.assertTrue(png2["hostOpenAllowed"])
+                opened = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "shot.png"}
+                )
+                self.assertTrue(opened["ok"], opened)
+                mock_open.assert_called_once()
+                self.assertEqual(mock_open.call_args.args[0], "png")
+
+
 if __name__ == "__main__":
     unittest.main()

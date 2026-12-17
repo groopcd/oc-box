@@ -63,6 +63,7 @@ if __package__:
         web_manager_workspace_proposals as workspace_proposals,
         web_named_protocol,
         web_studio_commands,
+        web_studio_file_preview,
         web_studio_compat as compat,
         web_studio_guest_owner as guest,
         workspace_control,
@@ -102,6 +103,7 @@ else:
     import web_manager_workspace_proposals as workspace_proposals
     import web_named_protocol
     import web_studio_commands
+    import web_studio_file_preview
     import web_studio_compat as compat
     import web_studio_guest_owner as guest
     import workspace_control
@@ -1668,6 +1670,10 @@ class AttachedStudioOwner:
         return web_studio_commands.live_session_tab_action(
             self, active_session, payload
         )
+
+    def live_file_preview(self, payload):
+        """Handle Studio confined workspace file preview or optional host open."""
+        return web_studio_file_preview.live_file_preview(self, payload)
 
     def live_send_with_files(self, session_id, payload):
         """Queue a live Studio prompt with validated image/PDF/text attachments."""

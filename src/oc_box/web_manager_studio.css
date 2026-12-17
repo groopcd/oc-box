@@ -472,7 +472,12 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
   resize: none;
 }
 
-/* Inline timestamps when OpenCode talks (toggleable in Settings) */
+main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea:focus,
+main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea:focus-visible {
+  outline: none;
+}
+
+/* Right-aligned UTC inline timestamps on every chat message (toggleable in Settings) */
 #studio-chat .message .by {
   display: flex;
   align-items: center;
@@ -481,10 +486,20 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
 
 #studio-chat .studio-msg-time {
   margin-left: auto;
-  font: 500 11px/1.2 var(--workspace-mono);
-  color: var(--workspace-muted);
-  opacity: 0.85;
+  font: 500 11.5px/1.25 var(--workspace-mono);
+  color: #a6c3da;
+  background: rgba(20, 38, 54, 0.9);
+  border: 1px solid rgba(74, 118, 146, 0.55);
+  border-radius: 5px;
+  padding: 2px 8px;
+  letter-spacing: 0.01em;
   white-space: nowrap;
+}
+
+:root[data-studio-theme="contrast"] #studio-chat .studio-msg-time {
+  color: #e6f2fc;
+  background: #0d1620;
+  border-color: rgba(120, 224, 230, 0.72);
 }
 
 #workspace-studio-transcript[data-inline-timestamps="false"] .studio-msg-time {
@@ -3299,4 +3314,236 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   #studio-chat #workspace-studio-composer {
     padding-inline: 12px;
   }
+}
+
+/* Clickable workspace file links & in-Studio pure-DOM preview modal */
+#studio-chat .studio-file-link {
+  display: inline;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid rgba(120, 224, 230, 0.42);
+  background: rgba(18, 42, 58, 0.9);
+  color: var(--workspace-accent);
+  font: 500 0.9em/1.35 var(--workspace-mono);
+  text-decoration: underline;
+  text-decoration-color: rgba(120, 224, 230, 0.42);
+  text-underline-offset: 2px;
+  cursor: pointer;
+  vertical-align: baseline;
+  word-break: break-all;
+}
+
+#studio-chat .studio-file-link:hover {
+  background: rgba(120, 224, 230, 0.16);
+  border-color: var(--workspace-accent);
+}
+
+.studio-fp-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: rgba(4, 10, 17, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.studio-fp-backdrop[hidden] {
+  display: none;
+}
+
+.studio-fp-dialog {
+  width: min(1040px, 94vw);
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--workspace-panel);
+  border: 1px solid rgba(120, 224, 230, 0.45);
+  border-radius: 12px;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.studio-fp-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--workspace-line);
+  background: rgba(9, 19, 30, 0.92);
+  flex: none;
+}
+
+.studio-fp-title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.studio-fp-title {
+  margin: 0;
+  font: 600 13.5px/1.3 var(--workspace-mono);
+  color: var(--workspace-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-fp-meta {
+  font: 500 11px/1.2 var(--workspace-mono);
+  color: var(--workspace-muted);
+}
+
+.studio-fp-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio-fp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--workspace-line);
+  background: var(--workspace-panel);
+  color: var(--workspace-text);
+  font: 600 12px/1.3 var(--workspace-sans);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.studio-fp-btn:hover:not(:disabled) {
+  border-color: var(--workspace-accent);
+  color: var(--workspace-accent);
+}
+
+.studio-fp-btn.is-accent {
+  background: rgba(120, 224, 230, 0.14);
+  border-color: rgba(120, 224, 230, 0.55);
+  color: var(--workspace-accent);
+}
+
+.studio-fp-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 17px;
+  line-height: 1;
+  flex: none;
+}
+
+.studio-fp-status {
+  margin: 0;
+  padding: 7px 14px;
+  font: 500 12px/1.35 var(--workspace-sans);
+  color: var(--workspace-accent);
+  border-bottom: 1px solid var(--workspace-line);
+  background: rgba(120, 224, 230, 0.07);
+}
+
+.studio-fp-body {
+  flex: 1 1 auto;
+  min-height: 180px;
+  overflow: auto;
+  padding: 14px 16px;
+}
+
+.studio-fp-loading,
+.studio-fp-error {
+  margin: 18px 4px;
+  font-size: 13.5px;
+  color: var(--workspace-muted);
+}
+
+.studio-fp-error {
+  color: #f3a6a6;
+}
+
+.studio-fp-image-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 240px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #071019;
+  border: 1px solid var(--workspace-line);
+}
+
+.studio-fp-img {
+  max-width: 100%;
+  max-height: 70dvh;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.studio-fp-md {
+  max-width: 82ch;
+}
+
+.studio-fp-code {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font: 400 12.5px/1.5 var(--workspace-mono);
+  background: #08121c;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+
+.studio-fp-line {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  padding: 0 10px 0 0;
+}
+
+.studio-fp-line.is-highlight {
+  background: rgba(120, 224, 230, 0.16);
+}
+
+.studio-fp-ln {
+  user-select: none;
+  text-align: right;
+  padding: 0 10px 0 6px;
+  color: var(--workspace-muted);
+  opacity: 0.72;
+  border-right: 1px solid rgba(54, 87, 106, 0.35);
+}
+
+.studio-fp-src {
+  padding-left: 10px;
+  white-space: pre;
+  color: var(--workspace-text);
+}
+
+.studio-fp-iframe {
+  width: 100%;
+  height: 68dvh;
+  border: 1px solid var(--workspace-line);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.studio-fp-pdf-card {
+  padding: 20px;
+  border-radius: 8px;
+  border: 1px solid var(--workspace-line);
+  background: #08121c;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio-fp-pdf-note {
+  font-size: 12.5px;
+  color: var(--workspace-muted);
 }
