@@ -463,6 +463,12 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer .compose {
   height: var(--studio-composer-h, auto);
   min-height: 96px;
   max-height: 65dvh;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+#studio-chat #workspace-studio-composer .compose:focus-within {
+  border-color: var(--workspace-accent, #78e0e6);
+  box-shadow: 0 0 0 1px rgba(120, 224, 230, 0.42), 0 0 0 3px rgba(120, 224, 230, 0.12);
 }
 
 main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
@@ -472,8 +478,8 @@ main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea {
   resize: none;
 }
 
-main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea:focus,
-main[data-studio-rail="true"] #studio-chat #workspace-studio-composer textarea:focus-visible {
+#studio-chat #workspace-studio-composer textarea:focus,
+#studio-chat #workspace-studio-composer textarea:focus-visible {
   outline: none;
 }
 
