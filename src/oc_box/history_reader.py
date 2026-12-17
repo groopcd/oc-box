@@ -1854,11 +1854,12 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
         raise Refusal("blob-state") from None
 
 
-def _check_24_host_service(deadline):
-    """Best-effort refusal, not a DB lock. Never read the registration body."""
-    root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+def host_service_registration_present(deadline, *, root=None):
+    """Check registration names; raise if the directory cannot be verified."""
+    if root is None:
+        state = os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")
+        root = Path(state) / "opencode"
     category = "host-service-state"
-    root /= "opencode"
     with _native_directory(root, deadline, category) as fd:
         identity = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
@@ -1868,16 +1869,23 @@ def _check_24_host_service(deadline):
                 for count, entry in enumerate(entries, 1):
                     if time.monotonic() >= deadline:
                         raise Refusal("deadline")
-                    if count > MAX_SERVICE_ENTRIES or re.fullmatch(
-                        r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name
-                    ):
+                    if count > MAX_SERVICE_ENTRIES:
                         raise Refusal(category)
+                    if re.fullmatch(r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name):
+                        return True
     with _native_directory(root, deadline, category) as fd:
         current = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
         )
         if current != identity:
             raise Refusal(category)
+    return False
+
+
+def _check_24_host_service(deadline):
+    """Best-effort refusal, not a DB lock. Never read the registration body."""
+    if host_service_registration_present(deadline):
+        raise Refusal("host-service-state")
 
 
 def _require_completed_legacy_auth_import(connection):

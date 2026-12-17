@@ -4948,6 +4948,11 @@ background history synchronization during the active session and saves
 ‘ui-preferences.json’ for future owning V2 launches.  Background syncing
 is **on by default** when no choice is saved.
 
+Host-linked V2 launches warn when they find a host OpenCode service
+registration.  Background writes can be deferred and automatic history
+recovery can be unavailable while this condition holds.  The warning
+does not prevent launch or change the host service.
+
 Mutually exclusive with ‘--no-live-history-sync’.  Attached TUI and web
 clients reject both flags; a running owner is never live-toggled.  V1
 workspaces ignore any saved preference and refuse explicit
@@ -6771,19 +6776,19 @@ Node: Synopsis930
 Node: Description6761
 Node: Commands12741
 Node: Options200183
-Node: Lifecycle and persistence296844
-Node: Distribution images299263
-Node: Sessions and recovery304919
-Node: Devices and host permissions311605
-Node: Resource reports313962
-Node: Configuration and environment316302
-Node: Files327683
-Node: Exit status338593
-Node: Examples340001
-Node: Troubleshooting342169
-Node: Installation and manuals354836
-Node: Authors and license365420
-Node: See also366027
+Node: Lifecycle and persistence297105
+Node: Distribution images299524
+Node: Sessions and recovery305180
+Node: Devices and host permissions311866
+Node: Resource reports314223
+Node: Configuration and environment316563
+Node: Files327944
+Node: Exit status338854
+Node: Examples340262
+Node: Troubleshooting342430
+Node: Installation and manuals355097
+Node: Authors and license365681
+Node: See also366288
 
 End Tag Table
 

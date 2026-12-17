@@ -1634,6 +1634,8 @@ oc\-box web \-\-project ~/devel/demo \-\-no\-vault \-\-no\-open
 .PP
 V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables paced background history synchronization during the active session and saves \fBlive_history_sync: true\fR in the workspace's host\-only \fBui\-preferences.json\fR for future owning V2 launches. Background syncing is **on by default** when no choice is saved.
 .PP
+Host\-linked V2 launches warn when they find a host OpenCode service registration. Background writes can be deferred and automatic history recovery can be unavailable while this condition holds. The warning does not prevent launch or change the host service.
+.PP
 Mutually exclusive with \fB\-\-no\-live\-history\-sync\fR\&. Attached TUI and web clients reject both flags; a running owner is never live\-toggled. V1 workspaces ignore any saved preference and refuse explicit \fB\-\-live\-history\-sync\fR or \fB\-\-no\-live\-history\-sync\fR flags. Non\-owning and informational commands (\fBstop\fR, \fBsync\fR, \fBterminal\fR, \fBtui\fR, \fBstatus\fR, \fBlist\fR, etc.) reject both flags. Like other host\-only \fBui\-preferences.json\fR settings, this preference never modifies \fBworkspace.json\fR and is not transported as archive authority on backup/restore.
 .PP
 .nf

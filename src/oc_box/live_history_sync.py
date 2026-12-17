@@ -37,6 +37,7 @@ if __package__:
     from . import (
         history_activity_wait,
         history_reader,
+        history_sync_cache,
         host_archive_service,
         opencode_compat,
         opencode_v2_io,
@@ -47,6 +48,7 @@ if __package__:
 else:
     import history_activity_wait
     import history_reader
+    import history_sync_cache
     import host_archive_service
     import opencode_compat
     import opencode_v2_io
@@ -1460,31 +1462,8 @@ def try_host_archive_lock(state_root):
 
 
 def _check_service_dir(root, deadline):
-    """Exact parity with ``history_reader._check_24_host_service`` for an explicit root."""
-    category = "host-service-state"
-    with history_reader._native_directory(root, deadline, category) as fd:
-        identity = (
-            None
-            if fd is None
-            else history_reader._native_directory_identity(os.fstat(fd), category)
-        )
-        if fd is not None:
-            with os.scandir(fd) as entries:
-                for count, entry in enumerate(entries, 1):
-                    if time.monotonic() >= deadline:
-                        raise history_reader.Refusal("deadline")
-                    if count > history_reader.MAX_SERVICE_ENTRIES or re.fullmatch(
-                        r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name
-                    ):
-                        raise history_reader.Refusal(category)
-    with history_reader._native_directory(root, deadline, category) as fd:
-        current = (
-            None
-            if fd is None
-            else history_reader._native_directory_identity(os.fstat(fd), category)
-        )
-        if current != identity:
-            raise history_reader.Refusal(category)
+    if history_reader.host_service_registration_present(deadline, root=root):
+        raise history_reader.Refusal("host-service-state")
 
 
 def _check_host_service(host_env, deadline):
@@ -1696,14 +1675,7 @@ class LiveBackgroundSync:
         """
         if not isinstance(latest_state, dict):
             return False
-        latest_state.setdefault("host_sessions", {})[sid] = archive_id
-        if isinstance(latest_state.get("synced"), dict):
-            latest_state["synced"].pop(sid, None)
-        if isinstance(latest_state.get("export_digests"), dict):
-            latest_state["export_digests"].pop(sid, None)
-        if isinstance(latest_state.get("db_hashes"), dict):
-            latest_state["db_hashes"].pop(sid, None)
-        latest_state.pop("db_snapshot_stamp", None)
+        history_sync_cache.mark_archive_unverified(latest_state, sid, archive_id)
         try:
             self._box.atomic_json(self._box.session_file(self._path), latest_state)
         except OSError:
@@ -2133,17 +2105,7 @@ class LiveBackgroundSync:
             if not self._box.valid_session_id(sid) or sid in excluded:
                 continue
             entry = db_hashes.get(sid)
-            if not isinstance(entry, dict):
-                continue
-            entry_keys = set(entry)
-            if entry_keys == {"sha256", "ctx", "size"}:
-                pass
-            elif (
-                entry_keys == {"sha256", "ctx", "size", "interrupted"}
-                and entry.get("interrupted") is True
-            ):
-                pass
-            else:
+            if not history_sync_cache._valid_db_hash_entry(entry):
                 continue
             time_obj = item.get("time")
             updated = time_obj.get("updated") if isinstance(time_obj, dict) else None
@@ -2155,12 +2117,6 @@ class LiveBackgroundSync:
                 not isinstance(checkpoint, str)
                 or _SHA256_HEX_RE.fullmatch(checkpoint) is None
                 or not self._box.valid_session_id(host_id)
-                or not isinstance(entry.get("sha256"), str)
-                or _SHA256_HEX_RE.fullmatch(entry["sha256"]) is None
-                or not isinstance(entry.get("ctx"), str)
-                or _SHA256_HEX_RE.fullmatch(entry["ctx"]) is None
-                or type(entry.get("size")) is not int
-                or entry["size"] <= 0
             ):
                 continue
             try:
@@ -2179,20 +2135,17 @@ class LiveBackgroundSync:
         if not candidates:
             return
 
-        import concurrent.futures
-
         def _abortable_match(*args):
             if self._stop_event.is_set() or not self._stop_unchanged():
                 return False
             return bool(matcher(*args))
 
-        max_workers = min(8, max(1, os.cpu_count() or 4), len(archive_jobs))
         verified_keys = {}
         raw_snapshot = None
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="oc-box-bg-seed"
-        ) as pool:
-            futures = {key: pool.submit(_abortable_match, *key) for key in archive_jobs}
+        started = time.monotonic()
+        with history_sync_cache.archive_checks(
+            archive_jobs, _abortable_match
+        ) as futures:
             try:
                 raw_snapshot = worker.db_session_hashes(timeout=30.0)
             except LiveWorkerError as exc:
@@ -2203,23 +2156,16 @@ class LiveBackgroundSync:
                 raw_snapshot = None
             except Exception:
                 raw_snapshot = None
-            finally:
-                stopping = self._stop_event.is_set() or not self._stop_unchanged()
-                usable = (
-                    not stopping
-                    and isinstance(raw_snapshot, dict)
-                    and raw_snapshot.get("ok") is True
-                    and raw_snapshot.get("available") is True
+            if (
+                not self._stop_event.is_set()
+                and self._stop_unchanged()
+                and isinstance(raw_snapshot, dict)
+                and raw_snapshot.get("ok") is True
+                and raw_snapshot.get("available") is True
+            ):
+                verified_keys, _ = history_sync_cache.archive_check_results(
+                    futures, started
                 )
-                if not usable:
-                    for fut in futures.values():
-                        fut.cancel()
-                else:
-                    for key, fut in futures.items():
-                        try:
-                            verified_keys[key] = bool(fut.result())
-                        except Exception:
-                            verified_keys[key] = False
 
         if self._stop_event.is_set() or not self._stop_unchanged():
             return

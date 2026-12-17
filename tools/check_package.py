@@ -61,6 +61,10 @@ _HISTORY_RUNTIME = (
     "live_history_sync.py",
     "live_history_worker.py",
     "history_activity_wait.py",
+    "history_sync_cache.py",
+    "history_sync_engine.py",
+    "history_sync_policy.py",
+    "history_sync_reporting.py",
     "history_write_intent.py",
 )
 

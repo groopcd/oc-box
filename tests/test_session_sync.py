@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 
 from oc_box import (
     history_overlap_writer,
+    history_sync_reporting,
     lifecycle_output,
     oc_box as box,
     opencode_v2_io as v2,
@@ -28,6 +29,28 @@ from oc_box import (
 
 
 class SessionSyncTests(unittest.TestCase):
+    def test_startup_warning_only_reports_a_host_registration_for_v2(self):
+        state = self.root / "host-warning-state"
+        state.mkdir(mode=0o700)
+        native = state / "opencode"
+        native.mkdir(mode=0o700)
+        with (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            patch.object(lifecycle_output, "record") as record,
+        ):
+            history_sync_reporting.warn_host_service("2.5.1")
+            self.assertEqual(stderr.getvalue(), "")
+            # A dangling registration proves the check does not need its body.
+            (native / "service-demo.json").symlink_to(native / "missing")
+            history_sync_reporting.warn_host_service("1.2.0")
+            self.assertEqual(stderr.getvalue(), "")
+            history_sync_reporting.warn_host_service("2.5.1")
+        self.assertIn("Background history sync may defer", stderr.getvalue())
+        record.assert_called_once_with(
+            "lifecycle.notice", level="warn", reason="host-service-state"
+        )
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="oc-box-session-sync-")
         self.addCleanup(temporary.cleanup)
@@ -646,6 +669,9 @@ class SessionSyncTests(unittest.TestCase):
                     ),
                     contextlib.redirect_stdout(stdout),
                     contextlib.redirect_stderr(stderr),
+                    patch.dict(
+                        os.environ, {"XDG_STATE_HOME": str(self.root / "host-state")}
+                    ),
                     patch.object(
                         lifecycle_output, "record", side_effect=record
                     ) as journal,
