@@ -288,6 +288,8 @@ def scheduler_layout(connection):
     columns = {
         row[1]: row for row in connection.execute(f'PRAGMA table_xinfo("{table}")')
     }
+    if table == "automation" and "timeout" in columns:
+        expected["timeout"] = "TEXT"
     require(
         set(columns) == set(expected)
         and all(

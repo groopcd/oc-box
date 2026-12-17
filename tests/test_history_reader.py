@@ -62,7 +62,9 @@ STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
 STABLE_2X_VERSIONS = ("2.6.0", "2.6.1", "2.10.0", "2.99.9999")
 FENCED_24_PLUS_FLAGS = (
     "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
+    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets,"
+    "-media_blob,-session_asset,-codemode_agents,-codemode_shell_timeout,"
+    "-subagent_join,-compaction_jobs,-idle_compaction"
 )
 WORKSPACE_SCHEMA = """CREATE TABLE workspace (
 id TEXT PRIMARY KEY, provider TEXT NOT NULL, binding TEXT,
@@ -2081,6 +2083,44 @@ class EnvironmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(reader.Refusal, "database-schema"):
                     reader._check_2x_capability_tables(con)
                 con.execute("DROP TABLE env_secret")
+                # Audited v2.6.x blob_ref_v2 and session_asset tables are admitted
+                # with exact schemas/PKs; wrong schemas or missing blob_v2 fail closed.
+                con.execute(
+                    "CREATE TABLE blob_ref_v2 ("
+                    "session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "blob_id TEXT NOT NULL, seq INTEGER NOT NULL, "
+                    "PRIMARY KEY (session_id, message_id, blob_id))"
+                )
+                con.execute(
+                    "CREATE TABLE session_asset ("
+                    "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "seq INTEGER NOT NULL, position INTEGER NOT NULL, call_id TEXT, "
+                    "source TEXT NOT NULL, type TEXT NOT NULL, mime TEXT NOT NULL, name TEXT, "
+                    "key TEXT NOT NULL, blob_id TEXT, path TEXT, environment_id TEXT, "
+                    "bytes INTEGER, width INTEGER, height INTEGER, duration_ms INTEGER, "
+                    "text TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+                )
+                found = reader._check_2x_capability_tables(con)
+                self.assertIn("blob_ref_v2", found)
+                self.assertIn("session_asset", found)
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                con.execute("DROP TABLE session_asset")
+                con.execute("CREATE TABLE session_asset (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE session_asset")
+                con.execute("DROP TABLE blob_ref_v2")
+                con.execute(
+                    "CREATE TABLE blob_ref_v2 ("
+                    "session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                    "blob_id TEXT NOT NULL, seq INTEGER NOT NULL, "
+                    "PRIMARY KEY (blob_id, session_id, message_id))"
+                )
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE blob_ref_v2")
                 # Unknown tables still fail closed with database-schema.
                 con.execute("CREATE TABLE future_legacy_extra (id TEXT PRIMARY KEY)")
                 with self.assertRaisesRegex(reader.Refusal, "database-schema"):
@@ -2089,6 +2129,149 @@ class EnvironmentTests(unittest.TestCase):
                     reader._history_source_2x_refusal(con, str(project_dir)),
                     "database-schema",
                 )
+
+    def test_26x_automation_timeout_and_job_recovery_extensions(self):
+        # 2.6.x automation.timeout nullable TEXT column is admitted; wrong type refuses.
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout TEXT, "
+                )
+            )
+            self.assertEqual(
+                reader._check_scheduler(con, reader.SNAPSHOT_2X), "automation"
+            )
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout INTEGER, "
+                )
+            )
+            with self.assertRaisesRegex(reader.Refusal, "schedule-schema"):
+                reader._check_scheduler(con, reader.SNAPSHOT_2X)
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "last_output TEXT, ", "last_output TEXT, timeout TEXT NOT NULL, "
+                )
+            )
+            with self.assertRaisesRegex(reader.Refusal, "schedule-schema"):
+                reader._check_scheduler(con, reader.SNAPSHOT_2X)
+
+        # 2.6.x shell.persistent (bool) and subagent.afterSeq (non-negative int) are
+        # admitted; invalid types and non-shell/subagent kinds (video/codemode) refuse.
+        def check_job(kind, ident, child, recovery):
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                con.execute(JOB_SCHEMA)
+                con.execute(KV_SCHEMA)
+                con.execute(
+                    "INSERT INTO job VALUES ("
+                    "'msg_1', ?, 'ses_parent', ?, ?, NULL, 'running', NULL, NULL, ?, 1, 1)",
+                    (ident, child, kind, json.dumps(recovery)),
+                )
+                reader._check_jobs(con, time.monotonic() + 5)
+
+        check_job(
+            "shell",
+            "sh_1",
+            None,
+            {
+                "kind": "shell",
+                "sessionID": "ses_parent",
+                "shellID": "sh_1",
+                "command": "echo hi",
+                "persistent": True,
+            },
+        )
+        check_job(
+            "subagent",
+            "ses_child",
+            "ses_child",
+            {
+                "kind": "subagent",
+                "parentSessionID": "ses_parent",
+                "childSessionID": "ses_child",
+                "agent": "explore",
+                "description": "scan",
+                "afterSeq": 4,
+                "outstanding": [
+                    {
+                        "kind": "shell",
+                        "sessionID": "ses_child",
+                        "shellID": "sh_2",
+                        "command": "pwd",
+                        "persistent": False,
+                    }
+                ],
+            },
+        )
+        for bad_kind, bad_ident, bad_child, bad_recovery, expected in (
+            (
+                "shell",
+                "sh_1",
+                None,
+                {
+                    "kind": "shell",
+                    "sessionID": "ses_parent",
+                    "shellID": "sh_1",
+                    "command": "echo hi",
+                    "persistent": 1,
+                },
+                "job-metadata",
+            ),
+            (
+                "subagent",
+                "ses_child",
+                "ses_child",
+                {
+                    "kind": "subagent",
+                    "parentSessionID": "ses_parent",
+                    "childSessionID": "ses_child",
+                    "agent": "explore",
+                    "description": "scan",
+                    "afterSeq": True,
+                },
+                "job-metadata",
+            ),
+            (
+                "subagent",
+                "ses_child",
+                "ses_child",
+                {
+                    "kind": "subagent",
+                    "parentSessionID": "ses_parent",
+                    "childSessionID": "ses_child",
+                    "agent": "explore",
+                    "description": "scan",
+                    "afterSeq": -1,
+                },
+                "job-metadata",
+            ),
+            (
+                "video",
+                "vid_1",
+                None,
+                {
+                    "kind": "video",
+                    "sessionID": "ses_parent",
+                    "path": "a.mp4",
+                    "videoID": "vid_1",
+                },
+                "job-kind",
+            ),
+            (
+                "codemode",
+                "cm_1",
+                None,
+                {"kind": "codemode", "sessionID": "ses_parent", "jobID": "cm_1"},
+                "job-kind",
+            ),
+        ):
+            with self.subTest(
+                bad_kind=bad_kind, expected=expected, bad_recovery=bad_recovery
+            ):
+                with self.assertRaisesRegex(reader.Refusal, expected):
+                    check_job(bad_kind, bad_ident, bad_child, bad_recovery)
 
     def test_2x_capability_tables_admit_inert_legacy_drizzle_migrations(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -321,7 +321,8 @@ class SessionCatalog:
                 not isinstance(job, dict)
                 or not _text(job.get("id"))
                 or not _session_id(job.get("sessionID"))
-                or job.get("kind") not in ("shell", "subagent", "image")
+                or job.get("kind")
+                not in ("shell", "subagent", "image", "video", "codemode")
                 or job.get("status")
                 not in ("running", "completed", "error", "cancelled")
                 for job in jobs

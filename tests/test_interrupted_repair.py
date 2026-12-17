@@ -317,6 +317,23 @@ class GuidedRepairTest(unittest.TestCase):
             self.assertTrue(repair._candidate(discovered_jobless[0]))
             self.assertTrue(repair._no_job(discovered_jobless[0]))
             self.assertTrue(repair._no_job(rows(selection)[0]))
+            root = "ses_" + "6" * 26
+            db.execute(
+                "INSERT INTO session_v2 (id, project_id, directory) VALUES (?, 'p', '/demo')",
+                (root,),
+            )
+            db.execute(
+                "UPDATE session_v2 SET parent_id = ? WHERE id = ?", (root, parent)
+            )
+            nested = rows(None)[0]
+            self.assertEqual(nested["root"], root)
+            self.assertTrue(repair._candidate(nested))
+            db.execute("UPDATE session_v2 SET time_archived = 1 WHERE id = ?", (root,))
+            self.assertFalse(rows(None))
+            self.assertFalse(repair._quiet_leaf(rows(selection)[0]))
+            db.execute(
+                "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (root,)
+            )
             db.execute(
                 "UPDATE session_message SET data = ? WHERE id = ?",
                 (json.dumps({"time": {"created": 1, "completed": 2}}), original),
@@ -1565,7 +1582,10 @@ class GuidedRepairTest(unittest.TestCase):
             db.set_authorizer(observer._authorizer(sqlite3))
             try:
                 discovered = observer._rows(db, Path("/demo"), None, caps)
-                self.assertEqual([r["session"] for r in discovered], [clean_jobless])
+                self.assertEqual(
+                    [r["session"] for r in discovered], [grandchild, clean_jobless]
+                )
+                self.assertEqual(discovered[0]["root"], parent)
                 # Targeted read on rec_child MUST see job_count == 1 (not jobless!) and _session_absent == False.
                 rec_row = observer._rows(
                     db,

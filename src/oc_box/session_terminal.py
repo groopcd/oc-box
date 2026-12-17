@@ -564,7 +564,7 @@ def run(
                             "Persistent session terminal became unavailable."
                         )
                     return code
-                if exit_deadline is not None:
+                if exit_deadline is not None and opcode != 1:
                     raise ValueError("Reviewed terminal exit unavailable.")
                 if opcode == 2:
                     if resident is not None and not attached:
@@ -579,6 +579,10 @@ def run(
                     if minted_project is not None
                     else None,
                 )
+                if attached and event == {"type": "keepalive"}:
+                    continue
+                if exit_deadline is not None:
+                    raise ValueError("Reviewed terminal exit unavailable.")
                 if resident is not None and (
                     type(event) is not dict
                     or (not attached and event.get("type") != "attached")

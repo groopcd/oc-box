@@ -652,13 +652,19 @@ def _authorizer(sqlite):
 
 
 def _relation_sql(capabilities):
-    workspace = (
+    parent_workspace = (
         " AND p.workspace_id IS s.workspace_id" if capabilities.workspace_id else ""
+    )
+    root_workspace = (
+        " AND g.workspace_id IS s.workspace_id" if capabilities.workspace_id else ""
     )
     return (
         "FROM main.session_v2 AS s\n"
         "JOIN main.session_v2 AS p ON p.id = s.parent_id AND p.directory = s.directory\n"
-        f"  AND p.project_id = s.project_id{workspace}"
+        f"  AND p.project_id = s.project_id{parent_workspace}\n"
+        "LEFT JOIN main.session_v2 AS g ON g.id = p.parent_id AND g.parent_id IS NULL\n"
+        "  AND g.id != s.id AND g.id != p.id AND g.directory = s.directory\n"
+        f"  AND g.project_id = s.project_id{root_workspace}"
     )
 
 
@@ -687,10 +693,11 @@ SELECT DISTINCT CASE WHEN length(s.id) = 30 THEN s.id END
 JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = (
   SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id
 )
-WHERE s.directory = ? AND s.id != p.id AND p.parent_id IS NULL
+ WHERE s.directory = ? AND s.id != p.id AND (p.parent_id IS NULL OR g.id IS NOT NULL)
   AND s.time_archived IS NULL AND p.time_archived IS NULL
   AND s.time_compacting IS NULL
-  AND s.revert IS NULL AND p.revert IS NULL
+   AND s.revert IS NULL AND p.revert IS NULL AND g.revert IS NULL
+   AND g.time_archived IS NULL
   AND typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64
   AND NOT EXISTS (SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id)
   AND m.type = 'assistant' AND json_type(m.data, '$.time.completed') IS NULL
@@ -717,7 +724,12 @@ def _session_sql(capabilities):
         busy = "s.time_busy IS NOT NULL"
     else:
         busy = "0"
-    time_columns = ["s.time_compacting", "s.time_archived", "p.time_archived"]
+    time_columns = [
+        "s.time_compacting",
+        "s.time_archived",
+        "p.time_archived",
+        "g.time_archived",
+    ]
     if capabilities.time_suspended:
         time_columns.append("s.time_suspended")
     if capabilities.time_busy:
@@ -734,12 +746,13 @@ def _session_sql(capabilities):
     )
     return f"""
 SELECT CASE WHEN length(p.id) = 30 THEN p.id END,
+       CASE WHEN length(g.id) = 30 THEN g.id END,
        CASE WHEN typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64 THEN s.agent END,
        {claim},
        {busy},
        s.time_compacting IS NOT NULL, s.time_archived IS NOT NULL,
-       s.revert IS NOT NULL, p.revert IS NOT NULL,
-       p.parent_id IS NOT NULL, p.time_archived IS NOT NULL,
+       s.revert IS NOT NULL, (p.revert IS NOT NULL OR g.revert IS NOT NULL),
+       p.parent_id IS NOT NULL, (p.time_archived IS NOT NULL OR g.time_archived IS NOT NULL),
        {_defined_times(time_columns)},
        (SELECT count(*) FROM (
           SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id LIMIT {_MAX_COUNTS + 1}
@@ -876,7 +889,7 @@ def _row(connection, directory, session, original, capabilities):
     if not sessions:
         return None
     _require(len(sessions) == 1, "metadata-shape")
-    parent, agent, *state, valid_times, children, inbox = sessions[0]
+    parent, root, agent, *state, valid_times, children, inbox = sessions[0]
     tail = connection.execute(_TAIL_SQL, (session,)).fetchall()
     if not tail:
         return None
@@ -944,6 +957,7 @@ def _row(connection, directory, session, original, capabilities):
     return {
         "session": session,
         "parent": parent,
+        **({"root": root} if _id(_SESSION_ID, root) else {}),
         "agent": agent,
         "message": original,
         "tail_message": last_id,

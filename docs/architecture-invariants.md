@@ -579,7 +579,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   capacity without evicting replay protection. The optional `tabAction` RPC
   event (`open`/`close`) forwards only to the verified fresh `owner-tui` or
   unambiguous `single-tui` with `tabsEnabled === true`, matching generation and
-  exact client ID; native TUI remains the sole writer of `tabs.json` and `close`
+  exact client ID; native TUI remains the sole writer of tab state and `close`
   never archives or deletes a session.
 - **Live Web Studio chat extensions (`web_studio_commands.py` /
   `web_manager_slash.mjs`)**: Served and dispatched only in live full mode
@@ -605,10 +605,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Preserve authenticated `/auth/` routing and native cookie/Origin checks.
   Explicit session selection wins; fresh reports supply ordered membership and
   exact selection. The web-only saved fallback attempts the pinned private
-  native `tabs.json` layout on canonical stable `2.x.y`, rechecks state, and
+  native tab layout on canonical stable `2.x.y`, rechecks state, and
   verifies displayed IDs through the same private service. It never indicates
-  focus, guesses a path/session, or substitutes history. Refusals retain the
-  existing unavailable/index behavior and native Home option. Keep the exact
+  focus, guesses a path/session, or substitutes history. OpenCode 2.6+ uses a
+  file keyed by the exact private server URL; the normal owner keeps that
+  loopback URL stable across launches. Never enumerate remote tab stores or
+  create a native service registration to influence the storage key.
+  Refusals retain the existing unavailable/index behavior and native Home
+  option. Keep the exact
   automatic owner startup/default-session allowlist and the separate history,
   recovery, sharing, and authentication guards independent. Public SDK and
   private layout compatibility are not established for all 2.x. Browser

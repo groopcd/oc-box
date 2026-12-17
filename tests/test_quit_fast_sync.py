@@ -407,6 +407,44 @@ class DbSessionHashesWorkerTests(unittest.TestCase):
         ) as worker:
             return worker.db_session_hashes()
 
+    def test_blob_ref_v2_tracks_shared_media_and_requires_verifiable_bytes(self):
+        _insert_session(self.conn, "ses_media", str(self.project))
+        _insert_session(self.conn, "ses_other", str(self.project))
+        self.conn.executescript("""
+            ALTER TABLE blob_v2 ADD COLUMN bytes INTEGER;
+            CREATE TABLE blob_ref_v2 (
+                session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                blob_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                PRIMARY KEY (session_id, message_id, blob_id)
+            );
+            CREATE TABLE session_asset (session_id TEXT REFERENCES session_v2(id));
+        """)
+        media = b"synthetic media"
+        digest = hashlib.sha256(media).hexdigest()
+        blobs = self.root / "blobs"
+        blobs.mkdir()
+        content = blobs / digest
+        content.write_bytes(media)
+        self.conn.execute(
+            "INSERT INTO blob_v2 VALUES ('blob_test', NULL, ?, ?)", (digest, len(media))
+        )
+        self.conn.commit()
+        before = self._query_hashes()["hashes"]
+        self.conn.execute(
+            "INSERT INTO blob_ref_v2 VALUES ('ses_media', 'msg_ses_media_1', 'blob_test', 1)"
+        )
+        self.conn.commit()
+        after = self._query_hashes()["hashes"]
+        self.assertNotEqual(before["ses_media"], after["ses_media"])
+        self.assertEqual(before["ses_other"], after["ses_other"])
+        self.conn.execute("INSERT INTO session_asset VALUES ('ses_media')")
+        self.conn.commit()
+        self.assertEqual(self._query_hashes()["hashes"], after)
+        content.write_bytes(b"!" + media[1:])
+        result = self._query_hashes()
+        self.assertEqual(result["ineligible"], ["ses_media"])
+        self.assertEqual(result["hashes"], {"ses_other": before["ses_other"]})
+
     def test_one_bit_mutations_in_all_three_tables_and_type_changes_invalidate_hash(
         self,
     ):

@@ -134,23 +134,34 @@ def interrupted_repair_probe(settings):
     if target is not None:
         if (
             not isinstance(target, dict)
-            or set(target) != {"session", "parent", "agent", "message"}
+            or not {"session", "parent", "agent", "message"} <= set(target)
+            or not set(target) <= {"session", "parent", "root", "agent", "message"}
             or any(
                 not isinstance(target[key], str)
                 or re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", target[key]) is None
-                for key in ("session", "parent")
+                for key in ("session", "parent", "root")
+                if key in target
             )
             or target["session"] == target["parent"]
+            or target.get("root") in (target["session"], target["parent"])
             or not isinstance(target["agent"], str)
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target["agent"]) is None
             or not isinstance(target["message"], str)
             or re.fullmatch(r"msg[A-Za-z0-9_-]{1,125}", target["message"]) is None
         ):
             raise FixedError(HISTORY)
-        subjects = (target["session"], target["parent"])
+        chain = (
+            ("session", "parent", "root") if "root" in target else ("session", "parent")
+        )
+        subjects = tuple(target[key] for key in chain)
         if observed.intersection(subjects):
             return {"pid": pid, "active": sorted(observed), "check": "active"}
-        for key in ("session", "parent"):
+        expected_parents = {
+            "session": target["parent"],
+            "parent": target.get("root"),
+            "root": None,
+        }
+        for key in chain:
             response = request("GET", "/api/session/" + target[key])
             if not isinstance(response, dict):
                 raise FixedError(INVENTORY_ENTRY)
@@ -160,8 +171,7 @@ def interrupted_repair_probe(settings):
                 or info["location"]["directory"] != directory
                 or info["time"].get("archived") is not None
                 or info.get("revert") is not None
-                or info.get("parentID")
-                != (target["parent"] if key == "session" else None)
+                or info.get("parentID") != expected_parents[key]
                 or (key == "session" and info.get("agent") != target["agent"])
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
