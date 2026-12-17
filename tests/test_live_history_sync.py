@@ -2798,7 +2798,8 @@ class LauncherWiringTests(unittest.TestCase):
                         "-i",
                     ],
                 )
-                self.assertEqual(kw["command"][-1], lhs.WORKER_SCRIPT)
+                self.assertEqual(kw["command"][-1], lhs.STDIN_BOOTSTRAP)
+                self.assertLess(len(kw["command"][-1].encode("utf-8")), 1024)
                 self.assertEqual(kw["command_env"], engine_env)
                 self.assertNotIn(connection["password"], repr(kw["command"]))
                 self.assertNotIn(connection["password"], repr(kw["command_env"]))

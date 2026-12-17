@@ -1458,8 +1458,15 @@ class TestL05HistoryReaderDatabaseHardening(unittest.TestCase):
     def test_fvp03_helper_command_and_remote_unconditionally_pin_system_python_and_size_guard(
         self,
     ):
-        # 1. File size stays strictly below 126 KiB Linux MAX_ARG_STRLEN guard.
-        self.assertLess(os.path.getsize(history_reader.__file__), 129024)
+        # 1. File size stays strictly below HISTORY_SOURCE_MAX_PAYLOAD and
+        #    helper argv uses tiny stdin-bootstrap (< 1 KiB, eliminating MAX_ARG_STRLEN).
+        from oc_box import opencode_v2_io
+
+        self.assertLess(
+            os.path.getsize(history_reader.__file__),
+            opencode_v2_io.HISTORY_SOURCE_MAX_PAYLOAD,
+        )
+        self.assertLess(len(history_reader._STDIN_BOOTSTRAP.encode("utf-8")), 1024)
 
         # 2. Reader._helper_command unconditionally pins /usr/bin/python3 -I -S -B
         #    even when audited_startup=False, audited_host=None, runtime_digest=None.

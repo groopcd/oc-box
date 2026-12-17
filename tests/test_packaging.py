@@ -31,8 +31,20 @@ class PackagingTests(unittest.TestCase):
         guarded = guarded_discard._history_worker_source(oc_box.PACKAGE)
         repair = interrupted_repair._probe_worker_source(oc_box.PACKAGE)
         # Reserve a page below Linux's 128 KiB per-argument limit, including NUL.
-        for source in (stage, startup, guarded, repair):
+        from oc_box import history_reader, live_history_sync
+
+        for source in (
+            stage,
+            startup,
+            guarded,
+            repair,
+            history_reader._STDIN_BOOTSTRAP,
+            live_history_sync.STDIN_BOOTSTRAP,
+        ):
             self.assertLessEqual(len(source.encode("utf-8")) + 1, 124 * 1024)
+        self.assertLess(len(history_reader._STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertLess(len(live_history_sync.STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertIn("live_history_worker.py", installation.CORE_RUNTIME_FILES)
         self.assertNotIn("_guarded_purge_projection_source = ", startup)
         self.assertIn("_guarded_purge_projection_source = ", guarded)
         self.assertNotIn("_guarded_purge_projection_source = ", repair)

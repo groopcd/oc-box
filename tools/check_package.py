@@ -59,6 +59,7 @@ _HISTORY_RUNTIME = (
     "history_overlap_writer.py",
     "host_archive_service.py",
     "live_history_sync.py",
+    "live_history_worker.py",
     "history_write_intent.py",
 )
 

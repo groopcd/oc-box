@@ -1633,6 +1633,17 @@ def run(
                     cleaned.pop("CONTAINERS_STORAGE_CONF", None)
                     kwargs["env"] = cleaned
 
+        stdin_prefix = getattr(argv, "stdin_prefix", b"")
+        if stdin_prefix:
+            if kwargs.get("stdin") is not None:
+                raise BoxError(
+                    "ContainerCommand stdin_prefix cannot be combined with explicit stdin."
+                )
+            existing_input = kwargs.get("input")
+            if capture or isinstance(existing_input, str):
+                kwargs["input"] = stdin_prefix.decode("utf-8") + (existing_input or "")
+            else:
+                kwargs["input"] = bytes(stdin_prefix) + (existing_input or b"")
         if capture:
             # Mainline OpenCode can truncate large exports when stdout is a
             # pipe. Use regular files for captured CLI output instead.
@@ -3476,7 +3487,7 @@ def container_env(data):
 class ContainerCommand(list):
     """Keep forwarded values out of argv/process listings and error messages."""
 
-    def __init__(self, arguments, environment):
+    def __init__(self, arguments, environment, *, stdin_prefix=b""):
         self.reviewed_engine = runtime_safeguard.reviewed_engine()
         if self.reviewed_engine is not None:
             if arguments[:2] != ["podman", "--remote=false"] or any(
@@ -3504,6 +3515,7 @@ class ContainerCommand(list):
                 environment = dict(environment)
                 environment.pop("CONTAINERS_STORAGE_CONF", None)
         self.environment = environment
+        self.stdin_prefix = bytes(stdin_prefix) if stdin_prefix else b""
 
     @property
     def engine_spawn_options(self):
@@ -6747,14 +6759,14 @@ def _live_export_pass(data):
                 "-S",
                 "-B",
                 "-c",
-                live_history_sync.WORKER_SCRIPT,
+                live_history_sync.STDIN_BOOTSTRAP,
             ]
         )
         worker = live_history_sync.LiveExportWorker(
             {key: live[key] for key in ("url", "password")},
             container_project(data),
             data=data,
-            command=list(command),
+            command=command,
             command_env=command.environment,
             version=data.get("opencode_version"),
             worker_timeout=min(live_history_sync._MAX_WORKER_TIMEOUT, rem + 5.0),
@@ -6764,12 +6776,12 @@ def _live_export_pass(data):
             spawn_options=getattr(command, "engine_spawn_options", None),
         )
     elif quiet_live:
-        command = quiet_source.worker_command(data, live_history_sync.WORKER_SCRIPT)
+        command = quiet_source.worker_command(data, live_history_sync.STDIN_BOOTSTRAP)
         worker = live_history_sync.LiveExportWorker(
             {key: live[key] for key in ("url", "password")},
             container_project(data),
             data=data,
-            command=list(command),
+            command=command,
             command_env=command.environment,
             version=data.get("opencode_version"),
         )
@@ -7608,14 +7620,14 @@ def _sync_sessions(path, data, started, source_mode, counts, *, timings=None):
                             "-S",
                             "-B",
                             "-c",
-                            live_history_sync.WORKER_SCRIPT,
+                            live_history_sync.STDIN_BOOTSTRAP,
                         ]
                     )
                     reader_worker = live_history_sync.LiveExportWorker(
                         {key: live[key] for key in ("url", "password")},
                         container_project(data),
                         data=data,
-                        command=list(cmd),
+                        command=cmd,
                         command_env=cmd.environment,
                         version=data.get("opencode_version"),
                         worker_timeout=min(120.0, reader_timeout + 5.0),
