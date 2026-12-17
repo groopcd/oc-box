@@ -4483,6 +4483,11 @@ synchronization during the active session and saves `live_history_sync: true` in
 the workspace's host-only `ui-preferences.json` for future owning V2 launches.
 Background syncing is **on by default** when no choice is saved.
 
+Host-linked V2 launches warn when they find a host OpenCode service
+registration. Background writes can be deferred
+and automatic history recovery can be unavailable while this condition holds.
+The warning does not prevent launch or change the host service.
+
 Mutually exclusive with `--no-live-history-sync`. Attached TUI and web clients
 reject both flags; a running owner is never live-toggled. V1 workspaces ignore
 any saved preference and refuse explicit `--live-history-sync` or

@@ -1677,6 +1677,8 @@ oc-box web --project ~/devel/demo --no-vault --no-open
 
 V2-only, for an **owning** @code{start} (the default command), @code{reset}, or @code{web} launch, or with @code{on|off} under @code{preferences}. Enables paced background history synchronization during the active session and saves @code{live_history_sync: true} in the workspace's host-only @code{ui-preferences.json} for future owning V2 launches. Background syncing is **on by default** when no choice is saved.
 
+Host-linked V2 launches warn when they find a host OpenCode service registration. Background writes can be deferred and automatic history recovery can be unavailable while this condition holds. The warning does not prevent launch or change the host service.
+
 Mutually exclusive with @code{--no-live-history-sync}. Attached TUI and web clients reject both flags; a running owner is never live-toggled. V1 workspaces ignore any saved preference and refuse explicit @code{--live-history-sync} or @code{--no-live-history-sync} flags. Non-owning and informational commands (@code{stop}, @code{sync}, @code{terminal}, @code{tui}, @code{status}, @code{list}, etc.) reject both flags. Like other host-only @code{ui-preferences.json} settings, this preference never modifies @code{workspace.json} and is not transported as archive authority on backup/restore.
 
 @example

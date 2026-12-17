@@ -55,6 +55,40 @@ MAX_PAYLOAD = 131072
 MAX_PEER_CONTROLLERS = 128
 PATH = "/opt/oc-box/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MARKER = "oc-box-history-reader: "
+# Unbuffered os.read(0, ...) loader delivering history_reader.py over private
+# stdin so container helper argv never approaches Linux's 128 KiB MAX_ARG_STRLEN.
+_STDIN_BOOTSTRAP = (
+    "import os\n"
+    "h = bytearray()\n"
+    "while len(h) < 16:\n"
+    "    b = os.read(0, 1)\n"
+    "    if not b:\n"
+    "        raise EOFError()\n"
+    "    if b == b'\\n':\n"
+    "        break\n"
+    "    h.extend(b)\n"
+    "else:\n"
+    "    raise ValueError('header')\n"
+    "n = int(h)\n"
+    "if not (0 < n <= 1048576):\n"
+    "    raise ValueError('size')\n"
+    "buf = bytearray()\n"
+    "while len(buf) < n:\n"
+    "    c = os.read(0, n - len(buf))\n"
+    "    if not c:\n"
+    "        raise EOFError()\n"
+    "    buf.extend(c)\n"
+    "exec(compile(bytes(buf), '<oc-box-helper>', 'exec'), {'__name__': '__main__'})\n"
+)
+
+
+def _encode_bootstrap_script(raw_bytes):
+    raw = raw_bytes.encode("utf-8") if isinstance(raw_bytes, str) else bytes(raw_bytes)
+    if not (0 < len(raw) <= 1048576):
+        raise ValueError("Helper script size out of bounds")
+    return f"{len(raw)}\n".encode("ascii") + raw
+
+
 GUARD_CATEGORIES = frozenset(
     (
         "database-missing",
@@ -1833,11 +1867,12 @@ def _check_24_blobs(root, deadline, *, allow_legacy=True):
         raise Refusal("blob-state") from None
 
 
-def _check_24_host_service(deadline):
-    """Best-effort refusal, not a DB lock. Never read the registration body."""
-    root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+def host_service_registration_present(deadline, *, root=None):
+    """Check registration names; raise if the directory cannot be verified."""
+    if root is None:
+        state = os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")
+        root = Path(state) / "opencode"
     category = "host-service-state"
-    root /= "opencode"
     with _native_directory(root, deadline, category) as fd:
         identity = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
@@ -1847,16 +1882,23 @@ def _check_24_host_service(deadline):
                 for count, entry in enumerate(entries, 1):
                     if time.monotonic() >= deadline:
                         raise Refusal("deadline")
-                    if count > MAX_SERVICE_ENTRIES or re.fullmatch(
-                        r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name
-                    ):
+                    if count > MAX_SERVICE_ENTRIES:
                         raise Refusal(category)
+                    if re.fullmatch(r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name):
+                        return True
     with _native_directory(root, deadline, category) as fd:
         current = (
             None if fd is None else _native_directory_identity(os.fstat(fd), category)
         )
         if current != identity:
             raise Refusal(category)
+    return False
+
+
+def _check_24_host_service(deadline):
+    """Best-effort refusal, not a DB lock. Never read the registration body."""
+    if host_service_registration_present(deadline):
+        raise Refusal("host-service-state")
 
 
 def _require_completed_legacy_auth_import(connection):
@@ -2672,8 +2714,9 @@ class _Exports:
         if len(payload) > bridge.HISTORY_WORKER_CONTROL:
             raise self.fail("history-command")
         # Admission covers each bounded write, not the subsequent history read.
+        wire = getattr(command, "stdin_prefix", b"") + payload
         with self.box.history_recovery.admit():
-            self.write(payload, min(deadline, time.monotonic() + 5))
+            self.write(wire, min(deadline, time.monotonic() + 10))
         if _json(self.read(4096, deadline, line=True), "history-response") != {
             "protocol": bridge.HISTORY_WORKER_PROTOCOL
         }:
@@ -2962,11 +3005,20 @@ class Reader:
                     and self._runtime_digest is None
                     and len(args) == 6
                     and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
-                    and args[5] == self._live_worker_script()
+                    and args[5]
+                    in (self._live_worker_bootstrap(), self._live_worker_script())
                 )
             ):
                 raise _boxed(self.box, "client-command")
-        return self._helper_command("command", args)
+        inner_prefix = b""
+        if (
+            len(args) == 6
+            and args[:5] == ["python3", "-I", "-S", "-B", "-c"]
+            and args[5] in (self._live_worker_bootstrap(), self._live_worker_script())
+        ):
+            args[-1] = self._live_worker_bootstrap()
+            inner_prefix = _encode_bootstrap_script(self._live_worker_script())
+        return self._helper_command("command", args, inner_stdin_prefix=inner_prefix)
 
     def _live_worker_script(self):
         if __package__:
@@ -2974,6 +3026,13 @@ class Reader:
         else:
             import live_history_sync
         return live_history_sync.WORKER_SCRIPT
+
+    def _live_worker_bootstrap(self):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        return live_history_sync.STDIN_BOOTSTRAP
 
     def _container_command(self, arguments):
         # Lease and worker spawns bypass box.run, so build the same engine-bound
@@ -3001,14 +3060,15 @@ class Reader:
         command.extend([self.data["container"], *prefix, *arguments])
         return self.box.ContainerCommand(command, env)
 
-    def _helper_command(self, action, arguments):
+    def _helper_command(self, action, arguments, *, inner_stdin_prefix=b""):
+        source_bytes = (self.box.PACKAGE / "history_reader.py").read_bytes()
         command = [
             "/usr/bin/python3",
             "-I",
             "-S",
             "-B",
             "-c",
-            (self.box.PACKAGE / "history_reader.py").read_text(),
+            _STDIN_BOOTSTRAP,
             action,
             self.data["home"],
             *arguments,
@@ -3047,7 +3107,11 @@ class Reader:
             command = runtime_safeguard.bound_command(
                 command, self._runtime_digest, layout=self._runtime_layout
             )
-        return self._container_command(command)
+        result = self._container_command(command)
+        result.stdin_prefix = _encode_bootstrap_script(source_bytes) + bytes(
+            inner_stdin_prefix or b""
+        )
+        return result
 
     def _startup_category(self):
         self.error_file.seek(0)
@@ -3167,7 +3231,9 @@ class Reader:
             )
             if len(payload) > MAX_PAYLOAD:
                 raise Refusal("startup-payload")
-            self._write_payload(payload, deadline)
+            self._write_payload(
+                getattr(command, "stdin_prefix", b"") + payload, deadline
+            )
             output = bytearray()
             while b"\n" not in output:
                 budget = min(_budget(self.remaining, 45), deadline - time.monotonic())

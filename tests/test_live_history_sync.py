@@ -1,5 +1,6 @@
 """Unit tests for LiveExportWorker, LiveBackgroundSync, and probe_activity_worker."""
 
+import ast
 import base64
 import contextlib
 import fcntl
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -642,6 +644,159 @@ class LiveExportWorkerTests(unittest.TestCase):
             self.assertEqual(data3[opencode_v2_io.INTERRUPTED], {"assistant": 2})
 
 
+class WorkerDbSessionHashesTests(unittest.TestCase):
+    def test_worker_known_non_history_covers_audited_fts_and_legacy_tables(self):
+        tree = ast.parse(lhs.WORKER_SCRIPT)
+        fn = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_db_session_hashes"
+            ),
+            None,
+        )
+        self.assertIsNotNone(fn)
+        extracted = {}
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ("tracked", "known_non_history")
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "frozenset"
+                and len(node.value.args) == 1
+            ):
+                extracted[node.targets[0].id] = frozenset(
+                    ast.literal_eval(node.value.args[0])
+                )
+        self.assertEqual(set(extracted), {"tracked", "known_non_history"})
+        tracked = extracted["tracked"]
+        known_non_history = extracted["known_non_history"]
+        expected = (
+            history_reader._AUDITED_2X_TABLES
+            | history_reader._FTS_TABLE_NAMES
+            | history_reader._LEGACY_TABLES
+            | {history_reader._LEGACY_DRIZZLE_TABLE}
+        ) - tracked
+        self.assertEqual(expected - known_non_history, frozenset())
+        self.assertLessEqual(expected, known_non_history)
+        self.assertEqual(tracked & known_non_history, frozenset())
+        self.assertIn("session_search_document", known_non_history)
+
+    def test_db_session_hashes_accepts_fts_session_search_document_tables(self):
+        body = lhs.WORKER_SCRIPT.split('if __name__ == "__main__":', 1)[0]
+        body = (
+            body.replace("os.environ.clear()\n", "")
+            .replace(
+                'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n',
+                "",
+            )
+            .replace("os.umask(0o077)\n", "")
+        )
+        ns = {}
+        exec(compile(body, "<worker_script>", "exec"), ns)
+        db_session_hashes = ns["_db_session_hashes"]
+
+        with tempfile.TemporaryDirectory(prefix="oc-box-fts-hashes-") as tmp:
+            db_path = Path(tmp) / "opencode.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE session_v2 (
+                        id TEXT PRIMARY KEY,
+                        directory TEXT NOT NULL,
+                        title TEXT,
+                        version TEXT NOT NULL,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL
+                    );
+                    CREATE TABLE session_message (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL,
+                        data TEXT NOT NULL
+                    );
+                    CREATE TABLE session_part (
+                        message_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        ordinal INTEGER NOT NULL,
+                        type TEXT NOT NULL,
+                        data TEXT NOT NULL,
+                        PRIMARY KEY (message_id, ordinal)
+                    );
+                    CREATE TABLE session_search_document (
+                        id INTEGER PRIMARY KEY,
+                        source_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL
+                    );
+                    CREATE TABLE session_search_config (
+                        k PRIMARY KEY,
+                        v
+                    );
+                    CREATE TABLE session_search_data (
+                        id INTEGER PRIMARY KEY,
+                        block BLOB
+                    );
+                    CREATE TABLE session_search_docsize (
+                        id INTEGER PRIMARY KEY,
+                        sz BLOB
+                    );
+                    CREATE TABLE session_search_idx (
+                        segid,
+                        term,
+                        pgno,
+                        PRIMARY KEY (segid, term)
+                    );
+                    INSERT INTO session_v2 (
+                        id, directory, title, version, time_created, time_updated
+                    ) VALUES (
+                        'ses_fts_1', '/workspace/project', 'FTS Session', '2.5.0', 1000, 2000
+                    );
+                    INSERT INTO session_message (
+                        id, session_id, type, seq, time_created, time_updated, data
+                    ) VALUES (
+                        'msg_fts_1', 'ses_fts_1', 'user', 1, 1000, 1000, '{}'
+                    );
+                    INSERT INTO session_part (
+                        message_id, session_id, ordinal, type, data
+                    ) VALUES (
+                        'msg_fts_1', 'ses_fts_1', 0, 'text', '{"text":"hello"}'
+                    );
+                    INSERT INTO session_search_document (
+                        id, source_id, session_id
+                    ) VALUES (
+                        1, 'src_1', 'ses_fts_1'
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            res = db_session_hashes(str(db_path), time.monotonic() + 10.0)
+            self.assertIs(res.get("ok"), True)
+            self.assertIs(res.get("available"), True)
+            self.assertNotEqual(res.get("reason"), "schema-invalid")
+            self.assertIn("ses_fts_1", res["hashes"])
+            self.assertEqual(len(res["hashes"]["ses_fts_1"]), 64)
+            self.assertEqual(res["ineligible"], [])
+
+            scoped = db_session_hashes(
+                str(db_path),
+                time.monotonic() + 10.0,
+                directory="/workspace/project",
+            )
+            self.assertIs(scoped.get("available"), True)
+            self.assertEqual(scoped["hashes"], res["hashes"])
+
+
 class BusyTreeTests(unittest.TestCase):
     def test_upward_ancestor_exclusion_and_cycle_guard(self):
         sessions = [
@@ -999,6 +1154,46 @@ class LiveBackgroundSyncTests(unittest.TestCase):
                 self.assertEqual(final["percent"], 100)
             finally:
                 sync._close_worker()
+
+    def test_buffered_background_archive_encodes_once_and_hashes_unchanged_file_once(
+        self,
+    ):
+        self.srv.add_session("ses_buffered", title="Buffered", updated=300)
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=self._fake_archive_direct,
+            ),
+            patch.object(
+                box, "_json_byte_chunks", wraps=box._json_byte_chunks
+            ) as encode,
+            patch.object(
+                box,
+                "_archive_matches_checkpoint",
+                wraps=box._archive_matches_checkpoint,
+            ) as match,
+        ):
+            first = self._make_sync(cooldown_polls=1)
+            try:
+                first._cycle()
+            finally:
+                first._close_worker()
+            self.assertEqual(len(self.direct_calls), 1)
+            self.assertEqual(encode.call_count, 1)
+            self.assertEqual(match.call_count, 0)
+            state = box.session_state(self.ws_path)
+            state.pop("export_digests", None)
+            box.atomic_json(box.session_file(self.ws_path), state)
+
+            second = self._make_sync(cooldown_polls=1)
+            try:
+                second._cycle()
+            finally:
+                second._close_worker()
+            self.assertEqual(len(self.direct_calls), 1)
+            self.assertEqual(encode.call_count, 2)
+            match.assert_called_once()
 
     def test_mid_cycle_sibling_activity_tightens_write_budget_without_aborting_idle_candidate(
         self,
@@ -2430,6 +2625,39 @@ class ProbeActivityWorkerTests(unittest.TestCase):
                 worker_factory=self._factory(),
             )
 
+    def test_both_activity_transports_reject_boolean_wait_options(self):
+        for field in ("timeout", "interval"):
+            for wait in (lhs.probe_activity_worker, box.workspace_service.wait_history):
+                with self.subTest(field=field, transport=wait.__name__):
+                    with self.assertRaisesRegex(box.BoxError, "invalid-wait-options"):
+                        wait(box, self.data, self.srv.endpoint, **{field: True})
+
+    def test_malformed_active_response_skips_jobs_query(self):
+        self.srv.active = {"invalid-session-id": {"type": "running"}}
+        with lhs.LiveExportWorker(
+            self.srv.endpoint, self.project_dir, local=True
+        ) as worker:
+            reply = worker.activity(timeout=2)
+        self.assertIn("active", reply)
+        self.assertNotIn("jobs", reply)
+
+    def test_malformed_worker_json_is_a_compatibility_refusal(self):
+        worker = lhs.LiveExportWorker(self.srv.endpoint, self.project_dir, local=True)
+        with (
+            patch.object(worker, "start"),
+            patch.object(
+                worker, "run", return_value=subprocess.CompletedProcess([], 0, "{", "")
+            ),
+            self.assertRaises(box.BoxError) as raised,
+        ):
+            lhs.probe_activity_worker(
+                box, self.data, self.srv.endpoint, worker_factory=lambda: worker
+            )
+        self.assertEqual(
+            raised.exception.history_compatibility_category, "invalid-active-response"
+        )
+        self.assertFalse(raised.exception.history_retryable)
+
 
 class LauncherWiringTests(unittest.TestCase):
     def setUp(self):
@@ -2643,7 +2871,8 @@ class LauncherWiringTests(unittest.TestCase):
                         "-i",
                     ],
                 )
-                self.assertEqual(kw["command"][-1], lhs.WORKER_SCRIPT)
+                self.assertEqual(kw["command"][-1], lhs.STDIN_BOOTSTRAP)
+                self.assertLess(len(kw["command"][-1].encode("utf-8")), 1024)
                 self.assertEqual(kw["command_env"], engine_env)
                 self.assertNotIn(connection["password"], repr(kw["command"]))
                 self.assertNotIn(connection["password"], repr(kw["command_env"]))

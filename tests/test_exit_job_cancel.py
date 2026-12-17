@@ -80,9 +80,12 @@ class _MockJobServer:
         active_headers=None,
         cancel_statuses=None,
         default_cancel_status=204,
+        cancel_replies=None,
+        cancel_404_bodies=None,
         interrupt_statuses=None,
         default_interrupt_status=200,
         interrupt_replies=None,
+        interrupt_404_bodies=None,
         delay_get=0.0,
         delay_cancel=0.0,
         drop_before_first_post=False,
@@ -106,9 +109,12 @@ class _MockJobServer:
         self.active_headers = dict(active_headers or {})
         self.cancel_statuses = dict(cancel_statuses or {})
         self.default_cancel_status = default_cancel_status
+        self.cancel_replies = dict(cancel_replies or {})
+        self.cancel_404_bodies = dict(cancel_404_bodies or {})
         self.interrupt_statuses = dict(interrupt_statuses or {})
         self.default_interrupt_status = default_interrupt_status
         self.interrupt_replies = dict(interrupt_replies or {})
+        self.interrupt_404_bodies = dict(interrupt_404_bodies or {})
         self.delay_get = delay_get
         self.delay_cancel = delay_cancel
         self.drop_before_first_post = drop_before_first_post
@@ -192,10 +198,24 @@ class _MockJobServer:
                     status = outer.interrupt_statuses.get(
                         sid, outer.default_interrupt_status
                     )
-                    reply_obj = outer.interrupt_replies.get(sid, {"interrupted": True})
-                    body = (
-                        json.dumps(reply_obj).encode("utf-8") if status == 200 else b""
-                    )
+                    if status == 200:
+                        reply_obj = outer.interrupt_replies.get(
+                            sid, {"interrupted": True}
+                        )
+                        body = (
+                            reply_obj
+                            if isinstance(reply_obj, (bytes, bytearray))
+                            else json.dumps(reply_obj).encode("utf-8")
+                        )
+                    elif status == 404 and sid in outer.interrupt_404_bodies:
+                        raw_404 = outer.interrupt_404_bodies[sid]
+                        body = (
+                            raw_404
+                            if isinstance(raw_404, (bytes, bytearray))
+                            else json.dumps(raw_404).encode("utf-8")
+                        )
+                    else:
+                        body = b""
                 else:
                     prefix = "/api/experimental/job/"
                     suffix = "/cancel"
@@ -207,7 +227,25 @@ class _MockJobServer:
                     status = outer.cancel_statuses.get(
                         job_id, outer.default_cancel_status
                     )
-                    body = b'{"ok":true}' if status == 200 else b""
+                    if status == 200:
+                        if job_id in outer.cancel_replies:
+                            reply_obj = outer.cancel_replies[job_id]
+                            body = (
+                                reply_obj
+                                if isinstance(reply_obj, (bytes, bytearray))
+                                else json.dumps(reply_obj).encode("utf-8")
+                            )
+                        else:
+                            body = b'{"ok":true}'
+                    elif status == 404 and job_id in outer.cancel_404_bodies:
+                        raw_404 = outer.cancel_404_bodies[job_id]
+                        body = (
+                            raw_404
+                            if isinstance(raw_404, (bytes, bytearray))
+                            else json.dumps(raw_404).encode("utf-8")
+                        )
+                    else:
+                        body = b""
                 self.send_response(status)
                 if status != 204:
                     self.send_header("Content-Type", "application/json")
@@ -481,6 +519,273 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                     "/api/experimental/job/sh_3/cancel",
                 ],
             )
+
+    def test_cancel_200_negative_replies_do_not_increment_or_trigger_second_pass_and_preserve_support(
+        self,
+    ):
+        jobs = [
+            {"id": "sh_1", "kind": "shell", "status": "running"},
+            {"id": "sh_2", "kind": "shell", "status": "running"},
+            {"id": "sh_3", "kind": "shell", "status": "running"},
+        ]
+        negative_replies = [
+            ("cancelled-false", {"cancelled": False}),
+            ("ok-false", {"ok": False}),
+            ("error-string", {"error": "already finished"}),
+            ("error-true", {"error": True}),
+        ]
+        for label, reply in negative_replies:
+            with self.subTest(case=label):
+                # 1. Does NOT increment cancelled and does NOT trigger Step 3's
+                #    150ms sleep / second GET /api/session/active pass.
+                status_out = {}
+                with _MockJobServer(
+                    active_status=200,
+                    active_body=json.dumps({"data": {}}).encode("utf-8"),
+                    get_body=json.dumps({"data": [jobs[0]]}).encode("utf-8"),
+                    cancel_statuses={"sh_1": 200},
+                    cancel_replies={"sh_1": reply},
+                ) as srv:
+                    with patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ):
+                        cancelled = service.cancel_background_jobs_on_exit(
+                            box,
+                            self.data,
+                            srv.connection(),
+                            timeout=5.0,
+                            status_out=status_out,
+                        )
+                    self.assertEqual(cancelled, 0)
+                    self.assertEqual(
+                        status_out,
+                        {"supported": True, "cancelled": 0, "interrupted": 0},
+                    )
+                    active_gets = [
+                        p
+                        for m, p, *_ in srv.requests
+                        if m == "GET" and p == "/api/session/active"
+                    ]
+                    self.assertEqual(len(active_gets), 1)
+
+                # 2. DOES set seen_any_cancel so a subsequent empty 404 neither
+                #    marks jobs_supported=False nor aborts remaining jobs.
+                #    active_status=404 forces status_out["supported"] == jobs_supported.
+                status_out = {}
+                with _MockJobServer(
+                    active_status=404,
+                    get_body=json.dumps({"data": jobs}).encode("utf-8"),
+                    cancel_statuses={"sh_1": 200, "sh_2": 404, "sh_3": 204},
+                    cancel_replies={"sh_1": reply},
+                ) as srv:
+                    with patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ):
+                        cancelled = service.cancel_background_jobs_on_exit(
+                            box,
+                            self.data,
+                            srv.connection(),
+                            timeout=5.0,
+                            status_out=status_out,
+                        )
+                    self.assertEqual(cancelled, 1)
+                    self.assertEqual(
+                        status_out,
+                        {"supported": True, "cancelled": 1, "interrupted": 0},
+                    )
+                    posts = [p for m, p, *_ in srv.requests if m == "POST"]
+                    self.assertEqual(
+                        posts,
+                        [
+                            "/api/experimental/job/sh_1/cancel",
+                            "/api/experimental/job/sh_2/cancel",
+                            "/api/experimental/job/sh_3/cancel",
+                        ],
+                    )
+
+                # 3. Even when no later job succeeds (cancelled remains 0),
+                #    a subsequent empty 404 or 405 keeps jobs_supported=True.
+                for tail_status in (404, 405):
+                    status_out = {}
+                    with _MockJobServer(
+                        active_status=404,
+                        get_body=json.dumps({"data": jobs[:2]}).encode("utf-8"),
+                        cancel_statuses={"sh_1": 200, "sh_2": tail_status},
+                        cancel_replies={"sh_1": reply},
+                    ) as srv:
+                        with patch.object(
+                            service.subprocess,
+                            "run",
+                            side_effect=_run_podman_worker_locally(),
+                        ):
+                            cancelled = service.cancel_background_jobs_on_exit(
+                                box,
+                                self.data,
+                                srv.connection(),
+                                timeout=5.0,
+                                status_out=status_out,
+                            )
+                        self.assertEqual(cancelled, 0)
+                        self.assertEqual(
+                            status_out,
+                            {"supported": True, "cancelled": 0, "interrupted": 0},
+                        )
+
+    def test_resource_json_404_on_first_job_continues_cancelling_remaining_jobs(self):
+        jobs = [
+            {"id": "sh_1", "kind": "shell", "status": "running"},
+            {"id": "sh_2", "kind": "shell", "status": "running"},
+            {"id": "sh_3", "kind": "shell", "status": "running"},
+        ]
+        # active_status=404 ensures status_out["supported"] strictly reflects jobs_supported.
+        status_out = {}
+        with _MockJobServer(
+            active_status=404,
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+            cancel_statuses={"sh_1": 404, "sh_2": 204, "sh_3": 200},
+            cancel_404_bodies={"sh_1": {"error": "Job not found"}},
+        ) as srv:
+            with patch.object(
+                service.subprocess,
+                "run",
+                side_effect=_run_podman_worker_locally(),
+            ):
+                cancelled = service.cancel_background_jobs_on_exit(
+                    box,
+                    self.data,
+                    srv.connection(),
+                    timeout=5.0,
+                    status_out=status_out,
+                )
+            self.assertEqual(cancelled, 2)
+            self.assertEqual(
+                status_out,
+                {"supported": True, "cancelled": 2, "interrupted": 0},
+            )
+            posts = [p for m, p, *_ in srv.requests if m == "POST"]
+            self.assertEqual(
+                posts,
+                [
+                    "/api/experimental/job/sh_1/cancel",
+                    "/api/experimental/job/sh_2/cancel",
+                    "/api/experimental/job/sh_3/cancel",
+                ],
+            )
+
+        # Plain-text or empty-dict 404 on first job is still treated as missing route.
+        for label, bad_body in (
+            ("plain-text", b"Not Found"),
+            ("empty-dict", {}),
+            ("empty-bytes", b""),
+        ):
+            with self.subTest(body=label):
+                status_out = {}
+                with _MockJobServer(
+                    active_status=404,
+                    get_body=json.dumps({"data": jobs}).encode("utf-8"),
+                    cancel_statuses={"sh_1": 404, "sh_2": 204, "sh_3": 204},
+                    cancel_404_bodies={"sh_1": bad_body},
+                ) as srv:
+                    with patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ):
+                        cancelled = service.cancel_background_jobs_on_exit(
+                            box,
+                            self.data,
+                            srv.connection(),
+                            timeout=5.0,
+                            status_out=status_out,
+                        )
+                    self.assertEqual(cancelled, 0)
+                    self.assertEqual(
+                        status_out,
+                        {"supported": False, "cancelled": 0, "interrupted": 0},
+                    )
+                    posts = [p for m, p, *_ in srv.requests if m == "POST"]
+                    self.assertEqual(posts, ["/api/experimental/job/sh_1/cancel"])
+
+    def test_resource_json_404_on_first_active_session_continues_interrupting_remaining_sessions(
+        self,
+    ):
+        active_data = {
+            "ses_fg_1": {"type": "running"},
+            "ses_fg_2": {"type": "running"},
+            "ses_fg_3": {"type": "running"},
+        }
+        # get_status=404 ensures status_out["supported"] strictly reflects active_supported.
+        status_out = {}
+        with _MockJobServer(
+            active_body=json.dumps({"data": active_data}).encode("utf-8"),
+            get_status=404,
+            interrupt_statuses={"ses_fg_1": 404, "ses_fg_2": 200, "ses_fg_3": 204},
+            interrupt_404_bodies={"ses_fg_1": {"error": "Session not found"}},
+        ) as srv:
+            with patch.object(
+                service.subprocess,
+                "run",
+                side_effect=_run_podman_worker_locally(),
+            ):
+                stopped = service.cancel_background_jobs_on_exit(
+                    box,
+                    self.data,
+                    srv.connection(),
+                    timeout=5.0,
+                    status_out=status_out,
+                )
+            self.assertEqual(stopped, 2)
+            self.assertEqual(
+                status_out,
+                {"supported": True, "cancelled": 0, "interrupted": 2},
+            )
+            posts = [p for m, p, *_ in srv.requests if m == "POST"]
+            self.assertEqual(
+                posts,
+                [
+                    "/api/session/ses_fg_1/interrupt",
+                    "/api/session/ses_fg_2/interrupt",
+                    "/api/session/ses_fg_3/interrupt",
+                ],
+            )
+
+        # Plain-text or empty 404 on first session is still treated as missing route.
+        for label, bad_body in (("plain-text", b"Not Found"), ("empty-bytes", b"")):
+            with self.subTest(body=label):
+                status_out = {}
+                with _MockJobServer(
+                    active_body=json.dumps({"data": active_data}).encode("utf-8"),
+                    get_status=404,
+                    interrupt_statuses={
+                        "ses_fg_1": 404,
+                        "ses_fg_2": 200,
+                        "ses_fg_3": 204,
+                    },
+                    interrupt_404_bodies={"ses_fg_1": bad_body},
+                ) as srv:
+                    with patch.object(
+                        service.subprocess,
+                        "run",
+                        side_effect=_run_podman_worker_locally(),
+                    ):
+                        stopped = service.cancel_background_jobs_on_exit(
+                            box,
+                            self.data,
+                            srv.connection(),
+                            timeout=5.0,
+                            status_out=status_out,
+                        )
+                    self.assertEqual(stopped, 0)
+                    self.assertEqual(
+                        status_out,
+                        {"supported": False, "cancelled": 0, "interrupted": 0},
+                    )
+                    posts = [p for m, p, *_ in srv.requests if m == "POST"]
+                    self.assertEqual(posts, ["/api/session/ses_fg_1/interrupt"])
 
     def test_handles_connection_errors_timeouts_oversized_body_and_keepalive_drop(self):
         # 1. Connection refused on an unused ephemeral port.

@@ -2927,7 +2927,9 @@ class PinnedDestinationVersionTests(unittest.TestCase):
                 *self.calls_for(get_call, delete_call, import_call, export_call),
             ],
         )
-        self.assertEqual(self.admissions, list(range(14)))
+        # Every native call has its own admission. Each pass also admits its
+        # inventory, private archive publication and verified checkpoint write.
+        self.assertEqual(self.admissions, [0, 0, *range(5), 5, 5, 5, *range(5, 14), 14])
         self.assertEqual(self.system.call_count, 6)
         self.assertEqual(
             self.archives[host_id]["info"]["title"], "[oc-box project] changed"
@@ -3130,9 +3132,19 @@ class ReaderTests(unittest.TestCase):
                         with self.assertRaisesRegex(BoxError, "foreground-active"):
                             lease.assert_idle()
                         self.box.run.return_value.stdout = '{"data":{}}'
-                self.assertEqual(json.loads(child.stdin.saved)["version"], release)
+                self.assertEqual(
+                    self._decode_lease_stdin(child.stdin.saved)["version"], release
+                )
                 self.assertIsNone(reader.current())
                 self.assertEqual(child.timeouts, [10])
+
+    def _decode_lease_stdin(self, raw):
+        header, rest = raw.split(b"\n", 1)
+        size = int(header)
+        source_bytes = (self.box.PACKAGE / "history_reader.py").read_bytes()
+        self.assertEqual(size, len(source_bytes))
+        self.assertEqual(rest[:size], source_bytes)
+        return json.loads(rest[size:])
 
     def test_one_private_lease_scoped_connections_idle_boundaries_and_no_election(self):
         child = self.child()
@@ -3164,7 +3176,7 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(child.stdin.closed)
         self.assertTrue(child.stdout.closed)
         self.assertEqual(child.timeouts, [10])
-        payload = json.loads(child.stdin.saved)
+        payload = self._decode_lease_stdin(child.stdin.saved)
         self.assertEqual(set(payload), {"bridge", "version"})
         self.assertEqual(payload["version"], DATA["opencode_version"])
         self.assertEqual(
@@ -3222,7 +3234,7 @@ class ReaderTests(unittest.TestCase):
                     lease,
                 ):
                     pass
-                payload = json.loads(child.stdin.saved)
+                payload = self._decode_lease_stdin(child.stdin.saved)
                 self.assertIs(payload["audited_startup"], True)
                 self.assertEqual(payload["project"], "/example/project")
                 namespace = {"__name__": "oc_box_history_bridge"}
@@ -4219,18 +4231,102 @@ _STOCK_FTS_TRIGGERS = {
 class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
     def test_python_c_inline_modules_stay_below_linux_max_arg_strlen(self):
         # Linux MAX_ARG_STRLEN is 131,072 bytes (128 KiB) for a single argv string.
-        from oc_box import live_history_sync
+        # history_reader.py and live_history_worker.py are delivered via tiny
+        # stdin-bootstrap loaders (< 1 KiB argv) so argv never approaches E2BIG.
+        from oc_box import live_history_sync, opencode_v2_io
 
         pkg = Path(reader.__file__).resolve().parent
-        for name in ("history_reader.py", "opencode_v2_io.py"):
-            size = (pkg / name).stat().st_size
-            self.assertLess(
-                size,
-                126 * 1024,
-                f"{name} ({size} B) approaches Linux 128 KiB python -c MAX_ARG_STRLEN",
-            )
-        worker_size = len(live_history_sync.WORKER_SCRIPT.encode("utf-8"))
-        self.assertLess(worker_size, 126 * 1024)
+        opencode_io_size = (pkg / "opencode_v2_io.py").stat().st_size
+        self.assertLess(
+            opencode_io_size,
+            124 * 1024,
+            f"opencode_v2_io.py ({opencode_io_size} B) approaches Linux 128 KiB MAX_ARG_STRLEN",
+        )
+        self.assertLess(
+            (pkg / "history_reader.py").stat().st_size,
+            opencode_v2_io.HISTORY_SOURCE_MAX_PAYLOAD,
+        )
+        self.assertLess(len(reader._STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertLess(len(live_history_sync.STDIN_BOOTSTRAP.encode("utf-8")), 1024)
+        self.assertEqual(
+            live_history_sync.WORKER_SCRIPT,
+            (pkg / "live_history_worker.py").read_text(encoding="utf-8"),
+        )
+
+    def test_nested_stdin_bootstrap_executes_history_reader_and_live_worker_with_tiny_argv(
+        self,
+    ):
+        import sys
+        from oc_box import live_history_sync, oc_box as box
+
+        data = {
+            "id": "e" * 32,
+            "container": "c" * 64,
+            "home": self.tmp.name,
+            "opencode_version": "2.5.1",
+            "project": self.tmp.name,
+        }
+        fake_box = SimpleNamespace(
+            PACKAGE=box.PACKAGE,
+            CONTAINER_OPENCODE=box.CONTAINER_OPENCODE,
+            ContainerCommand=box.ContainerCommand,
+            BoxError=box.BoxError,
+            maintenance_host_env=lambda: {"PATH": "/usr/bin:/bin"},
+        )
+        lease = reader.Reader(fake_box, data, remaining=lambda: 60.0)
+        lease.child = SimpleNamespace(poll=lambda: None)
+        lease.connection = {
+            "url": "http://127.0.0.1:4096",
+            "password": "pw",
+            "workspace": data["id"],
+        }
+        cmd = lease.command(
+            [
+                "python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                live_history_sync.STDIN_BOOTSTRAP,
+            ]
+        )
+        # Every single argv element must be tiny (< 1 KiB), eliminating E2BIG.
+        self.assertLess(max(len(str(a).encode("utf-8")) for a in cmd), 1024)
+        self.assertTrue(cmd.stdin_prefix)
+
+        # Execute the real outer history_reader._STDIN_BOOTSTRAP -> inner
+        # live_history_sync.STDIN_BOOTSTRAP pipeline with a real LiveExportWorker
+        # handshake over OS pipes to prove zero BufferedReader read-ahead loss.
+        outer_cmd = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            reader._STDIN_BOOTSTRAP,
+            "command",
+            self.tmp.name,
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            live_history_sync.STDIN_BOOTSTRAP,
+        ]
+        wrapped = box.ContainerCommand(
+            outer_cmd,
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin_prefix=cmd.stdin_prefix,
+        )
+        with live_history_sync.LiveExportWorker(
+            {"url": "http://127.0.0.1:1", "password": "pw"},
+            self.tmp.name,
+            command=wrapped,
+            command_env=wrapped.environment,
+            version="2.5.1",
+            startup_timeout=10.0,
+        ) as worker:
+            self.assertTrue(worker._alive())
 
     def setUp(self):
         system = patch.object(reader, "_check_system_config")

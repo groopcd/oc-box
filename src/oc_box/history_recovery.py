@@ -232,7 +232,10 @@ def admit():
         _unchanged(path, source)
         yield
         return
-    with workspace_control.admission(path, timeout=min(5, remaining())):
+    budget_left = remaining()
+    if budget_left is None:
+        raise RecoveryError("invalid-command-scope")
+    with workspace_control.admission(path, timeout=min(5, budget_left)):
         _unchanged(path, source)
         token = ADMITTED.set(tag)
         try:

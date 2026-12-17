@@ -220,7 +220,7 @@ class ActivityLogTests(ActivityJournalFixture):
 
     def test_structured_history_record_fits_existing_journal_bounds(self):
         self.assertEqual(journal._MAX_RECORD_BYTES, 1024)
-        phase_metrics = frozenset(
+        pass_only_metrics = frozenset(
             {
                 "inventory_ms",
                 "db_hash_ms",
@@ -229,10 +229,23 @@ class ActivityLogTests(ActivityJournalFixture):
                 "archive_ms",
                 "destination_ms",
                 "db_fastpath_hits",
+                "pending_assistant_tail",
+                "pending_running_shell",
+                "pending_running_compaction",
+                "pending_active_session",
+                "pending_source_changed",
+                "pending_unavailable",
+                "bg_synced",
+                "bg_cli_fallback",
+                "bg_skipped_busy",
+                "bg_deferred_host",
+                "bg_deferred_large",
+                "bg_errors",
             }
         )
         metrics = {
-            name: journal.MAX_METRIC_VALUE for name in journal.METRICS - phase_metrics
+            name: journal.MAX_METRIC_VALUE
+            for name in journal.METRICS - pass_only_metrics
         }
         self.assertTrue(
             journal.record_event(
@@ -388,6 +401,63 @@ class ActivityLogTests(ActivityJournalFixture):
         records_with_unclean = journal.read_events(self.root, strict_snapshot=True)
         self.assertEqual(len(records_with_unclean), 4)
         self.assertEqual(records_with_unclean[-1]["reason"], "write-unclean")
+
+        # Pending reason & background stop-summary metrics stay bounded within 1024 B.
+        from oc_box import opencode_v2_io
+
+        pending_metric_names = tuple(
+            "pending_" + key.replace("-", "_")
+            for key in sorted(opencode_v2_io.PENDING_REASONS)
+        )
+        for name in pending_metric_names:
+            self.assertIn(name, journal.METRICS)
+        bg_metric_names = (
+            "bg_synced",
+            "bg_cli_fallback",
+            "bg_skipped_busy",
+            "bg_deferred_host",
+            "bg_deferred_large",
+            "bg_errors",
+        )
+        for name in bg_metric_names:
+            self.assertIn(name, journal.METRICS)
+        worst_pending = {
+            **worst_case,
+            **{name: journal.MAX_METRIC_VALUE for name in pending_metric_names},
+        }
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="start",
+                workspace="a" * 32,
+                outcome="failure",
+                exit_code=1,
+                duration_ms=2**53 - 1,
+                level="debug",
+                stage="post-stop-reader",
+                reason="pending",
+                metrics=worst_pending,
+                root=self.root,
+            )
+        )
+        bg_summary = {name: idx + 1 for idx, name in enumerate(bg_metric_names)}
+        self.assertTrue(
+            journal.record_event(
+                "history.pass",
+                command="start",
+                workspace="a" * 32,
+                outcome="success",
+                level="debug",
+                stage="private-endpoint",
+                metrics=bg_summary,
+                root=self.root,
+            )
+        )
+        for line in self.active.read_bytes().splitlines(keepends=True):
+            self.assertLessEqual(len(line), journal._MAX_RECORD_BYTES)
+        records_all = journal.read_events(self.root, strict_snapshot=True)
+        self.assertEqual(records_all[-2]["metrics"], worst_pending)
+        self.assertEqual(records_all[-1]["metrics"], bg_summary)
 
         # Invalid metric names, negative, oversized, non-int values must be rejected.
         before = self.active.read_bytes()
