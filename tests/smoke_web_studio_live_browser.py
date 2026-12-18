@@ -8,6 +8,7 @@ optional `pyte`, verifying:
   - Fluid full-width Chat expansion in Chat focus (>1000px) & hidden Refresh button
   - Live Chat auto-refresh when a new turn arrives on the native OpenCode server
   - Live Status renders a fresh sample while a transcript poll response is held
+  - The composer queues a prompt while a Status response is held
   - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
@@ -107,6 +108,8 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "ENTER_SEND_ACK_OK"
         elif "BUTTON_SEND_PROBE" in u_str:
             reply = "BUTTON_SEND_ACK_OK"
+        elif "STATUS_HELD_SEND_PROBE" in u_str:
+            reply = "STATUS_HELD_SEND_ACK_OK"
         elif "ATTACH_SEND_PROBE" in u_str:
             reply = "ATTACH_SEND_ACK_OK"
         elif "SECOND_TURN_TRIGGER" in u_str:
@@ -271,7 +274,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             )
             conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": s1}}
 
-            def local_api(_b, _d, c, m, p, v=None):
+            def local_api(_b, _d, c, m, p, v=None, *, timeout=None):
                 return native_api(c["url"], c["password"], m, p, v)
 
             def local_duplex_command(b):
@@ -292,7 +295,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 cmd = [sys.executable, *args[1:]] if (args and args[0] == "python3") else list(args)
                 return box.ContainerCommand(cmd, {{"PATH": "/usr/bin:/bin"}})
 
-            def fake_sidebar(self, active_session=None):
+            def fake_sidebar(self, active_session=None, *, deadline=None, check=None):
                 return {{
                     "session_id": active_session or s1,
                     "title": "web studio",
@@ -468,13 +471,18 @@ def run_browser_smoke(
                   const transcript = window.studioFixtureHeldTranscript = {
                     armed: false, release: null, statusStampBeforeReply: null,
                   };
+                  const status = window.studioFixtureHeldStatus = {
+                    armed: false, release: null, queued: false,
+                  };
                   window.fetch = async (url, options) => {
                     const fixture = window.studioFixtureLostReceipt;
                     const opcode = url === `${location.origin}/oc-box/studio/chat`
                       ? options?.body?.[4] : undefined;
                     const drop = fixture.action !== 0 && opcode === fixture.action;
                     const holdTranscript = opcode === 1 && transcript.armed;
+                    const holdStatus = opcode === 6 && status.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
+                    const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
                     if (drop && response.ok) {
                       await response.arrayBuffer();
@@ -485,6 +493,14 @@ def run_browser_smoke(
                       transcript.armed = false;
                       await new Promise(resolve => { transcript.release = resolve; });
                       transcript.release = null;
+                    }
+                    if (holdStatus && response.ok && status.armed) {
+                      status.armed = false;
+                      await new Promise(resolve => { status.release = resolve; });
+                      status.release = null;
+                    }
+                    if (sendDuringHold && response.ok && status.release !== null) {
+                      status.queued = (await response.clone().json()).status === "queued";
                     }
                     if (statusDuringHold && response.ok && transcript.release !== null &&
                         transcript.statusStampBeforeReply === null) {
@@ -901,6 +917,31 @@ def run_browser_smoke(
                       probe.armed = false;
                       probe.release?.();
                     }""")
+                # The composer should be able to submit without waiting for a
+                # background metrics reply to reach the inspector.
+                try:
+                    page.evaluate(
+                        "() => { window.studioFixtureHeldStatus.armed = true; }"
+                    )
+                    page.wait_for_function(
+                        "() => window.studioFixtureHeldStatus.release !== null",
+                        timeout=15_000,
+                    )
+                    editor.fill("STATUS_HELD_SEND_PROBE")
+                    expect(editor).to_have_value("STATUS_HELD_SEND_PROBE")
+                    editor.press("Enter")
+                    page.wait_for_function(
+                        """() => window.studioFixtureHeldStatus.release !== null &&
+                                  window.studioFixtureHeldStatus.queued""",
+                        timeout=15_000,
+                    )
+                    expect(editor).to_have_value("")
+                finally:
+                    page.evaluate("""() => {
+                      const probe = window.studioFixtureHeldStatus;
+                      probe.armed = false;
+                      probe.release?.();
+                    }""")
                 # Verify Backup/Restore tab is removed in live Studio
                 tab_labels = page.evaluate(
                     """() => [...document.querySelectorAll("#studio-approved-panels button")].map(b => b.textContent.trim())"""
@@ -1233,6 +1274,7 @@ def run_browser_smoke(
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,
+                    "send_while_status_held": True,
                     "term_rows_1600": term_1600["rows"],
                     "term_rows_1440": term_1440["rows"],
                     "page_errors": page_errors,
