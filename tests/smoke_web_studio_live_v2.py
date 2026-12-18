@@ -185,7 +185,9 @@ def main():
                 cid = "a" * 64
                 started_at = "2026-12-13T00:00:00Z"
 
-                def local_api(_box, _data, conn, method, path, payload=None):
+                def local_api(
+                    _box, _data, conn, method, path, payload=None, *, timeout=None
+                ):
                     return native_api(
                         conn["url"], conn["password"], method, path, payload
                     )

@@ -72,7 +72,7 @@ if __package__:
     )
     from .web_manager_access import Capability
     from .web_manager_operations import Operation, State, Status
-    from .web_manager_stock_session import valid_session
+    from .web_manager_stock_session import is_active_root, valid_session
 else:
     import native_tabs
     import opencode_compat
@@ -111,7 +111,7 @@ else:
     import workspace_service
     from web_manager_access import Capability
     from web_manager_operations import Operation, State, Status
-    from web_manager_stock_session import valid_session
+    from web_manager_stock_session import is_active_root, valid_session
 
 
 LIVE_GRANT_SECONDS = 12 * 3600
@@ -1610,58 +1610,61 @@ class AttachedStudioOwner:
         return {"ok": False, "message": "Unknown settings section."}
 
     def resolve_session(self, requested=None):
-        """Resolve explicit --session, verified TUI tab, active owner session, or latest root."""
+        """Resolve an explicit, remembered, or recent root eligible for pairing."""
+        directory = self.workdir
+
+        def verify(candidate, request):
+            detail = request("GET", "/api/session/" + candidate)
+            return (
+                type(detail) is dict
+                and detail.keys() == {"data"}
+                and is_active_root(detail["data"], candidate, directory)
+            )
+
         if requested is not None:
             if not valid_session(requested):
                 raise AttachedStudioError(f"Invalid session ID: {requested}")
             try:
-                detail = self._unwrap_session(
-                    self.api_request("GET", "/api/session/" + requested)
-                )
+                supported = verify(requested, self.api_request)
             except Exception as exc:
                 raise AttachedStudioError(
                     f"Session {requested} was not found in this workspace."
                 ) from exc
-            if (
-                not isinstance(detail, dict)
-                or detail.get("id") != requested
-                or detail.get("parentID") is not None
-                or (detail.get("time") or {}).get("archived") is not None
-            ):
+            if not supported:
                 raise AttachedStudioError(
                     f"Session {requested} is not an active root session in this workspace."
                 )
             return requested
 
-        tab_ids, _, tui_active = self._open_tui_tabs()
-        candidates = []
-        for sid in (tui_active, self._connection.get("session"), *(tab_ids[:1])):
-            if isinstance(sid, str) and valid_session(sid) and sid not in candidates:
-                candidates.append(sid)
-        for candidate in candidates:
+        # A stale saved selection can lead to several fallback reads. Give
+        # them one budget instead of waiting a full native timeout per root.
+        deadline = monotonic() + 60
+        request = self._live_read_api(deadline, None)
+        checked = set()
+
+        def eligible(candidate):
+            if not valid_session(candidate) or candidate in checked:
+                return False
+            checked.add(candidate)
             try:
-                detail = self._unwrap_session(
-                    self.api_request("GET", "/api/session/" + candidate)
-                )
-                if (
-                    isinstance(detail, dict)
-                    and detail.get("id") == candidate
-                    and not detail.get("parentID")
-                    and not (
-                        isinstance(detail.get("time"), dict)
-                        and detail["time"].get("archived") is not None
-                    )
-                ):
-                    return candidate
+                return verify(candidate, request)
             except Exception:
-                pass
+                return False
+
+        owner_session = self._connection.get("session")
+        if eligible(owner_session):
+            return owner_session
+        tab_ids, _, tui_active = self._open_tui_tabs(deadline=deadline)
+        for candidate in (tui_active, *tab_ids[:1]):
+            if eligible(candidate):
+                return candidate
 
         try:
             query = (
                 "/api/session?parentID=null&archived=false&limit=20&directory="
-                + quote(self.workdir, safe="")
+                + quote(directory, safe="")
             )
-            payload = self.api_request("GET", query)
+            payload = request("GET", query)
             rows = (
                 payload.get("data", [])
                 if isinstance(payload, dict)
@@ -1669,23 +1672,9 @@ class AttachedStudioOwner:
                 if isinstance(payload, list)
                 else []
             )
-            roots = [
-                row
-                for row in rows
-                if isinstance(row, dict)
-                and isinstance(row.get("id"), str)
-                and valid_session(row["id"])
-                and not row.get("parentID")
-            ]
-            if roots:
-                active = [
-                    row
-                    for row in roots
-                    if not isinstance(row.get("time"), dict)
-                    or row["time"].get("archived") is None
-                ]
-                if active:
-                    return active[0]["id"]
+            for row in rows[:20]:
+                if type(row) is dict and eligible(row.get("id")):
+                    return row["id"]
         except Exception:
             pass
         return None

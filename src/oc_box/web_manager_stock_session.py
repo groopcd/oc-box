@@ -114,14 +114,14 @@ def selected_session(origin, session, directory, *, live=False):
     )
 
 
-def _session_row(row, plan, *, project=None, child=False):
+def _session_project(row, session, directory, *, project=None, child=False):
     if (
         type(row) is not dict
         or not valid_session(ident := row.get("id"))
         or type(project_id := row.get("projectID")) is not str
         or _PROJECT.fullmatch(project_id) is None
         or (project is not None and project_id != project)
-        or row.get("location") != {"directory": plan.directory}
+        or row.get("location") != {"directory": directory}
         or type(times := row.get("time")) is not dict
         or "archived" in times
         or any(
@@ -129,11 +129,25 @@ def _session_row(row, plan, *, project=None, child=False):
             for key in ("created", "updated")
         )
         or (
-            (row.get("parentID") != plan.session or ident == plan.session)
+            (row.get("parentID") != session or ident == session)
             if child
-            else ("parentID" in row or ident != plan.session)
+            else ("parentID" in row or ident != session)
         )
     ):
+        return None
+    return project_id
+
+
+def is_active_root(row, session, directory):
+    """Use the same selected-root checks as the pairing request."""
+    return _session_project(row, session, directory) is not None
+
+
+def _session_row(row, plan, *, project=None, child=False):
+    project_id = _session_project(
+        row, plan.session, plan.directory, project=project, child=child
+    )
+    if project_id is None:
         native._refuse()
     return project_id
 

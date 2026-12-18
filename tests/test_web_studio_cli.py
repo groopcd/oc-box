@@ -80,6 +80,12 @@ class DefaultWebStudioCliTests(unittest.TestCase):
         self.assertEqual(so.session, "ses_fixture")
 
     def test_running_workspace_attaches_directly_without_lock_or_vault(self):
+        cases = (
+            ([], None, False, False),
+            (["--session", "ses_explicit"], "ses_explicit", False, False),
+            (["--read-only"], "ses_running_root", True, False),
+            (["--send-only"], "ses_running_root", False, True),
+        )
         fake_attached = service.AttachedControl(
             {
                 "url": "http://127.0.0.1:41234",
@@ -112,17 +118,20 @@ class DefaultWebStudioCliTests(unittest.TestCase):
                 box, "launch_credentials", side_effect=AssertionError("vault")
             ),
         ):
-            rc = box.main(["web", "--no-open"])
-        self.assertEqual(rc, 0)
-        attach_ctl.assert_called_once()
-        run_live.assert_called_once()
-        _, kwargs = run_live.call_args
-        self.assertFalse(kwargs["owning"])
-        self.assertIs(kwargs["control_socket"], fake_attached.stream)
-        self.assertTrue(kwargs["no_open"])
-        self.assertEqual(kwargs["requested_session"], "ses_running_root")
-        self.assertFalse(kwargs["read_only"])
-        self.assertFalse(kwargs["send_only"])
+            for flags, _, _, _ in cases:
+                with self.subTest(flags=flags):
+                    self.assertEqual(box.main(["web", "--no-open", *flags]), 0)
+        self.assertEqual(attach_ctl.call_count, len(cases))
+        for (_, session, read_only, send_only), call in zip(
+            cases, run_live.call_args_list, strict=True
+        ):
+            kwargs = call.kwargs
+            self.assertFalse(kwargs["owning"])
+            self.assertIs(kwargs["control_socket"], fake_attached.stream)
+            self.assertTrue(kwargs["no_open"])
+            self.assertEqual(kwargs["requested_session"], session)
+            self.assertEqual(kwargs["read_only"], read_only)
+            self.assertEqual(kwargs["send_only"], send_only)
 
     def test_attach_rejects_owner_only_flags(self):
         for flag in ("--no-vault", "--live-history-sync", "--no-live-history-sync"):

@@ -3763,6 +3763,11 @@ def web_session(box, data, connection, args):
             from . import web_studio_attach
         else:
             import web_studio_attach
+        read_only = getattr(args, "web_read_only", False)
+        send_only = getattr(args, "web_send_only", False)
+        requested = getattr(args, "web_session", None)
+        if requested is None and (launch_ctx["owning"] or read_only or send_only):
+            requested = connection.get("session")
         try:
             code, pending_backup = web_studio_attach.run_live_studio(
                 box,
@@ -3772,12 +3777,11 @@ def web_session(box, data, connection, args):
                 owning=launch_ctx["owning"],
                 owner=launch_ctx["owner"],
                 control_socket=launch_ctx["control_socket"],
-                requested_session=getattr(args, "web_session", None)
-                or connection.get("session"),
+                requested_session=requested,
                 port=getattr(args, "port", 0),
                 no_open=getattr(args, "no_open", False),
-                read_only=getattr(args, "web_read_only", False),
-                send_only=getattr(args, "web_send_only", False),
+                read_only=read_only,
+                send_only=send_only,
                 ssh_mode=getattr(args, "web_ssh", False),
                 port_hints=getattr(args, "_web_ssh_port_hints", None),
                 ssh_nonce=getattr(args, "_web_ssh_nonce", None),

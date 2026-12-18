@@ -5,6 +5,7 @@ OpenCode 2.x server and real `web_studio_attach.run_live_studio(...)` without
 optional `pyte`, verifying:
   - Assistant pure-DOM Markdown rendering & XSS safety (javascript:/script blocked)
   - Unclipped long assistant messages (>9 KiB) while preserving literal user text
+  - Fallback to an eligible workspace root when the owner remembers another directory
   - Fluid full-width Chat expansion in Chat focus (>1000px) & hidden Refresh button
   - Live Chat auto-refresh when a new turn arrives on the native OpenCode server
   - Live Status renders a fresh sample while a transcript poll response is held
@@ -210,6 +211,15 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             capture_output=True, text=True, timeout=45, check=True,
         )
 
+        # A live owner can remember a root from a different native location.
+        # The attached Studio should choose a root for the registered workspace.
+        other_project = root / "other-project"
+        other_project.mkdir()
+        remembered = native_api(url, pw, "POST", "/api/session", {{
+            "location": {{"directory": str(other_project)}},
+            "title": "Other fixture project",
+        }})["data"]["id"]
+
         def verify_questions():
             forms = f"/api/session/{{s1}}/form"
             def seed_question(route, title, *, multiple=False):
@@ -272,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 }},
                 root=state,
             )
-            conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": s1}}
+            conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": remembered}}
 
             def local_api(_b, _d, c, m, p, v=None, *, timeout=None):
                 return native_api(c["url"], c["password"], m, p, v)
@@ -1269,6 +1279,7 @@ def run_browser_smoke(
                     "browser": browser_name,
                     "version": browser_version,
                     "native_version": native_version[1].decode("ascii"),
+                    "workspace_root_fallback": True,
                     "questions_checked": expects_questions,
                     "original_view_absent": True,
                     "focus_md_w": focus_md_w,
