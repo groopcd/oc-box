@@ -866,3 +866,14 @@ jobs:
       action: ${{ endsWith(github.event.release.tag_name || inputs.release_tag, '.dev0') && 'preview' || 'announce' }}
     secrets:
       BUFFER_API_KEY: ${{ !endsWith(github.event.release.tag_name || inputs.release_tag, '.dev0') && secrets.BUFFER_API_KEY || '' }}
+
+  changelog:
+    needs: github_release
+    if: needs.github_release.result == 'success'
+    permissions:
+      actions: write
+    # GitHub-token publication does not emit a release workflow event. Dispatch
+    # independently of PyPI approval and announcements once the release is public.
+    uses: ./.github/workflows/refresh-release-changelog.yml
+    with:
+      release_tag: ${{ inputs.release_tag }}

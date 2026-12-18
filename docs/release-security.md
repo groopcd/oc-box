@@ -15,6 +15,17 @@ Both `master` (stable) and `devel` (prerelease) use the same policy:
 | Weekly or on demand | Run **Scheduled security reports** from `master`. It snapshots both branch tips, records their exact commits, uploads CodeQL results to GitHub Code Scanning and summarizes Python dependency advisories. Findings are advisory. A failed or missing scan is unknown, not clean. Dependabot security alerts track the default branch; weekly Actions/Python version-update PRs target both branches. Neither auto-merges. |
 | Release candidate | From the appropriate channel branch, run **Build and publish Python package** with `publish=false` and no tag for the selected branch commit. Review the candidate SHA and all jobs before creating/publishing a GitHub release. If the branch advanced, publish only the reviewed commit, not the moving tip. With GitHub Immutable Releases, create the GitHub release as a **draft** targeting the reviewed tag and dispatch **Build and publish Python package** with `publish=true` and `release_tag=<tag>` from the matching channel branch: `build` produces deterministic wheel and sdist archives using `SOURCE_DATE_EPOCH` from the candidate commit timestamp while running strictly read-only (`contents: read`), and after all gates pass, `github_release` re-fetches the live draft, rechecks PyPI absence and channel-head/pagination eligibility, attaches the exact verified wheel, sdist, `validated-identity.json`, and `SHA256SUMS` to the draft, publishes it atomically, and checks the public updater catalogue before the OIDC-only `publish` job uploads to PyPI. Already-published releases (`on: release: types: [published]` or manual `publish=true` retries) skip `github_release` and run the published-release verification path unchanged; [marked Studio releases](../CONTRIBUTING.md#studio-exact-byte-publication) require an explicit same-source dispatch against the already-published immutable GitHub release and stage/verify its accepted package assets instead of running `github_release`. |
 
+The [website changelog](https://oc-box.org/changelog/) refreshes after a stable
+or development GitHub release is published. A release published directly on
+GitHub triggers the changelog workflow; the package workflow also dispatches
+it after verifying a release it published with `GITHUB_TOKEN`, since that
+publication does not start a second release-event workflow. Both paths build
+Pages from `master` and verify the triggering tag in the public immutable
+release catalogue. The build embeds notes for both channels and passes CodeQL
+and npm audit before deployment. An unavailable or unverified release fails
+the refresh without replacing the current site; re-run the failed Pages build
+once the release is public. Changelog refresh does not block the PyPI upload.
+
 The release workflow runs the full per-branch source and package CI matrix
 (including native smoke tests), the seven distro dependency checks, CodeQL
 (Python, JavaScript/TypeScript and GitHub Actions), and `pip-audit` on the resolved

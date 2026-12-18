@@ -64,6 +64,61 @@ def evaluate(value, context):
     )
 
 
+class ChangelogWorkflowTests(unittest.TestCase):
+    def test_release_routes_share_a_master_dispatch_without_a_release_write_token(self):
+        workflows = APP / ".github/workflows"
+        refresh = (workflows / "refresh-release-changelog.yml").read_text()
+        publish = job((workflows / "publish.yml").read_text(), "changelog")
+        pages = (workflows / "docs-pages.yml").read_text()
+        self.assertIn("  release:\n    types: [published]\n", refresh)
+        self.assertIn("  workflow_call:\n", refresh)
+        self.assertIn("needs: github_release", publish)
+        self.assertIn("if: needs.github_release.result == 'success'", publish)
+        self.assertIn(
+            "uses: ./.github/workflows/refresh-release-changelog.yml", publish
+        )
+        self.assertIn("actions: write", publish)
+        self.assertNotIn("contents: write", job(refresh, "dispatch"))
+        self.assertIn("github.ref == 'refs/heads/master'", job(pages, "build"))
+        self.assertIn("needs: [build, codeql]", job(pages, "deploy"))
+
+        script = textwrap.dedent(
+            job(refresh, "dispatch").split("        run: |\n", 1)[1]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            gh = Path(temporary) / "gh"
+            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            gh.chmod(0o700)
+            for tag in ("v2.0.96", "v2.1.68.dev0", "../../master", "v2.1.68.dev0\n"):
+                with self.subTest(tag=tag):
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        env={"PATH": f"{temporary}:{os.defpath}", "RELEASE_TAG": tag},
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if tag in ("v2.0.96", "v2.1.68.dev0"):
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(
+                            result.stdout.splitlines(),
+                            [
+                                "workflow",
+                                "run",
+                                "docs-pages.yml",
+                                "--repo",
+                                "groopcd/oc-box",
+                                "--ref",
+                                "master",
+                                "--raw-field",
+                                f"release_tag={tag}",
+                            ],
+                        )
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
+
+
 class AnnouncementWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
