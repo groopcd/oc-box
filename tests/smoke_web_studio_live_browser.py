@@ -7,6 +7,7 @@ optional `pyte`, verifying:
   - Unclipped long assistant messages (>9 KiB) while preserving literal user text
   - Fluid full-width Chat expansion in Chat focus (>1000px) & hidden Refresh button
   - Live Chat auto-refresh when a new turn arrives on the native OpenCode server
+  - Live Status renders a fresh sample while a transcript poll response is held
   - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
@@ -354,6 +355,7 @@ def _measure_terminal(page) -> dict:
 def run_browser_smoke(
     opencode_bin: Path, browser_name: str, executable: Path | None
 ) -> dict:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect, sync_playwright
 
     master, slave = pty.openpty()
@@ -458,20 +460,37 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
-                # Drop the reply after the server handles the browser's real
-                # signed request, preserving native transport and Origin checks.
+                # Gate or drop replies only after the server handles the browser's
+                # real signed requests, preserving native transport and Origin checks.
                 page.add_init_script("""(() => {
                   const fetchNative = window.fetch.bind(window);
                   window.studioFixtureLostReceipt = { action: 0, count: 0 };
+                  const transcript = window.studioFixtureHeldTranscript = {
+                    armed: false, release: null, statusStampBeforeReply: null,
+                  };
                   window.fetch = async (url, options) => {
                     const fixture = window.studioFixtureLostReceipt;
-                    const drop = url === `${location.origin}/oc-box/studio/chat` &&
-                      fixture.action !== 0 && options?.body?.[4] === fixture.action;
+                    const opcode = url === `${location.origin}/oc-box/studio/chat`
+                      ? options?.body?.[4] : undefined;
+                    const drop = fixture.action !== 0 && opcode === fixture.action;
+                    const holdTranscript = opcode === 1 && transcript.armed;
+                    const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const response = await fetchNative(url, options);
                     if (drop && response.ok) {
                       await response.arrayBuffer();
                       fixture.count += 1;
                       throw new TypeError("Synthetic lost Studio response");
+                    }
+                    if (holdTranscript && response.ok && transcript.armed) {
+                      transcript.armed = false;
+                      await new Promise(resolve => { transcript.release = resolve; });
+                      transcript.release = null;
+                    }
+                    if (statusDuringHold && response.ok && transcript.release !== null &&
+                        transcript.statusStampBeforeReply === null) {
+                      transcript.statusStampBeforeReply = document.querySelector(
+                        "#studio-live-status .studio-live-stamp"
+                      )?.textContent ?? "";
                     }
                     return response;
                   };
@@ -849,6 +868,39 @@ def run_browser_smoke(
                     """() => document.querySelectorAll("#studio-live-status .studio-dash-card").length >= 6""",
                     timeout=15_000,
                 )
+                # Require a fresh visible Status sample from a request started
+                # after the transcript response is already waiting at the gate.
+                try:
+                    page.evaluate(
+                        "() => { window.studioFixtureHeldTranscript.armed = true; }"
+                    )
+                    page.wait_for_function(
+                        "() => window.studioFixtureHeldTranscript.release !== null",
+                        timeout=15_000,
+                    )
+                    try:
+                        page.wait_for_function(
+                            """() => {
+                              const probe = window.studioFixtureHeldTranscript;
+                              const stamp = document.querySelector("#studio-live-status .studio-live-stamp");
+                              return probe.release !== null && probe.statusStampBeforeReply !== null &&
+                                !!stamp?.textContent && stamp.textContent !== probe.statusStampBeforeReply;
+                            }""",
+                            timeout=15_000,
+                        )
+                    except PlaywrightTimeoutError as exc:
+                        raise AssertionError(
+                            "Studio Status did not render a fresh sample while the transcript response was held"
+                        ) from exc
+                    expect(
+                        page.locator("#studio-live-status .studio-live-stamp")
+                    ).to_be_visible()
+                finally:
+                    page.evaluate("""() => {
+                      const probe = window.studioFixtureHeldTranscript;
+                      probe.armed = false;
+                      probe.release?.();
+                    }""")
                 # Verify Backup/Restore tab is removed in live Studio
                 tab_labels = page.evaluate(
                     """() => [...document.querySelectorAll("#studio-approved-panels button")].map(b => b.textContent.trim())"""
@@ -1180,6 +1232,7 @@ def run_browser_smoke(
                     "original_view_absent": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
+                    "status_refresh_while_transcript_held": True,
                     "term_rows_1600": term_1600["rows"],
                     "term_rows_1440": term_1440["rows"],
                     "page_errors": page_errors,
