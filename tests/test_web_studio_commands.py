@@ -243,7 +243,11 @@ class LiveSessionRailActivityTests(unittest.TestCase):
             return {}
 
         fake = _make_fake_owner(api)
-        fake._open_tui_tabs = lambda: (["ses_tab1", "ses_tab2"], "valid", "ses_tab1")
+        fake._open_tui_tabs = lambda **_options: (
+            ["ses_tab1", "ses_tab2"],
+            "valid",
+            "ses_tab1",
+        )
 
         # Poll 1: baselines updated without extra message peeks
         r1 = fake.live_session_rail(active_session="ses_tab1")

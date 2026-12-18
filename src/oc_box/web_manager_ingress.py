@@ -4,6 +4,7 @@ import base64
 from dataclasses import dataclass
 from enum import Enum
 import re
+import select
 import socket
 import ssl
 from threading import Lock
@@ -42,6 +43,7 @@ _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
 _CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
+_CHAT_REPLY_CHUNK = 16 * 1024
 _CHAT_PREVIEW_REPLY_MAX = 6 * 1024 * 1024
 _LARGE_CHAT_READ_SECONDS = 15.0
 _LARGE_CHAT_STALL_SECONDS = 3.0
@@ -409,6 +411,7 @@ class _RequestExchange:
     _write_workspace_action: Callable | None = None
     _tree_alive: Callable | None = None
     _write_tree_result: Callable | None = None
+    _write_chat_read: Callable | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1709,6 +1712,51 @@ def _exchange(
                 )
             )
 
+        def write_chat_read(candidate, body, effect_deadline, release_chunk):
+            nonlocal written
+            if (
+                written
+                or operation is not Operation.CHAT
+                or site.role is not ports.Role.MANAGER
+                or type(body) is not bytes
+                or not 0 < len(body) <= _CHAT_REPLY_MAX
+                or not local(candidate)
+                or not no_surplus()
+            ):
+                return False
+            end = min(deadline, effect_deadline)
+            raw = memoryview(page.reply(body, b"application/json"))
+            poller = select.poll()
+            written = True  # A partial reply must never allow a second write.
+            # no_surplus() set nonblocking mode. Never probe or otherwise read
+            # the socket between retries of the same TLS write.
+            for offset in range(0, len(raw), _CHAT_REPLY_CHUNK):
+                chunk = raw[offset : offset + _CHAT_REPLY_CHUNK]
+                while chunk:
+                    if not local(candidate) or monotonic() >= end:
+                        return False
+                    if not coordinator._scope_current(deadline=end):
+                        coordinator.fence()
+                        return False
+                    try:
+                        with release_chunk() as allowed:
+                            if not allowed or monotonic() >= end:
+                                return False
+                            sent = stream.send(chunk)
+                    except ssl.SSLWantReadError:
+                        events = select.POLLIN
+                    except (BlockingIOError, ssl.SSLWantWriteError):
+                        events = select.POLLOUT
+                    else:
+                        if sent <= 0:
+                            return False
+                        chunk = chunk[sent:]
+                        continue
+                    # The exact-grant lock is free while the peer drains.
+                    poller.register(stream, events)
+                    poller.poll(max(1, min(100, int((end - monotonic()) * 1000))))
+            return True
+
         def write_review_action(
             candidate, body, effect_deadline, propose, status, codes
         ):
@@ -1881,6 +1929,7 @@ def _exchange(
             write_workspace_action,
             tree_alive,
             write_tree_result,
+            write_chat_read,
         )
         chat_payload = None
         if operation is Operation.CHAT:

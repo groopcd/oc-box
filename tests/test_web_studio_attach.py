@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,7 @@ from unittest.mock import Mock, patch
 from oc_box import (
     native_tabs,
     oc_box as box,
+    status_report,
     web_manager_access as access,
     web_manager_native_pair as pairing,
     web_manager_operations as operations,
@@ -438,7 +440,7 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
             box=SimpleNamespace(container_project=lambda d: "/proj/demo")
         )
         fake.data = {"id": "a" * 32, "container": "c1", "project": "/proj/demo"}
-        fake._open_tui_tabs = lambda: (
+        fake._open_tui_tabs = lambda **_options: (
             ["ses_tab1", "ses_tab2", "ses_tab3"],
             "valid",
             "ses_tab1",
@@ -502,6 +504,8 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 box.atomic_json(ws_path, ws_data)
                 fake = object.__new__(attach.AttachedStudioOwner)
                 fake._host_sampler = None
+                fake._status_lock = Lock()
+                fake._cpu_sampler = status_report.ContainerCpuSampler(max_entries=4)
                 fake._engine_env = {}
                 fake._identity = SimpleNamespace(container_id="b" * 64)
                 fake._connection = {"workspace": ws_data["id"]}
@@ -589,8 +593,14 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                     ]
                 )
 
-                with patch.object(box, "podman", side_effect=fake_podman):
-                    snap = fake.live_status_snapshot()
+                with patch.object(box, "podman", side_effect=fake_podman) as podman:
+                    snap = fake.live_status_snapshot(deadline=monotonic() + 2)
+                self.assertTrue(
+                    any(call.args[0] == "stats" for call in podman.call_args_list)
+                )
+                for call in podman.call_args_list:
+                    self.assertGreater(call.kwargs["timeout"], 0)
+                    self.assertLessEqual(call.kwargs["timeout"], 2)
                 self.assertIn("host", snap)
                 self.assertIn("workspace", snap)
                 self.assertEqual(snap["workspace"]["name"], "demo")
@@ -618,7 +628,7 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                         )
                     return fake_podman(*args, **kwargs)
 
-                fake._cpu_sampler = None
+                fake._cpu_sampler = status_report.ContainerCpuSampler(max_entries=4)
                 with patch.object(box, "podman", side_effect=fake_podman_delta):
                     snap_a = fake.live_status_snapshot()
                     snap_b = fake.live_status_snapshot()
@@ -627,6 +637,21 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 )
                 self.assertAlmostEqual(
                     snap_b["workspace"]["metrics"]["cpu_percent"], 400.0
+                )
+
+                # The limits action can still finish while a periodic sample
+                # owns the samplers. It must not start another metrics read.
+                with (
+                    fake._status_lock,
+                    patch.object(box, "podman", side_effect=fake_podman) as podman,
+                ):
+                    limits = fake.apply_live_limits(
+                        {"pids": 4096}, deadline=monotonic() + 2
+                    )
+                self.assertTrue(limits["ok"], limits)
+                self.assertIsNone(limits["status"])
+                self.assertFalse(
+                    any(call.args[0] == "stats" for call in podman.call_args_list)
                 )
 
                 settings = fake.live_settings_read()

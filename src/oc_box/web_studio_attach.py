@@ -277,6 +277,7 @@ class AttachedStudioOwner:
         self._gateway_claimed = False
         self._reviewed_gateway = None
         self._lock = Lock()
+        self._status_lock = Lock()
         self._host_sampler = None
         if __package__:
             from . import status_report as _status_report
@@ -356,9 +357,10 @@ class AttachedStudioOwner:
             self._gateway_claimed = True
             return True
 
-    def api_request(self, method, target, value=None):
+    def api_request(self, method, target, value=None, *, timeout=None):
         if not self._in_original_scope():
             raise AttachedStudioError("Live workspace service is no longer available.")
+        timeout_option = {"timeout": timeout} if timeout is not None else {}
         return workspace_service.api(
             self.owner.box,
             self.pinned_data(),
@@ -366,7 +368,30 @@ class AttachedStudioOwner:
             method,
             target,
             value,
+            **timeout_option,
         )
+
+    @staticmethod
+    def _read_timeout(deadline, maximum):
+        if deadline is None:
+            return maximum
+        remaining = min(maximum, deadline - monotonic())
+        if remaining <= 0:
+            raise AttachedStudioError("Live workspace read expired.")
+        return remaining
+
+    def _live_read_api(self, deadline, check):
+        if deadline is None:
+            return self.api_request
+
+        def request(method, target, value=None):
+            if check is not None:
+                check()
+            return self.api_request(
+                method, target, value, timeout=self._read_timeout(deadline, 60)
+            )
+
+        return request
 
     def session_catalog(self):
         return tui_sessions.SessionCatalog(
@@ -382,22 +407,27 @@ class AttachedStudioOwner:
             return detail["data"]
         return detail
 
-    def _open_tui_tabs(self):
+    def _open_tui_tabs(self, *, deadline=None, check=None):
         """Read verified open TUI tabs via ui_state or saved tabs.json."""
         try:
             metadata = ui_state._metadata(self._connection)
             if metadata is not None:
                 snap = ui_state.verified_snapshot(
                     {"metadata": metadata, "directory": self.workdir},
-                    self.api_request,
+                    self._live_read_api(deadline, check),
                 )
                 if snap.status == "valid":
                     return list(snap.tabs), "valid", snap.activeRoot
         except Exception:
             pass
         try:
+            if check is not None:
+                check()
             snap = native_tabs.inspect(
-                self.owner.box, self.pinned_data(), connection=self._connection
+                self.owner.box,
+                self.pinned_data(),
+                connection=self._connection,
+                timeout=self._read_timeout(deadline, 2),
             )
             if snap.status == "valid":
                 return list(snap.tabs), "saved", None
@@ -440,9 +470,10 @@ class AttachedStudioOwner:
             "lastAssistant": last_assistant,
         }
 
-    def live_session_rail(self, active_session=None):
+    def live_session_rail(self, active_session=None, *, deadline=None, check=None):
         """Bounded live Studio session rail catalog (TUI tabs + history + archived)."""
-        tab_ids, tui_status, _ = self._open_tui_tabs()
+        api_request = self._live_read_api(deadline, check)
+        tab_ids, tui_status, _ = self._open_tui_tabs(deadline=deadline, check=check)
         tab_ids = [
             sid for sid in tab_ids if isinstance(sid, str) and valid_session(sid)
         ][:64]
@@ -452,7 +483,7 @@ class AttachedStudioOwner:
             query = "/api/session?parentID=null&limit=100&directory=" + quote(
                 self.workdir, safe=""
             )
-            payload = self.api_request("GET", query)
+            payload = api_request("GET", query)
             raw_rows = (
                 payload.get("data", [])
                 if isinstance(payload, dict)
@@ -473,7 +504,7 @@ class AttachedStudioOwner:
 
         running_ids = set()
         try:
-            active_payload = self.api_request("GET", "/api/session/active")
+            active_payload = api_request("GET", "/api/session/active")
             active_map = (
                 active_payload.get("data")
                 if isinstance(active_payload, dict)
@@ -493,7 +524,7 @@ class AttachedStudioOwner:
             if sid not in by_id:
                 try:
                     detail = self._unwrap_session(
-                        self.api_request("GET", "/api/session/" + sid)
+                        api_request("GET", "/api/session/" + sid)
                     )
                     if isinstance(detail, dict) and detail.get("id") == sid:
                         by_id[sid] = detail
@@ -531,7 +562,7 @@ class AttachedStudioOwner:
                     candidates.append(sid)
             for sid in candidates[:4]:
                 try:
-                    mp = self.api_request(
+                    mp = api_request(
                         "GET",
                         f"/api/session/{sid}/message?limit=1&order=desc&type=assistant",
                     )
@@ -631,8 +662,9 @@ class AttachedStudioOwner:
             "archived": archived[:100],
         }
 
-    def live_session_sidebar(self, active_session=None):
+    def live_session_sidebar(self, active_session=None, *, deadline=None, check=None):
         """Collect OpenCode right-sidebar context for the active Studio session."""
+        api_request = self._live_read_api(deadline, check)
         sid = (
             active_session
             if isinstance(active_session, str) and valid_session(active_session)
@@ -702,7 +734,7 @@ class AttachedStudioOwner:
                     break
 
         try:
-            act = self.api_request("GET", "/api/session/active")
+            act = api_request("GET", "/api/session/active")
             if isinstance(act, dict) and isinstance(act.get("data"), dict):
                 active_map = act["data"]
         except Exception:
@@ -711,14 +743,14 @@ class AttachedStudioOwner:
         if sid is not None:
             try:
                 raw_det = self._unwrap_session(
-                    self.api_request("GET", "/api/session/" + sid)
+                    api_request("GET", "/api/session/" + sid)
                 )
                 if isinstance(raw_det, dict):
                     detail = raw_det
             except Exception:
                 pass
             try:
-                raw_usage = self.api_request(
+                raw_usage = api_request(
                     "GET", f"/api/experimental/session/{sid}/context/usage"
                 )
                 if isinstance(raw_usage, dict) and isinstance(
@@ -728,7 +760,7 @@ class AttachedStudioOwner:
             except Exception:
                 pass
             try:
-                raw_diff = self.api_request("GET", f"/api/session/{sid}/diff")
+                raw_diff = api_request("GET", f"/api/session/{sid}/diff")
                 items = (
                     raw_diff.get("data", [])
                     if isinstance(raw_diff, dict)
@@ -755,9 +787,7 @@ class AttachedStudioOwner:
                     from .web_studio_conversation import _job_is_live_running
                 else:
                     from web_studio_conversation import _job_is_live_running
-                raw_jobs = self.api_request(
-                    "GET", f"/api/experimental/job?sessionID={sid}"
-                )
+                raw_jobs = api_request("GET", f"/api/experimental/job?sessionID={sid}")
                 items = (
                     raw_jobs.get("data", [])
                     if isinstance(raw_jobs, dict)
@@ -807,7 +837,7 @@ class AttachedStudioOwner:
             except Exception:
                 pass
             try:
-                raw_ctx = self.api_request("GET", f"/api/session/{sid}/context")
+                raw_ctx = api_request("GET", f"/api/session/{sid}/context")
                 ctx_msgs = (
                     raw_ctx.get("data", [])
                     if isinstance(raw_ctx, dict)
@@ -820,7 +850,7 @@ class AttachedStudioOwner:
                 pass
             if not todos or not model_label:
                 try:
-                    raw_msgs = self.api_request(
+                    raw_msgs = api_request(
                         "GET", f"/api/session/{sid}/message?limit=100&order=desc"
                     )
                     msgs = (
@@ -835,7 +865,7 @@ class AttachedStudioOwner:
                     pass
 
         try:
-            raw_mcp = self.api_request("GET", "/api/mcp" + q)
+            raw_mcp = api_request("GET", "/api/mcp" + q)
             data = raw_mcp.get("data") if isinstance(raw_mcp, dict) else raw_mcp
             if isinstance(data, dict):
                 for name, info in list(data.items())[:25]:
@@ -869,7 +899,7 @@ class AttachedStudioOwner:
             pass
 
         try:
-            raw_pl = self.api_request("GET", "/api/plugin" + q)
+            raw_pl = api_request("GET", "/api/plugin" + q)
             items = (
                 raw_pl.get("data", [])
                 if isinstance(raw_pl, dict)
@@ -951,7 +981,9 @@ class AttachedStudioOwner:
             "features": features,
         }
 
-    def _collect_workspace_report(self, *, sample_metrics=True):
+    def _collect_workspace_report(
+        self, *, sample_metrics=True, deadline=None, check=None
+    ):
         """Collect live Podman inspect + stats report for this pinned workspace."""
         if __package__:
             from . import status_report
@@ -961,25 +993,16 @@ class AttachedStudioOwner:
         box = self.owner.box
         env = self._engine_env
 
-        def podman(*args, **kwargs):
-            return box.podman(*args, env=env, private=True, **kwargs)
-
-        cpu_sampler = None
-        if sample_metrics:
-            cpu_sampler = getattr(self, "_cpu_sampler", None)
-            if cpu_sampler is None:
-                lock = getattr(self, "_lock", None)
-                if lock is not None:
-                    with lock:
-                        cpu_sampler = getattr(self, "_cpu_sampler", None)
-                        if cpu_sampler is None:
-                            cpu_sampler = status_report.ContainerCpuSampler(
-                                max_entries=4
-                            )
-                            self._cpu_sampler = cpu_sampler
-                else:
-                    cpu_sampler = status_report.ContainerCpuSampler(max_entries=4)
-                    self._cpu_sampler = cpu_sampler
+        def podman(*args, timeout, **kwargs):
+            if check is not None:
+                check()
+            return box.podman(
+                *args,
+                env=env,
+                private=True,
+                timeout=self._read_timeout(deadline, timeout),
+                **kwargs,
+            )
 
         return status_report.collect_reports(
             [(self.owner.path, self.pinned_data())],
@@ -989,11 +1012,21 @@ class AttachedStudioOwner:
             include_storage=False,
             include_filesystems=False,
             sample_metrics=sample_metrics,
-            cpu_sampler=cpu_sampler,
+            cpu_sampler=self._cpu_sampler if sample_metrics else None,
         )
 
-    def live_status_snapshot(self):
+    def live_status_snapshot(self, *, deadline=None, check=None):
         """Live whole-host + workspace status metrics for auto-updating Studio cards."""
+        # A limits receipt must not wait behind a periodic snapshot (or vice
+        # versa). Both paths share the host and workspace CPU delta histories.
+        if not self._status_lock.acquire(blocking=False):
+            return None
+        try:
+            return self._live_status_snapshot(deadline=deadline, check=check)
+        finally:
+            self._status_lock.release()
+
+    def _live_status_snapshot(self, *, deadline, check):
         if __package__:
             from . import status_report, tui_backend
         else:
@@ -1038,7 +1071,7 @@ class AttachedStudioOwner:
         sampled_at = None
         item = None
         try:
-            report = self._collect_workspace_report()
+            report = self._collect_workspace_report(deadline=deadline, check=check)
             sampled_at = report.get("sampled_at")
             for row in report.get("workspaces", ()):
                 if isinstance(row, dict) and row.get("workspace_id") == wid:
@@ -1138,7 +1171,7 @@ class AttachedStudioOwner:
             }
         return {"sampled_at": sampled_at, "host": host, "workspace": ws_payload}
 
-    def apply_live_limits(self, payload):
+    def apply_live_limits(self, payload, *, deadline=None, check=None):
         """Apply live in-place CPU/memory/PIDs updates via the audited TUI actuators."""
         if not isinstance(payload, dict):
             return {"ok": False, "message": "Invalid resource limit request."}
@@ -1158,7 +1191,9 @@ class AttachedStudioOwner:
         wid = self.data["id"]
         box = self.owner.box
         try:
-            report = self._collect_workspace_report(sample_metrics=False)
+            report = self._collect_workspace_report(
+                sample_metrics=False, deadline=deadline, check=check
+            )
             item = next(
                 (
                     row
@@ -1267,7 +1302,7 @@ class AttachedStudioOwner:
         return {
             "ok": True,
             "message": " ".join(messages) or "Live resource limits updated.",
-            "status": self.live_status_snapshot(),
+            "status": self.live_status_snapshot(deadline=deadline, check=check),
         }
 
     def live_settings_read(self):
@@ -1659,10 +1694,13 @@ class AttachedStudioOwner:
         """Commit any staged OpenCode revert before delivering a new prompt/command."""
         return web_studio_commands.commit_staged_revert(self, session_id)
 
-    def live_command_catalog(self, active_session=None):
+    def live_command_catalog(self, active_session=None, *, deadline=None, check=None):
         """Collect bounded slash-command, skill, agent, and model metadata for Studio."""
         return web_studio_commands.live_command_catalog(
-            self, active_session=active_session
+            SimpleNamespace(
+                workdir=self.workdir, api_request=self._live_read_api(deadline, check)
+            ),
+            active_session=active_session,
         )
 
     def live_run_command(self, active_session, payload):

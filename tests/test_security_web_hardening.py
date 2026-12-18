@@ -1,6 +1,7 @@
 """Security regression tests for Track C web, TLS, SSH, ingress, and Markdown hardening."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import replace
 import hmac
@@ -356,7 +357,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._owner = object()
         state.coordinator = SimpleNamespace(
             _fenced=threading.Event(),
-            _active=SimpleNamespace(exchange=None),
+            _active=threading.local(),
         )
         state._read_only_chat = read_only
         state._send_only_chat = send_only
@@ -366,6 +367,10 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._chat_requires_read_grant = read_only or send_only
         state._chat_sequence = 0
         state._chat_active = None
+        state._chat_read_sequences = {}
+        state._chat_read_active = {}
+        state._chat_selection_epoch = 0
+        state._chat_selection_pending = False
         state._chat_send_blocked = False
         state._send_gate = stock_send.Gate()
         state._composer_gate = composer.Gate()
@@ -384,20 +389,27 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         state._chat = possession._ChatAdmission(document, mount, proof, chat_key)
         return state, chat_key
 
-    def _dispatch(self, state, data, relay, *, write_ok=True):
+    def _dispatch(
+        self, state, data, relay, *, write_ok=True, owner_current=lambda: True
+    ):
         replies = []
 
         def write_chat(_req, body, _dl):
             replies.append(json.loads(body.decode("utf-8")))
             return write_ok
 
+        def write_chat_read(request, body, deadline, release_chunk):
+            with release_chunk() as allowed:
+                return allowed and write_chat(request, body, deadline)
+
         exchange = SimpleNamespace(
             identity=object(),
             deadline=monotonic() + 30,
             current=lambda _req: True,
             local=lambda _req: True,
-            current_after_phase=lambda _req, _dl: True,
+            current_after_phase=lambda _req, _dl: owner_current(),
             _write_chat=write_chat,
+            _write_chat_read=write_chat_read,
         )
         state.coordinator._active.exchange = exchange
         req = ingress.Request(
@@ -703,6 +715,128 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                     f"unconfirmed kind={k_loss} dispatch must latch _chat_send_blocked",
                 )
 
+    def test_live_refresh_has_independent_workers_and_replay_high_water_marks(self):
+        state, key = self._make_possession()
+        sampling, release = threading.Event(), threading.Event()
+
+        def hold_status(_attempt, **_kw):
+            sampling.set()
+            self.assertTrue(release.wait(3))
+            return {"statusSample": True}
+
+        ordered = Mock(return_value="queued")
+        rail = Mock(return_value={"tuiTabs": []})
+        busy_status = Mock(return_value={"unexpected": True})
+        with (
+            patch.object(possession.owners, "_is_attached", return_value=True),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            status = _sign_chat(key, 3, 6)
+            future = pool.submit(self._dispatch, state, status, hold_status)
+            try:
+                self.assertTrue(sampling.wait(2))
+                self.assertEqual(
+                    self._dispatch(state, _sign_chat(key, 2, 5), rail),
+                    [{"tuiTabs": []}],
+                )
+                self.assertEqual(
+                    self._dispatch(state, _sign_chat(key, 1, 2, b"draft"), ordered),
+                    [{"status": "queued"}],
+                )
+                later = _sign_chat(key, 4, 6)
+                self.assertEqual(self._dispatch(state, later, busy_status), [])
+            finally:
+                release.set()
+            self.assertEqual(future.result(2), [{"statusSample": True}])
+            for frame in (status, later, _sign_chat(key, 1, 2, b"draft")):
+                self.assertEqual(self._dispatch(state, frame, busy_status), [])
+        busy_status.assert_not_called()
+
+    def test_live_selection_epoch_withholds_old_and_during_switch_reads(self):
+        state, key = self._make_possession()
+        reading, release_read = threading.Event(), threading.Event()
+        switching, release_switch = threading.Event(), threading.Event()
+
+        def hold_read(_attempt, **_kw):
+            reading.set()
+            self.assertTrue(release_read.wait(3))
+            return {"sessionID": "ses_live_auth"}
+
+        def hold_switch(_attempt, **_kw):
+            switching.set()
+            self.assertTrue(release_switch.wait(3))
+            return {"sessionID": "ses_other"}
+
+        no_read = Mock(return_value={"unexpected": True})
+        with (
+            patch.object(possession.owners, "_is_attached", return_value=True),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            old = pool.submit(self._dispatch, state, _sign_chat(key, 1, 1), hold_read)
+            try:
+                self.assertTrue(reading.wait(2))
+                switch = pool.submit(
+                    self._dispatch,
+                    state,
+                    _sign_chat(key, 3, 4, b"ses_other"),
+                    hold_switch,
+                )
+                self.assertTrue(switching.wait(2))
+                self.assertEqual(
+                    self._dispatch(state, _sign_chat(key, 4, 10), no_read), []
+                )
+                self.assertEqual(
+                    self._dispatch(state, _sign_chat(key, 5, 12), no_read), []
+                )
+                for kind in (5, 6):
+                    self.assertEqual(
+                        self._dispatch(
+                            state,
+                            _sign_chat(key, kind + 1, kind),
+                            lambda *_a, **_kw: {"ok": True},
+                        ),
+                        [{"ok": True}],
+                    )
+                release_switch.set()
+                self.assertEqual(switch.result(2), [{"sessionID": "ses_other"}])
+                self.assertEqual(
+                    self._dispatch(state, _sign_chat(key, 5, 12), no_read), []
+                )
+                delayed_todo = _sign_chat(key, 8, 10)
+                self.assertEqual(
+                    self._dispatch(
+                        state,
+                        _sign_chat(key, 9, 13, b'{"action":"fork"}'),
+                        lambda *_a, **_kw: {"switchSession": "ses_live_auth"},
+                    ),
+                    [{"switchSession": "ses_live_auth"}],
+                )
+                self.assertEqual(self._dispatch(state, delayed_todo, no_read), [])
+            finally:
+                release_switch.set()
+                release_read.set()
+            self.assertEqual(old.result(2), [])
+        no_read.assert_not_called()
+
+    def test_live_read_withholds_reply_after_owner_revocation(self):
+        state, key = self._make_possession()
+        revoked = threading.Event()
+
+        def relay(_attempt, **_kw):
+            revoked.set()
+            return {"metrics": {"cpu": 12}}
+
+        with patch.object(possession.owners, "_is_attached", return_value=True):
+            self.assertEqual(
+                self._dispatch(
+                    state,
+                    _sign_chat(key, 1, 6),
+                    relay,
+                    owner_current=lambda: not revoked.is_set(),
+                ),
+                [],
+            )
+
     def test_native_pair_run_chat_defense_in_depth_and_unconfirmed_after_dispatch(self):
         # Verify OriginalPairTransport._run_chat enforces capability flags AND
         # turns a post-dispatch checked() failure into {"status": "unconfirmed"}!
@@ -901,6 +1035,36 @@ class PreHmacChatDoSTests(unittest.TestCase):
             + b"Content-Type: application/octet-stream\r\n"
             + f"Content-Length: {content_length}\r\n\r\n".encode("ascii")
         )
+
+    def test_live_read_reply_checks_release_between_socket_chunks(self):
+        results = []
+        body = b'{"sample":"' + b"a" * (ingress._CHAT_REPLY_CHUNK * 2) + b'"}'
+        checks = []
+
+        @contextlib.contextmanager
+        def release_chunk():
+            checks.append(True)
+            yield len(checks) == 1
+
+        def handle(request, *, deadline, current):
+            self.assertTrue(current())
+            results.append(
+                request._exchange._write_chat_read(
+                    request, body, deadline, release_chunk
+                )
+            )
+
+        with contextlib.ExitStack() as stack:
+            pair, _ = self._start_chat_ingress(stack, handle=handle)
+            frame = _sign_chat(b"K" * 32, 1, 6)
+            with socket.create_connection(pair.manager.address, timeout=2.0) as sock:
+                sock.sendall(self._chat_head(pair, len(frame)) + frame)
+                with sock.makefile("rb") as response:
+                    raw = response.read()
+        self.assertEqual(results, [False])
+        self.assertEqual(len(checks), 2)
+        self.assertTrue(raw.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertLess(len(raw.partition(b"\r\n\r\n")[2]), len(body))
 
     def test_large_non_kind_11_and_unadmitted_kind_11_rejected_on_first_5_bytes(self):
         handled = []

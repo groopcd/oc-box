@@ -2213,7 +2213,9 @@ class OriginalPairTransport:
             active_sid = getattr(self, "_active_chat_session", profile.session)
             try:
                 checked()
-                result = self._owner.live_session_rail(active_session=active_sid)
+                result = self._owner.live_session_rail(
+                    active_session=active_sid, deadline=deadline, check=checked
+                )
                 checked()
             except Exception:
                 result = None
@@ -2229,11 +2231,15 @@ class OriginalPairTransport:
             try:
                 checked()
                 if action_kind == 6 and live_panels_allowed:
-                    result = self._owner.live_status_snapshot()
+                    result = self._owner.live_status_snapshot(
+                        deadline=deadline, check=checked
+                    )
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json
 
-                    result = self._owner.apply_live_limits(_json.loads(action_text))
+                    result = self._owner.apply_live_limits(
+                        _json.loads(action_text), deadline=deadline, check=checked
+                    )
                 elif action_kind == 8 and live_panels_allowed:
                     result = self._owner.live_settings_read()
                 elif action_kind == 9 and live_settings_allowed:
@@ -2242,7 +2248,9 @@ class OriginalPairTransport:
                     result = self._owner.live_settings_write(_json.loads(action_text))
                 elif action_kind == 10 and live_panels_allowed:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
-                    result = self._owner.live_session_sidebar(active_session=active_sid)
+                    result = self._owner.live_session_sidebar(
+                        active_session=active_sid, deadline=deadline, check=checked
+                    )
                 elif action_kind == 11 and live_panels_allowed:
                     import json as _json
 
@@ -2255,7 +2263,9 @@ class OriginalPairTransport:
                         send_dispatched = False
                 elif action_kind == 12 and live_panels_allowed:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
-                    result = self._owner.live_command_catalog(active_session=active_sid)
+                    result = self._owner.live_command_catalog(
+                        active_session=active_sid, deadline=deadline, check=checked
+                    )
                 elif action_kind == 13 and live_panels_allowed:
                     import json as _json
 

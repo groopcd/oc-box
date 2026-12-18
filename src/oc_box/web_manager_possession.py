@@ -1,6 +1,7 @@
 """Unserved bootstrap and document possession, not sign-in or a grant."""
 
 import codecs
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
@@ -46,6 +47,9 @@ _RESERVE_SECONDS = 20
 _SIZE = 32
 _CHAT_KEY = b"oc-box/studio-manager/chat-key/v1\0"
 _CHAT_ACTION = b"oc-box/studio-manager/chat-action/v1\0"
+_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12})
+_CHAT_SESSION_READS = frozenset({1, 10, 12})
+_CHAT_SELECTION_ACTIONS = frozenset({4, 13, 14})
 _ORIGINAL_MOUNT = b"oc-box/studio-manager/original-mount/v1\0"
 
 
@@ -364,6 +368,10 @@ class _Possession:
         self._chat_requires_read_grant = self._read_only_chat or self._send_only_chat
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
         self._chat_sequence = 0
+        self._chat_read_sequences = {}
+        self._chat_read_active = {}
+        self._chat_selection_epoch = 0
+        self._chat_selection_pending = False
         self._chat_send_blocked = False
         self._original_nonce = None
         self._original_page = self._original_script = self._original_spent = False
@@ -471,6 +479,8 @@ class _Possession:
     def _clear(self):
         self._closed = True
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
+        self._chat_read_active = {}
+        self._chat_selection_pending = False
         self._original_nonce = None
         self._phase(ingress.Phase.CLOSED)
         self._invite = self._code = self._key = self._slot = None
@@ -1096,6 +1106,9 @@ class _Possession:
                 and not self._send_only_chat
             )
             live_panels = attached_full and self._auto_panels_enabled
+            independent_read = live_panels and kind in _CHAT_REFRESH_READS
+            session_read = independent_read and kind in _CHAT_SESSION_READS
+            selection_action = live_panels and kind in _CHAT_SELECTION_ACTIONS
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
             live_read_op = kind in (6, 8, 10, 12) and live_panels
@@ -1128,6 +1141,16 @@ class _Possession:
             ):
                 return
             deadline = min(exchange.deadline, self._expires)
+
+            def admissible_ordinal():
+                # The signed opcode fixes its replay lane. Read arrival order
+                # must never advance the ordered action's high-water mark.
+                if independent_read:
+                    return ordinal > self._chat_read_sequences.get(kind, 0) and (
+                        not session_read or ordinal > self._chat_selection_epoch
+                    )
+                return self._chat_active is None and ordinal > self._chat_sequence
+
             with self._lock:
                 grant = self._chat
                 if (
@@ -1135,8 +1158,7 @@ class _Possession:
                     or type(grant) is not _ChatAdmission
                     or not self._pairing_current()
                     or not self._chat_reads_current()
-                    or self._chat_active is not None
-                    or ordinal <= self._chat_sequence
+                    or not admissible_ordinal()
                 ):
                     return
                 grant_key = grant.key
@@ -1177,11 +1199,20 @@ class _Possession:
                 or self._chat is not grant
                 or not self._pairing_current()
                 or not self._chat_reads_current()
-                or self._chat_active is not None
-                or ordinal <= self._chat_sequence
+                or not admissible_ordinal()
             ):
                 return
-            self._chat_sequence = ordinal  # Never replay a spent action.
+            if independent_read:
+                # Spend a valid read even when the slot is busy, so it cannot
+                # be replayed after that slot or an in-progress selection clears.
+                self._chat_read_sequences[kind] = ordinal
+                if kind in self._chat_read_active or (
+                    session_read and self._chat_selection_pending
+                ):
+                    return
+            else:
+                self._chat_sequence = ordinal  # Never replay a spent action.
+            selection_epoch = self._chat_selection_epoch if session_read else None
             send, choices = self._send_gate, self._composer_gate
             blocked = is_send and (
                 self._chat_send_blocked
@@ -1201,7 +1232,7 @@ class _Possession:
                 or live_preview_op
                 or live_question_op
             )
-            attempt = self._chat_active = _ChatAttempt(
+            attempt = _ChatAttempt(
                 grant,
                 exchange.identity,
                 None if (blocked or live_any) else text,
@@ -1223,11 +1254,26 @@ class _Possession:
                     else None
                 ),
             )
+            if independent_read:
+                self._chat_read_active[kind] = attempt
+            else:
+                self._chat_active = attempt
+                if selection_action:
+                    # Ordered ordinals are monotonic: this also rejects a
+                    # delayed, not-yet-admitted read sent before the switch.
+                    self._chat_selection_epoch = ordinal
+                    self._chat_selection_pending = True
 
         def exact():
+            active = (
+                self._chat_read_active.get(kind)
+                if independent_read
+                else self._chat_active
+            )
             return (
                 self._live()
-                and self._chat_active is attempt
+                and active is attempt
+                and (not session_read or self._chat_selection_epoch == selection_epoch)
                 and self._chat is grant
                 and grant.document.response is grant.mount.response is self._response
                 and grant.document.pairing is grant.mount.pairing is self._pairing
@@ -1297,6 +1343,15 @@ class _Possession:
             reply = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode(
                 "utf-8"
             )
+            if independent_read:
+
+                @contextmanager
+                def release_chunk():
+                    with self._lock:
+                        yield exact()
+
+                exchange._write_chat_read(request, reply, deadline, release_chunk)
+                return
             with self._lock:
                 wrote = (
                     exchange._write_chat(
@@ -1312,8 +1367,13 @@ class _Possession:
                 if not accounted:
                     # A lost acknowledgement must not invite another Send.
                     self._chat_send_blocked = True
-                if self._chat_active is attempt:
+                if independent_read:
+                    if self._chat_read_active.get(kind) is attempt:
+                        del self._chat_read_active[kind]
+                elif self._chat_active is attempt:
                     self._chat_active = None
+                    if selection_action:
+                        self._chat_selection_pending = False
 
     def _chat_write_active(self):
         return self._chat_active is not None and (
