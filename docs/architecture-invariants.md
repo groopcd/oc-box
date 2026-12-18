@@ -604,6 +604,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Live Studio selection**: Keep the composer bound to the session confirmed by
   a transcript response. A lost or mismatched selection receipt blocks session
   send and command actions until the user selects a verified session again.
+  Full Studio refreshes use one independent read slot per signed projection,
+  with replay protection and a current owner check. A selection change
+  invalidates old session-scoped reads. Status and rail reads can continue
+  during the switch. Keep writes on the ordered action path and keep waits on
+  read reply sockets outside the shared possession lock.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native

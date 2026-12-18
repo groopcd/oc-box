@@ -42,9 +42,14 @@ unlocked while the model is thinking, auto-scrolling to the latest message on
 tab switch or send, with a draggable vertical resizer above the composer,
 toggleable inline timestamps on OpenCode responses, and full `/` slash-command
 autocomplete, pickers, and server/MCP command execution), and the right
-**Workspace Inspector → Status** card deck with live 2-second SVG sparklines for
+**Workspace Inspector → Status** card deck with live SVG sparklines for
 workspace CPU/memory, host CPU/RAM, limits, and healthy/warning resource
 pressure badges.
+
+The Status refresh interval is a target (two seconds by default). Status,
+the transcript, the Session Sidebar, and the Sessions rail can refresh
+independently. The Status timestamp shows the last completed sample; a slow
+sample can take longer than the target interval.
 
 ![Live oc-box web Studio Status tab showing open TUI session tabs, session sidebar, Markdown chat with attachment chip, and live SVG sparkline resource cards with synthetic orbit-web data](assets/web/status.png)
 
