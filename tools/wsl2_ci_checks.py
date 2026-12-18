@@ -832,6 +832,12 @@ def cmd_studio_bridge(args):
     with ZipFile(wheel) as package:
         package.extractall(distribution)
     sys.path.insert(0, str(distribution))
+    # The source-tree fixture adds its own import path. Pin the already-loaded
+    # package to the published wheel before importing that helper.
+    from oc_box import oc_box as box
+
+    if not Path(box.__file__).is_relative_to(distribution):
+        raise SystemExit("Studio did not import from the verified published wheel")
     smoke_path = repo / "tests" / "smoke_web_studio_live_v2.py"
     spec = importlib.util.spec_from_file_location(
         "smoke_web_studio_live_v2", smoke_path
@@ -841,7 +847,6 @@ def cmd_studio_bridge(args):
     spec.loader.exec_module(smoke)
 
     from oc_box import (
-        oc_box as box,
         web_guest_duplex_exec as duplex_exec,
         web_guest_duplex_worker as duplex_worker,
         web_manager_native_pair as pairing,
@@ -853,8 +858,6 @@ def cmd_studio_bridge(args):
         workspace_service as service,
     )
 
-    if not Path(box.__file__).is_relative_to(distribution):
-        raise SystemExit("Studio did not import from the verified published wheel")
     with stack, tempfile.TemporaryDirectory(prefix="oc-box-wsl2-studio-") as td:
         root = Path(td)
         home = root / "home"
