@@ -609,6 +609,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Answers use the private HTTP tunnel; a lost mutation receipt fences another
   send or form action. Native permission requests and unrelated form types use
   separate workflows.
+- **Live Studio transcript history**: Load earlier messages on demand through
+  a separate signed, session-scoped read. The gateway issues a continuation
+  for its verified session and preserves the exact message boundary when the
+  byte cap trims a native page. Keep loaded pages separate from the live
+  refresh and discard them on a selection or transcript revision change.
 - **Live Studio queue**: Full Studio reads bounded summaries of the selected
   session's native inbox on its own signed read slot. Queue actions recheck the
   exact selected session and pending row on the ordered action path. Undo

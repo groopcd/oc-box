@@ -471,7 +471,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 manager_settings=True,
                 live_attach_chat=True,
             )
-        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             with self.subTest(mode="read_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
@@ -492,7 +492,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             live_attach_chat=True,
         )
         check(3, hdr, send_only_chat=True, manager_settings=True, live_attach_chat=True)
-        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             with self.subTest(mode="send_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
@@ -508,14 +508,14 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             with self.assertRaises(ingress.IngressError):
                 check(kind, body_sz, manager_settings=False, live_attach_chat=True)
             check(kind, body_sz, manager_settings=True, live_attach_chat=False)
-        for kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+        for kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             sz = hdr if kind in (5, 6, 8, 10, 12, 17) else body_sz
             with self.assertRaises(ingress.IngressError):
                 check(kind, sz, manager_settings=True, live_attach_chat=False)
             check(kind, sz, manager_settings=False, live_attach_chat=True)
 
         # Only kinds 11, 13, 14 may exceed _CHAT_TEXT_MAX
-        for kind in (2, 4, 7, 9, 18):
+        for kind in (2, 4, 7, 9, 18, 19):
             with self.assertRaises(ingress.IngressError):
                 check(kind, large_size, manager_settings=True, live_attach_chat=True)
         for kind in (11, 13, 14):
@@ -541,6 +541,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             14: b'{"action":"close_tab","sessionID":"ses_other"}',
             17: b"",
             18: b'{"action":"delete","sessionID":"ses_other","id":"msg_queued"}',
+            19: b"signed-history-cursor",
         }
 
         def dummy_relay(attempt, **_kw):
@@ -604,7 +605,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             read_only=False, send_only=False, auto_panels=False, manager_settings=True
         )
         with patch.object(possession.owners, "_is_attached", return_value=True):
-            for idx, kind in enumerate((4, 5, 6, 8, 10, 11, 12, 13, 14, 17, 18), 1):
+            for idx, kind in enumerate((4, 5, 6, 8, 10, 11, 12, 13, 14, 17, 18, 19), 1):
                 relay = Mock(side_effect=dummy_relay)
                 replies = self._dispatch(
                     state, _sign_chat(key, idx, kind, payloads[kind]), relay

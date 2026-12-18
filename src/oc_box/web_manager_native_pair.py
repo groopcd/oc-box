@@ -729,6 +729,7 @@ class OriginalPairTransport:
         self._owner, self._allocation, self._pair = owner, allocation, pair
         self._resident_lease = self._resident_ready = None
         self._attached_scope = _Scope(owner, owner.identity) if attached else None
+        self._history_key = secrets.token_bytes(32) if attached else None
         self._binding = self._minted = self._redeemed = False
         self._mint_count = self._state = self._listening = None
         self._send_observer = None
@@ -2230,10 +2231,14 @@ class OriginalPairTransport:
             if attempt.live_action is not None and attempt.live_action[0] in (17, 18)
             else None
         )
+        history_action = (
+            attempt.live_action is not None and attempt.live_action[0] == 19
+        )
         if (
             attempt.live_action is not None
             and not question_action
             and queue_kind is None
+            and not history_action
         ):
             action_kind, action_text = attempt.live_action
             send_dispatched = False
@@ -2363,6 +2368,7 @@ class OriginalPairTransport:
             attempt.select_session is not None
             or question_action
             or queue_kind is not None
+            or history_action
         ) and not live_panels_allowed:
             workers.complete(use, activity, confirmed=True)
             return None
@@ -2528,7 +2534,9 @@ class OriginalPairTransport:
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
-                    live_questions=live_panels_allowed,
+                    live_questions=live_panels_allowed and not history_action,
+                    history_key=self._history_key if live_panels_allowed else None,
+                    earlier=attempt.live_action[1] if history_action else None,
                 )
                 if (
                     result is not None

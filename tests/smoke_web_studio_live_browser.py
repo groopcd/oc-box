@@ -58,7 +58,7 @@ import oc_box.web_studio_attach as attach
 import oc_box.web_named_protocol as wnp
 import oc_box.web_guest_duplex_exec as duplex_exec
 import oc_box.web_guest_duplex_worker as duplex_worker
-from smoke_web_studio_live_v2 import start_native_server, native_api
+from smoke_web_studio_live_v2 import start_native_server, native_api, seed_studio_history
 
 LONG_MD = (
     "### Unified Assessment — Live Studio Markdown & Unclipped Chat\\n\\n"
@@ -107,6 +107,8 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "QUEUE_STEER_ACK_OK"
         elif "SECOND_TAB_SEED" in u_str:
             reply = "SECOND_TAB_READY_OK"
+        elif "HISTORY_LIVE_REFRESH_PROBE" in u_str:
+            reply = "HISTORY_LIVE_REFRESH_ACK_OK"
         elif "ENTER_SEND_PROBE" in u_str:
             reply = "ENTER_SEND_ACK_OK"
         elif "BUTTON_SEND_PROBE" in u_str:
@@ -196,10 +198,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             "location": {{"directory": str(proj)}},
             "title": "web studio",
         }})["data"]["id"]
-        s2 = native_api(url, pw, "POST", "/api/session", {{
-            "location": {{"directory": str(proj)}},
-            "title": "second studio tab",
-        }})["data"]["id"]
+        s2 = seed_studio_history(url, pw, proj, "ses_studio_history_tab", "second studio tab")
         subprocess.run(
             [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s2,
              "--model", "mockprov/mock-model", "SECOND_TAB_SEED"],
@@ -944,6 +943,50 @@ def run_browser_smoke(
                     timeout=20_000,
                 )
                 assert editor.input_value() == "", editor.input_value()
+
+                # Earlier messages are loaded on demand, even while the next
+                # live transcript reply is waiting on its own request slot.
+                timeline = page.locator("#workspace-studio-transcript")
+                first_history = timeline.get_by_text(
+                    "History fixture message 001", exact=True
+                )
+                older = timeline.get_by_role("button", name="Load earlier messages")
+                expect(first_history).to_have_count(0)
+                expect(older).to_be_enabled()
+                page.evaluate("""() => {
+                  const probe = window.studioFixtureHeldTranscript;
+                  probe.armed = true;
+                  probe.statusStampBeforeReply = null;
+                }""")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldTranscript.release !== null",
+                    timeout=12_000,
+                )
+                try:
+                    page.evaluate("""() => {
+                      const timeline = document.getElementById("workspace-studio-transcript");
+                      timeline.scrollTop = 0;
+                      const row = timeline.querySelector("article.message");
+                      window.studioHistoryAnchor = { row, top: row.getBoundingClientRect().top };
+                    }""")
+                    older.click()
+                    expect(first_history).to_have_count(1, timeout=15_000)
+                    assert page.evaluate("""() => {
+                      const anchor = window.studioHistoryAnchor;
+                      return window.studioFixtureHeldTranscript.release !== null && anchor.row.isConnected &&
+                        Math.abs(anchor.row.getBoundingClientRect().top - anchor.top) <= 4;
+                    }"""), (
+                        "Loading earlier history moved the reader's viewport or replaced the current rows"
+                    )
+                finally:
+                    page.evaluate("window.studioFixtureHeldTranscript.release?.()")
+                editor.fill("HISTORY_LIVE_REFRESH_PROBE")
+                editor.press("Enter")
+                expect(
+                    timeline.get_by_text("HISTORY_LIVE_REFRESH_ACK_OK", exact=True)
+                ).to_be_visible(timeout=20_000)
+                expect(first_history).to_have_count(1)
+
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="web studio",
@@ -966,6 +1009,7 @@ def run_browser_smoke(
                     timeout=20_000,
                 )
                 assert editor.input_value() == "UNSENT_TAB1_DRAFT", editor.input_value()
+                expect(first_history).to_have_count(0)
                 editor.fill("")
 
                 # 5. Switch back to Studio -> verify Status, Settings, Logs, Storage + Measure usage!
@@ -978,7 +1022,7 @@ def run_browser_smoke(
                 # after the transcript response is already waiting at the gate.
                 try:
                     page.evaluate(
-                        "() => { window.studioFixtureHeldTranscript.armed = true; }"
+                        "() => { Object.assign(window.studioFixtureHeldTranscript, { armed: true, statusStampBeforeReply: null }); }"
                     )
                     page.wait_for_function(
                         "() => window.studioFixtureHeldTranscript.release !== null",

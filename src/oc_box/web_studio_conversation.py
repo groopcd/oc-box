@@ -6,6 +6,7 @@ lease and independently authorize the browser and exact selected session.
 
 import base64
 from hashlib import sha256
+import hmac
 from http.client import HTTPConnection, HTTPException
 import json
 import math
@@ -51,6 +52,7 @@ _MANAGED_ARG = "--managed-read"
 _START_READ = b"R"
 _READ_READY = b"Y"
 _READ_REFUSED = b"N"
+_HISTORY_CURSOR_DOMAIN = b"oc-box/studio/history-cursor/v1\0"
 
 _BASE_MESSAGE = {"id", "type", "time", "metadata"}
 _MESSAGE_FIELDS = {
@@ -270,6 +272,34 @@ def _cursor(value):
     ):
         _refuse()
     return value
+
+
+def _seal_history_cursor(key, ident, cursor, before=None):
+    body = json.dumps([ident, cursor, before], separators=(",", ":")).encode("ascii")
+    tag = hmac.digest(key, _HISTORY_CURSOR_DOMAIN + body, "sha256")
+    return base64.urlsafe_b64encode(tag + body).rstrip(b"=").decode("ascii")
+
+
+def _open_history_cursor(key, ident, token):
+    if (
+        key is None
+        or type(token) is not str
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,2048}", token) is None
+    ):
+        _refuse()
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except ValueError:
+        _refuse()
+    tag, body = raw[:32], raw[32:]
+    if not hmac.compare_digest(
+        tag, hmac.digest(key, _HISTORY_CURSOR_DOMAIN + body, "sha256")
+    ):
+        _refuse()
+    session, cursor, before = _json(body)
+    if session != ident or (before is not None and not _message_id(before)):
+        _refuse()
+    return _cursor(cursor), before
 
 
 def _page(reply, limit):
@@ -876,9 +906,18 @@ def _conversation(
     *,
     live_attached=False,
     live_questions=False,
+    history_key=None,
+    earlier=None,
 ):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
+    if (history_key is not None or earlier is not None) and not live_attached:
+        _refuse()
+    cursor, boundary = (
+        _open_history_cursor(history_key, ident, earlier)
+        if earlier is not None
+        else (None, None)
+    )
     remaining = LIVE_MAX_NATIVE_BYTES if live_attached else MAX_NATIVE_BYTES
     reply_cap = LIVE_MAX_REPLY_BYTES if live_attached else MAX_REPLY_BYTES
 
@@ -910,19 +949,34 @@ def _conversation(
     title, _ = _plain(
         ident if raw_title is None else raw_title, MAX_TITLE_BYTES, hidden
     )
-    rows, seen, cursors = [], set(), set()
+    rows, seen = [], set()
+    cursors = {cursor} if cursor is not None else set()
+    page_origins = {}
     active_tools = []
     has_live_reasoning = False
     has_live_text = False
     saw_newest_turn = False
-    cursor = None
     for page_idx in range(MAX_PAGES):
+        page_cursor = cursor
         query = {"limit": PAGE_SIZE}
         query.update({"order": "desc"} if cursor is None else {"cursor": cursor})
         items, cursor = _page(fetch(messages + "?" + urlencode(query)), PAGE_SIZE)
+        if (
+            history_key is not None
+            and cursor is not None
+            and any(secret in cursor for secret in hidden)
+        ):
+            _refuse()
         for raw in items:
+            if boundary is not None:
+                if type(raw) is dict and raw.get("id") == boundary:
+                    seen.add(boundary)
+                    boundary = None
+                # The boundary is already drawn; only return older entries.
+                continue
             if (
                 live_attached
+                and earlier is None
                 and page_idx == 0
                 and not saw_newest_turn
                 and isinstance(raw, dict)
@@ -975,11 +1029,15 @@ def _conversation(
                     if _data(fetch(messages + "/" + row["id"])) != raw:
                         _refuse()
                 rows.append(row)
+                if history_key is not None:
+                    page_origins[row["id"]] = page_cursor
         if cursor is None:
             break
         if cursor in cursors:
             _refuse()
         cursors.add(cursor)
+    if boundary is not None:
+        _refuse()
     if not live_attached:
         _require_unmoved(fetch, messages)
     after = _snapshot(
@@ -1001,7 +1059,7 @@ def _conversation(
         "messages": ordered,
         "hasEarlier": has_earlier,
     }
-    if live_attached:
+    if live_attached and earlier is None:
         revert_raw = after[-1].get("revert")
         if isinstance(revert_raw, dict) and _message_id(revert_raw.get("messageID")):
             result["revert"] = {"messageID": revert_raw["messageID"]}
@@ -1071,17 +1129,32 @@ def _conversation(
                 # Optional endpoint; an unavailable read cannot erase the
                 # transcript or authorize a form action.
                 pass
+    if history_key is not None and cursor is not None:
+        result["earlier"] = _seal_history_cursor(history_key, ident, cursor)
+    if live_attached:
+        # Leave room for client-side projection normalization.
+        output_limit = (
+            MAX_OUTPUT_BYTES - 128 if history_key is not None else MAX_OUTPUT_BYTES
+        )
         while (
             len(
                 json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(
                     "utf-8"
                 )
             )
-            > MAX_OUTPUT_BYTES
+            > output_limit
             and ordered
         ):
             ordered.pop(0)
             result["hasEarlier"] = True
+            if history_key is not None:
+                if not ordered:
+                    _refuse()
+                # Resume within the trimmed page, rather than skipping it.
+                oldest = ordered[0]["id"]
+                result["earlier"] = _seal_history_cursor(
+                    history_key, ident, page_origins[oldest], oldest
+                )
     return result
 
 

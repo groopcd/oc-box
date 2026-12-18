@@ -229,6 +229,20 @@ button[aria-pressed="true"] {
   padding: 16px 18px 12px;
 }
 
+.studio-transcript-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  overflow-anchor: none;
+}
+
+.studio-transcript-pagination button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Live Studio full-width fluid transcript + pure-DOM Markdown typography
    (higher specificity than pinned web_studio_transcript.css so reviewed mode stays unchanged) */
 main[data-studio-rail="true"] #studio-chat #workspace-studio-transcript .chat-body {

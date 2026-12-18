@@ -136,6 +136,43 @@ def native_api(url, password, method, path, payload=None):
     return json.loads(raw.decode("utf-8")) if raw else None
 
 
+def seed_studio_history(url, password, project, session, title):
+    location = {"directory": str(project)}
+    native_api(
+        url,
+        password,
+        "POST",
+        "/api/experimental/session/import",
+        {
+            "location": location,
+            "info": {
+                "id": session,
+                "projectID": "global",
+                "title": title,
+                "cost": 0,
+                "tokens": {
+                    "input": 0,
+                    "output": 0,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                },
+                "time": {"created": 1, "updated": 96},
+                "location": location,
+            },
+            "messages": [
+                {
+                    "id": f"msg_studio_history_{n:03}",
+                    "type": "user",
+                    "time": {"created": n},
+                    "text": f"History fixture message {n:03}",
+                }
+                for n in range(1, 97)
+            ],
+        },
+    )
+    return session
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", required=True)
@@ -808,6 +845,46 @@ def main():
                             "Could not return to the original session",
                         )
 
+                        history = seed_studio_history(
+                            native_url,
+                            password,
+                            project,
+                            "ses_studio_long_history",
+                            "Synthetic long history",
+                        )
+                        recent = chat_action(17, 4, history)
+                        require(
+                            recent["sessionID"] == history,
+                            "History fixture selection failed",
+                        )
+                        require(
+                            len(recent["messages"]) == 72 and recent["hasEarlier"],
+                            "Recent transcript window changed",
+                        )
+                        older = chat_action(18, 19, recent["earlier"])
+                        require(
+                            older["sessionID"] == history
+                            and not older["hasEarlier"]
+                            and [
+                                row["id"]
+                                for row in older["messages"] + recent["messages"]
+                            ]
+                            == [f"msg_studio_history_{n:03}" for n in range(1, 97)],
+                            "Earlier and live reads omitted or duplicated native messages",
+                        )
+                        require(
+                            chat_action(19, 4, session_id)["sessionID"] == session_id,
+                            "Could not leave history fixture",
+                        )
+                        try:
+                            chat_action(20, 19, recent["earlier"])
+                        except http.client.RemoteDisconnected:
+                            pass
+                        else:
+                            raise AssertionError(
+                                "History cursor crossed the selected session"
+                            )
+
                         # 7b. Live terminal challenge works without workspace-only ceremony
                         terminal_broker = attach.AttachedTerminalBroker(
                             attached, transport, state_obj._reads, grant, session_id
@@ -841,7 +918,7 @@ def main():
                             f"PASS native {version}: live attached Studio enrollment, "
                             "auto-panels (without Backup/Restore), Settings availability, "
                             "paginated Sessions (archive/tree/delete reviews), live Chat read, "
-                            "queue read/undo/delete, and terminal challenge."
+                            "queue read/undo/delete, earlier transcript pages, and terminal challenge."
                         )
                     finally:
                         state_obj.close()

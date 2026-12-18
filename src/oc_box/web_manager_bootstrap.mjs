@@ -180,8 +180,8 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12, 17]);
-const sessionReadKinds = new Set([1, 10, 12, 17]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19]);
+const sessionReadKinds = new Set([1, 10, 12, 17, 19]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
 
 function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
@@ -235,8 +235,14 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let scrollEndRaf = null;
 
   const independentRead = (kind, sample = null) => liveRail && sample === null && liveReadKinds.has(kind);
-  const readReady = kind => alive() && (!sessionReadKinds.has(kind) ||
-    (!switching && !opening && !changesSelection(pending?.kind) && (kind !== 1 || active())));
+  const readReady = kind => {
+    if (!alive()) return false;
+    if (sessionReadKinds.has(kind) && (switching || opening || changesSelection(pending?.kind))) return false;
+    if (kind === 1) return active();
+    if (kind === 19) return liveRail && active() && !mount.inert && root.sessionID !== NEW_DRAFT_ID &&
+      boundSession === root.sessionID;
+    return true;
+  };
 
   function invalidateSessionReads() {
     readGeneration += 1;
@@ -248,6 +254,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       read.abort.abort();
       read.finish();
     }
+    transcript.cancelEarlier?.();
   }
 
   async function waitForRead(kind) {
@@ -379,7 +386,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   function controls() {
     refresh.disabled = pending !== null || opening || reads.has(1);
-    if (liveRail) return;
+    if (liveRail) {
+      transcript.updateEarlier?.();
+      return;
+    }
     chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
       opening || (!stockMounted && attempted) || !frameHost.hidden;
@@ -402,7 +412,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       if (sample === null) return kind >= 5 ? alive() : active();
       return fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
     };
-    if (!current() || (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
+    if (!current() || (kind === 19 && !reading) ||
+        (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
     if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
     if (liveRail && !canSend() && [2, 11, 13, 16, 18].includes(kind)) {
@@ -474,6 +485,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       // The server can have changed sessions after a lost switch receipt. Keep
       // metadata for that selection out of the browser's confirmed root.
       if (reading && kind === 10 && root.sessionID !== NEW_DRAFT_ID && result?.session_id !== root.sessionID) return null;
+      if (liveRail && kind === 13 && result?.ok &&
+          (text === '{"action":"undo"}' || text === '{"action":"redo"}')) {
+        transcript.invalidateEarlier?.();
+        lastTranscriptKey = "";
+      }
       return result;
     } finally {
       if (read !== null) {
@@ -487,6 +503,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         for (const wake of waiters) wake();
       }
       if (!reading || kind === 1) controls();
+      else if (kind === 19) transcript.updateEarlier?.();
     }
   }
 
@@ -602,8 +619,25 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     return true;
   }
 
+  async function readEarlier(token, ticket) {
+    const scope = root;
+    const generation = readGeneration;
+    const current = () => readReady(19) && root === scope && generation === readGeneration &&
+      scope.sessionID === ticket.sessionID && scope.generation === ticket.generation;
+    if (!current()) return null;
+    const value = await action(19, token);
+    if (!current()) return null;
+    if (typeof value?.sessionID === "string" && value.sessionID !== scope.sessionID) {
+      unconfirmSelection();
+      return null;
+    }
+    return value;
+  }
+
   const transcript = (liveRail && livePanelsMod?.createLiveTranscriptView)
-    ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection)
+    ? livePanelsMod.createLiveTranscriptView(transcriptMount, selection, {
+      readEarlier, canReadEarlier: () => readReady(19) && !reads.has(19),
+    })
     : modules[0].createStudioTranscriptView(transcriptMount, selection);
   const composerMount = document.getElementById("workspace-studio-composer");
   const composerSend = async ({ sessionID, generation, text, files = [], onProgress = null }) => {
@@ -767,6 +801,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         notice.textContent = turnNotices[turnStatus];
       } else if (transcript.commit(ticket, value)) {
         boundSession = root.sessionID;
+        transcript.updateEarlier?.();
         composer?.refresh();
         lastTranscriptKey = transcriptKey(root.sessionID, value);
         lastAssistantDigest = assistantDigest(value);
@@ -798,8 +833,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   function unconfirmSelection() {
     boundSession = null;
+    invalidateSessionReads();
     composer?.refresh();
-    queue?.reset(null);
     questions?.suspend();
     notice.textContent = "Session selection could not be verified. Select a session to reconnect.";
   }
@@ -872,6 +907,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const ticket = transcript.beginRefresh() ?? transcript.begin();
       if (ticket !== null && transcript.commit(ticket, value)) {
         boundSession = sid;
+        transcript.updateEarlier?.();
         composer?.refresh();
         lastTranscriptKey = nextKey;
         lastAssistantDigest = nextAsst;
@@ -1114,6 +1150,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       } finally {
         if (alive() && seq === switchSeq) {
           switching = false;
+          controls();
           composer?.refresh();
           if (boundSession !== null) {
             scheduleChatPoll();

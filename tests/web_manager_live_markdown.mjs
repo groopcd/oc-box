@@ -16,6 +16,7 @@ class FakeElement {
     this.children = [];
     this.parentNode = null;
     this.attrs = new Map();
+    this.listeners = new Map();
     this.style = {};
     this._text = "";
     this.classList = {
@@ -28,6 +29,9 @@ class FakeElement {
     };
   }
   get firstChild() { return this.children[0] ?? null; }
+  addEventListener(name, listener) { this.listeners.set(name, listener); }
+  click(isTrusted = true) { this.listeners.get("click")?.({ isTrusted }); }
+  focus() { this.ownerDocument.activeElement = this; }
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   append(...nodes) {
@@ -233,4 +237,168 @@ test("createLiveTranscriptView renders and updates persistent thinking/tool acti
 
   view.setActivity(null);
   assert.equal(bar.hidden, true);
+});
+
+const message = (id, fields = {}) => ({ id: `msg_${id}`, role: "user", text: id, truncated: false, ...fields });
+
+function paginationFixture() {
+  const doc = fakeDocument();
+  const mount = doc.createElement("div");
+  mount.id = "workspace-studio-transcript";
+  mount.clientTop = 0;
+  mount.scrollTop = 0;
+  mount.getBoundingClientRect = () => ({ top: 0 });
+  const makeElement = doc.createElement;
+  doc.createElement = tag => {
+    const node = makeElement(tag);
+    if (tag === "li") node.getBoundingClientRect = () => {
+      const top = 80 + 20 * node.parentNode.children.indexOf(node) - mount.scrollTop;
+      return { top, bottom: top + 20 };
+    };
+    return node;
+  };
+  const requests = [];
+  const selection = { sessionID: "ses_paged", generation: 1 };
+  let confirmed = true;
+  const view = createLiveTranscriptView(mount, () => selection, {
+    canReadEarlier: () => confirmed,
+    readEarlier: (token, scope) => new Promise((resolve, reject) => {
+      requests.push({ token, scope, resolve, reject });
+    }),
+  });
+  const projection = (messages, fields = {}) => ({
+    sessionID: selection.sessionID, title: "Live title", hasEarlier: true, messages, ...fields,
+  });
+  const button = () => mount.findAll(node => node.localName === "button")[0];
+  const articles = () => mount.findAll(node => node.localName === "article");
+  const texts = () => articles().map(article => article.findAll(node => node.localName === "p" ||
+    node.className === "studio-md-p")[0].textContent);
+  const commit = value => assert(view.commit(view.beginRefresh() ?? view.begin(), value));
+  const confirm = value => { confirmed = value; view.updateEarlier(); };
+  return { doc, mount, view, requests, selection, projection, button, articles, texts, commit, confirm };
+}
+
+test("Live pagination checks the selection, retries the exact cursor, and preserves a prepend anchor", async () => {
+  const { doc, mount, view, requests, selection, projection, button, articles, texts, commit, confirm } = paginationFixture();
+  const recent = [message("b"), message("c")];
+  commit(projection(recent));
+  assert.equal(button(), undefined);
+  assert.match(mount.textContent, /not shown in this recent window/);
+  assert(!view.commit(view.beginRefresh(), projection(recent, { earlier: "not valid" })));
+  confirm(false);
+  commit(projection(recent, { earlier: "first_A-1" }));
+  const [b, c] = articles();
+  const load = button();
+  assert.equal(load.type, "button");
+  assert.equal(load.textContent, "Load earlier messages");
+  assert.equal(load.getAttribute("aria-disabled"), "true");
+  load.click();
+  assert.equal(requests.length, 0);
+  confirm(true);
+  load.click(false);
+  assert.equal(requests.length, 0);
+  load.click();
+  load.click();
+  assert.equal(requests.length, 1);
+  assert.match(mount.textContent, /Loading earlier messages/);
+  assert.equal(requests[0].token, "first_A-1");
+  assert.deepEqual(requests[0].scope, selection);
+  requests[0].reject(new Error("private error details"));
+  await Promise.resolve();
+  assert.match(mount.textContent, /Could not load earlier messages\. Try again/);
+  assert.doesNotMatch(mount.textContent, /private error details|first_A-1/);
+
+  load.click();
+  assert.equal(requests[1].token, requests[0].token);
+  requests[1].resolve(projection([message("private")], { sessionID: "ses_other" }));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["b", "c"]);
+  assert.match(mount.textContent, /Try again/);
+
+  load.click();
+  requests[2].resolve(projection([], { earlier: "filtered_next" }));
+  await Promise.resolve();
+  assert.match(mount.textContent, /No visible messages in that page/);
+  assert.equal(button(), load);
+  load.click();
+  assert.equal(requests[3].token, "filtered_next");
+  mount.scrollTop = 90;
+  const anchor = b.parentNode.getBoundingClientRect().top;
+  load.focus();
+  requests[3].resolve(projection([message("a"), recent[0]], { title: "Historical title" }));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["a", "b", "c"]);
+  assert.deepEqual(articles().slice(1), [b, c]);
+  assert.equal(b.parentNode.getBoundingClientRect().top, anchor);
+  assert.equal(mount.scrollTop, 110);
+  assert.equal(load.hidden, true);
+  assert.equal(doc.activeElement.getAttribute("role"), "status");
+  assert.match(mount.textContent, /Beginning of the conversation/);
+  assert.doesNotMatch(mount.textContent, /Historical title|not shown in this recent window/);
+});
+
+test("Live pagination retains the rolling-window bridges and discards a pending page when continuity is lost", async () => {
+  const { mount, requests, projection, button, articles, texts, commit } = paginationFixture();
+  const [a, b, d, e] = ["a", "b", "d", "e"].map(id => message(id));
+  const c = message("c", { role: "assistant" });
+  commit(projection([a, b, c], { earlier: "boundary_a" }));
+  const [aNode, bNode, cNode] = articles();
+  button().click();
+  commit(projection([b, { ...c, text: "c streaming" }, d], { earlier: "boundary_b" }));
+  assert.deepEqual(texts(), ["a", "b", "c streaming", "d"]);
+  assert.deepEqual(articles().slice(0, 2), [aNode, bNode]);
+  assert.notEqual(articles()[2], cNode);
+  requests[0].resolve(projection([message("older"), a], { earlier: "older_next" }));
+  await Promise.resolve();
+  const [olderNode, , , streaming, dNode] = articles();
+  commit(projection([{ ...c, text: "c streaming", completed: 10 }, d, e], { earlier: "boundary_c" }));
+  assert.deepEqual(texts(), ["older", "a", "b", "c streaming", "d", "e"]);
+  assert.deepEqual(articles().slice(0, 5), [olderNode, aNode, bNode, streaming, dNode]);
+  button().click();
+  assert.equal(requests[1].token, "older_next");
+  commit(projection([message("new")], { earlier: "new_boundary" }));
+  assert.match(mount.textContent, /history changed.*latest verified messages/i);
+  requests[1].resolve(projection([message("stale")], { earlier: "stale_boundary" }));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["new"]);
+  button().click();
+  assert.equal(requests[2].token, "new_boundary");
+  requests[2].resolve(projection([], { earlier: "new_boundary" }));
+  await Promise.resolve();
+  assert.match(mount.textContent, /Try again/);
+});
+
+test("Live pagination drops revised history and ignores receipts from a superseded generation", async () => {
+  const { view, mount, requests, selection, projection, button, texts, commit } = paginationFixture();
+  const assistant = message("recent", { role: "assistant", completed: 10 });
+  commit(projection([assistant], { earlier: "start" }));
+  button().click();
+  requests[0].resolve(projection([message("old")], { earlier: "next" }));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["old", "recent"]);
+  const edited = { ...assistant, text: "revised" };
+  commit(projection([edited], { earlier: "after_edit" }));
+  assert.match(mount.textContent, /history changed/);
+  assert.deepEqual(texts(), ["revised"]);
+  button().click();
+  requests[1].resolve(projection([message("old_again")], { earlier: "edit_next" }));
+  await Promise.resolve();
+  const revert = { messageID: assistant.id };
+  commit(projection([edited], { earlier: "revert_start", revert }));
+  assert.deepEqual(texts(), ["revised"]);
+  assert.match(mount.textContent, /Reverted turn staged/);
+
+  button().click();
+  assert.equal(requests[2].token, "revert_start");
+  selection.generation += 2;
+  commit(projection([message("same_id_new_generation")], { earlier: "fresh" }));
+  requests[2].resolve(projection([message("superseded")]));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["same_id_new_generation"]);
+  button().click();
+  assert.equal(requests[3].token, "fresh");
+  view.invalidateEarlier();
+  requests[3].resolve(projection([message("pre_revert")]));
+  await Promise.resolve();
+  assert.deepEqual(texts(), ["same_id_new_generation"]);
 });

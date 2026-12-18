@@ -2166,12 +2166,14 @@ const _LIVE_TITLE_ID = _LIVE_MOUNT_ID + "-title";
 const _LIVE_MOUNTED = new WeakSet();
 const _LIVE_SESSION_RE = /^ses[A-Za-z0-9_-]{1,125}$/u;
 const _LIVE_MSG_RE = /^msg_[A-Za-z0-9_-]{1,124}$/u;
+const _LIVE_EARLIER_RE = /^[A-Za-z0-9_-]{1,2048}$/u;
 const _LIVE_MAX_MSGS = 3 * 24;
 const _LIVE_MAX_TITLE = 256;
 const _LIVE_MAX_TEXT = 128 * 1024;
 const _LIVE_MAX_OUTPUT = 512 * 1024;
 const _LIVE_CONTROLS = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const _LIVE_ENCODER = new TextEncoder();
+const _LIVE_HISTORY_CHANGED = "Conversation history changed. Showing the latest verified messages.";
 
 function _liveDataValue(record, key) {
   const field = Object.getOwnPropertyDescriptor(record, key);
@@ -2212,20 +2214,26 @@ function _checkedActivity(raw) {
   return { running: act.running, phase: act.phase, label: act.label, tools, jobs: act.jobs };
 }
 
-function _checkedLiveProjection(value, expectedID) {
+function _checkedLiveProjection(value, expectedID, earlierPage = false) {
   if (!value || typeof value !== "object") throw new TypeError();
   const hasActivity = Object.hasOwn(value, "activity");
   const hasRevert = Object.hasOwn(value, "revert");
+  const hasQuestions = Object.hasOwn(value, "questions");
+  const hasCursor = Object.hasOwn(value, "earlier");
+  if (earlierPage && (hasActivity || hasRevert || hasQuestions)) throw new TypeError();
   const topFields = ["sessionID", "title", "hasEarlier", "messages"];
   if (hasActivity) topFields.push("activity");
   if (hasRevert) topFields.push("revert");
-  if (Object.hasOwn(value, "questions")) topFields.push("questions");
+  if (hasQuestions) topFields.push("questions");
+  if (hasCursor) topFields.push("earlier");
   const checked = _liveFields(value, topFields);
   const { sessionID, title, hasEarlier, messages } = checked;
   if (sessionID !== expectedID || typeof hasEarlier !== "boolean" ||
       !Array.isArray(messages) || Object.getPrototypeOf(messages) !== Array.prototype) {
     throw new TypeError();
   }
+  if (hasCursor && (!hasEarlier || typeof checked.earlier !== "string" ||
+      !_LIVE_EARLIER_RE.test(checked.earlier))) throw new TypeError();
   const { value: length } = Object.getOwnPropertyDescriptor(messages, "length");
   if (!Number.isInteger(length) || length < 0 || length > _LIVE_MAX_MSGS ||
       Reflect.ownKeys(messages).length !== length + 1) throw new TypeError();
@@ -2286,15 +2294,13 @@ function _checkedLiveProjection(value, expectedID) {
     seen.add(row.id);
     checked.messages.push(row);
   }
-  checked.activity = hasActivity ? _checkedActivity(checked.activity) : null;
+  if (hasActivity) checked.activity = _checkedActivity(checked.activity);
   if (hasRevert) {
     const rev = _liveFields(checked.revert, ["messageID"]);
     if (typeof rev.messageID !== "string" || !_LIVE_MSG_RE.test(rev.messageID)) {
       throw new TypeError();
     }
     checked.revert = rev;
-  } else {
-    checked.revert = null;
   }
   if (_LIVE_ENCODER.encode(JSON.stringify(checked)).byteLength > _LIVE_MAX_OUTPUT) throw new TypeError();
   return checked;
@@ -2391,16 +2397,64 @@ function _liveTranscriptSection(document) {
   section.append(header, body);
   const earlier = _liveEl(document, "p", "transcript-notice transcript-earlier",
     "Earlier messages in this session are not shown in this recent window.");
+  const paging = _liveEl(document, "div", "studio-transcript-pagination");
+  const loadEarlier = _liveEl(document, "button", "", "Load earlier messages");
+  loadEarlier.type = "button";
+  const pageStatus = _liveEl(document, "p", "transcript-notice");
+  pageStatus.setAttribute("role", "status");
+  pageStatus.setAttribute("tabindex", "-1");
+  paging.append(loadEarlier, pageStatus);
   const revert = _liveEl(document, "p", "transcript-notice studio-revert-banner",
     "Reverted turn staged — run /redo to restore, or send a new message to commit.");
   const empty = _liveEl(document, "p", "transcript-notice", "No text messages yet in this session.");
   const list = _liveEl(document, "ol", "transcript");
   list.setAttribute("role", "list");
   list.setAttribute("aria-label", "Conversation messages");
-  return { section, title, body, earlier, revert, empty, list, rows: new Map() };
+  return {
+    section, title, body, earlier, paging, loadEarlier, pageStatus, revert, empty, list,
+    rows: new Map(), liveRows: new Map(), liveCursor: null, hasEarlier: false,
+    history: { cursor: null, notice: "", engaged: false, used: new Set() },
+  };
 }
 
-export function createLiveTranscriptView(mount, readSelection) {
+function _liveRows(document, messages, previous, earlierPage = false) {
+  return new Map(messages.map(row => {
+    const { completed, ...rendered } = row;
+    const key = JSON.stringify(rendered);
+    const prior = previous.get(row.id);
+    return [row.id, {
+      key, role: row.role, created: row.created,
+      settled: earlierPage || row.role === "user" || completed !== undefined,
+      node: prior?.key === key ? prior.node : _liveMessage(document, row),
+    }];
+  }));
+}
+
+function _liveHistoryPrefix(view, next, checked) {
+  if (view.revertId !== checked.revert?.messageID) return null;
+  if (!view.liveRows.size && !next.size && view.liveCursor === checked.earlier &&
+      view.hasEarlier === checked.hasEarlier) return view.rows;
+  const nextIDs = [...next.keys()];
+  if (!view.rows.has(nextIDs[0])) return null;
+  const prefix = new Map();
+  let overlap = 0;
+  // The old transcript's suffix must be the new window's prefix, in order.
+  // Only unfinished live rows can change content within that overlap.
+  for (const [id, prior] of view.rows) {
+    if (!overlap && id !== nextIDs[0]) {
+      prefix.set(id, prior);
+      continue;
+    }
+    if (id !== nextIDs[overlap++]) return null;
+    const row = next.get(id);
+    if (prior.role !== row.role || prior.created !== row.created ||
+        (prior.settled && prior.key !== row.key)) return null;
+  }
+  if (!checked.hasEarlier && (prefix.size || view.history.cursor)) return null;
+  return prefix;
+}
+
+export function createLiveTranscriptView(mount, readSelection, { readEarlier, canReadEarlier } = {}) {
   if (mount?.localName !== "div" || mount.id !== _LIVE_MOUNT_ID ||
       mount.hasChildNodes() || _LIVE_MOUNTED.has(mount) || typeof readSelection !== "function") {
     throw new TypeError("Live Studio transcript requires its own empty mount.");
@@ -2411,6 +2465,7 @@ export function createLiveTranscriptView(mount, readSelection) {
   let pending = null;
   let shown = null;
   let transcriptSection = null;
+  let pageRequest = null;
   let lastActivityKey = "";
 
   // Persistent flicker-free Thinking / Working indicator positioned directly
@@ -2475,6 +2530,7 @@ export function createLiveTranscriptView(mount, readSelection) {
 
   function clear() {
     pending = shown = null;
+    pageRequest = null;
     transcriptSection = null;
     setActivity(null);
     mount.replaceChildren();
@@ -2510,6 +2566,123 @@ export function createLiveTranscriptView(mount, readSelection) {
       live.generation === ticket.generation;
   }
 
+  function renderBody(view) {
+    const { history, loadEarlier, pageStatus } = view;
+    const loading = pageRequest?.view === view;
+    const moveFocus = !history.cursor && document.activeElement === loadEarlier;
+    loadEarlier.hidden = !history.cursor;
+    loadEarlier.setAttribute("aria-disabled", String(loading || !canReadEarlier?.()));
+    setText(pageStatus, loading ? "Loading earlier messages…" : history.notice);
+    const body = [];
+    if (history.cursor || history.notice) body.push(view.paging);
+    if (view.hasEarlier && !history.cursor && !history.engaged) body.push(view.earlier);
+    if (view.revertId) body.push(view.revert);
+    body.push(view.rows.size ? view.list : view.empty);
+    orderChildren(view.body, body);
+    if (moveFocus && history.notice) pageStatus.focus({ preventScroll: true });
+  }
+
+  function renderRows(view) {
+    let reverted = false;
+    for (const [id, { node }] of view.rows) {
+      if (id === view.revertId) reverted = true;
+      node.firstChild.classList.toggle("is-reverted", reverted);
+    }
+    orderChildren(view.list, Array.from(view.rows.values(), row => row.node));
+    renderBody(view);
+  }
+
+  function updateEarlier() {
+    if (shown !== null) renderBody(transcriptSection);
+  }
+
+  function cancelEarlier() {
+    pageRequest = null;
+    updateEarlier();
+  }
+
+  function resetEarlier(view, cursor) {
+    pageRequest = null;
+    view.history = { cursor, notice: _LIVE_HISTORY_CHANGED, engaged: false, used: new Set() };
+  }
+
+  function invalidateEarlier() {
+    const view = transcriptSection;
+    if (shown === null || (!view.history.engaged && !view.history.cursor)) return;
+    resetEarlier(view, null);
+    view.rows = view.liveRows;
+    renderRows(view);
+  }
+
+  async function loadEarlier(view) {
+    const scope = shown;
+    const { history } = view;
+    const cursor = history.cursor;
+    if (scope === null || transcriptSection !== view || pageRequest || !cursor || !canReadEarlier?.()) return;
+    const currentScope = () => {
+      const live = current();
+      return transcriptSection === view && live?.sessionID === scope.sessionID &&
+        live.generation === scope.generation;
+    };
+    if (!currentScope()) return;
+    const request = pageRequest = { view };
+    const stillReading = () => pageRequest === request && currentScope() && canReadEarlier();
+    history.engaged = true;
+    renderBody(view);
+    try {
+      const value = await readEarlier(cursor, scope);
+      if (!stillReading()) return;
+      const checked = _checkedLiveProjection(value, scope.sessionID, true);
+      if (checked.earlier === cursor || history.used.has(checked.earlier)) throw new TypeError();
+      const additions = _liveRows(document, checked.messages, view.rows, true);
+      const knownIDs = view.rows.keys();
+      let overlap = false;
+      for (const [id, row] of additions) {
+        const prior = view.rows.get(id);
+        if (prior) {
+          let inOrder = false;
+          for (const knownID of knownIDs) {
+            if (knownID !== id) continue;
+            inOrder = true;
+            break;
+          }
+          if (!inOrder || prior.key !== row.key) {
+            resetEarlier(view, view.liveCursor);
+            view.rows = view.liveRows;
+            renderRows(view);
+            return;
+          }
+          overlap = true;
+          additions.delete(id);
+        } else if (overlap) throw new TypeError();
+      }
+      // Measure a surviving message before and after the prepend, including
+      // changes to the status/control above it and native scroll anchoring.
+      const edge = mount.getBoundingClientRect().top + mount.clientTop;
+      const anchor = [...view.rows.values()].find(({ node }) => node.getBoundingClientRect().bottom > edge)?.node;
+      const top = anchor?.getBoundingClientRect().top;
+      history.used.add(cursor);
+      history.cursor = checked.earlier;
+      history.notice = "";
+      if (!history.cursor) history.notice = "Beginning of the conversation.";
+      else if (!additions.size) history.notice = "No visible messages in that page. More history is available.";
+      pageRequest = null;
+      view.rows = new Map([...additions, ...view.rows]);
+      renderRows(view);
+      if (anchor) {
+        const delta = anchor.getBoundingClientRect().top - top;
+        if (delta) mount.scrollTop += delta;
+      }
+    } catch {
+      if (stillReading()) history.notice = "Could not load earlier messages. Try again.";
+    } finally {
+      if (pageRequest === request) {
+        pageRequest = null;
+        if (currentScope()) renderBody(view);
+      }
+    }
+  }
+
   function commit(ticket, value) {
     if (ticket === null || pending?.ticket !== ticket) return false;
     if (!stillCurrent(ticket)) {
@@ -2522,13 +2695,7 @@ export function createLiveTranscriptView(mount, readSelection) {
     catch { /* never display raw error or partial projection */ }
     const view = keep ? transcriptSection : _liveTranscriptSection(document);
     // Prepare changed rows detached; a stale ticket must not touch the live DOM.
-    const nextRows = new Map();
-    for (const row of checked?.messages ?? []) {
-      const { completed: _completed, ...rendered } = row;
-      const key = JSON.stringify(rendered);
-      const prior = view.rows.get(row.id);
-      nextRows.set(row.id, prior?.key === key ? prior : { key, node: _liveMessage(document, row) });
-    }
+    const nextRows = _liveRows(document, checked?.messages ?? [], view.rows);
     if (!stillCurrent(ticket)) {
       if (pending?.ticket === ticket) clear();
       return false;
@@ -2541,19 +2708,25 @@ export function createLiveTranscriptView(mount, readSelection) {
       view.body.append(_liveEl(document, "p", "transcript-notice", "Live transcript unavailable."));
     } else {
       setText(view.title, checked.title);
-      const revertId = checked.revert?.messageID;
-      let reverted = false;
-      for (const [id, { node }] of nextRows) {
-        if (id === revertId) reverted = true;
-        node.firstChild.classList.toggle("is-reverted", reverted);
+      const cursor = typeof readEarlier === "function" ? checked.earlier : null;
+      let prefix = null;
+      if (view.history.engaged) {
+        prefix = _liveHistoryPrefix(view, nextRows, checked);
+        if (prefix === null) resetEarlier(view, cursor);
+      } else {
+        view.history.cursor = cursor;
       }
-      view.rows = nextRows;
-      orderChildren(view.list, Array.from(nextRows.values(), row => row.node));
-      const body = [];
-      if (checked.hasEarlier) body.push(view.earlier);
-      if (revertId) body.push(view.revert);
-      body.push(nextRows.size ? view.list : view.empty);
-      orderChildren(view.body, body);
+      view.hasEarlier = checked.hasEarlier;
+      view.liveCursor = cursor;
+      view.revertId = checked.revert?.messageID;
+      view.liveRows = nextRows;
+      view.rows = prefix === null ? nextRows : new Map([...prefix, ...nextRows]);
+      if (!keep && typeof readEarlier === "function") {
+        view.loadEarlier.addEventListener("click", event => {
+          if (event.isTrusted) void loadEarlier(view);
+        });
+      }
+      renderRows(view);
     }
     transcriptSection = view;
     if (!keep) mount.replaceChildren(view.section);
@@ -2598,7 +2771,10 @@ export function createLiveTranscriptView(mount, readSelection) {
     if (mount.dataset) mount.dataset.inlineTimestamps = enabled ? "true" : "false";
   }
 
-  return Object.freeze({ begin, beginRefresh, commit, clear, setActivity, showDraft, setInlineTimestamps });
+  return Object.freeze({
+    begin, beginRefresh, commit, clear, setActivity, showDraft, setInlineTimestamps,
+    updateEarlier, cancelEarlier, invalidateEarlier,
+  });
 }
 
 export function mountLiveQuestions(mount, respond) {

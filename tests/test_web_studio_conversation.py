@@ -105,13 +105,105 @@ class Fixture:
         result = self.after.get(target, result) if second else result
         return result if isinstance(result, bytes) else encode(result)
 
-    def read(self):
+    def read(self, **options):
         return studio._conversation(
-            self.request, ORIGIN, DIRECTORY, ID, (PASSWORD, TOKEN)
+            self.request, ORIGIN, DIRECTORY, ID, (PASSWORD, TOKEN), **options
         )
 
 
 class ConversationTests(unittest.TestCase):
+    def test_live_history_uses_the_native_cursor_and_the_exact_session(self):
+        fixture = Fixture()
+        fixture.pages = {
+            None: page([user("msg_004")], "second"),
+            "second": page([user("msg_003")], "third"),
+            "third": page([user("msg_002")], "fourth"),
+            "fourth": page([user("msg_001")]),
+        }
+        key = b"h" * 32
+        recent = fixture.read(live_attached=True, history_key=key)
+        self.assertEqual(
+            studio._open_history_cursor(key, ID, recent["earlier"]), ("fourth", None)
+        )
+        self.assertFalse(any("fourth" in route for route in fixture.calls))
+        calls = len(fixture.calls)
+        older = fixture.read(
+            live_attached=True, history_key=key, earlier=recent["earlier"]
+        )
+        self.assertEqual([row["id"] for row in older["messages"]], ["msg_001"])
+        self.assertFalse(older["hasEarlier"])
+        self.assertNotIn("earlier", older)
+        self.assertNotIn("/api/session/active", fixture.calls[calls:])
+        self.assertEqual(
+            [
+                route
+                for route in fixture.calls[calls:]
+                if route.startswith(MESSAGES + "?")
+            ],
+            [MESSAGES + "?limit=24&cursor=fourth"],
+        )
+
+        token = recent["earlier"]
+        invalid = ("B" if token.startswith("A") else "A") + token[1:]
+        for session, signing_key, continuation in (
+            ("ses_other", key, token),
+            (ID, b"x" * 32, token),
+            (ID, key, invalid),
+        ):
+            with self.subTest(session=session, token=continuation):
+                calls = len(fixture.calls)
+                with self.assertRaises(studio.ConversationError):
+                    studio._conversation(
+                        fixture.request,
+                        ORIGIN,
+                        DIRECTORY,
+                        session,
+                        (PASSWORD, TOKEN),
+                        live_attached=True,
+                        history_key=signing_key,
+                        earlier=continuation,
+                    )
+                self.assertEqual(len(fixture.calls), calls)
+
+    def test_live_history_never_skips_messages_trimmed_from_a_native_page(self):
+        key = b"h" * 32
+
+        def row(n):
+            return user(f"msg_{n:03}", text="x" * 320)
+
+        for budget, page_cursor in ((950, None), (1660, "second")):
+            fixture = Fixture()
+            fixture.pages = {
+                None: page([row(8), row(7)], "second"),
+                "second": page([row(6), row(5)], "third"),
+                "third": page([row(4), row(3)], "fourth"),
+                "fourth": page([row(2), row(1)]),
+            }
+            with (
+                self.subTest(budget=budget),
+                patch.object(studio, "MAX_OUTPUT_BYTES", budget),
+            ):
+                value = fixture.read(live_attached=True, history_key=key)
+                ids = [row["id"] for row in value["messages"]]
+                self.assertLess(len(ids), 6)
+                self.assertEqual(
+                    studio._open_history_cursor(key, ID, value["earlier"]),
+                    (page_cursor, ids[0]),
+                )
+                # New messages at the head must not become part of an older page.
+                fixture.pages[None]["data"].insert(0, row(9))
+                for _ in range(8):
+                    if not value["hasEarlier"]:
+                        break
+                    value = fixture.read(
+                        live_attached=True, history_key=key, earlier=value["earlier"]
+                    )
+                    older = [row["id"] for row in value["messages"]]
+                    self.assertFalse(set(older) & set(ids))
+                    ids = older + ids
+                self.assertFalse(value["hasEarlier"])
+                self.assertEqual(ids, [f"msg_{n:03}" for n in range(1, 9)])
+
     def test_live_transcript_renders_only_completed_question_results_in_part_order(
         self,
     ):
