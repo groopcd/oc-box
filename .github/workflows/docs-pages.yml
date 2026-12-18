@@ -13,17 +13,26 @@ on:
       - 'src/oc_box/oc-box-mark.png'
       - '.github/workflows/docs-pages.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Public release to verify before deploying the changelog
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  codeql:
+    if: github.repository == 'groopcd/oc-box' && github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/security-codeql.yml
+
   build:
-    if: github.repository == 'groopcd/oc-box'
+    if: github.repository == 'groopcd/oc-box' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -43,18 +52,23 @@ jobs:
       - name: Audit site dependencies
         working-directory: website
         run: npm audit --audit-level=moderate
+      - name: Test release changelog selection
+        working-directory: website
+        run: node --test tests/release-notes.test.mjs
       - name: Build Astro + Starlight site
         working-directory: website
         env:
           SITE_URL: ${{ steps.pages.outputs.origin }}
           SITE_BASE: ${{ steps.pages.outputs.base_path }}
+          OC_BOX_BUILD_CHANGELOG: '1'
+          OC_BOX_CHANGELOG_RELEASE: ${{ inputs.release_tag }}
         run: npm run build
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: website/dist
 
   deploy:
-    needs: build
+    needs: [build, codeql]
     if: github.repository == 'groopcd/oc-box'
     runs-on: ubuntu-latest
     timeout-minutes: 10

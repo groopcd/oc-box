@@ -4,16 +4,8 @@ description: Latest published release notes for oc-box Stable (master) and Devel
 editUrl: false
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components';
-import ReleaseNotes from '../../components/ReleaseNotes.astro';
+import ReleaseChangelog from '../../components/ReleaseChangelog.astro';
 
 Read the latest published release notes for each channel. See [Update Channels](../docs/update-channels/) for how to switch channels or upgrade.
 
-<Tabs>
-  <TabItem label="Stable (master)">
-    <ReleaseNotes channel="stable" />
-  </TabItem>
-  <TabItem label="Development (devel)">
-    <ReleaseNotes channel="devel" />
-  </TabItem>
-</Tabs>
+<ReleaseChangelog />

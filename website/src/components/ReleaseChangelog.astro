@@ -1,0 +1,18 @@
+---
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import ReleaseNotes from './ReleaseNotes.astro';
+import { fetchReleaseSnapshot } from '../release-notes.mjs';
+
+const notes = process.env.OC_BOX_BUILD_CHANGELOG === '1'
+  ? await fetchReleaseSnapshot(process.env.OC_BOX_CHANGELOG_RELEASE)
+  : null;
+---
+
+<Tabs>
+  <TabItem label="Stable (master)">
+    <ReleaseNotes channel="stable" snapshot={notes?.stable} />
+  </TabItem>
+  <TabItem label="Development (devel)">
+    <ReleaseNotes channel="devel" snapshot={notes?.devel} />
+  </TabItem>
+</Tabs>
