@@ -1,5 +1,7 @@
 # Capability probe for a disposable GitHub-hosted Windows runner. The report
 # distinguishes visible windows from oc-box desktop behavior, which is not run.
+param([switch]$InventoryOnly)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $report = [ordered]@{
@@ -10,12 +12,38 @@ $report = [ordered]@{
     terminal_command = $false
     terminal_window = $false
     wslg_package = $false
+    wsl_version_query = 'not-run'
     wslg_window = $false
     cleanup_verified = $null
     explorer_drop = 'not-run'
     clipboard_delivery = 'not-run'
     ocbox_viewer_launch = 'not-run'
     result = 'not-run'
+}
+
+function Get-WslgPackageStatus {
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:WINDIR 'System32\wsl.exe'), '--version')
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(8000)) {
+            $process.Kill()
+            if (-not $process.WaitForExit(2000)) { return 'cleanup-unverified' }
+            return 'timed-out'
+        }
+        if ($process.ExitCode -ne 0 -or -not $stdout.Wait(1000) -or -not $stderr.Wait(1000)) {
+            return 'unavailable'
+        }
+        if (($stdout.Result -replace "`0", '') -match '(?im)^WSLg version\s*:\s*[0-9.]+') {
+            return 'wslg-listed'
+        }
+        return 'wslg-not-listed'
+    } finally { $process.Dispose() }
 }
 
 function Invoke-ProbeWsl([string[]]$Arguments, [string]$Failure) {
@@ -90,9 +118,15 @@ public static class OcBoxDesktopProbe {
     $report.unlocked_input_desktop = $sessionId -gt 0 -and [OcBoxDesktopProbe]::DefaultInputDesktop()
     $terminal = Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $report.terminal_command = $null -ne $terminal
-    $wslVersion = & wsl.exe --version 2>$null
-    $report.wslg_package = $LASTEXITCODE -eq 0 -and
-        (($wslVersion -join "`n") -replace "`0", '') -match '(?im)^WSLg version\s*:\s*[0-9.]+'
+    Write-Output "Desktop inventory: interactive=$($report.interactive_process), explorer=$($report.explorer_in_session), unlocked=$($report.unlocked_input_desktop), terminal_command=$($report.terminal_command)."
+    $failure = 'wsl-version-query-failed'
+    $report.wsl_version_query = Get-WslgPackageStatus
+    $report.wslg_package = $report.wsl_version_query -eq 'wslg-listed'
+    if ($report.wsl_version_query -eq 'cleanup-unverified') { throw $failure }
+    if ($InventoryOnly) {
+        $report.result = 'inventory-recorded'
+        return
+    }
 
     $failure = 'interactive-desktop-unavailable'
     if (-not ($report.interactive_process -and $report.explorer_in_session -and $report.unlocked_input_desktop)) {
@@ -158,7 +192,7 @@ public static class OcBoxDesktopProbe {
         if (Test-Path -LiteralPath $work) {
             Remove-Item -LiteralPath $work -Recurse -Force
         }
-        $report.cleanup_verified = $terminalClosed -and -not (Test-Path -LiteralPath $work)
+        $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
     } catch { $report.cleanup_verified = $false }
 
     $summary = $report | ConvertTo-Json
