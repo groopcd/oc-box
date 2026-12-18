@@ -390,8 +390,8 @@ home without creating or reopening a conversation. Use native
 Ctrl+P → Switch session to reopen one. OpenCode records tab membership/order, not
 the exact focused tab; oc-box chooses only a verified open, unarchived root.
 
-This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and 2.6.1 storage
-contracts. OpenCode 2.6 saves tabs per server URL; oc-box keeps the normal
+This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and 2.6.1/2.6.3/2.6.4
+storage contracts. OpenCode 2.6 saves tabs per server URL; oc-box keeps the normal
 workspace's private URL stable. After upgrading from a build that changed the
 URL on every launch, reopen the tabs you want once from **Switch session**.
 Without saved native state for the current scope, V1 and legacy/first V2 launches

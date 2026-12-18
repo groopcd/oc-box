@@ -18,12 +18,14 @@ if __package__:
         web_named_owner,
         web_named_relay,
         web_native_pair,
+        web_studio_compat,
         web_studio_conversation,
     )
 else:
     import web_named_owner
     import web_named_relay
     import web_native_pair
+    import web_studio_compat
     import web_studio_conversation
 
 _NATIVE_VERSION = "2.4.1"
@@ -493,7 +495,7 @@ def _proof_digest(value):
     ).digest()
 
 
-def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False, no_content=False):
+def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False, form_origin=None):
     """Strict single response for the outstanding fixed request; no pipelining."""
     if (
         type(limit) is not int
@@ -511,19 +513,30 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False, no_content=False)
     head = bytes(data[:split])
     status, headers, _ = web_native_pair._reply(head)
     lengths = headers.get("content-length", ())
-    if no_content and status == 204:
+    if form_origin is not None and status == 204:
         if (
             not head.startswith(b"HTTP/1.1 204 ")
             or not closing
-            or headers.keys() - {"connection", "date", "vary"}
+            or headers.keys()
+            - {
+                "connection",
+                "date",
+                "vary",
+                "access-control-allow-origin",
+                web_studio_compat.CACHE_EXPOSE_HEADER,
+            }
             or any(len(values) != 1 for values in headers.values())
             or headers.get("connection") != ["close"]
+            or headers.get("vary", ["Origin"]) != ["Origin"]
+            or headers.get("access-control-allow-origin", [form_origin])
+            != [form_origin]
+            or not web_studio_compat.valid_cache_exposure(headers)
             or len(data) != split
             or recv(1)
         ):
             _refuse()
         return True
-    allowed = (400, 404, 409) if no_content else (200,)
+    allowed = (400, 404, 409) if form_origin is not None else (200,)
     if (
         not head.startswith(b"HTTP/1.1 ")
         or head[:boundary].count(b"\r\n") > _MAX_FIELDS
@@ -554,7 +567,7 @@ def _read_reply(recv, *, closing, limit=_MAX_REPLY, raw=False, no_content=False)
     if closing and recv(1):
         _refuse()
     payload = bytes(body)
-    if no_content:
+    if form_origin is not None:
         return False  # Native definitive refusal; discard the private error body.
     return payload if raw else web_studio_conversation._json(payload)
 

@@ -477,17 +477,18 @@ Switch session to reopen one.  OpenCode records tab membership/order,
 not the exact focused tab; oc-box chooses only a verified open,
 unarchived root.
 
-This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and 2.6.1
-storage contracts.  OpenCode 2.6 saves tabs per server URL; oc-box keeps
-the normal workspace's private URL stable.  After upgrading from a build
-that changed the URL on every launch, reopen the tabs you want once from
-**Switch session**.  Without saved native state for the current scope,
-V1 and legacy/first V2 launches retain latest-root selection.  Explicit
-owning-launch ‘--resume’, import and model selections retain their
-deliberate selection behavior; ‘--new’ starts another conversation in
-the same environment.  Additional clients use only the existing owner's
-verified open default or native home, never a new historical selection.
-Archived roots remain synchronized but are never chosen automatically.
+This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and
+2.6.1/2.6.3/2.6.4 storage contracts.  OpenCode 2.6 saves tabs per server
+URL; oc-box keeps the normal workspace's private URL stable.  After
+upgrading from a build that changed the URL on every launch, reopen the
+tabs you want once from **Switch session**.  Without saved native state
+for the current scope, V1 and legacy/first V2 launches retain
+latest-root selection.  Explicit owning-launch ‘--resume’, import and
+model selections retain their deliberate selection behavior; ‘--new’
+starts another conversation in the same environment.  Additional clients
+use only the existing owner's verified open default or native home,
+never a new historical selection.  Archived roots remain synchronized
+but are never chosen automatically.
 
      mkdir -p ~/devel/demo
      oc-box --project ~/devel/demo
@@ -6787,20 +6788,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200948
-Node: Lifecycle and persistence297870
-Node: Distribution images300289
-Node: Sessions and recovery305945
-Node: Devices and host permissions312631
-Node: Resource reports314988
-Node: Configuration and environment317328
-Node: Files328709
-Node: Exit status339619
-Node: Examples341027
-Node: Troubleshooting343195
-Node: Installation and manuals355862
-Node: Authors and license366446
-Node: See also367053
+Node: Options200961
+Node: Lifecycle and persistence297883
+Node: Distribution images300302
+Node: Sessions and recovery305958
+Node: Devices and host permissions312644
+Node: Resource reports315001
+Node: Configuration and environment317341
+Node: Files328722
+Node: Exit status339632
+Node: Examples341040
+Node: Troubleshooting343208
+Node: Installation and manuals355875
+Node: Authors and license366459
+Node: See also367066
 
 End Tag Table
 

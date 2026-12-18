@@ -45,6 +45,7 @@ def _check_head(raw, origin):
             "vary",
             "access-control-allow-origin",
             "access-control-allow-credentials",
+            compat.CACHE_EXPOSE_HEADER,
         }
         or any(len(values) != 1 for values in headers.values())
         or headers.get("content-type")
@@ -57,9 +58,11 @@ def _check_head(raw, origin):
         or headers.get("x-accel-buffering") != ["no"]
         or headers.get("x-content-type-options") != ["nosniff"]
         or headers.get("connection", ["close"]) != ["close"]
-        or headers.get("vary", ["Origin"]) != ["Origin"]
+        or headers.get("vary", ["Origin"])
+        not in (["Origin"], ["Accept-Encoding, Origin"])
         or headers.get("access-control-allow-origin", [origin]) != [origin]
         or headers.get("access-control-allow-credentials", ["true"]) != ["true"]
+        or not compat.valid_cache_exposure(headers)
         or ("date" in headers and _DATE.fullmatch(headers["date"][0]) is None)
     ):
         native._refuse()

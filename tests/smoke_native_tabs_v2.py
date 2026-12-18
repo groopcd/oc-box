@@ -240,7 +240,11 @@ def exercise(binary, root):
         )
     )
     release = opencode_compat.version(bounded([binary, "--version"], env, project))
-    require(release in ("2.3.0", "2.6.1"), "Unexpected native tab fixture release.")
+    require(
+        release in ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
+        and release in native_tabs.AUTO_RESUME_RELEASES,
+        "Unexpected native tab fixture release.",
+    )
     data = {
         "id": "a" * 32,
         "project": str(project),

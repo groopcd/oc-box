@@ -98,9 +98,9 @@ class NativeTabRoutingTests(unittest.TestCase):
             (release, name, snapshot, options, expected)
             for name, (snapshot, options, expected) in cases.items()
             for release in (
-                ("2.3.2", "2.6.2")
+                ("2.3.2", "2.6.2", "2.6.5")
                 if name == "newer-patch-no-auto-tab-selection"
-                else ("2.3.0", "2.6.1")
+                else ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
             )
         ]
         for release, name, snapshot, options, expected in matrix:

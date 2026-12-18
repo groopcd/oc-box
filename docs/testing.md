@@ -2130,8 +2130,8 @@ forwarding or an implicitly discovered source. Session-bound clients refuse
 an unbound home state; location/catalog clients may retain their normal lease.
 
 The provider-free native tab PTY fixture exercises literal rendered X-close,
-final-tab close, quit/relaunch, and explicit picker reopening on 2.3.0 and
-2.6.1. The preference fixtures verify real changes followed by production
+final-tab close, quit/relaunch, and explicit picker reopening on 2.3.0, 2.6.1,
+2.6.3, and 2.6.4. The preference fixtures verify real changes followed by production
 config refresh on 2.3.0. Native owns every tab/preference write. Messages and
 source/host preservation are independently checked:
 

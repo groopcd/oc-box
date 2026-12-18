@@ -90,6 +90,19 @@ _CHUNKED_ASSET_CSP = _ASSET_CSP.replace(
     "media-src 'self' data: blob:", "media-src 'self' data:"
 )
 _STOCK_ASSET_CHUNK_OVERHEAD = 4096
+_CATALOG_ETAG_PATHS = frozenset(
+    (
+        b"/api/config",
+        b"/api/config/shell",
+        b"/api/model",
+        b"/api/provider",
+        b"/api/agent",
+        b"/api/skill",
+        b"/api/project",
+        b"/api/location",
+    )
+)
+_CATALOG_VARY = "accept-encoding, authorization, x-opencode-directory, origin"
 _STOCK_MODEL_NOOP = (
     b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
 )
@@ -239,7 +252,7 @@ def _checked_stock_reply(
     html,
     asset=None,
     selected=None,
-    startup_path=None,
+    request_path=b"",
     session_limit=None,
     version=compat.PINNED_241_VERSION,
 ):
@@ -256,7 +269,7 @@ def _checked_stock_reply(
         if asset is not None
         else session_limit
         if session_limit is not None
-        else ingress.STOCK_STARTUP_READS.get(startup_path, native._MAX_BODY)
+        else ingress.STOCK_STARTUP_READS.get(request_path, native._MAX_BODY)
     )
     status, headers, body = native._reply(raw, max_body=limit)
     chunked = (html or asset is not None) and headers.get("transfer-encoding") == [
@@ -287,12 +300,19 @@ def _checked_stock_reply(
     rune = native._prefers_json_pair(version)
     if rune and extra_headers:
         extra_headers.add("etag")
+    catalog_etag = (
+        not html
+        and asset is None
+        and request_path.partition(b"?")[0] in _CATALOG_ETAG_PATHS
+        and "etag" in headers
+    )
+    if catalog_etag:
+        extra_headers.add("etag")
     if chunked:
         if html and not stock_entry:
             native._refuse()
         extra_headers.add("transfer-encoding")
     cache = headers.get("cache-control", ["no-store"])
-    vary = headers.get("vary", ["Origin"])[0].lower()
     if (
         status != 200
         or not raw.startswith(b"HTTP/1.1 200 OK\r\n")
@@ -309,6 +329,7 @@ def _checked_stock_reply(
                 "cache-control",
                 "access-control-allow-origin",
                 "access-control-allow-credentials",
+                compat.CACHE_EXPOSE_HEADER,
             }
             | extra_headers
         )
@@ -316,9 +337,11 @@ def _checked_stock_reply(
         or headers.get("connection", ["close"]) != ["close"]
         or headers.get("access-control-allow-origin", [site.origin]) != [site.origin]
         or headers.get("access-control-allow-credentials", ["true"]) != ["true"]
+        or not compat.valid_cache_exposure(headers)
     ):
         native._refuse()
     mime = headers.get("content-type", [""])[0].lower()
+    vary = headers.get("vary", ["Origin"])[0].lower()
     if asset is not None:
         suffix = compat.stock_asset_suffix(asset)
         mimes = _ASSET_MIME[suffix]
@@ -353,8 +376,20 @@ def _checked_stock_reply(
         ):
             native._refuse()
         return False
-    accepted_vary = (["Origin"], ["Origin, Accept-Encoding"])
-    if headers.get("vary", ["Origin"]) not in accepted_vary or cache not in (
+    if catalog_etag:
+        # Native hashes the exact uncompressed JSON. Do not forward arbitrary
+        # validators or accept a conditional/empty response from this GET.
+        digest = base64.urlsafe_b64encode(sha256(body).digest()).rstrip(b"=")
+        if (
+            headers["etag"] != [f'W/"{digest.decode("ascii")}"']
+            or vary != _CATALOG_VARY
+            or cache != ["no-cache"]
+        ):
+            native._refuse()
+    elif headers.get("vary", ["Origin"]) not in (
+        ["Origin"],
+        ["Origin, Accept-Encoding"],
+    ) or cache not in (
         ["no-store"],
         ["no-cache"],
     ):
@@ -1465,7 +1500,7 @@ class OriginalPairTransport:
             raw = read_fetch(
                 path.decode("ascii"), max_body=ingress.STOCK_STARTUP_READS[path]
             )
-            _checked_stock_reply(raw, site, html=False, startup_path=path)
+            _checked_stock_reply(raw, site, html=False, request_path=path)
             _checked_startup_metadata(raw, scope, path)
             return checked_output(raw)
         if session_read:
@@ -1477,7 +1512,9 @@ class OriginalPairTransport:
             if check_root:
                 _checked_selected(read_fetch, site, profile, attempt.project)
             raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
-            _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
+            _checked_stock_reply(
+                raw, site, html=False, request_path=path, session_limit=rule.max_body
+            )
             if rule.kind == "project":
                 _checked_startup_metadata(raw, scope, path, max_body=rule.max_body)
             else:
@@ -1608,7 +1645,9 @@ class OriginalPairTransport:
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + limit,
             )
-            _checked_stock_reply(raw, site, html=False, session_limit=limit)
+            _checked_stock_reply(
+                raw, site, html=False, request_path=path, session_limit=limit
+            )
             return raw
 
         def check():
@@ -2865,10 +2904,12 @@ class OriginalPairTransport:
             )
 
         def get_catalog(catalog_kind):
-            path = composer.target(profile, catalog_kind).decode("ascii")
+            path = composer.target(profile, catalog_kind)
             limit = composer.LIMITS[catalog_kind]
-            raw = get(path, limit)
-            _checked_stock_reply(raw, site, html=False, session_limit=limit)
+            raw = get(path.decode("ascii"), limit)
+            _checked_stock_reply(
+                raw, site, html=False, request_path=path, session_limit=limit
+            )
             return composer.catalog(raw, profile, catalog_kind)
 
         def get_detail():
