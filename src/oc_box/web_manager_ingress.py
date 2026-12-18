@@ -1505,10 +1505,15 @@ def _exchange(
         def local(candidate):
             return candidate is not None and candidate is request and live()
 
-        def current_after_phase(candidate, effect_deadline):
+        def current_after_phase(candidate, effect_deadline, *, independent_read=False):
             if not local(candidate) or monotonic() >= effect_deadline:
                 return False
-            if not coordinator._scope_current(deadline=min(deadline, effect_deadline)):
+            # A read can expire while the owner observer is busy. Keep its
+            # exchange deadline separate from the owner observation budget.
+            owner_deadline = (
+                None if independent_read else min(deadline, effect_deadline)
+            )
+            if not coordinator._scope_current(deadline=owner_deadline):
                 coordinator.fence()
                 return False
             return local(candidate) and no_surplus() and monotonic() < effect_deadline
@@ -1735,7 +1740,7 @@ def _exchange(
                 while chunk:
                     if not local(candidate) or monotonic() >= end:
                         return False
-                    if not coordinator._scope_current(deadline=end):
+                    if not coordinator._scope_current():
                         coordinator.fence()
                         return False
                     try:

@@ -1287,7 +1287,9 @@ class _Possession:
             with self._lock:
                 if not exact():
                     return False
-            if not exchange.current_after_phase(request, deadline):
+            if not exchange.current_after_phase(
+                request, deadline, independent_read=independent_read
+            ):
                 return False
             with self._lock:
                 return exact()

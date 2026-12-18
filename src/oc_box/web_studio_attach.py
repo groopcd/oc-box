@@ -1655,7 +1655,7 @@ class AttachedStudioOwner:
         if eligible(owner_session):
             return owner_session
         tab_ids, _, tui_active = self._open_tui_tabs(deadline=deadline)
-        for candidate in (tui_active, *tab_ids[:1]):
+        for candidate in (tui_active, *tab_ids):
             if eligible(candidate):
                 return candidate
 

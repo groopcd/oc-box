@@ -407,7 +407,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             deadline=monotonic() + 30,
             current=lambda _req: True,
             local=lambda _req: True,
-            current_after_phase=lambda _req, _dl: owner_current(),
+            current_after_phase=lambda _req, _dl, **_kw: owner_current(),
             _write_chat=write_chat,
             _write_chat_read=write_chat_read,
         )
@@ -964,6 +964,7 @@ class PreHmacChatDoSTests(unittest.TestCase):
         send_only=False,
         auto_panels=True,
         settings=True,
+        observe_scope=None,
     ):
         alloc = ports.DualReservations()
         stack.callback(alloc.close)
@@ -1017,7 +1018,9 @@ class PreHmacChatDoSTests(unittest.TestCase):
         coordinator = acceptors.PairedAcceptors(
             alloc,
             listening,
-            observe=lambda _l, *, deadline: scope,
+            observe=lambda _l, *, deadline: (
+                scope if observe_scope is None or observe_scope(deadline) else None
+            ),
             native=None,
             manager=mgr_handler,
             capacity=8,
@@ -1065,6 +1068,66 @@ class PreHmacChatDoSTests(unittest.TestCase):
         self.assertEqual(len(checks), 2)
         self.assertTrue(raw.startswith(b"HTTP/1.1 200 OK\r\n"))
         self.assertLess(len(raw.partition(b"\r\n\r\n")[2]), len(body))
+
+    def test_expired_live_read_does_not_fence_other_exchanges(self):
+        for stage in ("reply", "guard"):
+            with self.subTest(stage=stage), contextlib.ExitStack() as stack:
+                clock = [monotonic()]
+                expires_on_observation = {}
+                results = []
+                body = b'{"status":"current"}'
+
+                def now():
+                    return clock[0]
+
+                def observe(deadline):
+                    expires = expires_on_observation.pop(
+                        threading.current_thread(), None
+                    )
+                    if expires is not None:
+                        clock[0] = expires
+                    return now() < deadline
+
+                def handle(request, *, deadline, current):
+                    exchange = request._exchange
+                    if request._chat[3] == 1:
+                        expires = now() + 1
+                        expires_on_observation[threading.current_thread()] = expires
+                        if stage == "guard":
+                            results.append(
+                                exchange.current_after_phase(
+                                    request, expires, independent_read=True
+                                )
+                            )
+                            return
+                        deadline = expires
+                    results.append(
+                        exchange._write_chat_read(
+                            request,
+                            body,
+                            deadline,
+                            lambda: contextlib.nullcontext(True),
+                        )
+                    )
+
+                stack.enter_context(patch.object(ingress, "monotonic", now))
+                stack.enter_context(patch.object(acceptors, "monotonic", now))
+                pair, _ = self._start_chat_ingress(
+                    stack, handle=handle, observe_scope=observe
+                )
+
+                def read(ordinal, kind):
+                    frame = _sign_chat(b"K" * 32, ordinal, kind)
+                    with socket.create_connection(
+                        pair.manager.address, timeout=2
+                    ) as sock:
+                        sock.sendall(self._chat_head(pair, len(frame)) + frame)
+                        with sock.makefile("rb") as response:
+                            return response.read()
+
+                self.assertEqual(read(1, 6), b"")
+                self.assertEqual(read(2, 5).partition(b"\r\n\r\n")[2], body)
+                self.assertEqual(results, [False, True])
 
     def test_large_non_kind_11_and_unadmitted_kind_11_rejected_on_first_5_bytes(self):
         handled = []

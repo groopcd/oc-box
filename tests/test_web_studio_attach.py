@@ -179,6 +179,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
     def test_resolve_session_prefers_eligible_owner_then_verified_tab(self):
         owner = self._make_owner()
         remembered = self.connection["session"]
+        stale = "ses_stale_tab"
         tab = "ses_open_tab"
         for directory, expected in (
             (owner.workdir, remembered),
@@ -186,6 +187,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         ):
             details = {
                 f"/api/session/{remembered}": _native_root(remembered, directory),
+                f"/api/session/{stale}": _native_root(stale, "/other/project"),
                 f"/api/session/{tab}": _native_root(tab, owner.workdir),
             }
 
@@ -195,7 +197,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             with (
                 self.subTest(expected=expected),
                 patch.object(
-                    owner, "_open_tui_tabs", return_value=([tab], "valid", tab)
+                    owner, "_open_tui_tabs", return_value=([stale, tab], "valid", stale)
                 ),
                 patch.object(service, "api", side_effect=api),
             ):

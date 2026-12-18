@@ -609,6 +609,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   invalidates old session-scoped reads. Status and rail reads can continue
   during the switch. Keep writes on the ordered action path and keep waits on
   read reply sockets outside the shared possession lock.
+  An admitted read's deadline can close its exchange without shortening the
+  owner observation budget or revoking the listeners.
   An ordinary attached launch treats the owner's saved session as a preference;
   fallback selection applies the same active-root and directory checks as pairing.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
