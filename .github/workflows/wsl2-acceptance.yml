@@ -41,6 +41,7 @@ jobs:
         run: ./tools/wsl2_desktop_probe.ps1 -InventoryOnly
       - name: Check the interactive desktop and Windows/WSLg windows
         if: ${{ inputs.profile == 'desktop-probe' }}
+        timeout-minutes: 6
         shell: pwsh
         run: ./tools/wsl2_desktop_probe.ps1
 

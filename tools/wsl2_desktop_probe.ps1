@@ -18,6 +18,7 @@ $report = [ordered]@{
     explorer_drop = 'not-run'
     clipboard_delivery = 'not-run'
     ocbox_viewer_launch = 'not-run'
+    process_status = 'not-run'
     result = 'not-run'
 }
 
@@ -46,18 +47,45 @@ function Get-WslgPackageStatus {
     } finally { $process.Dispose() }
 }
 
-function Invoke-ProbeWsl([string[]]$Arguments, [string]$Failure) {
-    & wsl.exe @Arguments *> $null
-    if ($LASTEXITCODE -ne 0) { throw $Failure }
+function Start-ProbeProcess([string]$Executable, [string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+    [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+    return $process
 }
 
-function Get-ProbeDistros {
-    $names = & wsl.exe --list --quiet 2>$null
-    $code = $LASTEXITCODE
-    $lines = ($names -join "`n") -replace "`0", ''
-    if ($lines -match 'no installed distributions') { return }
-    if ($code -ne 0) { throw 'distro-inventory-unavailable' }
-    foreach ($name in ($lines -split "`n")) { $name.Trim() }
+function Invoke-ProbeCommand([string]$Executable, [string[]]$Arguments, [int]$Seconds) {
+    $report.process_status = 'launching'
+    $process = Start-ProbeProcess $Executable $Arguments
+    try {
+        if (-not $process.WaitForExit($Seconds * 1000)) {
+            $report.process_status = 'timed-out'
+            $process.Kill()
+            if (-not $process.WaitForExit(2000)) { $report.process_status = 'cleanup-unverified' }
+            throw 'probe-command-time-limit'
+        }
+        if ($process.ExitCode -ne 0) {
+            $report.process_status = 'nonzero-exit'
+            throw 'probe-command-failed'
+        }
+        $report.process_status = 'exited'
+    } finally { $process.Dispose() }
+}
+
+function Test-ProbeDistro([string]$Name) {
+    $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path -LiteralPath $registry)) { return $false }
+    foreach ($entry in Get-ChildItem -LiteralPath $registry) {
+        $registered = Get-ItemPropertyValue -LiteralPath $entry.PSPath -Name DistributionName -ErrorAction SilentlyContinue
+        if ($registered -eq $Name) { return $true }
+    }
+    return $false
 }
 
 function Wait-ProbeWindow([string]$Title) {
@@ -73,6 +101,8 @@ function Wait-ProbeWindow([string]$Title) {
 $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $distro = "OcBoxDesktopProbe-$suffix"
 $work = Join-Path $env:RUNNER_TEMP $distro
+$wslExe = Join-Path $env:WINDIR 'System32\wsl.exe'
+$terminalProcess = $null
 $terminalWindow = [IntPtr]::Zero
 $viewer = $null
 $importAttempted = $false
@@ -135,44 +165,54 @@ public static class OcBoxDesktopProbe {
 
     if ($terminal) {
         $terminalTitle = "OcBoxTerminalProbe-$suffix"
+        Write-Output 'Checkpoint: launch Windows Terminal.'
         try {
-            Start-Process -FilePath $terminal.Source -ArgumentList @(
+            $terminalProcess = Start-ProbeProcess $terminal.Source @(
                 '-w', 'new', 'new-tab', '--title', $terminalTitle, '--suppressApplicationTitle',
-                'cmd.exe', '/k', 'echo', 'oc-box desktop capability probe'
+                'cmd.exe', '/k', 'echo', 'oc-box-desktop-capability-probe'
             )
             $terminalWindow = Wait-ProbeWindow $terminalTitle
             $report.terminal_window = $terminalWindow -ne [IntPtr]::Zero
         } catch { $report.terminal_window = $false }
+        Write-Output "Windows Terminal window visible: $($report.terminal_window)."
     }
 
     $failure = 'wslg-package-unavailable'
     if (-not $report.wslg_package) { throw $failure }
     $failure = 'rootfs-download-or-integrity-check-failed'
+    Write-Output 'Checkpoint: fetch the checksum-pinned WSL rootfs.'
     New-Item -ItemType Directory -Path $work | Out-Null
     $archive = Join-Path $work 'ubuntu-rootfs.tar.gz'
-    Invoke-WebRequest -Uri $env:WSL_ROOTFS_URL -OutFile $archive
+    $curl = Join-Path $env:WINDIR 'System32\curl.exe'
+    Invoke-ProbeCommand $curl @('--fail', '--location', '--max-time', '45', '--output', $archive, $env:WSL_ROOTFS_URL) 50
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $env:WSL_ROOTFS_SHA256) { throw $failure }
 
     $failure = 'wsl2-import-failed'
+    Write-Output 'Checkpoint: import a fresh WSL2 probe distro.'
     $importAttempted = $true
-    Invoke-ProbeWsl @('--import', $distro, (Join-Path $work 'distro'), $archive, '--version', '2') $failure
+    Invoke-ProbeCommand $wslExe @('--import', $distro, (Join-Path $work 'distro'), $archive, '--version', '2') 45
     $failure = 'wslg-viewer-provisioning-failed'
-    Invoke-ProbeWsl @('-d', $distro, '-u', 'root', '--', 'apt-get', '-qq', 'update') $failure
-    Invoke-ProbeWsl @('-d', $distro, '-u', 'root', '--', 'apt-get', '-qq', 'install', '-y', '--no-install-recommends', 'x11-utils') $failure
-    Invoke-ProbeWsl @('-d', $distro, '-u', 'root', '--', 'useradd', '-m', 'tester') $failure
+    Write-Output 'Checkpoint: provision the synthetic Linux viewer.'
+    $root = @('-d', $distro, '-u', 'root', '--')
+    $apt = $root + @('apt-get', '-qq', '-o', 'Acquire::Retries=0', '-o', 'Acquire::http::Timeout=8', '-o', 'Acquire::https::Timeout=8')
+    Invoke-ProbeCommand $wslExe ($apt + @('update')) 45
+    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends', 'x11-utils')) 45
+    Invoke-ProbeCommand $wslExe ($root + @('useradd', '-m', 'tester')) 10
 
     $failure = 'wslg-window-unavailable'
+    Write-Output 'Checkpoint: open a visible WSLg window.'
     $viewerTitle = "OcBoxWslgProbe-$suffix"
-    $viewer = Start-Process -FilePath 'wsl.exe' -ArgumentList @(
+    $viewer = Start-ProbeProcess $wslExe @(
         '-d', $distro, '-u', 'tester', '--', 'xmessage', '-title', $viewerTitle,
         '-timeout', '18', 'oc-box-desktop-capability-probe'
-    ) -WindowStyle Hidden -PassThru
+    )
     $report.wslg_window = (Wait-ProbeWindow $viewerTitle) -ne [IntPtr]::Zero
     if (-not $report.wslg_window) { throw $failure }
     $report.result = if ($report.terminal_window) { 'desktop-capabilities-observed' } else { 'windows-terminal-window-unavailable' }
 } catch {
     $report.result = $failure
 } finally {
+    $probeProcessStatus = $report.process_status
     try {
         $terminalClosed = $true
         if ($terminalWindow -ne [IntPtr]::Zero) {
@@ -183,18 +223,29 @@ public static class OcBoxDesktopProbe {
                 if (-not $terminalClosed) { Start-Sleep -Milliseconds 250 }
             } until ($terminalClosed -or $deadline.Elapsed.TotalSeconds -ge 5)
         }
-        if ($importAttempted -and $distro -in (Get-ProbeDistros)) {
-            Invoke-ProbeWsl @('--terminate', $distro) 'wsl-terminate-failed'
-            if ($null -ne $viewer -and -not $viewer.WaitForExit(5000)) { throw 'viewer-exit-unverified' }
-            Invoke-ProbeWsl @('--unregister', $distro) 'wsl-unregister-failed'
-            if ($distro -in (Get-ProbeDistros)) { throw 'distro-still-registered' }
+        if ($null -ne $terminalProcess) {
+            if ($terminalWindow -eq [IntPtr]::Zero -and -not $terminalProcess.HasExited) { $terminalClosed = $false }
+            $terminalProcess.Dispose()
+        }
+        if ($importAttempted) {
+            if (Test-ProbeDistro $distro) {
+                Invoke-ProbeCommand $wslExe @('--terminate', $distro) 10
+                if ($null -ne $viewer -and -not $viewer.WaitForExit(5000)) { throw 'viewer-exit-unverified' }
+                Invoke-ProbeCommand $wslExe @('--unregister', $distro) 10
+                if (Test-ProbeDistro $distro) { throw 'distro-still-registered' }
+            } elseif ($report.result -eq 'wsl2-import-failed' -and $probeProcessStatus -in @('timed-out', 'cleanup-unverified')) {
+                throw 'import-cleanup-unverified'
+            }
         }
         if (Test-Path -LiteralPath $work) {
             Remove-Item -LiteralPath $work -Recurse -Force
         }
-        $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
+        $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and
+            $probeProcessStatus -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
     } catch { $report.cleanup_verified = $false }
+    finally { if ($null -ne $viewer) { $viewer.Dispose() } }
 
+    $report.process_status = $probeProcessStatus
     $summary = $report | ConvertTo-Json
     Write-Output $summary
     @('### Windows desktop capability probe', '```json', $summary, '```') |
