@@ -692,6 +692,40 @@ The native web script checks the new shell bootstrap, single iframe, authenticat
 assets/catalog/selection endpoints and explicit selection against both pinned
 native versions, retaining cross-directory/archive and unchanged-history checks.
 
+### Upstream OpenCode release checks
+
+**Upstream OpenCode compatibility** (`.github/workflows/upstream-opencode.yml`)
+runs hourly from the default branch. It reads stable `@opencode/cli` 2.x builds
+from npm starting with the publication of `2.6.4`, including intermediate
+versions missed between runs. It checks up to three versions at a time, oldest
+new release first. The same exact Linux binary runs against the source commit
+from the latest immutable stable oc-box release and the pinned `devel` commit.
+The weekly CI matrix and its older-version checks still run independently.
+
+The check uses synthetic native startup, history sync, terminal tabs and
+Chromium Studio fixtures. Studio exercises pending Questions and the answered
+Q&A timeline where supported. The tab probe tests the file and PTY behavior
+on unaudited releases while reporting automatic tab resume as pending a source
+audit. These are isolated fixtures with no real provider calls, user data or
+host Podman/WSL2 acceptance.
+
+For a failed check, the workflow repeats the same case on the same oc-box source
+and runs it against a known-good OpenCode release (`2.6.1` initially). It files
+one issue per version only if the candidate fails twice and the control passes.
+An inconclusive result, including setup or runner failures, is eligible for
+retry after six hours. The bot-owned **OpenCode compatibility check history**
+issue and its result comments prevent duplicate work across runs. Keep them if
+the tracking issue is closed. Native test jobs have read-only repository access;
+the reporting job records only the exact versions, source revisions, fixed check
+outcomes and run links.
+
+To check a specific published OpenCode version without opening an issue, use
+**Actions → Upstream OpenCode compatibility → Run workflow** and enter an exact
+version such as `2.6.4`. For a confirmed `devel` failure, a maintainer can assign
+the generated issue to GitHub Copilot cloud agent, targeting `devel`. If the
+failed stable checks pass on `devel`, review the existing fix for stable. Review,
+merge and release approval follow the normal repository process.
+
 ### Live Studio dual-browser regression (Chromium and Firefox)
 
 `tests/smoke_web_studio_live_browser.py` exercises live 3-pane Studio end-to-end

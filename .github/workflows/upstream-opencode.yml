@@ -1,0 +1,116 @@
+name: Upstream OpenCode compatibility
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      opencode_version:
+        description: Exact stable OpenCode 2.x version (report only)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: upstream-opencode-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+      sources: ${{ steps.versions.outputs.sources }}
+      has_versions: ${{ steps.versions.outputs.has_versions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Find unchecked exact OpenCode releases and pin both oc-box sources
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.opencode_version }}
+        run: python3 -B tools/check_upstream_opencode.py discover --version="$REQUESTED"
+
+  compatibility:
+    needs: discover
+    if: needs.discover.outputs.has_versions == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ fromJSON(needs.discover.outputs.sources).stable }}
+          path: checked/stable
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ fromJSON(needs.discover.outputs.sources).devel }}
+          path: checked/devel
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install Chromium and its test dependencies
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/upstream-playwright
+        run: |
+          python -m venv "$RUNNER_TEMP/upstream-tests"
+          "$RUNNER_TEMP/upstream-tests/bin/python" -m pip install 'playwright>=1.50'
+          "$RUNNER_TEMP/upstream-tests/bin/python" -m playwright install --with-deps chromium
+      - name: Compare isolated native and Studio fixtures
+        env:
+          VERSION: ${{ matrix.version }}
+          CONTROL: ${{ matrix.control }}
+          SOURCES: ${{ needs.discover.outputs.sources }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/upstream-playwright
+        run: |
+          "$RUNNER_TEMP/upstream-tests/bin/python" -B tools/check_upstream_opencode.py test \
+            "$VERSION" "$CONTROL" checked --out "$RUNNER_TEMP/upstream-result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: upstream-${{ matrix.version }}
+          path: ${{ runner.temp }}/upstream-result/result.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  report:
+    needs: [discover, compatibility]
+    if: ${{ !cancelled() && needs.discover.outputs.has_versions == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/upstream-results
+          pattern: upstream-*
+      - name: Summarize and record confirmed results
+        env:
+          MATRIX: ${{ needs.discover.outputs.matrix }}
+          SOURCES: ${{ needs.discover.outputs.sources }}
+          GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--record); fi
+          python3 -B tools/check_upstream_opencode.py report --out "$RUNNER_TEMP/upstream-results" "${args[@]}"
