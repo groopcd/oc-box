@@ -1505,6 +1505,30 @@ class WorkspaceServiceTests(unittest.TestCase):
         self.assertIn("ses_shared", tui.call_args.args[0])
         prepare.assert_not_called()
 
+    def test_studio_session_argument_distinguishes_automatic_full_attach(self):
+        remembered = self.connection["session"]
+        for mode, owning, options, expected in (
+            ("full attach", False, {}, None),
+            ("explicit attach", False, {"web_session": "ses_explicit"}, "ses_explicit"),
+            ("owning", True, {}, remembered),
+            ("read-only attach", False, {"web_read_only": True}, remembered),
+            ("send-only attach", False, {"web_send_only": True}, remembered),
+        ):
+            args = SimpleNamespace(no_open=True, **options)
+            with (
+                self.subTest(mode=mode),
+                service.studio_launch_context(path=self.path, owning=owning),
+                patch(
+                    "oc_box.web_studio_attach.run_live_studio", return_value=(0, None)
+                ) as launch,
+            ):
+                self.assertEqual(
+                    service.web_session(box, self.data, self.connection, args), 0
+                )
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[3]["session"], remembered)
+                self.assertEqual(launch.call_args.kwargs["requested_session"], expected)
+
     def test_browser_owner_loss_after_initial_observation_never_falls_back_to_start(
         self,
     ):

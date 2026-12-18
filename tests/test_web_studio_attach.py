@@ -59,6 +59,16 @@ def _fake_terminal(answers=()):
     return FakeTTY(), written
 
 
+def _native_root(ident, directory, **overrides):
+    return {
+        "id": ident,
+        "projectID": "global",
+        "location": {"directory": directory},
+        "time": {"created": 1, "updated": 2},
+        **overrides,
+    }
+
+
 class AttachedStudioOwnerTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -70,31 +80,30 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.project = root / "project"
         self.project.mkdir()
         self.path, self.data = box.create_workspace(self.project, "tumbleweed")
-        self.data.update(ready=True, opencode_version="2.5.1")
+        self.data.update(ready=True, opencode_version="2.6.4")
         box.atomic_json(self.path, self.data)
         self.connection = {
             "url": "http://127.0.0.1:41234",
             "password": "P" * 32,
             "workspace": self.data["id"],
-            "version": "2.5.1",
+            "version": self.data["opencode_version"],
             "session": "ses_active_root",
         }
         self.cid = "c" * 64
         self.started_at = "2026-12-13T00:00:00Z"
 
-    def _make_owner(self, *, owning=False, control_socket=None, api_side_effect=None):
-        default_api = lambda _b, _d, _c, method, path, payload=None: (
-            {"pid": 4242, "version": "2.5.1"}
-            if path == "/api/info"
-            else {"id": "ses_active_root"}
-        )
+    def _make_owner(self, *, owning=False, control_socket=None):
         with (
             patch.object(
                 web_named_protocol,
                 "_running_instance",
                 return_value=(self.cid, self.started_at),
             ),
-            patch.object(service, "api", side_effect=api_side_effect or default_api),
+            patch.object(
+                service,
+                "api",
+                return_value={"pid": 4242, "version": self.connection["version"]},
+            ),
         ):
             return attach.AttachedStudioOwner(
                 box,
@@ -115,7 +124,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertEqual(owner.identity.workspace_id, self.data["id"])
         self.assertEqual(owner.identity.container_id, self.cid)
         self.assertEqual(owner.identity.native_pid, 4242)
-        self.assertEqual(owner.identity.version, "2.5.1")
+        self.assertEqual(owner.identity.version, self.connection["version"])
         self.assertIs(owner.current(deadline=monotonic() + 5), owner.identity)
         self.assertTrue(owner.claim_gateway(owner.identity))
         self.assertFalse(owner.claim_gateway(owner.identity))
@@ -125,34 +134,120 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertFalse(owner._in_original_scope())
         self.assertIsNone(owner.current(deadline=monotonic() + 5))
 
-    def test_resolve_session_prefers_explicit_then_owner_then_latest_active_root(self):
+    def test_resolve_session_accepts_explicit_eligible_root_without_fallback(self):
         owner = self._make_owner()
+        ident = "ses_explicit"
+        with (
+            patch.object(owner, "_open_tui_tabs") as tabs,
+            patch.object(
+                service,
+                "api",
+                return_value={"data": _native_root(ident, owner.workdir)},
+            ) as request,
+        ):
+            self.assertEqual(owner.resolve_session(ident), ident)
+        tabs.assert_not_called()
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[3:5], ("GET", f"/api/session/{ident}"))
 
-        def api_explicit(_b, _d, _c, method, path, payload=None):
-            if path == "/api/session/ses_explicit":
-                return {"data": {"id": "ses_explicit"}}
-            if path == "/api/session/ses_child":
-                return {"data": {"id": "ses_child", "parentID": "ses_explicit"}}
-            if path == "/api/session/ses_archived":
-                return {"data": {"id": "ses_archived", "time": {"archived": 0}}}
-            if path.startswith("/api/session?"):
-                self.assertIn("parentID=null&archived=false", path)
-                return {
-                    "data": [
-                        {"id": "ses_archived", "time": {"archived": 1}},
-                        {"id": "ses_fresh_root", "time": {}},
-                    ]
-                }
-            raise box.BoxError("not found")
+    def test_resolve_session_refuses_ineligible_explicit_metadata(self):
+        owner = self._make_owner()
+        ident = "ses_explicit"
+        root = _native_root(ident, owner.workdir)
+        for reason, row in (
+            ("missing metadata", {"id": ident}),
+            ("malformed project ID", {**root, "projectID": "bad project"}),
+            ("malformed time", {**root, "time": {"created": 1, "updated": True}}),
+            ("wrong ID", {**root, "id": "ses_other"}),
+            ("wrong location", {**root, "location": {"directory": "/other/project"}}),
+            ("child", {**root, "parentID": "ses_parent"}),
+            ("archived", {**root, "time": {**root["time"], "archived": 0}}),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch.object(owner, "_open_tui_tabs") as tabs,
+                patch.object(service, "api", return_value={"data": row}) as request,
+            ):
+                with self.assertRaises(attach.AttachedStudioError):
+                    owner.resolve_session(ident)
+                tabs.assert_not_called()
+                request.assert_called_once()
+                self.assertEqual(
+                    request.call_args.args[3:5], ("GET", f"/api/session/{ident}")
+                )
 
-        with patch.object(service, "api", side_effect=api_explicit):
-            self.assertEqual(owner.resolve_session("ses_explicit"), "ses_explicit")
-            with self.assertRaises(attach.AttachedStudioError):
-                owner.resolve_session("ses_child")
-            with self.assertRaises(attach.AttachedStudioError):
-                owner.resolve_session("ses_archived")
-            # Active connection session missing -> falls back to latest non-archived root.
-            self.assertEqual(owner.resolve_session(None), "ses_fresh_root")
+    def test_resolve_session_prefers_eligible_owner_then_verified_tab(self):
+        owner = self._make_owner()
+        remembered = self.connection["session"]
+        tab = "ses_open_tab"
+        for directory, expected in (
+            (owner.workdir, remembered),
+            ("/other/project", tab),
+        ):
+            details = {
+                f"/api/session/{remembered}": _native_root(remembered, directory),
+                f"/api/session/{tab}": _native_root(tab, owner.workdir),
+            }
+
+            def api(_b, _d, _c, method, path, payload=None, *, timeout=None):
+                return {"data": details[path]}
+
+            with (
+                self.subTest(expected=expected),
+                patch.object(
+                    owner, "_open_tui_tabs", return_value=([tab], "valid", tab)
+                ),
+                patch.object(service, "api", side_effect=api),
+            ):
+                self.assertEqual(owner.resolve_session(), expected)
+
+    def test_resolve_session_checks_recent_details_after_stale_owner_session(self):
+        owner = self._make_owner()
+        remembered = self.connection["session"]
+        archived = "ses_archived_recent"
+        fresh = "ses_fresh_recent"
+        summaries = [_native_root(ident, owner.workdir) for ident in (archived, fresh)]
+
+        for directory, expected in ((owner.workdir, fresh), ("/other/project", None)):
+            details = {
+                f"/api/session/{remembered}": _native_root(
+                    remembered, "/other/project"
+                ),
+                f"/api/session/{archived}": {
+                    **summaries[0],
+                    "time": {**summaries[0]["time"], "archived": 1},
+                },
+                f"/api/session/{fresh}": _native_root(fresh, directory),
+            }
+
+            def api(_b, _d, _c, method, path, payload=None, *, timeout=None):
+                if path.startswith("/api/session?"):
+                    return {
+                        "data": summaries,
+                        "cursor": {"next": None, "previous": None},
+                    }
+                return {"data": details[path]}
+
+            with (
+                self.subTest(expected=expected),
+                patch.object(
+                    owner, "_open_tui_tabs", return_value=([], "missing", None)
+                ),
+                patch.object(service, "api", side_effect=api) as request,
+            ):
+                self.assertEqual(owner.resolve_session(), expected)
+                targets = [call.args[4] for call in request.call_args_list]
+                self.assertEqual(len(targets), 4)
+                self.assertEqual(
+                    [call.args[3] for call in request.call_args_list], ["GET"] * 4
+                )
+                self.assertEqual(targets[0], f"/api/session/{remembered}")
+                self.assertTrue(targets[1].startswith("/api/session?"))
+                self.assertIn("parentID=null", targets[1])
+                self.assertIn("archived=false", targets[1])
+                self.assertEqual(
+                    targets[2:], [f"/api/session/{archived}", f"/api/session/{fresh}"]
+                )
 
     def test_live_studio_omits_backup_restore_brokers(self):
         self.assertFalse(hasattr(attach, "AttachedWorkspaceActions"))
