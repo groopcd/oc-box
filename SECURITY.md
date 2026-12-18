@@ -221,15 +221,16 @@ discuss a path. Model output, MCP calls and remote path proposals are not
 authorization. Save importing disabled when that input policy is inappropriate;
 use the independent per-image confirmation broker instead.
 
-The experimental profiles are direct Konsole and Kitty, selected by exactly one
-host compatibility marker (`KONSOLE_VERSION` or `KITTY_WINDOW_ID`). Unknown or
-ambiguous inherited markers refuse. This is operator-trusted compatibility
-selection, not authentication or proof of a safe emulator. Konsole uses only
-pathname pastes, with no OSC 72 query/registration and unchanged child output.
-Its default direct URL-drop setting is required; the optional drop-menu Paste
-Location action is raw input and is not intercepted. The Kitty profile additionally
-requires actual advertised structured-drop capability. Graphics support alone is
-not that capability.
+The experimental profiles are direct Konsole, Kitty, and Windows Terminal on
+the standard WSL 2 kernel. Exactly one host compatibility marker
+(`KONSOLE_VERSION`, `KITTY_WINDOW_ID`, or `WT_SESSION`) must identify the profile;
+unknown or ambiguous inherited markers refuse. This is operator-trusted
+compatibility selection, not authentication. Konsole and Windows Terminal use
+only complete pathname pastes, with no OSC 72 query/registration. The Windows
+Terminal profile only captures translated drive paths under `/mnt/<drive>/`
+and does not authorize Ctrl+Y clipboard reads or Ctrl-click file opening.
+Kitty's structured drops require actual advertised drop capability; graphics
+support alone does not establish it.
 
 The host-input parser excludes opaque OSC/DCS and other terminal responses from
 pathname authorization, including UTF-8/C1 boundaries. Only Kitty output is

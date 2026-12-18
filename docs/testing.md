@@ -1070,14 +1070,14 @@ certification or transparent native autoattachment claim follows from this gate.
 Host-drop importing is a default-on per-workspace native TUI input bridge,
 separate from the
 per-image `attach --broker` confirmation workflow, browser uploads and web
-session-routing fixes. Its supported native versions are 2.2.6/2.2.7/2.3.0.
-The experimental terminal profiles are direct Konsole and Kitty, chosen by
-unambiguous host compatibility markers, not authenticated emulator identity.
+session-routing fixes. Native OpenCode 2.x is eligible. The experimental
+terminal profiles are direct Konsole, Kitty and Windows Terminal on the standard
+WSL 2 kernel, chosen by unambiguous host compatibility markers.
 Unknown/ambiguous, multiplexer and SSH setups skip automatic importing; explicit
 enable refuses them. A complete qualifying pathname paste anywhere in an
 importing-enabled TUI authorizes capture without per-file prompts; neither a genuine desktop drag
-gesture nor composer focus is established. Konsole is pathname-paste-only and
-leaves child output unchanged. Only the Kitty profile probes/enables structured
+gesture nor composer focus is established. Konsole and Windows Terminal are
+pathname-paste-only. Only the Kitty profile probes/enables structured
 OSC 72 DnD after actual capability detection; graphics support alone is not DnD.
 
 The following are required checks, **not an assertion that the feature or a
@@ -1105,8 +1105,13 @@ absolute quoted/escaped Linux paths, and rejection of prose, newlines,
 traversal, control characters, file-URI text expansion and unsupported formats.
 Opaque OSC/DCS and other terminal responses must not become host-path
 authorization; exercise UTF-8/C1 boundaries and bounded partial-input recovery.
-Konsole must emit no private OSC 72 probes/registration and preserve all child
-output. Only the Kitty profile mediates its C0 OSC 72 wire commands; include C1
+Synthetic Windows Terminal checks must cover fragmented translated drive paths,
+spaces and apostrophes, raw Windows paths, ordinary Linux paths, WSL 2 kernel
+and terminal marker checks, and preservation of the Clipboard and Host file open
+gates. A real Explorer drop in Windows Terminal must separately confirm that a
+synthetic file becomes a draft attachment without submitting the prompt.
+Konsole and Windows Terminal must emit no private OSC 72 probes/registration.
+Only the Kitty profile mediates its C0 OSC 72 wire commands; include C1
 wrappers hiding C0 commands, numeric aliases, malformed escape recovery and
 nonjoining output neutralization. Verify final-emitted framing boundaries and
 pre-threshold fail-closed raw-wire limits while retaining valid graphics APC_G,

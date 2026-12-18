@@ -4105,14 +4105,14 @@ for V1 without activating any bridge. Importing never activates for `web`,
 `terminal`/maintenance, the `tui` dashboard, sync or informational commands;
 those commands reject both startup flags.
 
-Use a direct interactive host TTY, without SSH, tmux (`TMUX`) or screen (`STY`).
-The experimental profiles are direct Konsole and Kitty. Exactly one host
-compatibility marker (`KONSOLE_VERSION` or `KITTY_WINDOW_ID`) must identify the
-profile; unknown or inherited ambiguous setups refuse. These markers are an
-operator-trusted compatibility selection, not cryptographic emulator identity.
+Use a direct interactive host TTY, without SSH, tmux, screen or Zellij.
+Exactly one host compatibility marker (`KONSOLE_VERSION`, `KITTY_WINDOW_ID`,
+or `WT_SESSION`) must identify the profile. The Windows Terminal profile also
+requires the standard WSL 2 kernel. Unknown or inherited ambiguous setups
+refuse. These markers are an operator-trusted compatibility selection.
 The pathname bridge accepts a complete qualifying paste. Konsole uses that bridge
-only, with no OSC 72 probes/registration and unchanged child output. The Kitty
-profile enables structured OSC 72 drops only after an affirmative capability reply.
+only. Windows Terminal also uses only pathname pastes. The Kitty profile
+enables structured OSC 72 drops only after an affirmative capability reply.
 If the reply is missing, oc-box reports after restoring the terminal that
 structured drops were not confirmed; pathname pastes remain available.
 Kitty graphics support, including Konsole's graphics support, is not proof of
@@ -4133,6 +4133,15 @@ while native OpenCode enables mode 2004. Keep **Disable drag & drop menu for fil
 action sends raw, unframed input and is intentionally not intercepted. Bare
 absolute names, quoting for spaces and the normal trailing space are accepted.
 No timing or pathname-shaped keystroke guessing is used.
+
+In Windows Terminal, use a local WSL profile with **Path translation** set to
+**WSL** (`"pathTranslationStyle": "wsl"` in the profile's `settings.json`
+entry). Drop a supported Windows drive file from Explorer while native OpenCode
+has bracketed paste enabled. The relay accepts paths translated to the default
+WSL automount location, such as `/mnt/c/Users/Example/Pictures/example.png`.
+Raw Windows paths, Linux paths outside `/mnt/<drive>/`, custom mount roots and
+unframed input pass through as terminal input. This profile covers Host drop;
+the Clipboard and Host file open terminal requirements are separate.
 
 **A qualifying pathname paste anywhere in an importing-enabled TUI authorizes capture,
 without a per-file confirmation prompt.** The bridge cannot prove a real desktop
@@ -4218,9 +4227,10 @@ keybindings or intercepting normal Ctrl+V. **Ctrl+Y is reserved throughout an
 opted-in client, including shell panes, so its usual shell-yank action is not
 available there.** Clients without effective clipboard importing retain their
 native Ctrl+Y.
-It inherits the direct-TTY, native-version and terminal-profile
-requirements of `--host-drop`; SSH, tmux, screen, unknown/ambiguous profiles and
-unsupported clients refuse explicit enable. If a saved enable cannot apply
+It shares the direct-TTY and native-version requirements of `--host-drop`.
+The supported profiles for Ctrl+Y are Konsole and Kitty. SSH, multiplexers,
+unknown/ambiguous profiles and unsupported clients refuse explicit enable.
+If a saved enable cannot apply
 because of a terminal, native version or desktop helper, startup explains why
 clipboard importing is off without clearing the preference. Explicit enable
 still requires strict preflight; it does not read the clipboard.

@@ -475,8 +475,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   imports anywhere in that connection, not proof of a physical drag/composer
   focus. Only host stdin or terminal-offered structured drops select sources;
   never add model/MCP/prompt-text triggers. Keep opaque terminal replies,
-  UTF-8/C1 boundaries, and fail-closed framing. Konsole is pathname-paste-only,
-  with no OSC 72 probes/registration and unchanged child output. Only the known
+  UTF-8/C1 boundaries, and fail-closed framing. Konsole and Windows Terminal
+  on the standard WSL 2 kernel are pathname-paste-only. The Windows Terminal
+  profile admits only translated drive paths under `/mnt/<drive>/` and does
+  not enable Ctrl+Y clipboard importing or Ctrl-click host opening. Only the known
   Kitty profile reserves its audited C0 OSC 72 wire traffic; do not claim a
   generic C1-output sandbox. Unknown/ambiguous host compatibility markers
   refuse, but markers are not authentication. Preserve valid graphics/keyboard
