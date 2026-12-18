@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Acceptance scope (quick, full, Windows desktop inventory, or visible-window probe)
+        description: Acceptance scope (WSL checks, desktop inventory, visible windows, or Explorer drop)
         type: choice
         default: quick
         options:
@@ -12,6 +12,7 @@ on:
           - full
           - desktop-preflight
           - desktop-probe
+          - desktop-drop
 
 permissions:
   contents: read
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   windows-desktop-probe:
-    if: ${{ inputs.profile == 'desktop-probe' || inputs.profile == 'desktop-preflight' }}
+    if: ${{ inputs.profile == 'desktop-probe' || inputs.profile == 'desktop-preflight' || inputs.profile == 'desktop-drop' }}
     name: Windows Terminal and WSLg capability (desktop probe only)
     runs-on: windows-2025
     timeout-minutes: 12
@@ -44,6 +45,11 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: ./tools/wsl2_desktop_probe.ps1
+      - name: Drag a synthetic Explorer file into Windows Terminal and check WSLg
+        if: ${{ inputs.profile == 'desktop-drop' }}
+        timeout-minutes: 6
+        shell: pwsh
+        run: ./tools/wsl2_desktop_probe.ps1 -CheckExplorerDrop
 
   wsl2-bootstrap:
     if: ${{ inputs.profile == 'quick' || inputs.profile == 'full' }}

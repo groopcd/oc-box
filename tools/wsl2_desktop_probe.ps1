@@ -1,6 +1,6 @@
 # Capability probe for a disposable GitHub-hosted Windows runner. The report
 # distinguishes visible windows from oc-box desktop behavior, which is not run.
-param([switch]$InventoryOnly)
+param([switch]$InventoryOnly, [switch]$CheckExplorerDrop)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -13,6 +13,9 @@ $report = [ordered]@{
     terminal_window = $false
     wslg_package = $false
     wsl_version_query = 'not-run'
+    wslg_wayland_socket = $null
+    wslg_x11_display = $null
+    wslg_viewer_state = 'not-run'
     wslg_window = $false
     cleanup_verified = $null
     explorer_drop = 'not-run'
@@ -98,12 +101,27 @@ function Wait-ProbeWindow([string]$Title) {
     return [IntPtr]::Zero
 }
 
+function ConvertTo-ProbeLinuxPath([string]$Path) {
+    if ($Path -notmatch '^([a-zA-Z]):\\') { throw 'unsupported-probe-drive' }
+    return '/mnt/' + $Matches[1].ToLowerInvariant() + $Path.Substring(2).Replace('\', '/')
+}
+
+function Wait-ProbeMarker([string]$Path, [int]$Seconds) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (Test-Path -LiteralPath $Path) { return $true }
+        Start-Sleep -Milliseconds 250
+    } while ($deadline.Elapsed.TotalSeconds -lt $Seconds)
+    return $false
+}
+
 $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $distro = "OcBoxDesktopProbe-$suffix"
 $work = Join-Path $env:RUNNER_TEMP $distro
 $wslExe = Join-Path $env:WINDIR 'System32\wsl.exe'
 $terminalProcess = $null
 $terminalWindow = [IntPtr]::Zero
+$fragment = $null
 $viewer = $null
 $importAttempted = $false
 $failure = 'desktop-api-unavailable'
@@ -163,7 +181,7 @@ public static class OcBoxDesktopProbe {
         throw $failure
     }
 
-    if ($terminal) {
+    if ($terminal -and -not $CheckExplorerDrop) {
         $terminalTitle = "OcBoxTerminalProbe-$suffix"
         Write-Output 'Checkpoint: launch Windows Terminal.'
         try {
@@ -178,7 +196,7 @@ public static class OcBoxDesktopProbe {
     }
 
     $failure = 'wslg-package-unavailable'
-    if (-not $report.wslg_package) { throw $failure }
+    if (-not ($report.wslg_package -or $CheckExplorerDrop)) { throw $failure }
     $failure = 'rootfs-download-or-integrity-check-failed'
     Write-Output 'Checkpoint: fetch the checksum-pinned WSL rootfs.'
     New-Item -ItemType Directory -Path $work | Out-Null
@@ -196,8 +214,71 @@ public static class OcBoxDesktopProbe {
     $root = @('-d', $distro, '-u', 'root', '--')
     $apt = $root + @('apt-get', '-qq', '-o', 'Acquire::Retries=0', '-o', 'Acquire::http::Timeout=8', '-o', 'Acquire::https::Timeout=8')
     Invoke-ProbeCommand $wslExe ($apt + @('update')) 45
-    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends', 'x11-utils')) 45
+    $packages = @('x11-utils')
+    if ($CheckExplorerDrop) { $packages += 'python3' }
+    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends') + $packages) 55
     Invoke-ProbeCommand $wslExe ($root + @('useradd', '-m', 'tester')) 10
+
+    $tester = @('-d', $distro, '-u', 'tester', '--')
+    if ($CheckExplorerDrop -and $terminal) {
+        Write-Output 'Checkpoint: open Windows Terminal with an isolated WSL drop profile.'
+        $terminalTitle = "OcBoxTerminalProbe-$suffix"
+        $report.explorer_drop = 'fixture-start-failed'
+        $file = Join-Path $work 'drop-result'
+        try {
+            $explorerDir = Join-Path $work 'Explorer'
+            New-Item -ItemType Directory -Path $explorerDir | Out-Null
+            $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+            [IO.File]::WriteAllBytes((Join-Path $explorerDir 'oc-box-drop-probe.png'), $png)
+            $fragment = Join-Path $env:LOCALAPPDATA "Microsoft\Windows Terminal\Fragments\$distro"
+            New-Item -ItemType Directory -Path $fragment -Force | Out-Null
+            $witness = ConvertTo-ProbeLinuxPath (Join-Path $env:GITHUB_WORKSPACE 'tools\wsl2_explorer_drop_witness.py')
+            $linuxWork = ConvertTo-ProbeLinuxPath $work
+            $fragmentSettings = @{ profiles = @(@{
+                guid = [Guid]::NewGuid().ToString('B')
+                name = $terminalTitle
+                commandline = '"{0}" -d {1} -u tester -- python3 "{2}" "{3}"' -f $wslExe, $distro, $witness, $linuxWork
+                pathTranslationStyle = 'wsl'
+                closeOnExit = 'always'
+            }) } | ConvertTo-Json -Depth 4
+            Set-Content -LiteralPath (Join-Path $fragment 'probe.json') -Value $fragmentSettings -Encoding utf8
+            $terminalProcess = Start-ProbeProcess $terminal.Source @(
+                '-w', 'new', 'new-tab', '--profile', $terminalTitle, '--title', $terminalTitle, '--suppressApplicationTitle'
+            )
+            $terminalWindow = Wait-ProbeWindow $terminalTitle
+            $report.terminal_window = $terminalWindow -ne [IntPtr]::Zero
+            if (-not $report.terminal_window) { throw 'drop-terminal-window-unavailable' }
+            $report.explorer_drop = 'terminal-witness-not-ready'
+            if (-not (Wait-ProbeMarker (Join-Path $work 'drop-ready') 10)) { throw 'drop-witness-not-ready' }
+            $report.explorer_drop = 'explorer-input-not-observed'
+            $desktopShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $drag = Join-Path $env:GITHUB_WORKSPACE 'tools\wsl2_explorer_drag.ps1'
+            Invoke-ProbeCommand $desktopShell @('-NoProfile', '-NonInteractive', '-File', $drag, $explorerDir, $terminalTitle) 24
+            $report.explorer_drop = 'drop-result-unavailable'
+            [void](Wait-ProbeMarker $file 12)
+        } catch { }
+        if (Test-Path -LiteralPath $file) {
+            $observed = (Get-Content -LiteralPath $file -TotalCount 1).Trim()
+            if ($observed -in @('capture-observed', 'fixture-source-refused', 'unexpected-paste-path', 'unexpected-capture',
+                    'no-bracketed-file-drop', 'windows-terminal-profile-unavailable', 'drop-witness-unavailable')) {
+                $report.explorer_drop = $observed
+            }
+        }
+        Write-Output "Explorer drop witness: $($report.explorer_drop)."
+    }
+
+    $failure = 'wslg-package-unavailable'
+    if (-not $report.wslg_package) { throw $failure }
+    Write-Output 'Checkpoint: verify the WSLg display connection.'
+    $report.wslg_wayland_socket = $false
+    try {
+        Invoke-ProbeCommand $wslExe ($tester + @('test', '-S', '/mnt/wslg/runtime-dir/wayland-0')) 8
+        $report.wslg_wayland_socket = $true
+    } catch { }
+    $report.wslg_x11_display = $false
+    $failure = 'wslg-x11-display-unavailable'
+    Invoke-ProbeCommand $wslExe ($tester + @('xdpyinfo')) 8
+    $report.wslg_x11_display = $true
 
     $failure = 'wslg-window-unavailable'
     Write-Output 'Checkpoint: open a visible WSLg window.'
@@ -207,6 +288,7 @@ public static class OcBoxDesktopProbe {
         '-timeout', '18', 'oc-box-desktop-capability-probe'
     )
     $report.wslg_window = (Wait-ProbeWindow $viewerTitle) -ne [IntPtr]::Zero
+    $report.wslg_viewer_state = if ($viewer.HasExited) { 'exited' } else { 'running' }
     if (-not $report.wslg_window) { throw $failure }
     $report.result = if ($report.terminal_window) { 'desktop-capabilities-observed' } else { 'windows-terminal-window-unavailable' }
 } catch {
@@ -243,7 +325,13 @@ public static class OcBoxDesktopProbe {
         $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and
             $probeProcessStatus -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
     } catch { $report.cleanup_verified = $false }
-    finally { if ($null -ne $viewer) { $viewer.Dispose() } }
+    finally {
+        if ($null -ne $viewer) { $viewer.Dispose() }
+        if ($fragment -and (Test-Path -LiteralPath $fragment)) {
+            try { Remove-Item -LiteralPath $fragment -Recurse -Force }
+            catch { $report.cleanup_verified = $false }
+        }
+    }
 
     $report.process_status = $probeProcessStatus
     $summary = $report | ConvertTo-Json
@@ -251,6 +339,7 @@ public static class OcBoxDesktopProbe {
     @('### Windows desktop capability probe', '```json', $summary, '```') |
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
 }
-if ($report.result -ne 'desktop-capabilities-observed' -or -not $report.cleanup_verified) {
+if ($report.result -ne 'desktop-capabilities-observed' -or -not $report.cleanup_verified -or
+    ($CheckExplorerDrop -and $report.explorer_drop -ne 'capture-observed')) {
     exit 1
 }
