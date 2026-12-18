@@ -125,6 +125,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
 
       - name: Phase 2 — Install, doctor, vault PTY, and V1/V2 smoke checks inside WSL2
+        if: ${{ inputs.profile == 'full' }}
         run: |
           $ErrorActionPreference = 'Stop'
           wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
@@ -148,6 +149,7 @@ jobs:
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Phase 3a — Live rootless Podman fixtures and ext4 vs Windows DrvFs boundaries
+        if: ${{ inputs.profile == 'full' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $drvfsWin = Join-Path $env:WSL_WORK_DIR 'drvfs-probe'
@@ -185,7 +187,7 @@ jobs:
           if ($winContent -ne 'drvfs-ok') { throw "Unexpected DrvFs sentinel content on Windows: $winContent" }
 
       - name: Phase 3b — Windows Host to WSL2 127.0.0.1 Studio loopback forwarding probe
-        if: ${{ !cancelled() && steps.stage_source.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.profile == 'full' && steps.stage_source.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $bridgeWin = Join-Path $env:WSL_WORK_DIR 'studio-bridge'
@@ -371,6 +373,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wslpath for phase3c report failed" }
           wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3c-report.json $reportWsl
           if ($LASTEXITCODE -ne 0) { throw "copying phase3c report failed" }
+
+      - name: Local rootless memory Apply fixed diagnostic
+        if: ${{ inputs.profile == 'quick' }}
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Join-Path $env:WSL_REPORT_DIR 'live-memory-verification.json'
+          $linux = (wsl.exe -d $env:WSL_DISTRO -u tester -- wslpath -a ($report -replace '\\', '/')).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Could not determine the disposable report destination.' }
+          wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py studio-memory-diagnostic `
+            --repo /home/tester/src/oc-box --report $linux
+          if ($LASTEXITCODE -ne 0) { throw 'The verified live-resource probe failed.' }
 
       - name: Teardown dedicated WSL2 distro
         if: always()

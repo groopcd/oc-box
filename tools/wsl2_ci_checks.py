@@ -953,6 +953,54 @@ def cmd_phase3(args):
         raise SystemExit(1)
 
 
+def cmd_studio_memory_diagnostic(args):
+    import errno
+    import traceback
+
+    if os.geteuid() == 0:
+        raise SystemExit("The WSL diagnostic requires the unprivileged fixture user.")
+    repo = Path(args.repo).resolve()
+    sys.path.insert(0, str(repo / "src"))
+    from oc_box import tui_limit_apply
+
+    details = []
+    checked_modules = {
+        "file_preview_io.py",
+        "process_identity.py",
+        "resource_sampler.py",
+        "tui_limit_apply.py",
+        "workspace_podman.py",
+    }
+    original = tui_limit_apply._cgroup
+
+    def observe(*values, **options):
+        try:
+            return original(*values, **options)
+        except Exception as error:
+            details.append(
+                {
+                    "class": type(error).__name__,
+                    "errno": errno.errorcode.get(getattr(error, "errno", None)),
+                    "frames": [
+                        [Path(frame.filename).name, frame.name, frame.lineno]
+                        for frame in traceback.extract_tb(error.__traceback__)
+                        if Path(frame.filename).name in checked_modules
+                    ],
+                }
+            )
+            raise
+
+    with (
+        tempfile.TemporaryDirectory(prefix="oc-box-wsl-memory-diagnostic-") as temp,
+        patch.object(tui_limit_apply, "_cgroup", observe),
+    ):
+        result = _verify_studio_live_memory(Path(temp), _base_env(Path.home()))
+    output = Path(args.report)
+    report = {"live_memory": result, "cgroup_verification": details}
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(report))
+
+
 def cmd_studio_bridge(args):
     """Serve the real dual-origin Studio listener inside WSL2 for Windows-host loopback probes."""
     if os.geteuid() == 0:
@@ -1239,6 +1287,11 @@ def main(argv=None):
     p3.add_argument("--launcher", required=True)
     p3.add_argument("--report", required=True)
     p3.set_defaults(func=cmd_phase3)
+
+    live = sub.add_parser("studio-memory-diagnostic")
+    live.add_argument("--repo", required=True)
+    live.add_argument("--report", required=True)
+    live.set_defaults(func=cmd_studio_memory_diagnostic)
 
     sb = sub.add_parser(
         "studio-bridge",
