@@ -4,22 +4,41 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Acceptance scope (quick = bootstrap/install/doctor/smoke, full = include heavy Podman suites)
+        description: Acceptance scope (quick, full, or Windows desktop capability probe)
         type: choice
         default: quick
         options:
           - quick
           - full
+          - desktop-probe
 
 permissions:
   contents: read
+
+env:
+  WSL_ROOTFS_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz
+  WSL_ROOTFS_SHA256: a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a
 
 concurrency:
   group: wsl2-acceptance-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  windows-desktop-probe:
+    if: ${{ inputs.profile == 'desktop-probe' }}
+    name: Windows Terminal and WSLg capability (desktop probe only)
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the interactive desktop and Windows/WSLg windows
+        shell: pwsh
+        run: ./tools/wsl2_desktop_probe.ps1
+
   wsl2-bootstrap:
+    if: ${{ inputs.profile != 'desktop-probe' }}
     name: WSL2 Ubuntu 26.04 rootless Podman (${{ inputs.profile || 'quick' }})
     runs-on: windows-2025
     timeout-minutes: 45
@@ -48,8 +67,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wsl --version failed with exit code $LASTEXITCODE" }
 
           $tarball = Join-Path $work 'ubuntu-base-26.04.1-base-amd64.tar.gz'
-          $url = 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz'
-          $expectedSha = 'a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a'
+          $url = $env:WSL_ROOTFS_URL
+          $expectedSha = $env:WSL_ROOTFS_SHA256
 
           Invoke-WebRequest -Uri $url -OutFile $tarball
           $actualSha = (Get-FileHash -Path $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
