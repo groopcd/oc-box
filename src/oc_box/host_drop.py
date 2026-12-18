@@ -34,6 +34,9 @@ MAX_BATCH_BYTES = 16 * 1024 * 1024
 MAX_FILES = 32
 MAX_CLIENT_BYTES = 64 * 1024 * 1024
 MAX_PATH_PASTE = 16384
+WINDOWS_TERMINAL_WSL = "windows-terminal-wsl"
+_WT_SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+_WSL_DRIVE_PATH = re.compile(r"/mnt/[a-z]/")
 MIMES = (
     "image/png",
     "image/jpeg",
@@ -136,7 +139,7 @@ class TransferStartError(DropError):
         self.cleanup_verified = cleanup_verified
 
 
-def preflight(version=None):
+def preflight(version=None, *, clipboard=False):
     if version is not None:
         try:
             supported = isinstance(version, str) and opencode_compat.major(version) == 2
@@ -151,22 +154,53 @@ def preflight(version=None):
     # a new 2.x minor/patch number is not itself a compatibility failure.
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise DropError("Host file drops require a direct interactive host terminal.")
-    if any(os.environ.get(key) for key in ("TMUX", "STY", "SSH_CONNECTION", "SSH_TTY")):
+    if any(
+        os.environ.get(key)
+        for key in ("TMUX", "STY", "ZELLIJ", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+    ):
         raise DropError("Host file drops do not yet support multiplexers or SSH.")
-    return terminal_profile()
+    profile = terminal_profile()
+    if clipboard and profile == WINDOWS_TERMINAL_WSL:
+        raise DropError(
+            "Host clipboard importing requires a direct Konsole or Kitty profile."
+        )
+    return profile
 
 
 def terminal_profile():
     """Compatibility selection by a trusted host operator, not authentication."""
-    konsole = bool(re.fullmatch(r"[0-9]{4,10}", os.environ.get("KONSOLE_VERSION", "")))
-    kitty = bool(
-        re.fullmatch(r"[1-9][0-9]{0,9}", os.environ.get("KITTY_WINDOW_ID", ""))
-    )
-    if konsole == kitty:
-        raise DropError(
-            "Host drops require one direct Konsole or Kitty profile; unknown or inherited ambiguous terminal markers are refused."
+    profiles = [
+        profile
+        for profile, marker in (
+            (
+                "konsole",
+                re.fullmatch(r"[0-9]{4,10}", os.environ.get("KONSOLE_VERSION", "")),
+            ),
+            (
+                "kitty",
+                re.fullmatch(r"[1-9][0-9]{0,9}", os.environ.get("KITTY_WINDOW_ID", "")),
+            ),
+            (
+                WINDOWS_TERMINAL_WSL,
+                _WT_SESSION.fullmatch(os.environ.get("WT_SESSION", "")),
+            ),
         )
-    return "konsole" if konsole else "kitty"
+        if marker is not None
+    ]
+    if len(profiles) != 1:
+        raise DropError(
+            "Host drops require one direct Konsole, Kitty, or Windows Terminal WSL 2 profile; "
+            "unknown or inherited ambiguous terminal markers are refused."
+        )
+    profile = profiles[0]
+    if (
+        profile == WINDOWS_TERMINAL_WSL
+        and "-microsoft-standard-wsl2" not in os.uname().release.lower()
+    ):
+        raise DropError(
+            "Windows Terminal host drops require the standard WSL 2 kernel."
+        )
+    return profile
 
 
 def mime_type(data):
@@ -553,7 +587,7 @@ class Relay:
     ):
         self.box, self.data, self.connection = box, data, connection
         self.profile = profile or terminal_profile()
-        if self.profile not in ("konsole", "kitty"):
+        if self.profile not in ("konsole", "kitty", WINDOWS_TERMINAL_WSL):
             raise DropError("unsupported-terminal-profile")
         self.protected = sharing.protected_paths(box)
         if type(paths_enabled) is not bool:
@@ -615,6 +649,12 @@ class Relay:
             return None
         paths = pasted_paths(payload)
         if paths is None:
+            return None
+        # Windows Terminal can discard a WSL UNC path's distribution name.
+        # Only accept the default translated Windows drive path shape here.
+        if self.profile == WINDOWS_TERMINAL_WSL and any(
+            not _WSL_DRIVE_PATH.match(str(path)) for path in paths
+        ):
             return None
         if self._transfer_unavailable():
             return REFUSED

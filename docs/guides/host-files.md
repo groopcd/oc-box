@@ -95,12 +95,14 @@ saved for future clients, not live-toggled in running ones. Normal launches
 gracefully skip unsupported clients; explicit `--host-drop` refuses unsupported
 setups. It is not a `web`, session-shell or dashboard option.
 
-Exactly one host Konsole/Kitty compatibility marker must identify the profile;
-unknown or inherited ambiguous setups refuse. **This is not emulator
-authentication.** Konsole uses complete pathname pastes and leaves child output
-unchanged; its default direct-drop setting is needed, not the optional raw
-**Paste Location** menu action. Only the Kitty profile probes/enables structured
-OSC 72 drops after a positive capability reply. Kitty graphics alone is not DnD.
+Exactly one host terminal compatibility marker must identify Konsole, Kitty,
+or Windows Terminal with the standard WSL 2 kernel. Unknown or ambiguous setups
+refuse. Konsole uses complete pathname pastes from its default direct-drop
+setting; the optional **Paste Location** menu action sends unframed input. For
+Windows Terminal, use a direct WSL profile with **Path translation** set to
+**WSL** and drop a file from a Windows drive visible under `/mnt/<drive>/`.
+Only Kitty probes/enables structured OSC 72 drops after a positive capability
+reply. Kitty graphics alone is not DnD.
 
 **A qualifying path paste anywhere in an importing-enabled TUI authorizes copying,
 without a per-file prompt.** The bridge cannot prove a true drag gesture or

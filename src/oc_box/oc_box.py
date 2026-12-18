@@ -556,13 +556,13 @@ def run_tui(command, *, file_drops=None):
     )
 
 
-def validate_host_drop(version=None):
+def validate_host_drop(version=None, *, clipboard=False):
     if __package__:
         from . import host_drop
     else:
         import host_drop
     try:
-        return host_drop.preflight(version)
+        return host_drop.preflight(version, clipboard=clipboard)
     except host_drop.DropError as error:
         raise HostImportUnavailable(str(error)) from None
 
@@ -1049,7 +1049,7 @@ def configure_host_clipboard(args, version=None):
                 "Clipboard symlink options require --host-clipboard or a saved enabled preference."
             )
         return None
-    validate_host_drop(version)
+    validate_host_drop(version, clipboard=True)
     if not hasattr(args, "_host_clipboard_reader"):
         if __package__:
             from . import host_clipboard
@@ -1114,7 +1114,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
             if wanted and version is None:
                 # Automatic unsupported clients must not add version/helper
                 # probes ahead of ordinary credential validation.
-                validate_host_drop()
+                validate_host_drop(clipboard=True)
                 version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             configure_host_clipboard(args, version)
@@ -1155,7 +1155,10 @@ def run_native_tui(
         return run_tui(command)
     required = host_drop_required or host_clipboard_reader is not None
     try:
-        profile = validate_host_drop(str(data.get("opencode_version", "")))
+        profile = validate_host_drop(
+            str(data.get("opencode_version", "")),
+            clipboard=host_clipboard_reader is not None,
+        )
     except BoxError as error:
         if required:
             raise

@@ -288,6 +288,7 @@ class HostDropTests(unittest.TestCase):
     def test_only_kitty_requires_matching_structured_drop_confirmation(self):
         for profile, reply, fallback in (
             ("konsole", None, False),
+            ("windows-terminal-wsl", None, False),
             ("kitty", None, True),
             ("kitty", "wrong", True),
             ("kitty", "matched", False),
@@ -307,6 +308,56 @@ class HostDropTests(unittest.TestCase):
                     "did not confirm structured file drops" in errors.getvalue(),
                     fallback,
                 )
+
+    def test_windows_terminal_rewrites_only_complete_translated_drive_paths(self):
+        relay = host_drop.Relay(
+            self.facade, self.data, self.connection, profile="windows-terminal-wsl"
+        )
+        relay.start()
+        self.assertEqual(relay.pending_output(), b"")
+        start, end = b"\x1b[200~", b"\x1b[201~"
+        with (
+            patch.object(
+                host_drop, "capture", return_value=[("image/png", PNG)]
+            ) as capture,
+            patch.object(
+                relay.transfer, "put", return_value=b"/tmp/synthetic.png"
+            ) as put,
+        ):
+            for content in (
+                rb'"C:\Synthetic Folder\example.png"',
+                b"'/home/synthetic/example.png'",
+                b"'/mnt/c/example.png' '/home/synthetic/example.pdf'",
+                b"'/mnt/c/example.png'\n'/mnt/c/example.pdf'",
+            ):
+                with self.subTest(content=content):
+                    frame = start + content + end
+                    self.assertEqual(relay.input_bytes(frame), frame)
+            self.assertEqual(
+                relay.input_bytes(b"/mnt/c/example.png"), b"/mnt/c/example.png"
+            )
+            capture.assert_not_called()
+            put.assert_not_called()
+
+            self.assertEqual(
+                relay.input_bytes(start + b"'/mnt/c/Synthetic Folder/"), b""
+            )
+            self.assertEqual(
+                relay.input_bytes(b"O'\\''Brien.png' '/mnt/d/example.pdf'"), b""
+            )
+            capture.assert_not_called()
+            self.assertEqual(
+                relay.input_bytes(end), start + b"/tmp/synthetic.png" + end
+            )
+            capture.assert_called_once_with(
+                [
+                    Path("/mnt/c/Synthetic Folder/O'Brien.png"),
+                    Path("/mnt/d/example.pdf"),
+                ],
+                relay.protected,
+            )
+            put.assert_called_once_with(capture.return_value)
+        self.assertEqual(relay.stop(), b"")
 
     def test_drop_only_framing_refusal_is_reported_after_exit(self):
         relay = host_drop.Relay(
@@ -635,7 +686,14 @@ class HostDropLaunchTests(unittest.TestCase):
                 ):
                     with self.subTest(version=version):
                         self.assertEqual(host_drop.preflight(version), "konsole")
-            for key in ("TMUX", "STY", "SSH_CONNECTION", "SSH_TTY"):
+            for key in (
+                "TMUX",
+                "STY",
+                "ZELLIJ",
+                "SSH_CONNECTION",
+                "SSH_CLIENT",
+                "SSH_TTY",
+            ):
                 with (
                     patch.dict(
                         os.environ, {key: "synthetic", "KONSOLE_VERSION": "260803"}
@@ -654,6 +712,53 @@ class HostDropLaunchTests(unittest.TestCase):
             ):
                 with self.assertRaises(host_drop.DropError):
                     host_drop.preflight("2.3.0")
+
+    def test_windows_terminal_requires_direct_wsl2_and_keeps_desktop_gates(self):
+        from oc_box import file_preview, host_clipboard
+
+        session = "12345678-9abc-4def-8123-456789abcdef"
+        release = "6.18.58.1-microsoft-standard-WSL2"
+        with (
+            patch.object(host_drop.sys.stdin, "isatty", return_value=True),
+            patch.object(host_drop.sys.stdout, "isatty", return_value=True),
+            patch.object(
+                host_drop.os, "uname", return_value=SimpleNamespace(release=release)
+            ) as uname,
+            patch.dict(os.environ, {"WT_SESSION": session}, clear=True),
+            patch.object(host_clipboard, "preflight") as discover,
+        ):
+            self.assertEqual(host_drop.preflight("2.6.4"), "windows-terminal-wsl")
+            self.assertEqual(
+                file_preview.client_incompatibility("2.6.4"),
+                "terminal-profile-unsupported",
+            )
+            with self.assertRaisesRegex(
+                box.HostImportUnavailable, "clipboard importing requires"
+            ):
+                box.configure_host_clipboard(
+                    SimpleNamespace(host_clipboard=True), "2.6.4"
+                )
+            discover.assert_not_called()
+            for overrides in (
+                {"WT_SESSION": "not-a-session"},
+                {"KONSOLE_VERSION": "260803"},
+                {"KITTY_WINDOW_ID": "1"},
+                {"TMUX": "synthetic"},
+                {"SSH_CLIENT": "synthetic"},
+            ):
+                with (
+                    self.subTest(overrides=overrides),
+                    patch.dict(os.environ, overrides),
+                    self.assertRaises(host_drop.DropError),
+                ):
+                    host_drop.preflight("2.6.4")
+            for release in ("6.18.0-linux", "4.4.0-microsoft"):
+                with (
+                    self.subTest(release=release),
+                    self.assertRaises(host_drop.DropError),
+                ):
+                    uname.return_value = SimpleNamespace(release=release)
+                    host_drop.preflight("2.6.4")
 
     def test_v1_flag_refusal_occurs_before_any_vault_unlock(self):
         args = SimpleNamespace(host_drop=True, command="start")
