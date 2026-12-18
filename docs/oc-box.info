@@ -1280,21 +1280,21 @@ In default interactive mode, Studio automatically activates all
 workspace views and panels after cryptographic enrollment completes:
 
 - **Chat** for the active session, with full agent/model composer
-switching.  ‘--session ID’ overrides automatic selection of the running
-owner's active or most recent root session.  On OpenCode releases with
-native question forms, **Questions** appear above the composer.  Choose
-or type answers, or dismiss the question.  Questions answered in the TUI
-also clear from Studio.  Completed questions and their answers stay
-visible in the conversation timeline.  - **Status**, **Sessions**
-(paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, session-tree delete with host-TTY confirmation, and
-‘.ocsession’ backup), **Logs** (private activity and preparation rings),
-and **Storage** (with explicit measurement).  - **Terminals**
-(persistent native session shell PTY with resize, pop-out, docking,
-detach, and reconnect).  - **Settings** (host-reviewed saves of the five
-future-client workspace preference booleans in ‘ui-preferences.json’).
-- **Backup/Restore** (live read-only ‘.ocbox’/‘.ocsession’ inspection,
-live ‘.ocsession’ backup/restore, and new-directory workspace restore).
+switching.  Use ‘--session ID’ to open a specific active root session.
+On OpenCode releases with native question forms, **Questions** appear
+above the composer.  Choose or type answers, or dismiss the question.
+Questions answered in the TUI also clear from Studio.  Completed
+questions and their answers stay visible in the conversation timeline.
+- **Status**, **Sessions** (paginated workspace catalog, favorites,
+archive, unarchive, tree inspection, session-tree delete with host-TTY
+confirmation, and ‘.ocsession’ backup), **Logs** (private activity and
+preparation rings), and **Storage** (with explicit measurement).  -
+**Terminals** (persistent native session shell PTY with resize, pop-out,
+docking, detach, and reconnect).  - **Settings** (host-reviewed saves of
+the five future-client workspace preference booleans in
+‘ui-preferences.json’).  - **Backup/Restore** (live read-only
+‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’ backup/restore, and
+new-directory workspace restore).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (‘full’/‘portable’) and **Workspace purge** never stop or mutate an
@@ -3737,10 +3737,13 @@ searching remote ‘PATH’ and standard user install locations.
 5.17 -session ID
 ================
 
-With ‘web’, explicitly open an existing native root session from this
-same private workspace service.  When omitted, Studio automatically
-selects the running owner's active session or most recent root session
-(falling back to native Home if empty).
+With ‘web’, explicitly open an active native root session at the
+workspace's registered project directory.  When attaching in default
+interactive mode without ‘--session’, Studio tries the owner's
+remembered session, then open terminal tabs or recent root sessions.  It
+skips sessions that cannot be verified as active roots at that
+directory.  If none qualify, Studio opens the workspace views without
+selecting a session.
 
 With ‘attach’, required in both direct and broker modes.  Select the
 exact native target session, for example ‘--session ses_example’, at the
@@ -6788,20 +6791,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6761
 Node: Commands12741
-Node: Options200961
-Node: Lifecycle and persistence297883
-Node: Distribution images300302
-Node: Sessions and recovery305958
-Node: Devices and host permissions312644
-Node: Resource reports315001
-Node: Configuration and environment317341
-Node: Files328722
-Node: Exit status339632
-Node: Examples341040
-Node: Troubleshooting343208
-Node: Installation and manuals355875
-Node: Authors and license366459
-Node: See also367066
+Node: Options200914
+Node: Lifecycle and persistence298015
+Node: Distribution images300434
+Node: Sessions and recovery306090
+Node: Devices and host permissions312776
+Node: Resource reports315133
+Node: Configuration and environment317473
+Node: Files328854
+Node: Exit status339764
+Node: Examples341172
+Node: Troubleshooting343340
+Node: Installation and manuals356007
+Node: Authors and license366591
+Node: See also367198
 
 End Tag Table
 

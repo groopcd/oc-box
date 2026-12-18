@@ -1127,10 +1127,10 @@ In default interactive mode, Studio automatically activates all workspace views
 and panels after cryptographic enrollment completes:
 
 - **Chat** for the active session, with full agent/model composer switching.
-  `--session ID` overrides automatic selection of the running owner's active
-  or most recent root session. On OpenCode releases with native question forms,
-  **Questions** appear above the composer. Choose or type answers, or dismiss
-  the question. Questions answered in the TUI also clear from Studio.
+  Use `--session ID` to open a specific active root session. On OpenCode
+  releases with native question forms, **Questions** appear above the composer.
+  Choose or type answers, or dismiss the question. Questions answered in the TUI
+  also clear from Studio.
   Completed questions and their answers stay visible in the conversation timeline.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
   unarchive, tree inspection, session-tree delete with host-TTY confirmation,
@@ -3395,10 +3395,12 @@ oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-b
 
 ### --session ID
 
-With `web`, explicitly open an existing native root session from this same
-private workspace service. When omitted, Studio automatically selects the
-running owner's active session or most recent root session (falling back to
-native Home if empty).
+With `web`, explicitly open an active native root session at the workspace's
+registered project directory. When attaching in default interactive mode
+without `--session`, Studio tries the owner's remembered session, then open
+terminal tabs or recent root sessions. It skips sessions that cannot be
+verified as active roots at that directory. If none qualify, Studio opens
+the workspace views without selecting a session.
 
 With `attach`, required in both direct and broker modes. Select the exact native
 target session, for example `--session ses_example`, at the running workspace's
