@@ -136,7 +136,7 @@ def native_api(url, password, method, path, payload=None):
     return json.loads(raw.decode("utf-8")) if raw else None
 
 
-def seed_studio_history(url, password, project, session, title):
+def seed_studio_history(url, password, project, session, title, *, count=96):
     location = {"directory": str(project)}
     native_api(
         url,
@@ -156,7 +156,7 @@ def seed_studio_history(url, password, project, session, title):
                     "reasoning": 0,
                     "cache": {"read": 0, "write": 0},
                 },
-                "time": {"created": 1, "updated": 96},
+                "time": {"created": 1, "updated": count},
                 "location": location,
             },
             "messages": [
@@ -166,7 +166,7 @@ def seed_studio_history(url, password, project, session, title):
                     "time": {"created": n},
                     "text": f"History fixture message {n:03}",
                 }
-                for n in range(1, 97)
+                for n in range(1, count + 1)
             ],
         },
     )

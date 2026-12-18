@@ -10,6 +10,8 @@ optional `pyte`, verifying:
   - Live Chat auto-refresh when a new turn arrives on the native OpenCode server
   - Live Status renders a fresh sample while a transcript poll response is held
   - The composer queues a prompt while a Status response is held
+  - Upward scrolling pages older chat without replacing the visible anchor
+  - Live limit controls apply increases and decreases through the signed action
   - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
@@ -44,6 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _child_script(opencode_bin: str) -> str:
     return f"""
 import http.server, json, os, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from unittest.mock import patch
@@ -53,6 +56,8 @@ sys.path.insert(0, {str(REPO_ROOT / "tests")!r})
 
 import oc_box.oc_box as box
 import oc_box.workspace_service as ws
+import oc_box.tui_limit_apply as limit_apply
+import oc_box.tui_limits as limits_model
 import oc_box.workspace_control as wc
 import oc_box.web_studio_attach as attach
 import oc_box.web_named_protocol as wnp
@@ -198,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             "location": {{"directory": str(proj)}},
             "title": "web studio",
         }})["data"]["id"]
-        s2 = seed_studio_history(url, pw, proj, "ses_studio_history_tab", "second studio tab")
+        s2 = seed_studio_history(url, pw, proj, "ses_studio_history_tab", "second studio tab", count=240)
         subprocess.run(
             [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s2,
              "--model", "mockprov/mock-model", "SECOND_TAB_SEED"],
@@ -334,9 +339,36 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     "features": [{{"label": "Host drop", "enabled": True}}],
                 }}
 
+            effective = {{"cpu_cores": 4.25, "memory_bytes": 17 * limits_model.GIB // 2, "pids": 4096}}
+
+            def fake_workspace_report(self, *, sample_metrics=True, deadline=None, check=None):
+                if check is not None:
+                    check()
+                return {{
+                    "sampled_at": datetime.now(timezone.utc).isoformat(),
+                    "workspaces": [{{
+                        "workspace_id": ws_data["id"], "state": "running", "project_status": "present",
+                        "container_id": "a" * 64, "started_at": "2026-12-13T00:00:00Z",
+                        "effective_limits": effective.copy(),
+                        "metrics": {{"cpu_percent": 62.5, "memory_bytes": 2 * limits_model.GIB, "pids": 308}},
+                    }}],
+                }}
+
+            def fake_apply(_box, draft, *, read_only, demo, deadline, check):
+                assert draft.valid() and read_only is False and demo is False
+                assert deadline > time.monotonic() + 10
+                assert draft.target.container == "a" * 64
+                check()
+                for key, value in (("cpu_cores", draft.cpu / limits_model.CPU_UNIT if draft.cpu is not None else None),
+                                   ("memory_bytes", draft.memory), ("pids", draft.pids)):
+                    if value is not None:
+                        effective[key] = value
+
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
+                 patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
+                 patch.object(limit_apply, "apply", fake_apply), \\
                  patch.object(ws, "api", side_effect=local_api), \\
                  patch.object(ws, "client_command", side_effect=local_client_cmd), \\
                  patch.object(box, "exec_command", side_effect=local_exec_cmd), \\
@@ -496,10 +528,12 @@ def run_browser_smoke(
                   const status = window.studioFixtureHeldStatus = {
                     armed: false, release: null, queued: false,
                   };
+                  window.studioFixtureHistoryRequests = 0;
                   window.fetch = async (url, options) => {
                     const fixture = window.studioFixtureLostReceipt;
                     const opcode = url === `${location.origin}/oc-box/studio/chat`
                       ? options?.body?.[4] : undefined;
+                    if (opcode === 19) window.studioFixtureHistoryRequests += 1;
                     const drop = fixture.action !== 0 && opcode === fixture.action;
                     const holdTranscript = opcode === 1 && transcript.armed;
                     const holdStatus = opcode === 6 && status.armed;
@@ -963,14 +997,24 @@ def run_browser_smoke(
                     timeout=12_000,
                 )
                 try:
-                    page.evaluate("""() => {
+                    page.evaluate("""async () => {
                       const timeline = document.getElementById("workspace-studio-transcript");
+                      timeline.addEventListener("wheel", event => {
+                        window.studioFixtureLastWheel = event.timeStamp;
+                      }, { passive: true });
                       timeline.scrollTop = 0;
+                      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                       const row = timeline.querySelector("article.message");
                       window.studioHistoryAnchor = { row, top: row.getBoundingClientRect().top };
                     }""")
-                    older.click()
-                    expect(first_history).to_have_count(1, timeout=15_000)
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 0")
+                    timeline.hover()
+                    page.mouse.wheel(0, -600)
+                    expect(
+                        timeline.get_by_text("History fixture message 140", exact=True)
+                    ).to_have_count(1, timeout=15_000)
+                    expect(first_history).to_have_count(0)
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 1")
                     assert page.evaluate("""() => {
                       const anchor = window.studioHistoryAnchor;
                       return window.studioFixtureHeldTranscript.release !== null && anchor.row.isConnected &&
@@ -978,6 +1022,22 @@ def run_browser_smoke(
                     }"""), (
                         "Loading earlier history moved the reader's viewport or replaced the current rows"
                     )
+                    page.evaluate("""async () => {
+                      document.getElementById("workspace-studio-transcript").scrollTop = 0;
+                      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    }""")
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 1")
+                    # The next wheel represents a new gesture, not wheel momentum.
+                    page.wait_for_function(
+                        "() => performance.now() - window.studioFixtureLastWheel >= 200"
+                    )
+                    page.mouse.wheel(0, -600)
+                    expect(
+                        timeline.get_by_text("History fixture message 040", exact=True)
+                    ).to_have_count(1, timeout=15_000)
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 2")
+                    older.click()
+                    expect(first_history).to_have_count(1, timeout=15_000)
                 finally:
                     page.evaluate("window.studioFixtureHeldTranscript.release?.()")
                 editor.fill("HISTORY_LIVE_REFRESH_PROBE")
@@ -1076,6 +1136,26 @@ def run_browser_smoke(
                       probe.armed = false;
                       probe.release?.();
                     }""")
+                live_status = page.locator("#studio-live-status")
+                live_status.get_by_role("button", name="Pause", exact=True).click()
+                for card_id, unit, increased, decreased in (
+                    ("ws-cpu", "0.5", "Quota: 4.75 cores", "Quota: 3.75 cores"),
+                    ("ws-mem", "1 GiB", "/ 9.50 GiB", "/ 7.50 GiB"),
+                    ("ws-limits", "512 PIDs", "Limit 4608", "Limit 3584"),
+                ):
+                    card = live_status.locator(f'[data-card-id="{card_id}"]')
+                    plus = card.locator(".studio-stepper button", has_text=f"+ {unit}")
+                    minus = card.locator(".studio-stepper button", has_text=f"− {unit}")
+                    apply = card.locator("button.studio-apply-btn")
+                    observed = card.locator(".studio-metric-row > span")
+                    plus.click()
+                    apply.click()
+                    expect(observed).to_contain_text(increased)
+                    minus.click()
+                    minus.click()
+                    apply.click()
+                    expect(observed).to_contain_text(decreased)
+                live_status.get_by_role("button", name="Resume", exact=True).click()
                 # Verify Backup/Restore tab is removed in live Studio
                 tab_labels = page.evaluate(
                     """() => [...document.querySelectorAll("#studio-approved-panels button")].map(b => b.textContent.trim())"""
@@ -1404,6 +1484,8 @@ def run_browser_smoke(
                     "version": browser_version,
                     "native_version": native_version[1].decode("ascii"),
                     "workspace_root_fallback": True,
+                    "scroll_loads_earlier_messages": True,
+                    "live_limits_increase_and_decrease": True,
                     "questions_checked": expects_questions,
                     "original_view_absent": True,
                     "focus_md_w": focus_md_w,

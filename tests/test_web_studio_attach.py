@@ -772,8 +772,7 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                     snap_b["workspace"]["metrics"]["cpu_percent"], 400.0
                 )
 
-                # The limits action can still finish while a periodic sample
-                # owns the samplers. It must not start another metrics read.
+                # Matching inspect metadata is not evidence of an applied limit.
                 with (
                     fake._status_lock,
                     patch.object(box, "podman", side_effect=fake_podman) as podman,
@@ -781,12 +780,14 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                     limits = fake.apply_live_limits(
                         {"pids": 4096}, deadline=monotonic() + 2
                     )
-                self.assertTrue(limits["ok"], limits)
-                self.assertIsNone(limits["status"])
+                self.assertEqual(
+                    limits, {"ok": False, "message": "No limit changes requested."}
+                )
                 self.assertFalse(
                     any(call.args[0] == "stats" for call in podman.call_args_list)
                 )
 
+                # A verified update should return its receipt even when the status sampler is busy.
                 with (
                     fake._status_lock,
                     patch.object(box, "podman", side_effect=fake_podman),

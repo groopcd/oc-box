@@ -836,6 +836,9 @@ def _verify_studio_live_memory(work: Path, env: dict[str, str]):
             # The normal action exercises the real registration, engine and cgroup.
             owner = SimpleNamespace(
                 data=data,
+                identity=SimpleNamespace(
+                    container_id=container, started_at=row["started_at"]
+                ),
                 owner=SimpleNamespace(box=box),
                 _collect_workspace_report=lambda **_: {"workspaces": [row]},
                 live_status_snapshot=lambda **_: None,

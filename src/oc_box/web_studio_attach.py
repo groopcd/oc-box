@@ -1275,35 +1275,25 @@ class AttachedStudioOwner:
         draft = tui_limits.LimitDraft(
             target, cpu=staged_cpu, memory=staged_mem, pids=staged_pids
         )
-        if not draft.pending and req_pids is None:
+        if not draft.pending:
+            # Inspect alone cannot establish kernel agreement or a clear journal.
             return {"ok": False, "message": "No limit changes requested."}
-        message = "The live PIDs limit is already set to the requested value."
-        limits = {"pids": req_pids} if req_pids is not None else {}
-        if draft.pending:
-            if not draft.valid():
-                return {
-                    "ok": False,
-                    "message": "Requested live limit is out of bounds.",
-                }
-            try:
-                tui_limit_apply.apply(
-                    box,
-                    draft,
-                    read_only=False,
-                    demo=False,
-                    deadline=deadline,
-                    check=check,
-                )
-            except tui_limits.LimitError as exc:
-                return {"ok": False, "message": str(exc)}
-            message = tui_limits.LIMIT_MESSAGES["verified"]
-            if draft.cpu is not None:
-                limits["cpu_cores"] = draft.cpu / tui_limits.CPU_UNIT
-            if draft.memory is not None:
-                limits["memory_bytes"] = draft.memory
+        if not draft.valid():
+            return {"ok": False, "message": "Requested live limit is out of bounds."}
+        try:
+            tui_limit_apply.apply(
+                box, draft, read_only=False, demo=False, deadline=deadline, check=check
+            )
+        except tui_limits.LimitError as exc:
+            return {"ok": False, "message": str(exc)}
+        limits = {"pids": draft.pids} if draft.pids is not None else {}
+        if draft.cpu is not None:
+            limits["cpu_cores"] = draft.cpu / tui_limits.CPU_UNIT
+        if draft.memory is not None:
+            limits["memory_bytes"] = draft.memory
         return {
             "ok": True,
-            "message": message,
+            "message": tui_limits.LIMIT_MESSAGES["verified"],
             "limits": limits,
             "status": self.live_status_snapshot(deadline=deadline, check=check),
         }

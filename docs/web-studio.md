@@ -51,10 +51,16 @@ the transcript, the prompt queue, the Session Sidebar, and the Sessions rail
 can refresh independently. The Status timestamp shows the last completed
 sample; a slow sample can take longer than the target interval.
 
-When Studio shows that there are earlier messages, select **Load earlier
-messages** at the top of the transcript. Each click loads a bounded page for
-the selected session and keeps your place in the conversation while new
-messages continue to refresh.
+The Status cards let you raise or lower the running container's CPU, memory,
+and PIDs limits with the **−** and **+** controls, then **Apply**. Studio
+checks the running container and its cgroup before reporting success. A PIDs
+decrease must leave room above the current task count. These controls do not
+change the saved workspace limits.
+
+Scroll upward near the top of the transcript to load earlier messages, or
+select **Load earlier messages**. Each request loads one bounded page for the
+selected session and keeps your place while new messages continue to refresh.
+Keep scrolling upward when you reach the top again to load another page.
 
 Queued prompts appear above the composer in full Studio, including prompts
 queued in the OpenCode terminal. Click a prompt to **Steer**, **Delete**, or

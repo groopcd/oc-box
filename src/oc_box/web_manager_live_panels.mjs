@@ -182,7 +182,10 @@ export function mountLiveStudioPanels({
   liveStatusMount.append(statusBar, limitFeedback, cardTray, deck);
 
   const hist = { hostCpu: [], hostRam: [], wsCpu: [], wsRam: [] };
-  const limitDraft = { cpuCores: null, memBytes: null, pids: null, applying: false };
+  const limitDraft = { cpu_cores: null, memory_bytes: null, pids: null };
+  let applyingLimit = false;
+  let workspaceMetrics = {};
+  let effectiveLimits = {};
   let statusVisible = false;
   let statusTimer = null;
   let statusEpoch = 0;
@@ -432,27 +435,34 @@ export function mountLiveStudioPanels({
     restartStatusPoll(50);
   });
 
-  async function applyLiveLimitChange(payload) {
-    if (limitDraft.applying) return;
-    limitDraft.applying = true;
+  async function applyLiveLimitChange(field) {
+    if (applyingLimit) return;
+    applyingLimit = true;
     refreshSteppers();
     limitFeedback.textContent = "Applying live container limits…";
+    const unconfirmed = "Live limit update could not be confirmed. Refresh Status before trying again.";
     try {
-      const res = await runLive(7, JSON.stringify(payload), { priority: true });
+      const res = await runLive(7, JSON.stringify({ [field]: limitDraft[field] }), { priority: true });
       if (!alive()) return;
-      if (res?.ok) {
-        limitDraft.cpuCores = limitDraft.memBytes = limitDraft.pids = null;
+      if (res?.ok === true) {
+        limitDraft[field] = null;
         limitFeedback.textContent = res.message || "Live resource limits updated.";
         // A sample begun before the change was acknowledged must not overwrite it.
         restartStatusPoll();
         if (res.status) acceptStatus(res.status);
+        const verified = res.limits?.[field];
+        if (Number.isFinite(verified) && verified > 0 && verified !== effectiveLimits[field]) {
+          // A verified limit is independent of Status sampling and its metric history.
+          effectiveLimits = { ...effectiveLimits, [field]: verified };
+          renderWorkspaceMetrics();
+        }
       } else {
-        limitFeedback.textContent = res?.message || "Could not update live resource limits.";
+        limitFeedback.textContent = res?.message || unconfirmed;
       }
     } catch {
-      if (alive()) limitFeedback.textContent = "Could not update live resource limits.";
+      if (alive()) limitFeedback.textContent = unconfirmed;
     } finally {
-      limitDraft.applying = false;
+      applyingLimit = false;
       refreshSteppers();
     }
   }
@@ -477,44 +487,57 @@ export function mountLiveStudioPanels({
     } };
   }
 
-  function makeLimitStepper(metric, { key, field, unit, step, format, minimum = step }) {
+  function makeLimitStepper(metric, { field, name, unit, step, format, minimum = step, maximum, scale = 1 }) {
     const ctrl = _liveEl(document, "div", "studio-stepper");
-    const minus = key !== "pids" ? _liveEl(document, "button", "", `− ${unit}`) : null;
+    const minus = _liveEl(document, "button", "", `− ${unit}`);
     const plus = _liveEl(document, "button", "", `+ ${unit}`);
     const value = _liveEl(document, "span", "studio-stepper-val");
     const apply = _liveEl(document, "button", "studio-apply-btn", "Apply");
-    if (minus) {
-      minus.type = "button";
-      ctrl.append(minus, value, plus, apply);
-    } else ctrl.append(plus, value, apply);
-    plus.type = apply.type = "button";
+    minus.type = plus.type = apply.type = "button";
+    minus.setAttribute("aria-label", `Decrease ${name} limit by ${unit}`);
+    plus.setAttribute("aria-label", `Increase ${name} limit by ${unit}`);
+    apply.setAttribute("aria-label", `Apply ${name} limit`);
+    ctrl.append(minus, value, plus, apply);
     metric.body.insertBefore(ctrl, metric.hint);
 
     let base = null;
-    const changed = () => base !== null && limitDraft[key] !== null &&
-      (key === "pids" ? limitDraft[key] > base : limitDraft[key] !== base);
-    function render() {
-      const staged = limitDraft[key] ?? base;
-      const dirty = staged !== null && staged !== base;
-      setText(value, staged === null ? "n/a" : `${format(staged)}${dirty ? " *" : ""}`);
-      if (minus) minus.disabled = base === null || staged <= minimum || limitDraft.applying;
-      plus.disabled = base === null || limitDraft.applying;
-      apply.disabled = !changed() || limitDraft.applying;
+    const pids = field === "pids";
+    const scaled = v => Math.round(v * scale);
+    const stepUnits = scaled(step);
+    const inBounds = v => v >= minimum && v <= maximum;
+    function nextValue(current, direction) {
+      const raw = (scaled(current) + direction * stepUnits) / scale;
+      const next = pids ? Math.max(minimum, Math.min(maximum, raw)) : raw;
+      // Reverting a draft is allowed even if the existing limit is outside the editing range.
+      if ((base - current) * direction > 0 && ((raw - base) * direction >= 0 || next === current)) return base;
+      return inBounds(next) && (next - current) * direction > 0 ? next : current;
     }
-    function stage(delta) {
-      if (base === null || limitDraft.applying) return;
-      const raw = (limitDraft[key] ?? base) + delta;
-      const next = Math.max(minimum, key === "cpuCores" ? Math.round(raw * 10) / 10 : raw);
-      limitDraft[key] = next === base ? null : next;
+    function render() {
+      const staged = limitDraft[field] ?? base;
+      const dirty = staged !== null && staged !== base;
+      const locked = base === null || applyingLimit;
+      setText(value, staged === null ? "n/a" : `${format(staged)}${dirty ? " *" : ""}`);
+      minus.disabled = locked || nextValue(staged, -1) === staged;
+      plus.disabled = locked || nextValue(staged, 1) === staged;
+      apply.disabled = locked || !dirty || !inBounds(staged) ||
+        (!pids && (scaled(staged) - scaled(base)) % stepUnits !== 0);
+    }
+    function stage(direction) {
+      const next = nextValue(limitDraft[field] ?? base, direction);
+      limitDraft[field] = next === base ? null : next;
       render();
     }
-    minus?.addEventListener("click", ev => { if (ev.isTrusted) stage(-step); });
-    plus.addEventListener("click", ev => { if (ev.isTrusted) stage(step); });
+    minus.addEventListener("click", ev => { if (ev.isTrusted && !minus.disabled) stage(-1); });
+    plus.addEventListener("click", ev => { if (ev.isTrusted && !plus.disabled) stage(1); });
     apply.addEventListener("click", ev => {
-      if (ev.isTrusted && changed()) void applyLiveLimitChange({ [field]: limitDraft[key] });
+      if (ev.isTrusted && !apply.disabled) void applyLiveLimitChange(field);
     });
     render();
-    return { render, setBase(next) { base = next; render(); } };
+    return { render, setBase(next) {
+      base = next;
+      if (limitDraft[field] === base) limitDraft[field] = null;
+      render();
+    } };
   }
 
   function makeStatusValues(body, labels) {
@@ -539,13 +562,14 @@ export function mountLiveStudioPanels({
     const memory = makeMetricCard("ws-mem", { spark: "mem", note: "Preserves swap allowance · live update" });
     const limits = makeMetricCard("ws-limits", { large: false });
     const cpuLimit = makeLimitStepper(cpu, {
-      key: "cpuCores", field: "cpu_cores", unit: "0.5", step: 0.5, format: v => `${v} cores`,
+      field: "cpu_cores", name: "CPU", unit: "0.5", step: 0.5, maximum: 1024,
+      scale: 100_000, format: v => `${v} cores`,
     });
     const memLimit = makeLimitStepper(memory, {
-      key: "memBytes", field: "memory_bytes", unit: "1 GiB", step: GIB, format: fmtBytes,
+      field: "memory_bytes", name: "RAM", unit: "1 GiB", step: GIB, maximum: 1024 * GIB, format: fmtBytes,
     });
     const pidsLimit = makeLimitStepper(limits, {
-      key: "pids", field: "pids", unit: "512 PIDs", step: 512, minimum: 1, format: String,
+      field: "pids", name: "PIDs", unit: "512 PIDs", step: 512, minimum: 64, maximum: 2 ** 20, format: String,
     });
     const limitValues = makeStatusValues(limits.body, ["Block reads", "Block writes", "Saved CPU", "Saved RAM", "Saved swap"]);
     const runtime = cardEls.get("ws-runtime").body;
@@ -568,40 +592,49 @@ export function mountLiveStudioPanels({
     for (const stepper of [cpuLimit, memLimit, pidsLimit]) stepper.render();
   }
 
-  function acceptStatus(snap) {
-    statusCards ??= mountStatusCards();
-    const { cpu, memory, limits, cpuLimit, memLimit, pidsLimit, limitValues, state,
-      pressure, runtime, runtimeValues, hostCpu, hostRam, hostFs } = statusCards;
-    const h = snap.host || {};
-    const w = snap.workspace || {};
-    const m = w.metrics || {};
-    const eff = w.effective_limits || {};
-    const cfg = w.configured_limits || {};
-    if (typeof snap.sampled_at === "string") {
-      setText(statusStamp, snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC"));
-    }
-    const baseCores = typeof eff.cpu_cores === "number" && eff.cpu_cores > 0 ? eff.cpu_cores : null;
-    const baseMemory = typeof eff.memory_bytes === "number" && eff.memory_bytes > 0 ? eff.memory_bytes : null;
-    const basePids = typeof eff.pids === "number" && eff.pids > 0 ? eff.pids : null;
-    const pids = typeof m.pids === "number" ? m.pids : null;
-    const wsCpuGauge = baseCores && typeof m.cpu_percent === "number" ? m.cpu_percent / baseCores : m.cpu_percent;
-    const wsRamPct = baseMemory && typeof m.memory_bytes === "number" ? (m.memory_bytes / baseMemory) * 100 : m.memory_percent;
-    for (const [history, value] of [[hist.wsCpu, wsCpuGauge], [hist.wsRam, wsRamPct],
-      [hist.hostCpu, h.cpu_percent], [hist.hostRam, h.memory_percent]]) {
-      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+  function recordSample(history, value) {
+    if (Number.isFinite(value)) {
       history.push(value);
       if (history.length > 60) history.shift();
     }
+    return history;
+  }
+
+  function renderWorkspaceMetrics(sample = false) {
+    const { cpu, memory, limits, cpuLimit, memLimit, pidsLimit } = statusCards;
+    const m = workspaceMetrics;
+    const finiteLimit = value => Number.isFinite(value) && value > 0 ? value : null;
+    const baseCores = finiteLimit(effectiveLimits.cpu_cores);
+    const baseMemory = finiteLimit(effectiveLimits.memory_bytes);
+    const basePids = finiteLimit(effectiveLimits.pids);
+    const pids = typeof m.pids === "number" ? m.pids : null;
+    const wsCpuGauge = baseCores && typeof m.cpu_percent === "number" ? m.cpu_percent / baseCores : m.cpu_percent;
+    const wsRamPct = baseMemory && typeof m.memory_bytes === "number" ? (m.memory_bytes / baseMemory) * 100 : m.memory_percent;
 
     cpu.update(fmtPct(m.cpu_percent), baseCores ? `Quota: ${baseCores} cores` : "Quota: unlimited",
-      wsCpuGauge ?? 0, hist.wsCpu);
+      wsCpuGauge ?? 0, sample ? recordSample(hist.wsCpu, wsCpuGauge) : null);
     memory.update(fmtBytes(m.memory_bytes), baseMemory ? `/ ${fmtBytes(baseMemory)} (${fmtPct(wsRamPct)})` : "/ unlimited",
-      wsRamPct ?? 0, hist.wsRam);
+      wsRamPct ?? 0, sample ? recordSample(hist.wsRam, wsRamPct) : null);
     limits.update(`Processes: ${pids ?? "n/a"}`, basePids ? `Limit ${basePids}` : "Unlimited",
       basePids ? ((pids ?? 0) / basePids) * 100 : 0);
     cpuLimit.setBase(baseCores);
     memLimit.setBase(baseMemory);
     pidsLimit.setBase(basePids);
+  }
+
+  function acceptStatus(snap) {
+    statusCards ??= mountStatusCards();
+    const { limitValues, state, pressure, runtime, runtimeValues, hostCpu, hostRam, hostFs } = statusCards;
+    const h = snap.host || {};
+    const w = snap.workspace || {};
+    const m = w.metrics || {};
+    const cfg = w.configured_limits || {};
+    if (typeof snap.sampled_at === "string") {
+      setText(statusStamp, snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC"));
+    }
+    workspaceMetrics = m;
+    effectiveLimits = w.effective_limits || {};
+    renderWorkspaceMetrics(true);
     limitValues([
       fmtBytes(m.block_read_bytes), fmtBytes(m.block_write_bytes),
       cfg.cpu_cores ? `${cfg.cpu_cores} cores` : "Default",
@@ -628,9 +661,9 @@ export function mountLiveStudioPanels({
       else if (pressure.parentNode === runtime) runtime.removeChild(pressure);
     }
 
-    hostCpu.update(fmtPct(h.cpu_percent), "Whole host · 0–100%", h.cpu_percent ?? 0, hist.hostCpu);
+    hostCpu.update(fmtPct(h.cpu_percent), "Whole host · 0–100%", h.cpu_percent ?? 0, recordSample(hist.hostCpu, h.cpu_percent));
     hostRam.update(fmtBytes(h.memory_bytes), `/ ${fmtBytes(h.memory_total_bytes)} (${fmtPct(h.memory_percent)})`,
-      h.memory_percent ?? 0, hist.hostRam);
+      h.memory_percent ?? 0, recordSample(hist.hostRam, h.memory_percent));
     setText(hostRam.hint, h.swap_total_bytes ? `Host swap: ${fmtBytes(h.swap_bytes)} / ${fmtBytes(h.swap_total_bytes)}` : "Whole host RAM");
     hostFs.update(fmtBytes(h.home_used_bytes), `/ ${fmtBytes(h.home_total_bytes)} (${fmtPct(h.home_percent)})`, h.home_percent ?? 0);
   }
@@ -2466,6 +2499,10 @@ export function createLiveTranscriptView(mount, readSelection, { readEarlier, ca
   let shown = null;
   let transcriptSection = null;
   let pageRequest = null;
+  let lastWheelTime = -Infinity;
+  let wheelView = null;
+  let wheelConsumed = false;
+  let touchStart = null;
   let lastActivityKey = "";
 
   // Persistent flicker-free Thinking / Working indicator positioned directly
@@ -2626,6 +2663,8 @@ export function createLiveTranscriptView(mount, readSelection, { readEarlier, ca
     };
     if (!currentScope()) return;
     const request = pageRequest = { view };
+    wheelConsumed = true;
+    touchStart = null;
     const stillReading = () => pageRequest === request && currentScope() && canReadEarlier();
     history.engaged = true;
     renderBody(view);
@@ -2681,6 +2720,69 @@ export function createLiveTranscriptView(mount, readSelection, { readEarlier, ca
         if (currentScope()) renderBody(view);
       }
     }
+  }
+
+  function earlierAtTop() {
+    return mount.scrollTop <= 80 ? transcriptSection : null;
+  }
+
+  function nestedScroller(target) {
+    for (let node = target; node && node !== mount; node = node.parentNode) {
+      if (!(node.scrollHeight > node.clientHeight)) continue;
+      const overflow = document.defaultView?.getComputedStyle(node).overflowY;
+      if (overflow === "auto" || overflow === "scroll" || overflow === "overlay") return true;
+    }
+    return false;
+  }
+
+  if (typeof readEarlier === "function") {
+    mount.tabIndex = 0;
+    mount.setAttribute("role", "region");
+    mount.setAttribute("aria-label", "Conversation transcript");
+
+    // Wheel events can express intent while scrollTop stays at zero. Treat a
+    // continuous wheel stream (including momentum) as a single gesture.
+    mount.addEventListener("wheel", event => {
+      if (!event.isTrusted || event.defaultPrevented || event.ctrlKey || event.shiftKey) return;
+      if (event.timeStamp - lastWheelTime >= 180) {
+        wheelView = transcriptSection;
+        wheelConsumed = false;
+      }
+      lastWheelTime = event.timeStamp;
+      if (pageRequest) wheelConsumed = true;
+      const view = earlierAtTop();
+      if (!view || view !== wheelView || wheelConsumed || event.deltaY >= 0 ||
+          Math.abs(event.deltaX) >= -event.deltaY || nestedScroller(event.target)) return;
+      wheelConsumed = true;
+      void loadEarlier(view);
+    }, { passive: true });
+
+    mount.addEventListener("touchstart", event => {
+      if (!event.isTrusted) return;
+      touchStart = !event.defaultPrevented && !pageRequest && transcriptSection &&
+        event.touches.length === 1 && !nestedScroller(event.target)
+        ? { view: transcriptSection, point: event.touches[0] } : null;
+    }, { passive: true });
+    mount.addEventListener("touchend", event => {
+      if (!event.isTrusted) return;
+      const start = touchStart;
+      touchStart = null;
+      const view = earlierAtTop();
+      const end = event.changedTouches[0];
+      if (!view || start?.view !== view || event.defaultPrevented || event.touches.length ||
+          end?.identifier !== start.point.identifier) return;
+      const distance = end.clientY - start.point.clientY;
+      if (distance >= 24 && distance > Math.abs(end.clientX - start.point.clientX)) void loadEarlier(view);
+    }, { passive: true });
+    mount.addEventListener("touchcancel", () => { touchStart = null; }, { passive: true });
+
+    mount.addEventListener("keydown", event => {
+      const view = earlierAtTop();
+      if (!view || !event.isTrusted || event.defaultPrevented || event.repeat ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+          !["Home", "PageUp", "ArrowUp"].includes(event.key) || nestedScroller(event.target)) return;
+      void loadEarlier(view);
+    });
   }
 
   function commit(ticket, value) {

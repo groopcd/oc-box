@@ -356,7 +356,7 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   }
 });
 
-test("Status keeps sample start cadence, local limits and late paused or hidden replies separate", async t => {
+function mountStatusFixture(t, runLive) {
   const doc = fakeDocument();
   doc.defaultView.matchMedia = () => ({ matches: true, addEventListener() {} });
   const mainEl = doc.createElement("main");
@@ -364,6 +364,7 @@ test("Status keeps sample start cadence, local limits and late paused or hidden 
   const status = doc.createElement("div");
   mainEl.append(status);
   const ac = new AbortController();
+  t.after(() => ac.abort());
   const timers = new Map();
   let now = 0;
   let id = 0;
@@ -381,16 +382,30 @@ test("Status keeps sample start cadence, local limits and late paused or hidden 
       timer.fn();
     }
   }
-  const starts = [];
-  let resolveSample;
   const handle = mountLiveStudioPanels({
     document: doc, mainEl, status, alive: () => !ac.signal.aborted, listenerOptions: { signal: ac.signal },
-    runLive(kind) {
+    runLive(kind, ...args) {
       if (kind === 8) return { dashboard: { auto_refresh: true, refresh_interval: 1 } };
-      assert.equal(kind, 6);
-      starts.push(now);
-      return new Promise(resolve => { resolveSample = resolve; });
+      return runLive(kind, ...args);
     },
+  });
+  const find = predicate => mainEl.findAll(predicate)[0];
+  const toggle = () => find(node => node.localName === "button" && ["Pause", "Resume"].includes(node.textContent));
+  function stepper(cardId) {
+    const card = find(node => node.dataset.cardId === cardId);
+    const [minus, value, plus, apply] = card.querySelector(".studio-stepper").children;
+    return { card, minus, value, plus, apply };
+  }
+  return { doc, mainEl, timers, advance, now: () => now, handle, find, toggle, stepper };
+}
+
+test("Status keeps sample start cadence, local limits and late paused or hidden replies separate", async t => {
+  const starts = [];
+  let resolveSample;
+  const { doc, mainEl, timers, advance, now, handle, find, toggle } = mountStatusFixture(t, kind => {
+    assert.equal(kind, 6);
+    starts.push(now());
+    return new Promise(resolve => { resolveSample = resolve; });
   });
   async function finish(time, second, cpu) {
     advance(time);
@@ -400,54 +415,204 @@ test("Status keeps sample start cadence, local limits and late paused or hidden 
     });
     await Promise.resolve();
   }
-  const find = predicate => mainEl.findAll(predicate)[0];
-  const toggle = () => find(node => node.localName === "button" && ["Pause", "Resume"].includes(node.textContent));
-  try {
-    await handle.hydrateDashboardPrefs();
-    handle("status");
-    advance(120);
-    await finish(520, 1, 25);
-    assert.equal([...timers.values()][0].due, 1120);
-    const plus = find(node => node.textContent === "+ 0.5");
-    const chart = find(node => node.localName === "polyline");
-    assert.equal(chart.getAttribute("points"), null);
-    plus.dispatch("click");
-    assert.equal(chart.getAttribute("points"), null);
-    assert.match(mainEl.textContent, /2\.5 cores \*/);
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  await finish(520, 1, 25);
+  assert.equal([...timers.values()][0].due, 1120);
+  const plus = find(node => node.textContent === "+ 0.5");
+  const chart = find(node => node.localName === "polyline");
+  assert.equal(chart.getAttribute("points"), null);
+  plus.dispatch("click");
+  assert.equal(chart.getAttribute("points"), null);
+  assert.match(mainEl.textContent, /2\.5 cores \*/);
 
-    advance(1120);
-    await finish(2620, 2, 50);
-    assert.deepEqual(starts, [120, 1120]);
-    assert.equal([...timers.values()][0].due, 3120, "skip the deadline passed by the slow read");
-    assert.equal(find(node => node.textContent === "+ 0.5"), plus);
-    assert.equal(find(node => node.localName === "polyline"), chart);
-    assert.equal(chart.getAttribute("points").split(" ").length, 2);
+  advance(1120);
+  await finish(2620, 2, 50);
+  assert.deepEqual(starts, [120, 1120]);
+  assert.equal([...timers.values()][0].due, 3120, "skip the deadline passed by the slow read");
+  assert.equal(find(node => node.textContent === "+ 0.5"), plus);
+  assert.equal(find(node => node.localName === "polyline"), chart);
+  assert.equal(chart.getAttribute("points").split(" ").length, 2);
 
-    advance(3120);
-    toggle().dispatch("click");
-    await finish(3200, 3, 75);
-    assert.equal(timers.size, 0);
-    assert.match(mainEl.textContent, /00:00:02 UTC/);
-    toggle().dispatch("click");
-    advance(3250);
-    doc.hidden = true;
-    doc.dispatch("visibilitychange");
-    doc.hidden = false;
-    doc.dispatch("visibilitychange");
-    assert.equal(timers.size, 0, "showing the tab never overlaps a held read");
-    await finish(3300, 4, 90);
-    assert.match(mainEl.textContent, /00:00:02 UTC/);
-    assert.equal(chart.getAttribute("points").split(" ").length, 2);
-    assert.equal([...timers.values()][0].due, 3450);
+  advance(3120);
+  toggle().dispatch("click");
+  await finish(3200, 3, 75);
+  assert.equal(timers.size, 0);
+  assert.match(mainEl.textContent, /00:00:02 UTC/);
+  toggle().dispatch("click");
+  advance(3250);
+  doc.hidden = true;
+  doc.dispatch("visibilitychange");
+  doc.hidden = false;
+  doc.dispatch("visibilitychange");
+  assert.equal(timers.size, 0, "showing the tab never overlaps a held read");
+  await finish(3300, 4, 90);
+  assert.match(mainEl.textContent, /00:00:02 UTC/);
+  assert.equal(chart.getAttribute("points").split(" ").length, 2);
+  assert.equal([...timers.values()][0].due, 3450);
 
-    mainEl.dataset.rightPane = "sidebar";
-    handle.syncVisibility();
-    advance(3450);
-    assert.deepEqual(starts, [120, 1120, 3120, 3250]);
-    assert.equal(timers.size, 0, "Status does not poll behind the right-docked Sidebar");
-  } finally {
-    ac.abort();
+  mainEl.dataset.rightPane = "sidebar";
+  handle.syncVisibility();
+  advance(3450);
+  assert.deepEqual(starts, [120, 1120, 3120, 3250]);
+  assert.equal(timers.size, 0, "Status does not poll behind the right-docked Sidebar");
+});
+
+test("Status keeps relative CPU and RAM steps inside their bounds and can cancel clamped PIDs edits", async t => {
+  const GiB = 1024 ** 3;
+  const maxPids = 2 ** 20;
+  const lower = { cpu_cores: 0.12345, memory_bytes: GiB / 2, pids: 32 };
+  const upper = { cpu_cores: 1023.75, memory_bytes: 1024 * GiB - 8192, pids: maxPids + 10_000 };
+  let limits = lower;
+  const { advance, handle, stepper } = mountStatusFixture(t, kind => {
+    assert.equal(kind, 6, "staging and cancelling never send mutations");
+    return { workspace: { effective_limits: limits } };
+  });
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  await Promise.resolve();
+  const cpu = stepper("ws-cpu");
+  const ram = stepper("ws-mem");
+  const pids = stepper("ws-limits");
+  assert.equal(pids.minus.getAttribute("aria-label"), "Decrease PIDs limit by 512 PIDs");
+
+  function stageAndCancel(control, direction, expectedLimit) {
+    const opposite = direction === "plus" ? "minus" : "plus";
+    const base = control.value.textContent;
+    assert.equal(control[direction].disabled, false);
+    control[direction].dispatch("click");
+    assert.equal(control.value.textContent, expectedLimit);
+    assert.equal(control.apply.disabled, false);
+    assert.equal(control[opposite].disabled, false, "can cancel back to the existing limit");
+    control[opposite].dispatch("click");
+    assert.equal(control.value.textContent, base);
+    assert.equal(control.apply.disabled, true);
   }
+
+  for (const control of [cpu, ram, pids]) assert.ok(control.minus.disabled);
+  stageAndCancel(cpu, "plus", "0.62345 cores *");
+  stageAndCancel(ram, "plus", "1.50 GiB *");
+  stageAndCancel(pids, "plus", "544 *");
+
+  limits = upper;
+  advance(1120);
+  await Promise.resolve();
+  for (const control of [cpu, ram, pids]) assert.ok(control.plus.disabled);
+  stageAndCancel(cpu, "minus", "1023.25 cores *");
+  stageAndCancel(ram, "minus", "1023.0 GiB *");
+  stageAndCancel(pids, "minus", `${maxPids} *`);
+
+  limits = { cpu_cores: 0.75, memory_bytes: GiB + 8192, pids: 300 };
+  advance(2120);
+  await Promise.resolve();
+  assert.equal(cpu.minus.disabled, true, "do not clamp a fractional CPU step to the minimum");
+  assert.equal(ram.minus.disabled, true, "do not clamp a fractional RAM step to the minimum");
+  stageAndCancel(pids, "minus", "64 *");
+});
+
+test("Status shows exact verified live limits with a busy or paused sampler and preserves other drafts", async t => {
+  const GiB = 1024 ** 3;
+  const original = { cpu_cores: 2.12345, memory_bytes: 2 * GiB + 8192, pids: 700 };
+  const writes = [];
+  let resolveSample;
+  let resolveApply;
+  const { advance, handle, toggle, stepper, find, timers } = mountStatusFixture(t, (kind, body, options) => {
+    if (kind === 6) return new Promise(resolve => { resolveSample = resolve; });
+    assert.equal(kind, 7);
+    assert.deepEqual(options, { priority: true });
+    writes.push(JSON.parse(body));
+    return new Promise(resolve => { resolveApply = resolve; });
+  });
+  function sample(second, effective_limits = original) {
+    return {
+      sampled_at: `2026-01-01T00:00:0${second}+00:00`,
+      workspace: { metrics: { cpu_percent: second * 25, memory_bytes: GiB, pids: 120 }, effective_limits },
+    };
+  }
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  resolveSample(sample(1));
+  await Promise.resolve();
+  advance(1120);
+  resolveSample(sample(2));
+  await Promise.resolve();
+  advance(2120); // Keep a pre-change sample in flight during the apply.
+
+  const cpu = stepper("ws-cpu");
+  const ram = stepper("ws-mem");
+  const pids = stepper("ws-limits");
+  const chart = find(node => node.localName === "polyline");
+  const points = chart.getAttribute("points");
+  const stamp = find(node => node.classList.contains("studio-live-stamp"));
+  const feedback = find(node => node.classList.contains("studio-limit-feedback"));
+  cpu.minus.dispatch("click");
+  ram.minus.dispatch("click");
+  pids.minus.dispatch("click");
+  assert.equal(cpu.value.textContent, "1.62345 cores *");
+  assert.equal(ram.value.textContent, "1.00 GiB *");
+  assert.equal(pids.value.textContent, "188 *");
+  assert.deepEqual(writes, []);
+  cpu.apply.dispatch("click");
+  ram.apply.dispatch("click");
+  assert.deepEqual(writes, [{ cpu_cores: 1.62345 }]);
+  assert.equal(feedback.textContent, "Applying live container limits…");
+  assert.ok([cpu, ram, pids].every(({ minus, plus, apply }) => minus.disabled && plus.disabled && apply.disabled));
+
+  resolveApply({ ok: true, status: null, limits: { cpu_cores: 1.75 } });
+  await Promise.resolve();
+  assert.equal(cpu.value.textContent, "1.75 cores");
+  assert.match(cpu.card.textContent, /Quota: 1\.75 cores/);
+  assert.equal(ram.value.textContent, "1.00 GiB *");
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+  resolveSample(sample(3));
+  await Promise.resolve();
+  assert.equal(cpu.value.textContent, "1.75 cores", "a sample started before apply cannot replace the receipt");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+  cpu.plus.dispatch("click");
+  assert.equal(cpu.value.textContent, "2.25 cores *", "the next step starts from the verified limit");
+  cpu.minus.dispatch("click");
+
+  toggle().dispatch("click");
+  ram.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { memory_bytes: GiB + 8192 });
+  resolveApply({ ok: true, status: null, limits: { memory_bytes: 1.5 * GiB } });
+  await Promise.resolve();
+  assert.equal(ram.value.textContent, "1.50 GiB");
+  assert.match(ram.card.textContent, /\/ 1\.50 GiB \(66\.7%\)/);
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(timers.size, 0);
+
+  pids.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { pids: 188 });
+  resolveApply({ ok: false, message: "Live limit update could not be verified.", limits: { pids: 188 } });
+  await Promise.resolve();
+  assert.equal(feedback.textContent, "Live limit update could not be verified.");
+  assert.match(pids.card.textContent, /Limit 700/);
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(writes.length, 3, "an unverified update does not trigger a retry");
+
+  pids.apply.dispatch("click");
+  resolveApply({ ok: true, status: null });
+  await Promise.resolve();
+  assert.equal(pids.value.textContent, "700", "the staged value is not proof of the effective limit");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+
+  pids.plus.dispatch("click");
+  pids.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { pids: 1212 });
+  const updated = { cpu_cores: 1.75, memory_bytes: 1.5 * GiB, pids: 1212 };
+  resolveApply({ ok: true, status: sample(4, updated), limits: { pids: 1212 } });
+  await Promise.resolve();
+  assert.equal(pids.value.textContent, "1212");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:04 UTC");
+  assert.equal(chart.getAttribute("points").split(" ").length, 3, "append the accompanying sample once");
 });
 
 test("Todo changes retain Sidebar disclosure nodes and stale session replies cannot render", async () => {

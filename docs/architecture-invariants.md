@@ -620,6 +620,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reserves an empty, session-bound draft for exact plain text and restores it
   only after a checked native cancellation event; a DELETE acknowledgement
   alone can mean delivery won the race. Unconfirmed actions are not retried.
+- **Live Studio limits**: Apply explicit CPU, memory, or PIDs changes through
+  the verified manual actuator for the attached container generation. A PIDs
+  decrease must stay above the verified live task count. Keep the pending
+  update fence and return only read-back limits as a successful receipt.
 - **Live Studio selection**: Keep the composer bound to the session confirmed by
   a transcript response. A lost or mismatched selection receipt blocks session
   send and command actions until the user selects a verified session again.
