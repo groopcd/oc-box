@@ -713,7 +713,7 @@ class HostDropLaunchTests(unittest.TestCase):
                 with self.assertRaises(host_drop.DropError):
                     host_drop.preflight("2.3.0")
 
-    def test_windows_terminal_requires_direct_wsl2_and_keeps_desktop_gates(self):
+    def test_windows_terminal_requires_direct_wsl2_and_selects_desktop_adapters(self):
         from oc_box import file_preview, host_clipboard
 
         session = "12345678-9abc-4def-8123-456789abcdef"
@@ -728,17 +728,14 @@ class HostDropLaunchTests(unittest.TestCase):
             patch.object(host_clipboard, "preflight") as discover,
         ):
             self.assertEqual(host_drop.preflight("2.6.4"), "windows-terminal-wsl")
-            self.assertEqual(
-                file_preview.client_incompatibility("2.6.4"),
-                "terminal-profile-unsupported",
-            )
-            with self.assertRaisesRegex(
-                box.HostImportUnavailable, "clipboard importing requires"
-            ):
+            self.assertEqual(file_preview.client_gesture("2.6.4"), ("alt", None))
+            self.assertIs(
                 box.configure_host_clipboard(
                     SimpleNamespace(host_clipboard=True), "2.6.4"
-                )
-            discover.assert_not_called()
+                ),
+                discover.return_value,
+            )
+            discover.assert_called_once_with(allow_bitmap=True)
             for overrides in (
                 {"WT_SESSION": "not-a-session"},
                 {"KONSOLE_VERSION": "260803"},

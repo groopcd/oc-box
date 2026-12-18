@@ -1,4 +1,4 @@
-"""Native Ctrl-click wiring with a stub or private synthetic mounts.
+"""Native file-open gesture wiring with a stub or private synthetic mounts.
 
 Run with pyte installed and --opencode /path/to/an/unmodified/stable-v2/cli.
 No provider, normal config, host desktop, real workspace or Podman is used.
@@ -63,13 +63,17 @@ def png_for_test():
     )
 
 
-def exercise(binary, root, *, private_mounts=False, hook_state="ready"):
+def exercise(
+    binary, root, *, private_mounts=False, hook_state="ready", alt_click=False
+):
     project = root / "project"
     project.mkdir()
     native = root / "native"
     native.mkdir()
     env = private_environment(native)
     env.update(TERM="xterm-256color", COLORTERM="truecolor")
+    if alt_click:
+        env[file_preview.ALT_CLICK] = "1"
     version = opencode_compat.version(bounded([binary, "--version"], env, project))
     assert file_preview.supports(version), version
     config = Path(env["XDG_CONFIG_HOME"]) / "opencode"
@@ -88,12 +92,17 @@ def exercise(binary, root, *, private_mounts=False, hook_state="ready"):
     elif hook_state == "dragging":
         entry = plugin / "file_preview_tui.tsx"
         script = entry.read_text()
-        guard = "if (event.isDragging)"
+        guard = "if (event.isDragging && !(altClick && matchedPress))"
         assert script.count(guard) == 1
         # Exercise the stale-drag refusal with a real native assistant hit,
         # without modifying the renderer or softening the host gesture.
         entry.write_text(
-            script.replace(guard, 'if (event.isDragging || event.type === "up")')
+            script.replace(
+                guard,
+                guard.replace(
+                    "event.isDragging", '(event.isDragging || event.type === "up")'
+                ),
+            )
         )
     manifest = plugin / "package.json"
     manifest.write_text(
@@ -276,8 +285,9 @@ sys.stdout.buffer.write(path.read_bytes())
     scope = (
         "real reader and disposable mounts" if private_mounts else "synthetic reader"
     )
+    gesture = "Alt-click" if alt_click else "Ctrl-click"
     print(
-        f"PASS: OpenCode {version} native Ctrl-click artifact handoff ({scope}; no desktop launcher)."
+        f"PASS: OpenCode {version} native {gesture} artifact handoff ({scope}; no desktop launcher)."
     )
 
 
@@ -333,7 +343,9 @@ def run_client(
     from oc_box import file_preview_host, file_preview_png
     from oc_box.host_drop_input import PasteInput
 
-    preview_wire = file_preview_host.Relay()
+    alt_click = env.get(file_preview.ALT_CLICK) == "1"
+    click_code = 8 if alt_click else 16
+    preview_wire = file_preview_host.Relay(alt_click=alt_click)
     input_wire = PasteInput(
         lambda _: None,
         on_host_mouse=preview_wire.mouse,
@@ -384,7 +396,9 @@ def run_client(
         os.write(master, input_wire.feed(packet) if authorized else packet)
         pump(0.12)
 
-    def click(label, button=16, *, offset=0, authorized=True):
+    def click(label, button=None, *, offset=0, authorized=True):
+        if button is None:
+            button = click_code
         x, y = locate(label)
         point = (x + offset, y)
         event(point, 35, "M", authorized=authorized)
@@ -420,8 +434,8 @@ def run_client(
             if hook_state == "incompatible":
                 wait("Host file opening is off")
             x, y = locate("ABS_LINK")
-            press = f"\x1b[<16;{x};{y}M".encode()
-            release = f"\x1b[<16;{x};{y}m".encode()
+            press = f"\x1b[<{click_code};{x};{y}M".encode()
+            release = f"\x1b[<{click_code};{x};{y}m".encode()
             assert input_wire.feed(press + release) == press + release
             os.write(master, press + release)
             pump(0.5)
@@ -433,16 +447,25 @@ def run_client(
         for label in ("TRAVERSAL_LINK", "REMOTE_FILE", "WEB_LINK"):
             click(label)
         click("BARE_FILE", offset=12)
-        event(locate("ABS_LINK"), 16, "m")  # no matching press
-        event(locate("ABS_LINK"), 16, "M")
-        event(locate("URI_LINK"), 16, "m")  # mismatch
-        event(locate("ABS_LINK"), 16, "m")  # stale release at original coordinates
+        if alt_click:
+            point = locate("ABS_LINK")
+            event(point, 16, "m")  # The terminal can swallow Ctrl-down on OSC 8.
+            event(point, click_code, "M")
+            event((point[0] + 1, point[1]), click_code | 32, "M")
+            event(point, click_code | 32, "M")
+            event(point, click_code, "m")  # A drag returning to its origin stays inert.
+        event(locate("ABS_LINK"), click_code, "m")  # no matching press
+        event(locate("ABS_LINK"), click_code, "M")
+        event(locate("URI_LINK"), click_code, "m")  # mismatch
+        event(
+            locate("ABS_LINK"), click_code, "m"
+        )  # stale release at original coordinates
         os.write(master, input_wire.feed(b"\x1b[I"))  # focus, then blur before release
         pump(0.12)
-        event(locate("ABS_LINK"), 16, "M")
+        event(locate("ABS_LINK"), click_code, "M")
         os.write(master, input_wire.feed(b"\x1b[O"))
         pump(0.12)
-        event(locate("ABS_LINK"), 16, "m")
+        event(locate("ABS_LINK"), click_code, "m")
         os.write(master, input_wire.feed(b"\x1b[I"))
         pump(0.12)
         assert not log() and not opened.exists()
@@ -517,6 +540,9 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", required=True)
+    parser.add_argument(
+        "--alt-click", action="store_true", help="exercise the Windows Terminal gesture"
+    )
     parser.add_argument("--private-mounts", action="store_true")
     parser.add_argument(
         "--hook-state",
@@ -537,7 +563,8 @@ if __name__ == "__main__":
                 "path=Path(sys.argv[1]); sys.path.insert(0,str(path.parent));"
                 "spec=importlib.util.spec_from_file_location('fixture',path);"
                 "fixture=importlib.util.module_from_spec(spec); spec.loader.exec_module(fixture);"
-                "fixture.exercise(sys.argv[2],Path(sys.argv[3]),private_mounts=True,hook_state=sys.argv[4])"
+                "fixture.exercise(sys.argv[2],Path(sys.argv[3]),private_mounts=True,"
+                "hook_state=sys.argv[4],alt_click=sys.argv[5]=='1')"
             )
             subprocess.run(
                 [
@@ -555,10 +582,16 @@ if __name__ == "__main__":
                     binary,
                     directory,
                     args.hook_state,
+                    str(int(args.alt_click)),
                 ],
                 check=True,
                 timeout=90,
             )
         raise SystemExit(0)
     with tempfile.TemporaryDirectory(prefix="oc-box-preview-native-") as directory:
-        exercise(binary, Path(directory), hook_state=args.hook_state)
+        exercise(
+            binary,
+            Path(directory),
+            hook_state=args.hook_state,
+            alt_click=args.alt_click,
+        )

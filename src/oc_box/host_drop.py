@@ -65,6 +65,7 @@ _CLIPBOARD_ERROR_CODES = {
     "Host clipboard offered too many content types.": "clipboard-types",
     "Host clipboard contains no supported image or copied files.": "clipboard-types",
     "Host clipboard does not contain a PNG image.": "content-type",
+    "Host clipboard bitmap is unsupported or invalid.": "content-type",
     "clipboard-size": "clipboard-size",
     "clipboard-type": "clipboard-types",
     "clipboard-file-list": "file-list",
@@ -139,7 +140,7 @@ class TransferStartError(DropError):
         self.cleanup_verified = cleanup_verified
 
 
-def preflight(version=None, *, clipboard=False):
+def preflight(version=None):
     if version is not None:
         try:
             supported = isinstance(version, str) and opencode_compat.major(version) == 2
@@ -159,12 +160,7 @@ def preflight(version=None, *, clipboard=False):
         for key in ("TMUX", "STY", "ZELLIJ", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
     ):
         raise DropError("Host file drops do not yet support multiplexers or SSH.")
-    profile = terminal_profile()
-    if clipboard and profile == WINDOWS_TERMINAL_WSL:
-        raise DropError(
-            "Host clipboard importing requires a direct Konsole or Kitty profile."
-        )
-    return profile
+    return terminal_profile()
 
 
 def terminal_profile():
