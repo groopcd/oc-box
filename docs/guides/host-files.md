@@ -133,7 +133,7 @@ a new live-host acceptance pass. See [`--host-drop`](../cli.md#--host-drop),
 
 Clipboard access is separate from default pathname drops and **off by default**.
 Enable it for this and future workspace native TUI clients on a direct
-Konsole/Kitty host terminal:
+Konsole/Kitty host terminal or Windows Terminal with WSLg:
 
 ```sh
 oc-box --project ~/devel/demo --host-clipboard
@@ -152,7 +152,10 @@ clipboard policy and reject explicit clipboard startup flags.
 
 Wayland requires host `wl-paste` (`wl-clipboard`); X11 requires `xclip`. Copy
 image pixels, or copy local PNG/JPEG/GIF/WebP/PDF files in a file manager, focus
-the native prompt and press **Ctrl+Y**. Ordinary Ctrl+V is unchanged. Ctrl+Y
+the native prompt and press **Ctrl+Y**. In Windows Terminal on WSL 2, supported
+WSLg bitmap selections are converted to PNG. Explorer file copies need a local
+URI list; if WSLg doesn't offer one, drag the file into Windows Terminal instead.
+Ordinary Ctrl+V is unchanged. Ctrl+Y
 is reserved throughout this opted-in client, including shell panes, so its
 normal shell-yank action is unavailable there. There is no automatic Send.
 

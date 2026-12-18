@@ -1153,6 +1153,7 @@ def client_command(
         "OPENCODE_DB": "oc-box-v2.db",
     }
     preview_host_open = None
+    preview_alt_click = False
     if (
         interactive
         and len(arguments) >= 2
@@ -1199,10 +1200,10 @@ def client_command(
                 import file_preview as preview
                 import file_preview_host
             release = data.get("opencode_version")
-            reason = (
-                "native-version-unverified"
+            gesture, reason = (
+                (None, "native-version-unverified")
                 if release is None
-                else preview.client_incompatibility(release)
+                else preview.client_gesture(release)
             )
             if reason is not None:
                 preview.report_unavailable(reason)
@@ -1233,6 +1234,9 @@ def client_command(
                 if reason is None:
                     command[-1] = container
                     names[preview.ROOTS] = json.dumps(mounts)
+                    preview_alt_click = gesture == "alt"
+                    if preview_alt_click:
+                        names[preview.ALT_CLICK] = "1"
 
                     def preview_host_open(kind, candidate):
                         with (
@@ -1311,6 +1315,7 @@ def client_command(
         result.guarded_spawn = True
     if preview_host_open is not None:
         result.preview_host_open = preview_host_open
+        result.preview_alt_click = preview_alt_click
     return result
 
 

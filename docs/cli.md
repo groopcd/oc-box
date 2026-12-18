@@ -656,7 +656,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--host-drop` | `on`: pathname/file-drop imports on supported clients |
 | `--host-clipboard` | `off`: no clipboard shortcut |
 | `--host-clipboard-symlinks` | `on`: follow ordinary links for clipboard file imports |
-| `--host-file-open` | Follow the verified installation policy for Ctrl-click host opening |
+| `--host-file-open` | Follow the verified installation policy for host file opening |
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
@@ -3972,16 +3972,17 @@ off in native OpenCode's own `cli.json` or change the workspace preference.
 
 ### --host-file-open
 
-Request Ctrl-click host file opening for this native `start` (including the
+Request host file opening for this native `start` (including the
 implicit command) or `reset` TUI client. Applies to an owning client or an
 additional `start` client; it does not change a running owner's settings. A
 positive request requires interactive, stable native OpenCode 2.x under
-direct Konsole or Yakuake and is incompatible with custom Podman arguments.
+direct Konsole, Yakuake, or Windows Terminal on WSL 2 and is incompatible with
+custom Podman arguments.
 If actual mount or desktop admission later fails, host opening stays off.
 
 ### --no-host-file-open
 
-Disable Ctrl-click host file opening for this native `start` or `reset` TUI
+Disable host file opening for this native `start` or `reset` TUI
 client, even if the workspace preference or installation default is on. Neither
 flag is saved or changes another client.
 
@@ -4025,11 +4026,14 @@ oc-box start --project ~/devel/demo --no-host-file-open
 ```
 
 **Ctrl-left-click** a file link in an assistant reply to open a private local
-snapshot in the host's associated application. It must be an actual link, for example
+snapshot in the host's associated application. In Windows Terminal on WSL 2,
+use **Alt-left-click**; Windows Terminal handles Ctrl-click on terminal links
+itself. The viewer is the associated Linux application, displayed through WSLg.
+The target must be an actual link, for example
 `[Notes](/tmp/notes.md)`; unlinked paths and paths shown as inline code are not
 clickable. Absolute paths and local `file://` URIs resolve inside the container.
 Relative paths resolve against the active session's directory, not the host
-shell's directory. Hold Ctrl until after releasing the mouse button. Each
+shell's directory. Hold the modifier until after releasing the mouse button. Each
 successful click reads a fresh file; there is no panel or confirmation step.
 If the native TUI reports a drag on a verified link instead of a complete
 click, oc-box refuses the open and asks you to clear the selection and retry.
@@ -4048,10 +4052,12 @@ click, oc-box refuses the open and asks you to clear the selection and retry.
 
 Other formats, special files, filesystem links, unsafe paths, changing files
 and unexpected mounts are refused. Custom Podman arguments disable the
-experiment. Use direct Konsole or Yakuake with mouse reporting enabled.
+experiment. Use direct Konsole, Yakuake, or Windows Terminal on WSL 2 with mouse
+reporting enabled.
 Kitty is not supported by this experiment: its optional terminal remote control
 can inject raw input. The host must have trusted `/usr/bin/xdg-open` and
-`/usr/bin/xdg-mime` and a private `XDG_RUNTIME_DIR`. Incomplete mount inspection
+`/usr/bin/xdg-mime`, a desktop session (WSLg on Windows), and a private
+`XDG_RUNTIME_DIR`. Incomplete mount inspection
 disables host opening. The check covers the current local Podman store and
 registered projects; it is not a census of other engines or atomic with
 container starts. If a stopped container references a missing mount source,
@@ -4060,7 +4066,7 @@ active sources, dangling links, and inaccessible sources still block host
 opening. Do not mount workspace data onto the host runtime or staging
 directory; this check does not prove isolation for arbitrary host bind layouts.
 
-The host relay grants at most one bounded transfer per observed Ctrl-click.
+The host relay grants at most one bounded transfer per matched modified click.
 OpenCode chooses the link target; opt in only for a workspace whose programs
 you trust to honor that click. A rendered link or container output alone does
 not mint a grant. No new listener or share is created, no file is written
@@ -4082,7 +4088,8 @@ plugin warns during initialization if it cannot set up its renderer hook.
 Opening stays off unless the hook confirms startup. If no confirmation or TUI
 warning arrives, oc-box reports the missing hook after restoring the terminal,
 without interrupting the native client.
-Terminals that do not pass Ctrl-click to OpenCode still cannot use the feature.
+Terminals that do not pass the required press and release to OpenCode cannot
+use the feature.
 Leave terminal hyperlink handlers at their normal settings; this feature does
 not use them. It is not available in web, V1, plain host OpenCode, or the
 maintenance/session terminals.
@@ -4142,8 +4149,7 @@ entry). Drop a supported Windows drive file from Explorer while native OpenCode
 has bracketed paste enabled. The relay accepts paths translated to the default
 WSL automount location, such as `/mnt/c/Users/Example/Pictures/example.png`.
 Raw Windows paths, Linux paths outside `/mnt/<drive>/`, custom mount roots and
-unframed input pass through as terminal input. This profile covers Host drop;
-the Clipboard and Host file open terminal requirements are separate.
+unframed input pass through as terminal input.
 
 **A qualifying pathname paste anywhere in an importing-enabled TUI authorizes capture,
 without a per-file confirmation prompt.** The bridge cannot prove a real desktop
@@ -4203,7 +4209,7 @@ TUI, use `oc-box preferences --host-drop off`.
 ### --host-clipboard
 
 Experimental, **off by default, with a saved per-workspace host preference**.
-On a supported direct Konsole or Kitty terminal, enable with `start` (the
+On a direct Konsole or Kitty terminal or Windows Terminal with WSLg, enable with `start` (the
 default command) or `reset`, then press **Ctrl+Y** to import a PNG clipboard image
 or copied local PNG/JPEG/GIF/WebP/PDF files. Ordinary Ctrl+V, terminal text paste,
 clipboard contents and host OpenCode settings are unchanged. The native TUI still
@@ -4229,10 +4235,9 @@ keybindings or intercepting normal Ctrl+V. **Ctrl+Y is reserved throughout an
 opted-in client, including shell panes, so its usual shell-yank action is not
 available there.** Clients without effective clipboard importing retain their
 native Ctrl+Y.
-It shares the direct-TTY and native-version requirements of `--host-drop`.
-The supported profiles for Ctrl+Y are Konsole and Kitty. SSH, multiplexers,
-unknown/ambiguous profiles and unsupported clients refuse explicit enable.
-If a saved enable cannot apply
+It shares the terminal and native-version requirements of `--host-drop`.
+SSH, multiplexers, unknown/ambiguous profiles and unsupported clients refuse
+explicit enable. If a saved enable cannot apply
 because of a terminal, native version or desktop helper, startup explains why
 clipboard importing is off without clearing the preference. Explicit enable
 still requires strict preflight; it does not read the clipboard.
@@ -4252,7 +4257,12 @@ If Wayland is selected, a missing helper does not fall back to another clipboard
 Preflight only locates the helper; it reads no clipboard data. On the shortcut,
 one bounded content-type query selects `text/uri-list`,
 `x-special/gnome-copied-files`, or `image/png`, in that order. There is one payload
-read under the same helper deadline and desktop-only environment. File lists
+read under the same helper deadline and desktop-only environment. On Windows
+Terminal/WSL 2, `image/bmp` from WSLg is accepted after those types and converted
+to PNG in memory. Only bounded 24- or 32-bit RGB bitmaps with standard channel
+layout are accepted; the PNG contains opaque pixels and no BMP metadata.
+Windows Explorer file copies are importable only if the desktop bridge exposes
+supported local file URIs. Use Host drop for other Explorer file copies. File lists
 take precedence over an optional PNG thumbnail; refused/invalid file lists do
 not fall back to another format. Type lists and file-list payloads are limited
 to 16 KiB, with at most 128 offered targets.

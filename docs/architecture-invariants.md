@@ -477,8 +477,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   never add model/MCP/prompt-text triggers. Keep opaque terminal replies,
   UTF-8/C1 boundaries, and fail-closed framing. Konsole and Windows Terminal
   on the standard WSL 2 kernel are pathname-paste-only. The Windows Terminal
-  profile admits only translated drive paths under `/mnt/<drive>/` and does
-  not enable Ctrl+Y clipboard importing or Ctrl-click host opening. Only the known
+  pathname profile admits only translated drive paths under `/mnt/<drive>/`.
+  Only the known
   Kitty profile reserves its audited C0 OSC 72 wire traffic; do not claim a
   generic C1-output sandbox. Unknown/ambiguous host compatibility markers
   refuse, but markers are not authentication. Preserve valid graphics/keyboard
@@ -504,6 +504,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   work without a TTY. Store only booleans, never helper paths or clipboard data;
   host-only preferences are not restore authority. Discovery never reads; only
   the dedicated top-level host shortcut may call the bounded desktop helper.
+  In a direct Windows Terminal WSL 2 client, allow WSLg's bounded RGB bitmaps
+  only after the normal typed-file and PNG choices. Convert to opaque PNG in
+  memory without a Windows executable, extra reads, or forwarding BMP metadata.
   Typed local URI lists reuse the existing pinned host-drop source guards; type
   discovery is not proof of file-manager provenance. Clipboard file sources
   follow ordinary symlinks by default; `--host-clipboard-symlinks` /
@@ -538,9 +541,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   owner-bound installation record out of archives. A saved host-only workspace
   choice takes precedence over that default, but not the current launch flag.
   Saving or restoring data never changes a live client. Require a fresh matched
-  Ctrl-click from host terminal input and native assistant link hit-testing at
-  press and release. A hook startup acknowledgement is compatibility evidence
-  only. A drag-state refusal may warn on a verified release, never substitute it
+  Ctrl-click from host terminal input (Alt-click in direct Windows
+  Terminal on WSL 2) and native assistant link hit-testing at press and release.
+  A hook startup acknowledgement is compatibility evidence only. Windows Terminal
+  Alt-click can carry OpenTUI's selection flag even without movement; require the
+  exact native press and release and the independent stationary host gesture.
+  A drag-state refusal may warn on a verified release, never substitute it
   for a matching native press. Child output must not independently grant file
   opens. Validate mount/descriptor boundaries, bound each read and transfer, and
   open only verified private PNG/text/Markdown/static HTML copies. Avoid

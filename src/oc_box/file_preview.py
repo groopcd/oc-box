@@ -1,4 +1,4 @@
-"""Mount attestation for Ctrl-click opening in a native workspace TUI."""
+"""Mount attestation and click selection for native workspace file opening."""
 
 import json
 import os
@@ -19,8 +19,9 @@ else:
 
 RELEASE = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 ROOTS = "OC_BOX_FILE_PREVIEW_ROOTS"
+ALT_CLICK = "OC_BOX_FILE_PREVIEW_ALT_CLICK"
 NOTICE = (
-    "oc-box: Experimental Ctrl-click host opening requires an ordinary "
+    "oc-box: Experimental host file opening requires an ordinary "
     "native OpenCode 2 workspace with verified mounts; host opening is off."
 )
 
@@ -30,12 +31,12 @@ def supports(release):
     return isinstance(release, str) and RELEASE.fullmatch(release) is not None
 
 
-def client_incompatibility(release=None):
-    """Cheap terminal/version admission before any private store inspection."""
+def client_gesture(release=None):
+    """Select a click modifier or return a fixed terminal/version refusal."""
     if release is not None and not supports(release):
-        return "native-version-unsupported"
+        return None, "native-version-unsupported"
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return "not-interactive"
+        return None, "not-interactive"
     if __package__:
         from . import host_drop
     else:
@@ -43,9 +44,15 @@ def client_incompatibility(release=None):
     try:
         profile = host_drop.preflight(release)
     except host_drop.DropError:
-        return "terminal-profile-unverified"
+        return None, "terminal-profile-unverified"
+    if profile == "konsole":
+        return "ctrl", None
+    if profile == host_drop.WINDOWS_TERMINAL_WSL:
+        # Windows Terminal handles Ctrl-click on OSC 8 links itself and does
+        # not deliver an SGR mouse-down to the application.
+        return "alt", None
     # Kitty's optional remote control can inject terminal input.
-    return None if profile == "konsole" else "terminal-profile-unsupported"
+    return None, "terminal-profile-unsupported"
 
 
 def report_unavailable(reason):

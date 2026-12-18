@@ -544,7 +544,9 @@ def run_tui(command, *, file_drops=None):
         else:
             import file_preview_host
         preview_options = {
-            "preview_relay": file_preview_host.Relay(),
+            "preview_relay": file_preview_host.Relay(
+                alt_click=getattr(command, "preview_alt_click", False)
+            ),
             "preview_open": preview_open,
         }
     return relay(
@@ -556,13 +558,13 @@ def run_tui(command, *, file_drops=None):
     )
 
 
-def validate_host_drop(version=None, *, clipboard=False):
+def validate_host_drop(version=None):
     if __package__:
         from . import host_drop
     else:
         import host_drop
     try:
-        return host_drop.preflight(version, clipboard=clipboard)
+        return host_drop.preflight(version)
     except host_drop.DropError as error:
         raise HostImportUnavailable(str(error)) from None
 
@@ -1024,11 +1026,11 @@ def validate_host_file_open(args, version=None, data=None):
         from . import file_preview
     else:
         import file_preview
-    reason = file_preview.client_incompatibility(version)
+    _, reason = file_preview.client_gesture(version)
     if reason is not None:
         raise BoxError(
             "--host-file-open requires an interactive stable native OpenCode 2.x "
-            f"TUI in direct Konsole or Yakuake ({reason})."
+            f"TUI in direct Konsole, Yakuake, or Windows Terminal on WSL 2 ({reason})."
         )
     if getattr(args, "podman_arg", None) or (
         data
@@ -1049,14 +1051,17 @@ def configure_host_clipboard(args, version=None):
                 "Clipboard symlink options require --host-clipboard or a saved enabled preference."
             )
         return None
-    validate_host_drop(version, clipboard=True)
+    profile = validate_host_drop(version)
     if not hasattr(args, "_host_clipboard_reader"):
         if __package__:
-            from . import host_clipboard
+            from . import host_clipboard, host_drop
         else:
             import host_clipboard
+            import host_drop
         try:
-            args._host_clipboard_reader = host_clipboard.preflight()
+            args._host_clipboard_reader = host_clipboard.preflight(
+                allow_bitmap=profile == host_drop.WINDOWS_TERMINAL_WSL
+            )
         except host_clipboard.ClipboardError as error:
             raise HostImportUnavailable(str(error)) from None
     return args._host_clipboard_reader
@@ -1114,7 +1119,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
             if wanted and version is None:
                 # Automatic unsupported clients must not add version/helper
                 # probes ahead of ordinary credential validation.
-                validate_host_drop(clipboard=True)
+                validate_host_drop()
                 version = resolve_workspace_version(data, args)
                 args._opencode_release = version
             configure_host_clipboard(args, version)
@@ -1155,10 +1160,7 @@ def run_native_tui(
         return run_tui(command)
     required = host_drop_required or host_clipboard_reader is not None
     try:
-        profile = validate_host_drop(
-            str(data.get("opencode_version", "")),
-            clipboard=host_clipboard_reader is not None,
-        )
+        profile = validate_host_drop(str(data.get("opencode_version", "")))
     except BoxError as error:
         if required:
             raise
@@ -8223,14 +8225,14 @@ def parser():
         action="store_const",
         const=True,
         default=None,
-        help="enable Ctrl-click opening of private host-side file copies for this native TUI client",
+        help="enable opening private host-side file copies (Ctrl-click, or Alt-click in Windows Terminal on WSL 2)",
     )
     file_open_choice.add_argument(
         "--no-host-file-open",
         dest="host_file_open",
         action="store_const",
         const=False,
-        help="disable Ctrl-click host opening for this native TUI client",
+        help="disable host file opening for this native TUI client",
     )
     host_drop_choice = result.add_mutually_exclusive_group()
     host_drop_choice.add_argument(

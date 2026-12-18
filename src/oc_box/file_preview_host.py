@@ -1,4 +1,4 @@
-"""Bounded artifact transfer, armed by a fresh Ctrl-click on the host input."""
+"""Bounded artifact transfer, armed by a matching host mouse press and release."""
 
 import base64
 import binascii
@@ -120,8 +120,9 @@ class RelayError(PreviewError):
 class Relay:
     """Issue a single-use grant from host input; never infer it from PTY output."""
 
-    def __init__(self, *, clock=None):
+    def __init__(self, *, clock=None, alt_click=False):
         self._clock = time.monotonic if clock is None else clock
+        self._click_code = b"8" if alt_click else b"16"
         self._startup_deadline = self._clock() + STARTUP_TIMEOUT
         self._startup = None
         self._tail = b""
@@ -165,7 +166,7 @@ class Relay:
             self._grant = None
 
     def mouse(self, packet):
-        """Forward mouse bytes; attach a nonce to a matched host Ctrl-click."""
+        """Forward mouse bytes; attach a nonce to a matched modified click."""
         if self._failed or self._startup != b"ready":
             return packet
         event = _MOUSE.fullmatch(packet)
@@ -174,11 +175,11 @@ class Relay:
             return packet
         code, x, y, edge = event.groups()
         now = self._clock()
-        if code == b"16" and edge == b"M":
+        if code == self._click_code and edge == b"M":
             self._press = (x, y, now + _CLICK_TIMEOUT)
             return packet
         if (
-            code != b"16"
+            code != self._click_code
             or edge != b"m"
             or previous is None
             or (x, y) != previous[:2]
