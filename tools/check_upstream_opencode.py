@@ -351,7 +351,7 @@ def read_result(out, version, control, sources):
             names = regression + uncertain
             if len(set(names)) != len(names) or type(outcome["audit"]) is not bool:
                 raise ValueError("Invalid check results.")
-        return results
+        return {channel: results[channel] for channel in CHANNELS}
     except (OSError, KeyError, TypeError, ValueError):
         return {
             channel: {"regression": [], "uncertain": list(CHECKS), "audit": None}
@@ -394,6 +394,20 @@ def next_action(results):
     return "The affected checks passed on `devel`. Review the existing fix for stable."
 
 
+def verdict_messages(version, results, sources):
+    messages = []
+    for channel, outcome in results.items():
+        label = f"published stable {sources['tag']}" if channel == "stable" else "devel"
+        for field, status in (
+            ("regression", "regression"),
+            ("uncertain", "inconclusive"),
+        ):
+            if outcome[field]:
+                checks = ", ".join(outcome[field])
+                messages.append(f"OpenCode {version} on {label}: {checks} ({status}).")
+    return messages
+
+
 def report(out, *, record):
     matrix = json.loads(os.environ["MATRIX"])["include"]
     sources = json.loads(os.environ["SOURCES"])
@@ -405,7 +419,7 @@ def report(out, *, record):
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     run_id = f"{run}/{attempt}"
     link = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}/attempts/{attempt}"
-    failed = False
+    messages = []
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         for entry in matrix:
             version, control = entry["version"], entry["control"]
@@ -415,7 +429,7 @@ def report(out, *, record):
             print(f"### {heading}\n\n{detail}\n", file=summary)
             complete = not any(result["uncertain"] for result in results.values())
             regression = any(result["regression"] for result in results.values())
-            failed |= not complete or regression
+            messages.extend(verdict_messages(version, results, sources))
             previous = history.get(version)
             if not repo or (previous and (previous[2] or previous[3] == run_id)):
                 continue
@@ -447,7 +461,10 @@ def report(out, *, record):
                 f"issues/{tracker}/comments",
                 body=f"{RESULT}{receipt} -->\n\n{heading}\n\n{detail}\n\n[Workflow run]({link})",
             )
-    return int(failed)
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+        print(f"verdict={'failed' if messages else 'passed'}", file=output)
+        print(f"details={' '.join(messages)}", file=output)
+    return 0
 
 
 def main(argv=None):

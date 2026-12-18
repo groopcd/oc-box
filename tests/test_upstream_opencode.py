@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import tempfile
@@ -64,6 +65,7 @@ class UpstreamReportingTests(unittest.TestCase):
         self.artifact = self.root / "upstream-2.6.4" / "result.json"
         self.artifact.parent.mkdir()
         self.summary = self.root / "summary"
+        self.output = self.root / "output"
         self.sources = {"tag": "v2.0.94", "stable": "a" * 40, "devel": "b" * 40}
         environment = patch.dict(
             os.environ,
@@ -76,10 +78,14 @@ class UpstreamReportingTests(unittest.TestCase):
                 "GITHUB_RUN_ATTEMPT": "1",
                 "GITHUB_REPOSITORY": "example/oc-box",
                 "GITHUB_STEP_SUMMARY": str(self.summary),
+                "GITHUB_OUTPUT": str(self.output),
             },
         )
         environment.start()
         self.addCleanup(environment.stop)
+
+    def verdict(self):
+        return dict(line.split("=", 1) for line in self.output.read_text().splitlines())
 
     def write_results(self, *, stable=(), devel=(), sources=None):
         self.artifact.write_text(
@@ -112,6 +118,7 @@ class UpstreamReportingTests(unittest.TestCase):
         self.assertIn(
             "Automatic tab resume: release audit pending.", self.summary.read_text()
         )
+        self.assertEqual(self.verdict(), {"verdict": "passed", "details": ""})
 
     def test_missing_or_unrecognized_results_do_not_open_regression_issues(self):
         for invalid in (None, "unapproved output", "stale source"):
@@ -128,7 +135,7 @@ class UpstreamReportingTests(unittest.TestCase):
                 repo = cls.return_value
                 repo.issues.return_value = {upstream.TRACKER: 5}
                 repo.history.return_value = {}
-                self.assertEqual(upstream.report(self.root, record=True), 1)
+                self.assertEqual(upstream.report(self.root, record=True), 0)
                 self.assertEqual(
                     [call.args for call in repo.post.call_args_list],
                     [("issues/5/comments",)],
@@ -136,6 +143,12 @@ class UpstreamReportingTests(unittest.TestCase):
                 note = repo.post.call_args.kwargs["body"]
                 self.assertIn("inconclusive", note)
                 self.assertNotIn("unapproved output", note)
+                self.assertEqual(self.verdict()["verdict"], "failed")
+                self.assertIn(
+                    "OpenCode 2.6.4 on published stable v2.0.94:",
+                    self.verdict()["details"],
+                )
+                self.assertIn("(inconclusive)", self.verdict()["details"])
 
     def test_confirmed_regression_gets_one_issue_and_a_result_comment(self):
         self.write_results(stable=("studio",), devel=("studio",))
@@ -144,7 +157,15 @@ class UpstreamReportingTests(unittest.TestCase):
             repo = cls.return_value
             repo.issues.return_value = {upstream.TRACKER: 5}
             repo.history.return_value = {}
-            self.assertEqual(upstream.report(self.root, record=True), 1)
+            self.assertEqual(upstream.report(self.root, record=True), 0)
+            self.assertEqual(
+                self.verdict(),
+                {
+                    "verdict": "failed",
+                    "details": "OpenCode 2.6.4 on published stable v2.0.94: studio (regression). "
+                    "OpenCode 2.6.4 on devel: studio (regression).",
+                },
+            )
             issue, receipt = repo.post.call_args_list
             self.assertTrue(issue.kwargs["body"].startswith(marker))
             self.assertIn("targeting `devel`", issue.kwargs["body"])
@@ -152,8 +173,26 @@ class UpstreamReportingTests(unittest.TestCase):
 
             repo.post.reset_mock()
             repo.issues.return_value[marker] = 6
-            self.assertEqual(upstream.report(self.root, record=True), 1)
+            self.assertEqual(upstream.report(self.root, record=True), 0)
             self.assertEqual(
                 [call.args for call in repo.post.call_args_list],
                 [("issues/5/comments",)],
             )
+
+    def test_api_error_fails_reporting_without_emitting_a_verdict(self):
+        self.write_results()
+        with (
+            patch.object(upstream, "Repository") as cls,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            repo = cls.return_value
+            repo.issues.return_value = {}
+            repo.history.return_value = {}
+            repo.post.side_effect = OSError("private service diagnostic")
+            self.assertEqual(
+                upstream.main(["report", "--record", "--out", str(self.root)]), 1
+            )
+            self.assertEqual(
+                stderr.getvalue(), "OpenCode compatibility report could not complete.\n"
+            )
+        self.assertFalse(self.output.exists())

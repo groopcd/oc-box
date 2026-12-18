@@ -90,6 +90,7 @@ jobs:
           retention-days: 7
 
   report:
+    name: Report compatibility results
     needs: [discover, compatibility]
     if: ${{ !cancelled() && needs.discover.outputs.has_versions == 'true' }}
     runs-on: ubuntu-latest
@@ -97,6 +98,9 @@ jobs:
     permissions:
       contents: read
       issues: write
+    outputs:
+      verdict: ${{ steps.result.outputs.verdict }}
+      details: ${{ steps.result.outputs.details }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -106,6 +110,7 @@ jobs:
           path: ${{ runner.temp }}/upstream-results
           pattern: upstream-*
       - name: Summarize and record confirmed results
+        id: result
         env:
           MATRIX: ${{ needs.discover.outputs.matrix }}
           SOURCES: ${{ needs.discover.outputs.sources }}
@@ -114,3 +119,27 @@ jobs:
           args=()
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--record); fi
           python3 -B tools/check_upstream_opencode.py report --out "$RUNNER_TEMP/upstream-results" "${args[@]}"
+
+  verdict:
+    name: Compatibility verdict
+    needs: report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Signal the compatibility result
+        env:
+          VERDICT: ${{ needs.report.outputs.verdict }}
+          DETAILS: ${{ needs.report.outputs.details }}
+        run: |
+          case "$VERDICT" in
+            passed) echo 'All reported compatibility checks passed.' ;;
+            failed)
+              printf '::error title=OpenCode compatibility check failed::%s\n' "$DETAILS"
+              exit 1
+              ;;
+            *)
+              echo '::error title=Missing compatibility verdict::The report did not provide a valid outcome.'
+              exit 1
+              ;;
+          esac
