@@ -48,6 +48,9 @@ jobs:
       - name: Drag a synthetic Explorer file into Windows Terminal and check WSLg
         if: ${{ inputs.profile == 'desktop-drop' }}
         timeout-minutes: 6
+        env:
+          WSL_PROBE_PYTHON_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
+          WSL_PROBE_PYTHON_SHA256: f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740
         shell: pwsh
         run: ./tools/wsl2_desktop_probe.ps1 -CheckExplorerDrop
 

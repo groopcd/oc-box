@@ -14,6 +14,7 @@ $report = [ordered]@{
     wslg_package = $false
     wsl_version_query = 'not-run'
     wslg_wayland_socket = $null
+    wslg_x11_socket = $null
     wslg_x11_display = $null
     wslg_viewer_state = 'not-run'
     wslg_window = $false
@@ -102,8 +103,9 @@ function Wait-ProbeWindow([string]$Title) {
 }
 
 function ConvertTo-ProbeLinuxPath([string]$Path) {
-    if ($Path -notmatch '^([a-zA-Z]):\\') { throw 'unsupported-probe-drive' }
-    return '/mnt/' + $Matches[1].ToLowerInvariant() + $Path.Substring(2).Replace('\', '/')
+    $drive = [regex]::Match($Path, '^([a-zA-Z]):\\')
+    if (-not $drive.Success) { throw 'unsupported-probe-drive' }
+    return '/mnt/' + $drive.Groups[1].Value.ToLowerInvariant() + $Path.Substring(2).Replace('\', '/')
 }
 
 function Wait-ProbeMarker([string]$Path, [int]$Seconds) {
@@ -209,23 +211,37 @@ public static class OcBoxDesktopProbe {
     Write-Output 'Checkpoint: import a fresh WSL2 probe distro.'
     $importAttempted = $true
     Invoke-ProbeCommand $wslExe @('--import', $distro, (Join-Path $work 'distro'), $archive, '--version', '2') 45
-    $failure = 'wslg-viewer-provisioning-failed'
-    Write-Output 'Checkpoint: provision the synthetic Linux viewer.'
+    $failure = 'wsl-probe-user-unavailable'
     $root = @('-d', $distro, '-u', 'root', '--')
-    $apt = $root + @('apt-get', '-qq', '-o', 'Acquire::Retries=0', '-o', 'Acquire::http::Timeout=8', '-o', 'Acquire::https::Timeout=8')
-    Invoke-ProbeCommand $wslExe ($apt + @('update')) 45
-    $packages = @('x11-utils')
-    if ($CheckExplorerDrop) { $packages += 'python3' }
-    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends') + $packages) 55
-    Invoke-ProbeCommand $wslExe ($root + @('useradd', '-m', 'tester')) 10
+    Invoke-ProbeCommand $wslExe ($root + @('useradd', '-m', 'tester')) 15
 
     $tester = @('-d', $distro, '-u', 'tester', '--')
+    Write-Output 'Checkpoint: inventory WSLg sockets before installing any GUI application.'
+    foreach ($socket in @(
+        @{ field = 'wslg_wayland_socket'; path = '/mnt/wslg/runtime-dir/wayland-0' },
+        @{ field = 'wslg_x11_socket'; path = '/tmp/.X11-unix/X0' }
+    )) {
+        $report[$socket.field] = $false
+        try {
+            Invoke-ProbeCommand $wslExe ($tester + @('test', '-S', $socket.path)) 8
+            $report[$socket.field] = $true
+        } catch { }
+    }
     if ($CheckExplorerDrop -and $terminal) {
-        Write-Output 'Checkpoint: open Windows Terminal with an isolated WSL drop profile.'
-        $terminalTitle = "OcBoxTerminalProbe-$suffix"
-        $report.explorer_drop = 'fixture-start-failed'
+        Write-Output 'Checkpoint: stage a checksum-pinned probe Python without guest package installation.'
+        $report.explorer_drop = 'probe-python-unavailable'
         $file = Join-Path $work 'drop-result'
         try {
+            $pythonArchive = Join-Path $work 'probe-python.tar.gz'
+            Invoke-ProbeCommand $curl @('--fail', '--location', '--max-time', '45', '--output', $pythonArchive, $env:WSL_PROBE_PYTHON_URL) 50
+            if ((Get-FileHash -LiteralPath $pythonArchive -Algorithm SHA256).Hash -ine $env:WSL_PROBE_PYTHON_SHA256) {
+                throw 'probe-python-integrity-failed'
+            }
+            $linuxArchive = ConvertTo-ProbeLinuxPath $pythonArchive
+            Invoke-ProbeCommand $wslExe ($root + @('tar', '-xzf', $linuxArchive, '-C', '/opt')) 35
+            $report.explorer_drop = 'fixture-start-failed'
+            Write-Output 'Checkpoint: open Windows Terminal with an isolated WSL drop profile.'
+            $terminalTitle = "OcBoxTerminalProbe-$suffix"
             $explorerDir = Join-Path $work 'Explorer'
             New-Item -ItemType Directory -Path $explorerDir | Out-Null
             $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
@@ -237,7 +253,7 @@ public static class OcBoxDesktopProbe {
             $fragmentSettings = @{ profiles = @(@{
                 guid = [Guid]::NewGuid().ToString('B')
                 name = $terminalTitle
-                commandline = '"{0}" -d {1} -u tester -- python3 "{2}" "{3}"' -f $wslExe, $distro, $witness, $linuxWork
+                commandline = '"{0}" -d {1} -u tester -- /opt/python/bin/python3 -I -B "{2}" "{3}"' -f $wslExe, $distro, $witness, $linuxWork
                 pathTranslationStyle = 'wsl'
                 closeOnExit = 'always'
             }) } | ConvertTo-Json -Depth 4
@@ -269,12 +285,14 @@ public static class OcBoxDesktopProbe {
 
     $failure = 'wslg-package-unavailable'
     if (-not $report.wslg_package) { throw $failure }
+    $failure = 'wslg-x11-socket-unavailable'
+    if (-not $report.wslg_x11_socket) { throw $failure }
+    $failure = 'wslg-viewer-provisioning-failed'
+    Write-Output 'Checkpoint: provision the synthetic Linux viewer.'
+    $apt = $root + @('apt-get', '-qq', '-o', 'Acquire::Retries=0', '-o', 'Acquire::http::Timeout=8', '-o', 'Acquire::https::Timeout=8')
+    Invoke-ProbeCommand $wslExe ($apt + @('update')) 45
+    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends', 'x11-utils')) 45
     Write-Output 'Checkpoint: verify the WSLg display connection.'
-    $report.wslg_wayland_socket = $false
-    try {
-        Invoke-ProbeCommand $wslExe ($tester + @('test', '-S', '/mnt/wslg/runtime-dir/wayland-0')) 8
-        $report.wslg_wayland_socket = $true
-    } catch { }
     $report.wslg_x11_display = $false
     $failure = 'wslg-x11-display-unavailable'
     Invoke-ProbeCommand $wslExe ($tester + @('xdpyinfo')) 8
