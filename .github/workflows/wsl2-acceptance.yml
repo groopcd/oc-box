@@ -51,6 +51,8 @@ jobs:
         env:
           WSL_PROBE_PYTHON_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
           WSL_PROBE_PYTHON_SHA256: f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740
+          WSL_PROBE_TERMINAL_URL: https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.WindowsTerminal_1.25.3131.0_x64.zip
+          WSL_PROBE_TERMINAL_SHA256: 273d6f1502eca1b5bd95c43f5d4d7ec72cc503df340102f8659717e5bead3437
         shell: pwsh
         run: ./tools/wsl2_desktop_probe.ps1 -CheckExplorerDrop
 

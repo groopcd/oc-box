@@ -71,6 +71,13 @@ def probe(work):
 
 if __name__ == "__main__":
     work = Path(sys.argv[1])
+    if sys.argv[2:] == ["--preflight"]:
+        relay = ProbeRelay(work / "Explorer" / "oc-box-drop-probe.png")
+        if not relay.expected_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SystemExit(1)
+        (work / "drop-preflight").touch(exist_ok=False)
+        raise SystemExit(0)
+    (work / "drop-entered").touch(exist_ok=False)
     try:
         result = probe(work)
     except host_drop.DropError:

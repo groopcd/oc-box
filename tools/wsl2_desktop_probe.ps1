@@ -16,10 +16,12 @@ $report = [ordered]@{
     wslg_wayland_socket = $null
     wslg_x11_socket = $null
     wslg_x11_display = $null
+    wslg_x11_viewable = $null
     wslg_viewer_state = 'not-run'
     wslg_window = $false
     cleanup_verified = $null
     explorer_drop = 'not-run'
+    drop_witness_entered = $false
     clipboard_delivery = 'not-run'
     ocbox_viewer_launch = 'not-run'
     process_status = 'not-run'
@@ -123,7 +125,6 @@ $work = Join-Path $env:RUNNER_TEMP $distro
 $wslExe = Join-Path $env:WINDIR 'System32\wsl.exe'
 $terminalProcess = $null
 $terminalWindow = [IntPtr]::Zero
-$fragment = $null
 $viewer = $null
 $importAttempted = $false
 $failure = 'desktop-api-unavailable'
@@ -227,7 +228,7 @@ public static class OcBoxDesktopProbe {
             $report[$socket.field] = $true
         } catch { }
     }
-    if ($CheckExplorerDrop -and $terminal) {
+    if ($CheckExplorerDrop) {
         Write-Output 'Checkpoint: stage a checksum-pinned probe Python without guest package installation.'
         $report.explorer_drop = 'probe-python-unavailable'
         $file = Join-Path $work 'drop-result'
@@ -239,27 +240,42 @@ public static class OcBoxDesktopProbe {
             }
             $linuxArchive = ConvertTo-ProbeLinuxPath $pythonArchive
             Invoke-ProbeCommand $wslExe ($root + @('tar', '-xzf', $linuxArchive, '-C', '/opt')) 35
-            $report.explorer_drop = 'fixture-start-failed'
-            Write-Output 'Checkpoint: open Windows Terminal with an isolated WSL drop profile.'
+            $report.explorer_drop = 'fixture-preflight-unavailable'
             $terminalTitle = "OcBoxTerminalProbe-$suffix"
             $explorerDir = Join-Path $work 'Explorer'
             New-Item -ItemType Directory -Path $explorerDir | Out-Null
             $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
             [IO.File]::WriteAllBytes((Join-Path $explorerDir 'oc-box-drop-probe.png'), $png)
-            $fragment = Join-Path $env:LOCALAPPDATA "Microsoft\Windows Terminal\Fragments\$distro"
-            New-Item -ItemType Directory -Path $fragment -Force | Out-Null
             $witness = ConvertTo-ProbeLinuxPath (Join-Path $env:GITHUB_WORKSPACE 'tools\wsl2_explorer_drop_witness.py')
             $linuxWork = ConvertTo-ProbeLinuxPath $work
-            $fragmentSettings = @{ profiles = @(@{
+            Invoke-ProbeCommand $wslExe ($tester + @('/opt/python/bin/python3', '-I', '-B', $witness, $linuxWork, '--preflight')) 12
+
+            $report.explorer_drop = 'portable-terminal-unavailable'
+            Write-Output 'Checkpoint: open a checksum-pinned portable Windows Terminal profile.'
+            $zip = Join-Path $work 'terminal.zip'
+            Invoke-ProbeCommand $curl @('--fail', '--location', '--max-time', '45', '--output', $zip, $env:WSL_PROBE_TERMINAL_URL) 50
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $env:WSL_PROBE_TERMINAL_SHA256) {
+                throw 'probe-terminal-integrity-failed'
+            }
+            $terminalDir = Join-Path $work 'portable-terminal'
+            Expand-Archive -LiteralPath $zip -DestinationPath $terminalDir
+            $executables = @(Get-ChildItem -LiteralPath $terminalDir -File -Recurse -Filter WindowsTerminal.exe)
+            if ($executables.Count -ne 1) { throw 'portable-terminal-executable-unverified' }
+            $portable = $executables[0]
+            New-Item -ItemType File -Path (Join-Path $portable.DirectoryName '.portable') | Out-Null
+            $settingsDir = Join-Path $portable.DirectoryName 'settings'
+            New-Item -ItemType Directory -Path $settingsDir | Out-Null
+            $profile = @{
                 guid = [Guid]::NewGuid().ToString('B')
                 name = $terminalTitle
-                commandline = '"{0}" -d {1} -u tester -- /opt/python/bin/python3 -I -B "{2}" "{3}"' -f $wslExe, $distro, $witness, $linuxWork
+                commandline = '"{0}" -d {1} -u tester --exec /opt/python/bin/python3 -I -B "{2}" "{3}"' -f $wslExe, $distro, $witness, $linuxWork
                 pathTranslationStyle = 'wsl'
-                closeOnExit = 'always'
-            }) } | ConvertTo-Json -Depth 4
-            Set-Content -LiteralPath (Join-Path $fragment 'probe.json') -Value $fragmentSettings -Encoding utf8
-            $terminalProcess = Start-ProbeProcess $terminal.Source @(
-                '-w', 'new', 'new-tab', '--profile', $terminalTitle, '--title', $terminalTitle, '--suppressApplicationTitle'
+                closeOnExit = 'never'
+            }
+            @{ defaultProfile = $profile.guid; profiles = @{ list = @($profile) } } | ConvertTo-Json -Depth 5 |
+                Set-Content -LiteralPath (Join-Path $settingsDir 'settings.json') -Encoding utf8
+            $terminalProcess = Start-ProbeProcess $portable.FullName @(
+                '-w', 'new', 'new-tab', '--title', $terminalTitle, '--suppressApplicationTitle'
             )
             $terminalWindow = Wait-ProbeWindow $terminalTitle
             $report.terminal_window = $terminalWindow -ne [IntPtr]::Zero
@@ -273,6 +289,7 @@ public static class OcBoxDesktopProbe {
             $report.explorer_drop = 'drop-result-unavailable'
             [void](Wait-ProbeMarker $file 12)
         } catch { }
+        $report.drop_witness_entered = Test-Path -LiteralPath (Join-Path $work 'drop-entered')
         if (Test-Path -LiteralPath $file) {
             $observed = (Get-Content -LiteralPath $file -TotalCount 1).Trim()
             if ($observed -in @('capture-observed', 'fixture-source-refused', 'unexpected-paste-path', 'unexpected-capture',
@@ -307,6 +324,11 @@ public static class OcBoxDesktopProbe {
     )
     $report.wslg_window = (Wait-ProbeWindow $viewerTitle) -ne [IntPtr]::Zero
     $report.wslg_viewer_state = if ($viewer.HasExited) { 'exited' } else { 'running' }
+    $report.wslg_x11_viewable = $false
+    try {
+        Invoke-ProbeCommand $wslExe ($tester + @('sh', '-c', 'xwininfo -name "$1" | grep -q "Map State: IsViewable"', 'probe', $viewerTitle)) 4
+        $report.wslg_x11_viewable = $true
+    } catch { }
     if (-not $report.wslg_window) { throw $failure }
     $report.result = if ($report.terminal_window) { 'desktop-capabilities-observed' } else { 'windows-terminal-window-unavailable' }
 } catch {
@@ -343,13 +365,7 @@ public static class OcBoxDesktopProbe {
         $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and
             $probeProcessStatus -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
     } catch { $report.cleanup_verified = $false }
-    finally {
-        if ($null -ne $viewer) { $viewer.Dispose() }
-        if ($fragment -and (Test-Path -LiteralPath $fragment)) {
-            try { Remove-Item -LiteralPath $fragment -Recurse -Force }
-            catch { $report.cleanup_verified = $false }
-        }
-    }
+    finally { if ($null -ne $viewer) { $viewer.Dispose() } }
 
     $report.process_status = $probeProcessStatus
     $summary = $report | ConvertTo-Json
