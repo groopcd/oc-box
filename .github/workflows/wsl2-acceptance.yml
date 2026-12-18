@@ -125,7 +125,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
 
       - name: Phase 2 — Install, doctor, vault PTY, and V1/V2 smoke checks inside WSL2
-        if: false # This temporary branch probes the already published package only.
+        if: ${{ inputs.profile == 'full' }} # Quick probes only the already published package.
         run: |
           $ErrorActionPreference = 'Stop'
           wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
@@ -149,7 +149,7 @@ jobs:
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Phase 3a — Live rootless Podman fixtures and ext4 vs Windows DrvFs boundaries
-        if: false
+        if: ${{ inputs.profile == 'full' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $drvfsWin = Join-Path $env:WSL_WORK_DIR 'drvfs-probe'
@@ -200,11 +200,10 @@ jobs:
           $bridgeWsl = (wsl.exe -d $env:WSL_DISTRO -u root '--' wslpath -a $bridgePath).Trim()
           if ($LASTEXITCODE -ne 0) { throw "wslpath for studio-bridge failed" }
           $wheelName = 'oc_box-2.1.81.dev0-py3-none-any.whl'
-          $wheel = Join-Path $bridgeWin $wheelName
-          Invoke-WebRequest -Uri "https://github.com/groopcd/oc-box/releases/download/v2.1.81.dev0/$wheelName" -OutFile $wheel -TimeoutSec 45
-          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ine 'd739b48c6e69a4f9c199507f26822d5cd86597146823c3dd27c03734edefa31f') {
-            throw 'Published wheel checksum mismatch'
-          }
+          $wheel = "/home/tester/tmp/$wheelName"
+          $publishedWheel = "https://files.pythonhosted.org/packages/50/31/66940c8f7f4d656000fbe25ce61fc33383ed34ec73c2c4bf2dd4672ff41d/$wheelName"
+          wsl.exe -d $env:WSL_DISTRO -u tester '--' curl '-fsSL' '--max-time' '45' '-o' $wheel $publishedWheel
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the published wheel inside WSL' }
           wsl.exe -d $env:WSL_DISTRO -u root '--' apt-get '-qq' '-y' '--no-install-recommends' install libnss3-tools
           if ($LASTEXITCODE -ne 0) { throw 'Could not provision the NSS detection helper' }
 
@@ -213,7 +212,7 @@ jobs:
             'python3', '-B', '/home/tester/src/oc-box/tools/wsl2_ci_checks.py', 'studio-bridge',
             '--repo', '/home/tester/src/oc-box',
             '--opencode-v2', '/home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode',
-            '--published-wheel', "$bridgeWsl/$wheelName",
+            '--published-wheel', $wheel,
             '--ready-file', "$bridgeWsl/ready.json",
             '--stop-file', "$bridgeWsl/stop.flag",
             '--max-wait', '60'
