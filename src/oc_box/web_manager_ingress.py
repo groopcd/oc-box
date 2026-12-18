@@ -1446,6 +1446,9 @@ def _exchange(
                         raise IngressError()
                     if kind in (13, 14):
                         deadline = max(deadline, monotonic() + 45.0)
+                    elif kind == 7:
+                        # Allow the bounded actuator to verify Podman and cgroup readback.
+                        deadline = max(deadline, monotonic() + 30.0)
                     elif kind in (12, 15):
                         deadline = max(deadline, monotonic() + 15.0)
             else:

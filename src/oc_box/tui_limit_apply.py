@@ -1,7 +1,7 @@
 """One bounded local Podman update for a reviewed running container."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -278,6 +278,7 @@ class _Live:
     tasks: int | None = None
     scope_cpu: tuple | None = None
     subgroup_cpu: bool = False
+    tasks_current: int | None = field(default=None, compare=False)
 
     def cpu_units(self):
         if self.cpu is None:
@@ -301,7 +302,7 @@ def _cpu_ceiling(directory):
     return (-1 if quota == "max" else _positive_number(quota), period)
 
 
-def _cgroup(pid, path, ident, *, tasks=False):
+def _cgroup(pid, path, ident, *, tasks=False, task_usage=False):
     encoded, parts = _check(
         "cgroup-path", resource_sampler._scope_parts, ident, pid, path
     )
@@ -324,6 +325,7 @@ def _cgroup(pid, path, ident, *, tasks=False):
             if tasks or binding.subgroup is not None
             else None
         )
+        used = _read(directory, "pids.current", optional=True) if task_usage else None
         subgroup_cpu = resource_sampler._subgroup_controller(binding, b"cpu.max")
         if subgroup_cpu:
             cpu = _cpu_ceiling(binding.subgroup)
@@ -349,6 +351,7 @@ def _cgroup(pid, path, ident, *, tasks=False):
             pids,
             scope_cpu if binding.subgroup is not None else None,
             subgroup_cpu,
+            _positive_number(used) if used is not None else None,
         )
         _require(
             resource_sampler._pin(stack, ident, pid, encoded, parts).identity
@@ -400,7 +403,7 @@ def _configured_limits(live, limits):
         _require(live.swap == -1, "stale")
     else:
         _require(combined >= memory and live.swap == combined - memory, "stale")
-    if live.scope_cpu is not None:
+    if live.scope_cpu is not None or live.tasks is not None:
         pids = limits.get("PidsLimit")
         _require(type(pids) is int and live.tasks == (pids or -1), "stale")
     return cpu, tui_limits._memory_bytes(memory), combined
@@ -448,7 +451,7 @@ def _owned_volume(engine, box, record, info):
     return volume
 
 
-def _snapshot(engine, box, record, target):
+def _snapshot(engine, box, record, target, *, tasks=False):
     info = _owned_container(engine, record)
     _require(
         info["Id"] == target.container
@@ -464,18 +467,32 @@ def _snapshot(engine, box, record, target):
         state["Pid"],
         state.get("CgroupPath"),
         target.container,
+        **({"tasks": True, "task_usage": True} if tasks else {}),
     )
     return live, *_configured_limits(live, info["HostConfig"])
 
 
-def apply(box, draft, *, read_only, demo):
+def apply(box, draft, *, read_only, demo, deadline=None, check=None):
     """Validate, dispatch once, and verify both Podman and the live cgroup."""
     _require(read_only is False and demo is False)
     _require(type(draft) is tui_limits.LimitDraft and draft.valid())
     target = draft.target
-    deadline = time.monotonic() + _SECONDS
+    latest = time.monotonic() + _SECONDS
+    deadline = latest if deadline is None else min(deadline, latest)
     attempted = False
+
+    def caller_current():
+        _require(time.monotonic() < deadline, "busy")
+        if check is not None:
+            check()
+
+    def verify_task_decrease(live):
+        if draft.pids is not None and draft.pids < target.pids:
+            _require(live.tasks_current is not None, "cgroup-controllers")
+            _require(draft.pids > live.tasks_current, "tasks-in-use")
+
     try:
+        caller_current()
         original = _check("workspace-record", _registration, box, target)
         record, _ = original
         path = record.row.record_path
@@ -496,15 +513,29 @@ def apply(box, draft, *, read_only, demo):
                     ),
                     "pending",
                 )
-                before, cpu, memory, combined = _check(
-                    "container-witness", _snapshot, engine, box, record, target
-                )
+
+                def snapshot():
+                    return _check(
+                        "container-witness",
+                        _snapshot,
+                        engine,
+                        box,
+                        record,
+                        target,
+                        **({"tasks": True} if draft.pids is not None else {}),
+                    )
+
+                before, cpu, memory, combined = snapshot()
                 _require((cpu, memory) == (target.cpu, target.memory), "stale")
                 if draft.cpu is not None:
                     _require(
                         before.permits_cpu(Fraction(draft.cpu, 100)), "subgroup-cpu"
                     )
                 flags = []
+                if draft.pids is not None:
+                    _require(before.tasks == target.pids, "stale")
+                    verify_task_decrease(before)
+                    flags.append(f"--pids-limit={draft.pids}")
                 if draft.cpu is not None:
                     flags.extend(
                         (
@@ -538,6 +569,7 @@ def apply(box, draft, *, read_only, demo):
                 _require(_check("engine-info", engine.scope) == scope, "engine-scope")
                 allowed()
                 lock_current()
+                caller_current()
                 try:
                     intent.publish(
                         {
@@ -547,15 +579,12 @@ def apply(box, draft, *, read_only, demo):
                             "started_at": target.started_at,
                         }
                     )
-                    _require(
-                        _check(
-                            "container-witness", _snapshot, engine, box, record, target
-                        )
-                        == (before, cpu, memory, combined),
-                        "stale",
-                    )
+                    final = snapshot()
+                    _require(final == (before, cpu, memory, combined), "stale")
+                    verify_task_decrease(final[0])
                     allowed()
                     lock_current()
+                    caller_current()
                 except (Exception, KeyboardInterrupt):
                     if intent.directory is not None:
                         try:
@@ -567,13 +596,12 @@ def apply(box, draft, *, read_only, demo):
                 # update. Never report success after losing the live generation.
                 attempted = True
                 engine.update(target.container, flags)
-                after, new_cpu, new_memory, new_combined = _snapshot(
-                    engine, box, record, target
-                )
+                after, new_cpu, new_memory, new_combined = snapshot()
                 _require(
                     after.identity == before.identity
                     and after.swap == before.swap
-                    and after.tasks == before.tasks
+                    and after.tasks
+                    == (before.tasks if draft.pids is None else draft.pids)
                 )
                 if draft.cpu is None:
                     _require(

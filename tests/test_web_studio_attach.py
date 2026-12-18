@@ -638,7 +638,9 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 fake._status_lock = Lock()
                 fake._cpu_sampler = status_report.ContainerCpuSampler(max_entries=4)
                 fake._engine_env = {}
-                fake._identity = SimpleNamespace(container_id="b" * 64)
+                fake._identity = SimpleNamespace(
+                    container_id="b" * 64, started_at="2026-12-13T20:00:00Z"
+                )
                 fake._connection = {"workspace": ws_data["id"]}
                 fake.data = ws_data
                 fake.owner = SimpleNamespace(box=box, path=ws_path)
@@ -784,6 +786,37 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
                 self.assertFalse(
                     any(call.args[0] == "stats" for call in podman.call_args_list)
                 )
+
+                with (
+                    fake._status_lock,
+                    patch.object(box, "podman", side_effect=fake_podman),
+                    patch.object(tui_limit_apply, "apply") as apply,
+                ):
+                    for requested in (4608, 3584):
+                        with self.subTest(pids=requested):
+                            apply.reset_mock()
+                            deadline = monotonic() + 2
+                            current = Mock()
+                            limits = fake.apply_live_limits(
+                                {"pids": requested}, deadline=deadline, check=current
+                            )
+                            self.assertTrue(limits["ok"], limits)
+                            self.assertEqual(limits["limits"], {"pids": requested})
+                            self.assertIsNone(limits["status"])
+                            self.assertEqual(apply.call_args.args[1].target.pids, 4096)
+                            self.assertEqual(apply.call_args.args[1].pids, requested)
+                            self.assertEqual(
+                                apply.call_args.kwargs["deadline"], deadline
+                            )
+                            self.assertIs(apply.call_args.kwargs["check"], current)
+                    apply.side_effect = tui_limits.LimitError("unverified")
+                    self.assertEqual(
+                        fake.apply_live_limits({"cpu_cores": 4.5}),
+                        {
+                            "ok": False,
+                            "message": tui_limits.LIMIT_MESSAGES["unverified"],
+                        },
+                    )
 
                 settings = fake.live_settings_read()
                 self.assertIn("preferences", settings)

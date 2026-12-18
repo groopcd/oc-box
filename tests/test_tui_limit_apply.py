@@ -212,6 +212,50 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, reason)
         self.assertEqual(self.engine.calls, [])
 
+    def test_manual_pids_can_increase_and_decrease_without_saving_limits(self):
+        self.engine.observed = replace(self.engine.observed, tasks_current=308)
+        base = replace(self.base, pids=2048)
+        self.apply(tui_limits.LimitDraft(base, pids=2560))
+        self.apply(tui_limits.LimitDraft(replace(base, pids=2560), pids=1536))
+        self.assertEqual(
+            self.engine.calls,
+            [
+                (CONTAINER, ("--pids-limit=2560",)),
+                (CONTAINER, ("--pids-limit=1536",)),
+            ],
+        )
+        self.assertEqual(self.engine.observed.tasks, 1536)
+        self.assertEqual(self.engine.observed.cpu, (400_000, 100_000))
+        self.assertEqual(self.engine.observed.memory, 8 * GIB)
+        self.assertEqual(self.path.read_bytes(), self.saved)
+
+    def test_manual_pids_decrease_refuses_a_late_increase_in_tasks(self):
+        base = replace(self.base, pids=2048)
+        low = replace(self.engine.observed, tasks_current=308)
+        high = replace(low, tasks_current=1600)
+        with patch.object(live, "_cgroup", side_effect=(low, high)):
+            self.assert_refused("tasks-in-use", tui_limits.LimitDraft(base, pids=1536))
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
+
+    def test_manual_pids_readback_disagreement_retains_the_dispatch_fence(self):
+        base = replace(self.base, pids=2048)
+        draft = tui_limits.LimitDraft(base, pids=2560)
+        native_update = self.engine.update
+
+        def partial_update(container, flags):
+            native_update(container, flags)
+            self.engine.observed = replace(self.engine.observed, tasks=2048)
+
+        with patch.object(self.engine, "update", side_effect=partial_update):
+            with self.assertRaises(tui_limits.LimitError) as first:
+                self.apply(draft)
+            with self.assertRaises(tui_limits.LimitError) as again:
+                self.apply(draft)
+        self.assertEqual(first.exception.reason, "unverified")
+        self.assertEqual(again.exception.reason, "pending")
+        self.assertEqual(self.engine.calls, [(CONTAINER, ("--pids-limit=2560",))])
+        self.assertEqual(self.path.read_bytes(), self.saved)
+
     def test_apply_updates_exact_id_once_and_preserves_saved_limits_and_swap_allowance(
         self,
     ):

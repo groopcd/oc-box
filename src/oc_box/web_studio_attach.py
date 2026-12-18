@@ -1172,19 +1172,16 @@ class AttachedStudioOwner:
         return {"sampled_at": sampled_at, "host": host, "workspace": ws_payload}
 
     def apply_live_limits(self, payload, *, deadline=None, check=None):
-        """Apply live in-place CPU/memory/PIDs updates via the audited TUI actuators."""
-        if not isinstance(payload, dict):
+        """Apply a reviewed in-place update to this exact workspace run."""
+        if type(payload) is not dict or not payload.keys() <= {
+            "cpu_cores",
+            "memory_bytes",
+            "pids",
+        }:
             return {"ok": False, "message": "Invalid resource limit request."}
         if __package__:
-            from . import (
-                resource_limit_apply,
-                status_report,
-                tui_limit_apply,
-                tui_limits,
-            )
+            from . import tui_limit_apply, tui_limits
         else:
-            import resource_limit_apply
-            import status_report
             import tui_limit_apply
             import tui_limits
 
@@ -1208,22 +1205,28 @@ class AttachedStudioOwner:
                 "message": "Could not inspect running workspace limits.",
             }
 
-        target = tui_limits.LimitTarget.from_report(item)
+        target = tui_limits.LimitTarget.from_report(item, include_pids=True)
         if target is None:
             return {
                 "ok": False,
                 "message": "Workspace must be running with a verified project directory to change live limits.",
             }
+        if (target.container, target.started_at) != (
+            self.identity.container_id,
+            self.identity.started_at,
+        ):
+            return {"ok": False, "message": tui_limits.LIMIT_MESSAGES["stale"]}
 
         req_cpu = payload.get("cpu_cores")
         req_mem = payload.get("memory_bytes")
         req_pids = payload.get("pids")
         staged_cpu = None
         staged_mem = None
+        staged_pids = None
         if req_cpu is not None:
-            if type(req_cpu) not in (int, float) or not math.isfinite(req_cpu):
+            units = tui_limits._cpu_units(req_cpu)
+            if units is None:
                 return {"ok": False, "message": "Invalid CPU quota."}
-            units = round(float(req_cpu) * tui_limits.CPU_UNIT)
             if target.cpu is None:
                 return {
                     "ok": False,
@@ -1252,56 +1255,56 @@ class AttachedStudioOwner:
                     }
                 staged_mem = req_mem
 
-        if staged_cpu is None and staged_mem is None and req_pids is None:
-            return {"ok": False, "message": "No limit changes requested."}
-
-        messages = []
-        if staged_cpu is not None or staged_mem is not None:
-            draft = tui_limits.LimitDraft(target, cpu=staged_cpu, memory=staged_mem)
-            if not draft.valid():
-                return {
-                    "ok": False,
-                    "message": "Requested CPU or memory limit is out of bounds.",
-                }
-            try:
-                tui_limit_apply.apply(box, draft, read_only=False, demo=False)
-                messages.append("Applied live CPU/memory limits.")
-            except tui_limits.LimitError as exc:
-                return {"ok": False, "message": str(exc)}
-            except Exception:
-                return {
-                    "ok": False,
-                    "message": "Live CPU/memory limit update could not be verified.",
-                }
-
         if req_pids is not None:
-            if type(req_pids) is not int or not 64 <= req_pids <= 2**20:
+            if (
+                type(req_pids) is not int
+                or not tui_limits.MIN_LIVE_PIDS <= req_pids <= tui_limits.MAX_LIVE_PIDS
+            ):
                 return {
                     "ok": False,
                     "message": "PIDs limit must be a whole number between 64 and 1,048,576.",
                 }
-            cur_pids = (item.get("effective_limits") or {}).get("pids")
-            if cur_pids is None or req_pids != cur_pids:
-                if cur_pids is not None and req_pids < cur_pids:
-                    return {
-                        "ok": False,
-                        "message": "Live PIDs updates only allow increases; stop workspace to lower saved PIDs.",
-                    }
-                try:
-                    reviewed = resource_limit_apply.ReviewedTarget(
-                        wid, target.container, target.started_at, "tasks", req_pids
-                    )
-                    resource_limit_apply.live(box, reviewed)
-                    messages.append(f"Applied live PIDs limit ({req_pids}).")
-                except Exception:
-                    return {
-                        "ok": False,
-                        "message": "Live PIDs limit update could not be verified.",
-                    }
+            if target.pids is None:
+                return {
+                    "ok": False,
+                    "message": "Live PIDs limit is currently unlimited or unavailable.",
+                }
+            if req_pids != target.pids:
+                staged_pids = req_pids
 
+        draft = tui_limits.LimitDraft(
+            target, cpu=staged_cpu, memory=staged_mem, pids=staged_pids
+        )
+        if not draft.pending and req_pids is None:
+            return {"ok": False, "message": "No limit changes requested."}
+        message = "The live PIDs limit is already set to the requested value."
+        limits = {"pids": req_pids} if req_pids is not None else {}
+        if draft.pending:
+            if not draft.valid():
+                return {
+                    "ok": False,
+                    "message": "Requested live limit is out of bounds.",
+                }
+            try:
+                tui_limit_apply.apply(
+                    box,
+                    draft,
+                    read_only=False,
+                    demo=False,
+                    deadline=deadline,
+                    check=check,
+                )
+            except tui_limits.LimitError as exc:
+                return {"ok": False, "message": str(exc)}
+            message = tui_limits.LIMIT_MESSAGES["verified"]
+            if draft.cpu is not None:
+                limits["cpu_cores"] = draft.cpu / tui_limits.CPU_UNIT
+            if draft.memory is not None:
+                limits["memory_bytes"] = draft.memory
         return {
             "ok": True,
-            "message": " ".join(messages) or "Live resource limits updated.",
+            "message": message,
+            "limits": limits,
             "status": self.live_status_snapshot(deadline=deadline, check=check),
         }
 
