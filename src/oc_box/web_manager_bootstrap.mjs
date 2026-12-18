@@ -178,6 +178,12 @@ const turnNotices = Object.freeze({
   verified: "Native turn verified.",
 });
 
+// Full Studio reads are independently admitted by the same signed endpoint.
+// Restricted views and operations that change state keep the ordered slot.
+const liveReadKinds = new Set([1, 5, 6, 10, 12]);
+const sessionReadKinds = new Set([1, 10, 12]);
+const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
+
 function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
   const mount = document.getElementById("studio-chat");
   const refresh = document.getElementById("studio-refresh-chat");
@@ -215,11 +221,39 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let ordinal = 0, pending = null, opening = false, attempted = false;
   let priorityOps = 0, switchSeq = 0;
   let pendingWaiters = [];
+  const reads = new Map();
+  let readGeneration = 0;
   let lastTranscriptKey = "";
   let chatActive = false;
   let chatPollTimer = null;
   let forceScrollEnd = false;
   let scrollEndRaf = null;
+
+  const independentRead = (kind, sample = null) => liveRail && sample === null && liveReadKinds.has(kind);
+  const readReady = kind => alive() && (!sessionReadKinds.has(kind) ||
+    (!switching && !opening && !changesSelection(pending?.kind) && (kind !== 1 || active())));
+
+  function invalidateSessionReads() {
+    readGeneration += 1;
+    for (const kind of sessionReadKinds) {
+      const read = reads.get(kind);
+      if (!read) continue;
+      reads.delete(kind);
+      read.abort.abort();
+      read.finish();
+    }
+  }
+
+  async function waitForRead(kind) {
+    const read = reads.get(kind);
+    if (!read) return;
+    let timer;
+    try {
+      await Promise.race([read.done, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function scrollTranscriptToEnd() {
     if (!liveRail) return;
@@ -338,7 +372,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   function controls() {
-    refresh.disabled = pending !== null || opening;
+    refresh.disabled = pending !== null || opening || reads.has(1);
     if (liveRail) return;
     chat.disabled = (pending !== null && !checkingOriginal()) || opening || !mount.hidden;
     stock.disabled = (pending !== null && !(stockMounted && followingRead())) ||
@@ -351,16 +385,34 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function action(kind, text = "", sample = null, onProgress = null) {
     const fromOriginal = sample !== null && sample === originalCheck;
-    const current = () => sample === null ? (kind >= 5 ? alive() : active())
-      : fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
-    if (!current() || pending || ordinal >= 0xffffffff ||
+    const reading = independentRead(kind, sample);
+    const generation = readGeneration;
+    const read = reading ? { abort: new AbortController(), finish: null, done: null } : null;
+    const current = () => {
+      if (read !== null) {
+        return readReady(kind) && !read.abort.signal.aborted &&
+          (!sessionReadKinds.has(kind) || generation === readGeneration);
+      }
+      if (sample === null) return kind >= 5 ? alive() : active();
+      return fromOriginal ? currentOriginalCheck(sample) : currentFollow(sample);
+    };
+    if (!current() || (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
     if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
     if (liveRail && !canSend() && [2, 11, 13, 16].includes(kind)) {
       return { status: "refused", message: "Select a session and wait for confirmation before sending." };
     }
-    pending = sample ?? {};
-    controls();
+    const abortRead = () => read?.abort.abort();
+    if (read !== null) {
+      read.done = new Promise(resolve => { read.finish = resolve; });
+      reads.set(kind, read);
+      controller.signal.addEventListener("abort", abortRead, { once: true });
+    } else {
+      if (liveRail && changesSelection(kind)) invalidateSessionReads();
+      pending = sample ?? { kind };
+    }
+    const signal = (read?.abort ?? sample?.abort ?? controller).signal;
+    if (!reading || kind === 1) controls();
     try {
       const value = encoder.encode(text);
       const allowLarge = kind === 11 || kind === 13 || kind === 14;
@@ -374,13 +426,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       let buffer;
       if (allowLarge && onProgress && livePanelsMod?.postBinaryWithProgress) {
         buffer = await livePanelsMod.postBinaryWithProgress(
-          endpoint, body, (sample?.abort ?? controller).signal, onProgress, 512 * 1024,
+          endpoint, body, signal, onProgress, 512 * 1024,
         );
         if (!current()) throw new TypeError();
       } else {
         const response = await fetch(endpoint, {
           method: "POST", credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
-          headers: { "Content-Type": "application/octet-stream" }, signal: (sample?.abort ?? controller).signal, body,
+          headers: { "Content-Type": "application/octet-stream" }, signal, body,
         });
         if (!current() || response.type !== "basic" || response.status !== 200 || response.redirected ||
             response.url !== endpoint || response.headers.get("cache-control") !== "no-store" ||
@@ -413,15 +465,22 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const result = JSON.parse(raw);
       // Only accept the original route's compact receipt for starting a read.
       if ((kind === 2 || sample !== null) && JSON.stringify(result) !== raw) throw new TypeError();
+      // The server can have changed sessions after a lost switch receipt. Keep
+      // metadata for that selection out of the browser's confirmed root.
+      if (reading && kind === 10 && root.sessionID !== NEW_DRAFT_ID && result?.session_id !== root.sessionID) return null;
       return result;
     } finally {
-      pending = null;
-      controls();
-      if (pendingWaiters.length) {
+      if (read !== null) {
+        controller.signal.removeEventListener("abort", abortRead);
+        if (reads.get(kind) === read) reads.delete(kind);
+        read.finish();
+      } else {
+        pending = null;
         const waiters = pendingWaiters;
         pendingWaiters = [];
         for (const wake of waiters) wake();
       }
+      if (!reading || kind === 1) controls();
     }
   }
 
@@ -502,6 +561,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!liveRail || !alive()) return;
     switchSeq += 1;
     switching = false;
+    invalidateSessionReads();
     stopObservations();
     stopChatPoll();
     slashApi?.hideAll();
@@ -649,8 +709,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function load(first, sample = null) {
-    const current = () => sample === null ? active() : currentFollow(sample);
-    if (!current() || switching || pending || opening) return;
+    const reading = independentRead(1, sample);
+    const generation = readGeneration;
+    const current = () => reading ? readReady(1) && generation === readGeneration
+      : sample === null ? active() : currentFollow(sample);
+    if (!current() || switching || opening || (reading ? reads.has(1) : pending !== null)) return;
     const scope = root;
     const ticket = first ? transcript.begin() : transcript.beginRefresh() ?? transcript.begin();
     if (ticket === null) return;
@@ -690,14 +753,15 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   }
 
   async function pollLiveTranscript() {
-    if (!liveRail || switching || priorityOps > 0 || !active() || document.hidden || mount.inert || pending || opening) return;
+    if (!liveRail || !readReady(1) || reads.has(1) || document.hidden || mount.inert) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
     const scope = root;
+    const generation = readGeneration;
     const sid = scope.sessionID;
     if (sid === NEW_DRAFT_ID) return;
     try {
       const value = await action(1);
-      if (!active() || root !== scope || switching) return;
+      if (!active() || root !== scope || generation !== readGeneration || switching) return;
       if (value?.sessionID !== sid) {
         boundSession = null;
         composer?.refresh();
@@ -724,10 +788,9 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         forceScrollEnd = false;
         if (stick) scrollTranscriptToEnd();
         else transcriptMount.scrollTop = prevTop;
-        if (refreshSidebar) void refreshSidebar();
       }
     } catch {
-      if (root === scope) questions?.suspend();
+      if (root === scope && generation === readGeneration) questions?.suspend();
     }
   }
 
@@ -890,6 +953,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function runLive(kind, text = "", { wait = false, priority = false } = {}) {
     if (!alive()) return null;
+    if (independentRead(kind)) {
+      const generation = readGeneration;
+      if (wait) await waitForRead(kind);
+      if (!readReady(kind) || reads.has(kind) ||
+          (sessionReadKinds.has(kind) && generation !== readGeneration)) return null;
+      return action(kind, text);
+    }
     if (priority) {
       return withPriority(() => (!alive() || pending || opening) ? null : action(kind, text));
     }
@@ -909,6 +979,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
     const seq = ++switchSeq;
     switching = true;
+    invalidateSessionReads();
     boundSession = null;
     composer?.refresh();
     slashApi?.hideAll();
@@ -937,7 +1008,6 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         notice.textContent = "";
         forceScrollEnd = false;
         scrollTranscriptToEnd();
-        if (refreshSidebar) void refreshSidebar();
       } catch {
         if (alive() && seq === switchSeq) {
           root = prev;
@@ -949,7 +1019,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         if (alive() && seq === switchSeq) {
           switching = false;
           composer?.refresh();
-          if (boundSession !== null) scheduleChatPoll();
+          if (boundSession !== null) {
+            scheduleChatPoll();
+            if (refreshSidebar) void refreshSidebar();
+          }
         }
       }
     });
