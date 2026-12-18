@@ -207,7 +207,7 @@ class Client:
             os.close(self.master)
 
 
-def exercise(binary, root):
+def exercise(binary, root, *, probe=False):
     project = root / "project"
     project.mkdir()
     env = private_environment(root / "native")
@@ -240,9 +240,10 @@ def exercise(binary, root):
         )
     )
     release = opencode_compat.version(bounded([binary, "--version"], env, project))
+    eligible = release in ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
+    eligible = eligible and release in native_tabs.AUTO_RESUME_RELEASES
     require(
-        release in ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
-        and release in native_tabs.AUTO_RESUME_RELEASES,
+        native_tabs.supports_web_tabs(release) if probe else eligible,
         "Unexpected native tab fixture release.",
     )
     data = {
@@ -386,9 +387,16 @@ def exercise(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", required=True, type=Path)
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Test the tab contract before a release audit.",
+    )
     arguments = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="oc-box-native-tabs-v2-") as directory:
-        exercise(str(arguments.opencode.resolve()), Path(directory))
+        exercise(
+            str(arguments.opencode.resolve()), Path(directory), probe=arguments.probe
+        )
     print(
         "Native synthetic PTY integration only: NOT interactive host/Podman "
         "acceptance or last-active-tab restoration.",
