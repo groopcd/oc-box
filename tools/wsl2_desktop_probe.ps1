@@ -216,7 +216,7 @@ public static class OcBoxDesktopProbe {
     $root = @('-d', $distro, '-u', 'root', '--')
     Invoke-ProbeCommand $wslExe ($root + @('useradd', '-m', 'tester')) 15
 
-    $tester = @('-d', $distro, '-u', 'tester', '--')
+    $tester = @('-d', $distro, '-u', 'tester', '--exec')
     Write-Output 'Checkpoint: inventory WSLg sockets before installing any GUI application.'
     foreach ($socket in @(
         @{ field = 'wslg_wayland_socket'; path = '/mnt/wslg/runtime-dir/wayland-0' },
@@ -287,13 +287,13 @@ public static class OcBoxDesktopProbe {
             $drag = Join-Path $env:GITHUB_WORKSPACE 'tools\wsl2_explorer_drag.ps1'
             Invoke-ProbeCommand $desktopShell @('-NoProfile', '-NonInteractive', '-File', $drag, $explorerDir, $terminalTitle) 24
             $report.explorer_drop = 'drop-result-unavailable'
-            [void](Wait-ProbeMarker $file 12)
+            [void](Wait-ProbeMarker $file 32)
         } catch { }
         $report.drop_witness_entered = Test-Path -LiteralPath (Join-Path $work 'drop-entered')
         if (Test-Path -LiteralPath $file) {
             $observed = (Get-Content -LiteralPath $file -TotalCount 1).Trim()
             if ($observed -in @('capture-observed', 'fixture-source-refused', 'unexpected-paste-path', 'unexpected-capture',
-                    'no-bracketed-file-drop', 'windows-terminal-profile-unavailable', 'drop-witness-unavailable')) {
+                    'no-bracketed-file-drop', 'input-without-a-file-paste', 'windows-terminal-profile-unavailable', 'drop-witness-unavailable')) {
                 $report.explorer_drop = $observed
             }
         }
@@ -308,19 +308,49 @@ public static class OcBoxDesktopProbe {
     Write-Output 'Checkpoint: provision the synthetic Linux viewer.'
     $apt = $root + @('apt-get', '-qq', '-o', 'Acquire::Retries=0', '-o', 'Acquire::http::Timeout=8', '-o', 'Acquire::https::Timeout=8')
     Invoke-ProbeCommand $wslExe ($apt + @('update')) 45
-    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends', 'x11-utils')) 45
+    $viewerPackages = @('x11-utils')
+    if ($CheckExplorerDrop) { $viewerPackages += @('wl-clipboard', 'xclip') }
+    Invoke-ProbeCommand $wslExe ($apt + @('install', '-y', '--no-install-recommends') + $viewerPackages) 50
     Write-Output 'Checkpoint: verify the WSLg display connection.'
     $report.wslg_x11_display = $false
     $failure = 'wslg-x11-display-unavailable'
     Invoke-ProbeCommand $wslExe ($tester + @('xdpyinfo')) 8
     $report.wslg_x11_display = $true
 
+    if ($CheckExplorerDrop -and (Test-Path -LiteralPath (Join-Path $work 'drop-preflight'))) {
+        Write-Output 'Checkpoint: offer a synthetic bitmap from the real Windows clipboard to WSLg.'
+        $desktopShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $desktopInput = Join-Path $env:GITHUB_WORKSPACE 'tools\wsl2_explorer_drag.ps1'
+        $clipboardCommand = @('-NoProfile', '-NonInteractive', '-STA', '-File', $desktopInput)
+        $report.clipboard_delivery = 'windows-clipboard-unavailable'
+        $clipboardOffered = $false
+        try {
+            Invoke-ProbeCommand $desktopShell ($clipboardCommand + @('-ClipboardOnly')) 8
+            $clipboardOffered = $true
+            $report.clipboard_delivery = 'clipboard-result-unavailable'
+            Start-Sleep -Milliseconds 600
+            Invoke-ProbeCommand $wslExe ($tester + @('/opt/python/bin/python3', '-I', '-B', $witness, $linuxWork, '--clipboard-bridge')) 8
+            $observed = (Get-Content -LiteralPath (Join-Path $work 'clipboard-result') -TotalCount 1).Trim()
+            if ($observed -in @('clipboard-pixels-observed', 'unexpected-clipboard-pixels', 'clipboard-read-refused',
+                    'clipboard-selection-not-image', 'clipboard-png-refused')) {
+                $report.clipboard_delivery = $observed
+            }
+        } catch { }
+        finally {
+            if ($clipboardOffered) {
+                try { Invoke-ProbeCommand $desktopShell ($clipboardCommand + @('-ClearClipboard')) 8 }
+                catch { $report.clipboard_delivery = 'probe-clipboard-cleanup-unverified' }
+            }
+        }
+        Write-Output "Windows-to-WSLg clipboard witness: $($report.clipboard_delivery)."
+    }
+
     $failure = 'wslg-window-unavailable'
     Write-Output 'Checkpoint: open a visible WSLg window.'
     $viewerTitle = "OcBoxWslgProbe-$suffix"
     $viewer = Start-ProbeProcess $wslExe @(
         '-d', $distro, '-u', 'tester', '--', 'xmessage', '-title', $viewerTitle,
-        '-timeout', '18', 'oc-box-desktop-capability-probe'
+        '-timeout', '30', 'oc-box-desktop-capability-probe'
     )
     $report.wslg_window = (Wait-ProbeWindow $viewerTitle) -ne [IntPtr]::Zero
     $report.wslg_viewer_state = if ($viewer.HasExited) { 'exited' } else { 'running' }
@@ -363,6 +393,7 @@ public static class OcBoxDesktopProbe {
             Remove-Item -LiteralPath $work -Recurse -Force
         }
         $report.cleanup_verified = $terminalClosed -and $report.wsl_version_query -ne 'cleanup-unverified' -and
+            $report.clipboard_delivery -ne 'probe-clipboard-cleanup-unverified' -and
             $probeProcessStatus -ne 'cleanup-unverified' -and -not (Test-Path -LiteralPath $work)
     } catch { $report.cleanup_verified = $false }
     finally { if ($null -ne $viewer) { $viewer.Dispose() } }

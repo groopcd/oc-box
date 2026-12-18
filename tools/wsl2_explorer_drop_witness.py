@@ -14,7 +14,7 @@ import tty
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from oc_box import host_drop, oc_box
+from oc_box import file_preview_png, host_clipboard, host_drop, oc_box
 
 
 class ProbeRelay(host_drop.Relay):
@@ -48,6 +48,7 @@ def probe(work):
     relay = ProbeRelay(work / "Explorer" / "oc-box-drop-probe.png")
     fd = sys.stdin.fileno()
     tty_state = termios.tcgetattr(fd)
+    saw_input = False
     try:
         tty.setraw(fd)
         sys.stdout.write("\x1b[?2004hReady for synthetic Explorer drop\r\n")
@@ -61,7 +62,10 @@ def probe(work):
             data = os.read(fd, 4096)
             if not data:
                 break
+            saw_input = True
             relay.input_bytes(data)
+        if saw_input and relay.outcome == "no-bracketed-file-drop":
+            return "input-without-a-file-paste"
         return relay.outcome
     finally:
         sys.stdout.write("\x1b[?2004l")
@@ -69,8 +73,29 @@ def probe(work):
         termios.tcsetattr(fd, termios.TCSANOW, tty_state)
 
 
+def probe_clipboard():
+    """Check real WSLg delivery through the production bitmap/PNG reader."""
+    try:
+        reader = host_clipboard.preflight(allow_bitmap=True)
+        mime, content = reader.read_selection()
+        if mime != "image/png":
+            return "clipboard-selection-not-image"
+        _, raster = file_preview_png.normalize(content)
+        if raster == ["ff00000000ff"]:
+            return "clipboard-pixels-observed"
+        return "unexpected-clipboard-pixels"
+    except host_clipboard.ClipboardError:
+        return "clipboard-read-refused"
+    except file_preview_png.InvalidPNG:
+        return "clipboard-png-refused"
+
+
 if __name__ == "__main__":
     work = Path(sys.argv[1])
+    if sys.argv[2:] == ["--clipboard-bridge"]:
+        result = probe_clipboard()
+        (work / "clipboard-result").write_text(result + "\n", encoding="ascii")
+        raise SystemExit(0)
     if sys.argv[2:] == ["--preflight"]:
         relay = ProbeRelay(work / "Explorer" / "oc-box-drop-probe.png")
         if not relay.expected_bytes.startswith(b"\x89PNG\r\n\x1a\n"):

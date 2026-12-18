@@ -1,12 +1,31 @@
 # Invoked under Windows PowerShell for its desktop UI Automation assemblies.
 # Operates on one synthetic Explorer folder and the named probe Terminal only.
 param(
-    [Parameter(Mandatory = $true)][string]$Directory,
-    [Parameter(Mandatory = $true)][string]$TerminalTitle
+    [string]$Directory,
+    [string]$TerminalTitle,
+    [switch]$ClipboardOnly,
+    [switch]$ClearClipboard
 )
 
 $ErrorActionPreference = 'Stop'
 try {
+    if ($ClipboardOnly -or $ClearClipboard) {
+        Add-Type -AssemblyName 'System.Windows.Forms'
+        if ($ClearClipboard) {
+            [System.Windows.Forms.Clipboard]::Clear()
+            exit 0
+        }
+        Add-Type -AssemblyName 'System.Drawing'
+        $image = [System.Drawing.Bitmap]::new(2, 1)
+        try {
+            $image.SetPixel(0, 0, [System.Drawing.Color]::Red)
+            $image.SetPixel(1, 0, [System.Drawing.Color]::Blue)
+            [System.Windows.Forms.Clipboard]::SetImage($image)
+        } finally { $image.Dispose() }
+        exit 0
+    }
+    if (-not ($Directory -and $TerminalTitle)) { exit 2 }
+
     Add-Type -AssemblyName 'UIAutomationClient'
     Add-Type -AssemblyName 'UIAutomationTypes'
     Add-Type -TypeDefinition @'
@@ -79,7 +98,7 @@ public static class OcBoxExplorerDrag {
 
         $bounds = $file.Current.BoundingRectangle
         if ($bounds.IsEmpty -or $file.Current.IsOffscreen) { exit 5 }
-        $x = [int]($bounds.Left + $bounds.Width / 2)
+        $x = [int]($bounds.Left + [Math]::Min(12, $bounds.Width / 2))
         $y = [int]($bounds.Top + $bounds.Height / 2)
         if ($x -lt 0 -or $x -ge $middle -or $y -lt 0 -or $y -ge $height) { exit 5 }
         $targetX = $middle + [int](($width - $middle) / 2)
