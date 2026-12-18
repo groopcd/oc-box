@@ -71,7 +71,7 @@ def _check_head(raw, origin):
 class _Chunks:
     """Validate framing without holding a whole chunk or changing its bytes."""
 
-    def __init__(self):
+    def __init__(self, after_connected=None):
         self._size = bytearray()
         self._remaining = 0
         self._suffix = b""
@@ -79,13 +79,16 @@ class _Chunks:
         self.ended = False
         self._first = bytearray()
         self.connected = False
+        self._after_connected = after_connected
 
     def _payload(self, data):
         if self.connected:
+            if self._after_connected is not None:
+                self._after_connected(data)
             return
-        if b"\n\n" not in self._first:
-            self._first.extend(data[: _EVENT_LIMIT - len(self._first)])
-        line, end, _ = self._first.partition(b"\n\n")
+        take = min(len(data), _EVENT_LIMIT - len(self._first))
+        self._first.extend(data[:take])
+        line, end, rest = self._first.partition(b"\n\n")
         if not end:
             if len(self._first) >= _EVENT_LIMIT:
                 native._refuse()
@@ -104,6 +107,8 @@ class _Chunks:
             native._refuse()
         self.connected = True
         self._first.clear()
+        if self._after_connected is not None:
+            self._after_connected(bytes(rest) + data[take:])
 
     def feed(self, data):
         offset = 0
@@ -144,10 +149,11 @@ class _Chunks:
 
 
 class _Response:
-    def __init__(self, origin):
+    def __init__(self, origin, *, after_connected=None):
         self.origin = origin
         self.prefix = bytearray()
         self.chunks = None
+        self._after_connected = after_connected
 
     def feed(self, frame):
         if self.prefix is None:
@@ -163,7 +169,7 @@ class _Response:
                     native._refuse()
                 return None
             _check_head(bytes(self.prefix[:end]), self.origin)
-            self.chunks = _Chunks()
+            self.chunks = _Chunks(self._after_connected)
             self.chunks.feed(self.prefix[end + 4 :])
         else:
             self.chunks.feed(frame)

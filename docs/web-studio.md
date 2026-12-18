@@ -47,9 +47,18 @@ workspace CPU/memory, host CPU/RAM, limits, and healthy/warning resource
 pressure badges.
 
 The Status refresh interval is a target (two seconds by default). Status,
-the transcript, the Session Sidebar, and the Sessions rail can refresh
-independently. The Status timestamp shows the last completed sample; a slow
-sample can take longer than the target interval.
+the transcript, the prompt queue, the Session Sidebar, and the Sessions rail
+can refresh independently. The Status timestamp shows the last completed
+sample; a slow sample can take longer than the target interval.
+
+Queued prompts appear above the composer in full Studio, including prompts
+queued in the OpenCode terminal. Click a prompt to **Steer**, **Delete**, or
+**Undo to draft**. Steer asks OpenCode to take that prompt at the next model
+call. Undo restores a plain-text prompt to an empty composer after OpenCode
+confirms cancellation. Use the OpenCode terminal to undo prompts with
+attachments, mentions, or command syntax so their content is preserved.
+If the native inbox exceeds Studio's read limit, Studio reports the queue as
+unavailable; manage those queued prompts directly in OpenCode.
 
 ![Live oc-box web Studio Status tab showing open TUI session tabs, session sidebar, Markdown chat with attachment chip, and live SVG sparkline resource cards with synthetic orbit-web data](assets/web/status.png)
 

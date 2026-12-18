@@ -471,12 +471,12 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 manager_settings=True,
                 live_attach_chat=True,
             )
-        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+        for kind in (0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
             with self.subTest(mode="read_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
                         kind,
-                        hdr if kind in (1, 3, 5, 6, 8, 10, 12) else body_sz,
+                        hdr if kind in (1, 3, 5, 6, 8, 10, 12, 17) else body_sz,
                         read_only_chat=True,
                         manager_settings=True,
                         live_attach_chat=True,
@@ -492,30 +492,30 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             live_attach_chat=True,
         )
         check(3, hdr, send_only_chat=True, manager_settings=True, live_attach_chat=True)
-        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+        for kind in (0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18):
             with self.subTest(mode="send_only", kind=kind):
                 with self.assertRaises(ingress.IngressError):
                     check(
                         kind,
-                        hdr if kind in (5, 6, 8, 10, 12) else body_sz,
+                        hdr if kind in (5, 6, 8, 10, 12, 17) else body_sz,
                         send_only_chat=True,
                         manager_settings=True,
                         live_attach_chat=True,
                     )
 
-        # kinds 7, 9 require manager_settings; kinds 4,5,6,8,10,11,12,13,14 require live_attach_chat
+        # Settings writes and live-panel actions have separate capability gates.
         for kind in (7, 9):
             with self.assertRaises(ingress.IngressError):
                 check(kind, body_sz, manager_settings=False, live_attach_chat=True)
             check(kind, body_sz, manager_settings=True, live_attach_chat=False)
-        for kind in (4, 5, 6, 8, 10, 11, 12, 13, 14):
-            sz = hdr if kind in (5, 6, 8, 10, 12) else body_sz
+        for kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18):
+            sz = hdr if kind in (5, 6, 8, 10, 12, 17) else body_sz
             with self.assertRaises(ingress.IngressError):
                 check(kind, sz, manager_settings=True, live_attach_chat=False)
             check(kind, sz, manager_settings=False, live_attach_chat=True)
 
         # Only kinds 11, 13, 14 may exceed _CHAT_TEXT_MAX
-        for kind in (2, 4, 7, 9):
+        for kind in (2, 4, 7, 9, 18):
             with self.assertRaises(ingress.IngressError):
                 check(kind, large_size, manager_settings=True, live_attach_chat=True)
         for kind in (11, 13, 14):
@@ -539,6 +539,8 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             12: b"",
             13: b'{"action":"reload"}',
             14: b'{"action":"close_tab","sessionID":"ses_other"}',
+            17: b"",
+            18: b'{"action":"delete","sessionID":"ses_other","id":"msg_queued"}',
         }
 
         def dummy_relay(attempt, **_kw):
@@ -548,7 +550,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 return {"status": "queued"}
             return {"ok": True}
 
-        # 1. read_only_chat blocks 2, 4..11 even on attached owner!
+        # 1. A read-only attach admits only transcript and mount status.
         state, key = self._make_possession(
             read_only=True, send_only=False, auto_panels=True, manager_settings=True
         )
@@ -566,7 +568,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                     self.assertEqual(replies, [], f"read_only must block kind={kind}")
                     relay.assert_not_called()
 
-        # 2. send_only_chat blocks 4..11 even on attached owner!
+        # 2. A send-only attach admits only its basic chat operations.
         state, key = self._make_possession(
             read_only=False, send_only=True, auto_panels=True, manager_settings=True
         )
@@ -597,12 +599,12 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertEqual(replies, [])
                 relay.assert_not_called()
 
-        # 4. Attached full mode with auto_panels=False blocks kinds 4,5,6,8,10,11,12,13,14
+        # 4. Attached chat without full Studio panels blocks panel actions.
         state, key = self._make_possession(
             read_only=False, send_only=False, auto_panels=False, manager_settings=True
         )
         with patch.object(possession.owners, "_is_attached", return_value=True):
-            for idx, kind in enumerate((4, 5, 6, 8, 10, 11, 12, 13, 14), 1):
+            for idx, kind in enumerate((4, 5, 6, 8, 10, 11, 12, 13, 14, 17, 18), 1):
                 relay = Mock(side_effect=dummy_relay)
                 replies = self._dispatch(
                     state, _sign_chat(key, idx, kind, payloads[kind]), relay

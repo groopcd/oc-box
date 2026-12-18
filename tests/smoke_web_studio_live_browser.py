@@ -103,6 +103,8 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "BTW_ENTER_ACK_OK"
         elif "QUEUED_WHILE_THINKING_PROBE" in u_str:
             reply = "QUEUED_WHILE_THINKING_ACK_OK"
+        elif "Steer this queued prompt" in u_str:
+            reply = "QUEUE_STEER_ACK_OK"
         elif "SECOND_TAB_SEED" in u_str:
             reply = "SECOND_TAB_READY_OK"
         elif "ENTER_SEND_PROBE" in u_str:
@@ -210,6 +212,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             cwd=str(proj), env=env_run, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=45, check=True,
         )
+        for text in ("Undo this <queued> prompt", "Delete this queued prompt", "Steer this queued prompt"):
+            native_api(url, pw, "POST", f"/api/session/{{s1}}/prompt", {{
+                "text": text, "delivery": "queue", "resume": False,
+            }})
 
         # A live owner can remember a root from a different native location.
         # The attached Studio should choose a root for the registered workspace.
@@ -247,7 +253,14 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
-            time.sleep(3.5)
+            # Keep the synthetic queued prompts pending until the browser acts on them.
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if not native_api(url, pw, "GET", f"/api/session/{{s1}}/inbox")["data"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("The browser did not complete the queue actions")
             subprocess.run(
                 [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s1,
                  "--model", "mockprov/mock-model", "SECOND_TURN_TRIGGER"],
@@ -541,6 +554,73 @@ def run_browser_smoke(
                 ):
                     assert page.locator(selector).count() == 0, selector
                 assert page.locator("#studio-frame iframe").count() == 0
+
+                queue = page.locator(".studio-queue")
+                expect(queue.get_by_role("heading", name="3 queued")).to_be_visible(
+                    timeout=12_000
+                )
+                unavailable = queue.get_by_text(
+                    "Queue unavailable in Studio.", exact=False
+                )
+                page.evaluate("window.studioFixtureLostReceipt.action = 17")
+                expect(unavailable).to_be_visible(timeout=12_000)
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 0, count: 0})"
+                )
+                expect(unavailable).to_be_hidden(timeout=12_000)
+                page.evaluate("window.studioFixtureHeldTranscript.armed = true")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldTranscript.release !== null",
+                    timeout=12_000,
+                )
+                try:
+                    undo_row = queue.locator(
+                        "details", has_text="Undo this <queued> prompt"
+                    )
+                    undo_row.locator("summary").click()
+                    editor = page.get_by_role("textbox", name="Message")
+                    undo = undo_row.get_by_role("button", name="Undo to draft")
+                    editor.fill("Keep my unsent draft")
+                    expect(undo).to_be_disabled()
+                    editor.fill("")
+                    undo.click()
+                    expect(editor).to_have_value(
+                        "Undo this <queued> prompt", timeout=12_000
+                    )
+                    expect(
+                        queue.get_by_role("heading", name="2 queued")
+                    ).to_be_visible()
+                    editor.fill("")
+
+                    delete_row = queue.locator(
+                        "details", has_text="Delete this queued prompt"
+                    )
+                    delete_row.locator("summary").click()
+                    delete_row.get_by_role("button", name="Delete").click()
+                    expect(
+                        queue.get_by_role("heading", name="1 queued")
+                    ).to_be_visible()
+
+                    steer_row = queue.locator(
+                        "details", has_text="Steer this queued prompt"
+                    )
+                    steer_row.locator("summary").click()
+                    steer_row.get_by_role("button", name="Steer").click()
+                    expect(queue).to_be_hidden(timeout=12_000)
+                    assert page.evaluate(
+                        "window.studioFixtureHeldTranscript.release !== null"
+                    )
+                finally:
+                    page.evaluate("window.studioFixtureHeldTranscript.release?.()")
+                expect(
+                    page.get_by_text("QUEUE_STEER_ACK_OK", exact=True)
+                ).to_be_visible(timeout=20_000)
+                transcript_text = page.locator(
+                    "#workspace-studio-transcript"
+                ).inner_text()
+                assert "Undo this <queued> prompt" not in transcript_text
+                assert "Delete this queued prompt" not in transcript_text
+
                 if expects_questions:
                     questions = page.get_by_role("region", name="Questions")
                     answer = questions.get_by_role("group", name="Browser answer")

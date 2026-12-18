@@ -5,6 +5,7 @@ lease and independently authorize the browser and exact selected session.
 """
 
 import base64
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 import json
 import math
@@ -40,6 +41,8 @@ MAX_OUTPUT_BYTES = 512 * 1024
 MAX_TITLE_BYTES = 256
 MAX_TEXT_BYTES = 4096
 LIVE_MAX_TEXT_BYTES = 128 * 1024
+LIVE_INBOX_BYTES = LIVE_MAX_REPLY_BYTES
+LIVE_QUEUE_ROWS = 32
 MAX_PARTS = 512
 WORKER_TIMEOUT = 12
 HOST_TIMEOUT = 14
@@ -315,6 +318,91 @@ def _plain(value, limit, hidden, *, multiline=False):
         _refuse()
     encoded = value.encode("utf-8")
     return encoded[:limit].decode("utf-8", "ignore"), len(encoded) > limit
+
+
+def _queued_prompts(raw, session, hidden):
+    value = _data(_json(raw))
+    if type(value) is not list or len(value) > 1024:
+        _refuse()
+    seen = set()
+    count = 0
+    items = []
+    encoder = json.JSONEncoder(
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    for row in value:
+        if (
+            type(row) is not dict
+            or row.get("sessionID") != session
+            or not _message_id(ident := row.get("id"))
+            or ident in seen
+            or any(secret in ident for secret in hidden)
+            or row.get("type") not in ("user", "synthetic", "compaction", "move")
+            or row.get("delivery") not in ("queue", "steer")
+        ):
+            _refuse()
+        seen.add(ident)
+        if row["type"] != "user" or row["delivery"] != "queue":
+            continue
+        count += 1
+        if len(items) == LIVE_QUEUE_ROWS:
+            continue
+        payload = row.get("payload")
+        times = row.get("time")
+        if (
+            type(payload) is not dict
+            or type(text := payload.get("text")) is not str
+            or type(times) is not dict
+            or not _timestamp(times.get("created"))
+        ):
+            _refuse()
+        shown, clipped = _plain(text, MAX_TEXT_BYTES, hidden, multiline=True)
+        trimmed = text.strip()
+        undoable = (
+            not clipped
+            and shown == text
+            and bool(trimmed)
+            and not trimmed.startswith("/")
+            and not (
+                trimmed.startswith("!") and "\n" not in trimmed and len(trimmed) > 1
+            )
+            and payload.keys() <= {"text", "files", "agents", "skills", "metadata"}
+            and all(payload.get(key, []) == [] for key in ("files", "agents", "skills"))
+            and payload.get("metadata", {}) == {}
+        )
+        digest = sha256()
+        for chunk in encoder.iterencode(row):
+            digest.update(chunk.encode("utf-8"))
+        items.append(
+            {
+                "id": ident,
+                "revision": digest.hexdigest(),
+                "text": shown,
+                "truncated": clipped,
+                "undoable": undoable,
+            }
+        )
+    return {
+        "sessionID": session,
+        "count": count,
+        "items": items,
+        "large": len(raw) > 2 * 1024 * 1024,
+    }
+
+
+def _queue_action(text, session):
+    value = _json(text.encode("utf-8"))
+    if (
+        type(value) is not dict
+        or value.keys() != {"sessionID", "id", "revision", "action"}
+        or value["sessionID"] != session
+        or not _message_id(value["id"])
+        or type(value["revision"]) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", value["revision"]) is None
+        or value["action"] not in ("steer", "delete", "undo")
+    ):
+        _refuse()
+    return value["id"], value["revision"], value["action"]
 
 
 def _check_tool(part):

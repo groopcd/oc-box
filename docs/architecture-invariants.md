@@ -609,6 +609,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Answers use the private HTTP tunnel; a lost mutation receipt fences another
   send or form action. Native permission requests and unrelated form types use
   separate workflows.
+- **Live Studio queue**: Full Studio reads bounded summaries of the selected
+  session's native inbox on its own signed read slot. Queue actions recheck the
+  exact selected session and pending row on the ordered action path. Undo
+  reserves an empty, session-bound draft for exact plain text and restores it
+  only after a checked native cancellation event; a DELETE acknowledgement
+  alone can mean delivery won the race. Unconfirmed actions are not retried.
 - **Live Studio selection**: Keep the composer bound to the session confirmed by
   a transcript response. A lost or mismatched selection receipt blocks session
   send and command actions until the user selects a verified session again.

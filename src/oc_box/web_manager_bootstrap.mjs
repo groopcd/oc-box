@@ -180,8 +180,8 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12]);
-const sessionReadKinds = new Set([1, 10, 12]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17]);
+const sessionReadKinds = new Set([1, 10, 12, 17]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
 
 function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
@@ -226,6 +226,11 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let lastTranscriptKey = "";
   let chatActive = false;
   let chatPollTimer = null;
+  let queuePollTimer = null;
+  let queuePolling = false;
+  let queueRevision = 0;
+  let queuePollDelay = 1500;
+  let queue = null;
   let forceScrollEnd = false;
   let scrollEndRaf = null;
 
@@ -235,6 +240,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   function invalidateSessionReads() {
     readGeneration += 1;
+    queue?.reset(null);
     for (const kind of sessionReadKinds) {
       const read = reads.get(kind);
       if (!read) continue;
@@ -399,7 +405,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!current() || (reading ? reads.has(kind) : pending !== null) || ordinal >= 0xffffffff ||
         (sample !== null && (kind !== 1 || text !== ""))) throw new TypeError();
     if (readOnly && ((kind !== 1 && kind !== 3) || text !== "")) throw new TypeError();
-    if (liveRail && !canSend() && [2, 11, 13, 16].includes(kind)) {
+    if (liveRail && !canSend() && [2, 11, 13, 16, 18].includes(kind)) {
       return { status: "refused", message: "Select a session and wait for confirmation before sending." };
     }
     const abortRead = () => read?.abort.abort();
@@ -591,6 +597,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     markSessionOpened(newSid, sessionItem);
     syncRailActive(newSid, sessionItem?.title || "New chat");
     composer?.refresh();
+    scheduleQueuePoll(0);
     if (noticeMessage) composer?.setNotice?.(noticeMessage);
     return true;
   }
@@ -680,7 +687,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     : (liveRail && livePanelsMod?.createLiveComposerView)
       ? livePanelsMod.createLiveComposerView(composerMount, selection, composerSend, {
         canSend,
-        onInput: (text, ed) => slashApi?.onInput(text, ed),
+        onInput: (text, ed) => {
+          slashApi?.onInput(text, ed);
+          queue?.render();
+        },
         onKeyDown: (ev, ed) => slashApi?.onKeyDown(ev, ed) === true,
       })
       : modules[1].createStudioComposerView(composerMount, selection, composerSend, { retainUncertainty: true });
@@ -694,6 +704,32 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         finally { if (alive()) scheduleChatPoll(200); }
       }));
   }
+  const canWriteQueue = scope => active() && canSend() && scope === root && !pending && !opening;
+  if (liveRail && composer && livePanelsMod?.mountLiveQueue) {
+    queue = livePanelsMod.mountLiveQueue(composerMount, {
+      canWrite: canWriteQueue,
+      canUndo: scope => composer.canRestore(scope),
+      onChanged: () => { scheduleQueuePoll(0); scheduleChatPoll(200); },
+      respond: (scope, item, operation) => withPriority(async () => {
+        if (!canWriteQueue(scope)) return { status: "refused" };
+        const undo = operation === "undo";
+        const finishRestore = undo ? composer.reserveRestore(scope, item.text) : null;
+        if (undo && !finishRestore) return { status: "draft-not-empty" };
+        queueRevision += 1;
+        try {
+          const value = await action(18, JSON.stringify({
+            sessionID: scope.sessionID, id: item.id, revision: item.revision, action: operation,
+          }));
+          if (value?.status === "settled" && undo &&
+              (value.text !== item.text || !finishRestore(true))) return { status: "unconfirmed" };
+          return ["settled", "refused", "delivered"].includes(value?.status)
+            ? value : { status: "unconfirmed" };
+        } finally {
+          finishRestore?.(false);
+        }
+      }),
+    });
+  }
 
   function transcriptKey(sid, value) {
     if (!value || typeof value !== "object") return sid + "\0";
@@ -705,7 +741,10 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const act = value?.activity ?? null;
     chatActive = Boolean(act?.running || (act?.jobs > 0));
     transcript.setActivity?.(act);
-    if (value?.sessionID === root.sessionID) questions?.update(root, value.questions);
+    if (value?.sessionID === root.sessionID) {
+      questions?.update(root, value.questions);
+      if (boundSession === root.sessionID) queue?.reset(root);
+    }
   }
 
   async function load(first, sample = null) {
@@ -752,6 +791,61 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     }
   }
 
+  function stopQueuePoll() {
+    clearTimeout(queuePollTimer);
+    queuePollTimer = null;
+  }
+
+  function unconfirmSelection() {
+    boundSession = null;
+    composer?.refresh();
+    queue?.reset(null);
+    questions?.suspend();
+    notice.textContent = "Session selection could not be verified. Select a session to reconnect.";
+  }
+
+  async function pollQueue() {
+    if (queuePolling || queue.writing() || !active() || document.hidden ||
+        !readReady(17) || boundSession !== root.sessionID || root.sessionID === NEW_DRAFT_ID ||
+        document.querySelector("main")?.dataset?.layout === "manager") return;
+    const scope = root;
+    queue.reset(scope);
+    const generation = readGeneration;
+    const revision = queueRevision;
+    const current = () => active() && !document.hidden && root === scope &&
+      boundSession === scope.sessionID && generation === readGeneration &&
+      revision === queueRevision && !queue.writing();
+    queuePolling = true;
+    try {
+      const value = await action(17);
+      if (current()) {
+        if (typeof value?.sessionID === "string" && value.sessionID !== scope.sessionID) {
+          unconfirmSelection();
+        } else {
+          queuePollDelay = value?.large ? 5000 : 1500;
+          queue.update(scope, value);
+        }
+      }
+    } catch {
+      if (current()) {
+        queuePollDelay = 5000;
+        queue.suspend();
+      }
+    } finally {
+      queuePolling = false;
+    }
+  }
+
+  function scheduleQueuePoll(delay = queuePollDelay) {
+    stopQueuePoll();
+    if (!queue || !alive() || document.hidden) return;
+    queuePollTimer = setTimeout(async () => {
+      queuePollTimer = null;
+      await pollQueue();
+      if (queuePollTimer === null) scheduleQueuePoll();
+    }, delay);
+  }
+
   async function pollLiveTranscript() {
     if (!liveRail || !readReady(1) || reads.has(1) || document.hidden || mount.inert) return;
     if (document.querySelector("main")?.dataset?.layout === "manager") return;
@@ -763,10 +857,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const value = await action(1);
       if (!active() || root !== scope || generation !== readGeneration || switching) return;
       if (value?.sessionID !== sid) {
-        boundSession = null;
-        composer?.refresh();
-        questions?.suspend();
-        notice.textContent = "Session selection could not be verified. Select a session to reconnect.";
+        unconfirmSelection();
         return;
       }
       syncActivity(value);
@@ -916,9 +1007,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (document.hidden) {
       stopFollow();
       stopChatPoll();
+      stopQueuePoll();
+      queue?.suspend(false);
       questions?.suspend();
     } else if (liveRail && alive()) {
       scheduleChatPoll(350);
+      scheduleQueuePoll(0);
     }
     if (sendOnly) {
       stopOriginalCheck();
@@ -928,6 +1022,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   window.addEventListener("pagehide", () => {
     stopObservations();
     stopChatPoll();
+    stopQueuePoll();
     if (scrollEndRaf !== null) {
       cancelAnimationFrame(scrollEndRaf);
       scrollEndRaf = null;
@@ -937,6 +1032,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     transcript.clear();
     composer?.clear();
     questions?.clear();
+    queue?.clear();
     if (draft) draft.value = "";
     mount.hidden = true;
   }, { once: true });
@@ -1021,6 +1117,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
           composer?.refresh();
           if (boundSession !== null) {
             scheduleChatPoll();
+            scheduleQueuePoll(0);
             if (refreshSidebar) void refreshSidebar();
           }
         }
@@ -1099,6 +1196,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   if (viewStatus) viewStatus.textContent = "Chat is visible. Original OpenCode has not been opened.";
   controls();
   composer?.refresh();
+  scheduleQueuePoll(0);
   void load(true).finally(() => {
     if (refreshRail) void refreshRail({ wait: true }).finally(() => {
       if (refreshSidebar) void refreshSidebar();

@@ -3327,6 +3327,48 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   flex: 0 0 auto;
 }
 
+.studio-queue {
+  padding: 8px 14px;
+  border-top: 1px solid var(--workspace-line);
+  background: var(--workspace-surface);
+  max-height: 24vh;
+  overflow: auto;
+  flex: 0 0 auto;
+}
+
+.studio-queue h3,
+.studio-queue-notice {
+  margin: 0 0 4px;
+}
+
+.studio-queue-notice {
+  color: var(--workspace-muted);
+}
+
+.studio-queue-item > summary {
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.studio-queue-item:not([open]) > .studio-queue-preview {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.studio-queue-item[open] > .studio-queue-preview,
+.studio-queue-recovery-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.studio-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+
 .studio-answered-questions {
   margin: 8px 0;
   padding: 8px 12px;

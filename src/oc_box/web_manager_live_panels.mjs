@@ -2757,6 +2757,156 @@ export function mountLiveQuestions(mount, respond) {
   return { update, suspend, clear };
 }
 
+export function mountLiveQueue(mount, { respond, canWrite, canUndo, onChanged }) {
+  const document = mount.ownerDocument;
+  const panel = _liveEl(document, "section", "studio-queue");
+  const heading = _liveEl(document, "h3");
+  heading.id = "studio-queue-heading";
+  panel.setAttribute("aria-labelledby", heading.id);
+  const notice = _liveEl(document, "p", "studio-queue-notice");
+  notice.setAttribute("role", "status");
+  const availability = _liveEl(document, "p", "studio-queue-notice");
+  availability.setAttribute("role", "status");
+  const list = _liveEl(document, "div", "studio-queue-list");
+  const recovery = _liveEl(document, "details", "studio-queue-item");
+  const recoveryText = _liveEl(document, "pre", "studio-queue-recovery-text");
+  recovery.append(_liveEl(document, "summary", "", "Recovery copy from unconfirmed Undo"), recoveryText);
+  panel.append(heading, availability, notice, list, recovery);
+  mount.parentNode.insertBefore(panel, mount);
+  const rows = new Map();
+  let scope = null, count = 0, fresh = false, writing = null, savedCopy = null, message = "";
+  let unavailable = false, uncertain = false;
+
+  function render() {
+    const showCopy = scope !== null && savedCopy?.sessionID === scope.sessionID;
+    recovery.hidden = !showCopy;
+    const copy = showCopy ? savedCopy.text : "";
+    if (recoveryText.textContent !== copy) recoveryText.textContent = copy;
+    const title = count ? `${count} queued` : "Prompt queue";
+    if (heading.textContent !== title) heading.textContent = title;
+    const state = unavailable ? "Queue unavailable in Studio. Manage queued prompts in OpenCode."
+      : count > rows.size ? "More queued prompts are available in OpenCode." : "";
+    if (availability.textContent !== state) availability.textContent = state;
+    availability.hidden = !state;
+    if (notice.textContent !== message) notice.textContent = message;
+    notice.hidden = !message;
+    panel.hidden = !count && !showCopy && !message && !state;
+    for (const row of rows.values()) {
+      const available = fresh && writing === null && !uncertain && canWrite(scope);
+      row.steer.disabled = row.remove.disabled = !available;
+      row.undo.disabled = !available || !row.item.undoable || !canUndo(scope);
+      row.undo.title = !row.item.undoable
+        ? "Undo this prompt in OpenCode to preserve its full content."
+        : !canUndo(scope) ? "Empty the composer before undoing a queued prompt." : "";
+    }
+  }
+
+  function reset(next) {
+    if (scope === next) return;
+    scope = next;
+    count = 0;
+    fresh = false;
+    unavailable = false;
+    message = "";
+    rows.clear();
+    list.replaceChildren();
+    render();
+  }
+
+  function makeRow(item) {
+    const node = _liveEl(document, "details", "studio-queue-item");
+    const summary = _liveEl(document, "summary", "studio-queue-preview", item.text || "Queued prompt with attachments");
+    if (item.truncated) summary.textContent += "…";
+    const actions = _liveEl(document, "div", "studio-queue-actions");
+    const button = (label, action) => {
+      const control = _liveEl(document, "button", "", label);
+      control.type = "button";
+      control.addEventListener("click", async event => {
+        if (!event.isTrusted || control.disabled || writing !== null || !fresh ||
+            !canWrite(scope) || rows.get(item.id)?.item !== item) return;
+        const request = { scope, item };
+        writing = request;
+        message = "";
+        render();
+        let result;
+        try { result = await respond(request.scope, item, action); }
+        catch { result = { status: "unconfirmed" }; }
+        if (writing !== request) return;
+        writing = null;
+        fresh = false;
+        if (result?.status === "unconfirmed") {
+          uncertain = true;
+          if (action === "undo") savedCopy = { sessionID: request.scope.sessionID, text: item.text };
+        }
+        if (scope === request.scope && result?.status !== "settled") {
+          message = result?.status === "draft-not-empty"
+            ? "Empty the composer before undoing a queued prompt."
+            : result?.status === "delivered"
+              ? "OpenCode already delivered this prompt. Nothing was restored."
+            : result?.status === "unconfirmed"
+              ? "Queue action unconfirmed. Check OpenCode before trying again."
+              : "OpenCode did not accept the queue action. The prompt may already have been delivered.";
+        }
+        render();
+        onChanged();
+      });
+      actions.append(control);
+      return control;
+    };
+    const steer = button("Steer", "steer");
+    const remove = button("Delete", "delete");
+    const undo = button("Undo to draft", "undo");
+    node.append(summary, actions);
+    return { item, node, steer, remove, undo };
+  }
+
+  function suspend(report = true) {
+    fresh = false;
+    if (report && scope) unavailable = true;
+    render();
+  }
+
+  function update(nextScope, value) {
+    if (writing !== null) return;
+    const items = value?.items;
+    if (value?.sessionID !== nextScope?.sessionID || !Array.isArray(items) || items.length > 32 ||
+        !Number.isSafeInteger(value.count) || value.count < items.length ||
+        !items.every(item => item && /^msg_[A-Za-z0-9_-]{1,124}$/u.test(item.id) &&
+          /^[0-9a-f]{64}$/u.test(item.revision) && typeof item.text === "string" &&
+          typeof item.truncated === "boolean" && typeof item.undoable === "boolean")) {
+      suspend();
+      return;
+    }
+    const keys = new Set(items.map(item => item.id));
+    if (keys.size !== items.length) { suspend(); return; }
+    reset(nextScope);
+    for (const [id, row] of rows) {
+      if (keys.has(id)) continue;
+      row.node.remove();
+      rows.delete(id);
+    }
+    for (const [index, item] of items.entries()) {
+      if (rows.get(item.id)?.item.revision !== item.revision) {
+        rows.get(item.id)?.node.remove();
+        rows.set(item.id, makeRow(item));
+      }
+      const row = rows.get(item.id);
+      const at = list.children[index] ?? null;
+      if (row.node !== at) list.insertBefore(row.node, at);
+    }
+    count = value.count;
+    fresh = true;
+    unavailable = false;
+    render();
+  }
+
+  render();
+  return {
+    update, suspend, reset, render, writing: () => writing !== null,
+    clear: () => { writing = savedCopy = null; uncertain = false; reset(null); render(); },
+  };
+}
+
 export function postBinaryWithProgress(url, body, signal, onProgress, maxReplyBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new TypeError("Aborted")); return; }
@@ -2949,6 +3099,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   let editor = null;
   let draft = null;
   let pending = null;
+  let restoring = null;
   let composing = false;
   let staging = false;
 
@@ -3072,10 +3223,11 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
 
   function render() {
     mount.hidden = draft === null;
-    if (editor) editor.disabled = draft === null;
+    const isRestoring = restoring !== null && restoring === draft;
+    if (editor) editor.disabled = draft === null || isRestoring;
     const isSending = draft !== null && pending !== null && pending === draft;
-    attachBtn.disabled = draft === null || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
-    button.disabled = options.canSend?.() === false || !draft?.valid || pending !== null || staging || composing ||
+    attachBtn.disabled = draft === null || isRestoring || pending !== null || staging || (draft?.files.length ?? 0) >= _COMP_MAX_FILES;
+    button.disabled = options.canSend?.() === false || !draft?.valid || isRestoring || pending !== null || staging || composing ||
       (editor !== null && editor.value !== draft.text);
     button.classList.toggle("is-sending", isSending);
     button.setAttribute("aria-busy", String(isSending));
@@ -3083,6 +3235,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     if (sendLabel.textContent !== label) sendLabel.textContent = label;
     renderTray();
     const copy = draft === null ? ""
+      : isRestoring ? "Waiting for OpenCode to cancel the queued prompt…"
       : staging ? "Reading attachment…"
       : pending === null ? draft.notice
       : pending === draft ? (draft.notice || "Sending to native OpenCode…") : "Waiting for a previous Send to settle…";
@@ -3091,7 +3244,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
 
   async function stageFiles(fileList) {
     const owner = draft;
-    if (!owner || !stillCurrent(owner) || pending !== null) return;
+    if (!owner || owner === restoring || !stillCurrent(owner) || pending !== null) return;
     const incoming = Array.from(fileList || []).filter(f => f && typeof f.size === "number");
     if (incoming.length === 0) return;
     staging = true;
@@ -3148,7 +3301,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
 
   async function triggerSend() {
     const owner = draft;
-    if (options.canSend?.() === false || owner === null || pending !== null || staging || composing ||
+    if (options.canSend?.() === false || owner === null || owner === restoring || pending !== null || staging || composing ||
         !owner.valid || !stillCurrent(owner) || editor.value !== owner.text) return;
     const revision = owner.revision;
     const text = owner.text;
@@ -3203,6 +3356,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
 
   function clear() {
     savedDrafts.clear();
+    restoring = null;
     draft = null;
     composing = false;
     staging = false;
@@ -3217,7 +3371,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     editor.setAttribute("aria-describedby", noteID);
     editor.placeholder = "Ask about the workspace… (Enter to send, Shift+Enter for newline, drop/paste images or files)";
     editor.addEventListener("input", ev => {
-      if (!ev.isTrusted || draft === null || !stillCurrent(draft)) return;
+      if (!ev.isTrusted || draft === null || draft === restoring || !stillCurrent(draft)) return;
       if (!ev.isComposing) composing = false;
       const val = editor.value;
       if (val !== draft.text) draft.revision = {};
@@ -3353,7 +3507,7 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   }
 
   function setText(nextText, { focusEditor = true } = {}) {
-    if (!draft || !editor || pending !== null) return;
+    if (!draft || !editor || draft === restoring || pending !== null) return;
     const str = String(nextText ?? "");
     if (str.length > _COMP_MAX_TEXT) return;
     editor.value = str;
@@ -3378,10 +3532,48 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
   function getText() { return draft?.text ?? ""; }
   function getFiles() { return draft ? draft.files.map(({ name, mime, data }) => ({ name, mime, data })) : []; }
 
+  function canRestore(scope) {
+    return !!draft && sameSel(draft.selection, scope) && sameSel(draft.selection, current()) &&
+      pending === null && restoring === null && !composing && !staging &&
+      draft.text === "" && editor?.value === "" && draft.files.length === 0;
+  }
+
+  function reserveRestore(scope, text) {
+    if (!canRestore(scope) || typeof text !== "string" || !text.trim() ||
+        _LIVE_ENCODER.encode(text).byteLength > _COMP_MAX_TEXT || _COMP_CONTROLS.test(text)) return null;
+    const owner = draft;
+    restoring = owner;
+    render();
+    return commit => {
+      if (restoring !== owner) return false;
+      restoring = null;
+      if (!commit) { render(); return true; }
+      if (draft !== owner && (draft?.selection.sessionID === scope.sessionID || savedDrafts.has(scope.sessionID))) {
+        render();
+        return false;
+      }
+      owner.text = text;
+      owner.revision = {};
+      owner.notice = "Prompt restored to the draft.";
+      revalidate(owner);
+      if (draft === owner) {
+        editor.value = text;
+        options.onInput?.(text, editor);
+        render();
+        focus();
+      } else {
+        saveDraftForSession(owner);
+        render();
+      }
+      return true;
+    };
+  }
+
   clear();
   mount.append(compose, note, status);
   return Object.freeze({
-    refresh, clear, focus, setText, setNotice, getText, getFiles, triggerSend, composeEl: compose,
+    refresh, clear, focus, setText, setNotice, getText, getFiles, triggerSend,
+    canRestore, reserveRestore, composeEl: compose,
   });
 }
 

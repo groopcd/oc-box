@@ -47,8 +47,8 @@ _RESERVE_SECONDS = 20
 _SIZE = 32
 _CHAT_KEY = b"oc-box/studio-manager/chat-key/v1\0"
 _CHAT_ACTION = b"oc-box/studio-manager/chat-action/v1\0"
-_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12})
-_CHAT_SESSION_READS = frozenset({1, 10, 12})
+_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17})
+_CHAT_SESSION_READS = frozenset({1, 10, 12, 17})
 _CHAT_SELECTION_ACTIONS = frozenset({4, 13, 14})
 _ORIGINAL_MOUNT = b"oc-box/studio-manager/original-mount/v1\0"
 
@@ -1111,12 +1111,13 @@ class _Possession:
             selection_action = live_panels and kind in _CHAT_SELECTION_ACTIONS
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
-            live_read_op = kind in (6, 8, 10, 12) and live_panels
+            live_read_op = kind in (6, 8, 10, 12, 17) and live_panels
             live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
             live_send_attach = kind == 11 and live_panels
             live_command_op = kind in (13, 14) and live_panels
             live_preview_op = kind == 15 and live_panels
             live_question_op = kind == 16 and live_panels
+            live_queue_write = kind == 18 and live_panels
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
                 if (live_send_attach or live_command_op)
@@ -1125,8 +1126,10 @@ class _Possession:
             if len(body_view) > max_body:
                 return
             if (
-                (kind in (1, 3, 5, 6, 8, 10, 12) and len(body_view) != 0)
-                or (kind in (2, 4, 7, 9, 11, 13, 14, 15, 16) and len(body_view) == 0)
+                (kind in (1, 3, 5, 6, 8, 10, 12, 17) and len(body_view) != 0)
+                or (
+                    kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18) and len(body_view) == 0
+                )
                 or (
                     kind not in (1, 2, 3)
                     and not live_switch
@@ -1137,6 +1140,7 @@ class _Possession:
                     and not live_command_op
                     and not live_preview_op
                     and not live_question_op
+                    and not live_queue_write
                 )
             ):
                 return
@@ -1167,7 +1171,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -1180,7 +1184,7 @@ class _Possession:
             if body_view is not None:
                 body_view.release()
             view.release()
-        is_send = kind in (2, 11, 16)
+        is_send = kind in (2, 11, 16, 18)
         if kind in (13, 14) and isinstance(text, str):
             try:
                 parsed_cmd = json.loads(text)
@@ -1231,6 +1235,7 @@ class _Possession:
                 or live_command_op
                 or live_preview_op
                 or live_question_op
+                or live_queue_write
             )
             attempt = _ChatAttempt(
                 grant,
@@ -1249,6 +1254,7 @@ class _Possession:
                             or live_command_op
                             or live_preview_op
                             or live_question_op
+                            or live_queue_write
                         )
                     )
                     else None
@@ -1323,13 +1329,12 @@ class _Possession:
                     if value == "unconfirmed":
                         self._chat_send_blocked = True
                 value = {"status": value}
-            elif kind in (11, 16):
+            elif kind in (11, 16, 18):
                 done = "queued" if kind == 11 else "settled"
-                if type(value) is not dict or value.get("status") not in (
-                    done,
-                    "refused",
-                    "unconfirmed",
-                ):
+                allowed = (done, "refused", "unconfirmed")
+                if kind == 18:
+                    allowed += ("delivered",)
+                if type(value) is not dict or value.get("status") not in allowed:
                     return
                 if value.get("status") == "unconfirmed":
                     with self._lock:
