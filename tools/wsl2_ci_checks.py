@@ -9,7 +9,9 @@ Never touches real host workspaces or real credentials.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +20,7 @@ import pty
 import select
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -811,7 +814,24 @@ def cmd_studio_bridge(args):
     ready_file = Path(args.ready_file)
     stop_file = Path(args.stop_file)
 
-    sys.path.insert(0, str(repo / "src"))
+    wheel = Path(args.published_wheel)
+    with wheel.open("rb") as asset:
+        if (
+            hashlib.file_digest(asset, "sha256").hexdigest()
+            != "d739b48c6e69a4f9c199507f26822d5cd86597146823c3dd27c03734edefa31f"
+        ):
+            raise SystemExit("Published Studio wheel checksum mismatch")
+    from zipfile import ZipFile
+
+    stack = ExitStack()
+    distribution = Path(
+        stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="oc-box-verified-wheel-")
+        )
+    )
+    with ZipFile(wheel) as package:
+        package.extractall(distribution)
+    sys.path.insert(0, str(distribution))
     smoke_path = repo / "tests" / "smoke_web_studio_live_v2.py"
     spec = importlib.util.spec_from_file_location(
         "smoke_web_studio_live_v2", smoke_path
@@ -827,12 +847,15 @@ def cmd_studio_bridge(args):
         web_manager_native_pair as pairing,
         web_manager_reservations as ports,
         web_named_protocol,
+        web_ssl,
         web_studio_attach as attach,
         workspace_control,
         workspace_service as service,
     )
 
-    with tempfile.TemporaryDirectory(prefix="oc-box-wsl2-studio-") as td:
+    if not Path(box.__file__).is_relative_to(distribution):
+        raise SystemExit("Studio did not import from the verified published wheel")
+    with stack, tempfile.TemporaryDirectory(prefix="oc-box-wsl2-studio-") as td:
         root = Path(td)
         home = root / "home"
         state = root / "state"
@@ -900,19 +923,32 @@ def cmd_studio_bridge(args):
                     attached = attach.AttachedStudioOwner(
                         box, ws_path, ws_data, connection, owning=False
                     )
-                    allocation = ports.DualReservations()
+                    allocation = ports.DualReservations(scheme="https")
                     pair = allocation.take()
+                    bundle = stack.enter_context(
+                        web_ssl.open_studio_tls(
+                            pair.manager.hostname,
+                            pair.native.hostname,
+                            mode="ephemeral-ca",
+                            nss_roots=[root / "no-initialized-nss"],
+                            leases_dir=root / "ca-leases",
+                        )
+                    )
+                    if (
+                        bundle.mode != "self-signed"
+                        or "No initialized Brave/Chromium/Firefox NSS"
+                        not in bundle.warning
+                    ):
+                        raise RuntimeError(
+                            "The published WSL Studio did not select the reported NSS fallback"
+                        )
                     transport = pairing.OriginalPairTransport(
                         attached, allocation, pair
                     )
                     attached._reviewed_gateway = transport
                     state_obj = transport.bind(
                         before_mount=True,
-                        stock_mount=True,
-                        stock_events=True,
                         stock_session=session_id,
-                        stock_send=True,
-                        stock_composer=True,
                         manager_page=True,
                         manager_workspace_reads=True,
                         manager_settings=True,
@@ -921,6 +957,12 @@ def cmd_studio_bridge(args):
                         auto_panels=True,
                         single_lifetime_terminal=False,
                         grant_seconds=attach.LIVE_GRANT_SECONDS,
+                        tls={
+                            ports.Role.MANAGER: bundle.manager_ctx,
+                            ports.Role.NATIVE: bundle.native_ctx,
+                        },
+                        tls_bounce=True,
+                        reserve_ttl=300,
                     )
                     probe_sock = None
                     try:
@@ -961,7 +1003,22 @@ def cmd_studio_bridge(args):
 
                         threading.Thread(target=_serve_peer_probe, daemon=True).start()
 
-                        # Emit ONLY non-secret public host/port metadata for Windows probes.
+                        # Public certificate pin for this known disposable listener.
+                        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        context.check_hostname = False
+                        context.verify_mode = ssl.CERT_NONE
+
+                        def fingerprint(endpoint):
+                            with socket.create_connection(
+                                endpoint.address, timeout=5
+                            ) as raw:
+                                with context.wrap_socket(
+                                    raw, server_hostname=endpoint.hostname
+                                ) as tls:
+                                    return hashlib.sha256(
+                                        tls.getpeercert(binary_form=True)
+                                    ).hexdigest()
+
                         meta = {
                             "mgr_host": pair.manager.authority,
                             "mgr_hostname": pair.manager.authority.rsplit(":", 1)[0],
@@ -970,6 +1027,10 @@ def cmd_studio_bridge(args):
                             "nat_hostname": pair.native.authority.rsplit(":", 1)[0],
                             "nat_port": pair.native.address[1],
                             "peer_probe_port": peer_probe_port,
+                            "mgr_certificate_sha256": fingerprint(pair.manager),
+                            "nat_certificate_sha256": fingerprint(pair.native),
+                            "published_version": "2.1.81.dev0",
+                            "tls_fallback": "missing-nss-self-signed",
                         }
                         ready_file.parent.mkdir(parents=True, exist_ok=True)
                         tmp_ready = ready_file.with_suffix(".tmp")
@@ -1102,6 +1163,7 @@ def main(argv=None):
     sb.add_argument("--ready-file", required=True)
     sb.add_argument("--stop-file", required=True)
     sb.add_argument("--max-wait", type=int, default=60)
+    sb.add_argument("--published-wheel", required=True)
     sb.set_defaults(func=cmd_studio_bridge)
 
     ss = sub.add_parser(

@@ -125,6 +125,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
 
       - name: Phase 2 — Install, doctor, vault PTY, and V1/V2 smoke checks inside WSL2
+        if: false # This temporary branch probes the already published package only.
         run: |
           $ErrorActionPreference = 'Stop'
           wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
@@ -148,6 +149,7 @@ jobs:
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Phase 3a — Live rootless Podman fixtures and ext4 vs Windows DrvFs boundaries
+        if: false
         run: |
           $ErrorActionPreference = 'Stop'
           $drvfsWin = Join-Path $env:WSL_WORK_DIR 'drvfs-probe'
@@ -184,7 +186,7 @@ jobs:
           $winContent = (Get-Content -Path $winSentinel -Raw).Trim()
           if ($winContent -ne 'drvfs-ok') { throw "Unexpected DrvFs sentinel content on Windows: $winContent" }
 
-      - name: Phase 3b — Windows Host to WSL2 127.0.0.1 Studio loopback forwarding probe
+      - name: Verify the published 2.1.81.dev0 Studio HTTPS fallback in WSL 2
         if: ${{ !cancelled() && steps.stage_source.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -194,14 +196,24 @@ jobs:
           $stopWin = Join-Path $bridgeWin 'stop.flag'
           $stdoutLog = Join-Path $bridgeWin 'bridge-stdout.log'
           $stderrLog = Join-Path $bridgeWin 'bridge-stderr.log'
-          $bridgeWsl = (wsl.exe -d $env:WSL_DISTRO -u root -- wslpath -a ($bridgeWin -replace '\\', '/')).Trim()
+          $bridgePath = $bridgeWin.Replace('\', '/')
+          $bridgeWsl = (wsl.exe -d $env:WSL_DISTRO -u root '--' wslpath -a $bridgePath).Trim()
           if ($LASTEXITCODE -ne 0) { throw "wslpath for studio-bridge failed" }
+          $wheelName = 'oc_box-2.1.81.dev0-py3-none-any.whl'
+          $wheel = Join-Path $bridgeWin $wheelName
+          Invoke-WebRequest -Uri "https://github.com/groopcd/oc-box/releases/download/v2.1.81.dev0/$wheelName" -OutFile $wheel -TimeoutSec 45
+          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ine 'd739b48c6e69a4f9c199507f26822d5cd86597146823c3dd27c03734edefa31f') {
+            throw 'Published wheel checksum mismatch'
+          }
+          wsl.exe -d $env:WSL_DISTRO -u root '--' apt-get '-qq' '-y' '--no-install-recommends' install libnss3-tools
+          if ($LASTEXITCODE -ne 0) { throw 'Could not provision the NSS detection helper' }
 
           $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList @(
             '-d', $env:WSL_DISTRO, '-u', 'tester', '--',
             'python3', '-B', '/home/tester/src/oc-box/tools/wsl2_ci_checks.py', 'studio-bridge',
             '--repo', '/home/tester/src/oc-box',
             '--opencode-v2', '/home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode',
+            '--published-wheel', "$bridgeWsl/$wheelName",
             '--ready-file', "$bridgeWsl/ready.json",
             '--stop-file', "$bridgeWsl/stop.flag",
             '--max-wait', '60'
@@ -226,12 +238,30 @@ jobs:
             $mgrHostname = [string]$meta.mgr_hostname
             $natPort = [int]$meta.nat_port
             $natHost = [string]$meta.nat_host
+            $natHostname = [string]$meta.nat_hostname
             $peerProbePort = [int]$meta.peer_probe_port
 
+            Add-Type -TypeDefinition @'
+            using System;
+            using System.IO;
+            using System.Net.Security;
+            using System.Security.Cryptography;
+            public static class PublishedStudioTlsProbe {
+              public static SslStream Connect(Stream stream, string name, string pin) {
+                var tls = new SslStream(stream, false, (sender, cert, chain, errors) =>
+                  cert != null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == 0 &&
+                  String.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), pin, StringComparison.OrdinalIgnoreCase));
+                tls.AuthenticateAsClient(name);
+                return tls;
+              }
+            }
+          '@
             function Invoke-RawLoopbackHttp {
               param(
                 [int]$Port,
-                [string]$RawRequest
+                [string]$RawRequest,
+                [string]$ServerName,
+                [string]$CertificatePin
               )
               $client = [System.Net.Sockets.TcpClient]::new()
               try {
@@ -239,6 +269,9 @@ jobs:
                 $client.SendTimeout = 15000
                 $client.Connect('127.0.0.1', $Port)
                 $stream = $client.GetStream()
+                if ($ServerName) {
+                  $stream = [PublishedStudioTlsProbe]::Connect($stream, $ServerName, $CertificatePin)
+                }
                 $reqBytes = [System.Text.Encoding]::ASCII.GetBytes($RawRequest)
                 $stream.Write($reqBytes, 0, $reqBytes.Length)
                 $stream.Flush()
@@ -270,7 +303,7 @@ jobs:
             $relayPeerIp = $peerResp.RawHeaders.Trim()
 
             # 1. Manager document over Windows -> WSL2 127.0.0.1 localhostForwarding
-            $studioResp = Invoke-RawLoopbackHttp -Port $mgrPort `
+            $studioResp = Invoke-RawLoopbackHttp -Port $mgrPort -ServerName $mgrHostname -CertificatePin $meta.mgr_certificate_sha256 `
               -RawRequest "GET /studio HTTP/1.1`r`nHost: $mgrHost`r`nConnection: close`r`n`r`n"
             if ($studioResp.StatusCode -ne 200) {
               throw "GET /studio returned status=$($studioResp.StatusCode) relay_peer=$relayPeerIp"
@@ -286,14 +319,14 @@ jobs:
             }
 
             # 2. Pre-enrollment native frame MUST fail closed (requires REGISTERED/PINNED phase)
-            $frameResp = Invoke-RawLoopbackHttp -Port $natPort `
+            $frameResp = Invoke-RawLoopbackHttp -Port $natPort -ServerName $natHostname -CertificatePin $meta.nat_certificate_sha256 `
               -RawRequest "GET /oc-box/studio/frame HTTP/1.1`r`nHost: $natHost`r`nConnection: close`r`n`r`n"
             if ($frameResp.StatusCode -eq 200) {
               throw "Pre-enrollment GET /oc-box/studio/frame unexpectedly returned 200"
             }
 
             # 3. Wrong Host header (127.0.0.1 instead of pinned *.localhost authority) MUST fail closed
-            $wrongHostResp = Invoke-RawLoopbackHttp -Port $mgrPort `
+            $wrongHostResp = Invoke-RawLoopbackHttp -Port $mgrPort -ServerName $mgrHostname -CertificatePin $meta.mgr_certificate_sha256 `
               -RawRequest "GET /studio HTTP/1.1`r`nHost: 127.0.0.1:$mgrPort`r`nConnection: close`r`n`r`n"
             if ($wrongHostResp.StatusCode -eq 200) {
               throw "GET /studio with mismatched Host header unexpectedly returned 200"
@@ -301,8 +334,8 @@ jobs:
 
             # 4. Unauthenticated POST /studio must fail closed (closed/0 or 4xx, never 200)
             $badBody = 'invite=invalid&key=invalid'
-            $unauthReq = "POST /studio HTTP/1.1`r`nHost: $mgrHost`r`nOrigin: http://$mgrHost`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Length: $($badBody.Length)`r`nConnection: close`r`n`r`n$badBody"
-            $unauthResp = Invoke-RawLoopbackHttp -Port $mgrPort -RawRequest $unauthReq
+            $unauthReq = "POST /studio HTTP/1.1`r`nHost: $mgrHost`r`nOrigin: https://$mgrHost`r`nContent-Type: application/x-www-form-urlencoded`r`nContent-Length: $($badBody.Length)`r`nConnection: close`r`n`r`n$badBody"
+            $unauthResp = Invoke-RawLoopbackHttp -Port $mgrPort -ServerName $mgrHostname -CertificatePin $meta.mgr_certificate_sha256 -RawRequest $unauthReq
             if ($unauthResp.StatusCode -eq 200 -or ($unauthResp.StatusCode -ne 0 -and ($unauthResp.StatusCode -lt 400 -or $unauthResp.StatusCode -ge 500))) {
               throw "Unauthenticated POST /studio expected fail-closed rejection, got $($unauthResp.StatusCode)"
             }
@@ -320,6 +353,8 @@ jobs:
 
             $loopbackReport = [ordered]@{
               phase                                = 'phase-3b-windows-to-wsl2-studio-loopback'
+              published_version                    = $meta.published_version
+              tls_fallback                         = $meta.tls_fallback
               wsl2_localhost_relay_peer_ip         = $relayPeerIp
               manager_studio_http_status           = [int]$studioResp.StatusCode
               manager_live_markers_present         = $true
