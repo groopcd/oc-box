@@ -14,18 +14,44 @@ class FakeElement {
     this.className = "";
     this.id = "";
     this.children = [];
+    this.parentNode = null;
     this.attrs = new Map();
     this.style = {};
     this._text = "";
+    this.classList = {
+      toggle: (name, enabled) => {
+        const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+        if (enabled) classes.add(name);
+        else classes.delete(name);
+        this.className = [...classes].join(" ");
+      },
+    };
   }
+  get firstChild() { return this.children[0] ?? null; }
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   append(...nodes) {
     for (const n of nodes) {
-      this.children.push(typeof n === "string" ? new FakeText(n) : n);
+      this.insertBefore(typeof n === "string" ? new FakeText(n) : n, null);
     }
   }
-  replaceChildren(...nodes) { this.children = []; this._text = ""; this.append(...nodes); }
+  insertBefore(node, ref) {
+    node.parentNode?.removeChild(node);
+    node.parentNode = this;
+    const index = ref === null ? this.children.length : this.children.indexOf(ref);
+    this.children.splice(index, 0, node);
+  }
+  removeChild(node) {
+    const index = this.children.indexOf(node);
+    if (index < 0) throw new Error("Node is not a child");
+    this.children.splice(index, 1);
+    node.parentNode = null;
+  }
+  replaceChildren(...nodes) {
+    for (const node of [...this.children]) this.removeChild(node);
+    this._text = "";
+    this.append(...nodes);
+  }
   hasChildNodes() { return this.children.length > 0 || this._text.length > 0; }
   set textContent(v) { this.children = []; this._text = String(v); }
   get textContent() {
@@ -129,13 +155,59 @@ test("createLiveTranscriptView accepts unclipped >4 KiB assistant messages and k
   assert.equal(articles[1].findAll(n => n.className.includes("transcript-clipped")).length, 0);
 });
 
+test("Live transcript reuses validated rows across refresh, but never across generations", () => {
+  const doc = fakeDocument();
+  const mount = doc.createElement("div");
+  mount.id = "workspace-studio-transcript";
+  let generation = 1;
+  const view = createLiveTranscriptView(mount, () => ({ sessionID: "ses_live", generation }));
+  const initial = {
+    sessionID: "ses_live", title: "Initial title", hasEarlier: false,
+    messages: [
+      { id: "msg_stable", role: "assistant", text: "**Keep this DOM**", truncated: false },
+      { id: "msg_stream", role: "assistant", text: "First part", truncated: false },
+    ],
+  };
+  const articles = () => mount.findAll(node => node.localName === "article");
+  assert(view.commit(view.begin(), initial));
+  const [stable, stream] = articles();
+  const stableMarkdown = stable.findAll(node => node.className === "studio-md")[0];
+  const next = {
+    ...initial, title: "New title", hasEarlier: true, revert: { messageID: "msg_stream" },
+    messages: [
+      { ...initial.messages[0], completed: 1 },
+      { ...initial.messages[1], text: "First part and second part" },
+      { id: "msg_file", role: "user", text: "", truncated: false, files: [{ name: "file.txt", mime: "text/plain" }] },
+    ],
+  };
+  assert(view.commit(view.beginRefresh(), next));
+  assert.equal(articles()[0], stable);
+  assert.equal(stable.findAll(node => node.className === "studio-md")[0], stableMarkdown);
+  assert.notEqual(articles()[1], stream);
+  assert.match(articles()[1].textContent, /second part/);
+  assert.match(articles()[2].textContent, /file\.txt/);
+  assert.match(articles()[2].className, /\bis-reverted\b/);
+
+  const { revert: _revert, ...restored } = next;
+  const file = articles()[2];
+  assert(view.commit(view.beginRefresh(), { ...restored, messages: [next.messages[2], next.messages[0]] }));
+  assert.deepEqual(articles(), [file, stable]);
+  assert.doesNotMatch(file.className, /\bis-reverted\b/);
+  assert(!view.commit(view.beginRefresh(), { ...next, messages: [next.messages[0], next.messages[0]] }));
+  assert.deepEqual(articles(), [file, stable]);
+
+  const stale = view.beginRefresh();
+  generation += 2;
+  assert(!view.commit(stale, next));
+  assert(view.commit(view.begin(), next));
+  assert.notEqual(articles()[0], stable);
+});
+
 test("createLiveTranscriptView renders and updates persistent thinking/tool activity bar without breaking transcript", () => {
   const doc = fakeDocument();
   const container = doc.createElement("div");
   const mount = doc.createElement("div");
   mount.id = "workspace-studio-transcript";
-  mount.parentNode = container;
-  container.insertBefore = (node) => { container.children.push(node); node.parentNode = container; };
   container.append(mount);
   const view = createLiveTranscriptView(mount, () => ({ sessionID: "ses_act1", generation: 1 }));
   const ticket = view.begin();

@@ -58,39 +58,63 @@ const fmtPct = v => (typeof v === "number" && Number.isFinite(v)) ? `${(Math.rou
 const clampPct = v => (typeof v === "number" && Number.isFinite(v)) ? Math.max(0, Math.min(100, v)) : 0;
 const toneFor = pct => pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
 
-function makeSparkline(document, values, colorClass) {
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// Reconcile direct children supplied by the component. Leave nodes already in
+// place attached, so unrelated updates preserve focus and browser state.
+function orderChildren(parent, nodes) {
+  const wanted = new Set(nodes);
+  for (const child of Array.from(parent.children)) {
+    if (!wanted.has(child)) parent.removeChild(child);
+  }
+  for (const [index, node] of nodes.entries()) {
+    const before = parent.children[index] ?? null;
+    if (node === before) continue;
+    if (node.parentNode === parent && typeof parent.moveBefore === "function") parent.moveBefore(node, before);
+    else parent.insertBefore(node, before);
+  }
+}
+
+function makeSparkline(document, colorClass) {
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("class", `studio-spark studio-spark-${colorClass}`);
   svg.setAttribute("viewBox", "0 0 180 34");
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("aria-hidden", "true");
-  const pts = values.slice(-60);
-  if (pts.length >= 2) {
-    const step = 180 / Math.max(1, pts.length - 1);
-    const coords = pts.map((v, i) => {
+  const area = document.createElementNS(svgNS, "polygon");
+  area.setAttribute("class", "studio-spark-fill");
+  const line = document.createElementNS(svgNS, "polyline");
+  line.setAttribute("class", "studio-spark-line");
+  svg.append(area, line);
+  return { svg, update(values) {
+    if (values.length < 2) return;
+    const step = 180 / (values.length - 1);
+    const coords = values.map((v, i) => {
       const x = (i * step).toFixed(1);
       const y = (32 - (clampPct(v) / 100) * 28).toFixed(1);
       return `${x},${y}`;
     });
-    const area = document.createElementNS(svgNS, "polygon");
-    area.setAttribute("class", "studio-spark-fill");
-    area.setAttribute("points", `0,34 ${coords.join(" ")} 180,34`);
-    const line = document.createElementNS(svgNS, "polyline");
-    line.setAttribute("class", "studio-spark-line");
-    line.setAttribute("points", coords.join(" "));
-    svg.append(area, line);
-  }
-  return svg;
+    const points = coords.join(" ");
+    if (line.getAttribute("points") !== points) {
+      area.setAttribute("points", `0,34 ${points} 180,34`);
+      line.setAttribute("points", points);
+    }
+  } };
 }
 
-function makeGauge(document, pct, tone) {
+function makeGauge(document) {
   const wrap = document.createElement("div");
   wrap.className = "studio-gauge";
   const fill = document.createElement("div");
-  fill.className = `studio-gauge-fill studio-tone-${tone}`;
-  fill.style.width = `${clampPct(pct).toFixed(1)}%`;
   wrap.append(fill);
-  return wrap;
+  return { wrap, update(pct) {
+    const className = `studio-gauge-fill studio-tone-${toneFor(pct)}`;
+    const width = `${clampPct(pct).toFixed(1)}%`;
+    if (fill.className !== className) fill.className = className;
+    if (fill.style.width !== width) fill.style.width = width;
+  } };
 }
 
 export function mountLiveStudioPanels({
@@ -100,6 +124,8 @@ export function mountLiveStudioPanels({
 
   function applyDashboardPrefs(raw) {
     if (!raw || typeof raw !== "object") return;
+    const previousAutoRefresh = livePrefs.autoRefresh;
+    const previousInterval = livePrefs.intervalSec;
     if (typeof raw.auto_refresh === "boolean") livePrefs.autoRefresh = raw.auto_refresh;
     if (typeof raw.refresh_interval === "number" && Number.isFinite(raw.refresh_interval)) {
       livePrefs.intervalSec = Math.max(1, Math.min(60, Math.round(raw.refresh_interval)));
@@ -118,6 +144,9 @@ export function mountLiveStudioPanels({
     }
     onDashboardPrefsChange?.({ ...livePrefs });
     updateLiveBar();
+    if (livePrefs.autoRefresh !== previousAutoRefresh || livePrefs.intervalSec !== previousInterval) {
+      restartStatusPoll(150);
+    }
   }
 
   // 1. Live Auto-Updating TUI-Grade Status Dashboard (#studio-live-status)
@@ -154,9 +183,12 @@ export function mountLiveStudioPanels({
 
   const hist = { hostCpu: [], hostRam: [], wsCpu: [], wsRam: [] };
   const limitDraft = { cpuCores: null, memBytes: null, pids: null, applying: false };
-  let latestStatus = null;
   let statusVisible = false;
   let statusTimer = null;
+  let statusEpoch = 0;
+  let statusInFlight = false;
+  let statusVisibility = false;
+  const wideLayout = document.defaultView?.matchMedia?.("(min-width: 1120px)");
   let maximizedId = null;
   const minimizedSet = new Set();
   const closedSet = new Set();
@@ -397,12 +429,13 @@ export function mountLiveStudioPanels({
     if (!ev.isTrusted) return;
     livePrefs.autoRefresh = !livePrefs.autoRefresh;
     updateLiveBar();
-    if (livePrefs.autoRefresh && statusVisible) scheduleStatusPoll(50);
+    restartStatusPoll(50);
   });
 
   async function applyLiveLimitChange(payload) {
     if (limitDraft.applying) return;
     limitDraft.applying = true;
+    refreshSteppers();
     limitFeedback.textContent = "Applying live container limits…";
     try {
       const res = await runLive(7, JSON.stringify(payload), { priority: true });
@@ -410,7 +443,9 @@ export function mountLiveStudioPanels({
       if (res?.ok) {
         limitDraft.cpuCores = limitDraft.memBytes = limitDraft.pids = null;
         limitFeedback.textContent = res.message || "Live resource limits updated.";
-        if (res.status) renderLiveStatus(res.status);
+        // A sample begun before the change was acknowledged must not overwrite it.
+        restartStatusPoll();
+        if (res.status) acceptStatus(res.status);
       } else {
         limitFeedback.textContent = res?.message || "Could not update live resource limits.";
       }
@@ -418,307 +453,240 @@ export function mountLiveStudioPanels({
       if (alive()) limitFeedback.textContent = "Could not update live resource limits.";
     } finally {
       limitDraft.applying = false;
-      if (latestStatus) renderLiveStatus(latestStatus);
+      refreshSteppers();
     }
   }
 
-  function renderLiveStatus(snap) {
-    latestStatus = snap;
+  function makeMetricCard(id, { spark, note = "", large = true } = {}) {
+    const body = cardEls.get(id).body;
+    const top = _liveEl(document, "div", "studio-metric-row");
+    const big = _liveEl(document, "strong", large ? "studio-metric-big" : "");
+    const sub = _liveEl(document, "span", large ? "studio-metric-sub" : "");
+    const gauge = makeGauge(document);
+    const chart = spark ? makeSparkline(document, spark) : null;
+    const hint = note ? _liveEl(document, "small", "studio-metric-note", note) : null;
+    top.append(big, sub);
+    body.replaceChildren(top, gauge.wrap);
+    if (chart) body.append(chart.svg);
+    if (hint) body.append(hint);
+    return { body, hint, update(value, secondary, pct, values) {
+      setText(big, value);
+      setText(sub, secondary);
+      gauge.update(pct);
+      if (chart && values) chart.update(values);
+    } };
+  }
+
+  function makeLimitStepper(metric, { key, field, unit, step, format, minimum = step }) {
+    const ctrl = _liveEl(document, "div", "studio-stepper");
+    const minus = key !== "pids" ? _liveEl(document, "button", "", `− ${unit}`) : null;
+    const plus = _liveEl(document, "button", "", `+ ${unit}`);
+    const value = _liveEl(document, "span", "studio-stepper-val");
+    const apply = _liveEl(document, "button", "studio-apply-btn", "Apply");
+    if (minus) {
+      minus.type = "button";
+      ctrl.append(minus, value, plus, apply);
+    } else ctrl.append(plus, value, apply);
+    plus.type = apply.type = "button";
+    metric.body.insertBefore(ctrl, metric.hint);
+
+    let base = null;
+    const changed = () => base !== null && limitDraft[key] !== null &&
+      (key === "pids" ? limitDraft[key] > base : limitDraft[key] !== base);
+    function render() {
+      const staged = limitDraft[key] ?? base;
+      const dirty = staged !== null && staged !== base;
+      setText(value, staged === null ? "n/a" : `${format(staged)}${dirty ? " *" : ""}`);
+      if (minus) minus.disabled = base === null || staged <= minimum || limitDraft.applying;
+      plus.disabled = base === null || limitDraft.applying;
+      apply.disabled = !changed() || limitDraft.applying;
+    }
+    function stage(delta) {
+      if (base === null || limitDraft.applying) return;
+      const raw = (limitDraft[key] ?? base) + delta;
+      const next = Math.max(minimum, key === "cpuCores" ? Math.round(raw * 10) / 10 : raw);
+      limitDraft[key] = next === base ? null : next;
+      render();
+    }
+    minus?.addEventListener("click", ev => { if (ev.isTrusted) stage(-step); });
+    plus.addEventListener("click", ev => { if (ev.isTrusted) stage(step); });
+    apply.addEventListener("click", ev => {
+      if (ev.isTrusted && changed()) void applyLiveLimitChange({ [field]: limitDraft[key] });
+    });
+    render();
+    return { render, setBase(next) { base = next; render(); } };
+  }
+
+  function makeStatusValues(body, labels) {
+    const list = _liveEl(document, "dl", "studio-kv");
+    const fields = labels.map(label => {
+      const value = _liveEl(document, "dd");
+      list.append(_liveEl(document, "dt", "", label), value);
+      return value;
+    });
+    body.append(list);
+    return (values, titles = values) => {
+      values.forEach((value, i) => {
+        setText(fields[i], value);
+        if (fields[i].title !== titles[i]) fields[i].title = titles[i];
+      });
+    };
+  }
+
+  let statusCards = null;
+  function mountStatusCards() {
+    const cpu = makeMetricCard("ws-cpu", { spark: "cpu", note: "100% = 1 core · live podman update" });
+    const memory = makeMetricCard("ws-mem", { spark: "mem", note: "Preserves swap allowance · live update" });
+    const limits = makeMetricCard("ws-limits", { large: false });
+    const cpuLimit = makeLimitStepper(cpu, {
+      key: "cpuCores", field: "cpu_cores", unit: "0.5", step: 0.5, format: v => `${v} cores`,
+    });
+    const memLimit = makeLimitStepper(memory, {
+      key: "memBytes", field: "memory_bytes", unit: "1 GiB", step: GIB, format: fmtBytes,
+    });
+    const pidsLimit = makeLimitStepper(limits, {
+      key: "pids", field: "pids", unit: "512 PIDs", step: 512, minimum: 1, format: String,
+    });
+    const limitValues = makeStatusValues(limits.body, ["Block reads", "Block writes", "Saved CPU", "Saved RAM", "Saved swap"]);
+    const runtime = cardEls.get("ws-runtime").body;
+    const state = _liveEl(document, "span");
+    const pressure = _liveEl(document, "div", "studio-pressure-pills");
+    runtime.replaceChildren(state);
+    const runtimeValues = makeStatusValues(runtime, ["OS", "OpenCode", "oc-box", "Uptime", "Project dir", "Restarts / OOM"]);
+    return {
+      cpu, memory, limits, cpuLimit, memLimit, pidsLimit, limitValues, state, pressure, runtime, runtimeValues,
+      hostCpu: makeMetricCard("host-cpu", { spark: "cpu" }),
+      hostRam: makeMetricCard("host-ram", { spark: "mem", note: "Whole host RAM" }),
+      hostFs: makeMetricCard("host-fs", { note: "OS-reported home capacity" }),
+      pressureKey: null,
+    };
+  }
+
+  function refreshSteppers() {
+    if (!statusCards) return;
+    const { cpuLimit, memLimit, pidsLimit } = statusCards;
+    for (const stepper of [cpuLimit, memLimit, pidsLimit]) stepper.render();
+  }
+
+  function acceptStatus(snap) {
+    statusCards ??= mountStatusCards();
+    const { cpu, memory, limits, cpuLimit, memLimit, pidsLimit, limitValues, state,
+      pressure, runtime, runtimeValues, hostCpu, hostRam, hostFs } = statusCards;
     const h = snap.host || {};
     const w = snap.workspace || {};
     const m = w.metrics || {};
     const eff = w.effective_limits || {};
     const cfg = w.configured_limits || {};
     if (typeof snap.sampled_at === "string") {
-      statusStamp.textContent = snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC");
+      setText(statusStamp, snap.sampled_at.replace("T", " ").replace(/\.\d+/, "").replace("+00:00", " UTC"));
     }
-    if (typeof h.cpu_percent === "number") hist.hostCpu.push(h.cpu_percent);
-    if (typeof h.memory_percent === "number") hist.hostRam.push(h.memory_percent);
-    const wsCpuGauge = (typeof m.cpu_percent === "number" && typeof eff.cpu_cores === "number" && eff.cpu_cores > 0)
-      ? (m.cpu_percent / (eff.cpu_cores * 100)) * 100
-      : (typeof m.cpu_percent === "number" ? m.cpu_percent : null);
-    const wsRamPct = (typeof m.memory_bytes === "number" && typeof eff.memory_bytes === "number" && eff.memory_bytes > 0)
-      ? (m.memory_bytes / eff.memory_bytes) * 100
-      : (typeof m.memory_percent === "number" ? m.memory_percent : null);
-    if (wsCpuGauge !== null) hist.wsCpu.push(wsCpuGauge);
-    if (wsRamPct !== null) hist.wsRam.push(wsRamPct);
-    for (const arr of Object.values(hist)) if (arr.length > 60) arr.splice(0, arr.length - 60);
-
-    // Card 1: Workspace CPU + inline ±0.5 live stepper
-    {
-      const b = cardEls.get("ws-cpu").body;
-      const baseCores = typeof eff.cpu_cores === "number" && eff.cpu_cores > 0 ? eff.cpu_cores : null;
-      const staged = limitDraft.cpuCores ?? baseCores;
-      const top = document.createElement("div");
-      top.className = "studio-metric-row";
-      const big = document.createElement("strong");
-      big.className = "studio-metric-big";
-      big.textContent = fmtPct(m.cpu_percent);
-      const sub = document.createElement("span");
-      sub.className = "studio-metric-sub";
-      sub.textContent = baseCores ? `Quota: ${baseCores} cores` : "Quota: unlimited";
-      top.append(big, sub);
-      const ctrl = document.createElement("div");
-      ctrl.className = "studio-stepper";
-      const minus = document.createElement("button");
-      minus.type = "button"; minus.textContent = "− 0.5";
-      const val = document.createElement("span");
-      val.className = "studio-stepper-val";
-      val.textContent = staged !== null ? `${staged} cores` + (limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores ? " *" : "") : "n/a";
-      const plus = document.createElement("button");
-      plus.type = "button"; plus.textContent = "+ 0.5";
-      const applyBtn = document.createElement("button");
-      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
-      const changed = baseCores !== null && limitDraft.cpuCores !== null && limitDraft.cpuCores !== baseCores;
-      minus.disabled = baseCores === null || staged <= 0.5 || limitDraft.applying;
-      plus.disabled = baseCores === null || limitDraft.applying;
-      applyBtn.disabled = !changed || limitDraft.applying;
-      minus.addEventListener("click", ev => {
-        if (!ev.isTrusted || baseCores === null) return;
-        const next = Math.max(0.5, Math.round(((limitDraft.cpuCores ?? baseCores) - 0.5) * 10) / 10);
-        limitDraft.cpuCores = next === baseCores ? null : next;
-        renderLiveStatus(latestStatus);
-      });
-      plus.addEventListener("click", ev => {
-        if (!ev.isTrusted || baseCores === null) return;
-        const next = Math.round(((limitDraft.cpuCores ?? baseCores) + 0.5) * 10) / 10;
-        limitDraft.cpuCores = next === baseCores ? null : next;
-        renderLiveStatus(latestStatus);
-      });
-      applyBtn.addEventListener("click", ev => {
-        if (!ev.isTrusted || !changed) return;
-        void applyLiveLimitChange({ cpu_cores: limitDraft.cpuCores });
-      });
-      ctrl.append(minus, val, plus, applyBtn);
-      const note = document.createElement("small");
-      note.className = "studio-metric-note";
-      note.textContent = "100% = 1 core · live podman update";
-      b.replaceChildren(top, makeGauge(document, wsCpuGauge ?? 0, toneFor(wsCpuGauge ?? 0)), makeSparkline(document, hist.wsCpu, "cpu"), ctrl, note);
+    const baseCores = typeof eff.cpu_cores === "number" && eff.cpu_cores > 0 ? eff.cpu_cores : null;
+    const baseMemory = typeof eff.memory_bytes === "number" && eff.memory_bytes > 0 ? eff.memory_bytes : null;
+    const basePids = typeof eff.pids === "number" && eff.pids > 0 ? eff.pids : null;
+    const pids = typeof m.pids === "number" ? m.pids : null;
+    const wsCpuGauge = baseCores && typeof m.cpu_percent === "number" ? m.cpu_percent / baseCores : m.cpu_percent;
+    const wsRamPct = baseMemory && typeof m.memory_bytes === "number" ? (m.memory_bytes / baseMemory) * 100 : m.memory_percent;
+    for (const [history, value] of [[hist.wsCpu, wsCpuGauge], [hist.wsRam, wsRamPct],
+      [hist.hostCpu, h.cpu_percent], [hist.hostRam, h.memory_percent]]) {
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      history.push(value);
+      if (history.length > 60) history.shift();
     }
 
-    // Card 2: Workspace Memory + inline ±1 GiB live stepper
-    {
-      const b = cardEls.get("ws-mem").body;
-      const baseMem = typeof eff.memory_bytes === "number" && eff.memory_bytes > 0 ? eff.memory_bytes : null;
-      const staged = limitDraft.memBytes ?? baseMem;
-      const top = document.createElement("div");
-      top.className = "studio-metric-row";
-      const big = document.createElement("strong");
-      big.className = "studio-metric-big";
-      big.textContent = fmtBytes(m.memory_bytes);
-      const sub = document.createElement("span");
-      sub.className = "studio-metric-sub";
-      sub.textContent = baseMem ? `/ ${fmtBytes(baseMem)} (${fmtPct(wsRamPct)})` : "/ unlimited";
-      top.append(big, sub);
-      const ctrl = document.createElement("div");
-      ctrl.className = "studio-stepper";
-      const minus = document.createElement("button");
-      minus.type = "button"; minus.textContent = "− 1 GiB";
-      const val = document.createElement("span");
-      val.className = "studio-stepper-val";
-      val.textContent = staged !== null ? `${fmtBytes(staged)}` + (limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem ? " *" : "") : "n/a";
-      const plus = document.createElement("button");
-      plus.type = "button"; plus.textContent = "+ 1 GiB";
-      const applyBtn = document.createElement("button");
-      applyBtn.type = "button"; applyBtn.className = "studio-apply-btn"; applyBtn.textContent = "Apply";
-      const changed = baseMem !== null && limitDraft.memBytes !== null && limitDraft.memBytes !== baseMem;
-      minus.disabled = baseMem === null || staged <= GIB || limitDraft.applying;
-      plus.disabled = baseMem === null || limitDraft.applying;
-      applyBtn.disabled = !changed || limitDraft.applying;
-      minus.addEventListener("click", ev => {
-        if (!ev.isTrusted || baseMem === null) return;
-        const next = Math.max(GIB, (limitDraft.memBytes ?? baseMem) - GIB);
-        limitDraft.memBytes = next === baseMem ? null : next;
-        renderLiveStatus(latestStatus);
-      });
-      plus.addEventListener("click", ev => {
-        if (!ev.isTrusted || baseMem === null) return;
-        const next = (limitDraft.memBytes ?? baseMem) + GIB;
-        limitDraft.memBytes = next === baseMem ? null : next;
-        renderLiveStatus(latestStatus);
-      });
-      applyBtn.addEventListener("click", ev => {
-        if (!ev.isTrusted || !changed) return;
-        void applyLiveLimitChange({ memory_bytes: limitDraft.memBytes });
-      });
-      ctrl.append(minus, val, plus, applyBtn);
-      const note = document.createElement("small");
-      note.className = "studio-metric-note";
-      note.textContent = "Preserves swap allowance · live update";
-      b.replaceChildren(top, makeGauge(document, wsRamPct ?? 0, toneFor(wsRamPct ?? 0)), makeSparkline(document, hist.wsRam, "mem"), ctrl, note);
+    cpu.update(fmtPct(m.cpu_percent), baseCores ? `Quota: ${baseCores} cores` : "Quota: unlimited",
+      wsCpuGauge ?? 0, hist.wsCpu);
+    memory.update(fmtBytes(m.memory_bytes), baseMemory ? `/ ${fmtBytes(baseMemory)} (${fmtPct(wsRamPct)})` : "/ unlimited",
+      wsRamPct ?? 0, hist.wsRam);
+    limits.update(`Processes: ${pids ?? "n/a"}`, basePids ? `Limit ${basePids}` : "Unlimited",
+      basePids ? ((pids ?? 0) / basePids) * 100 : 0);
+    cpuLimit.setBase(baseCores);
+    memLimit.setBase(baseMemory);
+    pidsLimit.setBase(basePids);
+    limitValues([
+      fmtBytes(m.block_read_bytes), fmtBytes(m.block_write_bytes),
+      cfg.cpu_cores ? `${cfg.cpu_cores} cores` : "Default",
+      cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "Default",
+      cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "Default",
+    ]);
+
+    const stateClass = `studio-state-pill studio-state-${w.state === "running" ? "ok" : "warn"}`;
+    if (state.className !== stateClass) state.className = stateClass;
+    setText(state, `● ${(w.state || "unknown").toUpperCase()}`);
+    const fullVersion = w.oc_box_version || "n/a";
+    const runtimeRows = [w.os_label || w.distro || "linux", w.opencode_version || "n/a", fullVersion,
+      fmtUptime(w.uptime_seconds), w.project_status || "unknown", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`];
+    const labels = runtimeRows.slice();
+    labels[2] = fullVersion.split("+")[0];
+    runtimeValues(labels, runtimeRows);
+    const resources = Object.entries(w.pressure?.resources || {}).map(([key, value]) => [key, value?.level || "unknown"]);
+    const pressureKey = JSON.stringify(resources);
+    if (pressureKey !== statusCards.pressureKey) {
+      statusCards.pressureKey = pressureKey;
+      pressure.replaceChildren(...resources.map(([key, level]) =>
+        _liveEl(document, "span", `studio-pressure-pill studio-lvl-${level}`, `${key}: ${level}`)));
+      if (resources.length) runtime.append(pressure);
+      else if (pressure.parentNode === runtime) runtime.removeChild(pressure);
     }
 
-    // Card 3: Workspace Limits & I/O + PIDs live increase
-    {
-      const b = cardEls.get("ws-limits").body;
-      const pids = typeof m.pids === "number" ? m.pids : null;
-      const pidsLim = typeof eff.pids === "number" && eff.pids > 0 ? eff.pids : null;
-      const pidsPct = (pids !== null && pidsLim) ? (pids / pidsLim) * 100 : 0;
-      const stagedPids = limitDraft.pids ?? pidsLim;
-      const pRow = document.createElement("div");
-      pRow.className = "studio-metric-row";
-      const pBig = document.createElement("strong");
-      pBig.textContent = `Processes: ${pids ?? "n/a"}`;
-      const pSub = document.createElement("span");
-      pSub.className = "studio-metric-sub";
-      pSub.textContent = pidsLim ? `Limit ${pidsLim}` : "Unlimited";
-      pRow.append(pBig, pSub);
-
-      const pCtrl = document.createElement("div");
-      pCtrl.className = "studio-stepper";
-      const pPlus = document.createElement("button");
-      pPlus.type = "button"; pPlus.textContent = "+ 512 PIDs";
-      const pVal = document.createElement("span");
-      pVal.className = "studio-stepper-val";
-      pVal.textContent = stagedPids ? `${stagedPids}` + (limitDraft.pids && limitDraft.pids !== pidsLim ? " *" : "") : "n/a";
-      const pApply = document.createElement("button");
-      pApply.type = "button"; pApply.className = "studio-apply-btn"; pApply.textContent = "Apply";
-      const pChanged = pidsLim !== null && limitDraft.pids !== null && limitDraft.pids > pidsLim;
-      pPlus.disabled = pidsLim === null || limitDraft.applying;
-      pApply.disabled = !pChanged || limitDraft.applying;
-      pPlus.addEventListener("click", ev => {
-        if (!ev.isTrusted || pidsLim === null) return;
-        limitDraft.pids = (limitDraft.pids ?? pidsLim) + 512;
-        renderLiveStatus(latestStatus);
-      });
-      pApply.addEventListener("click", ev => {
-        if (!ev.isTrusted || !pChanged) return;
-        void applyLiveLimitChange({ pids: limitDraft.pids });
-      });
-      pCtrl.append(pPlus, pVal, pApply);
-
-      const kv = document.createElement("dl");
-      kv.className = "studio-kv";
-      for (const [k, v] of [
-        ["Block reads", fmtBytes(m.block_read_bytes)],
-        ["Block writes", fmtBytes(m.block_write_bytes)],
-        ["Saved CPU", cfg.cpu_cores ? `${cfg.cpu_cores} cores` : "Default"],
-        ["Saved RAM", cfg.memory_bytes ? fmtBytes(cfg.memory_bytes) : "Default"],
-        ["Saved swap", cfg.swap_bytes != null ? fmtBytes(cfg.swap_bytes) : "Default"],
-      ]) {
-        const dt = document.createElement("dt"); dt.textContent = k;
-        const dd = document.createElement("dd"); dd.textContent = v;
-        kv.append(dt, dd);
-      }
-      b.replaceChildren(pRow, makeGauge(document, pidsPct, toneFor(pidsPct)), pCtrl, kv);
-    }
-
-    // Card 4: Container & Runtime + Pressure badges
-    {
-      const b = cardEls.get("ws-runtime").body;
-      const badge = document.createElement("span");
-      badge.className = `studio-state-pill studio-state-${w.state === "running" ? "ok" : "warn"}`;
-      badge.textContent = `● ${(w.state || "unknown").toUpperCase()}`;
-      const kv = document.createElement("dl");
-      kv.className = "studio-kv";
-      for (const [k, v] of [
-        ["OS", w.os_label || w.distro || "linux"],
-        ["OpenCode", w.opencode_version || "n/a"],
-        ["oc-box", (w.oc_box_version || "n/a").split("+")[0]],
-        ["Uptime", fmtUptime(w.uptime_seconds)],
-        ["Project dir", w.project_status || "unknown"],
-        ["Restarts / OOM", `${w.restarts ?? 0} / ${w.oom_killed ? "Yes" : "No"}`],
-      ]) {
-        const dt = document.createElement("dt"); dt.textContent = k;
-        const dd = document.createElement("dd"); dd.textContent = v;
-        dd.title = k === "oc-box" && w.oc_box_version ? w.oc_box_version : v;
-        kv.append(dt, dd);
-      }
-      const nodes = [badge, kv];
-      if (w.pressure?.resources) {
-        const pRow = document.createElement("div");
-        pRow.className = "studio-pressure-pills";
-        for (const [rk, rv] of Object.entries(w.pressure.resources)) {
-          const pill = document.createElement("span");
-          const lvl = rv?.level || "unknown";
-          pill.className = `studio-pressure-pill studio-lvl-${lvl}`;
-          pill.textContent = `${rk}: ${lvl}`;
-          pRow.append(pill);
-        }
-        nodes.push(pRow);
-      }
-      b.replaceChildren(...nodes);
-    }
-
-    // Card 5: Host CPU
-    {
-      const b = cardEls.get("host-cpu").body;
-      const top = document.createElement("div");
-      top.className = "studio-metric-row";
-      const big = document.createElement("strong");
-      big.className = "studio-metric-big";
-      big.textContent = fmtPct(h.cpu_percent);
-      const sub = document.createElement("span");
-      sub.className = "studio-metric-sub";
-      sub.textContent = "Whole host · 0–100%";
-      top.append(big, sub);
-      b.replaceChildren(top, makeGauge(document, h.cpu_percent ?? 0, toneFor(h.cpu_percent ?? 0)), makeSparkline(document, hist.hostCpu, "cpu"));
-    }
-
-    // Card 6: Host RAM
-    {
-      const b = cardEls.get("host-ram").body;
-      const top = document.createElement("div");
-      top.className = "studio-metric-row";
-      const big = document.createElement("strong");
-      big.className = "studio-metric-big";
-      big.textContent = fmtBytes(h.memory_bytes);
-      const sub = document.createElement("span");
-      sub.className = "studio-metric-sub";
-      sub.textContent = `/ ${fmtBytes(h.memory_total_bytes)} (${fmtPct(h.memory_percent)})`;
-      top.append(big, sub);
-      const note = document.createElement("small");
-      note.className = "studio-metric-note";
-      note.textContent = h.swap_total_bytes ? `Host swap: ${fmtBytes(h.swap_bytes)} / ${fmtBytes(h.swap_total_bytes)}` : "Whole host RAM";
-      b.replaceChildren(top, makeGauge(document, h.memory_percent ?? 0, toneFor(h.memory_percent ?? 0)), makeSparkline(document, hist.hostRam, "mem"), note);
-    }
-
-    // Card 7: Host Home FS
-    {
-      const b = cardEls.get("host-fs").body;
-      const top = document.createElement("div");
-      top.className = "studio-metric-row";
-      const big = document.createElement("strong");
-      big.className = "studio-metric-big";
-      big.textContent = fmtBytes(h.home_used_bytes);
-      const sub = document.createElement("span");
-      sub.className = "studio-metric-sub";
-      sub.textContent = `/ ${fmtBytes(h.home_total_bytes)} (${fmtPct(h.home_percent)})`;
-      top.append(big, sub);
-      const note = document.createElement("small");
-      note.className = "studio-metric-note";
-      note.textContent = "OS-reported home capacity";
-      b.replaceChildren(top, makeGauge(document, h.home_percent ?? 0, toneFor(h.home_percent ?? 0)), note);
-    }
+    hostCpu.update(fmtPct(h.cpu_percent), "Whole host · 0–100%", h.cpu_percent ?? 0, hist.hostCpu);
+    hostRam.update(fmtBytes(h.memory_bytes), `/ ${fmtBytes(h.memory_total_bytes)} (${fmtPct(h.memory_percent)})`,
+      h.memory_percent ?? 0, hist.hostRam);
+    setText(hostRam.hint, h.swap_total_bytes ? `Host swap: ${fmtBytes(h.swap_bytes)} / ${fmtBytes(h.swap_total_bytes)}` : "Whole host RAM");
+    hostFs.update(fmtBytes(h.home_used_bytes), `/ ${fmtBytes(h.home_total_bytes)} (${fmtPct(h.home_percent)})`, h.home_percent ?? 0);
   }
 
   function stopStatusPoll() {
-    if (statusTimer !== null) {
-      clearTimeout(statusTimer);
-      statusTimer = null;
-    }
+    if (statusTimer !== null) clearTimeout(statusTimer);
+    statusTimer = null;
+  }
+
+  function statusIsVisible() {
+    const pane = mainEl.dataset.rightPane;
+    return statusVisible && !document.hidden && (!wideLayout?.matches || (pane !== "sidebar" && pane !== "none"));
+  }
+
+  function canPollStatus() {
+    return alive() && !listenerOptions?.signal?.aborted && statusIsVisible() && livePrefs.autoRefresh;
   }
 
   function scheduleStatusPoll(delayMs) {
-    stopStatusPoll();
-    if (!alive() || !statusVisible || !livePrefs.autoRefresh || document.hidden) return;
+    if (!canPollStatus() || statusTimer !== null || statusInFlight) return;
     statusTimer = setTimeout(async () => {
       statusTimer = null;
-      if (!alive() || !statusVisible || document.hidden) return;
+      if (!canPollStatus()) return;
+      const epoch = statusEpoch;
+      const started = performance.now();
+      statusInFlight = true;
       try {
         const snap = await runLive(6, "", { wait: false });
-        if (snap && alive()) renderLiveStatus(snap);
+        if (snap && statusEpoch === epoch && canPollStatus()) acceptStatus(snap);
       } catch { /* retry next tick */ }
-      if (alive() && statusVisible && livePrefs.autoRefresh && !document.hidden) {
-        scheduleStatusPoll(Math.max(1, livePrefs.intervalSec) * 1000);
+      finally {
+        statusInFlight = false;
+        const interval = livePrefs.intervalSec * 1000;
+        // Skip deadlines passed by a slow sample; keep only the next tick.
+        const delay = interval - ((performance.now() - started) % interval);
+        scheduleStatusPoll(statusEpoch === epoch ? delay : 150);
       }
     }, delayMs);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopStatusPoll();
-    else if (statusVisible && livePrefs.autoRefresh) scheduleStatusPoll(150);
-  }, listenerOptions);
+  function restartStatusPoll(delayMs = 150) {
+    statusEpoch += 1;
+    stopStatusPoll();
+    scheduleStatusPoll(delayMs);
+  }
+
+  function syncStatusVisibility() {
+    const visible = statusIsVisible();
+    if (statusVisibility === visible) return;
+    statusVisibility = visible;
+    restartStatusPoll(statusCards ? 150 : 120);
+  }
+
+  document.addEventListener("visibilitychange", syncStatusVisibility, listenerOptions);
+  wideLayout?.addEventListener("change", syncStatusVisibility, listenerOptions);
+  listenerOptions?.signal?.addEventListener("abort", stopStatusPoll, { once: true });
 
   // 2. Live TUI-Parity Settings Panel (#studio-live-settings)
   const liveSettingsMount = document.createElement("section");
@@ -1011,16 +979,15 @@ export function mountLiveStudioPanels({
     if (isStatus) {
       updateLiveBar();
       syncCardStates();
-      scheduleStatusPoll(latestStatus ? 500 : 120);
-    } else {
-      stopStatusPoll();
     }
+    syncStatusVisibility();
     if (isSettings && !settingsLoaded) {
       void loadLiveSettings();
     }
     return isStatus || isSettings;
   };
   handlePanel.hydrateDashboardPrefs = hydrateDashboardPrefs;
+  handlePanel.syncVisibility = syncStatusVisibility;
   return handlePanel;
 }
 
@@ -1031,7 +998,7 @@ function fmtTokens(n) {
   return String(Math.round(n));
 }
 
-export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive }) {
+export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive, getSessionId, listenerOptions }) {
   const hsplit = document.createElement("div");
   hsplit.className = "studio-rail-hsplit";
   hsplit.setAttribute("role", "separator");
@@ -1095,25 +1062,33 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
   });
 
   const openState = new Map();
-  function sectionDetails(titleText, badgeText, openByDefault = false) {
-    const det = document.createElement("details");
-    det.className = "studio-sb-group";
-    det.open = openState.has(titleText) ? openState.get(titleText) : openByDefault;
-    det.addEventListener("toggle", () => openState.set(titleText, det.open));
-    const sum = document.createElement("summary");
-    sum.textContent = titleText;
-    if (badgeText) {
-      const b = document.createElement("span");
-      b.className = "studio-sb-badge";
-      b.textContent = badgeText;
-      sum.append(b);
+  const sections = new Map();
+  function sectionDetails(title, badgeText, openByDefault, data, render) {
+    let section = sections.get(title);
+    if (!section) {
+      const details = _liveEl(document, "details", "studio-sb-group");
+      details.open = openState.get(title) ?? openByDefault;
+      details.addEventListener("toggle", () => openState.set(title, details.open));
+      const summary = _liveEl(document, "summary", "", title);
+      const badge = _liveEl(document, "span", "studio-sb-badge");
+      const content = _liveEl(document, title === "Context" ? "dl" : "ul",
+        title === "Context" ? "studio-kv studio-sb-kv" : "studio-sb-list");
+      summary.append(badge);
+      details.append(summary, content);
+      section = { details, badge, content, key: null };
+      sections.set(title, section);
     }
-    det.append(sum);
-    return det;
+    setText(section.badge, badgeText);
+    const key = JSON.stringify(data);
+    if (key !== section.key) {
+      render(section.content, data);
+      section.key = key;
+    }
+    return section.details;
   }
 
   function renderSidebar(data) {
-    runPill.textContent = data.running ? "● Running" : "Idle";
+    setText(runPill, data.running ? "● Running" : "Idle");
     runPill.classList.toggle("is-running", Boolean(data.running));
 
     const nodes = [];
@@ -1123,9 +1098,6 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     const ctxBadge = ctx.limit > 0
       ? `${fmtTokens(ctx.used || 0)} (${ctx.percent ?? 0}%)`
       : `${fmtTokens(ctx.used || tok.total || 0)} tok`;
-    const ctxDet = sectionDetails("Context", ctxBadge, true);
-    const kv = document.createElement("dl");
-    kv.className = "studio-kv studio-sb-kv";
     const rows = [
       ...(ctx.limit > 0 ? [["Window", `${fmtTokens(ctx.used || 0)} / ${fmtTokens(ctx.limit)}`]] : []),
       ...(data.model ? [["Model", data.model]] : []),
@@ -1133,57 +1105,43 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
       ...(tok.reasoning ? [["Reasoning", fmtTokens(tok.reasoning)]] : []),
       ["Cost", `$${Number(data.cost || 0).toFixed(4)}`],
     ];
-    for (const [k, v] of rows) {
-      const dt = document.createElement("dt"); dt.textContent = k;
-      const dd = document.createElement("dd"); dd.textContent = v;
-      kv.append(dt, dd);
-    }
-    ctxDet.append(kv);
-    nodes.push(ctxDet);
+    nodes.push(sectionDetails("Context", ctxBadge, true, rows, (list, values) => {
+      list.replaceChildren(...values.flatMap(([label, value]) =>
+        [_liveEl(document, "dt", "", label), _liveEl(document, "dd", "", value)]));
+    }));
 
     // 2. Todos (always show open when present)
     const todos = Array.isArray(data.todos) ? data.todos : [];
     if (todos.length > 0) {
       const done = todos.filter(t => t.status === "completed").length;
-      const todoDet = sectionDetails("Todo", `${done}/${todos.length}`, true);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const item of todos) {
-        const li = document.createElement("li");
-        li.className = `studio-sb-todo is-${item.status}`;
-        const mark = item.status === "completed" ? "✓" : item.status === "in_progress" ? "◐" : "○";
-        li.textContent = `${mark} ${item.content}`;
-        ul.append(li);
-      }
-      todoDet.append(ul);
-      nodes.push(todoDet);
+      nodes.push(sectionDetails("Todo", `${done}/${todos.length}`, true, todos, (list, values) => {
+        // The Todo projection has no stable IDs. Retain the positional rows.
+        orderChildren(list, values.map((item, index) => {
+          const row = list.children[index] ?? _liveEl(document, "li");
+          const css = `studio-sb-todo is-${item.status}`;
+          if (row.className !== css) row.className = css;
+          const mark = item.status === "completed" ? "✓" : item.status === "in_progress" ? "◐" : "○";
+          setText(row, `${mark} ${item.content}`);
+          return row;
+        }));
+      }));
     }
 
     // 3. Modified files (diff)
     const diffs = Array.isArray(data.diff) ? data.diff : [];
     if (diffs.length > 0) {
-      const diffDet = sectionDetails("Modified files", String(diffs.length), true);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const d of diffs) {
-        const li = document.createElement("li");
-        li.className = "studio-sb-diff";
-        const f = document.createElement("span");
-        f.className = "studio-sb-file";
-        f.textContent = d.file;
-        f.title = d.file;
-        const stat = document.createElement("span");
-        stat.className = "studio-sb-stat";
-        const add = document.createElement("span");
-        add.className = "is-add"; add.textContent = `+${d.additions}`;
-        const del = document.createElement("span");
-        del.className = "is-del"; del.textContent = `-${d.deletions}`;
-        stat.append(add, document.createTextNode(" "), del);
-        li.append(f, stat);
-        ul.append(li);
-      }
-      diffDet.append(ul);
-      nodes.push(diffDet);
+      nodes.push(sectionDetails("Modified files", String(diffs.length), true, diffs, (list, values) => {
+        list.replaceChildren(...values.map(d => {
+          const li = _liveEl(document, "li", "studio-sb-diff");
+          const file = _liveEl(document, "span", "studio-sb-file", d.file);
+          file.title = d.file;
+          const stat = _liveEl(document, "span", "studio-sb-stat");
+          stat.append(_liveEl(document, "span", "is-add", `+${d.additions}`), document.createTextNode(" "),
+            _liveEl(document, "span", "is-del", `-${d.deletions}`));
+          li.append(file, stat);
+          return li;
+        }));
+      }));
     }
 
     // 4. Jobs & Subagents (live from /api/experimental/job?sessionID=...)
@@ -1191,18 +1149,13 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     if (jobs.length > 0) {
       const runningCount = jobs.filter(j => j.running).length;
       const badge = runningCount > 0 ? `${runningCount} running` : String(jobs.length);
-      const jDet = sectionDetails("Jobs & Subagents", badge, runningCount > 0);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const j of jobs) {
-        const li = document.createElement("li");
-        li.className = j.running ? "is-on" : "is-off";
-        li.textContent = `${j.running ? "●" : "○"} [${j.kind}] ${j.title}`;
-        li.title = `${j.id} (${j.status})`;
-        ul.append(li);
-      }
-      jDet.append(ul);
-      nodes.push(jDet);
+      nodes.push(sectionDetails("Jobs & Subagents", badge, runningCount > 0, jobs, (list, values) => {
+        list.replaceChildren(...values.map(j => {
+          const li = _liveEl(document, "li", j.running ? "is-on" : "is-off", `${j.running ? "●" : "○"} [${j.kind}] ${j.title}`);
+          li.title = `${j.id} (${j.status})`;
+          return li;
+        }));
+      }));
     }
 
     // 5. MCP servers (separate from Plugins, matching terminal OpenCode!)
@@ -1210,77 +1163,97 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     if (mcps.length > 0) {
       const connCount = mcps.filter(m => m.status === "connected").length;
       const mcpBadge = connCount === mcps.length ? String(connCount) : `${connCount}/${mcps.length}`;
-      const mDet = sectionDetails("MCP", mcpBadge, connCount > 0);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const m of mcps) {
-        const li = document.createElement("li");
-        li.className = m.status === "connected" ? "is-on" : "is-off";
-        li.textContent = `${m.status === "connected" ? "●" : "○"} ${m.name} · ${m.status}`;
-        ul.append(li);
-      }
-      mDet.append(ul);
-      nodes.push(mDet);
+      nodes.push(sectionDetails("MCP", mcpBadge, connCount > 0, mcps, (list, values) => {
+        list.replaceChildren(...values.map(m => {
+          const connected = m.status === "connected";
+          return _liveEl(document, "li", connected ? "is-on" : "is-off", `${connected ? "●" : "○"} ${m.name} · ${m.status}`);
+        }));
+      }));
     }
 
     // 6. Plugins (separate collapsed section)
     const plugins = Array.isArray(data.plugins) ? data.plugins : [];
     if (plugins.length > 0) {
-      const pDet = sectionDetails("Plugins", String(plugins.length), false);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const p of plugins) {
-        const li = document.createElement("li");
-        li.className = p.status === "active" ? "is-on" : "is-off";
-        li.textContent = `${p.status === "active" ? "●" : "○"} ${p.id}`;
-        ul.append(li);
-      }
-      pDet.append(ul);
-      nodes.push(pDet);
+      nodes.push(sectionDetails("Plugins", String(plugins.length), false, plugins, (list, values) => {
+        list.replaceChildren(...values.map(p => {
+          const active = p.status === "active";
+          return _liveEl(document, "li", active ? "is-on" : "is-off", `${active ? "●" : "○"} ${p.id}`);
+        }));
+      }));
     }
 
     // 7. oc-box Features
     const feats = Array.isArray(data.features) ? data.features : [];
     if (feats.length > 0) {
       const onCount = feats.filter(f => f.enabled).length;
-      const fDet = sectionDetails("oc-box Features", `${onCount}/${feats.length}`, false);
-      const ul = document.createElement("ul");
-      ul.className = "studio-sb-list";
-      for (const f of feats) {
-        const li = document.createElement("li");
-        li.className = f.enabled ? "is-on" : "is-off";
-        li.textContent = `${f.enabled ? "●" : "○"} ${f.label}`;
-        ul.append(li);
-      }
-      fDet.append(ul);
-      nodes.push(fDet);
+      nodes.push(sectionDetails("oc-box Features", `${onCount}/${feats.length}`, false, feats, (list, values) => {
+        list.replaceChildren(...values.map(f =>
+          _liveEl(document, "li", f.enabled ? "is-on" : "is-off", `${f.enabled ? "●" : "○"} ${f.label}`)));
+      }));
     }
 
-    body.replaceChildren(...nodes);
+    orderChildren(body, nodes);
   }
 
   let sbTimer = null;
   let dockedRight = false;
+  let visible = false;
+  let target = getSessionId();
+  let scope = 0;
+  let request = 0;
+  let applied = 0;
+
+  const isVisible = () => alive() && !document.hidden && !listenerOptions?.signal?.aborted && (dockedRight || !rail.hidden);
+
   async function refresh({ wait = false } = {}) {
-    if (!alive() || document.hidden || (!dockedRight && rail.hidden)) return;
+    const sid = getSessionId();
+    if (!isVisible() || sid !== target || !sid || sid === NEW_CHAT_DRAFT_ID) return;
+    const generation = scope;
+    const seq = ++request;
     try {
       const data = await runLive(10, "", { wait });
-      if (data && alive()) renderSidebar(data);
+      if (data?.session_id !== sid || getSessionId() !== sid || !isVisible() || generation !== scope || seq <= applied) return;
+      applied = seq;
+      renderSidebar(data);
     } catch { /* retry on next tick */ }
   }
 
-  function scheduleSidebar(delayMs = 3500) {
+  function stopSidebarPoll() {
     if (sbTimer !== null) clearTimeout(sbTimer);
     sbTimer = null;
-    if (!alive() || document.hidden) return;
+  }
+
+  function scheduleSidebar(delayMs = 3500) {
+    if (!isVisible() || sbTimer !== null) return;
     sbTimer = setTimeout(async () => {
       sbTimer = null;
       await refresh({ wait: false });
-      if (alive() && !document.hidden) scheduleSidebar(3500);
+      scheduleSidebar();
     }, delayMs);
   }
 
+  function syncVisibility() {
+    const next = isVisible();
+    if (next === visible) return;
+    visible = next;
+    scope += 1;
+    if (visible) scheduleSidebar(300);
+    else stopSidebarPoll();
+  }
+
+  function setSelection(sid) {
+    scope += 1;
+    if (target === sid) return;
+    target = sid;
+    sections.clear();
+    runPill.textContent = "";
+    runPill.classList.remove("is-running");
+    if (!sid || sid === NEW_CHAT_DRAFT_ID) body.replaceChildren();
+    else body.replaceChildren(makeSkeleton(document, 4, "sidebar"));
+  }
+
   function setDock(mode, mainEl, onCloseRight = null) {
+    const movingRight = mode === "right" && !dockedRight;
     dockedRight = mode === "right";
     closeSbBtn.hidden = !dockedRight;
     closeSbBtn.onclick = dockedRight && onCloseRight
@@ -1289,25 +1262,21 @@ export function mountSessionSidebar({ document, rail, beforeNode, alive, runLive
     if (dockedRight) {
       hsplit.hidden = true;
       sidebar.dataset.dock = "right";
-      mainEl.append(sidebar);
-      void refresh({ wait: false });
+      if (sidebar.parentNode !== mainEl) mainEl.append(sidebar);
     } else {
       sidebar.dataset.dock = "rail";
       hsplit.hidden = false;
-      rail.insertBefore(sidebar, beforeNode);
+      if (sidebar.parentNode !== rail) rail.insertBefore(sidebar, beforeNode);
     }
+    syncVisibility();
+    if (movingRight) void refresh();
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && sbTimer !== null) {
-      clearTimeout(sbTimer);
-      sbTimer = null;
-    } else if (!document.hidden && alive()) {
-      scheduleSidebar(300);
-    }
-  });
+  document.addEventListener("visibilitychange", syncVisibility, listenerOptions);
+  listenerOptions?.signal?.addEventListener("abort", stopSidebarPoll, { once: true });
+  visible = isVisible();
   scheduleSidebar(1200);
-  return Object.freeze({ refresh: () => refresh({ wait: true }), setDock });
+  return Object.freeze({ refresh: () => refresh({ wait: true }), setDock, setSelection, syncVisibility });
 }
 
 // =========================================================================
@@ -2408,52 +2377,27 @@ function _liveMessage(document, row) {
   return item;
 }
 
-function _liveTranscriptSection(document, projection) {
+function _liveTranscriptSection(document) {
   const section = _liveEl(document, "section");
   section.setAttribute("aria-labelledby", _LIVE_TITLE_ID);
   const header = _liveEl(document, "header", "chat-head");
   const heading = _liveEl(document, "div");
-  const title = _liveEl(document, "h2", "", projection?.title ?? "Conversation unavailable");
+  const title = _liveEl(document, "h2");
   title.id = _LIVE_TITLE_ID;
   title.setAttribute("dir", "auto");
   heading.append(_liveEl(document, "p", "eyebrow", "OpenCode / Live transcript"), title);
   header.append(heading);
   const body = _liveEl(document, "div", "chat-body");
   section.append(header, body);
-  if (projection === null) {
-    body.append(_liveEl(document, "p", "transcript-notice", "Live transcript unavailable."));
-    return section;
-  }
-  if (projection.hasEarlier) {
-    body.append(_liveEl(document, "p", "transcript-notice transcript-earlier",
-      "Earlier messages in this session are not shown in this recent window."));
-  }
-  const revertId = projection.revert?.messageID || null;
-  if (revertId) {
-    body.append(_liveEl(
-      document,
-      "p",
-      "transcript-notice studio-revert-banner",
-      "Reverted turn staged — run /redo to restore, or send a new message to commit.",
-    ));
-  }
-  if (projection.messages.length === 0) {
-    body.append(_liveEl(document, "p", "transcript-notice",
-      "No text messages yet in this session."));
-    return section;
-  }
+  const earlier = _liveEl(document, "p", "transcript-notice transcript-earlier",
+    "Earlier messages in this session are not shown in this recent window.");
+  const revert = _liveEl(document, "p", "transcript-notice studio-revert-banner",
+    "Reverted turn staged — run /redo to restore, or send a new message to commit.");
+  const empty = _liveEl(document, "p", "transcript-notice", "No text messages yet in this session.");
   const list = _liveEl(document, "ol", "transcript");
   list.setAttribute("role", "list");
   list.setAttribute("aria-label", "Conversation messages");
-  let afterRevert = false;
-  for (const row of projection.messages) {
-    if (revertId && row.id === revertId) afterRevert = true;
-    const item = _liveMessage(document, row);
-    if (afterRevert) item.firstChild?.classList?.add("is-reverted");
-    list.append(item);
-  }
-  body.append(list);
-  return section;
+  return { section, title, body, earlier, revert, empty, list, rows: new Map() };
 }
 
 export function createLiveTranscriptView(mount, readSelection) {
@@ -2466,6 +2410,7 @@ export function createLiveTranscriptView(mount, readSelection) {
   if (mount.dataset) mount.dataset.inlineTimestamps = "true";
   let pending = null;
   let shown = null;
+  let transcriptSection = null;
   let lastActivityKey = "";
 
   // Persistent flicker-free Thinking / Working indicator positioned directly
@@ -2530,6 +2475,7 @@ export function createLiveTranscriptView(mount, readSelection) {
 
   function clear() {
     pending = shown = null;
+    transcriptSection = null;
     setActivity(null);
     mount.replaceChildren();
   }
@@ -2574,15 +2520,43 @@ export function createLiveTranscriptView(mount, readSelection) {
     let checked = null;
     try { checked = _checkedLiveProjection(value, ticket.sessionID); }
     catch { /* never display raw error or partial projection */ }
-    const content = checked === null && keep ? null : _liveTranscriptSection(document, checked);
+    const view = keep ? transcriptSection : _liveTranscriptSection(document);
+    // Prepare changed rows detached; a stale ticket must not touch the live DOM.
+    const nextRows = new Map();
+    for (const row of checked?.messages ?? []) {
+      const { completed: _completed, ...rendered } = row;
+      const key = JSON.stringify(rendered);
+      const prior = view.rows.get(row.id);
+      nextRows.set(row.id, prior?.key === key ? prior : { key, node: _liveMessage(document, row) });
+    }
     if (!stillCurrent(ticket)) {
       if (pending?.ticket === ticket) clear();
       return false;
     }
     pending = null;
-    if (content === null) return false;
+    if (checked === null && keep) return false;
     shown = checked === null ? null : ticket;
-    mount.replaceChildren(content);
+    if (checked === null) {
+      setText(view.title, "Conversation unavailable");
+      view.body.append(_liveEl(document, "p", "transcript-notice", "Live transcript unavailable."));
+    } else {
+      setText(view.title, checked.title);
+      const revertId = checked.revert?.messageID;
+      let reverted = false;
+      for (const [id, { node }] of nextRows) {
+        if (id === revertId) reverted = true;
+        node.firstChild.classList.toggle("is-reverted", reverted);
+      }
+      view.rows = nextRows;
+      orderChildren(view.list, Array.from(nextRows.values(), row => row.node));
+      const body = [];
+      if (checked.hasEarlier) body.push(view.earlier);
+      if (revertId) body.push(view.revert);
+      body.push(nextRows.size ? view.list : view.empty);
+      orderChildren(view.body, body);
+    }
+    transcriptSection = view;
+    if (!keep) mount.replaceChildren(view.section);
     setActivity(checked?.activity ?? null);
     return checked !== null;
   }
@@ -3042,14 +3016,22 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
     return false;
   }
 
+  let trayOwner = null;
+  let trayFiles = [];
   function renderTray() {
     if (!draft || draft.files.length === 0) {
       tray.hidden = true;
-      tray.replaceChildren();
+      if (trayFiles.length) tray.replaceChildren();
+      trayOwner = null;
+      trayFiles = [];
       return;
     }
     tray.hidden = false;
     const owner = draft;
+    if (owner === trayOwner && owner.files.length === trayFiles.length &&
+        owner.files.every((file, index) => file === trayFiles[index])) return;
+    trayOwner = owner;
+    trayFiles = owner.files.slice();
     const chips = owner.files.map((item, idx) => {
       const chip = document.createElement("span");
       chip.className = "studio-attach-chip";
@@ -3097,7 +3079,8 @@ export function createLiveComposerView(mount, readSelection, send, options = {})
       (editor !== null && editor.value !== draft.text);
     button.classList.toggle("is-sending", isSending);
     button.setAttribute("aria-busy", String(isSending));
-    sendLabel.textContent = isSending ? "Sending…" : "Send";
+    const label = isSending ? "Sending…" : "Send";
+    if (sendLabel.textContent !== label) sendLabel.textContent = label;
     renderTray();
     const copy = draft === null ? ""
       : staging ? "Reading attachment…"
@@ -3470,6 +3453,7 @@ export function mountLiveStudioShell({
   const layoutButtons = new Map();
 
   let sessionSidebarApi = null;
+  let handleLivePanel = null;
   function applyLayout(mode, rightPane = null) {
     const next = Object.hasOwn(_STUDIO_LAYOUT_NOTES, mode) ? mode : "studio";
     const pane = rightPane ?? (next === "focus" ? "none" : "inspector");
@@ -3485,6 +3469,8 @@ export function mountLiveStudioShell({
     toggleSidebar.setAttribute("aria-pressed", String(pane === "sidebar"));
     toggleRail.setAttribute("aria-pressed", String(mainEl.dataset.railHidden !== "true"));
     rail.hidden = mainEl.dataset.railHidden === "true" || next === "manager";
+    syncRailVisibility();
+    handleLivePanel?.syncVisibility();
     sessionSidebarApi?.setDock(pane === "sidebar" ? "right" : "rail", mainEl, () => applyLayout("focus", "none"));
   }
 
@@ -3559,6 +3545,15 @@ export function mountLiveStudioShell({
   let historyOpen = null;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
   let lastRailLayoutKey = "";
+  let visualActiveId = null;
+  let railVisible = !document.hidden;
+  let railEpoch = 0;
+  function syncRailVisibility() {
+    const visible = !document.hidden && !rail.hidden;
+    if (visible === railVisible) return;
+    railVisible = visible;
+    railEpoch += 1;
+  }
   let tuiSyncHint = "";
   let sessionBlinkEnabled = true;
   // Studio open-tabs overlay (Option 2B): synced with live TUI tabs via ui-state
@@ -3621,7 +3616,7 @@ export function mountLiveStudioShell({
 
   function applyRowActivityClasses(overrideActiveId = null) {
     const now = Date.now();
-    const activeId = overrideActiveId || getSessionId();
+    const activeId = overrideActiveId || visualActiveId || getSessionId();
     for (const btn of list.querySelectorAll("button.studio-rail-item")) {
       const sid = btn.dataset.sessionId;
       if (!sid) continue;
@@ -3637,7 +3632,7 @@ export function mountLiveStudioShell({
       btn.classList.toggle("is-unread", isUnread);
       const subEl = btn.querySelector?.("small");
       if (subEl && btn.dataset.baseSubtitle) {
-        subEl.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : btn.dataset.baseSubtitle;
+        setText(subEl, (showAlerts && isRunning) ? "OpenCode talking…" : btn.dataset.baseSubtitle);
       }
     }
   }
@@ -3806,6 +3801,7 @@ export function mountLiveStudioShell({
     const closedIdx = before.findIndex(t => t.id === sid);
     studioAddedTabs.delete(sid);
     studioClosedTabs.add(sid);
+    railEpoch += 1;
     unreadSessions.delete(sid);
     const remaining = computeOpenTabs();
     const closingActive = sid === getSessionId();
@@ -3826,39 +3822,26 @@ export function mountLiveStudioShell({
     }
   }
 
-  function makeRailRow(item, subtitle, { closable = false, fromHistory = false, isDraft = false, activeId = null } = {}) {
+  function makeRailRow(id, { fromHistory = false, isDraft = false } = {}) {
     const row = document.createElement("div");
     row.className = "studio-rail-row";
-    if (closable) row.classList.add("is-closable");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "studio-rail-item";
-    btn.dataset.sessionId = item.id;
-    btn.dataset.baseSubtitle = subtitle;
-    btn.title = isDraft ? "Unsaved new chat draft" : item.id;
-    const isCur = item.id === (activeId || getSessionId());
-    btn.setAttribute("aria-current", String(isCur));
-    const isRunning = !isDraft && (item.running || prevRunning.get(item.id) === true);
-    const showAlerts = !isDraft && !isCur && sessionBlinkEnabled;
-    if (showAlerts) {
-      const now = Date.now();
-      if (isRunning) btn.classList.add("is-talking");
-      if ((blinkingUntil.get(item.id) ?? 0) > now) btn.classList.add("is-blink");
-      if (unreadSessions.has(item.id)) btn.classList.add("is-unread");
-    }
+    btn.dataset.sessionId = id;
+    btn.title = isDraft ? "Unsaved new chat draft" : id;
     const top = document.createElement("span");
     top.className = "studio-rail-item-top";
     const titleSpan = document.createElement("span");
     titleSpan.className = "studio-rail-title";
     titleSpan.setAttribute("dir", "auto");
-    titleSpan.textContent = item.title;
     const dot = document.createElement("span");
     dot.className = "studio-rail-indicator";
     dot.setAttribute("aria-hidden", "true");
     top.append(titleSpan, dot);
     const meta = document.createElement("small");
-    meta.textContent = (showAlerts && isRunning) ? "OpenCode talking…" : subtitle;
     btn.append(top, meta);
+    let item = null;
     btn.addEventListener("click", ev => {
       if (!ev.isTrusted || !alive()) return;
       if (mainEl.dataset.layout === "manager") applyLayout("studio");
@@ -3866,52 +3849,87 @@ export function mountLiveStudioShell({
         openNewChatDraft?.();
         return;
       }
-      unreadSessions.delete(item.id);
-      blinkingUntil.delete(item.id);
+      unreadSessions.delete(id);
+      blinkingUntil.delete(id);
       if (fromHistory) {
-        studioClosedTabs.delete(item.id);
-        studioAddedTabs.set(item.id, item);
-        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: item.id }), { priority: true })
+        railEpoch += 1;
+        studioClosedTabs.delete(id);
+        studioAddedTabs.set(id, railData.history.find(candidate => candidate.id === id) || item);
+        void runLive(14, JSON.stringify({ action: "open_tab", sessionID: id }), { priority: true })
           .then(res => reportTuiSync(res?.tuiSynced === true))
           .catch(() => reportTuiSync(false));
       }
-      void switchSession(item.id, item.title);
+      void switchSession(id, item.title);
     });
     row.append(btn);
-    if (closable) {
-      const closeBtn = document.createElement("button");
+    const closeBtn = fromHistory ? null : document.createElement("button");
+    if (closeBtn) {
       closeBtn.type = "button";
       closeBtn.className = "studio-rail-close";
       closeBtn.textContent = "×";
       closeBtn.title = isDraft ? "Close new chat draft" : "Close chat tab (keeps history)";
-      closeBtn.setAttribute("aria-label", isDraft ? "Close new chat draft" : `Close chat ${item.title}`);
       closeBtn.addEventListener("click", ev => {
-        if (!ev.isTrusted || !alive()) return;
+        if (!ev.isTrusted || !alive() || closeBtn.parentNode !== row) return;
         ev.stopPropagation();
-        closeTab(item.id);
+        closeTab(id);
       });
-      row.append(closeBtn);
     }
-    return row;
+    return { row, update(next, subtitle, closable) {
+      item = next;
+      setText(titleSpan, item.title);
+      btn.dataset.baseSubtitle = subtitle;
+      if (isDraft) setText(meta, subtitle);
+      row.classList.toggle("is-closable", closable);
+      if (closeBtn) {
+        if (closable && closeBtn.parentNode !== row) row.append(closeBtn);
+        else if (!closable && closeBtn.parentNode === row) row.removeChild(closeBtn);
+        closeBtn.setAttribute("aria-label", isDraft ? "Close new chat draft" : `Close chat ${item.title}`);
+      }
+    } };
   }
 
   let lastFooterBase = "Loading sessions…";
   function updateFooter() {
-    footer.textContent = [lastFooterBase,
+    setText(footer, [lastFooterBase,
       railData.tuiStatus === "unavailable" ? "Saved TUI tabs could not be verified." : "",
-      tuiSyncHint].filter(Boolean).join(" ");
+      tuiSyncHint].filter(Boolean).join(" "));
+  }
+
+  const railHeadingOpen = _liveEl(document, "p", "studio-rail-section");
+  const railHistory = _liveEl(document, "details", "studio-rail-history");
+  const historySummary = _liveEl(document, "summary", "studio-rail-history-summary");
+  const historyBadge = _liveEl(document, "span", "studio-sb-badge");
+  const historyList = _liveEl(document, "div", "studio-rail-history-list");
+  historySummary.append(_liveEl(document, "span", "", "Recent history"), historyBadge);
+  railHistory.append(historySummary, historyList);
+  railHistory.addEventListener("toggle", () => {
+    if (!search.value.trim() && railData.tuiTabs.length > 0) historyOpen = railHistory.open;
+  });
+  const tabRows = new Map(), historyRows = new Map();
+
+  function renderRailRow(rows, item, subtitle, { closable = false, fromHistory = false, isDraft = false } = {}) {
+    let record = rows.get(item.id);
+    if (!record) {
+      record = makeRailRow(item.id, { fromHistory, isDraft });
+      rows.set(item.id, record);
+    }
+    record.update(item, subtitle, closable);
+    return record.row;
   }
 
   function renderRail(overrideActiveId = null) {
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
-    const activeId = overrideActiveId || getSessionId();
+    const activeId = overrideActiveId || visualActiveId || getSessionId();
     const isDraft = activeId === NEW_CHAT_DRAFT_ID;
     const openTabs = computeOpenTabs();
     const openSet = new Set(openTabs.map(it => it.id));
     const shownTabs = openTabs.filter(match);
     const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
+    const activeInHist = shownHist.some(it => it.id === activeId);
+    const draftClosable = openTabs.length > 0 || railData.history.length > 0;
+    const heading = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs) ? "OPEN TUI TABS" : "OPEN TABS";
 
     if (openTabs.length > 0) {
       lastFooterBase = nonTabHist.length > 0
@@ -3923,20 +3941,22 @@ export function mountLiveStudioShell({
     updateFooter();
 
     if (isDraft) {
-      convTitle.textContent = "New chat";
+      setText(convTitle, "New chat");
     } else {
       const cur = [...openTabs, ...railData.history].find(x => x.id === activeId);
-      if (cur) convTitle.textContent = cur.title;
+      if (cur) setText(convTitle, cur.title);
     }
 
     const layoutKey = JSON.stringify([
       isDraft,
-      railData.tuiStatus,
+      draftClosable,
+      heading,
+      activeInHist,
       query,
       shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
       shownHist.map(it => [it.id, it.title]),
     ]);
-    if (layoutKey === lastRailLayoutKey && list.querySelectorAll("button.studio-rail-item").length > 0) {
+    if (layoutKey === lastRailLayoutKey) {
       applyRowActivityClasses(activeId);
       return;
     }
@@ -3944,56 +3964,48 @@ export function mountLiveStudioShell({
 
     const nodes = [];
     if (isDraft || shownTabs.length > 0) {
-      const h = document.createElement("p");
-      h.className = "studio-rail-section";
-      h.textContent = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs)
-        ? "OPEN TUI TABS" : "OPEN TABS";
-      nodes.push(h);
+      setText(railHeadingOpen, heading);
+      nodes.push(railHeadingOpen);
       if (isDraft) {
-        nodes.push(makeRailRow(
+        nodes.push(renderRailRow(tabRows,
           { id: NEW_CHAT_DRAFT_ID, title: "New chat" },
           "Draft · not yet sent",
-          { closable: openTabs.length > 0 || railData.history.length > 0, isDraft: true, activeId },
+          { closable: draftClosable, isDraft: true },
         ));
       }
-      nodes.push(...shownTabs.map(it => makeRailRow(
-        it,
+      nodes.push(...shownTabs.map(it => renderRailRow(
+        tabRows, it,
         it.inTabs ? "Open TUI tab" : "Open chat tab",
-        { closable: true, activeId },
+        { closable: true },
       )));
     }
 
     if (shownHist.length > 0) {
-      const activeInHist = shownHist.some(it => it.id === activeId);
-      const det = document.createElement("details");
-      det.className = "studio-rail-history";
       const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
-      det.open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
-      det.addEventListener("toggle", () => {
-        if (!query && railData.tuiTabs.length > 0) historyOpen = det.open;
-      });
-      const sum = document.createElement("summary");
-      sum.className = "studio-rail-history-summary";
-      const label = document.createElement("span");
-      label.textContent = "Recent history";
-      const badge = document.createElement("span");
-      badge.className = "studio-sb-badge";
-      badge.textContent = String(shownHist.length);
-      sum.append(label, badge);
-      const body = document.createElement("div");
-      body.className = "studio-rail-history-list";
-      body.append(...shownHist.map(it => makeRailRow(it, "Workspace history", { fromHistory: true, activeId })));
-      det.append(sum, body);
-      nodes.push(det);
+      const open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
+      if (railHistory.open !== open) railHistory.open = open;
+      setText(historyBadge, String(shownHist.length));
+      nodes.push(railHistory);
     }
-
-    list.replaceChildren(...nodes);
+    const focused = document.activeElement;
+    orderChildren(historyList, shownHist.map(it => renderRailRow(historyRows, it, "Workspace history", { fromHistory: true })));
+    orderChildren(list, nodes);
+    if (focused && document.activeElement !== focused && list.contains(focused)) focused.focus({ preventScroll: true });
+    const historySet = new Set(nonTabHist.map(it => it.id));
+    for (const id of tabRows.keys()) if (!openSet.has(id) && id !== NEW_CHAT_DRAFT_ID) tabRows.delete(id);
+    for (const id of historyRows.keys()) if (!historySet.has(id)) historyRows.delete(id);
+    applyRowActivityClasses(activeId);
   }
 
   search.addEventListener("input", () => renderRail());
   const syncRailActive = (activeId, nextTitle = "") => {
+    const confirmed = activeId === getSessionId();
+    // Keep an optimistic highlight through rail reads, without changing which
+    // session owns actions while the transcript selection awaits confirmation.
+    visualActiveId = confirmed ? null : activeId;
+    sessionSidebarApi?.setSelection(activeId);
     if (activeId && activeId !== NEW_CHAT_DRAFT_ID) {
-      lastNonDraftSession = activeId;
+      if (confirmed) lastNonDraftSession = activeId;
       unreadSessions.delete(activeId);
       blinkingUntil.delete(activeId);
     }
@@ -4008,6 +4020,7 @@ export function mountLiveStudioShell({
 
   const markSessionOpened = (sid, item = null) => {
     if (!sid || sid === NEW_CHAT_DRAFT_ID) return;
+    railEpoch += 1;
     studioClosedTabs.delete(sid);
     const existing = item || [...railData.tuiTabs, ...railData.history].find(x => x.id === sid);
     studioAddedTabs.set(sid, existing || {
@@ -4020,6 +4033,7 @@ export function mountLiveStudioShell({
 
   const renameSessionLocal = (sid, newTitle) => {
     if (!sid || !newTitle) return;
+    railEpoch += 1;
     for (const arr of [railData.tuiTabs, railData.history]) {
       for (const it of arr) {
         if (it.id === sid) it.title = newTitle;
@@ -4044,9 +4058,10 @@ export function mountLiveStudioShell({
 
   const refreshRail = async ({ wait = false } = {}) => {
     if (!alive() || document.hidden || rail.hidden) return;
+    const epoch = railEpoch;
     try {
       const data = await runLive(5, "", { wait });
-      if (!alive() || !data || typeof data !== "object") return;
+      if (!alive() || document.hidden || rail.hidden || railEpoch !== epoch || !data || typeof data !== "object") return;
       const nextTuiTabs = Array.isArray(data.tuiTabs) ? data.tuiTabs : [];
       const nextHistory = Array.isArray(data.history) ? data.history : [];
       const nextTuiSet = new Set(nextTuiTabs.map(it => it.id));
@@ -4103,7 +4118,7 @@ export function mountLiveStudioShell({
       renderRail();
       if (blinkChanged) scheduleBlinkClear();
     } catch {
-      if (alive() && !railData.tuiTabs.length && !railData.history.length) {
+      if (alive() && !document.hidden && !rail.hidden && railEpoch === epoch && !railData.tuiTabs.length && !railData.history.length) {
         footer.textContent = "Could not load workspace sessions.";
       }
     }
@@ -4120,6 +4135,7 @@ export function mountLiveStudioShell({
     }, delayMs);
   };
   document.addEventListener("visibilitychange", () => {
+    syncRailVisibility();
     if (document.hidden && railTimer !== null) {
       clearTimeout(railTimer);
       railTimer = null;
@@ -4143,6 +4159,8 @@ export function mountLiveStudioShell({
   toggleRail.addEventListener("click", ev => {
     if (!ev.isTrusted) return;
     const hidden = rail.hidden = !rail.hidden;
+    syncRailVisibility();
+    sessionSidebarApi?.syncVisibility();
     mainEl.dataset.railHidden = hidden ? "true" : "false";
     toggleRail.setAttribute("aria-pressed", String(!hidden));
   });
@@ -4242,11 +4260,11 @@ export function mountLiveStudioShell({
   const filePreviewApi = mountLiveFilePreview({
     document, mainEl, alive, runLive, listenerOptions,
   });
-  const handleLivePanel = mountLiveStudioPanels({
+  handleLivePanel = mountLiveStudioPanels({
     document, mainEl, status, alive, runLive, listenerOptions, onDashboardPrefsChange,
   });
   sessionSidebarApi = mountSessionSidebar({
-    document, rail, beforeNode: footer, alive, runLive,
+    document, rail, beforeNode: footer, alive, runLive, getSessionId, listenerOptions,
   });
   applyLayout("studio", "inspector");
   return Object.freeze({
@@ -4265,6 +4283,8 @@ export function mountLiveStudioShell({
     focusRailSearch: () => {
       if (rail.hidden) {
         rail.hidden = false;
+        syncRailVisibility();
+        sessionSidebarApi?.syncVisibility();
         mainEl.dataset.railHidden = "false";
         toggleRail.setAttribute("aria-pressed", "true");
       }
