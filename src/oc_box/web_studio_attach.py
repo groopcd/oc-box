@@ -1266,7 +1266,7 @@ class AttachedStudioOwner:
             try:
                 tui_limit_apply.apply(box, draft, read_only=False, demo=False)
                 messages.append("Applied live CPU/memory limits.")
-            except tui_limit_apply.LimitApplyError as exc:
+            except tui_limits.LimitError as exc:
                 return {"ok": False, "message": str(exc)}
             except Exception:
                 return {

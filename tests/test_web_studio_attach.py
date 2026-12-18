@@ -19,6 +19,8 @@ from oc_box import (
     native_tabs,
     oc_box as box,
     status_report,
+    tui_limit_apply,
+    tui_limits,
     web_manager_access as access,
     web_manager_native_pair as pairing,
     web_manager_operations as operations,
@@ -587,6 +589,38 @@ with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
             [h["id"] for h in rail["history"]], ["ses_tab1", "ses_tab2", "ses_hist"]
         )
         self.assertEqual([a["id"] for a in rail["archived"]], ["ses_arch"])
+
+    def test_live_memory_refusals_return_fixed_diagnostics_without_retry(self):
+        owner = self._make_owner()
+        item = {
+            "workspace_id": self.data["id"],
+            "container_id": self.cid,
+            "started_at": self.started_at,
+            "project": str(self.project),
+            "state": "running",
+            "project_status": "present",
+            "effective_limits": {"cpu_cores": 4.0, "memory_bytes": 8 * tui_limits.GIB},
+        }
+        for reason in ("cgroup-controllers", "pending", "unverified"):
+            with (
+                self.subTest(reason=reason),
+                patch.object(
+                    owner,
+                    "_collect_workspace_report",
+                    return_value={"workspaces": [item]},
+                ),
+                patch.object(
+                    tui_limit_apply, "apply", side_effect=tui_limits.LimitError(reason)
+                ) as apply,
+                patch.object(owner, "live_status_snapshot") as snapshot,
+            ):
+                response = owner.apply_live_limits({"memory_bytes": 6 * tui_limits.GIB})
+            self.assertEqual(
+                response, {"ok": False, "message": tui_limits.LIMIT_MESSAGES[reason]}
+            )
+            apply.assert_called_once()
+            self.assertEqual(apply.call_args.args[1].memory, 6 * tui_limits.GIB)
+            snapshot.assert_not_called()
 
     def test_live_status_and_settings_read_write_contracts(self):
         with tempfile.TemporaryDirectory(prefix="studio-live-settings-") as td:
