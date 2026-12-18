@@ -134,7 +134,11 @@ class _Peer:
             # uncertainty is not grounds for retry or replay.
             self.post_attempted = True
         response = web_studio_send._read_reply(
-            self._recv, closing=closing, limit=limit, raw=raw, no_content=form_write
+            self._recv,
+            closing=closing,
+            limit=limit,
+            raw=raw,
+            form_origin=self._binding.origin if form_write else None,
         )
         if self._pending:
             _refuse()

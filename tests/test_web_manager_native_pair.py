@@ -23,6 +23,7 @@ from oc_box import web_guest_duplex_exec as duplex
 from oc_box import web_manager_access as access
 from oc_box import web_manager_ingress as ingress
 from oc_box import web_manager_join as join
+from oc_box import web_manager_native_events as native_events
 from oc_box import web_manager_native_pair as pair_transport
 from oc_box import web_manager_operations as operations
 from oc_box import web_manager_possession as possession
@@ -61,6 +62,90 @@ _EVENT_REPLY = (
         for part in (_CONNECTED[:17], _CONNECTED[17:])
     )
 )
+
+
+class NativeCacheHeaderTests(unittest.TestCase):
+    def test_native_json_admits_only_the_reviewed_cache_headers(self):
+        site = SimpleNamespace(origin="http://127.0.0.1:39141")
+        body = b'{"data":[]}'
+        envelope = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n".encode("ascii")
+        )
+        exposed = b"Access-Control-Expose-Headers: etag,vary\r\n"
+        vary = b"Vary: Accept-Encoding, Authorization, X-OpenCode-Directory, Origin\r\n"
+        digest = base64.urlsafe_b64encode(sha256(body).digest()).rstrip(b"=")
+        cache = vary + b'Cache-Control: no-cache\r\nETag: W/"' + digest + b'"\r\n'
+        detail = b"/api/session/ses_synthetic"
+        catalog = b"/api/model?location%5Bdirectory%5D=%2Fwork"
+        cases = (
+            ("legacy detail", detail, b"", True),
+            ("native detail", detail, exposed, True),
+            ("native catalog", catalog, exposed + cache, True),
+            ("ETag outside catalog", detail, exposed + cache, False),
+            (
+                "ETag from a different body",
+                catalog,
+                exposed + cache.replace(digest, b"A" * 43),
+                False,
+            ),
+            (
+                "incomplete cache scope",
+                catalog,
+                exposed + cache.replace(vary, b"Vary: Origin\r\n"),
+                False,
+            ),
+            (
+                "public cache",
+                catalog,
+                exposed + cache.replace(b"no-cache", b"public"),
+                False,
+            ),
+            (
+                "unexpected exposure",
+                detail,
+                b"Access-Control-Expose-Headers: *\r\n",
+                False,
+            ),
+            ("duplicate exposure", detail, exposed * 2, False),
+        )
+        for label, path, headers, accepted in cases:
+            with self.subTest(case=label):
+                raw = envelope + headers + b"\r\n" + body
+                if accepted:
+                    self.assertFalse(
+                        pair_transport._checked_stock_reply(
+                            raw,
+                            site,
+                            html=False,
+                            request_path=path,
+                        )
+                    )
+                else:
+                    with self.assertRaises(native.NativePairError):
+                        pair_transport._checked_stock_reply(
+                            raw,
+                            site,
+                            html=False,
+                            request_path=path,
+                        )
+
+    def test_native_event_headers_still_require_identity_framing(self):
+        origin = "http://127.0.0.1:39141"
+        head = _EVENT_REPLY.partition(b"\r\n\r\n")[0]
+        current = head + (
+            b"\r\nVary: Accept-Encoding, Origin"
+            b"\r\nAccess-Control-Expose-Headers: etag,vary"
+        )
+        native_events._check_head(head, origin)
+        native_events._check_head(current, origin)
+        for name, response in (
+            ("compressed", current + b"\r\nContent-Encoding: gzip"),
+            ("unexpected exposure", current.replace(b"etag,vary", b"*")),
+            ("unexpected vary", current.replace(b"Accept-Encoding, Origin", b"*")),
+        ):
+            with self.subTest(case=name), self.assertRaises(native.NativePairError):
+                native_events._check_head(response, origin)
 
 
 class ReviewedNativeTurnStatusTests(unittest.TestCase):

@@ -31,7 +31,7 @@ MAX_DYNAMIC_WASM_ASSET_BYTES = 32 * 1024 * 1024
 MAX_DYNAMIC_ENTRY_WIRE_BYTES = MAX_DYNAMIC_ENTRY_BYTES + 64
 MIN_COOKIE_MAX_AGE = 3600
 MAX_COOKIE_MAX_AGE = 34560000  # 400 days (RFC 6265bis / OpenCode 2.5.0).
-
+CACHE_EXPOSE_HEADER = "access-control-expose-headers"
 _CANONICAL_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
 _MAX_AGE = re.compile(r"max-age=([1-9][0-9]{0,8})")
 _UUID = re.compile(
@@ -161,6 +161,11 @@ COMPAT_WARNINGS = {
         "Terminal support on this release."
     ),
 }
+
+
+def valid_cache_exposure(headers):
+    """Allow the native server to expose only its public cache metadata."""
+    return headers.get(CACHE_EXPOSE_HEADER) in (None, ["etag,vary"])
 
 
 def parse_studio_version(version):

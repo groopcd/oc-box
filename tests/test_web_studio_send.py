@@ -1,6 +1,7 @@
 import base64
 from contextlib import contextmanager
 from dataclasses import replace
+from io import BytesIO
 import json
 import os
 import socket
@@ -28,6 +29,36 @@ def scope(**changes):
         ),
         **changes,
     )
+
+
+class FormReceiptTests(unittest.TestCase):
+    def test_native_form_receipt_admits_only_bound_empty_responses(self):
+        legacy = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n"
+        current = (
+            legacy
+            + f"Access-Control-Allow-Origin: {ORIGIN}\r\n".encode("ascii")
+            + b"Vary: Origin\r\nAccess-Control-Expose-Headers: etag,vary\r\n"
+        )
+        for label, reply, accepted in (
+            ("legacy", legacy + b"\r\n", True),
+            ("new headers", current + b"\r\n", True),
+            (
+                "different origin",
+                current.replace(ORIGIN.encode(), b"null") + b"\r\n",
+                False,
+            ),
+            ("unknown exposure", current.replace(b"etag,vary", b"*") + b"\r\n", False),
+            ("body", current + b"\r\nx", False),
+        ):
+            with self.subTest(case=label):
+                read = BytesIO(reply).read
+                if accepted:
+                    self.assertIs(
+                        studio._read_reply(read, closing=True, form_origin=ORIGIN), True
+                    )
+                else:
+                    with self.assertRaises(studio.SendError):
+                        studio._read_reply(read, closing=True, form_origin=ORIGIN)
 
 
 class FixtureChild:
