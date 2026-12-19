@@ -1605,6 +1605,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
         layout_key = (
             compact,
+            system_h,
             inspector_width_style,
             ws_h,
             side_by_side,
@@ -1616,6 +1617,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
         if layout_key != self._status_layout_key:
             self._status_layout_key = layout_key
+            # Use the measured rows for layout too: an automatic height can
+            # retain wrapping from before a resize or scrollbar change.
+            system.styles.height = system_h
             inspector.styles.width = inspector_width_style
             workspace_card.styles.height = ws_h
             details_row.set_class(side_by_side, "-side-by-side")

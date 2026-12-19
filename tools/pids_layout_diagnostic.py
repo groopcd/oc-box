@@ -50,7 +50,10 @@ def trace_assert(self, left, right, *args, **kwargs):
     ):
         app = frame.f_locals["app"]
         print("ASSERT", frame.f_lineno, left, right, flush=True)
-        if frame.f_lineno == 634:
+        if (
+            "activity_card.region.bottom, dashboard.region.bottom"
+            in inspect.getframeinfo(frame).code_context[0]
+        ):
             dashboard = app.query_one("#status-dashboard")
             summary = app.query_one("#status-summary")
             print(
