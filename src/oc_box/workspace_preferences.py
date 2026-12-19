@@ -965,7 +965,7 @@ def parser():
         "--host-file-open",
         choices=("on", "off"),
         metavar="on|off",
-        help="save the future-client Ctrl-click host opening preference (otherwise inherit the installation default)",
+        help="save the future-client host file opening preference (otherwise inherit the installation default)",
     )
     result.add_argument(
         "--startup-logo",

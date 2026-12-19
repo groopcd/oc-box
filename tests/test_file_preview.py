@@ -233,7 +233,7 @@ class PreviewAdmissionTests(unittest.TestCase):
         self.connection["_runtime_container"] = self.container_id
         self.connection["_runtime_digest"] = "c" * 64
         with (
-            patch.object(file_preview, "client_incompatibility", return_value=None),
+            patch.object(file_preview, "client_gesture", return_value=("ctrl", None)),
             patch.object(
                 file_preview, "client_binding", return_value=(self.container_id, {})
             ),

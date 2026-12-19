@@ -108,6 +108,7 @@ async function transfer(id, kind, bytes, current) {
 export function install(context) {
   const mounts = JSON.parse(process.env.OC_BOX_FILE_PREVIEW_ROOTS ?? "{}")
   const { roots, identities } = mounts
+  const altClick = process.env.OC_BOX_FILE_PREVIEW_ALT_CLICK === "1"
   if (!Array.isArray(roots) || roots.length !== 2 || roots[0] === roots[1] ||
       !roots.every(cleanPath) || !Array.isArray(identities) || identities.length !== 2 ||
       !identities.every((pair) => Array.isArray(pair) && pair.length === 2 &&
@@ -168,18 +169,23 @@ export function install(context) {
     if (!["up", "down"].includes(event.type) || event.button !== 0) return
     const before = pressed
     pressed = undefined
-    if (event.defaultPrevented || !event.modifiers.ctrl ||
-        event.modifiers.shift || event.modifiers.alt) return
+    const { ctrl, alt, shift } = event.modifiers
+    const matchedModifier = altClick ? alt && !ctrl : ctrl && !alt
+    if (event.defaultPrevented || shift || !matchedModifier) return
     const session = activeSession()
     const id = messageID(event.target)
     if (!session || !id || context.data.session.message.get(session, id)?.type !== "assistant") return
     const href = renderer.getLinkAt(event.x, event.y)
     const item = targetPath(href, context.data.session.get(session)?.location?.directory, mounts)
     if (!item) return
-    // Some native mouse handlers retain a drag state from an earlier gesture.
-    // A verified release can explain the refusal, but it can never stand in for
-    // a matching native press, even when the host observed a valid click.
-    if (event.isDragging) {
+    const matchedPress = event.type === "up" && before?.session === session &&
+      before.id === id && before.href === href && before.node === event.target &&
+      before.generation === generation && before.x === event.x &&
+      before.y === event.y && before.path === item.path
+    // OpenTUI labels even stationary non-Ctrl clicks on selectable text as
+    // selection drags. In Alt mode require the exact matching native press;
+    // movement clears that press and separately cancels the host's grant.
+    if (event.isDragging && !(altClick && matchedPress)) {
       if (event.type === "up") clicked = { retry: true, session, generation, x: event.x, y: event.y }
       return
     }
@@ -187,11 +193,7 @@ export function install(context) {
       pressed = { ...item, session, id, href, generation, node: event.target, x: event.x, y: event.y }
       return
     }
-    if (before?.session === session && before.id === id && before.href === href &&
-      before.node === event.target && before.generation === generation &&
-      before.x === event.x && before.y === event.y && before.path === item.path) {
-      clicked = before
-    }
+    if (matchedPress) clicked = before
   }
   const wrapped = function (event) {
     if (!closed) {
@@ -209,7 +211,7 @@ export function install(context) {
       if (item.retry) {
         try {
           if (item.session === activeSession()) context.ui.toast.show({
-            message: "Host file open refused: the native TUI is still handling a drag. Clear the selection and Ctrl-click the link again.",
+            message: `Host file open refused: the native TUI is still handling a drag. Clear the selection and ${altClick ? "Alt" : "Ctrl"}-click the link again.`,
             variant: "warning",
           })
         } catch { /* The warning never substitutes for an accepted native click. */ }

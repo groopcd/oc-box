@@ -1,5 +1,6 @@
 """One bounded cookie-authenticated Send over the original guest relay."""
 
+import re
 from time import monotonic
 
 if __package__:
@@ -102,11 +103,31 @@ class _Peer:
         limit=web_studio_send._MAX_REPLY,
         raw=False,
         form_write=False,
+        inbox_write=None,
+        inbox_read=False,
     ):
         if self._pending or self.post_attempted:
             _refuse()
         self._current()
-        method = "POST" if body is not None else "DELETE" if form_write else "GET"
+        if inbox_write is not None:
+            if (
+                inbox_write not in ("steer", "delete")
+                or body is not None
+                or form_write
+                or inbox_read
+                or raw
+                or re.fullmatch(
+                    r"/api/session/ses[A-Za-z0-9_-]{1,125}/inbox/msg_[A-Za-z0-9_-]{1,124}",
+                    path,
+                )
+                is None
+            ):
+                _refuse()
+            method = "PATCH" if inbox_write == "steer" else "DELETE"
+            if method == "PATCH":
+                body = b'{"delivery":"steer"}'
+        else:
+            method = "POST" if body is not None else "DELETE" if form_write else "GET"
         closing = closing or method != "GET"
         fields = [
             f"{method} {path} HTTP/1.1",
@@ -119,6 +140,14 @@ class _Peer:
         ]
         if body is not None:
             fields += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+        if inbox_read:
+            if (
+                method != "GET"
+                or re.fullmatch(r"/api/session/ses[A-Za-z0-9_-]{1,125}/inbox", path)
+                is None
+            ):
+                _refuse()
+            fields.append("X-OpenCode-Capabilities: experimental-media-uri")
         wire = ("\r\n".join(fields) + "\r\n\r\n").encode("ascii") + (body or b"")
         if len(wire) > web_guest_duplex_worker.MAX_DATA:
             _refuse()
@@ -138,7 +167,7 @@ class _Peer:
             closing=closing,
             limit=limit,
             raw=raw,
-            form_origin=self._binding.origin if form_write else None,
+            form_origin=self._binding.origin if form_write or inbox_write else None,
         )
         if self._pending:
             _refuse()

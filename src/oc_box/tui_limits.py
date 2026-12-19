@@ -16,6 +16,8 @@ CPU_STEP = CPU_UNIT // 2
 GIB = 1024**3
 MAX_CPU = 1024 * CPU_UNIT
 MAX_MEMORY = 1024**5
+MIN_LIVE_PIDS = 64
+MAX_LIVE_PIDS = 2**20
 SAVED_FIELDS = (
     ("cpus", "CPU (cores)", "e.g. 2.5"),
     ("memory", "RAM", "e.g. 8g"),
@@ -31,6 +33,7 @@ LIMIT_MESSAGES = {
     "pending": "Live limits not updated: this run has an unresolved live update. Check Status and stop the workspace normally before requesting another adjustment.",
     "unsupported": "Live limits not updated: a matching local rootless Podman container and its cgroup limits could not be verified.",
     "unverified": "Live limit update could not be verified. Limits may have changed; refresh Status and check the container before staging again. No automatic retry ran.",
+    "tasks-in-use": "Live PIDs limit not updated: the new limit must be above the current task count.",
 }
 LIMIT_MESSAGES.update(
     {
@@ -186,6 +189,7 @@ class LimitTarget:
     started_at: str
     cpu: int | None
     memory: int | None
+    pids: int | None = None
 
     def same_run(self, item):
         return (
@@ -196,7 +200,7 @@ class LimitTarget:
         )
 
     @classmethod
-    def from_report(cls, item):
+    def from_report(cls, item, *, include_pids=False):
         if (
             not item
             or item.get("state") != "running"
@@ -210,12 +214,14 @@ class LimitTarget:
         if not _identity(workspace, container, started):
             return None
         limits = item.get("effective_limits") or {}
+        pids = limits.get("pids") if include_pids else None
         return cls(
             workspace,
             container,
             started,
             _cpu_units(limits.get("cpu_cores")),
             _memory_bytes(limits.get("memory_bytes")),
+            pids if type(pids) is int and 0 < pids < 2**31 else None,
         )
 
 
@@ -224,10 +230,11 @@ class LimitDraft:
     target: LimitTarget
     cpu: int | None = None
     memory: int | None = None
+    pids: int | None = None
 
     @property
     def pending(self):
-        return self.cpu is not None or self.memory is not None
+        return self.cpu is not None or self.memory is not None or self.pids is not None
 
     def valid(self):
         if (
@@ -252,7 +259,13 @@ class LimitDraft:
                 or (staged - base) % step
             ):
                 return False
-        return True
+        return self.pids is None or (
+            type(self.target.pids) is int
+            and 0 < self.target.pids < 2**31
+            and type(self.pids) is int
+            and MIN_LIVE_PIDS <= self.pids <= MAX_LIVE_PIDS
+            and self.pids != self.target.pids
+        )
 
     def step(self, resource, direction):
         step, maximum = {

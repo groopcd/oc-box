@@ -229,6 +229,20 @@ button[aria-pressed="true"] {
   padding: 16px 18px 12px;
 }
 
+.studio-transcript-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  overflow-anchor: none;
+}
+
+.studio-transcript-pagination button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Live Studio full-width fluid transcript + pure-DOM Markdown typography
    (higher specificity than pinned web_studio_transcript.css so reviewed mode stays unchanged) */
 main[data-studio-rail="true"] #studio-chat #workspace-studio-transcript .chat-body {
@@ -3325,6 +3339,48 @@ main[data-studio-rail="true"] #studio-chat-choice button {
   max-height: 36vh;
   overflow: auto;
   flex: 0 0 auto;
+}
+
+.studio-queue {
+  padding: 8px 14px;
+  border-top: 1px solid var(--workspace-line);
+  background: var(--workspace-surface);
+  max-height: 24vh;
+  overflow: auto;
+  flex: 0 0 auto;
+}
+
+.studio-queue h3,
+.studio-queue-notice {
+  margin: 0 0 4px;
+}
+
+.studio-queue-notice {
+  color: var(--workspace-muted);
+}
+
+.studio-queue-item > summary {
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.studio-queue-item:not([open]) > .studio-queue-preview {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.studio-queue-item[open] > .studio-queue-preview,
+.studio-queue-recovery-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.studio-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 6px;
 }
 
 .studio-answered-questions {

@@ -221,15 +221,16 @@ discuss a path. Model output, MCP calls and remote path proposals are not
 authorization. Save importing disabled when that input policy is inappropriate;
 use the independent per-image confirmation broker instead.
 
-The experimental profiles are direct Konsole and Kitty, selected by exactly one
-host compatibility marker (`KONSOLE_VERSION` or `KITTY_WINDOW_ID`). Unknown or
-ambiguous inherited markers refuse. This is operator-trusted compatibility
-selection, not authentication or proof of a safe emulator. Konsole uses only
-pathname pastes, with no OSC 72 query/registration and unchanged child output.
-Its default direct URL-drop setting is required; the optional drop-menu Paste
-Location action is raw input and is not intercepted. The Kitty profile additionally
-requires actual advertised structured-drop capability. Graphics support alone is
-not that capability.
+The experimental profiles are direct Konsole, Kitty, and Windows Terminal on
+the standard WSL 2 kernel. Exactly one host compatibility marker
+(`KONSOLE_VERSION`, `KITTY_WINDOW_ID`, or `WT_SESSION`) must identify the profile;
+unknown or ambiguous inherited markers refuse. This is operator-trusted
+compatibility selection, not authentication. Konsole and Windows Terminal use
+only complete pathname pastes, with no OSC 72 query/registration. Windows
+Terminal pathname drops only capture translated drive paths under `/mnt/<drive>/`.
+Clipboard reads and file opening require their own policy and host gestures.
+Kitty's structured drops require actual advertised drop capability; graphics
+support alone does not establish it.
 
 The host-input parser excludes opaque OSC/DCS and other terminal responses from
 pathname authorization, including UTF-8/C1 boundaries. Only Kitty output is
@@ -278,12 +279,14 @@ backup, or restore data; a saved workspace choice also cannot be restored as
 authority. `--no-host-file-open` opts out for the current client, and neither
 launch flag affects other clients.
 
-An eligible client still needs direct Konsole or Yakuake, stable native
+An eligible client still needs direct Konsole, Yakuake, or Windows Terminal on
+WSL 2, stable native
 OpenCode 2.x with a compatible renderer, verified project/home mounts, and a
 private staging directory. Seeing an
 assistant link or starting a client with host opening enabled does not authorize
 a transfer. The hook's startup acknowledgement also carries no authority.
-The host relay requires a fresh matched Ctrl-click and bounds the
+The host relay requires a fresh matched Ctrl-click (Alt-click on Windows Terminal)
+and bounds the
 one-use transfer. The result is a private copy, not a share or a write-back.
 Use this feature only with a workspace you trust to honor the click. See the
 [format, mount and lifetime limits](docs/cli.md#experimental-ctrl-click-host-file-opening).
@@ -310,7 +313,9 @@ Web, terminal, manager, sync and informational commands ignore saved policy and
 reject explicit clipboard startup flags.
 
 Imports accept PNG pixels or typed local URI lists selecting supported image/PDF
-files, not arbitrary clipboard text or remote URLs. File-list MIME types are
+files, not arbitrary clipboard text or remote URLs. When Windows Terminal/WSL 2
+uses the WSLg clipboard, bounded RGB bitmap pixels can also be converted to PNG
+in memory without passing bitmap metadata to the container. File-list MIME types are
 data, not proof of file-manager provenance. Clipboard selection may change
 between type discovery and retrieval. Source copies use the private staging
 channel, limits and manual Send boundary described above; imported bytes remain

@@ -5,8 +5,13 @@ OpenCode 2.x server and real `web_studio_attach.run_live_studio(...)` without
 optional `pyte`, verifying:
   - Assistant pure-DOM Markdown rendering & XSS safety (javascript:/script blocked)
   - Unclipped long assistant messages (>9 KiB) while preserving literal user text
+  - Fallback to an eligible workspace root when the owner remembers another directory
   - Fluid full-width Chat expansion in Chat focus (>1000px) & hidden Refresh button
   - Live Chat auto-refresh when a new turn arrives on the native OpenCode server
+  - Live Status renders a fresh sample while a transcript poll response is held
+  - The composer queues a prompt while a Status response is held
+  - Upward scrolling pages older chat without replacing the visible anchor
+  - Live limit controls apply increases and decreases through the signed action
   - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
@@ -41,6 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _child_script(opencode_bin: str) -> str:
     return f"""
 import http.server, json, os, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from unittest.mock import patch
@@ -50,12 +56,14 @@ sys.path.insert(0, {str(REPO_ROOT / "tests")!r})
 
 import oc_box.oc_box as box
 import oc_box.workspace_service as ws
+import oc_box.tui_limit_apply as limit_apply
+import oc_box.tui_limits as limits_model
 import oc_box.workspace_control as wc
 import oc_box.web_studio_attach as attach
 import oc_box.web_named_protocol as wnp
 import oc_box.web_guest_duplex_exec as duplex_exec
 import oc_box.web_guest_duplex_worker as duplex_worker
-from smoke_web_studio_live_v2 import start_native_server, native_api
+from smoke_web_studio_live_v2 import start_native_server, native_api, seed_studio_history
 
 LONG_MD = (
     "### Unified Assessment — Live Studio Markdown & Unclipped Chat\\n\\n"
@@ -100,12 +108,18 @@ class MockProvider(http.server.BaseHTTPRequestHandler):
             reply = "BTW_ENTER_ACK_OK"
         elif "QUEUED_WHILE_THINKING_PROBE" in u_str:
             reply = "QUEUED_WHILE_THINKING_ACK_OK"
+        elif "Steer this queued prompt" in u_str:
+            reply = "QUEUE_STEER_ACK_OK"
         elif "SECOND_TAB_SEED" in u_str:
             reply = "SECOND_TAB_READY_OK"
+        elif "HISTORY_LIVE_REFRESH_PROBE" in u_str:
+            reply = "HISTORY_LIVE_REFRESH_ACK_OK"
         elif "ENTER_SEND_PROBE" in u_str:
             reply = "ENTER_SEND_ACK_OK"
         elif "BUTTON_SEND_PROBE" in u_str:
             reply = "BUTTON_SEND_ACK_OK"
+        elif "STATUS_HELD_SEND_PROBE" in u_str:
+            reply = "STATUS_HELD_SEND_ACK_OK"
         elif "ATTACH_SEND_PROBE" in u_str:
             reply = "ATTACH_SEND_ACK_OK"
         elif "SECOND_TURN_TRIGGER" in u_str:
@@ -189,10 +203,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             "location": {{"directory": str(proj)}},
             "title": "web studio",
         }})["data"]["id"]
-        s2 = native_api(url, pw, "POST", "/api/session", {{
-            "location": {{"directory": str(proj)}},
-            "title": "second studio tab",
-        }})["data"]["id"]
+        s2 = seed_studio_history(url, pw, proj, "ses_studio_history_tab", "second studio tab", count=240)
         subprocess.run(
             [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s2,
              "--model", "mockprov/mock-model", "SECOND_TAB_SEED"],
@@ -205,6 +216,19 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             cwd=str(proj), env=env_run, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=45, check=True,
         )
+        for text in ("Undo this <queued> prompt", "Delete this queued prompt", "Steer this queued prompt"):
+            native_api(url, pw, "POST", f"/api/session/{{s1}}/prompt", {{
+                "text": text, "delivery": "queue", "resume": False,
+            }})
+
+        # A live owner can remember a root from a different native location.
+        # The attached Studio should choose a root for the registered workspace.
+        other_project = root / "other-project"
+        other_project.mkdir()
+        remembered = native_api(url, pw, "POST", "/api/session", {{
+            "location": {{"directory": str(other_project)}},
+            "title": "Other fixture project",
+        }})["data"]["id"]
 
         def verify_questions():
             forms = f"/api/session/{{s1}}/form"
@@ -233,7 +257,14 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
-            time.sleep(3.5)
+            # Keep the synthetic queued prompts pending until the browser acts on them.
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if not native_api(url, pw, "GET", f"/api/session/{{s1}}/inbox")["data"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("The browser did not complete the queue actions")
             subprocess.run(
                 [{opencode_bin!r}, "--server", url, "run", "--auto", "--session", s1,
                  "--model", "mockprov/mock-model", "SECOND_TURN_TRIGGER"],
@@ -268,9 +299,9 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 }},
                 root=state,
             )
-            conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": s1}}
+            conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": remembered}}
 
-            def local_api(_b, _d, c, m, p, v=None):
+            def local_api(_b, _d, c, m, p, v=None, *, timeout=None):
                 return native_api(c["url"], c["password"], m, p, v)
 
             def local_duplex_command(b):
@@ -291,7 +322,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 cmd = [sys.executable, *args[1:]] if (args and args[0] == "python3") else list(args)
                 return box.ContainerCommand(cmd, {{"PATH": "/usr/bin:/bin"}})
 
-            def fake_sidebar(self, active_session=None):
+            def fake_sidebar(self, active_session=None, *, deadline=None, check=None):
                 return {{
                     "session_id": active_session or s1,
                     "title": "web studio",
@@ -308,9 +339,36 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     "features": [{{"label": "Host drop", "enabled": True}}],
                 }}
 
+            effective = {{"cpu_cores": 4.25, "memory_bytes": 17 * limits_model.GIB // 2, "pids": 4096}}
+
+            def fake_workspace_report(self, *, sample_metrics=True, deadline=None, check=None):
+                if check is not None:
+                    check()
+                return {{
+                    "sampled_at": datetime.now(timezone.utc).isoformat(),
+                    "workspaces": [{{
+                        "workspace_id": ws_data["id"], "state": "running", "project_status": "present",
+                        "container_id": "a" * 64, "started_at": "2026-12-13T00:00:00Z",
+                        "effective_limits": effective.copy(),
+                        "metrics": {{"cpu_percent": 62.5, "memory_bytes": 2 * limits_model.GIB, "pids": 308}},
+                    }}],
+                }}
+
+            def fake_apply(_box, draft, *, read_only, demo, deadline, check):
+                assert draft.valid() and read_only is False and demo is False
+                assert deadline > time.monotonic() + 10
+                assert draft.target.container == "a" * 64
+                check()
+                for key, value in (("cpu_cores", draft.cpu / limits_model.CPU_UNIT if draft.cpu is not None else None),
+                                   ("memory_bytes", draft.memory), ("pids", draft.pids)):
+                    if value is not None:
+                        effective[key] = value
+
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
+                 patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
+                 patch.object(limit_apply, "apply", fake_apply), \\
                  patch.object(ws, "api", side_effect=local_api), \\
                  patch.object(ws, "client_command", side_effect=local_client_cmd), \\
                  patch.object(box, "exec_command", side_effect=local_exec_cmd), \\
@@ -354,6 +412,7 @@ def _measure_terminal(page) -> dict:
 def run_browser_smoke(
     opencode_bin: Path, browser_name: str, executable: Path | None
 ) -> dict:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect, sync_playwright
 
     master, slave = pty.openpty()
@@ -458,20 +517,52 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
-                # Drop the reply after the server handles the browser's real
-                # signed request, preserving native transport and Origin checks.
+                # Gate or drop replies only after the server handles the browser's
+                # real signed requests, preserving native transport and Origin checks.
                 page.add_init_script("""(() => {
                   const fetchNative = window.fetch.bind(window);
                   window.studioFixtureLostReceipt = { action: 0, count: 0 };
+                  const transcript = window.studioFixtureHeldTranscript = {
+                    armed: false, release: null, statusStampBeforeReply: null,
+                  };
+                  const status = window.studioFixtureHeldStatus = {
+                    armed: false, release: null, queued: false,
+                  };
+                  window.studioFixtureHistoryRequests = 0;
                   window.fetch = async (url, options) => {
                     const fixture = window.studioFixtureLostReceipt;
-                    const drop = url === `${location.origin}/oc-box/studio/chat` &&
-                      fixture.action !== 0 && options?.body?.[4] === fixture.action;
+                    const opcode = url === `${location.origin}/oc-box/studio/chat`
+                      ? options?.body?.[4] : undefined;
+                    if (opcode === 19) window.studioFixtureHistoryRequests += 1;
+                    const drop = fixture.action !== 0 && opcode === fixture.action;
+                    const holdTranscript = opcode === 1 && transcript.armed;
+                    const holdStatus = opcode === 6 && status.armed;
+                    const statusDuringHold = opcode === 6 && transcript.release !== null;
+                    const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
                     if (drop && response.ok) {
                       await response.arrayBuffer();
                       fixture.count += 1;
                       throw new TypeError("Synthetic lost Studio response");
+                    }
+                    if (holdTranscript && response.ok && transcript.armed) {
+                      transcript.armed = false;
+                      await new Promise(resolve => { transcript.release = resolve; });
+                      transcript.release = null;
+                    }
+                    if (holdStatus && response.ok && status.armed) {
+                      status.armed = false;
+                      await new Promise(resolve => { status.release = resolve; });
+                      status.release = null;
+                    }
+                    if (sendDuringHold && response.ok && status.release !== null) {
+                      status.queued = (await response.clone().json()).status === "queued";
+                    }
+                    if (statusDuringHold && response.ok && transcript.release !== null &&
+                        transcript.statusStampBeforeReply === null) {
+                      transcript.statusStampBeforeReply = document.querySelector(
+                        "#studio-live-status .studio-live-stamp"
+                      )?.textContent ?? "";
                     }
                     return response;
                   };
@@ -496,6 +587,73 @@ def run_browser_smoke(
                 ):
                     assert page.locator(selector).count() == 0, selector
                 assert page.locator("#studio-frame iframe").count() == 0
+
+                queue = page.locator(".studio-queue")
+                expect(queue.get_by_role("heading", name="3 queued")).to_be_visible(
+                    timeout=12_000
+                )
+                unavailable = queue.get_by_text(
+                    "Queue unavailable in Studio.", exact=False
+                )
+                page.evaluate("window.studioFixtureLostReceipt.action = 17")
+                expect(unavailable).to_be_visible(timeout=12_000)
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 0, count: 0})"
+                )
+                expect(unavailable).to_be_hidden(timeout=12_000)
+                page.evaluate("window.studioFixtureHeldTranscript.armed = true")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldTranscript.release !== null",
+                    timeout=12_000,
+                )
+                try:
+                    undo_row = queue.locator(
+                        "details", has_text="Undo this <queued> prompt"
+                    )
+                    undo_row.locator("summary").click()
+                    editor = page.get_by_role("textbox", name="Message")
+                    undo = undo_row.get_by_role("button", name="Undo to draft")
+                    editor.fill("Keep my unsent draft")
+                    expect(undo).to_be_disabled()
+                    editor.fill("")
+                    undo.click()
+                    expect(editor).to_have_value(
+                        "Undo this <queued> prompt", timeout=12_000
+                    )
+                    expect(
+                        queue.get_by_role("heading", name="2 queued")
+                    ).to_be_visible()
+                    editor.fill("")
+
+                    delete_row = queue.locator(
+                        "details", has_text="Delete this queued prompt"
+                    )
+                    delete_row.locator("summary").click()
+                    delete_row.get_by_role("button", name="Delete").click()
+                    expect(
+                        queue.get_by_role("heading", name="1 queued")
+                    ).to_be_visible()
+
+                    steer_row = queue.locator(
+                        "details", has_text="Steer this queued prompt"
+                    )
+                    steer_row.locator("summary").click()
+                    steer_row.get_by_role("button", name="Steer").click()
+                    expect(queue).to_be_hidden(timeout=12_000)
+                    assert page.evaluate(
+                        "window.studioFixtureHeldTranscript.release !== null"
+                    )
+                finally:
+                    page.evaluate("window.studioFixtureHeldTranscript.release?.()")
+                expect(
+                    page.get_by_text("QUEUE_STEER_ACK_OK", exact=True)
+                ).to_be_visible(timeout=20_000)
+                transcript_text = page.locator(
+                    "#workspace-studio-transcript"
+                ).inner_text()
+                assert "Undo this <queued> prompt" not in transcript_text
+                assert "Delete this queued prompt" not in transcript_text
+
                 if expects_questions:
                     questions = page.get_by_role("region", name="Questions")
                     answer = questions.get_by_role("group", name="Browser answer")
@@ -819,6 +977,76 @@ def run_browser_smoke(
                     timeout=20_000,
                 )
                 assert editor.input_value() == "", editor.input_value()
+
+                # Earlier messages are loaded on demand, even while the next
+                # live transcript reply is waiting on its own request slot.
+                timeline = page.locator("#workspace-studio-transcript")
+                first_history = timeline.get_by_text(
+                    "History fixture message 001", exact=True
+                )
+                older = timeline.get_by_role("button", name="Load earlier messages")
+                expect(first_history).to_have_count(0)
+                expect(older).to_be_enabled()
+                page.evaluate("""() => {
+                  const probe = window.studioFixtureHeldTranscript;
+                  probe.armed = true;
+                  probe.statusStampBeforeReply = null;
+                }""")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldTranscript.release !== null",
+                    timeout=12_000,
+                )
+                try:
+                    page.evaluate("""async () => {
+                      const timeline = document.getElementById("workspace-studio-transcript");
+                      timeline.addEventListener("wheel", event => {
+                        window.studioFixtureLastWheel = event.timeStamp;
+                      }, { passive: true });
+                      timeline.scrollTop = 0;
+                      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                      const row = timeline.querySelector("article.message");
+                      window.studioHistoryAnchor = { row, top: row.getBoundingClientRect().top };
+                    }""")
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 0")
+                    timeline.hover()
+                    page.mouse.wheel(0, -600)
+                    expect(
+                        timeline.get_by_text("History fixture message 140", exact=True)
+                    ).to_have_count(1, timeout=15_000)
+                    expect(first_history).to_have_count(0)
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 1")
+                    assert page.evaluate("""() => {
+                      const anchor = window.studioHistoryAnchor;
+                      return window.studioFixtureHeldTranscript.release !== null && anchor.row.isConnected &&
+                        Math.abs(anchor.row.getBoundingClientRect().top - anchor.top) <= 4;
+                    }"""), (
+                        "Loading earlier history moved the reader's viewport or replaced the current rows"
+                    )
+                    page.evaluate("""async () => {
+                      document.getElementById("workspace-studio-transcript").scrollTop = 0;
+                      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    }""")
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 1")
+                    # The next wheel represents a new gesture, not wheel momentum.
+                    page.wait_for_function(
+                        "() => performance.now() - window.studioFixtureLastWheel >= 200"
+                    )
+                    page.mouse.wheel(0, -600)
+                    expect(
+                        timeline.get_by_text("History fixture message 040", exact=True)
+                    ).to_have_count(1, timeout=15_000)
+                    assert page.evaluate("window.studioFixtureHistoryRequests === 2")
+                    older.click()
+                    expect(first_history).to_have_count(1, timeout=15_000)
+                finally:
+                    page.evaluate("window.studioFixtureHeldTranscript.release?.()")
+                editor.fill("HISTORY_LIVE_REFRESH_PROBE")
+                editor.press("Enter")
+                expect(
+                    timeline.get_by_text("HISTORY_LIVE_REFRESH_ACK_OK", exact=True)
+                ).to_be_visible(timeout=20_000)
+                expect(first_history).to_have_count(1)
+
                 page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="web studio",
@@ -841,6 +1069,7 @@ def run_browser_smoke(
                     timeout=20_000,
                 )
                 assert editor.input_value() == "UNSENT_TAB1_DRAFT", editor.input_value()
+                expect(first_history).to_have_count(0)
                 editor.fill("")
 
                 # 5. Switch back to Studio -> verify Status, Settings, Logs, Storage + Measure usage!
@@ -849,6 +1078,84 @@ def run_browser_smoke(
                     """() => document.querySelectorAll("#studio-live-status .studio-dash-card").length >= 6""",
                     timeout=15_000,
                 )
+                # Require a fresh visible Status sample from a request started
+                # after the transcript response is already waiting at the gate.
+                try:
+                    page.evaluate(
+                        "() => { Object.assign(window.studioFixtureHeldTranscript, { armed: true, statusStampBeforeReply: null }); }"
+                    )
+                    page.wait_for_function(
+                        "() => window.studioFixtureHeldTranscript.release !== null",
+                        timeout=15_000,
+                    )
+                    try:
+                        page.wait_for_function(
+                            """() => {
+                              const probe = window.studioFixtureHeldTranscript;
+                              const stamp = document.querySelector("#studio-live-status .studio-live-stamp");
+                              return probe.release !== null && probe.statusStampBeforeReply !== null &&
+                                !!stamp?.textContent && stamp.textContent !== probe.statusStampBeforeReply;
+                            }""",
+                            timeout=15_000,
+                        )
+                    except PlaywrightTimeoutError as exc:
+                        raise AssertionError(
+                            "Studio Status did not render a fresh sample while the transcript response was held"
+                        ) from exc
+                    expect(
+                        page.locator("#studio-live-status .studio-live-stamp")
+                    ).to_be_visible()
+                finally:
+                    page.evaluate("""() => {
+                      const probe = window.studioFixtureHeldTranscript;
+                      probe.armed = false;
+                      probe.release?.();
+                    }""")
+                # The composer should be able to submit without waiting for a
+                # background metrics reply to reach the inspector.
+                try:
+                    page.evaluate(
+                        "() => { window.studioFixtureHeldStatus.armed = true; }"
+                    )
+                    page.wait_for_function(
+                        "() => window.studioFixtureHeldStatus.release !== null",
+                        timeout=15_000,
+                    )
+                    editor.fill("STATUS_HELD_SEND_PROBE")
+                    expect(editor).to_have_value("STATUS_HELD_SEND_PROBE")
+                    editor.press("Enter")
+                    page.wait_for_function(
+                        """() => window.studioFixtureHeldStatus.release !== null &&
+                                  window.studioFixtureHeldStatus.queued""",
+                        timeout=15_000,
+                    )
+                    expect(editor).to_have_value("")
+                finally:
+                    page.evaluate("""() => {
+                      const probe = window.studioFixtureHeldStatus;
+                      probe.armed = false;
+                      probe.release?.();
+                    }""")
+                live_status = page.locator("#studio-live-status")
+                live_status.get_by_role("button", name="Pause", exact=True).click()
+                for card_id, unit, increased, decreased in (
+                    ("ws-cpu", "0.5", "Quota: 4.75 cores", "Quota: 3.75 cores"),
+                    ("ws-mem", "1 GiB", "/ 9.50 GiB", "/ 7.50 GiB"),
+                    ("ws-limits", "512 PIDs", "Limit 4608", "Limit 3584"),
+                ):
+                    card = live_status.locator(f'[data-card-id="{card_id}"]')
+                    plus = card.locator(".studio-stepper button", has_text=f"+ {unit}")
+                    minus = card.locator(".studio-stepper button", has_text=f"− {unit}")
+                    apply = card.locator("button.studio-apply-btn")
+                    observed = card.locator(".studio-metric-row > span")
+                    plus.click()
+                    apply.click()
+                    expect(observed).to_contain_text(increased)
+                    minus.click()
+                    minus.click()
+                    apply.click()
+                    expect(observed).to_contain_text(decreased)
+                live_status.get_by_role("button", name="Resume", exact=True).click()
                 # Verify Backup/Restore tab is removed in live Studio
                 tab_labels = page.evaluate(
                     """() => [...document.querySelectorAll("#studio-approved-panels button")].map(b => b.textContent.trim())"""
@@ -1176,10 +1483,15 @@ def run_browser_smoke(
                     "browser": browser_name,
                     "version": browser_version,
                     "native_version": native_version[1].decode("ascii"),
+                    "workspace_root_fallback": True,
+                    "scroll_loads_earlier_messages": True,
+                    "live_limits_increase_and_decrease": True,
                     "questions_checked": expects_questions,
                     "original_view_absent": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
+                    "status_refresh_while_transcript_held": True,
+                    "send_while_status_held": True,
                     "term_rows_1600": term_1600["rows"],
                     "term_rows_1440": term_1440["rows"],
                     "page_errors": page_errors,

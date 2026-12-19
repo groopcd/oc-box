@@ -475,8 +475,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   imports anywhere in that connection, not proof of a physical drag/composer
   focus. Only host stdin or terminal-offered structured drops select sources;
   never add model/MCP/prompt-text triggers. Keep opaque terminal replies,
-  UTF-8/C1 boundaries, and fail-closed framing. Konsole is pathname-paste-only,
-  with no OSC 72 probes/registration and unchanged child output. Only the known
+  UTF-8/C1 boundaries, and fail-closed framing. Konsole and Windows Terminal
+  on the standard WSL 2 kernel are pathname-paste-only. The Windows Terminal
+  pathname profile admits only translated drive paths under `/mnt/<drive>/`.
+  Only the known
   Kitty profile reserves its audited C0 OSC 72 wire traffic; do not claim a
   generic C1-output sandbox. Unknown/ambiguous host compatibility markers
   refuse, but markers are not authentication. Preserve valid graphics/keyboard
@@ -502,6 +504,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   work without a TTY. Store only booleans, never helper paths or clipboard data;
   host-only preferences are not restore authority. Discovery never reads; only
   the dedicated top-level host shortcut may call the bounded desktop helper.
+  In a direct Windows Terminal WSL 2 client, allow WSLg's bounded RGB bitmaps
+  only after the normal typed-file and PNG choices. Convert to opaque PNG in
+  memory without a Windows executable, extra reads, or forwarding BMP metadata.
   Typed local URI lists reuse the existing pinned host-drop source guards; type
   discovery is not proof of file-manager provenance. Clipboard file sources
   follow ordinary symlinks by default; `--host-clipboard-symlinks` /
@@ -536,9 +541,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   owner-bound installation record out of archives. A saved host-only workspace
   choice takes precedence over that default, but not the current launch flag.
   Saving or restoring data never changes a live client. Require a fresh matched
-  Ctrl-click from host terminal input and native assistant link hit-testing at
-  press and release. A hook startup acknowledgement is compatibility evidence
-  only. A drag-state refusal may warn on a verified release, never substitute it
+  Ctrl-click from host terminal input (Alt-click in direct Windows
+  Terminal on WSL 2) and native assistant link hit-testing at press and release.
+  A hook startup acknowledgement is compatibility evidence only. Windows Terminal
+  Alt-click can carry OpenTUI's selection flag even without movement; require the
+  exact native press and release and the independent stationary host gesture.
+  A drag-state refusal may warn on a verified release, never substitute it
   for a matching native press. Child output must not independently grant file
   opens. Validate mount/descriptor boundaries, bound each read and transfer, and
   open only verified private PNG/text/Markdown/static HTML copies. Avoid
@@ -601,9 +609,33 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Answers use the private HTTP tunnel; a lost mutation receipt fences another
   send or form action. Native permission requests and unrelated form types use
   separate workflows.
+- **Live Studio transcript history**: Load earlier messages on demand through
+  a separate signed, session-scoped read. The gateway issues a continuation
+  for its verified session and preserves the exact message boundary when the
+  byte cap trims a native page. Keep loaded pages separate from the live
+  refresh and discard them on a selection or transcript revision change.
+- **Live Studio queue**: Full Studio reads bounded summaries of the selected
+  session's native inbox on its own signed read slot. Queue actions recheck the
+  exact selected session and pending row on the ordered action path. Undo
+  reserves an empty, session-bound draft for exact plain text and restores it
+  only after a checked native cancellation event; a DELETE acknowledgement
+  alone can mean delivery won the race. Unconfirmed actions are not retried.
+- **Live Studio limits**: Apply explicit CPU, memory, or PIDs changes through
+  the verified manual actuator for the attached container generation. A PIDs
+  decrease must stay above the verified live task count. Keep the pending
+  update fence and return only read-back limits as a successful receipt.
 - **Live Studio selection**: Keep the composer bound to the session confirmed by
   a transcript response. A lost or mismatched selection receipt blocks session
   send and command actions until the user selects a verified session again.
+  Full Studio refreshes use one independent read slot per signed projection,
+  with replay protection and a current owner check. A selection change
+  invalidates old session-scoped reads. Status and rail reads can continue
+  during the switch. Keep writes on the ordered action path and keep waits on
+  read reply sockets outside the shared possession lock.
+  An admitted read's deadline can close its exchange without shortening the
+  owner observation budget or revoking the listeners.
+  An ordinary attached launch treats the owner's saved session as a preference;
+  fallback selection applies the same active-root and directory checks as pairing.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native

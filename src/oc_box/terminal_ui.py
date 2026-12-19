@@ -348,7 +348,7 @@ def run_tui(
             )
         elif preview_relay is not None and preview_relay.startup_unverified():
             print(
-                "oc-box: Ctrl-click host opening stayed off (native-hook-unverified). "
+                "oc-box: Host file opening stayed off (native-hook-unverified). "
                 "The native TUI hook did not confirm startup. If the owner predates "
                 "this launcher, exit it normally and start it again.",
                 file=sys.stderr,

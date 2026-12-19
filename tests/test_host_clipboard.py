@@ -5,10 +5,12 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+import zlib
 
 from oc_box import host_clipboard, host_drop, host_drop_input, installation
 from oc_box import oc_box as box
@@ -31,6 +33,76 @@ def refusal(label):
 
 
 class HostClipboardTests(unittest.TestCase):
+    def test_wslg_clipboard_transcodes_supported_bitmaps_after_type_selection(self):
+        # Two one-pixel rows of 24-bit BGR, blue bottom and red top, with padding.
+        pixels = b"\xff\0\0\0\0\0\xff\0"
+        bitmap = (
+            struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+            + struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 24, 0, len(pixels), 0, 0, 0, 0)
+            + pixels
+        )
+        reader = host_clipboard.Reader(
+            ("wl-paste",), {}, helper="wl-paste", allow_bitmap=True
+        )
+        with patch.object(
+            host_clipboard.Reader, "_read", side_effect=[b"text/html image/bmp", bitmap]
+        ) as read:
+            mime, png = reader.read_selection()
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(png[:8], PNG[:8])
+        self.assertEqual(struct.unpack_from(">II", png, 16), (1, 2))
+        data_size = struct.unpack_from(">I", png, 33)[0]
+        self.assertEqual(
+            zlib.decompress(png[41 : 41 + data_size]), b"\0\xff\0\0\0\0\0\xff"
+        )
+        command, limit, deadline = read.call_args.args
+        self.assertEqual(command[-1], "image/bmp")
+        self.assertEqual(limit, host_clipboard.MAX_BYTES)
+        self.assertEqual(deadline, read.call_args_list[0].args[2])
+
+        # A top-down 32-bit DIB with standard masks has one opaque green pixel.
+        bitfields = (
+            struct.pack("<2sIHHI", b"BM", 70, 0, 0, 66)
+            + struct.pack("<IiiHHIIiiII", 40, 1, -1, 1, 32, 3, 4, 0, 0, 0, 0)
+            + struct.pack("<III", 0xFF0000, 0xFF00, 0xFF)
+            + b"\0\xff\0\0"
+        )
+        with patch.object(
+            host_clipboard.Reader, "_read", side_effect=[b"image/bmp", bitfields]
+        ):
+            mime, png = reader.read_selection()
+        self.assertEqual(mime, "image/png")
+        data_size = struct.unpack_from(">I", png, 33)[0]
+        self.assertEqual(zlib.decompress(png[41 : 41 + data_size]), b"\0\0\xff\0")
+
+        for invalid in (
+            bitmap[:-1],
+            bitmap[:30] + b"\x01" + bitmap[31:],
+            bitfields[:54] + b"\0" * 12 + bitfields[66:],
+        ):
+            with (
+                self.subTest(length=len(invalid)),
+                patch.object(
+                    host_clipboard.Reader, "_read", side_effect=[b"image/bmp", invalid]
+                ),
+                self.assertRaisesRegex(
+                    host_clipboard.ClipboardError, "bitmap is unsupported"
+                ),
+            ):
+                reader.read_selection()
+        with patch.object(
+            host_clipboard.Reader, "_read", side_effect=[b"image/bmp image/png", PNG]
+        ):
+            self.assertEqual(reader.read_selection(), ("image/png", PNG))
+        with (
+            patch.object(
+                host_clipboard.Reader, "_read", return_value=b"image/bmp"
+            ) as read,
+            self.assertRaisesRegex(host_clipboard.ClipboardError, "no supported image"),
+        ):
+            host_clipboard.Reader(("wl-paste",), {}, helper="wl-paste").read_selection()
+        read.assert_called_once()
+
     def test_helper_discovery_is_read_free_and_reads_are_bounded_and_private(self):
         environment = {
             "WAYLAND_DISPLAY": "wayland-0",

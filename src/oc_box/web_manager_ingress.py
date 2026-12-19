@@ -4,6 +4,7 @@ import base64
 from dataclasses import dataclass
 from enum import Enum
 import re
+import select
 import socket
 import ssl
 from threading import Lock
@@ -42,6 +43,7 @@ _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
 _CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
+_CHAT_REPLY_CHUNK = 16 * 1024
 _CHAT_PREVIEW_REPLY_MAX = 6 * 1024 * 1024
 _LARGE_CHAT_READ_SECONDS = 15.0
 _LARGE_CHAT_STALL_SECONDS = 3.0
@@ -409,6 +411,7 @@ class _RequestExchange:
     _write_workspace_action: Callable | None = None
     _tree_alive: Callable | None = None
     _write_tree_result: Callable | None = None
+    _write_chat_read: Callable | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -1003,7 +1006,7 @@ def _validate_chat_prefix(
     manager_settings,
     live_attach_chat,
 ):
-    if not 1 <= kind <= 16:
+    if not 1 <= kind <= 19:
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -1011,13 +1014,13 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16) and (
+    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19) and (
         not live_attach_chat or read_only_chat or send_only_chat
     ):
         raise IngressError()
-    if kind in (1, 3, 5, 6, 8, 10, 12) and size != _CHAT_HEADER:
+    if kind in (1, 3, 5, 6, 8, 10, 12, 17) and size != _CHAT_HEADER:
         raise IngressError()
-    if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16) and size <= _CHAT_HEADER:
+    if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19) and size <= _CHAT_HEADER:
         raise IngressError()
     if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
         raise IngressError()
@@ -1443,6 +1446,9 @@ def _exchange(
                         raise IngressError()
                     if kind in (13, 14):
                         deadline = max(deadline, monotonic() + 45.0)
+                    elif kind == 7:
+                        # Allow the bounded actuator to verify Podman and cgroup readback.
+                        deadline = max(deadline, monotonic() + 30.0)
                     elif kind in (12, 15):
                         deadline = max(deadline, monotonic() + 15.0)
             else:
@@ -1502,10 +1508,15 @@ def _exchange(
         def local(candidate):
             return candidate is not None and candidate is request and live()
 
-        def current_after_phase(candidate, effect_deadline):
+        def current_after_phase(candidate, effect_deadline, *, independent_read=False):
             if not local(candidate) or monotonic() >= effect_deadline:
                 return False
-            if not coordinator._scope_current(deadline=min(deadline, effect_deadline)):
+            # A read can expire while the owner observer is busy. Keep its
+            # exchange deadline separate from the owner observation budget.
+            owner_deadline = (
+                None if independent_read else min(deadline, effect_deadline)
+            )
+            if not coordinator._scope_current(deadline=owner_deadline):
                 coordinator.fence()
                 return False
             return local(candidate) and no_surplus() and monotonic() < effect_deadline
@@ -1709,6 +1720,51 @@ def _exchange(
                 )
             )
 
+        def write_chat_read(candidate, body, effect_deadline, release_chunk):
+            nonlocal written
+            if (
+                written
+                or operation is not Operation.CHAT
+                or site.role is not ports.Role.MANAGER
+                or type(body) is not bytes
+                or not 0 < len(body) <= _CHAT_REPLY_MAX
+                or not local(candidate)
+                or not no_surplus()
+            ):
+                return False
+            end = min(deadline, effect_deadline)
+            raw = memoryview(page.reply(body, b"application/json"))
+            poller = select.poll()
+            written = True  # A partial reply must never allow a second write.
+            # no_surplus() set nonblocking mode. Never probe or otherwise read
+            # the socket between retries of the same TLS write.
+            for offset in range(0, len(raw), _CHAT_REPLY_CHUNK):
+                chunk = raw[offset : offset + _CHAT_REPLY_CHUNK]
+                while chunk:
+                    if not local(candidate) or monotonic() >= end:
+                        return False
+                    if not coordinator._scope_current():
+                        coordinator.fence()
+                        return False
+                    try:
+                        with release_chunk() as allowed:
+                            if not allowed or monotonic() >= end:
+                                return False
+                            sent = stream.send(chunk)
+                    except ssl.SSLWantReadError:
+                        events = select.POLLIN
+                    except (BlockingIOError, ssl.SSLWantWriteError):
+                        events = select.POLLOUT
+                    else:
+                        if sent <= 0:
+                            return False
+                        chunk = chunk[sent:]
+                        continue
+                    # The exact-grant lock is free while the peer drains.
+                    poller.register(stream, events)
+                    poller.poll(max(1, min(100, int((end - monotonic()) * 1000))))
+            return True
+
         def write_review_action(
             candidate, body, effect_deadline, propose, status, codes
         ):
@@ -1881,6 +1937,7 @@ def _exchange(
             write_workspace_action,
             tree_alive,
             write_tree_result,
+            write_chat_read,
         )
         chat_payload = None
         if operation is Operation.CHAT:

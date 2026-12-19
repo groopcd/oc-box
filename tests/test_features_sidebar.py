@@ -361,8 +361,8 @@ class FeaturesSidebarPackagingAndPreferencesTests(unittest.TestCase):
         with (
             patch.object(
                 file_preview,
-                "client_incompatibility",
-                return_value="unsupported-version",
+                "client_gesture",
+                return_value=(None, "unsupported-version"),
             ),
             patch.object(file_preview, "report_unavailable"),
         ):
@@ -385,7 +385,7 @@ class FeaturesSidebarPackagingAndPreferencesTests(unittest.TestCase):
 
         # file_preview=True when preview readiness succeeds resolves host_file_open to "armed".
         with (
-            patch.object(file_preview, "client_incompatibility", return_value=None),
+            patch.object(file_preview, "client_gesture", return_value=("alt", None)),
             patch.object(
                 file_preview,
                 "client_binding",
@@ -411,10 +411,11 @@ class FeaturesSidebarPackagingAndPreferencesTests(unittest.TestCase):
                 file_preview=True,
                 features_sidebar=valid,
             )
-        armed_payload = json.loads(
-            json.loads(armed_cmd[armed_cmd.index("-c") + 2])["OC_BOX_FEATURES_SIDEBAR"]
-        )
+        armed_env = json.loads(armed_cmd[armed_cmd.index("-c") + 2])
+        armed_payload = json.loads(armed_env["OC_BOX_FEATURES_SIDEBAR"])
         self.assertEqual(armed_payload["features"]["host_file_open"], "armed")
+        self.assertTrue(armed_cmd.preview_alt_click)
+        self.assertEqual(armed_env[file_preview.ALT_CLICK], "1")
 
     def test_validate_endpoint_and_owner_set_live_history_sync(self):
         base = {

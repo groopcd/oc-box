@@ -42,9 +42,34 @@ unlocked while the model is thinking, auto-scrolling to the latest message on
 tab switch or send, with a draggable vertical resizer above the composer,
 toggleable inline timestamps on OpenCode responses, and full `/` slash-command
 autocomplete, pickers, and server/MCP command execution), and the right
-**Workspace Inspector → Status** card deck with live 2-second SVG sparklines for
+**Workspace Inspector → Status** card deck with live SVG sparklines for
 workspace CPU/memory, host CPU/RAM, limits, and healthy/warning resource
 pressure badges.
+
+The Status refresh interval is a target (two seconds by default). Status,
+the transcript, the prompt queue, the Session Sidebar, and the Sessions rail
+can refresh independently. The Status timestamp shows the last completed
+sample; a slow sample can take longer than the target interval.
+
+The Status cards let you raise or lower the running container's CPU, memory,
+and PIDs limits with the **−** and **+** controls, then **Apply**. Studio
+checks the running container and its cgroup before reporting success. A PIDs
+decrease must leave room above the current task count. These controls do not
+change the saved workspace limits.
+
+Scroll upward near the top of the transcript to load earlier messages, or
+select **Load earlier messages**. Each request loads one bounded page for the
+selected session and keeps your place while new messages continue to refresh.
+Keep scrolling upward when you reach the top again to load another page.
+
+Queued prompts appear above the composer in full Studio, including prompts
+queued in the OpenCode terminal. Click a prompt to **Steer**, **Delete**, or
+**Undo to draft**. Steer asks OpenCode to take that prompt at the next model
+call. Undo restores a plain-text prompt to an empty composer after OpenCode
+confirms cancellation. Use the OpenCode terminal to undo prompts with
+attachments, mentions, or command syntax so their content is preserved.
+If the native inbox exceeds Studio's read limit, Studio reports the queue as
+unavailable; manage those queued prompts directly in OpenCode.
 
 ![Live oc-box web Studio Status tab showing open TUI session tabs, session sidebar, Markdown chat with attachment chip, and live SVG sparkline resource cards with synthetic orbit-web data](assets/web/status.png)
 

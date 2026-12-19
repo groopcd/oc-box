@@ -1153,6 +1153,7 @@ def client_command(
         "OPENCODE_DB": "oc-box-v2.db",
     }
     preview_host_open = None
+    preview_alt_click = False
     if (
         interactive
         and len(arguments) >= 2
@@ -1199,10 +1200,10 @@ def client_command(
                 import file_preview as preview
                 import file_preview_host
             release = data.get("opencode_version")
-            reason = (
-                "native-version-unverified"
+            gesture, reason = (
+                (None, "native-version-unverified")
                 if release is None
-                else preview.client_incompatibility(release)
+                else preview.client_gesture(release)
             )
             if reason is not None:
                 preview.report_unavailable(reason)
@@ -1233,6 +1234,9 @@ def client_command(
                 if reason is None:
                     command[-1] = container
                     names[preview.ROOTS] = json.dumps(mounts)
+                    preview_alt_click = gesture == "alt"
+                    if preview_alt_click:
+                        names[preview.ALT_CLICK] = "1"
 
                     def preview_host_open(kind, candidate):
                         with (
@@ -1311,6 +1315,7 @@ def client_command(
         result.guarded_spawn = True
     if preview_host_open is not None:
         result.preview_host_open = preview_host_open
+        result.preview_alt_click = preview_alt_click
     return result
 
 
@@ -3763,6 +3768,11 @@ def web_session(box, data, connection, args):
             from . import web_studio_attach
         else:
             import web_studio_attach
+        read_only = getattr(args, "web_read_only", False)
+        send_only = getattr(args, "web_send_only", False)
+        requested = getattr(args, "web_session", None)
+        if requested is None and (launch_ctx["owning"] or read_only or send_only):
+            requested = connection.get("session")
         try:
             code, pending_backup = web_studio_attach.run_live_studio(
                 box,
@@ -3772,12 +3782,11 @@ def web_session(box, data, connection, args):
                 owning=launch_ctx["owning"],
                 owner=launch_ctx["owner"],
                 control_socket=launch_ctx["control_socket"],
-                requested_session=getattr(args, "web_session", None)
-                or connection.get("session"),
+                requested_session=requested,
                 port=getattr(args, "port", 0),
                 no_open=getattr(args, "no_open", False),
-                read_only=getattr(args, "web_read_only", False),
-                send_only=getattr(args, "web_send_only", False),
+                read_only=read_only,
+                send_only=send_only,
                 ssh_mode=getattr(args, "web_ssh", False),
                 port_hints=getattr(args, "_web_ssh_port_hints", None),
                 ssh_nonce=getattr(args, "_web_ssh_nonce", None),

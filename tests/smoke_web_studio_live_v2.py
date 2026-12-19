@@ -136,6 +136,43 @@ def native_api(url, password, method, path, payload=None):
     return json.loads(raw.decode("utf-8")) if raw else None
 
 
+def seed_studio_history(url, password, project, session, title, *, count=96):
+    location = {"directory": str(project)}
+    native_api(
+        url,
+        password,
+        "POST",
+        "/api/experimental/session/import",
+        {
+            "location": location,
+            "info": {
+                "id": session,
+                "projectID": "global",
+                "title": title,
+                "cost": 0,
+                "tokens": {
+                    "input": 0,
+                    "output": 0,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                },
+                "time": {"created": 1, "updated": count},
+                "location": location,
+            },
+            "messages": [
+                {
+                    "id": f"msg_studio_history_{n:03}",
+                    "type": "user",
+                    "time": {"created": n},
+                    "text": f"History fixture message {n:03}",
+                }
+                for n in range(1, count + 1)
+            ],
+        },
+    )
+    return session
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", required=True)
@@ -185,7 +222,9 @@ def main():
                 cid = "a" * 64
                 started_at = "2026-12-13T00:00:00Z"
 
-                def local_api(_box, _data, conn, method, path, payload=None):
+                def local_api(
+                    _box, _data, conn, method, path, payload=None, *, timeout=None
+                ):
                     return native_api(
                         conn["url"], conn["password"], method, path, payload
                     )
@@ -566,31 +605,285 @@ def main():
                         )
 
                         # 7. Signed Chat read returns native conversation for the active session
-                        prefix = (1).to_bytes(4, "big") + b"\x01"
-                        cproof = sign(
-                            chat_key,
-                            b"oc-box/studio-manager/chat-action/v1\0",
-                            prefix,
-                            b"",
-                        )
-                        st, _, chat_body = http_req(
-                            mgr_host,
-                            mgr_port,
-                            "POST",
-                            "/oc-box/studio/chat",
-                            headers={
-                                "Origin": mgr_origin,
-                                "Content-Type": "application/octet-stream",
-                            },
-                            body=prefix + cproof,
-                        )
-                        require(st == 200, f"chat read -> {st}")
-                        chat_json = json.loads(chat_body.decode("utf-8"))
+                        def chat_action(ordinal, kind, value=None):
+                            payload = (
+                                b""
+                                if value is None
+                                else (
+                                    value.encode()
+                                    if isinstance(value, str)
+                                    else json.dumps(value).encode()
+                                )
+                            )
+                            prefix = ordinal.to_bytes(4, "big") + bytes((kind,))
+                            proof = sign(
+                                chat_key,
+                                b"oc-box/studio-manager/chat-action/v1\0",
+                                prefix,
+                                payload,
+                            )
+                            status, _, reply = http_req(
+                                mgr_host,
+                                mgr_port,
+                                "POST",
+                                "/oc-box/studio/chat",
+                                headers={
+                                    "Origin": mgr_origin,
+                                    "Content-Type": "application/octet-stream",
+                                },
+                                body=prefix + proof + payload,
+                            )
+                            require(
+                                status == 200, f"Studio chat action {kind} -> {status}"
+                            )
+                            return json.loads(reply)
+
+                        chat_json = chat_action(1, 1)
                         require(
                             chat_json.get("sessionID") == session_id
                             and chat_json.get("messages") == [],
                             f"Unexpected chat payload: {chat_json}",
                         )
+
+                        # 7a. The native inbox has queued prompts before history does.
+                        route = f"/api/session/{session_id}"
+                        expected_items = []
+                        large_data = base64.b64encode(b"x" * (1650 * 1024)).decode(
+                            "ascii"
+                        )
+                        for label, files in (
+                            ("Undo me offline", []),
+                            (
+                                "Delete me offline",
+                                [
+                                    {
+                                        "name": "synthetic.txt",
+                                        "uri": "data:text/plain;base64," + large_data,
+                                    }
+                                ],
+                            ),
+                        ):
+                            item = native_api(
+                                native_url,
+                                password,
+                                "POST",
+                                route + "/prompt",
+                                {
+                                    "text": label,
+                                    "delivery": "queue",
+                                    "resume": False,
+                                    "files": files,
+                                },
+                            )["data"]
+                            expected_items.append((item["id"], label))
+                        queue = chat_action(2, 17)
+                        require(
+                            queue["sessionID"] == session_id and queue["count"] == 2,
+                            "Wrong queue scope or size",
+                        )
+                        require(
+                            [(row["id"], row["text"]) for row in queue["items"]]
+                            == expected_items,
+                            "Pending prompts do not match native inbox order",
+                        )
+                        require(
+                            chat_action(3, 1)["messages"] == [],
+                            "Pending prompts leaked into delivered history",
+                        )
+                        undo, delete = queue["items"]
+                        require(
+                            undo["undoable"] and not delete["undoable"],
+                            "Queue did not distinguish an attachment from plain text",
+                        )
+                        require(
+                            "data:text/plain" not in json.dumps(queue),
+                            "Queue disclosed native attachment data",
+                        )
+
+                        def queue_payload(item, action):
+                            return {
+                                "sessionID": session_id,
+                                "id": item["id"],
+                                "revision": item["revision"],
+                                "action": action,
+                            }
+
+                        stale = {**queue_payload(undo, "undo"), "revision": "0" * 64}
+                        require(
+                            chat_action(4, 18, stale) == {"status": "refused"},
+                            "Stale Undo was admitted",
+                        )
+                        require(
+                            chat_action(5, 18, queue_payload(undo, "undo"))
+                            == {
+                                "status": "settled",
+                                "text": expected_items[0][1],
+                            },
+                            "Undo did not confirm cancellation and restore exact text",
+                        )
+                        require(
+                            chat_action(6, 18, queue_payload(delete, "delete"))
+                            == {"status": "settled"},
+                            "Delete did not settle",
+                        )
+                        require(
+                            chat_action(7, 17)["count"] == 0,
+                            "Queue retained removed prompts",
+                        )
+                        require(
+                            chat_action(8, 1)["messages"] == [],
+                            "Undo or Delete delivered a prompt",
+                        )
+
+                        other = native_api(
+                            native_url,
+                            password,
+                            "POST",
+                            "/api/session",
+                            {
+                                "location": {"directory": str(project)},
+                            },
+                        )["data"]["id"]
+                        other_route = f"/api/session/{other}"
+                        for text in (
+                            "Other tab's queued prompt",
+                            "Undo with no receipt",
+                        ):
+                            native_api(
+                                native_url,
+                                password,
+                                "POST",
+                                other_route + "/prompt",
+                                {"text": text, "delivery": "queue", "resume": False},
+                            )
+                        require(
+                            chat_action(9, 17)["count"] == 0,
+                            "Queue included another session's prompt",
+                        )
+                        require(
+                            chat_action(10, 4, other)["sessionID"] == other,
+                            "Could not switch queue scope",
+                        )
+                        other_queue = chat_action(11, 17)
+                        require(
+                            other_queue["sessionID"] == other
+                            and other_queue["count"] == 2,
+                            "Queue did not follow selection",
+                        )
+                        pending, uncertain = other_queue["items"]
+                        require(
+                            chat_action(12, 18, queue_payload(pending, "undo"))
+                            == {
+                                "status": "refused",
+                            },
+                            "A queue action crossed session scope",
+                        )
+
+                        @contextlib.contextmanager
+                        def delivered_receipt(*args, **kwargs):
+                            yield lambda: "delivered"
+
+                        with patch.object(
+                            pairing.OriginalPairTransport,
+                            "_queue_outcome",
+                            delivered_receipt,
+                        ):
+                            require(
+                                chat_action(
+                                    13,
+                                    18,
+                                    {
+                                        **queue_payload(pending, "undo"),
+                                        "sessionID": other,
+                                    },
+                                )
+                                == {"status": "delivered"},
+                                "Delivery was mistaken for a cancelled draft",
+                            )
+                        require(
+                            not state_obj._chat_send_blocked,
+                            "A known delivery blocked Send",
+                        )
+
+                        @contextlib.contextmanager
+                        def without_cancellation_receipt(*args, **kwargs):
+                            def missing():
+                                raise RuntimeError(
+                                    "Synthetic lost queue cancellation receipt"
+                                )
+
+                            yield missing
+
+                        # A real DELETE can settle without the positive event receipt.
+                        with patch.object(
+                            pairing.OriginalPairTransport,
+                            "_queue_outcome",
+                            without_cancellation_receipt,
+                        ):
+                            require(
+                                chat_action(
+                                    14,
+                                    18,
+                                    {
+                                        **queue_payload(uncertain, "undo"),
+                                        "sessionID": other,
+                                    },
+                                )
+                                == {"status": "unconfirmed"},
+                                "Undo restored text without a cancellation receipt",
+                            )
+                        require(
+                            state_obj._chat_send_blocked,
+                            "An uncertain queue action left Send open",
+                        )
+                        require(
+                            chat_action(15, 17)["count"] == 0,
+                            "Uncertain Undo broke queue reads",
+                        )
+                        require(
+                            chat_action(16, 4, session_id)["sessionID"] == session_id,
+                            "Could not return to the original session",
+                        )
+
+                        history = seed_studio_history(
+                            native_url,
+                            password,
+                            project,
+                            "ses_studio_long_history",
+                            "Synthetic long history",
+                        )
+                        recent = chat_action(17, 4, history)
+                        require(
+                            recent["sessionID"] == history,
+                            "History fixture selection failed",
+                        )
+                        require(
+                            len(recent["messages"]) == 72 and recent["hasEarlier"],
+                            "Recent transcript window changed",
+                        )
+                        older = chat_action(18, 19, recent["earlier"])
+                        require(
+                            older["sessionID"] == history
+                            and not older["hasEarlier"]
+                            and [
+                                row["id"]
+                                for row in older["messages"] + recent["messages"]
+                            ]
+                            == [f"msg_studio_history_{n:03}" for n in range(1, 97)],
+                            "Earlier and live reads omitted or duplicated native messages",
+                        )
+                        require(
+                            chat_action(19, 4, session_id)["sessionID"] == session_id,
+                            "Could not leave history fixture",
+                        )
+                        try:
+                            chat_action(20, 19, recent["earlier"])
+                        except http.client.RemoteDisconnected:
+                            pass
+                        else:
+                            raise AssertionError(
+                                "History cursor crossed the selected session"
+                            )
 
                         # 7b. Live terminal challenge works without workspace-only ceremony
                         terminal_broker = attach.AttachedTerminalBroker(
@@ -625,7 +918,7 @@ def main():
                             f"PASS native {version}: live attached Studio enrollment, "
                             "auto-panels (without Backup/Restore), Settings availability, "
                             "paginated Sessions (archive/tree/delete reviews), live Chat read, "
-                            "and terminal challenge."
+                            "queue read/undo/delete, earlier transcript pages, and terminal challenge."
                         )
                     finally:
                         state_obj.close()

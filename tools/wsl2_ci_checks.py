@@ -751,6 +751,158 @@ def _verify_ext4_and_drvfs_boundaries(
     }
 
 
+def _verify_studio_live_memory(work: Path, env: dict[str, str]):
+    """One 8-to-6 GiB Studio Apply against a disposable rootless workspace."""
+    from types import SimpleNamespace
+
+    from oc_box import oc_box as box, status_report, tui_limits, web_studio_attach
+    from oc_box import workspace_control
+
+    before, requested, swap = (size * tui_limits.GIB for size in (8, 6, 2))
+    project = work / "studio-memory-project"
+    project.mkdir(mode=0o700)
+    state = work / "studio-memory-state"
+    state.mkdir(mode=0o700)
+    podman = ["podman", "--remote=false"]
+
+    def engine(*args, **kwargs):
+        return _run(podman + list(args), env=env, timeout=30, **kwargs).stdout
+
+    def inspect():
+        return json.loads(engine("container", "inspect", container))[0]
+
+    def kernel_limits():
+        return tuple(
+            int(value)
+            for value in engine(
+                "exec",
+                container,
+                "cat",
+                "/sys/fs/cgroup/memory.max",
+                "/sys/fs/cgroup/memory.swap.max",
+            ).splitlines()
+        )
+
+    with patch.dict(os.environ, {**env, "OC_BOX_STATE_HOME": str(state)}, clear=True):
+        path, data = box.create_workspace(project, "ubuntu")
+        data.update(ready=True, opencode_version="2.2.6", cpus="4", memory="8g")
+        box.atomic_json(path, data)
+        workspace_control.capture(path)
+        name, volume, wid = (data[key] for key in ("container", "home_volume", "id"))
+        label = f"{status_report.LABEL}={wid}"
+        container = None
+        volume_created = False
+        try:
+            engine("volume", "create", "--label", label, volume)
+            volume_created = True
+            container = engine(
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "--label",
+                label,
+                "--memory=8g",
+                "--memory-swap=10g",
+                "--cpus=4",
+                "--pids-limit=2048",
+                "-v",
+                f"{project}:{box.container_project(data)}:rw",
+                "-v",
+                f"{volume}:{data['home']}:rw",
+                "docker.io/library/alpine:latest",
+                "/bin/sleep",
+                "240",
+            ).strip()
+            info = inspect()
+            if not (
+                info["Id"] == container
+                and info["Config"]["Labels"][status_report.LABEL] == wid
+                and kernel_limits() == (before, swap)
+            ):
+                raise RuntimeError(
+                    "The Studio memory fixture did not establish its baseline."
+                )
+            row = {
+                "workspace_id": wid,
+                "container_id": container,
+                "started_at": info["State"]["StartedAt"],
+                "state": "running",
+                "project": str(project),
+                "project_status": "present",
+                "effective_limits": {"cpu_cores": 4.0, "memory_bytes": before},
+            }
+            # Only the Studio status projection is supplied by the fixture.
+            # The normal action exercises the real registration, engine and cgroup.
+            owner = SimpleNamespace(
+                data=data,
+                identity=SimpleNamespace(
+                    container_id=container, started_at=row["started_at"]
+                ),
+                owner=SimpleNamespace(box=box),
+                _collect_workspace_report=lambda **_: {"workspaces": [row]},
+                live_status_snapshot=lambda **_: None,
+            )
+            receipt = web_studio_attach.AttachedStudioOwner.apply_live_limits(
+                owner, {"memory_bytes": requested}
+            )
+            after = kernel_limits()
+            saved_memory_unchanged = json.loads(path.read_text())["memory"] == "8g"
+            if receipt.get("ok") is True:
+                if after != (requested, swap) or not saved_memory_unchanged:
+                    raise RuntimeError(
+                        "Studio memory Apply returned an inconsistent receipt."
+                    )
+                result = "updated-and-verified"
+            else:
+                reason = next(
+                    (
+                        key
+                        for key, message in tui_limits.LIMIT_MESSAGES.items()
+                        if message == receipt.get("message")
+                    ),
+                    None,
+                )
+                if (
+                    reason is None
+                    or reason == "unverified"
+                    or after != (before, swap)
+                    or not saved_memory_unchanged
+                ):
+                    raise RuntimeError(
+                        "Studio memory Apply did not yield a verified no-change refusal."
+                    )
+                result = reason
+            return {
+                "result": result,
+                "ram_before_bytes": before,
+                "ram_after_bytes": after[0],
+                "swap_unchanged": after[1] == swap,
+                "saved_memory_unchanged": saved_memory_unchanged,
+            }
+        finally:
+            if container is not None:
+                info = inspect()
+                if (
+                    info["Name"] != name
+                    or info["Config"]["Labels"].get(status_report.LABEL) != wid
+                ):
+                    raise RuntimeError(
+                        "Refusing to remove an unverified Studio memory container."
+                    )
+                engine("rm", "--force", container)
+            if volume_created:
+                info = json.loads(engine("volume", "inspect", volume))[0]
+                if (
+                    info["Name"] != volume
+                    or info["Labels"].get(status_report.LABEL) != wid
+                ):
+                    raise RuntimeError(
+                        "Refusing to remove an unverified Studio memory volume."
+                    )
+                engine("volume", "rm", volume)
+
+
 def cmd_phase3(args):
     if os.geteuid() == 0:
         raise SystemExit("phase3 must run as an unprivileged user")
@@ -778,6 +930,7 @@ def cmd_phase3(args):
     boundaries_res = _verify_ext4_and_drvfs_boundaries(
         repo, work, drvfs_dir, launcher, env
     )
+    studio_memory_res = _verify_studio_live_memory(work, env)
 
     leftover_ps = _run(
         ["podman", "ps", "-a", "--format", "{{.ID}}"], env=env, timeout=30
@@ -791,6 +944,7 @@ def cmd_phase3(args):
         "test_home_ownership_podman": home_ownership_res,
         "test_backup_podman": backup_res,
         "wsl2_boundaries": boundaries_res,
+        "studio_live_memory": studio_memory_res,
         "leftover_containers": 0,
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -908,11 +1062,7 @@ def cmd_studio_bridge(args):
                     attached._reviewed_gateway = transport
                     state_obj = transport.bind(
                         before_mount=True,
-                        stock_mount=True,
-                        stock_events=True,
                         stock_session=session_id,
-                        stock_send=True,
-                        stock_composer=True,
                         manager_page=True,
                         manager_workspace_reads=True,
                         manager_settings=True,

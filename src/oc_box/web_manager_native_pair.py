@@ -1,7 +1,7 @@
 """Unserved original-owner mint and iframe redemption over counted OGD v3."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
@@ -729,6 +729,7 @@ class OriginalPairTransport:
         self._owner, self._allocation, self._pair = owner, allocation, pair
         self._resident_lease = self._resident_ready = None
         self._attached_scope = _Scope(owner, owner.identity) if attached else None
+        self._history_key = secrets.token_bytes(32) if attached else None
         self._binding = self._minted = self._redeemed = False
         self._mint_count = self._state = self._listening = None
         self._send_observer = None
@@ -2213,7 +2214,9 @@ class OriginalPairTransport:
             active_sid = getattr(self, "_active_chat_session", profile.session)
             try:
                 checked()
-                result = self._owner.live_session_rail(active_session=active_sid)
+                result = self._owner.live_session_rail(
+                    active_session=active_sid, deadline=deadline, check=checked
+                )
                 checked()
             except Exception:
                 result = None
@@ -2223,17 +2226,34 @@ class OriginalPairTransport:
         question_action = (
             attempt.live_action is not None and attempt.live_action[0] == 16
         )
-        if attempt.live_action is not None and not question_action:
+        queue_kind = (
+            attempt.live_action[0]
+            if attempt.live_action is not None and attempt.live_action[0] in (17, 18)
+            else None
+        )
+        history_action = (
+            attempt.live_action is not None and attempt.live_action[0] == 19
+        )
+        if (
+            attempt.live_action is not None
+            and not question_action
+            and queue_kind is None
+            and not history_action
+        ):
             action_kind, action_text = attempt.live_action
             send_dispatched = False
             try:
                 checked()
                 if action_kind == 6 and live_panels_allowed:
-                    result = self._owner.live_status_snapshot()
+                    result = self._owner.live_status_snapshot(
+                        deadline=deadline, check=checked
+                    )
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json
 
-                    result = self._owner.apply_live_limits(_json.loads(action_text))
+                    result = self._owner.apply_live_limits(
+                        _json.loads(action_text), deadline=deadline, check=checked
+                    )
                 elif action_kind == 8 and live_panels_allowed:
                     result = self._owner.live_settings_read()
                 elif action_kind == 9 and live_settings_allowed:
@@ -2242,7 +2262,9 @@ class OriginalPairTransport:
                     result = self._owner.live_settings_write(_json.loads(action_text))
                 elif action_kind == 10 and live_panels_allowed:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
-                    result = self._owner.live_session_sidebar(active_session=active_sid)
+                    result = self._owner.live_session_sidebar(
+                        active_session=active_sid, deadline=deadline, check=checked
+                    )
                 elif action_kind == 11 and live_panels_allowed:
                     import json as _json
 
@@ -2255,7 +2277,9 @@ class OriginalPairTransport:
                         send_dispatched = False
                 elif action_kind == 12 and live_panels_allowed:
                     active_sid = getattr(self, "_active_chat_session", profile.session)
-                    result = self._owner.live_command_catalog(active_session=active_sid)
+                    result = self._owner.live_command_catalog(
+                        active_session=active_sid, deadline=deadline, check=checked
+                    )
                 elif action_kind == 13 and live_panels_allowed:
                     import json as _json
 
@@ -2341,7 +2365,10 @@ class OriginalPairTransport:
                 workers.complete(use, activity, confirmed=True)
             return result
         if (
-            attempt.select_session is not None or question_action
+            attempt.select_session is not None
+            or question_action
+            or queue_kind is not None
+            or history_action
         ) and not live_panels_allowed:
             workers.complete(use, activity, confirmed=True)
             return None
@@ -2403,7 +2430,7 @@ class OriginalPairTransport:
                         return b'{"data":[],"cursor":{"next":null,"previous":null}}'
                 return value
 
-            if question_action:
+            if question_action or queue_kind is not None:
                 session_scope = studio_send.SendScope(
                     ident.workspace_id,
                     ident.generation,
@@ -2415,6 +2442,73 @@ class OriginalPairTransport:
                     0,
                     attempt.admission,
                 )
+
+            def read_queue():
+                raw = peer.query(
+                    target_detail + "/inbox",
+                    limit=conversation.LIVE_INBOX_BYTES,
+                    raw=True,
+                    inbox_read=True,
+                )
+                return conversation._queued_prompts(
+                    raw, target_session, _hidden_credentials(self, proof.cookie)
+                )
+
+            if queue_kind == 17:
+                studio_send._preflight(get, session_scope, live_attached=True)
+                result = read_queue()
+            elif queue_kind == 18:
+                inbox_id, revision, operation = conversation._queue_action(
+                    attempt.live_action[1], target_session
+                )
+                observer = (
+                    self._queue_outcome(
+                        scope,
+                        proof.cookie,
+                        workers,
+                        use,
+                        deadline,
+                        checked,
+                        target_session,
+                        inbox_id,
+                    )
+                    if operation == "undo"
+                    else nullcontext()
+                )
+                outcome = None
+                with observer as observe_outcome:
+                    with workspace_control.admission(
+                        self._owner.owner.path,
+                        timeout=min(2.0, studio_send._remaining(deadline)),
+                    ):
+                        checked()
+                        studio_send._preflight(get, session_scope, live_attached=True)
+                        row = next(
+                            (
+                                item
+                                for item in read_queue()["items"]
+                                if item["id"] == inbox_id
+                                and item["revision"] == revision
+                            ),
+                            None,
+                        )
+                        if row is not None and (operation != "undo" or row["undoable"]):
+                            changed = peer.query(
+                                target_detail + "/inbox/" + inbox_id,
+                                inbox_write="steer"
+                                if operation == "steer"
+                                else "delete",
+                            )
+                        else:
+                            changed = False
+                    if changed and observe_outcome is not None:
+                        outcome = observe_outcome()
+                result = {"status": "settled" if changed else "refused"}
+                if outcome == "delivered":
+                    result = {"status": "delivered"}
+                elif outcome == "cancelled":
+                    result["text"] = row["text"]
+            elif question_action:
                 with workspace_control.admission(
                     self._owner.owner.path,
                     timeout=min(2.0, studio_send._remaining(deadline)),
@@ -2440,7 +2534,9 @@ class OriginalPairTransport:
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
-                    live_questions=live_panels_allowed,
+                    live_questions=live_panels_allowed and not history_action,
+                    history_key=self._history_key if live_panels_allowed else None,
+                    earlier=attempt.live_action[1] if history_action else None,
                 )
                 if (
                     result is not None
@@ -2532,7 +2628,7 @@ class OriginalPairTransport:
                 status = self._native_turn_status(scope, attempt, deadline, evidence)
                 result = {**result, "turnStatus": status}
             return result
-        if question_action:
+        if question_action or queue_kind == 18:
             return {
                 "status": "unconfirmed"
                 if peer is not None and peer.post_attempted
@@ -2543,6 +2639,101 @@ class OriginalPairTransport:
                 "unconfirmed" if peer is not None and peer.post_attempted else "refused"
             )
         return None
+
+    @contextmanager
+    def _queue_outcome(
+        self, scope, cookie, workers, use, deadline, checked, sid, inbox_id
+    ):
+        # A stock DELETE also returns 204 when delivery won the race.
+        # Restore a draft only after observing cancellation of this exact item.
+        counted = _Counted()
+        activity = workers.admit(use, wake=counted.wake)
+        if activity is None:
+            native._refuse()
+        site = self._pair.native
+        outcome = None
+        buffer = bytearray()
+
+        def observe(data):
+            nonlocal outcome, buffer
+            buffer.extend(data)
+            while True:
+                line, sep, rest = buffer.partition(b"\n\n")
+                if not sep:
+                    if len(buffer) > events._EVENT_LIMIT:
+                        native._refuse()
+                    return
+                buffer = rest
+                if line == b": heartbeat":
+                    continue
+                if len(line) > events._EVENT_LIMIT or not line.startswith(b"data: "):
+                    native._refuse()
+                value = native.named_native_json(line[6:])
+                if (
+                    type(value) is dict
+                    and value.get("type")
+                    in ("session.inbox.cancelled", "session.inbox.delivered")
+                    and value.get("data") == {"sessionID": sid, "inboxID": inbox_id}
+                ):
+                    next_outcome = value["type"].rsplit(".", 1)[1]
+                    if outcome is not None and outcome != next_outcome:
+                        native._refuse()
+                    outcome = next_outcome
+
+        def running():
+            return not counted.cancelled.is_set() and monotonic() < deadline
+
+        def current(_):
+            checked()
+            return running()
+
+        try:
+            tunnel = counted.process.start(
+                scope, deadline=deadline, current=current, running=running
+            )
+            tunnel.open()
+            response = events._Response(site.origin, after_connected=observe)
+
+            def poll(until):
+                if monotonic() >= until or not current(deadline) or tunnel.ended:
+                    native._refuse()
+                tunnel.advance(
+                    milliseconds=min(25, int(studio_send._remaining(until) * 1000))
+                )
+                frame = tunnel.receive()
+                if frame is not None:
+                    response.feed(frame)
+                    tunnel.consumed()
+
+            while not tunnel.ready:
+                poll(deadline)
+            request = _wire(
+                site,
+                "GET",
+                "/api/event?types=session.inbox.cancelled&types=session.inbox.delivered",
+                accept="text/event-stream",
+                **_upstream_cred(self, cookie),
+            )
+            if not current(deadline) or not tunnel.send(request):
+                native._refuse()
+            while response.prefix is not None:
+                poll(deadline)
+
+            def observe_outcome():
+                until = min(deadline, monotonic() + 1.0)
+                while outcome is None:
+                    poll(until)
+                return outcome
+
+            yield observe_outcome
+        finally:
+            retired = False
+            try:
+                retired = counted.process.retire() is True
+            finally:
+                retired = workers.complete(use, activity, confirmed=retired)
+            if not retired:
+                native._refuse()
 
     def _send_stock(self, attempt, cookie, *, deadline, current):
         state = self._state

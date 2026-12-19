@@ -4,7 +4,9 @@ import {
   NEW_CHAT_DRAFT_ID,
   createLiveComposerView,
   createLiveTranscriptView,
+  mountLiveStudioPanels,
   mountLiveStudioShell,
+  mountSessionSidebar,
   parsePreviewableFileRef,
   renderMarkdown,
 } from "../src/oc_box/web_manager_live_panels.mjs";
@@ -112,11 +114,14 @@ class FakeElement {
   append(...nodes) {
     for (const n of nodes) {
       const child = typeof n === "string" ? new FakeText(n) : n;
+      child.parentNode?.removeChild(child);
       if (child instanceof FakeElement) child.parentNode = this;
       this.children.push(child);
     }
   }
   insertBefore(node, ref) {
+    if (node === ref) return node;
+    node.parentNode?.removeChild(node);
     if (node instanceof FakeElement) node.parentNode = this;
     const idx = ref ? this.children.indexOf(ref) : -1;
     if (idx < 0) this.children.push(node);
@@ -124,10 +129,17 @@ class FakeElement {
     return node;
   }
   replaceChildren(...nodes) {
-    this.children = [];
+    for (const child of [...this.children]) this.removeChild(child);
     this._text = "";
     this.append(...nodes);
   }
+  removeChild(node) {
+    const index = this.children.indexOf(node);
+    if (index < 0) throw new Error("Node is not a child");
+    this.children.splice(index, 1);
+    node.parentNode = null;
+  }
+  contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
   hasChildNodes() { return this.children.length > 0 || this._text.length > 0; }
   set textContent(v) { this.children = []; this._text = String(v); }
   get textContent() { return this._text + this.children.map(c => c.textContent).join(""); }
@@ -183,6 +195,7 @@ function fakeDocument() {
       if (!docListeners.has(t)) docListeners.set(t, []);
       docListeners.get(t).push(fn);
     },
+    dispatch(t) { for (const fn of docListeners.get(t) ?? []) fn(); },
     querySelectorAll() { return []; },
     getElementById(id) { return doc._byId.get(id) ?? null; },
     _byId: new Map(),
@@ -287,6 +300,21 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     assert.ok(!betaAfterSync.classList.contains("is-blink"));
     assert.ok(!betaAfterSync.classList.contains("is-unread"));
 
+    // Independent rail replies may arrive while the switch is still awaiting confirmation.
+    pollPayload.tuiTabs[0].title = "Alpha renamed";
+    pollPayload.tuiTabs.reverse();
+    await shell.refreshRail();
+    await shell.refreshRail();
+    const reordered = mainEl.findAll(n => n.localName === "button" && n.classList.contains("studio-rail-item"));
+    assert.deepEqual(reordered.slice(0, 2), [beta2, alpha2]);
+    assert.equal(beta2.getAttribute("aria-current"), "true");
+    assert.equal(alpha2.getAttribute("aria-current"), "false");
+    assert.match(alpha2.textContent, /Alpha renamed/);
+    assert.equal(currentSession, "ses_tab1");
+    shell.syncRailActive("ses_tab1", "Alpha renamed");
+    assert.equal(alpha2.getAttribute("aria-current"), "true");
+    pollPayload.tuiTabs.reverse();
+
     // Disabling session blink immediately suppresses background blink classes
     shell.setSessionBlink(false);
     shell.syncRailActive("ses_tab1", "Alpha");
@@ -318,11 +346,316 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     await shell.refreshRail({ wait: false });
     const closeBtns = mainEl.findAll(n => n.localName === "button" && n.classList.contains("studio-rail-close"));
     assert.equal(closeBtns.length, 2);
+    shell.syncRailActive("ses_tab2", "Beta");
     closeBtns[0].dispatch("click");
     assert.equal(currentSession, "ses_tab2");
     assert.ok(liveCalls.some(c => c.kind === 14 && JSON.parse(c.body).action === "close_tab" && JSON.parse(c.body).sessionID === "ses_tab1"));
   } finally {
     isAlive = false;
+    ac.abort();
+  }
+});
+
+function mountStatusFixture(t, runLive) {
+  const doc = fakeDocument();
+  doc.defaultView.matchMedia = () => ({ matches: true, addEventListener() {} });
+  const mainEl = doc.createElement("main");
+  mainEl.dataset.rightPane = "inspector";
+  const status = doc.createElement("div");
+  mainEl.append(status);
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  const timers = new Map();
+  let now = 0;
+  let id = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+    timers.set(++id, { fn, due: now + delay });
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", handle => timers.delete(handle));
+  function advance(time) {
+    now = time;
+    for (const [handle, timer] of timers) {
+      if (timer.due > now) continue;
+      timers.delete(handle);
+      timer.fn();
+    }
+  }
+  const handle = mountLiveStudioPanels({
+    document: doc, mainEl, status, alive: () => !ac.signal.aborted, listenerOptions: { signal: ac.signal },
+    runLive(kind, ...args) {
+      if (kind === 8) return { dashboard: { auto_refresh: true, refresh_interval: 1 } };
+      return runLive(kind, ...args);
+    },
+  });
+  const find = predicate => mainEl.findAll(predicate)[0];
+  const toggle = () => find(node => node.localName === "button" && ["Pause", "Resume"].includes(node.textContent));
+  function stepper(cardId) {
+    const card = find(node => node.dataset.cardId === cardId);
+    const [minus, value, plus, apply] = card.querySelector(".studio-stepper").children;
+    return { card, minus, value, plus, apply };
+  }
+  return { doc, mainEl, timers, advance, now: () => now, handle, find, toggle, stepper };
+}
+
+test("Status keeps sample start cadence, local limits and late paused or hidden replies separate", async t => {
+  const starts = [];
+  let resolveSample;
+  const { doc, mainEl, timers, advance, now, handle, find, toggle } = mountStatusFixture(t, kind => {
+    assert.equal(kind, 6);
+    starts.push(now());
+    return new Promise(resolve => { resolveSample = resolve; });
+  });
+  async function finish(time, second, cpu) {
+    advance(time);
+    resolveSample({
+      sampled_at: `2026-01-01T00:00:0${second}+00:00`,
+      workspace: { metrics: { cpu_percent: cpu }, effective_limits: { cpu_cores: 2 } },
+    });
+    await Promise.resolve();
+  }
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  await finish(520, 1, 25);
+  assert.equal([...timers.values()][0].due, 1120);
+  const plus = find(node => node.textContent === "+ 0.5");
+  const chart = find(node => node.localName === "polyline");
+  assert.equal(chart.getAttribute("points"), null);
+  plus.dispatch("click");
+  assert.equal(chart.getAttribute("points"), null);
+  assert.match(mainEl.textContent, /2\.5 cores \*/);
+
+  advance(1120);
+  await finish(2620, 2, 50);
+  assert.deepEqual(starts, [120, 1120]);
+  assert.equal([...timers.values()][0].due, 3120, "skip the deadline passed by the slow read");
+  assert.equal(find(node => node.textContent === "+ 0.5"), plus);
+  assert.equal(find(node => node.localName === "polyline"), chart);
+  assert.equal(chart.getAttribute("points").split(" ").length, 2);
+
+  advance(3120);
+  toggle().dispatch("click");
+  await finish(3200, 3, 75);
+  assert.equal(timers.size, 0);
+  assert.match(mainEl.textContent, /00:00:02 UTC/);
+  toggle().dispatch("click");
+  advance(3250);
+  doc.hidden = true;
+  doc.dispatch("visibilitychange");
+  doc.hidden = false;
+  doc.dispatch("visibilitychange");
+  assert.equal(timers.size, 0, "showing the tab never overlaps a held read");
+  await finish(3300, 4, 90);
+  assert.match(mainEl.textContent, /00:00:02 UTC/);
+  assert.equal(chart.getAttribute("points").split(" ").length, 2);
+  assert.equal([...timers.values()][0].due, 3450);
+
+  mainEl.dataset.rightPane = "sidebar";
+  handle.syncVisibility();
+  advance(3450);
+  assert.deepEqual(starts, [120, 1120, 3120, 3250]);
+  assert.equal(timers.size, 0, "Status does not poll behind the right-docked Sidebar");
+});
+
+test("Status keeps relative CPU and RAM steps inside their bounds and can cancel clamped PIDs edits", async t => {
+  const GiB = 1024 ** 3;
+  const maxPids = 2 ** 20;
+  const lower = { cpu_cores: 0.12345, memory_bytes: GiB / 2, pids: 32 };
+  const upper = { cpu_cores: 1023.75, memory_bytes: 1024 * GiB - 8192, pids: maxPids + 10_000 };
+  let limits = lower;
+  const { advance, handle, stepper } = mountStatusFixture(t, kind => {
+    assert.equal(kind, 6, "staging and cancelling never send mutations");
+    return { workspace: { effective_limits: limits } };
+  });
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  await Promise.resolve();
+  const cpu = stepper("ws-cpu");
+  const ram = stepper("ws-mem");
+  const pids = stepper("ws-limits");
+  assert.equal(pids.minus.getAttribute("aria-label"), "Decrease PIDs limit by 512 PIDs");
+
+  function stageAndCancel(control, direction, expectedLimit) {
+    const opposite = direction === "plus" ? "minus" : "plus";
+    const base = control.value.textContent;
+    assert.equal(control[direction].disabled, false);
+    control[direction].dispatch("click");
+    assert.equal(control.value.textContent, expectedLimit);
+    assert.equal(control.apply.disabled, false);
+    assert.equal(control[opposite].disabled, false, "can cancel back to the existing limit");
+    control[opposite].dispatch("click");
+    assert.equal(control.value.textContent, base);
+    assert.equal(control.apply.disabled, true);
+  }
+
+  for (const control of [cpu, ram, pids]) assert.ok(control.minus.disabled);
+  stageAndCancel(cpu, "plus", "0.62345 cores *");
+  stageAndCancel(ram, "plus", "1.50 GiB *");
+  stageAndCancel(pids, "plus", "544 *");
+
+  limits = upper;
+  advance(1120);
+  await Promise.resolve();
+  for (const control of [cpu, ram, pids]) assert.ok(control.plus.disabled);
+  stageAndCancel(cpu, "minus", "1023.25 cores *");
+  stageAndCancel(ram, "minus", "1023.0 GiB *");
+  stageAndCancel(pids, "minus", `${maxPids} *`);
+
+  limits = { cpu_cores: 0.75, memory_bytes: GiB + 8192, pids: 300 };
+  advance(2120);
+  await Promise.resolve();
+  assert.equal(cpu.minus.disabled, true, "do not clamp a fractional CPU step to the minimum");
+  assert.equal(ram.minus.disabled, true, "do not clamp a fractional RAM step to the minimum");
+  stageAndCancel(pids, "minus", "64 *");
+});
+
+test("Status shows exact verified live limits with a busy or paused sampler and preserves other drafts", async t => {
+  const GiB = 1024 ** 3;
+  const original = { cpu_cores: 2.12345, memory_bytes: 2 * GiB + 8192, pids: 700 };
+  const writes = [];
+  let resolveSample;
+  let resolveApply;
+  const { advance, handle, toggle, stepper, find, timers } = mountStatusFixture(t, (kind, body, options) => {
+    if (kind === 6) return new Promise(resolve => { resolveSample = resolve; });
+    assert.equal(kind, 7);
+    assert.deepEqual(options, { priority: true });
+    writes.push(JSON.parse(body));
+    return new Promise(resolve => { resolveApply = resolve; });
+  });
+  function sample(second, effective_limits = original) {
+    return {
+      sampled_at: `2026-01-01T00:00:0${second}+00:00`,
+      workspace: { metrics: { cpu_percent: second * 25, memory_bytes: GiB, pids: 120 }, effective_limits },
+    };
+  }
+  await handle.hydrateDashboardPrefs();
+  handle("status");
+  advance(120);
+  resolveSample(sample(1));
+  await Promise.resolve();
+  advance(1120);
+  resolveSample(sample(2));
+  await Promise.resolve();
+  advance(2120); // Keep a pre-change sample in flight during the apply.
+
+  const cpu = stepper("ws-cpu");
+  const ram = stepper("ws-mem");
+  const pids = stepper("ws-limits");
+  const chart = find(node => node.localName === "polyline");
+  const points = chart.getAttribute("points");
+  const stamp = find(node => node.classList.contains("studio-live-stamp"));
+  const feedback = find(node => node.classList.contains("studio-limit-feedback"));
+  cpu.minus.dispatch("click");
+  ram.minus.dispatch("click");
+  pids.minus.dispatch("click");
+  assert.equal(cpu.value.textContent, "1.62345 cores *");
+  assert.equal(ram.value.textContent, "1.00 GiB *");
+  assert.equal(pids.value.textContent, "188 *");
+  assert.deepEqual(writes, []);
+  cpu.apply.dispatch("click");
+  ram.apply.dispatch("click");
+  assert.deepEqual(writes, [{ cpu_cores: 1.62345 }]);
+  assert.equal(feedback.textContent, "Applying live container limits…");
+  assert.ok([cpu, ram, pids].every(({ minus, plus, apply }) => minus.disabled && plus.disabled && apply.disabled));
+
+  resolveApply({ ok: true, status: null, limits: { cpu_cores: 1.75 } });
+  await Promise.resolve();
+  assert.equal(cpu.value.textContent, "1.75 cores");
+  assert.match(cpu.card.textContent, /Quota: 1\.75 cores/);
+  assert.equal(ram.value.textContent, "1.00 GiB *");
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+  resolveSample(sample(3));
+  await Promise.resolve();
+  assert.equal(cpu.value.textContent, "1.75 cores", "a sample started before apply cannot replace the receipt");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+  cpu.plus.dispatch("click");
+  assert.equal(cpu.value.textContent, "2.25 cores *", "the next step starts from the verified limit");
+  cpu.minus.dispatch("click");
+
+  toggle().dispatch("click");
+  ram.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { memory_bytes: GiB + 8192 });
+  resolveApply({ ok: true, status: null, limits: { memory_bytes: 1.5 * GiB } });
+  await Promise.resolve();
+  assert.equal(ram.value.textContent, "1.50 GiB");
+  assert.match(ram.card.textContent, /\/ 1\.50 GiB \(66\.7%\)/);
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(timers.size, 0);
+
+  pids.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { pids: 188 });
+  resolveApply({ ok: false, message: "Live limit update could not be verified.", limits: { pids: 188 } });
+  await Promise.resolve();
+  assert.equal(feedback.textContent, "Live limit update could not be verified.");
+  assert.match(pids.card.textContent, /Limit 700/);
+  assert.equal(pids.value.textContent, "188 *");
+  assert.equal(writes.length, 3, "an unverified update does not trigger a retry");
+
+  pids.apply.dispatch("click");
+  resolveApply({ ok: true, status: null });
+  await Promise.resolve();
+  assert.equal(pids.value.textContent, "700", "the staged value is not proof of the effective limit");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:02 UTC");
+  assert.equal(chart.getAttribute("points"), points);
+
+  pids.plus.dispatch("click");
+  pids.apply.dispatch("click");
+  assert.deepEqual(writes.at(-1), { pids: 1212 });
+  const updated = { cpu_cores: 1.75, memory_bytes: 1.5 * GiB, pids: 1212 };
+  resolveApply({ ok: true, status: sample(4, updated), limits: { pids: 1212 } });
+  await Promise.resolve();
+  assert.equal(pids.value.textContent, "1212");
+  assert.equal(stamp.textContent, "2026-01-01 00:00:04 UTC");
+  assert.equal(chart.getAttribute("points").split(" ").length, 3, "append the accompanying sample once");
+});
+
+test("Todo changes retain Sidebar disclosure nodes and stale session replies cannot render", async () => {
+  const doc = fakeDocument();
+  const rail = doc.createElement("aside");
+  const footer = doc.createElement("p");
+  rail.append(footer);
+  const ac = new AbortController();
+  let sid = "ses_alpha";
+  let response = { session_id: sid, todos: [
+    { content: "Keep the first row", status: "completed" }, { content: "Finish second", status: "pending" },
+  ] };
+  const sidebar = mountSessionSidebar({
+    document: doc, rail, beforeNode: footer, alive: () => !ac.signal.aborted, listenerOptions: { signal: ac.signal },
+    getSessionId: () => sid, runLive: () => response,
+  });
+  const sections = () => rail.findAll(node => node.localName === "details");
+  try {
+    await sidebar.refresh();
+    const [context, todo] = sections();
+    todo.open = false;
+    const first = todo.findAll(node => node.localName === "li")[0];
+    response.todos[1].status = "in_progress";
+    await sidebar.refresh();
+    assert.deepEqual(sections(), [context, todo]);
+    assert.equal(todo.open, false);
+    assert.equal(todo.findAll(node => node.localName === "li")[0], first);
+    assert.match(todo.textContent, /◐ Finish second/);
+
+    let reply;
+    response = new Promise(resolve => { reply = resolve; });
+    const pending = sidebar.refresh();
+    sidebar.setSelection("ses_beta");
+    sid = "ses_beta";
+    sidebar.setSelection("ses_alpha");
+    sid = "ses_alpha";
+    reply({ session_id: sid, todos: [{ content: "Stale row", status: "pending" }] });
+    await pending;
+    assert.doesNotMatch(rail.textContent, /Stale row/);
+    response = { session_id: "ses_beta", todos: [{ content: "Wrong session", status: "pending" }] };
+    await sidebar.refresh();
+    assert.doesNotMatch(rail.textContent, /Wrong session/);
+  } finally {
     ac.abort();
   }
 });
