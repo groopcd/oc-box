@@ -354,6 +354,13 @@ the last automatic outcome. Missing or stale telemetry stays unavailable.
 These views work in read-only mode. Dashboard refresh does not drive the host
 monitor or authorize a limit change.
 
+In **Selected workspace**, use **−** and **+** beside CPU, RAM, or PIDs to stage
+live limits in 0.5-core, 1 GiB, or 512-task steps. The bars use the observed
+limits while an edit is staged; the PIDs bar shows `limit n/a` for an unavailable
+or unlimited cap. **Apply** updates the selected running workspace after
+checking the container and its cgroup. A lower PIDs limit
+must stay above the current task count. The saved workspace limits stay unchanged.
+
 **Fix**, next to **Apply**, is greyed out without a warning or critical pressure
 reading. When enabled, it opens a review with the current limit, the proposed
 value, and reasons a live or permanent change may be
@@ -586,6 +593,10 @@ Before attachment, the selected source session must be verified as a member of
 the connected native store/workspace. A foreign session or independent host
 archive copy is not authority to attach to a workspace shell. A live private V2
 workspace owner is required for its session terminals; browsing never starts it.
+If **Connect owner session…** finds no open session selected by the owner, it
+opens the same picker as **Choose session…**. Pick an existing session in that
+workspace and confirm attachment. If there are no live sessions to choose from,
+open a conversation in OpenCode or Studio first.
 
 The native PTY owns shell state. `Ctrl-]` detaches the local client but leaves
 the native shell available for reattachment. Typing `exit` in that shell ends

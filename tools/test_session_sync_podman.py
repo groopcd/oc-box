@@ -2660,7 +2660,7 @@ class RecoveryHarness(Harness):
             self.source_fence = True
         return response
 
-    def observe_popen(self, command, *args, **options):
+    def observe_popen(self, command, *args, spawn=None, **options):
         reader = (
             self.closed.is_set()
             and (self.box.PACKAGE / "history_reader.py").read_text() in command
@@ -2682,7 +2682,8 @@ class RecoveryHarness(Harness):
             )
         if reader:
             self.reader_attempts += 1
-        child = self.raw_popen(command, *args, **options)
+        launch = self.raw_popen if spawn is None else spawn
+        child = launch(command, *args, **options)
         if reader:
             self.readers.append(child)
         return child
@@ -2782,12 +2783,24 @@ class RecoveryHarness(Harness):
 
             return forward
 
+        class ObservedPopen(self.raw_popen):
+            # Preserve the process type while observing real launches. The owner
+            # checks for a native Popen before exposing its live history worker.
+            def __init__(process, command, *args, **options):
+                initialize = super().__init__
+
+                def spawn(*args, **options):
+                    initialize(*args, **options)
+                    return process
+
+                self.observe_popen(command, *args, spawn=spawn, **options)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(self.f.no_vault_probe())
             for target, name, replacement in (
                 (self.box, "run_tui", client),
                 (self.box, "run", self.observe_run),
-                (subprocess, "Popen", self.observe_popen),
+                (subprocess, "Popen", ObservedPopen),
                 (self.service, "api", self.observe_api),
                 (self.box.history_recovery, "recover", self.observe_recovery),
                 (self.service.Owner, "publish", published),

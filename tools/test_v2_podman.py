@@ -999,7 +999,7 @@ def retry_downgrade(root):
             patch.object(
                 box,
                 "detect_opencode_release",
-                side_effect=lambda: compat.version(
+                side_effect=lambda *, isolated=False: compat.version(
                     box.run(
                         [str(wrapper), "--version"],
                         stdin=subprocess.DEVNULL,
@@ -1314,7 +1314,7 @@ def run(root, v1, v2, distro, *, resume=False):
             patch.object(
                 box,
                 "detect_opencode_release",
-                side_effect=lambda: compat.version(
+                side_effect=lambda *, isolated=False: compat.version(
                     box.run(
                         [str(wrapper), "--version"],
                         capture=True,
