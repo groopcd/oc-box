@@ -683,6 +683,60 @@ class DashboardControlsAndPickerTests(FastAsyncioTestCase):
             self.assertNotIn("synthetic-private", message)
             close.assert_called_once()
 
+    async def test_unset_owner_session_offers_picker_before_attachment(self):
+        backend = SessionDemo()
+        backend.records.pop("ses_child")
+        project = backend.records["ses_root"]["location"]["directory"]
+        backend.selected = Mock(return_value=(None, {"project": project}))
+        close = Mock()
+        handle = TerminalHandle(["synthetic-client"], {}, close, "ses_root")
+        backend.terminal = Mock(
+            side_effect=[TerminalAttachmentError("owner-session-unselected"), handle]
+        )
+        session_connection = backend.session_connection
+
+        def workspace_connection(workspace):
+            source = session_connection(workspace)
+            return SessionConnection(
+                "workspace", workspace, source.request, source.ownership, source.close
+            )
+
+        backend.session_connection = Mock(side_effect=workspace_connection)
+        app = DashboardApp(backend)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self.settle(app, pilot)
+            app.action_tab("terminals")
+            await pilot.pause()
+            with patch.object(app._terminal_widget, "connect") as connect:
+                await pilot.click("#terminal-owner")
+                self.assertIsInstance(app.screen, Confirm)
+                backend.terminal.assert_not_called()
+                backend.session_connection.assert_not_called()
+                await pilot.click("#confirm")
+                await self.settle(app, pilot)
+                self.assertIsInstance(app.screen, TerminalSessionPicker)
+                backend.terminal.assert_called_once_with(app.selected, None)
+                backend.session_connection.assert_called_once_with(app.selected)
+                self.assertEqual(backend.closed, 1)
+                connect.assert_not_called()
+
+                select = app.screen.query_one("#terminal-picker-select", Button)
+                self.assertFalse(select.disabled)
+                await pilot.click(select)
+                self.assertIsInstance(app.screen, Confirm)
+                self.assertIn("ses_root", app.screen.message)
+                backend.terminal.assert_called_once_with(app.selected, None)
+                connect.assert_not_called()
+                await pilot.click("#confirm")
+                await self.settle(app, pilot)
+                self.assertEqual(backend.terminal.call_count, 2)
+                backend.terminal.assert_called_with(app.selected, "ses_root")
+                connect.assert_called_once_with(
+                    handle.command, {}, on_close=handle.close
+                )
+                connect.call_args.kwargs["on_close"]()
+                close.assert_called_once()
+
     async def test_shortcut_only_clipboard_keeps_search_space_and_input_focus(self):
         backend = SessionDemo()
         app = DashboardApp(backend, read_only=True, demo=True)

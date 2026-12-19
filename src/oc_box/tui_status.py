@@ -814,7 +814,7 @@ class PressureDetails(_CardPanel):
 class WorkspaceInspector(_CardPanel):
     """Selected metadata and observed resource use, with no readiness inference."""
 
-    # Match the two one-row controls in the Status inspector. Leave the bars
+    # Match the one-row controls in the Status inspector. Leave the bars
     # full-width; only the captions themselves share their rows with controls.
     _CONTROL_WIDTH = 7
 
@@ -822,7 +822,7 @@ class WorkspaceInspector(_CardPanel):
         kwargs.setdefault("id", "full-diagnostics")
         super().__init__(kind, **kwargs)
         self.caption = "Selected workspace"
-        self._limit_draft = ("", "")
+        self._limit_draft = ("", "", "")
         self._limit_controls = False
 
     def show_limit_draft(self, captions, *, controls):
@@ -864,6 +864,8 @@ class WorkspaceInspector(_CardPanel):
             )
             memory = (metrics.get("memory_bytes"), limits.get("memory_bytes"))
             ram_gauge = _card_percentage(*memory)
+            pids_limit = _card_count(limits.get("pids"))
+            pids_caption = "unlimited" if pids_limit == "0" else pids_limit
             project = Path(plain(item.get("project") or "n/a")).name or "n/a"
             os_caption = "OS " + plain(item.get("distro") or "n/a")
             version = item.get("opencode_version") or metrics.get("opencode_version")
@@ -905,9 +907,11 @@ class WorkspaceInspector(_CardPanel):
                     styles["muted"],
                     "limit n/a" if ram_gauge is None else f"{ram_gauge:.0f}% of limit",
                 ),
-                Text(
-                    "Processes " + _card_count(metrics.get("pids")),
-                    style=styles["muted"],
+                self._limit_caption(
+                    f"PIDs {_card_count(metrics.get('pids'))} / {pids_caption}",
+                    2,
+                    inner,
+                    styles["muted"],
                 ),
                 Text(
                     "Recorded sessions " + _card_count(item.get("recorded_sessions")),

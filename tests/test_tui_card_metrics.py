@@ -161,7 +161,7 @@ class CardWidgetTests(FastAsyncioTestCase):
             self.assertEqual(cpu_bar.plain.count("█"), 16)
             self.assertEqual(cpu_bar.plain.count("░"), 16)
             self.assertIn("25% of limit", content.plain)
-            self.assertIn("Processes 32", content.plain)
+            self.assertIn("PIDs 32 / n/a", content.plain)
             self.assertIn("Recorded sessions 12", content.plain)
             self.assertNotIn("active", content.plain.lower())
             self.assertNotIn("jobs", content.plain.lower())
@@ -359,7 +359,7 @@ class CardWidgetTests(FastAsyncioTestCase):
                 inspector.update_snapshot(item)
                 self.assertIn("CPU n/a", inspector.render().plain)
                 self.assertIn("RAM n/a", inspector.render().plain)
-                self.assertIn("Processes n/a", inspector.render().plain)
+                self.assertIn("PIDs n/a", inspector.render().plain)
                 self.assertIn("Recorded sessions n/a", inspector.render().plain)
             item = workspace_snapshot()
             for theme in ("textual-light", "textual-dark"):

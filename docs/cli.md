@@ -1636,11 +1636,11 @@ Raw report data and totals are unchanged. **Resource pressure** and full
 default on wide layouts and auto-collapsed on compact layouts. Host readings and
 monitoring settings remain available with no current workspace.
 
-For a selected running workspace, **−** / **+** by the CPU and RAM readings
-stage limit changes in half-core and 1 GiB steps. A bracketed value is the staged
-quota in cores or the staged memory limit in GiB; usage bars still show the
-current limits. Select **Apply** next to **Scan sizes** to clear the draft and
-apply both changes together in the background, without leaving the dashboard.
+For a selected running workspace, **−** / **+** by the CPU, RAM, and PIDs readings
+stage changes in half-core, 1 GiB, and 512-task steps, respectively. A bracketed
+value shows the staged limit; usage readings still show the current limits.
+Select **Apply** next to **Scan sizes** to clear the draft and apply the staged
+changes together in the background, without leaving the dashboard.
 It is disabled with no changes, in demo or read-only mode, or for an ineligible
 workspace. Unknown and unlimited values cannot be adjusted. Changing workspace
 or observing a different baseline discards the draft.
@@ -1653,6 +1653,7 @@ headroom and make live edits unavailable. Apply does not restart the container
 or update saved oc-box settings.
 Podman may retain the new limit if that same container is stopped and started;
 recreating it uses the saved settings. Lowering memory can interrupt workloads.
+A lower PIDs limit must stay above the verified current task count.
 If a competing operation or container exit prevents verification after
 submission, check the actual limits before trying again. An independent Podman
 stop can race with Apply, leaving the same container's settings changed on its
@@ -1869,6 +1870,9 @@ The Terminals tab embeds the existing native persistent-session terminal client
 through a local PTY and optional `pyte` emulator, not a new container shell. Attachment
 validates the selected source's membership; a foreign session/host archive is not
 authority for a workspace shell. Create/takeover requires explicit confirmation.
+If the running owner has no open session selected, `Connect owner session…`
+opens `Choose session…` for that workspace. Select an existing session and
+confirm before a terminal attaches.
 Closing the dashboard closes its clients/leases only, not the workspace owner or
 native persistent PTY. This is not a complete xterm implementation: no mouse,
 images, complex-grapheme or extended-keyboard support is promised. Actual embedded
