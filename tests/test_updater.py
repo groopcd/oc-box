@@ -607,7 +607,7 @@ class UpdateTests(unittest.TestCase):
         wheels = self.root / "offline-wheels"
         wheels.mkdir()
         for pkg, ver in (
-            ("cryptography", "44.0.0"),
+            ("cryptography", "51.0.1"),
             ("textual", "8.2.8"),
             ("pyte", "0.8.2"),
         ):

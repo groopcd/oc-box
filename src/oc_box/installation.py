@@ -452,7 +452,8 @@ def optional_crypto_runtime(release):
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         }
         tools = Path(temporary) / "venv"
-        venv.EnvBuilder(with_pip=True).create(tools)
+        # Match POSIX `python -m venv` so a relocatable interpreter keeps its stdlib.
+        venv.EnvBuilder(with_pip=True, symlinks=True).create(tools)
         result = subprocess.run(
             [
                 str(tools / "bin/python"),
@@ -467,7 +468,7 @@ def optional_crypto_runtime(release):
                 "--no-cache-dir",
                 "--target",
                 str(release / "vault-deps"),
-                "cryptography>=44",
+                "cryptography>=51.0.1",
             ],
             cwd=temporary,
             env=environment,
@@ -494,7 +495,7 @@ def optional_tui_runtime(release):
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         }
         tools = Path(temporary) / "venv"
-        venv.EnvBuilder(with_pip=True).create(tools)
+        venv.EnvBuilder(with_pip=True, symlinks=True).create(tools)
         result = subprocess.run(
             [
                 str(tools / "bin/python"),

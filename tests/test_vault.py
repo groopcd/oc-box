@@ -784,7 +784,7 @@ class VaultPolicyTests(VaultFixture):
         self.assertIn("--only-binary=:all:", command)
         self.assertIn("--no-cache-dir", command)
         self.assertNotIn(VALUE, " ".join(command))
-        venv.assert_called_once_with(with_pip=True)
+        venv.assert_called_once_with(with_pip=True, symlinks=True)
 
     def test_optional_installer_stages_crypto_before_activating(self):
         home = self.root / "home"

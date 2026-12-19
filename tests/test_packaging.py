@@ -468,10 +468,10 @@ class PackagingTests(unittest.TestCase):
                             f"oc_box-{version}.dist-info/METADATA",
                             f"Name: oc-box\nVersion: {version}\nRequires-Python: >=3.10\n"
                             "License-Expression: GPL-3.0-or-later\n"
-                            "Requires-Dist: cryptography>=44\n"
+                            "Requires-Dist: cryptography>=51.0.1\n"
                             "Requires-Dist: textual<9,>=8.2.8\n"
                             "Requires-Dist: pyte<0.9,>=0.8.2\n"
-                            'Requires-Dist: cryptography>=44; extra == "vault"\n'
+                            'Requires-Dist: cryptography>=51.0.1; extra == "vault"\n'
                             'Requires-Dist: textual<9,>=8.2.8; extra == "tui"\n'
                             'Requires-Dist: pyte<0.9,>=0.8.2; extra == "tui"\n',
                         )
@@ -603,7 +603,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('oc-box = "oc_box.oc_box:entrypoint"', metadata)
         self.assertIn('license = "GPL-3.0-or-later"', metadata)
         self.assertIn('requires-python = ">=3.10"', metadata)
-        self.assertIn('vault = ["cryptography>=44"]', metadata)
+        self.assertIn('vault = ["cryptography>=51.0.1"]', metadata)
         self.assertIn('tui = ["textual>=8.2.8,<9", "pyte>=0.8.2,<0.9"]', metadata)
         workflow = (APP / ".github/workflows/publish.yml").read_text()
         self.assertIn("name: pypi", workflow)
