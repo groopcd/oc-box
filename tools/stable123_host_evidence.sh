@@ -78,6 +78,16 @@ if archive:
 vault_failure = re.search(r"^global-vault fixture: FAILED phase=first-global-owning-launch stage=([a-z0-9-]+) class=([A-Za-z0-9]+) program=([A-Za-z0-9-]+) exit_code=(-?\d+|None) stderr_category=([a-z0-9-]+)", text, re.MULTILINE)
 if vault_failure:
     summary["vault_first_launch"] = dict(zip(("stage", "class", "program", "exit", "stderr_category"), vault_failure.groups()))
+if check == "vault":
+    failure_reports = list(Path(root).glob("*/first-launch-failure.json"))
+    if len(failure_reports) == 1:
+        failure = json.loads(failure_reports[0].read_bytes()).get("error", {})
+        if isinstance(failure, dict):
+            summary["vault_first_launch"] = {
+                key: value for key in ("stage", "error_class", "program", "exit_code", "stderr_category")
+                if type(value := failure.get(key)) is int
+                or isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value)
+            }
 phases = re.findall(r"(?:session-history|global-vault) fixture: ([A-Za-z0-9-]{1,80})$", text, re.MULTILINE)
 if phases:
     summary["last_public_phase"] = phases[-1]
