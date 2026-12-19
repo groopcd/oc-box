@@ -1638,7 +1638,9 @@ monitoring settings remain available with no current workspace.
 
 For a selected running workspace, **−** / **+** by the CPU, RAM, and PIDs readings
 stage changes in half-core, 1 GiB, and 512-task steps, respectively. A bracketed
-value shows the staged limit; usage readings still show the current limits.
+value shows the staged limit. The CPU, RAM, and PIDs bars use the observed limits;
+staged values do not change the bars. An unavailable or unlimited PIDs cap shows
+`limit n/a` in the bar.
 Select **Apply** next to **Scan sizes** to clear the draft and apply the staged
 changes together in the background, without leaving the dashboard.
 It is disabled with no changes, in demo or read-only mode, or for an ineligible

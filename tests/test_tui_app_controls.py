@@ -406,7 +406,7 @@ class DashboardControlsAndPickerTests(FastAsyncioTestCase):
                     else:
                         self.assertGreater(inspector.region.x, inventory.region.x)
                     self.assertLessEqual(full.region.right, system.region.right)
-                    self.assertLessEqual(full.region.height, 12)
+                    self.assertEqual(full.region.height, 13)
                     self.assertLessEqual(system.region.height, 8)
                     for panel in (full, system):
                         self.assertTrue(
