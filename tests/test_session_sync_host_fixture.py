@@ -3437,6 +3437,58 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             donor.native_wrapper_source(history_recovery=False),
         )
 
+    def test_native_selectors_preserve_only_the_private_archive_server_password(self):
+        from tools import test_global_vault_podman as donor, test_v2_podman as lifecycle
+
+        root = self.parent / "native-selectors"
+        root.mkdir()
+        password = "A" * 40 + "9_-"
+        serve = [
+            "serve",
+            "--stdio",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--log-level",
+            "none",
+        ]
+        selectors = (
+            (donor.native_wrapper_source(root=root, binary="/synthetic/v2"), False),
+            (
+                lifecycle.write_wrapper(
+                    root, "/synthetic/v1", "/synthetic/v2"
+                ).read_text(),
+                True,
+            ),
+        )
+        for script, selectable in selectors:
+            for arguments, major, incoming, expected in (
+                (serve, "2", password, password),
+                (serve, "2", "fixture-invalid", None),
+                ([*serve[:-1], "debug"], "2", password, None),
+                (["--version"], "2", password, None),
+                (serve, "1", password, None),
+            ):
+                if major == "1" and not selectable:
+                    continue
+                (root / "host-major").write_text(major)
+                with (
+                    self.subTest(
+                        selectable=selectable, arguments=arguments, major=major
+                    ),
+                    patch.dict(os.environ, {"OPENCODE_PASSWORD": incoming}, clear=True),
+                    patch.object(sys, "argv", [str(root / "bin/opencode"), *arguments]),
+                    patch.object(os, "execve") as execute,
+                ):
+                    exec(
+                        compile(script, "fixture-selector", "exec"),
+                        {"__file__": str(root / "bin/opencode")},
+                    )
+                self.assertEqual(
+                    execute.call_args.args[2].get("OPENCODE_PASSWORD"), expected
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

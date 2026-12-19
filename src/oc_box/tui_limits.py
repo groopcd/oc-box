@@ -16,6 +16,7 @@ CPU_STEP = CPU_UNIT // 2
 GIB = 1024**3
 MAX_CPU = 1024 * CPU_UNIT
 MAX_MEMORY = 1024**5
+PIDS_STEP = 512
 MIN_LIVE_PIDS = 64
 MAX_LIVE_PIDS = 2**20
 SAVED_FIELDS = (
@@ -268,18 +269,31 @@ class LimitDraft:
         )
 
     def step(self, resource, direction):
-        step, maximum = {
-            "cpu": (CPU_STEP, MAX_CPU),
-            "memory": (GIB, MAX_MEMORY),
+        step, minimum, maximum = {
+            "cpu": (CPU_STEP, CPU_STEP, MAX_CPU),
+            "memory": (GIB, GIB, MAX_MEMORY),
+            "pids": (PIDS_STEP, MIN_LIVE_PIDS, MAX_LIVE_PIDS),
         }[resource]
         base = getattr(self.target, resource)
         if base is None:
             return self
         current = getattr(self, resource)
-        candidate = (base if current is None else current) + step * direction
+        current = base if current is None else current
+        candidate = current + step * direction
+        if resource == "pids":
+            bounded = max(minimum, min(maximum, candidate))
+            # A clamped step may not line up with the observed baseline.
+            reverting = (base - current) * direction > 0
+            if reverting and (
+                (candidate - base) * direction >= 0 or bounded == current
+            ):
+                return replace(self, pids=None)
+            if (bounded - current) * direction <= 0:
+                return self
+            candidate = bounded
         if candidate == base:
             return replace(self, **{resource: None})
-        if not step <= candidate <= maximum:
+        if not minimum <= candidate <= maximum:
             return self
         return replace(self, **{resource: candidate})
 
@@ -287,4 +301,5 @@ class LimitDraft:
         return (
             "" if self.cpu is None else f"[{cpu_text(self.cpu)}]",
             "" if self.memory is None else f"[{self.memory / GIB:.8g}]",
+            "" if self.pids is None else f"[{self.pids}]",
         )

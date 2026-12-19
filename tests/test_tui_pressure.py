@@ -215,7 +215,7 @@ class PressureTests(FastAsyncioTestCase):
                 inspector = app.query_one("#full-diagnostics")
                 gauge_captions = r"\d+% of (?:quota|limit)"
                 gauges = re.findall(gauge_captions, inspector.render().plain)
-                self.assertEqual(len(gauges), 2)
+                self.assertEqual(len(gauges), 3)
                 app.query_one("#workspace-pressure", Collapsible).collapsed = False
                 await pilot.pause()
                 details = app.query_one("#workspace-pressure-report")
@@ -223,7 +223,7 @@ class PressureTests(FastAsyncioTestCase):
                 self.assertEqual(
                     re.findall(gauge_captions, inspector.render().plain), gauges
                 )
-                for resource, offset in (("cpu", 3), ("memory", 6)):
+                for resource, offset in (("cpu", 3), ("memory", 6), ("pids", 8)):
                     controls = app.query_one(f"#limit-{resource}-controls")
                     self.assertEqual(controls.region.y - inspector.region.y, offset)
                     for button in controls.query(Button):

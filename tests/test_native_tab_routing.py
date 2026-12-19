@@ -11,8 +11,10 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from oc_box import native_tabs, oc_box as box, workspace_service as service
+from oc_box import opencode_v2_io as native
 
 
 class NativeTabRoutingTests(unittest.TestCase):
@@ -171,14 +173,37 @@ class NativeTabRoutingTests(unittest.TestCase):
 
     def test_controller_rechecks_membership_in_its_own_bound_thread_context(self):
         cases = (
-            (native_tabs.Snapshot("valid", ("ses_a", "ses_b")), "ses_c", "ses_a"),
-            (native_tabs.Snapshot("valid"), "ses_c", None),
-            (native_tabs.Snapshot("missing", reason="absent"), "ses_c", "ses_c"),
-            (native_tabs.Snapshot("missing", reason="absent"), None, None),
-            (native_tabs.Snapshot("invalid", reason="transport"), "ses_c", None),
-            (native_tabs.Snapshot("valid", ("ses_archived",)), "ses_c", None),
+            (
+                native_tabs.Snapshot("valid", ("ses_a", "ses_b")),
+                "ses_c",
+                ["ses_a"],
+                "ses_a",
+            ),
+            (
+                native_tabs.Snapshot("valid", ("ses_a", "ses_b")),
+                "ses_b",
+                ["ses_b"],
+                "ses_b",
+            ),
+            (native_tabs.Snapshot("valid"), "ses_c", [], None),
+            (
+                native_tabs.Snapshot("missing", reason="absent"),
+                "ses_c",
+                ["ses_c"],
+                "ses_c",
+            ),
+            (native_tabs.Snapshot("missing", reason="absent"), None, [], None),
+            (native_tabs.Snapshot("invalid", reason="transport"), "ses_c", [], None),
+            (
+                native_tabs.Snapshot(
+                    "valid", ("ses_missing", "ses_archived", "ses_child", "ses_b")
+                ),
+                "ses_c",
+                ["ses_missing", "ses_archived", "ses_child", "ses_b"],
+                "ses_b",
+            ),
         )
-        for snapshot, current, expected in cases:
+        for snapshot, current, requested, expected in cases:
             with self.subTest(snapshot=snapshot, current=current):
                 data = {**self.data, "opencode_version": "2.6.1"}
                 owner = service.Owner(box, self.path, data)
@@ -195,14 +220,29 @@ class NativeTabRoutingTests(unittest.TestCase):
                     observed.append("inspect")
                     return snapshot
 
-                def catalog(_box, _data, connection):
+                def catalog(_box, _data, connection, members):
                     self.assertIs(connection, self.connection)
                     self.assertEqual(
                         service.live_connection()["workspace"],
                         "unrelated-thread-context",
                     )
-                    observed.append("catalog")
-                    return self.inventory
+
+                    def get_session(method, route):
+                        self.assertEqual(method, "GET")
+                        self.assertTrue(route.startswith("/api/session/"))
+                        ident = route.removeprefix("/api/session/")
+                        observed.append(ident)
+                        if ident == "ses_missing":
+                            raise HTTPError(route, 404, "Missing", None, io.BytesIO())
+                        return {
+                            "data": next(
+                                row for row in self.inventory if row["id"] == ident
+                            )
+                        }
+
+                    return native.verified_web_sessions(
+                        get_session, list(members), directory=self.data["project"]
+                    )
 
                 def worker():
                     previous = {"workspace": "unrelated-thread-context"}
@@ -225,12 +265,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(errors, [])
                 self.assertEqual(results, [expected])
-                self.assertEqual(observed[0], "inspect")
-                self.assertEqual(
-                    "catalog" in observed,
-                    snapshot.status != "invalid"
-                    and not (snapshot.status == "valid" and not snapshot.tabs),
-                )
+                self.assertEqual(observed, ["inspect", *requested])
                 self.assertIsNone(service.live_connection())
 
     def test_controller_catalog_never_uses_credential_forwarding_owner_execution(self):
@@ -254,9 +289,10 @@ class NativeTabRoutingTests(unittest.TestCase):
             )
             tail = command[command.index(self.data["container"]) + 1 :]
             self.assertEqual(tail[:5], ["/usr/bin/python3", "-I", "-S", "-B", "-c"])
-            self.assertIn("sessions", tail)
+            self.assertIn("open-tab-sessions", tail)
+            self.assertEqual(request["members"], ["ses_a"])
             observed.append(command)
-            return SimpleNamespace(returncode=0, stdout=json.dumps(self.inventory))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(self.inventory[:1]))
 
         with (
             patch.dict(
