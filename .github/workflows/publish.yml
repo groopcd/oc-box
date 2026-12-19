@@ -9,6 +9,11 @@ on:
         description: Compare failed host fixtures with the currently published stable source
         type: boolean
         default: false
+      scope:
+        description: Select the host fixtures to reproduce
+        type: choice
+        default: all
+        options: [all, history-and-recovery]
       publish:
         description: Publish an existing GitHub release to PyPI (required for Studio; false runs preflight)
         type: boolean
@@ -46,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(inputs.baseline && '["history", "vault", "lifecycle"]' || '["history", "snapshot", "stop-cancel", "vault", "lifecycle"]') }}
+        check: ${{ fromJSON(inputs.baseline && '["history", "vault", "lifecycle"]' || inputs.scope == 'history-and-recovery' && '["history", "snapshot", "stop-cancel"]' || '["history", "snapshot", "stop-cancel", "vault", "lifecycle"]') }}
     env:
       CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || 'bc294bbffd6b5d575fe2d7a2dd052a1ba0d2f6b9' }}
       HOST_CHECK: ${{ matrix.check }}

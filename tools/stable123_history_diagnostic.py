@@ -1,5 +1,6 @@
 """Forward the exact source's external history runner; emit only closed archive refusal fields."""
 
+import importlib
 import importlib.util
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ diagnostic_output = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
 
 def load_source(*args, **kwargs):
     loaded = original(*args, **kwargs)
-    archive = loaded.box.host_archive_service
+    archive = importlib.import_module("oc_box.host_archive_service")
     direct = archive.archive_session_direct
 
     def observe(*args, **kwargs):
