@@ -102,8 +102,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   `tui_resource_fix.py`**: Optional, host-side Textual manager. Keep ordinary
   CLI imports stdlib-only, demo strictly synthetic, browsing free of workspace
   starts/unlocks/sync, and resource changes behind explicit Status or Settings
-  actions. Status CPU and RAM controls apply only to the selected running
-  workspace and never save limits. A separate **Fix** review (`resource_fix.py`
+  actions. Status CPU, RAM, and PIDs controls apply only to the selected running
+  workspace and never save limits. A PIDs decrease must stay above the verified
+  live task count. A separate **Fix** review (`resource_fix.py`
   / `tui_resource_fix.py`) may apply one explicitly selected pressure proposal.
   Live changes require an exact local running container and verified headroom;
   permanent changes require the verified stopped resource and reuse the CLI

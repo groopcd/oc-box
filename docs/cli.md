@@ -15,7 +15,7 @@ oc-box sync --repair-interrupted [--project PATH | --workspace ID]
 oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
-oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
+oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -1636,11 +1636,13 @@ Raw report data and totals are unchanged. **Resource pressure** and full
 default on wide layouts and auto-collapsed on compact layouts. Host readings and
 monitoring settings remain available with no current workspace.
 
-For a selected running workspace, **−** / **+** by the CPU and RAM readings
-stage limit changes in half-core and 1 GiB steps. A bracketed value is the staged
-quota in cores or the staged memory limit in GiB; usage bars still show the
-current limits. Select **Apply** next to **Scan sizes** to clear the draft and
-apply both changes together in the background, without leaving the dashboard.
+For a selected running workspace, **−** / **+** by the CPU, RAM, and PIDs readings
+stage changes in half-core, 1 GiB, and 512-task steps, respectively. A bracketed
+value shows the staged limit. The CPU, RAM, and PIDs bars use the observed limits;
+staged values do not change the bars. An unavailable or unlimited PIDs cap shows
+`limit n/a` in the bar.
+Select **Apply** next to **Scan sizes** to clear the draft and apply the staged
+changes together in the background, without leaving the dashboard.
 It is disabled with no changes, in demo or read-only mode, or for an ineligible
 workspace. Unknown and unlimited values cannot be adjusted. Changing workspace
 or observing a different baseline discards the draft.
@@ -1653,6 +1655,7 @@ headroom and make live edits unavailable. Apply does not restart the container
 or update saved oc-box settings.
 Podman may retain the new limit if that same container is stopped and started;
 recreating it uses the saved settings. Lowering memory can interrupt workloads.
+A lower PIDs limit must stay above the verified current task count.
 If a competing operation or container exit prevents verification after
 submission, check the actual limits before trying again. An independent Podman
 stop can race with Apply, leaving the same container's settings changed on its
@@ -1869,6 +1872,9 @@ The Terminals tab embeds the existing native persistent-session terminal client
 through a local PTY and optional `pyte` emulator, not a new container shell. Attachment
 validates the selected source's membership; a foreign session/host archive is not
 authority for a workspace shell. Create/takeover requires explicit confirmation.
+If the running owner has no open session selected, `Connect owner session…`
+opens `Choose session…` for that workspace. Select an existing session and
+confirm before a terminal attaches.
 Closing the dashboard closes its clients/leases only, not the workspace owner or
 native persistent PTY. This is not a complete xterm implementation: no mouse,
 images, complex-grapheme or extended-keyboard support is promised. Actual embedded
@@ -1901,9 +1907,12 @@ are not host acceptance.
 
 ### terminal
 
-On V2, the default connects to the active session's native persistent shell
-terminal, also shown in OpenCode's TUI/web terminal panel. It can run concurrently
-with those clients. The currently controlled running PTY is reused (otherwise
+On V2, the default uses an eligible open workspace session. If automatic
+selection does not find one, open a conversation in OpenCode or select an
+existing session explicitly with `oc-box terminal --session ses_example`.
+In the dashboard's Terminals tab, **Choose session…** selects one explicitly.
+The native persistent shell can run concurrently with OpenCode's TUI/web
+terminal panel. The currently controlled running PTY is reused (otherwise
 the last running PTY), or a new session terminal is created when none exists.
 It uses the session project and the running server's environment. `Ctrl-]`
 detaches without ending the shell; reattach to retain shell variables and state.
@@ -3394,6 +3403,10 @@ oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-b
 ```
 
 ### --session ID
+
+With `terminal`, select an existing session in the running OpenCode V2 workspace.
+The session must be verified at the workspace's native project directory.
+This option cannot be combined with `--maintenance` and does not create a conversation.
 
 With `web`, explicitly open an active native root session at the workspace's
 registered project directory. When attaching in default interactive mode

@@ -2935,6 +2935,55 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                         h.raw_popen.assert_not_called()
                     self.assertEqual(h.readers, [])
 
+    def test_reader_observer_checks_the_framed_source_of_a_stdin_lease(self):
+        from oc_box import history_reader, oc_box as box
+
+        h = self.recovery_harness()
+        h.closed.set()
+        h.data = {"home": "/home/fixture"}
+        h.box.CONTAINER_OPENCODE = box.CONTAINER_OPENCODE
+        h.box.history_reader = history_reader
+        h.job_rows = [["job_synthetic", "running"]]
+        h.metadata = Mock(side_effect=[{"jobs": h.job_rows}, {"jobs": []}])
+        child = object()
+        h.raw_popen = Mock(return_value=child)
+        helper = h.box.PACKAGE / "history_reader.py"
+        command = box.ContainerCommand(
+            [
+                "podman",
+                "exec",
+                "-i",
+                h.container_id,
+                "/usr/bin/env",
+                "-i",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                history_reader._STDIN_BOOTSTRAP,
+                "lease",
+                h.data["home"],
+                box.CONTAINER_OPENCODE,
+            ],
+            {},
+            stdin_prefix=b"wrong-frame",
+        )
+        with self.assertRaises(runner.Refusal):
+            h.observe_popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        h.metadata.assert_not_called()
+        h.raw_popen.assert_not_called()
+        self.assertEqual(h.reader_attempts, 0)
+        command.stdin_prefix = history_reader._encode_bootstrap_script(
+            helper.read_bytes()
+        )
+        self.assertIs(
+            h.observe_popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE),
+            child,
+        )
+        self.assertEqual(h.reader_attempts, 1)
+        self.assertEqual(h.readers, [child])
+
     def test_engine_observer_returns_actual_results_and_checks_env_before_selector(
         self,
     ):
@@ -3436,6 +3485,58 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             donor.native_wrapper_source(),
             donor.native_wrapper_source(history_recovery=False),
         )
+
+    def test_native_selectors_preserve_only_the_private_archive_server_password(self):
+        from tools import test_global_vault_podman as donor, test_v2_podman as lifecycle
+
+        root = self.parent / "native-selectors"
+        root.mkdir()
+        password = "A" * 40 + "9_-"
+        serve = [
+            "serve",
+            "--stdio",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--log-level",
+            "none",
+        ]
+        selectors = (
+            (donor.native_wrapper_source(root=root, binary="/synthetic/v2"), False),
+            (
+                lifecycle.write_wrapper(
+                    root, "/synthetic/v1", "/synthetic/v2"
+                ).read_text(),
+                True,
+            ),
+        )
+        for script, selectable in selectors:
+            for arguments, major, incoming, expected in (
+                (serve, "2", password, password),
+                (serve, "2", "fixture-invalid", None),
+                ([*serve[:-1], "debug"], "2", password, None),
+                (["--version"], "2", password, None),
+                (serve, "1", password, None),
+            ):
+                if major == "1" and not selectable:
+                    continue
+                (root / "host-major").write_text(major)
+                with (
+                    self.subTest(
+                        selectable=selectable, arguments=arguments, major=major
+                    ),
+                    patch.dict(os.environ, {"OPENCODE_PASSWORD": incoming}, clear=True),
+                    patch.object(sys, "argv", [str(root / "bin/opencode"), *arguments]),
+                    patch.object(os, "execve") as execute,
+                ):
+                    exec(
+                        compile(script, "fixture-selector", "exec"),
+                        {"__file__": str(root / "bin/opencode")},
+                    )
+                self.assertEqual(
+                    execute.call_args.args[2].get("OPENCODE_PASSWORD"), expected
+                )
 
 
 if __name__ == "__main__":

@@ -173,7 +173,7 @@ _OPTION_GROUPS = {
         ("log_dir", "journald", "lifecycle_diagnostics", "verbose"),
     ),
     "preparation": ("Preparation diagnostics", ("capture_preparation",)),
-    "terminal": ("Terminal mode", ("maintenance",)),
+    "terminal": ("Terminal mode", ("terminal_session", "maintenance")),
     "private-home": ("Private home", ("repair_private_home",)),
     "status": ("Output", ("json", "table")),
     "purge": (
@@ -333,7 +333,7 @@ _COMMAND_EXAMPLES = {
     "reset": "oc-box reset --plan --project ~/devel/demo --cpus 8",
     "stop": "oc-box stop --project ~/devel/demo",
     "sync": "oc-box sync --project ~/devel/demo",
-    "terminal": "oc-box terminal --maintenance --project ~/devel/demo",
+    "terminal": "oc-box terminal --project ~/devel/demo --session ses_example",
     "repair": "oc-box repair --workspace WORKSPACE_ID",
     "purge": "oc-box purge --workspace WORKSPACE_ID",
     "credentials": "oc-box credentials --project ~/devel/demo",
