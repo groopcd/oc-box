@@ -52,7 +52,7 @@ jobs:
               --require-hashes --only-binary=:all: --no-deps \
               --upgrade -r tools/release-build-requirements.lock
           else
-            "$RUNNER_TEMP/tests/bin/python" -m pip install 'cryptography>=44' 'textual>=8.2.8,<9' 'pyte>=0.8.2,<0.9'
+            "$RUNNER_TEMP/tests/bin/python" -m pip install 'cryptography>=51.0.1' 'textual>=8.2.8,<9' 'pyte>=0.8.2,<0.9'
           fi
       - name: Run unit and documentation regressions
         env:
@@ -108,7 +108,7 @@ jobs:
           ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           test -x "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -m venv "$RUNNER_TEMP/global-vault-tests"
-          "$RUNNER_TEMP/global-vault-tests/bin/python" -m pip install 'cryptography>=44'
+          "$RUNNER_TEMP/global-vault-tests/bin/python" -m pip install 'cryptography>=51.0.1'
       - name: Offline V1 and V2 native integration
         run: |
           export PATH="$RUNNER_TEMP/opencode-v1/node_modules/.bin:$PATH"
@@ -123,13 +123,20 @@ jobs:
           python3 -B tests/smoke_ui_state_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_session_backups_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_backup_auth_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          python3 -B tests/smoke_session_backup_transport_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_sharing_host_helpers.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_host_plugins.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -B tests/smoke_native_host_port.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           "$RUNNER_TEMP/global-vault-tests/bin/python" -B tests/smoke_global_vault.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           "$RUNNER_TEMP/global-vault-tests/bin/python" -B tests/smoke_build_permissions_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           "$RUNNER_TEMP/global-vault-tests/bin/python" -B tests/smoke_global_vault_host_helpers.py --opencode-v2 "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
+          EOF
+      - name: Native session backup transport
+        # Keep the fixed fixture deadline while separating repeated executable
+        # admission probes from the other native smokes on hosted runners.
+        run: |
+          export PATH="$RUNNER_TEMP/opencode-v1/node_modules/.bin:$PATH"
+          python3 -B tools/run_smokes.py --workers 1 --github-annotations <<'EOF'
+          python3 -B tests/smoke_session_backup_transport_v2.py --opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           EOF
 
   opencode-v23-floor:
@@ -155,7 +162,7 @@ jobs:
           test -x "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
           "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode" --version
           python3 -m venv "$RUNNER_TEMP/v23-vault-tests"
-          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=44'
+          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=51.0.1'
       - name: Offline native V2-only lifecycle and global-vault regressions
         run: |
           python3 -B tools/run_smokes.py --workers 3 --github-annotations <<'EOF'

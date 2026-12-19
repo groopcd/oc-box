@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -71,6 +72,64 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             compat.model("provider/model#variant"),
             {"providerID": "provider", "id": "model", "variant": "variant"},
         )
+
+    def test_native_security_floor_does_not_change_version_metadata_parsing(self):
+        for release in ("2.0.0", "2.1.99", "2.2.5", "2.2.6-rc.1"):
+            with self.subTest(release=release):
+                self.assertEqual(compat.version(release), release)
+                with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                    compat.require_runtime_release(release)
+        for release in ("1.19.5", "2.2.6", "2.2.6+build-1", "2.4.2", "2.6.4", "2.60.0"):
+            with self.subTest(release=release):
+                self.assertEqual(compat.require_runtime_release(release), release)
+
+    def test_old_native_runtime_is_refused_before_reuse_or_installation(self):
+        with patch.object(box, "run") as native:
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                box.ensure_opencode_version(self.data, "2.2.5")
+            native.assert_not_called()
+
+    def test_old_native_runtime_is_refused_before_probing_or_attaching(self):
+        data = {**self.data, "opencode_version": "2.2.5"}
+        with (
+            patch.object(box.runtime_safeguard, "preflight") as preflight,
+            patch.object(box.workspace_service.socket, "socket") as socket,
+        ):
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                box.main(["runtime-check", "2.2.5"])
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                with box.workspace_service.attach(box, self.path, data):
+                    self.fail("An affected native service accepted a client lease.")
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                with box.workspace_service._attach_control(
+                    box, self.path, data, named=object()
+                ):
+                    self.fail("An affected native service accepted a named lease.")
+            preflight.assert_not_called()
+            socket.assert_not_called()
+
+    def test_plain_purge_retains_an_affected_guest_instead_of_starting_its_server(self):
+        data = {**self.data, "opencode_version": "2.2.5"}
+        box.atomic_json(self.path, data)
+        args = SimpleNamespace(yes=True, delete_sessions=False, all=False)
+        with (
+            patch.object(box, "detect_opencode_release", return_value="2.6.4"),
+            patch.object(box.dependencies, "require") as prerequisites,
+            patch.object(
+                box, "inspect_owned", return_value={"State": {"Running": False}}
+            ),
+            patch.object(box, "podman") as podman,
+            patch.object(box, "sync_sessions") as sync,
+            patch.object(box, "stop_container") as stop,
+            patch.object(box, "remove_resources") as remove,
+            self.assertRaisesRegex(box.BoxError, "at least stable 2.2.6"),
+        ):
+            box.purge(self.path, data, args, before_effects=lambda: None)
+        prerequisites.assert_called_once_with("history")
+        for operation in (podman, sync, stop, remove):
+            operation.assert_not_called()
+        self.assertTrue(self.path.is_file())
+        self.assertTrue(self.project.is_dir())
 
     def test_v2_local_database_path_handler_never_elects_a_service(self):
         for release in ("2.2.6", "2.2.7"):

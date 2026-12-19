@@ -307,7 +307,9 @@ class SealedDeploymentRecordTests(unittest.TestCase):
             self.assertEqual(
                 fcntl.fcntl(sdk_fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY
             )
-            self.assertEqual(fcntl.fcntl(sdk_fd, fcntl.F_GET_SEALS), authority.SEALS)
+            self.assertEqual(
+                fcntl.fcntl(sdk_fd, authority._F_GET_SEALS), authority.SEALS
+            )
             self.assertFalse(os.get_inheritable(sdk_fd))
             with self.assertRaises(OSError):
                 os.write(sdk_fd, b"x")
@@ -337,7 +339,7 @@ class SealedDeploymentRecordTests(unittest.TestCase):
             self.assertIs(type(approval), runner.ConversionApprovalInput)
             self.assertFalse(os.get_inheritable(approval.record_fd))
             self.assertEqual(
-                fcntl.fcntl(approval.record_fd, fcntl.F_GET_SEALS), authority.SEALS
+                fcntl.fcntl(approval.record_fd, authority._F_GET_SEALS), authority.SEALS
             )
             self.assertEqual(
                 fcntl.fcntl(approval.record_fd, fcntl.F_GETFL) & os.O_ACCMODE,
@@ -388,7 +390,9 @@ class SealedDeploymentRecordTests(unittest.TestCase):
             self.assertEqual(
                 fcntl.fcntl(sdk_fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY
             )
-            self.assertEqual(fcntl.fcntl(sdk_fd, fcntl.F_GET_SEALS), authority.SEALS)
+            self.assertEqual(
+                fcntl.fcntl(sdk_fd, authority._F_GET_SEALS), authority.SEALS
+            )
             self.assertEqual(os.pread(sdk_fd, len(sdk_bytes), 0), sdk_bytes)
 
     def test_validation_rejects_bad_topology_account_artifacts_and_unsealed_sdk(self):

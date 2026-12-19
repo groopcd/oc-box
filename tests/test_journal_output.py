@@ -106,7 +106,14 @@ class JournalEmitTests(unittest.TestCase):
                 )
                 self.assertTrue(journal_output.emit(record))
                 opened.assert_called_once_with(
-                    ["python3", "-I", "-S", "-B", "-c", journal_output._SEND_SCRIPT],
+                    [
+                        "/proc/self/exe",
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-c",
+                        journal_output._SEND_SCRIPT,
+                    ],
                     executable=sys.executable,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,

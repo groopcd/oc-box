@@ -395,7 +395,7 @@ def extra_guidance(keys):
         lines.extend(
             [
                 "uv: uv tool install --force 'oc-box[vault]'",
-                "pipx: pipx inject oc-box 'cryptography>=44'",
+                "pipx: pipx inject oc-box 'cryptography>=51.0.1'",
                 "GitHub: oc-box upgrade --vault; source checkout: install.py --with-vault",
             ]
         )

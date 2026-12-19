@@ -417,7 +417,9 @@ export const Fixture = async () => ({
         data = {
             "home": env["HOME"],
             "project": str(project),
-            "id": "a" * 32,
+            # Local test owners share loopback; distinct workspaces need
+            # distinct inputs to the native owner's stable-port calculation.
+            "id": os.urandom(16).hex(),
             "container": "oc-box-synthetic",
             "opencode_version": release,
         }

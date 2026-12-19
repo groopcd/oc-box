@@ -396,7 +396,23 @@ class StudioAttachExchangeTests(unittest.TestCase):
             self.assertEqual(client.gettimeout(), 1)
             self.assert_no_reply(server)
             client.setblocking(False)
-            self.refused(row.exchange(attach.ClientExchange, witness), timeout=0.1)
+            server.settimeout(2)
+            exchange = row.exchange(attach.ClientExchange, witness)
+            write = exchange._write
+
+            def write_then_expire(frame, deadline):
+                write(frame, deadline)
+                clock.return_value = deadline
+
+            # Expire the response budget only after the actual request goes
+            # onto the wire, independently of process scheduling.
+            with (
+                patch.object(
+                    attach, "monotonic", return_value=attach.monotonic()
+                ) as clock,
+                patch.object(exchange, "_write", side_effect=write_then_expire),
+            ):
+                self.refused(exchange)
             self.assertEqual(_read(server, len(_R) + 64)[: len(_R)], _R)
             self.assertEqual(client.gettimeout(), 0.0)
             self.assertNotEqual(client.fileno(), -1)

@@ -40,7 +40,7 @@ _PANEL_DONORS = {
     "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",
     "foreground_clicks.py": "24a5b8fcf5ec1ee991de6eb8d41123fcd0e280cd6448d9b584d3a0fe553230f8",
     "xorg_click_scope.py": "d65e49774af0f0eacb20a58fd754607af34bd63ff0c724198e4788a1e6570e5f",
-    "xorg_click_supervisor.py": "761d13372fdf02c44d979951d86e09b2a0f0ebaef09d6586268764801e3276cb",
+    "xorg_click_supervisor.py": "20c041b5a051a366a5fe11ac1f5bc22fc1934d779a95a961b513aa776e779fd0",
     "x11_input.py": "a028f6ebc00aa2c5b179203ae1be0bf1abc1e9cb16346fbb188eeb2353eac33e",
 }
 _DEFERRED_ROUTES = (

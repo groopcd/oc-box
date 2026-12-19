@@ -26,13 +26,13 @@ classifiers = [
   "Topic :: Software Development",
 ]
 dependencies = [
-  "cryptography>=44",
+  "cryptography>=51.0.1",
   "textual>=8.2.8,<9",
   "pyte>=0.8.2,<0.9",
 ]
 
 [project.optional-dependencies]
-vault = ["cryptography>=44"]
+vault = ["cryptography>=51.0.1"]
 tui = ["textual>=8.2.8,<9", "pyte>=0.8.2,<0.9"]
 
 [project.urls]

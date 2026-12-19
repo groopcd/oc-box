@@ -3256,7 +3256,7 @@ def resolve_standalone_opencode_version(*, timeout=15):
         raise BoxError(
             "Could not verify a stable OpenCode 2.x version from npm; specify --opencode-version X.Y.Z."
         )
-    return version
+    return opencode_compat.require_runtime_release(version)
 
 
 def resolve_workspace_version(data, args=None, *, isolated=False):
@@ -3269,17 +3269,21 @@ def resolve_workspace_version(data, args=None, *, isolated=False):
                 "Standalone workspace is missing its pinned opencode_version. "
                 "Set one explicitly with 'oc-box reset --opencode-version X.Y.Z'."
             )
-        return validate_standalone_version(pinned)
+        return opencode_compat.require_runtime_release(
+            validate_standalone_version(pinned)
+        )
     cached = getattr(args, "_opencode_release", None) if args is not None else None
     if cached is not None:
-        return cached
+        return opencode_compat.require_runtime_release(cached)
     return detect_opencode_release(isolated=isolated)
 
 
 def host_command(data, *arguments):
     if is_standalone(data):
         raise BoxError("Standalone workspaces never execute host OpenCode commands.")
-    release = data.get("opencode_version", "1.0.0")
+    release = opencode_compat.require_runtime_release(
+        data.get("opencode_version", "1.0.0")
+    )
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
         raise BoxError("Host OpenCode release does not match the guarded workspace.")
@@ -3294,9 +3298,10 @@ def host_command(data, *arguments):
 
 def detect_opencode_release(*, isolated=False):
     if isolated:
-        return runtime_safeguard.read_version(
+        release = runtime_safeguard.read_version(
             sys.modules[__name__], "opencode", path=os.environ.get("PATH", os.defpath)
         )
+        return opencode_compat.require_runtime_release(release)
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("OPENCODE_", "OC_BOX_")):
@@ -3312,7 +3317,7 @@ def detect_opencode_release(*, isolated=False):
         }
     )
     with tempfile.TemporaryDirectory(prefix="oc-box-version-") as probe_dir:
-        return opencode_compat.version(
+        return opencode_compat.require_runtime_release(
             run(
                 ["opencode", "--version"],
                 capture=True,
@@ -4502,6 +4507,7 @@ def _standalone_container_digest(data, *, materialize=None, container_id=None):
 
 def ensure_opencode_version(data, version, *, path=None, container_id=None):
     """Use exactly the pinned/host release; verify artifact SHA-256 when enabled."""
+    opencode_compat.require_runtime_release(version)
     guarded = runtime_safeguard.current()
     verified_standalone = (
         not guarded and is_standalone(data) and data.get("verify_runtime") is True
@@ -6699,6 +6705,8 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
     if version is None:
         with loading_stage("Checking OpenCode version", stage="version"):
             version = resolve_workspace_version(data, args)
+    else:
+        opencode_compat.require_runtime_release(version)
     if standalone and args.command == "sync":
         raise BoxError(
             "Standalone workspaces store conversations inside the container volume and do not sync to host OpenCode. "
@@ -7907,18 +7915,29 @@ def purge(path, data, args, *, before_effects=None):
             raise BoxError("Purge cancelled.")
     # Refusal here must not enter the ordinary stop in the finally below.
     before_effects()
+    sync_source = (
+        inspect_owned(data)
+        if not standalone
+        and not (args.delete_sessions or args.all)
+        and not skip_history
+        and project.is_dir()
+        else None
+    )
+    if sync_source:
+        try:
+            opencode_compat.require_runtime_release(
+                data.get("opencode_version", "1.0.0")
+            )
+        except ValueError as exc:
+            raise BoxError(
+                f"{exc} Run a normal launch or 'oc-box sync' with a patched host "
+                "release before purge; no resources were deleted."
+            ) from None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
-        if (
-            not standalone
-            and not (args.delete_sessions or args.all)
-            and not skip_history
-            and inspect_owned(data)
-            and Path(data["project"]).is_dir()
-        ):
-            info = inspect_owned(data)
-            if not info["State"]["Running"]:
+        if sync_source:
+            if not sync_source["State"]["Running"]:
                 podman("start", data["container"], capture=True)
             sync_sessions(path, data)
     finally:
@@ -9513,7 +9532,9 @@ def _validate_standalone_options(args):
             raise BoxError(
                 "--opencode-version applies only to 'oc-box create --standalone' or 'oc-box reset' on a standalone workspace."
             )
-        args.opencode_version = validate_standalone_version(opencode_version)
+        args.opencode_version = opencode_compat.require_runtime_release(
+            validate_standalone_version(opencode_version)
+        )
         if verify_runtime is True and opencode_compat.major(args.opencode_version) != 2:
             raise BoxError("--verify-runtime requires native OpenCode 2.x.")
     if args.command != "create":
@@ -10549,6 +10570,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             else:
                 with loading_stage("Checking OpenCode version", stage="version"):
                     version = detect_opencode_release(isolated=args.command == "web")
+        opencode_compat.require_runtime_release(version)
         if args.command == "web":
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
@@ -11152,14 +11174,11 @@ def _locked_workspace_command(
                 **studio_options,
             )
         )
-    if (
-        is_standalone(data)
-        and reset is not None
-        and reset.mode == "recreate"
-        and "opencode_version" in reset.settings
-    ):
-        args._opencode_release = validate_standalone_version(
-            reset.settings["opencode_version"]
+    if is_standalone(data) and reset is not None and reset.mode == "recreate":
+        args._opencode_release = opencode_compat.require_runtime_release(
+            validate_standalone_version(
+                reset.settings.get("opencode_version", data.get("opencode_version"))
+            )
         )
     if args.command == "web":
         args._opencode_release = resolve_workspace_version(data, args, isolated=True)
@@ -11319,7 +11338,9 @@ def _locked_workspace_command(
                 target_release = reset.settings.get(
                     "opencode_version", data.get("opencode_version")
                 )
-                args._opencode_release = validate_standalone_version(target_release)
+                args._opencode_release = opencode_compat.require_runtime_release(
+                    validate_standalone_version(target_release)
+                )
             else:
                 if (
                     getattr(args, "_opencode_release", None) is not None

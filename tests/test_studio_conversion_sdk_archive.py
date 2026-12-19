@@ -94,7 +94,7 @@ class WarmSDKArchiveTests(TestCase):
         try:
             os.fchmod(fd, 0o400)
             os.write(fd, data)
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, inputs.placement._SEALS)
+            fcntl.fcntl(fd, inputs.placement._F_ADD_SEALS, inputs.placement._SEALS)
             with open(f"/proc/self/fd/{fd}", "rb") as stream:
                 with self.assertRaises(sdk.ProvisionRefused):
                     inputs.warm_sdk(

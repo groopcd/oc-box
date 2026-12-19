@@ -288,6 +288,12 @@ interactive commands check terminal requirements. Command presence does not
 establish a compatible version or validate every backend/driver configuration.
 Normal OpenCode launch verifies its host/container versions separately.
 
+For OpenCode 2.x, workspace launches and attachments require version `2.2.6`
+or newer because of the upstream server security advisory `GHSA-6rrh-crf8-pfvx`.
+Update the host OpenCode for a host-linked workspace. For an older standalone
+pin, explicitly select a patched release with
+`oc-box reset --opencode-version X.Y.Z`. OpenCode 1.x uses its existing legacy path.
+
 `private-output` probes actual Linux anonymous-memory file creation using the
 same native-Python/libc path as credential capture and backup/restore. V2 owning
 launches require it even with `--no-vault`; ordinary V1 launches without vault

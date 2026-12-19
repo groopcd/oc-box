@@ -36,6 +36,13 @@ class OperationTests(unittest.TestCase):
         self.ident = self.data["id"]
         self.output = self.root / "backup.ocbox"
         self.controller = operations.OperationController(box)
+        executable = patch.object(
+            operations._OperationBackend,
+            "_admitted_host_executable",
+            return_value="opencode",
+        )
+        executable.start()
+        self.addCleanup(executable.stop)
         self.forbidden = {}
         for name in ("main", "podman", "run", "launch_credentials"):
             replacement = patch.object(

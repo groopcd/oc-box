@@ -1,4 +1,4 @@
-"""Provider-free named Studio recent catalog against isolated OpenCode 2.4.1."""
+"""Provider-free named Studio recent catalog against a verified OpenCode 2.x binary."""
 
 import argparse
 from functools import partial
@@ -13,13 +13,13 @@ from time import monotonic
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from named_browser_native_fixture import require_native_digest
 from smoke_session_sync_v2 import bounded, private_environment, require, seed
 from smoke_web_named_native import _CONTAINER, local_pair_exec
 from test_web_named_studio_catalog import admitted_app, request
 
 from oc_box import (
     oc_box as box,
-    opencode_compat,
     opencode_v2_io,
     web_local_origins,
     web_named_owner,
@@ -29,7 +29,8 @@ from oc_box import (
 )
 
 
-def exercise(binary, root):
+def exercise(binary, root, *, release="2.4.1", sha256=None):
+    require_native_digest(binary, release, sha256)
     repo = root / "repository"
     project, sibling = repo / "workspace with space", repo / "sibling"
     project.mkdir(parents=True)
@@ -51,17 +52,24 @@ def exercise(binary, root):
         env,
         repo,
     )
-    release = opencode_compat.version(bounded([binary, "--version"], env, project))
-    require(release == "2.4.1", "Catalog smoke requires exact native 2.4.1.")
+    require(
+        bounded([binary, "--version"], env, project).strip() == f"opencode v{release}",
+        "Pinned native version response mismatch.",
+    )
     previous = Path.cwd()
     os.chdir(project)
     exit_info = {}
     try:
         with (
             patch.dict(os.environ, env, clear=True),
-            opencode_v2_io.server(binary, exit_info=exit_info) as native,
+            opencode_v2_io.server(str(binary), exit_info=exit_info) as native,
         ):
-            exercise_catalog(native, env, project, sibling)
+            info = native("GET", "/api/info")
+            require(
+                info.get("version") == release and info.get("pid") == native.child_pid,
+                "Unexpected native fixture owner identity.",
+            )
+            exercise_catalog(native, env, project, sibling, release)
     finally:
         os.chdir(previous)
     require(
@@ -69,7 +77,7 @@ def exercise(binary, root):
     )
 
 
-def exercise_catalog(native, env, project, sibling):
+def exercise_catalog(native, env, project, sibling, release):
     def imported(ident, directory, index, **options):
         def inject(method, path, body):
             body["info"]["time"] = {"created": index, "updated": index + 10}
@@ -122,7 +130,7 @@ def exercise_catalog(native, env, project, sibling):
     )
 
     identity = web_named_owner.OwnerIdentity(
-        "a" * 32, "b" * 32, _CONTAINER, "2.4.1", native.endpoint["url"]
+        "a" * 32, "b" * 32, _CONTAINER, release, native.endpoint["url"]
     )
     origins = web_local_origins.LocalOrigins()
     control, peer = socket.socketpair()
@@ -133,7 +141,7 @@ def exercise_catalog(native, env, project, sibling):
             str(project),
             env["HOME"],
             native.endpoint["password"],
-            observe=lambda: identity,
+            observe=lambda: identity if native.alive() else None,
             connect_native=partial(web_named_owner.connect_workspace_native, box),
         )
         owner = web_named_owner.NamedOwnerBinding(box, origins=origins, lease=lease)
@@ -158,7 +166,7 @@ def exercise_catalog(native, env, project, sibling):
                         "/usr/bin/env",
                         "-i",
                         "PATH=/usr/bin:/bin",
-                        "python3",
+                        "/usr/bin/python3",
                         "-I",
                         "-S",
                         "-B",
@@ -223,11 +231,20 @@ def exercise_catalog(native, env, project, sibling):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--release", default="2.4.1", help="Exact native release")
+    parser.add_argument(
+        "--sha256", help="Expected binary SHA-256 for an unpinned release"
+    )
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ocb-catalog-") as directory:
-        exercise(str(options.opencode.resolve(strict=True)), Path(directory))
+        exercise(
+            options.opencode.resolve(strict=True),
+            Path(directory),
+            release=options.release,
+            sha256=options.sha256,
+        )
     print(
-        "PASS OpenCode 2.4.1: one scoped recent page, managed relay reaped, no inference."
+        f"PASS OpenCode {options.release}: one scoped recent page, managed relay reaped, no inference."
     )
 
 

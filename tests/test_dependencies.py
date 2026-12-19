@@ -93,6 +93,10 @@ class DependencyTests(unittest.TestCase):
                 "uv tool install --force 'oc-box[vault]'",
                 " ".join(data["features"][2]["guidance"]),
             )
+            self.assertIn(
+                "pipx: pipx inject oc-box 'cryptography>=51.0.1'",
+                data["features"][2]["guidance"],
+            )
             for output_format in ([], ["--json"], ["--table"]):
                 with self.subTest(output_format=output_format):
                     with contextlib.redirect_stdout(io.StringIO()):

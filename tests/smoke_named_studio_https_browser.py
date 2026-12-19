@@ -1,4 +1,4 @@
-"""Real reserved HTTPS with pinned 2.4.1; synthetic owner and authenticated grant."""
+"""Real reserved HTTPS with a verified OpenCode 2.x binary and a synthetic grant."""
 
 import argparse
 from contextlib import ExitStack
@@ -47,18 +47,27 @@ def launcher(native):
     class Refused(ValueError):
         pass
 
+    expected_argv = [
+        "python3",
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        Path(web_studio_conversation.__file__).read_text(encoding="utf-8"),
+        web_studio_conversation._MANAGED_ARG,
+        native.endpoint,
+        str(native.project),
+        _SESSION,
+    ]
+    if native.version != web_studio_conversation.NATIVE_VERSION:
+        expected_argv.append(native.version)
+
     def client_command(box, data, connection, argv):
         require(
             data["project"] == str(native.project)
+            and data["opencode_version"] == connection["version"] == native.version
             and connection["url"] == native.endpoint
-            and argv[:5] == ["python3", "-I", "-S", "-B", "-c"]
-            and argv[-4:]
-            == [
-                web_studio_conversation._MANAGED_ARG,
-                native.endpoint,
-                str(native.project),
-                _SESSION,
-            ],
+            and argv == expected_argv,
             "The synthetic exec was not the exact scoped transcript worker.",
         )
         return WorkerCommand(
@@ -88,7 +97,9 @@ def launcher(native):
     )
 
 
-def exercise(path, chrome, binary, evidence, *, prove_send=False):
+def exercise(
+    path, chrome, binary, evidence, *, release="2.4.1", sha256=None, prove_send=False
+):
     research = runpy.run_path(str(RESEARCH / "check_browser"))
     with chrome.open("rb") as stream:
         require(
@@ -114,7 +125,8 @@ def exercise(path, chrome, binary, evidence, *, prove_send=False):
             native_fixture(
                 path,
                 binary,
-                version="2.4.1",
+                version=release,
+                sha256=sha256,
                 configure=configure,
                 after_stop=after_stop,
             )
@@ -176,7 +188,7 @@ def exercise(path, chrome, binary, evidence, *, prove_send=False):
                     "/usr/bin/env",
                     "-i",
                     "PATH=/usr/bin:/bin",
-                    "python3",
+                    "/usr/bin/python3",
                     "-I",
                     "-S",
                     "-B",
@@ -411,6 +423,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chromium", type=Path, required=True)
     parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--release", default="2.4.1", help="Exact native release")
+    parser.add_argument(
+        "--sha256", help="Expected binary SHA-256 for an unpinned release"
+    )
     parser.add_argument(
         "--prove-send",
         action="store_true",
@@ -427,6 +443,8 @@ def main():
                 args.chromium.resolve(strict=True),
                 args.opencode.resolve(strict=True),
                 evidence,
+                release=args.release,
+                sha256=args.sha256,
                 prove_send=args.prove_send,
             )
         except BrowserError as error:
@@ -442,7 +460,7 @@ def main():
                 f"Named Studio Chromium flow did not complete (line {location}; {json.dumps(evidence, sort_keys=True)})."
             ) from None
     print(
-        "PASS Chromium and OpenCode 2.4.1: trusted named Studio landing, catalog, selection, and transcript."
+        f"PASS Chromium and OpenCode {args.release}: trusted named Studio landing, catalog, selection, and transcript."
     )
     if args.prove_send:
         print(

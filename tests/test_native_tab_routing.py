@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -334,6 +335,122 @@ class NativeTabRoutingTests(unittest.TestCase):
             self.assertEqual(owner.default_session(), "ses_c")
         inspect.assert_not_called()
         catalog.assert_not_called()
+
+    def test_unaudited_owner_control_only_verifies_its_original_binding(self):
+        present = native_tabs.Snapshot("valid", ("ses_a", "ses_c"))
+        active = self.inventory[2]
+        cases = {
+            "still open": (present, active, "ses_c", "ses_c"),
+            "different open tab": (
+                native_tabs.Snapshot("valid", ("ses_a",)),
+                None,
+                "ses_c",
+                None,
+            ),
+            "all closed": (native_tabs.Snapshot("valid"), None, "ses_c", None),
+            "missing scope": (
+                native_tabs.Snapshot("missing", reason="absent"),
+                active,
+                "ses_c",
+                "ses_c",
+            ),
+            "invalid scope": (
+                native_tabs.Snapshot("invalid", reason="invalid-state"),
+                None,
+                "ses_c",
+                None,
+            ),
+            "unbound owner": (present, None, None, None),
+            "deleted session": (present, 404, "ses_c", None),
+            "wrong native ID": (present, self.inventory[0], "ses_c", None),
+            "other directory": (
+                present,
+                {**active, "location": {"directory": "/other"}},
+                "ses_c",
+                None,
+            ),
+            "child session": (present, {**active, "parentID": "ses_a"}, "ses_c", None),
+            "archived session": (
+                present,
+                {**active, "time": {"updated": 1, "archived": 0}},
+                "ses_c",
+                None,
+            ),
+        }
+        data = {**self.data, "opencode_version": "2.6.5"}
+        for action in ("info", "attach"):
+            for name, (snapshot, native_reply, published, expected) in cases.items():
+                with self.subTest(action=action, case=name):
+                    owner = service.Owner(box, self.path, data)
+                    owner.connection = self.connection
+                    owner.child = Mock(**{"poll.return_value": None})
+                    owner.publish(published)
+                    routes = []
+
+                    def inspect(_box, _data, *, connection):
+                        self.assertIs(connection, self.connection)
+                        self.assertEqual(owner.clients, 1)
+                        return snapshot
+
+                    def catalog(_box, _data, connection, members):
+                        self.assertIs(connection, self.connection)
+                        self.assertEqual(owner.clients, 1)
+                        self.assertEqual(members, (published,))
+
+                        def get_session(method, route):
+                            self.assertEqual(method, "GET")
+                            routes.append(route)
+                            if native_reply == 404:
+                                raise HTTPError(
+                                    route, 404, "Missing", None, io.BytesIO()
+                                )
+                            return {"data": native_reply}
+
+                        return native.verified_web_sessions(
+                            get_session, list(members), directory=data["project"]
+                        )
+
+                    with (
+                        patch.object(
+                            native_tabs, "inspect", side_effect=inspect
+                        ) as probe,
+                        patch.object(
+                            service, "tab_inventory", side_effect=catalog
+                        ) as lookup,
+                    ):
+                        client, server = socket.socketpair()
+                        worker = threading.Thread(target=owner.handle, args=(server,))
+                        worker.start()
+                        try:
+                            with client:
+                                client.settimeout(4)
+                                client.sendall(
+                                    (
+                                        json.dumps(
+                                            {"action": action, "workspace": data["id"]}
+                                        )
+                                        + "\n"
+                                    ).encode()
+                                )
+                                self.assertEqual(
+                                    service.read_control(client)["session"], expected
+                                )
+                                if action == "attach":
+                                    self.assertEqual(owner.clients, 1)
+                                else:
+                                    worker.join(timeout=4)
+                                    self.assertEqual(owner.clients, 0)
+                        finally:
+                            worker.join(timeout=4)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(owner.clients, 0)
+                        self.assertEqual(owner.session, published)
+                    self.assertEqual(probe.call_count, int(published is not None))
+                    self.assertEqual(lookup.call_count, int(native_reply is not None))
+                    self.assertEqual(
+                        routes,
+                        ["/api/session/ses_c"] if native_reply is not None else [],
+                    )
 
 
 if __name__ == "__main__":

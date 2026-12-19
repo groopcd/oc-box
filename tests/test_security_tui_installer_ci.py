@@ -194,9 +194,19 @@ class H07OptionalInstallerIsolationTests(unittest.TestCase):
         ) as work:
             release = Path(work) / "release"
             release.mkdir(mode=0o700)
-            for label, fn, target_subdir in (
-                ("crypto", installation.optional_crypto_runtime, "vault-deps"),
-                ("tui", installation.optional_tui_runtime, "tui-deps"),
+            for label, fn, target_subdir, requirements in (
+                (
+                    "crypto",
+                    installation.optional_crypto_runtime,
+                    "vault-deps",
+                    ("cryptography>=51.0.1",),
+                ),
+                (
+                    "tui",
+                    installation.optional_tui_runtime,
+                    "tui-deps",
+                    ("textual>=8.2.8,<9", "pyte>=0.8.2,<0.9"),
+                ),
             ):
                 with self.subTest(installer=label):
                     captured = {}
@@ -214,7 +224,7 @@ class H07OptionalInstallerIsolationTests(unittest.TestCase):
                         ),
                     ):
                         fn(release)
-                    env_builder.assert_called_once_with(with_pip=True)
+                    env_builder.assert_called_once_with(with_pip=True, symlinks=True)
                     cmd = captured["command"]
                     kwargs = captured["kwargs"]
                     self.assertEqual(
@@ -223,7 +233,10 @@ class H07OptionalInstallerIsolationTests(unittest.TestCase):
                     self.assertTrue(cmd[0].endswith("/venv/bin/python"))
                     self.assertIn("--only-binary=:all:", cmd)
                     self.assertIn("--no-cache-dir", cmd)
-                    self.assertIn(str(release / target_subdir), cmd)
+                    self.assertEqual(
+                        cmd[cmd.index("--target") + 1 :],
+                        [str(release / target_subdir), *requirements],
+                    )
                     temp_dir = kwargs["cwd"]
                     self.assertTrue(captured["cwd_exists"])
                     self.assertNotEqual(Path(temp_dir).resolve(), Path.cwd().resolve())
@@ -278,7 +291,8 @@ class H08HostOpencodeFencingTests(unittest.TestCase):
         mock_box.run.side_effect = fake_run
         dash = backend.DashboardBackend(mock_box)
 
-        self.assertEqual(dash.host_request("GET", "/api/info"), {"ok": True})
+        with patch.object(dash, "_admitted_host_executable", return_value="opencode"):
+            self.assertEqual(dash.host_request("GET", "/api/info"), {"ok": True})
         caller_env = dict(base_env)
         self.assertEqual(
             dash._read_host_store_path(caller_env),
@@ -342,11 +356,14 @@ class H08HostOpencodeFencingTests(unittest.TestCase):
             mock_box.run.side_effect = fake_run
 
             op_backend = operations._OperationBackend(mock_box)
-            self.assertIsNone(
-                op_backend.host_request(
-                    "POST", "/api/experimental/session/import", payload
+            with patch.object(
+                op_backend, "_admitted_host_executable", return_value="opencode"
+            ):
+                self.assertIsNone(
+                    op_backend.host_request(
+                        "POST", "/api/experimental/session/import", payload
+                    )
                 )
-            )
             self.assertEqual(len(observations), 4)
             for cmd, env, cwd, mode, is_empty in observations:
                 for key, val in self.EXPECTED_FENCE.items():
@@ -868,7 +885,7 @@ class M10cReleaseBuildLockfileTests(unittest.TestCase):
             drifted_manifest.write_text(
                 '[build-system]\nrequires=["setuptools>=77.0.3", "wheel"]\n'
                 "[project.optional-dependencies]\n"
-                'vault=["cryptography>=44"]\n'
+                'vault=["cryptography>=51.0.1"]\n'
                 'tui=["textual>=9,<10", "pyte>=0.8.2,<0.9"]\n'
             )
             res = subprocess.run(

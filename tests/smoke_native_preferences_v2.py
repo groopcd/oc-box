@@ -1,4 +1,4 @@
-"""Provider-free native 2.3.0 UI preference persistence, not host acceptance.
+"""Provider-free native 2.x UI preference persistence, not host acceptance.
 
 TMPDIR=/tmp/opencode python3 -B tests/smoke_native_preferences_v2.py
 --opencode /path/to/opencode-v2
@@ -7,7 +7,8 @@ Only fresh private synthetic HOME/XDG directories and stdio-owned servers are
 used. Real Ctrl+P / Open settings / arrow-key actions own every preference
 change after the initial prompt/notifications-off host seed. No launcher
 autoaccept flags, inline CLI overrides, providers, Podman or PTY recordings.
-The only refresh implementation under test is production sync_config().
+Config refresh uses production sync_config() and prepares its managed SDK from
+the public npm registry without running package scripts.
 """
 
 import argparse
@@ -30,7 +31,7 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from smoke_session_sync_v2 import bounded, private_environment, require
+from smoke_session_sync_v2 import FixtureFailure, bounded, private_environment, require
 
 from oc_box import opencode_compat, opencode_v2_io as bridge, sync_config
 
@@ -227,6 +228,55 @@ def host_archive(config):
     return output.getvalue()
 
 
+def refresh_config(home, host, release, env):
+    if sync_config.sync_config(home, host_archive(host), release):
+        return
+
+    # Config copy generates a manifest; normal startup installs the managed SDK
+    # before the native client can use the refreshed config directory.
+    config = home / ".config/opencode"
+    npm_env = {
+        **env,
+        "npm_config_userconfig": os.devnull,
+        "npm_config_globalconfig": str(home / ".npmrc-global"),
+    }
+    npm_options = [
+        "--registry=https://registry.npmjs.org",
+        "--no-audit",
+        "--no-fund",
+        "--install-strategy=shallow",
+        "--ignore-scripts",
+    ]
+
+    def npm(action, *args):
+        try:
+            subprocess.run(
+                ["npm", action, *npm_options, *args],
+                cwd=config,
+                env=npm_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise FixtureFailure(
+                f"Native preferences SDK npm {action} failed."
+            ) from None
+
+    npm("install", "--package-lock-only")
+    require(
+        sync_config.sdk_lock_safe(config / "package-lock.json", release),
+        "Native preferences SDK lock failed verification.",
+    )
+    npm("ci")
+    require(
+        sync_config.mark_sdk_installed(home, release),
+        "Native preferences installed SDK failed verification.",
+    )
+
+
 def selected(preferences):
     value = json.loads(preferences.read_bytes())
     return (
@@ -255,7 +305,9 @@ def exercise(binary, root):
         }
     )
     release = opencode_compat.version(bounded([binary, "--version"], env, project))
-    require(release == "2.3.0", "This native preferences fixture requires 2.3.0.")
+    require(
+        opencode_compat.major(release) == 2, "Native preferences require OpenCode 2.x."
+    )
     digest = hashlib.sha256()
     with open(binary, "rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -275,7 +327,7 @@ def exercise(binary, root):
     (host / "cli.json").write_text(json.dumps(defaults, indent=2) + "\n")
     (host / "opencode.json").write_text('{"update":"disable"}\n')
     original_host = (host / "cli.json").read_bytes()
-    sync_config.sync_config(home, host_archive(host), release)
+    refresh_config(home, host, release, env)
     preferences = home / ".config/opencode/cli.json"
     require(selected(preferences) == ("prompt", False), "Initial seed mismatch.")
 
@@ -332,7 +384,7 @@ def exercise(binary, root):
             )
             changed_host = (host / "cli.json").read_bytes()
             require(changed_host != original_host, "Host defaults did not change.")
-            sync_config.sync_config(home, host_archive(host), release)
+            refresh_config(home, host, release, env)
             require(
                 preferences.read_bytes() == native_preferences,
                 "Production refresh replaced native CLI settings.",
