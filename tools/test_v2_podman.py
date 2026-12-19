@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 import threading
 from unittest.mock import patch
 from urllib.parse import quote
@@ -48,6 +49,13 @@ UNSELECTED = "ACCEPTANCE_UNSELECTED_TOKEN"
 LEGACY_ID = "ses_v1_acceptance_fixture"
 SUPERSEDED_ID = "ses_v1_acceptance_superseded"
 NATIVE_VERSIONS = {"1": "1.19.5", "2": "2.2.6"}
+# Production supplies a new token to each private direct archive child. Keep it
+# out of ordinary fixture commands and preserve the real loopback handshake.
+ARCHIVE_CONTROL_ENV = """if sys.argv[1:] == ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0', '--log-level', 'none']:
+    password = os.environ.get('OPENCODE_PASSWORD', '')
+    if len(password) == 43 and all(ch in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_' for ch in password):
+        env['OPENCODE_PASSWORD'] = password
+"""
 MCP = """import json,os,sys
 for line in sys.stdin:
     message=json.loads(line); method=message.get('method'); result={}
@@ -251,8 +259,9 @@ env['OPENCODE_DISABLE_PROJECT_CONFIG']='1'
 env['OPENCODE_PURE']='1'
 env['OPENCODE_DISABLE_AUTOUPDATE']='1'
 env['OPENCODE_CONFIG_CONTENT']=json.dumps({'snapshot':False,'formatter':False,'lsp':False,'autoupdate':False} if major=='1' else {'snapshots':False,'formatter':False,'update':'disable','policies':[{'action':'plugin.use','resource':'*','effect':'deny'}]})
-os.execve(paths[major],[paths[major],*sys.argv[1:]],env)
 """
+    code += "if major == '2':\n" + indent(ARCHIVE_CONTROL_ENV, "    ")
+    code += "os.execve(paths[major],[paths[major],*sys.argv[1:]],env)\n"
     binary.write_text("#!" + sys.executable + "\n" + code)
     binary.chmod(0o700)
     (root / "executables.json").write_text(json.dumps({"1": str(v1), "2": str(v2)}))
@@ -999,7 +1008,7 @@ def retry_downgrade(root):
             patch.object(
                 box,
                 "detect_opencode_release",
-                side_effect=lambda: compat.version(
+                side_effect=lambda *, isolated=False: compat.version(
                     box.run(
                         [str(wrapper), "--version"],
                         stdin=subprocess.DEVNULL,
@@ -1314,7 +1323,7 @@ def run(root, v1, v2, distro, *, resume=False):
             patch.object(
                 box,
                 "detect_opencode_release",
-                side_effect=lambda: compat.version(
+                side_effect=lambda *, isolated=False: compat.version(
                     box.run(
                         [str(wrapper), "--version"],
                         capture=True,
