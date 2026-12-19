@@ -40,7 +40,7 @@ if AVAILABLE:
         def __init__(self):
             first = super().collect()["workspaces"][0]
             first.update(started_at=STARTED_AT, configured_limits=dict(SAVED_LIMITS))
-            first["metrics"]["cpu_percent"] = 200
+            first["metrics"].update(cpu_percent=200, pids=1024)
             second = copy.deepcopy(first)
             second.update(
                 workspace_id=SECOND,
@@ -117,9 +117,10 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             next(row for row in rows if "% of limit" in row.plain),
         )
 
-    def pids_row(self, app):
-        rows = app.query_one(WorkspaceInspector).render().split("\n")
-        return next(row.plain for row in rows if row.plain.startswith("│ PIDs "))
+    def pids_rows(self, app):
+        rows = app.query_one(WorkspaceInspector).render().plain.splitlines()
+        position = next(i for i, row in enumerate(rows) if row.startswith("│ PIDs "))
+        return rows[position : position + 2]
 
     def test_pids_steps_match_studio_at_both_bounds_and_can_be_reverted(self):
         for baseline, direction, expected in (
@@ -155,8 +156,10 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             self.assertTrue(all(style[0] == "round" for style in idle_outline))
 
             _, baseline_cpu, _, baseline_ram = self.resource_rows(app)
+            _, baseline_pids = self.pids_rows(app)
             self.assertIn("50% of quota", baseline_cpu.plain)
             self.assertIn("25% of limit", baseline_ram.plain)
+            self.assertIn("50% of limit", baseline_pids)
             await self.click(app, pilot, "limit-cpu-less")
             self.assertIn("[3.5]", self.resource_rows(app)[0].plain)
             await self.click(app, pilot, "limit-cpu-more")
@@ -168,10 +171,12 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             self.assertTrue(apply.disabled)
             self.assertNotIn("[", self.resource_rows(app)[2].plain)
             await self.click(app, pilot, "limit-pids-more")
-            self.assertIn("PIDs 32 / 2048 [2560]", self.pids_row(app))
+            pids, pids_bar = self.pids_rows(app)
+            self.assertIn("PIDs 1024 / 2048 [2560]", pids)
+            self.assertEqual(pids_bar, baseline_pids)
             await self.click(app, pilot, "limit-pids-less")
             self.assertTrue(apply.disabled)
-            self.assertNotIn("[", self.pids_row(app))
+            self.assertNotIn("[", self.pids_rows(app)[0])
             await self.click(app, pilot, "limit-pids-less")
             await self.click(app, pilot, "limit-cpu-more")
             await self.click(app, pilot, "limit-memory-less")
@@ -184,7 +189,7 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             cpu, cpu_bar, ram, ram_bar = self.resource_rows(app)
             self.assertIn("4 CPUs quota [4.5]", cpu.plain)
             self.assertIn("2.0 GiB / 8.0 GiB [7]", ram.plain)
-            self.assertIn("PIDs 32 / 2048 [1536]", self.pids_row(app))
+            self.assertIn("PIDs 1024 / 2048 [1536]", self.pids_rows(app)[0])
             self.assertEqual(apply.styles.border, idle_outline)
             for staged, baseline in ((cpu_bar, baseline_cpu), (ram_bar, baseline_ram)):
                 self.assertEqual(staged.plain, baseline.plain)
@@ -213,6 +218,7 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             self.assertNotIn("[", cpu.plain + ram.plain)
             self.assertEqual(cpu_bar.plain, baseline_cpu.plain)
             self.assertEqual(ram_bar.plain, baseline_ram.plain)
+            self.assertEqual(self.pids_rows(app)[1], baseline_pids)
             # A concurrent status observation can see the write before the
             # detached operation's verification has finished.
             early = backend.collect()
@@ -220,7 +226,9 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             early["workspaces"][0]["effective_limits"]["pids"] = 1536
             app._apply_report(early, False, app._limit_revision)
             self.assertEqual(self.resource_rows(app)[1].plain, baseline_cpu.plain)
-            self.assertIn("PIDs 32 / 2048", self.pids_row(app))
+            pids, pids_bar = self.pids_rows(app)
+            self.assertIn("PIDs 1024 / 2048", pids)
+            self.assertEqual(pids_bar, baseline_pids)
             self.assertEqual(app.query_one("#content").active, "status")
             await pilot.click(apply)
             backend.release_apply.set()
@@ -234,7 +242,9 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
             self.assertIn("2.0 GiB / 7.0 GiB", ram.plain)
             self.assertIn("44% of quota", cpu_bar.plain)
             self.assertIn("29% of limit", ram_bar.plain)
-            self.assertIn("PIDs 32 / 1536", self.pids_row(app))
+            pids, pids_bar = self.pids_rows(app)
+            self.assertIn("PIDs 1024 / 1536", pids)
+            self.assertIn("67% of limit", pids_bar)
             reports = {item["workspace_id"]: item for item in app.report["workspaces"]}
             self.assertEqual(reports[FIRST]["configured_limits"], SAVED_LIMITS)
             self.assertEqual(backend.items[FIRST]["configured_limits"], SAVED_LIMITS)
@@ -259,7 +269,7 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
                 self.assertTrue(apply.disabled)
                 self.assertNotIn("[", self.resource_rows(app)[0].plain)
                 self.assertNotIn("[", self.resource_rows(app)[2].plain)
-                self.assertNotIn("[", self.pids_row(app))
+                self.assertNotIn("[", self.pids_rows(app)[0])
 
             await self.click(app, pilot, "limit-cpu-more")
             app.refresh_report()
@@ -291,7 +301,9 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
                 self.assertTrue(await pilot.click(button))
             self.assertIn("4 CPUs quota [5.5]", self.resource_rows(app)[0].plain)
             await self.click(app, pilot, "limit-pids-more")
-            self.assertIn("PIDs 32 / 2048 [2560]", self.pids_row(app))
+            pids, pids_bar = self.pids_rows(app)
+            self.assertIn("PIDs 1024 / 2048 [2560]", pids)
+            self.assertIn("50% of limit", pids_bar)
             apply = self.button(app)
             apply.scroll_visible(animate=False)
             await pilot.pause()
@@ -350,7 +362,10 @@ class LiveLimitStatusTests(FastAsyncioTestCase):
                     backend.items[FIRST]["effective_limits"]["pids"] = limit
                     app.refresh_report()
                     await self.settle(app, pilot)
-                    self.assertIn(f"PIDs 32 / {caption}", self.pids_row(app))
+                    pids, pids_bar = self.pids_rows(app)
+                    self.assertIn(f"PIDs 1024 / {caption}", pids)
+                    self.assertIn("limit n/a", pids_bar)
+                    self.assertNotIn("█", pids_bar)
                     for direction in ("less", "more"):
                         self.assertTrue(
                             self.button(app, f"limit-pids-{direction}").disabled

@@ -175,7 +175,8 @@ class LogRaw(_CurrentLogSelection, SelectableRichLog):
 class _StatusDashboard(VerticalScroll):
     def on_resize(self, _event):
         if self.app.is_running:
-            self.app._sync_status_layout()
+            # The host cards can change height when their new width is rendered.
+            self.call_after_refresh(self.app._sync_status_layout)
 
 
 LIVE_LIMIT_STEPS = (
@@ -697,7 +698,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     .card { border: round $primary 25%; background: $surface; padding: 0 1; }
     .card-title { height: 1; color: $primary; text-style: bold; }
     .card-caption { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
-    #workspace-card { width: 1fr; height: 16; margin-right: 1; }
+    #workspace-card { width: 1fr; height: 17; margin-right: 1; }
     #workspace-card-header { height: 1; }
     #workspace-card-header .card-title { width: 1fr; text-wrap: nowrap;
       text-overflow: ellipsis; }
@@ -1489,11 +1490,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         source_text = self._text_snapshots.get(
             "#workspace-source-context", "Native sessions: not connected."
         )
+        # WorkspaceInspector has eleven content rows (or one empty-state row)
+        # plus its top and bottom borders.
+        diag_h = 13 if item else 3
 
         if not compact:
             inspector_w = min(58, max(36, round(base_w * 0.42)))
             inspector_w = min(inspector_w, max(36, base_w - 65))
-            diag_h = 12 if item else 3
             source_h = self._wrapped_lines(source_text, max(1, inspector_w - 2))
             overview_h = diag_h + source_h + 3
             half_w = max(1, (base_w - 1) // 2)
@@ -1549,7 +1552,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         else:
             side_by_side = not p_open and not d_open and base_w >= 82
             p_h = d_h = None
-            diag_h = 12 if item else 3
             source_h = self._wrapped_lines(source_text, max(1, base_w - 2))
             inspector_h = 1 if inspector.collapsed else (1 + diag_h + source_h + 3)
             if not p_open and not d_open:
@@ -1603,6 +1605,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
         layout_key = (
             compact,
+            system_h,
             inspector_width_style,
             ws_h,
             side_by_side,
@@ -1614,6 +1617,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
         if layout_key != self._status_layout_key:
             self._status_layout_key = layout_key
+            # Use the measured rows for layout too: an automatic height can
+            # retain wrapping from before a resize or scrollbar change.
+            system.styles.height = system_h
             inspector.styles.width = inspector_width_style
             workspace_card.styles.height = ws_h
             details_row.set_class(side_by_side, "-side-by-side")

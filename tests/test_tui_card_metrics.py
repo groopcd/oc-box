@@ -178,6 +178,35 @@ class CardWidgetTests(FastAsyncioTestCase):
             self.assertIn("2.0 GiB / n/a", inspector.render().plain)
             self.assertNotIn("50% of quota", inspector.render().plain)
 
+    async def test_pids_bar_uses_observed_limit_and_saturates_at_full_width(self):
+        app = CardApp()
+        async with app.run_test(size=(104, 48)):
+            inspector = app.query_one(status.WorkspaceInspector)
+            item = workspace_snapshot()
+            item["configured_limits"] = {"pids": 8192}
+            for used, limit, label, filled, dotted in (
+                (1536, 2048, "75% of limit", 24, 0),
+                (2560, 2048, "125% of limit", 32, 0),
+                (0, 2048, "0% of limit", 0, 0),
+                (1536, None, "limit n/a", 0, 32),
+                (1536, 0, "limit n/a", 0, 32),
+                (None, 2048, "limit n/a", 0, 32),
+                (1.5, 2048, "limit n/a", 0, 32),
+            ):
+                with self.subTest(used=used, limit=limit):
+                    item["metrics"]["pids"] = used
+                    item["effective_limits"]["pids"] = limit
+                    inspector.update_snapshot(item)
+                    rows = inspector.render().plain.splitlines()
+                    position = next(
+                        i for i, row in enumerate(rows) if row.startswith("│ PIDs ")
+                    )
+                    bar = rows[position + 1]
+                    self.assertIn(label, bar)
+                    self.assertEqual(bar.count("█"), filled)
+                    self.assertEqual(bar.count("·"), dotted)
+                    self.assertEqual(bar.count("░"), 32 - filled - dotted)
+
     async def test_host_counts_unknowns_and_histories_do_not_invent_storage_history(
         self,
     ):
