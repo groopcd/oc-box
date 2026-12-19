@@ -5,6 +5,10 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      baseline:
+        description: Compare failed host fixtures with the currently published stable source
+        type: boolean
+        default: false
       publish:
         description: Publish an existing GitHub release to PyPI (required for Studio; false runs preflight)
         type: boolean
@@ -42,9 +46,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [history, snapshot, stop-cancel, vault, lifecycle]
+        check: ${{ fromJSON(inputs.baseline && '["history", "vault", "lifecycle"]' || '["history", "snapshot", "stop-cancel", "vault", "lifecycle"]') }}
     env:
-      CANDIDATE_COMMIT: 789df36098f75e81de718022f377dd444fc26927
+      CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || '789df36098f75e81de718022f377dd444fc26927' }}
       HOST_CHECK: ${{ matrix.check }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
