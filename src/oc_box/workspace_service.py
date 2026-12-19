@@ -33,9 +33,10 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 if __package__:
-    from . import lifecycle_output, opencode_compat, startup_output
+    from . import lifecycle_output, native_tabs, opencode_compat, startup_output
 else:
     import lifecycle_output
+    import native_tabs
     import opencode_compat
     import startup_output
 
@@ -2766,18 +2767,22 @@ class Owner:
             if guarded:
                 guarded.launching = False
 
-    def default_session(self):
-        """Recheck persisted open membership without inventing an active tab."""
+    def default_session(self, *, admission=False):
+        """Select an audited default, or verify only the existing binding for a lease."""
         if __package__:
-            from . import history_recovery, native_tabs
+            from . import history_recovery
         else:
             import history_recovery
-            import native_tabs
 
         with self.condition:
             previous = self.session
-        if self.data.get("opencode_version") not in native_tabs.AUTO_RESUME_RELEASES:
-            return previous
+        release = self.data.get("opencode_version")
+        may_reselect = release in native_tabs.AUTO_RESUME_RELEASES
+        if not may_reselect:
+            if not admission or not native_tabs.supports_web_tabs(release):
+                return previous
+            if not self.box.valid_session_id(previous):
+                return None
         try:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
@@ -2794,7 +2799,13 @@ class Owner:
                 if snapshot.status == "invalid":
                     return None
                 members = snapshot.tabs
-                if previous in members:
+                if not may_reselect:
+                    # A missing scope permits only a verified legacy binding.
+                    # A saved scope is authoritative even when it is empty.
+                    if snapshot.status != "missing" and previous not in members:
+                        return None
+                    members = (previous,)
+                elif previous in members:
                     members = (previous, *(tab for tab in members if tab != previous))
                 elif snapshot.status == "missing" and self.box.valid_session_id(
                     previous
@@ -2805,12 +2816,13 @@ class Owner:
                 inventory = tab_inventory(
                     self.box, self.data, self.connection, members, **engine_options
                 )
-                return native_tabs.revalidate(
+                selected = native_tabs.revalidate(
                     snapshot,
                     inventory,
                     previous,
                     directory=self.box.container_project(self.data),
                 )
+                return selected if may_reselect or selected == previous else None
         except (
             self.box.BoxError,
             native_tabs.TabError,
@@ -2869,14 +2881,21 @@ class Owner:
                     # metadata I/O. Only attach retains it after the reply.
                     self.clients += 1
                     held = True
-                selected = self.default_session()
+                selected = self.default_session(admission=True)
                 with self.condition:
                     if self.closing or self.child.poll() is not None:
                         stream.sendall(
                             b'{"error":"Workspace service is closing; retry after startup."}\n'
                         )
                         return
-                    self.session = selected
+                    if (
+                        self.data.get("opencode_version")
+                        in native_tabs.AUTO_RESUME_RELEASES
+                    ):
+                        self.session = selected
+                    elif selected != self.session:
+                        # A refusal does not replace the owner's original binding.
+                        selected = None
                     connection = dict(self.connection)
                 stream.sendall(
                     (
