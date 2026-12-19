@@ -5,6 +5,10 @@ import json
 import re
 
 
+# First patched V2 server release for GHSA-6rrh-crf8-pfvx.
+_V2_SECURITY_FLOOR = (2, 2, 6)
+
+
 def version(text):
     match = re.fullmatch(
         r"(?:opencode\s+)?v?([12]\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)", text.strip()
@@ -14,6 +18,25 @@ def version(text):
             "Unsupported OpenCode version; supported release series are 1.x and 2.x."
         )
     return match[1]
+
+
+def require_runtime_release(release):
+    """Admit an executable release without restricting metadata inspection."""
+    if not isinstance(release, str):
+        raise ValueError("The OpenCode runtime release could not be verified.")
+    release = version(release)
+    if release.startswith("2."):
+        build_base = release.partition("+")[0]
+        base, prerelease, _ = build_base.partition("-")
+        key = tuple(int(component) for component in base.split("."))
+        if key < _V2_SECURITY_FLOOR or (key == _V2_SECURITY_FLOOR and prerelease):
+            raise ValueError(
+                "OpenCode 2.x must be at least stable 2.2.6 due to a published "
+                "server security advisory. Update host OpenCode, or for a "
+                "standalone workspace specify a newer release with "
+                "'oc-box reset --opencode-version X.Y.Z'."
+            )
+    return release
 
 
 def major(release):

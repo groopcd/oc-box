@@ -363,6 +363,13 @@ requirements.  Command presence does not establish a compatible version
 or validate every backend/driver configuration.  Normal OpenCode launch
 verifies its host/container versions separately.
 
+For OpenCode 2.x, workspace launches and attachments require version
+‘2.2.6’ or newer because of the upstream server security advisory
+[GHSA-6rrh-crf8-pfvx](https://github.com/anomalyco/opencode/security/advisories/GHSA-6rrh-crf8-pfvx).
+Update the host OpenCode for a host-linked workspace.  For an older
+standalone pin, explicitly select a patched release with ‘oc-box reset
+--opencode-version X.Y.Z’.  OpenCode 1.x uses its existing legacy path.
+
 ‘private-output’ probes actual Linux anonymous-memory file creation
 using the same native-Python/libc path as credential capture and
 backup/restore.  V2 owning launches require it even with ‘--no-vault’;
@@ -6821,20 +6828,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options201407
-Node: Lifecycle and persistence299963
-Node: Distribution images302382
-Node: Sessions and recovery308038
-Node: Devices and host permissions314724
-Node: Resource reports317081
-Node: Configuration and environment319421
-Node: Files330802
-Node: Exit status341712
-Node: Examples343120
-Node: Troubleshooting345288
-Node: Installation and manuals357955
-Node: Authors and license368539
-Node: See also369146
+Node: Options201864
+Node: Lifecycle and persistence300420
+Node: Distribution images302839
+Node: Sessions and recovery308495
+Node: Devices and host permissions315181
+Node: Resource reports317538
+Node: Configuration and environment319878
+Node: Files331259
+Node: Exit status342169
+Node: Examples343577
+Node: Troubleshooting345745
+Node: Installation and manuals358412
+Node: Authors and license368996
+Node: See also369603
 
 End Tag Table
 

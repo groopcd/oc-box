@@ -33,9 +33,10 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 if __package__:
-    from . import lifecycle_output, startup_output
+    from . import lifecycle_output, opencode_compat, startup_output
 else:
     import lifecycle_output
+    import opencode_compat
     import startup_output
 
 CONNECTION = contextvars.ContextVar("oc_box_v2_connection")
@@ -2443,6 +2444,7 @@ class Owner:
 
     def __enter__(self):
         box = self.box
+        opencode_compat.require_runtime_release(self.data.get("opencode_version"))
         if self._retained_studio is not None:
             self._retained_studio._require_held()
             if self._retained_studio._resident_requested:
@@ -3163,6 +3165,7 @@ def studio_launch_context(*, path, owning=False, owner=None, control_socket=None
 
 @contextlib.contextmanager
 def attach(box, path, data):
+    opencode_compat.require_runtime_release(data.get("opencode_version"))
     with _attach_control(box, path, data) as attached:
         token = _ATTACH_STREAM.set(attached.stream)
         try:

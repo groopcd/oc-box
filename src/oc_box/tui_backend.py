@@ -25,8 +25,16 @@ import time
 import weakref
 
 if __package__:
-    from . import session_terminal, status_report, workspace_service
+    from . import (
+        opencode_compat,
+        runtime_safeguard,
+        session_terminal,
+        status_report,
+        workspace_service,
+    )
 else:
+    import opencode_compat
+    import runtime_safeguard
     import session_terminal
     import status_report
     import workspace_service
@@ -1194,6 +1202,13 @@ class DashboardBackend:
         executable = shutil.which("opencode", path=env.get("PATH") or os.defpath)
         if not executable:
             return None
+        try:
+            release = runtime_safeguard.read_version(
+                self.box, executable, path=env.get("PATH") or os.defpath
+            )
+            opencode_compat.require_runtime_release(release)
+        except (self.box.BoxError, ValueError) as exc:
+            raise DashboardError(str(exc)) from None
         return _EphemeralHostService(executable, env)
 
     def _ephemeral_host_connection_request(self, service, method, target, value=None):
@@ -1335,6 +1350,10 @@ class DashboardBackend:
                 raise DashboardError(
                     "Session browsing requires a verified native V2 service."
                 )
+            try:
+                opencode_compat.require_runtime_release(info.get("version"))
+            except ValueError as exc:
+                raise DashboardError(str(exc)) from None
         except BaseException:
             close()
             raise

@@ -232,6 +232,16 @@ class StandaloneVersionAndConfigArchiveTests(unittest.TestCase):
                 with self.assertRaises(box.BoxError):
                     box.validate_standalone_version(bad)
 
+    def test_old_standalone_pin_remains_readable_but_is_not_launchable(self):
+        data = {"standalone": True, "opencode_version": "2.2.5"}
+        self.assertEqual(
+            box.validate_standalone_version(data["opencode_version"]), "2.2.5"
+        )
+        with patch.object(box, "detect_opencode_release") as detect:
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                box.resolve_workspace_version(data)
+            detect.assert_not_called()
+
     def test_resolve_standalone_opencode_version_parses_npm_and_fails_closed(self):
         class _Resp:
             def __init__(self, body: bytes):

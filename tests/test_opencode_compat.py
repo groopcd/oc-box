@@ -72,6 +72,36 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             {"providerID": "provider", "id": "model", "variant": "variant"},
         )
 
+    def test_native_security_floor_does_not_change_version_metadata_parsing(self):
+        for release in ("2.0.0", "2.1.99", "2.2.5", "2.2.6-rc.1"):
+            with self.subTest(release=release):
+                self.assertEqual(compat.version(release), release)
+                with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                    compat.require_runtime_release(release)
+        for release in ("1.19.5", "2.2.6", "2.2.6+build-1", "2.4.2", "2.6.4", "2.60.0"):
+            with self.subTest(release=release):
+                self.assertEqual(compat.require_runtime_release(release), release)
+
+    def test_old_native_runtime_is_refused_before_reuse_or_installation(self):
+        with patch.object(box, "run") as native:
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                box.ensure_opencode_version(self.data, "2.2.5")
+            native.assert_not_called()
+
+    def test_old_native_runtime_is_refused_before_probing_or_attaching(self):
+        data = {**self.data, "opencode_version": "2.2.5"}
+        with (
+            patch.object(box.runtime_safeguard, "preflight") as preflight,
+            patch.object(box.workspace_service, "_attach_control") as attach,
+        ):
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                box.main(["runtime-check", "2.2.5"])
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                with box.workspace_service.attach(box, self.path, data):
+                    self.fail("An affected native service accepted a client lease.")
+            preflight.assert_not_called()
+            attach.assert_not_called()
+
     def test_v2_local_database_path_handler_never_elects_a_service(self):
         for release in ("2.2.6", "2.2.7"):
             for server in (None, "http://127.0.0.1:12345"):

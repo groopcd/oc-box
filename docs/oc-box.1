@@ -139,6 +139,8 @@ Feature selectors: \fBlaunch\fR, \fBlaunch\-standalone\fR, \fBprivate\-output\fR
 .PP
 This checks installed prerequisites, not full runtime certification. Podman still checks rootless mode, subordinate IDs, controller delegation, and mounts; interactive commands check terminal requirements. Command presence does not establish a compatible version or validate every backend/driver configuration. Normal OpenCode launch verifies its host/container versions separately.
 .PP
+For OpenCode 2.x, workspace launches and attachments require version \fB2.2.6\fR or newer because of the upstream server security advisory [GHSA\-6rrh\-crf8\-pfvx](https://github.com/anomalyco/opencode/security/advisories/GHSA\-6rrh\-crf8\-pfvx). Update the host OpenCode for a host\-linked workspace. For an older standalone pin, explicitly select a patched release with \fBoc\-box reset \-\-opencode\-version X.Y.Z\fR\&. OpenCode 1.x uses its existing legacy path.
+.PP
 \fBprivate\-output\fR probes actual Linux anonymous\-memory file creation using the same native\-Python/libc path as credential capture and backup/restore. V2 owning launches require it even with \fB\-\-no\-vault\fR; ordinary V1 launches without vault values and attach\-only clients do not. It is separate from the version\-neutral \fBlaunch\fR prerequisites: doctor does not start OpenCode to infer its version.
 .SS runtime\-check
 .PP

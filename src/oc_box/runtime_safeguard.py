@@ -119,6 +119,7 @@ def cli(box, arguments):
     args = parser.parse_args(arguments)
     if release_key(args.version) is None:
         parser.error("VERSION must be an exact stable 2.x.y release.")
+    opencode_compat.require_runtime_release(args.version)
     with startup_output.invocation(), lifecycle_output.invocation("runtime-check"):
         preflight(box, args.version, native_preflight.check_release)
     return 0
@@ -1650,6 +1651,7 @@ def admit(
             entrypoint_migration.consent(box, args, data)
     with pinned_host(box) as host:
         version = _host_release(box, host)
+        opencode_compat.require_runtime_release(version)
         if getattr(args, "_opencode_release", version) != version:
             raise box.BoxError(
                 "The host OpenCode changed while selecting the guarded runtime."
