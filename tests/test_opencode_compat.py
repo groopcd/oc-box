@@ -114,6 +114,7 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
         args = SimpleNamespace(yes=True, delete_sessions=False, all=False)
         with (
             patch.object(box, "detect_opencode_release", return_value="2.6.4"),
+            patch.object(box.dependencies, "require") as prerequisites,
             patch.object(
                 box, "inspect_owned", return_value={"State": {"Running": False}}
             ),
@@ -124,6 +125,7 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             self.assertRaisesRegex(box.BoxError, "at least stable 2.2.6"),
         ):
             box.purge(self.path, data, args, before_effects=lambda: None)
+        prerequisites.assert_called_once_with("history")
         for operation in (podman, sync, stop, remove):
             operation.assert_not_called()
         self.assertTrue(self.path.is_file())

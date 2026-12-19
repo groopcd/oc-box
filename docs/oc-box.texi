@@ -177,7 +177,7 @@ Feature selectors: @code{launch}, @code{launch-standalone}, @code{private-output
 
 This checks installed prerequisites, not full runtime certification. Podman still checks rootless mode, subordinate IDs, controller delegation, and mounts; interactive commands check terminal requirements. Command presence does not establish a compatible version or validate every backend/driver configuration. Normal OpenCode launch verifies its host/container versions separately.
 
-For OpenCode 2.x, workspace launches and attachments require version @code{2.2.6} or newer because of the upstream server security advisory [GHSA-6rrh-crf8-pfvx](https://github.com/anomalyco/opencode/security/advisories/GHSA-6rrh-crf8-pfvx). Update the host OpenCode for a host-linked workspace. For an older standalone pin, explicitly select a patched release with @code{oc-box reset --opencode-version X.Y.Z}. OpenCode 1.x uses its existing legacy path.
+For OpenCode 2.x, workspace launches and attachments require version @code{2.2.6} or newer because of the upstream server security advisory @code{GHSA-6rrh-crf8-pfvx}. Update the host OpenCode for a host-linked workspace. For an older standalone pin, explicitly select a patched release with @code{oc-box reset --opencode-version X.Y.Z}. OpenCode 1.x uses its existing legacy path.
 
 @code{private-output} probes actual Linux anonymous-memory file creation using the same native-Python/libc path as credential capture and backup/restore. V2 owning launches require it even with @code{--no-vault}; ordinary V1 launches without vault values and attach-only clients do not. It is separate from the version-neutral @code{launch} prerequisites: doctor does not start OpenCode to infer its version.
 

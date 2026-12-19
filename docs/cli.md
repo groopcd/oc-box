@@ -289,8 +289,7 @@ establish a compatible version or validate every backend/driver configuration.
 Normal OpenCode launch verifies its host/container versions separately.
 
 For OpenCode 2.x, workspace launches and attachments require version `2.2.6`
-or newer because of the upstream server security advisory
-[GHSA-6rrh-crf8-pfvx](https://github.com/anomalyco/opencode/security/advisories/GHSA-6rrh-crf8-pfvx).
+or newer because of the upstream server security advisory `GHSA-6rrh-crf8-pfvx`.
 Update the host OpenCode for a host-linked workspace. For an older standalone
 pin, explicitly select a patched release with
 `oc-box reset --opencode-version X.Y.Z`. OpenCode 1.x uses its existing legacy path.

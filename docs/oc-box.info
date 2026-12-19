@@ -365,10 +365,10 @@ verifies its host/container versions separately.
 
 For OpenCode 2.x, workspace launches and attachments require version
 ‘2.2.6’ or newer because of the upstream server security advisory
-[GHSA-6rrh-crf8-pfvx](https://github.com/anomalyco/opencode/security/advisories/GHSA-6rrh-crf8-pfvx).
-Update the host OpenCode for a host-linked workspace.  For an older
-standalone pin, explicitly select a patched release with ‘oc-box reset
---opencode-version X.Y.Z’.  OpenCode 1.x uses its existing legacy path.
+‘GHSA-6rrh-crf8-pfvx’.  Update the host OpenCode for a host-linked
+workspace.  For an older standalone pin, explicitly select a patched
+release with ‘oc-box reset --opencode-version X.Y.Z’.  OpenCode 1.x uses
+its existing legacy path.
 
 ‘private-output’ probes actual Linux anonymous-memory file creation
 using the same native-Python/libc path as credential capture and
@@ -6830,20 +6830,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options201983
-Node: Lifecycle and persistence300539
-Node: Distribution images302958
-Node: Sessions and recovery308614
-Node: Devices and host permissions315300
-Node: Resource reports317657
-Node: Configuration and environment319997
-Node: Files331378
-Node: Exit status342288
-Node: Examples343696
-Node: Troubleshooting345864
-Node: Installation and manuals358531
-Node: Authors and license369115
-Node: See also369722
+Node: Options201909
+Node: Lifecycle and persistence300465
+Node: Distribution images302884
+Node: Sessions and recovery308540
+Node: Devices and host permissions315226
+Node: Resource reports317583
+Node: Configuration and environment319923
+Node: Files331304
+Node: Exit status342214
+Node: Examples343622
+Node: Troubleshooting345790
+Node: Installation and manuals358457
+Node: Authors and license369041
+Node: See also369648
 
 End Tag Table
 

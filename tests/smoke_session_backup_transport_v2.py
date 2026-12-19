@@ -184,12 +184,16 @@ class NativeRuntime:
     BoxError = box.BoxError
     ContainerCommand = box.ContainerCommand
 
-    def __init__(self, binary, environment, endpoint, project, deadline):
+    def __init__(
+        self, binary, environment, endpoint, project, deadline, *, host_executable
+    ):
         self.binary, self.environment, self.endpoint = binary, environment, endpoint
         self.project, self.deadline = project, deadline
+        self.host_executable = str(host_executable)
         self.CONTAINER_OPENCODE = binary
         self.counts = {
             "host_cli": 0,
+            "isolated_host_version_probes": 0,
             "workspace_cli": 0,
             "host_imports": 0,
             "workspace_imports": 0,
@@ -216,7 +220,19 @@ class NativeRuntime:
         )
         require("--standalone" not in original and "--data" not in original)
         mode = "host"
-        if original[0] == "podman":
+        if original == [self.host_executable, "--version"]:
+            probe_env = kwargs["env"]
+            require(
+                kwargs.get("stdin") is subprocess.DEVNULL
+                and probe_env["PATH"] == self.environment["PATH"]
+                and probe_env["HOME"] == kwargs["cwd"]
+                and probe_env["HOME"] != self.environment["HOME"]
+                and "OPENCODE_PASSWORD" not in probe_env
+                and "OPENCODE_DB" not in probe_env
+            )
+            actual = original
+            self.counts["isolated_host_version_probes"] += 1
+        elif original[0] == "podman":
             mode = "workspace"
             require(
                 original[:8]
@@ -260,7 +276,8 @@ class NativeRuntime:
             }
             self.counts["workspace_envelopes"] += 1
         else:
-            require(original[0] == "opencode")
+            expected = self.host_executable if original[1:2] == ["api"] else "opencode"
+            require(original[0] == expected)
             actual = [self.binary, *original[1:]]
             require(
                 kwargs.get("env", {}).get("OPENCODE_PASSWORD")
@@ -459,6 +476,10 @@ def execute(binary, state, report):
     ) as temporary:
         root = Path(temporary)
         env = private_environment(root)
+        host_executable = root / "tmp" / "bin" / "opencode"
+        host_executable.parent.mkdir(mode=0o700)
+        host_executable.symlink_to(binary)
+        env["PATH"] = str(host_executable.parent) + os.pathsep + env["PATH"]
         report["runtime_source_before"] = source_state(env)
         source, host_target, workspace_target = (
             root / name for name in ("source", "host-target", "workspace-target")
@@ -486,7 +507,12 @@ def execute(binary, state, report):
                 pid = native("GET", "/api/info")["pid"]
                 require(type(pid) is int and pid > 0)
                 runtime = NativeRuntime(
-                    binary, env, native.endpoint, workspace_target, deadline
+                    binary,
+                    env,
+                    native.endpoint,
+                    workspace_target,
+                    deadline,
+                    host_executable=host_executable,
                 )
                 backend = tui_operations._OperationBackend(runtime)
                 state["stage"] = "host-connection"
@@ -571,6 +597,7 @@ def execute(binary, state, report):
                 require(lease_counts == {"entered": 1, "closed": 1})
                 require(native("GET", "/api/info")["pid"] == pid and native.alive())
                 counts = runtime.counts
+                require(counts["isolated_host_version_probes"] > 0)
                 require(
                     counts["host_large_imports"] >= 3
                     and counts["workspace_large_imports"] == 2
