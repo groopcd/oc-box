@@ -348,13 +348,7 @@ class DashboardBackendTests(unittest.TestCase):
             "home": "/home/demo",
         }
         lease = Mock()
-        lease.__enter__ = Mock(
-            return_value={
-                "session": "ses_demo",
-                "url": "http://127.0.0.1:1234",
-                "password": "synthetic-private-control",
-            }
-        )
+        lease.__enter__ = Mock()
         lease.__exit__ = Mock(return_value=False)
         self.box.valid_session_id = box.valid_session_id
         self.box.container_project = Mock(return_value="/project")
@@ -364,8 +358,13 @@ class DashboardBackendTests(unittest.TestCase):
             return_value=(Path("/private/workspace.json"), data)
         )
         source = (box.PACKAGE / "session_terminal.py").read_text()
-        for session in (None, "ses_selected"):
-            target = session or "ses_demo"
+        for owner_session, session in (("ses_demo", None), (None, "ses_selected")):
+            lease.__enter__.return_value = {
+                "session": owner_session,
+                "url": "http://127.0.0.1:1234",
+                "password": "synthetic-private-control",
+            }
+            target = session or owner_session
             tail = [
                 "/usr/bin/python3",
                 "-I",
@@ -411,6 +410,32 @@ class DashboardBackendTests(unittest.TestCase):
                 self.assertIs(handle.existing_only, session is not None)
                 handle.close()
                 lease.__exit__.assert_called_once()
+
+    def test_terminal_distinguishes_unset_owner_session_from_invalid_id(self):
+        self.box.valid_session_id = box.valid_session_id
+        data = {"id": "a" * 32, "opencode_version": "2.6.4"}
+        self.backend.selected = Mock(
+            return_value=(Path("/private/workspace.json"), data)
+        )
+        for session, reason in (
+            (None, "owner-session-unselected"),
+            ("bad id", "invalid-session"),
+        ):
+            lease = Mock()
+            lease.__enter__ = Mock(return_value={"session": session})
+            lease.__exit__ = Mock(return_value=False)
+            with (
+                self.subTest(session=session),
+                patch.object(backend.workspace_service, "attach", return_value=lease),
+                patch.object(backend.workspace_service, "api") as api,
+                patch.object(backend.workspace_service, "client_command") as client,
+                self.assertRaises(backend.TerminalAttachmentError) as caught,
+            ):
+                self.backend.terminal(data["id"])
+            self.assertEqual(caught.exception.reason, reason)
+            api.assert_not_called()
+            client.assert_not_called()
+            lease.__exit__.assert_called_once()
 
     def test_existing_only_requires_exact_session_and_literal_mode_before_attach(self):
         self.box.valid_session_id = box.valid_session_id

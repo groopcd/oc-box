@@ -682,6 +682,7 @@ TERMINAL_REFUSALS = {
     "owner-unavailable": "The private workspace owner service is unavailable or not ready. An already-running owner is required; no new owner was started.",
     "owner-mismatch": "The private owner does not match the workspace, native version or advertised session.",
     "workspace-validation": "Workspace or private-service validation failed. Compare with 'oc-box terminal' for this same workspace.",
+    "owner-session-unselected": "No open native session could be verified automatically. Choose a session to attach.",
     "invalid-session": "The requested session ID is invalid.",
     "session-unavailable": "The private service could not return the requested session. For an old owner-selected session, choose an existing live workspace source instead.",
     "session-scope": "The requested session does not belong to this workspace's internal project directory.",
@@ -1403,21 +1404,18 @@ class DashboardBackend:
         try:
             connection = lease.enter()
             target = session if session is not None else connection["session"]
+            if target is None:
+                raise TerminalAttachmentError("owner-session-unselected")
             if not self.box.valid_session_id(target):
                 raise TerminalAttachmentError("invalid-session")
             stage = "session"
-            response = lease.run(
-                workspace_service.api,
+            if not lease.run(
+                workspace_service.terminal_session_matches,
                 self.box,
                 data,
                 connection,
-                "GET",
-                "/api/session/" + target,
-            )
-            info = response.get("data", response) if isinstance(response, dict) else {}
-            if info.get("id") != target or info.get("location", {}).get(
-                "directory"
-            ) != self.box.container_project(data):
+                target,
+            ):
                 raise TerminalAttachmentError("session-scope")
             stage = "client"
             arguments = [
