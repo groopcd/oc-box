@@ -3040,6 +3040,7 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
     Borrowers must not close it, read additional replies, or treat a same-user
     PID and connected descriptor as proof of the native owner's generation.
     """
+    opencode_compat.require_runtime_release(data.get("opencode_version"))
     safeguard = getattr(box, "runtime_safeguard", None)
     engine_env = None
     inspected = None
@@ -3165,7 +3166,6 @@ def studio_launch_context(*, path, owning=False, owner=None, control_socket=None
 
 @contextlib.contextmanager
 def attach(box, path, data):
-    opencode_compat.require_runtime_release(data.get("opencode_version"))
     with _attach_control(box, path, data) as attached:
         token = _ATTACH_STREAM.set(attached.stream)
         try:

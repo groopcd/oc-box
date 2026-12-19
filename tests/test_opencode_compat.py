@@ -92,15 +92,20 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
         data = {**self.data, "opencode_version": "2.2.5"}
         with (
             patch.object(box.runtime_safeguard, "preflight") as preflight,
-            patch.object(box.workspace_service, "_attach_control") as attach,
+            patch.object(box.workspace_service.socket, "socket") as socket,
         ):
             with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
                 box.main(["runtime-check", "2.2.5"])
             with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
                 with box.workspace_service.attach(box, self.path, data):
                     self.fail("An affected native service accepted a client lease.")
+            with self.assertRaisesRegex(ValueError, "at least stable 2.2.6"):
+                with box.workspace_service._attach_control(
+                    box, self.path, data, named=object()
+                ):
+                    self.fail("An affected native service accepted a named lease.")
             preflight.assert_not_called()
-            attach.assert_not_called()
+            socket.assert_not_called()
 
     def test_v2_local_database_path_handler_never_elects_a_service(self):
         for release in ("2.2.6", "2.2.7"):
