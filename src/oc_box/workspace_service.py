@@ -2406,6 +2406,16 @@ def wait_history(
         waiter.sleep_poll_delay()
 
 
+def _require_runtime_release(release):
+    # History readers also use this module in an isolated flat layout.
+    if __package__:
+        from . import opencode_compat
+    else:
+        import opencode_compat
+
+    opencode_compat.require_runtime_release(release)
+
+
 class Owner:
     def __init__(
         self,
@@ -2443,6 +2453,7 @@ class Owner:
 
     def __enter__(self):
         box = self.box
+        _require_runtime_release(self.data.get("opencode_version"))
         if self._retained_studio is not None:
             self._retained_studio._require_held()
             if self._retained_studio._resident_requested:
@@ -2764,8 +2775,8 @@ class Owner:
             if guarded:
                 guarded.launching = False
 
-    def default_session(self):
-        """Recheck persisted open membership without inventing an active tab."""
+    def default_session(self, *, admission=False):
+        """Select an audited default, or verify only the existing binding for a lease."""
         if __package__:
             from . import history_recovery, native_tabs
         else:
@@ -2774,8 +2785,13 @@ class Owner:
 
         with self.condition:
             previous = self.session
-        if self.data.get("opencode_version") not in native_tabs.AUTO_RESUME_RELEASES:
-            return previous
+        release = self.data.get("opencode_version")
+        may_reselect = release in native_tabs.AUTO_RESUME_RELEASES
+        if not may_reselect:
+            if not admission or not native_tabs.supports_web_tabs(release):
+                return previous
+            if not self.box.valid_session_id(previous):
+                return None
         try:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
@@ -2792,7 +2808,13 @@ class Owner:
                 if snapshot.status == "invalid":
                     return None
                 members = snapshot.tabs
-                if previous in members:
+                if not may_reselect:
+                    # A missing scope permits only a verified legacy binding.
+                    # A saved scope is authoritative even when it is empty.
+                    if snapshot.status != "missing" and previous not in members:
+                        return None
+                    members = (previous,)
+                elif previous in members:
                     members = (previous, *(tab for tab in members if tab != previous))
                 elif snapshot.status == "missing" and self.box.valid_session_id(
                     previous
@@ -2803,12 +2825,13 @@ class Owner:
                 inventory = tab_inventory(
                     self.box, self.data, self.connection, members, **engine_options
                 )
-                return native_tabs.revalidate(
+                selected = native_tabs.revalidate(
                     snapshot,
                     inventory,
                     previous,
                     directory=self.box.container_project(self.data),
                 )
+                return selected if may_reselect or selected == previous else None
         except (
             self.box.BoxError,
             native_tabs.TabError,
@@ -2831,6 +2854,11 @@ class Owner:
             threading.Thread(target=self.handle, args=(stream,), daemon=True).start()
 
     def handle(self, stream):
+        if __package__:
+            from . import native_tabs
+        else:
+            import native_tabs
+
         assert self.child is not None
         held = False
         with stream:
@@ -2867,14 +2895,21 @@ class Owner:
                     # metadata I/O. Only attach retains it after the reply.
                     self.clients += 1
                     held = True
-                selected = self.default_session()
+                selected = self.default_session(admission=True)
                 with self.condition:
                     if self.closing or self.child.poll() is not None:
                         stream.sendall(
                             b'{"error":"Workspace service is closing; retry after startup."}\n'
                         )
                         return
-                    self.session = selected
+                    if (
+                        self.data.get("opencode_version")
+                        in native_tabs.AUTO_RESUME_RELEASES
+                    ):
+                        self.session = selected
+                    elif selected != self.session:
+                        # A refusal does not replace the owner's original binding.
+                        selected = None
                     connection = dict(self.connection)
                 stream.sendall(
                     (
@@ -3038,6 +3073,7 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
     Borrowers must not close it, read additional replies, or treat a same-user
     PID and connected descriptor as proof of the native owner's generation.
     """
+    _require_runtime_release(data.get("opencode_version"))
     safeguard = getattr(box, "runtime_safeguard", None)
     engine_env = None
     inspected = None

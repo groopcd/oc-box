@@ -315,8 +315,9 @@ class OrderedCaptureTransportTests(unittest.TestCase):
         self._round_trip(actor_enabled=True, operator_enabled=True)
 
     def _round_trip(self, *, actor_enabled, operator_enabled=False):
+        # The synthetic browser account cannot traverse the runner's private TMPDIR.
         with (
-            TemporaryDirectory(prefix="studio-capture-descent-") as temp,
+            TemporaryDirectory(dir="/tmp", prefix="studio-capture-descent-") as temp,
             ExitStack() as files,
         ):
             temp_root = Path(temp)

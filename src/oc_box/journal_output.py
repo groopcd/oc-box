@@ -97,8 +97,10 @@ def _send_packet(payload):
     if len(payload) > _MAX_DATAGRAM_BYTES or not os.path.isabs(sys.executable):
         return False
     deadline = time.monotonic() + _SEND_TIMEOUT
+    # Resolve the Python standard library without putting a private interpreter
+    # path into the command-line metadata that journald may collect.
     process = subprocess.Popen(
-        ["python3", "-I", "-S", "-B", "-c", _SEND_SCRIPT],
+        ["/proc/self/exe", "-I", "-S", "-B", "-c", _SEND_SCRIPT],
         executable=sys.executable,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,

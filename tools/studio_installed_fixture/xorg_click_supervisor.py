@@ -95,9 +95,10 @@ _ENV = {"LC_ALL": "C.UTF-8"}
 _SHA = re.compile(r"[a-f0-9]{64}")
 _SYSTEM_PYTHON = re.compile(r"/usr/bin/python3\.[0-9]{1,2}")
 _HOME = Path("/var/lib/oc-box-studio-fixture")
-_SEALS = (
-    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
-)
+# Linux fcntl UAPI; some Python builds do not export the seal names.
+_F_ADD_SEALS = 1033
+_F_GET_SEALS = 1034
+_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 
 # Executed from the pinned Python fd. The only non-stdlib imports come from
 # the sealed archive that the original privileged parent built from exact
@@ -105,6 +106,10 @@ _SEALS = (
 _BOOTSTRAP = """\
 import fcntl, hashlib, os, socket, sys
 from time import monotonic_ns
+
+# Linux fcntl UAPI, available before importing the sealed worker archive.
+F_GET_SEALS = 1034
+SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 
 def require(ok):
     if not ok:
@@ -122,8 +127,7 @@ def worker():
     for fd in fds:
         require(os.get_inheritable(fd))
         os.set_inheritable(fd, False)
-    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
-    require(all(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals for fd in (archive, bpf)))
+    require(all(fcntl.fcntl(fd, F_GET_SEALS) == SEALS for fd in (archive, bpf)))
     size = os.fstat(archive).st_size
     require(0 < size <= 512 * 1024)
     data = os.pread(archive, size + 1, 0)
@@ -362,8 +366,8 @@ def _sealed(files, name, data):
     fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     files.callback(os.close, fd)
     _require(os.write(fd, data) == len(data), _DEPLOYMENT)
-    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _SEALS)
-    _require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == _SEALS, _DEPLOYMENT)
+    fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
+    _require(fcntl.fcntl(fd, _F_GET_SEALS) == _SEALS, _DEPLOYMENT)
     return fd
 
 

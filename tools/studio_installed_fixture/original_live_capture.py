@@ -62,7 +62,7 @@ def _worker_image(admission):
     try:
         area._require(os.write(copy, data) == len(data), _WORKER)
         os.fchmod(copy, 0o500)
-        fcntl.fcntl(copy, fcntl.F_ADD_SEALS, area._SEALS)
+        fcntl.fcntl(copy, area._F_ADD_SEALS, area._SEALS)
         return copy
     except BaseException:
         os.close(copy)

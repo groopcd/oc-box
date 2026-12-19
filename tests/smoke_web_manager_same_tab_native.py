@@ -160,8 +160,8 @@ def gateway_matrix(native, native_name, manager, auth):
             {"PATH": "/usr/bin:/bin"},
         )
 
-    # Keep Gateway and first-party shell dispatch unchanged. The only patch
-    # makes the ordinary raw relay connect locally rather than through Podman.
+    # Keep Gateway dispatch unchanged. The only patch makes the ordinary raw
+    # relay connect locally rather than through Podman.
     with (
         patch.object(workspace_service, "relay_command", side_effect=relay),
         workspace_service.Gateway(box, {}, native.endpoint) as gateway,
@@ -171,8 +171,10 @@ def gateway_matrix(native, native_name, manager, auth):
         native_status = wire(
             address.port, alias, "/api/info", origin="http://" + alias, auth=auth
         )[0]
-        statuses = [
-            wire(address.port, host, web_sessions.SCRIPT, origin=origin, auth=auth)[0]
+        # This asset used to have one admitted origin on the ordinary Gateway.
+        # Studio assets now belong to their own ingress, not this native relay.
+        legacy_assets = [
+            wire(address.port, host, web_sessions.SCRIPT, origin=origin, auth=auth)
             for host, origin in (
                 (address.netloc, gateway.url),
                 (alias, None),
@@ -184,12 +186,16 @@ def gateway_matrix(native, native_name, manager, auth):
         "Gateway native pass-through with sibling Host and its Origin:", native_status
     )
     print(
-        "Gateway first-party asset (literal, alias, alias+Origin, sibling Origin):",
-        statuses,
+        "Retired Gateway asset (literal, alias, alias+Origin, sibling Origin):",
+        [status for status, _, _ in legacy_assets],
     )
     require(
-        native_status == 200 and statuses == [200, 401, 401, 401],
-        "Unexpected unchanged Gateway authority decision.",
+        native_status == 200
+        and all(
+            status == 404 and "Set-Cookie" not in headers and "Location" not in headers
+            for status, headers, _ in legacy_assets
+        ),
+        "Gateway did not pass through native API traffic or exposed the retired asset.",
     )
 
 

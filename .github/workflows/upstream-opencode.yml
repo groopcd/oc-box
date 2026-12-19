@@ -92,7 +92,38 @@ jobs:
   report:
     name: Report compatibility results
     needs: [discover, compatibility]
-    if: ${{ !cancelled() && needs.discover.outputs.has_versions == 'true' }}
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      needs.discover.outputs.has_versions == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.result.outputs.verdict }}
+      details: ${{ steps.result.outputs.details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/upstream-results
+          pattern: upstream-*
+      - name: Summarize compatibility results
+        id: result
+        env:
+          MATRIX: ${{ needs.discover.outputs.matrix }}
+          SOURCES: ${{ needs.discover.outputs.sources }}
+        run: python3 -B tools/check_upstream_opencode.py report --out "$RUNNER_TEMP/upstream-results"
+
+  record:
+    name: Record scheduled compatibility results
+    needs: [discover, compatibility]
+    # Keep issue writes in the scheduled path, including partial matrix results.
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      needs.discover.outputs.has_versions == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -114,23 +145,21 @@ jobs:
         env:
           MATRIX: ${{ needs.discover.outputs.matrix }}
           SOURCES: ${{ needs.discover.outputs.sources }}
-          GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
-        run: |
-          args=()
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--record); fi
-          python3 -B tools/check_upstream_opencode.py report --out "$RUNNER_TEMP/upstream-results" "${args[@]}"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/check_upstream_opencode.py report --record --out "$RUNNER_TEMP/upstream-results"
 
   verdict:
     name: Compatibility verdict
-    needs: report
+    needs: [report, record]
+    if: ${{ !cancelled() && (needs.report.result == 'success' || needs.record.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
     steps:
       - name: Signal the compatibility result
         env:
-          VERDICT: ${{ needs.report.outputs.verdict }}
-          DETAILS: ${{ needs.report.outputs.details }}
+          VERDICT: ${{ needs.report.outputs.verdict || needs.record.outputs.verdict }}
+          DETAILS: ${{ needs.report.outputs.details || needs.record.outputs.details }}
         run: |
           case "$VERDICT" in
             passed) echo 'All reported compatibility checks passed.' ;;

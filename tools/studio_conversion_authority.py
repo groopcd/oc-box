@@ -69,7 +69,10 @@ _SYSTEM_CATATONIT = (
 HANDOFF_FLAG = "--studio-conversion-approval-fd"
 HANDOFF_MAGIC = b"SCA2"
 HANDOFF_FRAME = struct.Struct("!4s32s16s20s20s32s")
-SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+# Linux fcntl UAPI; some Python builds do not export the seal names.
+_F_ADD_SEALS = 1033
+_F_GET_SEALS = 1034
+SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)
 SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
 SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
@@ -880,9 +883,9 @@ def seal_memfd_bytes(files, name, data, *, readonly=True, max_size=RECORD_MAX):
             _require(count > 0, "authority-memfd-write-failed")
             written += count
         _require(os.fstat(raw_fd).st_size == len(data), "authority-memfd-write-failed")
-        fcntl.fcntl(raw_fd, fcntl.F_ADD_SEALS, SEALS)
+        fcntl.fcntl(raw_fd, _F_ADD_SEALS, SEALS)
         _require(
-            fcntl.fcntl(raw_fd, fcntl.F_GET_SEALS) == SEALS,
+            fcntl.fcntl(raw_fd, _F_GET_SEALS) == SEALS,
             "authority-memfd-seal-failed",
         )
         digest = sha256(data).hexdigest()
@@ -903,7 +906,7 @@ def seal_memfd_bytes(files, name, data, *, readonly=True, max_size=RECORD_MAX):
             and not info.st_mode & 0o7022
             and info.st_size == len(data)
             and fcntl.fcntl(ro_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-            and fcntl.fcntl(ro_fd, fcntl.F_GET_SEALS) == SEALS
+            and fcntl.fcntl(ro_fd, _F_GET_SEALS) == SEALS
             and not os.get_inheritable(ro_fd),
             "authority-memfd-readonly-unverified",
         )
@@ -955,9 +958,9 @@ def seal_warm_sdk(files, archive_path):
             and os.fstat(raw_fd).st_size == info.st_size,
             "authority-sdk-source-changed",
         )
-        fcntl.fcntl(raw_fd, fcntl.F_ADD_SEALS, SEALS)
+        fcntl.fcntl(raw_fd, _F_ADD_SEALS, SEALS)
         _require(
-            fcntl.fcntl(raw_fd, fcntl.F_GET_SEALS) == SEALS,
+            fcntl.fcntl(raw_fd, _F_GET_SEALS) == SEALS,
             "authority-sdk-seal-failed",
         )
         ro_fd = os.open(f"/proc/self/fd/{raw_fd}", os.O_RDONLY | os.O_CLOEXEC)
@@ -968,7 +971,7 @@ def seal_warm_sdk(files, archive_path):
             and not ro_info.st_mode & 0o7022
             and ro_info.st_size == info.st_size
             and fcntl.fcntl(ro_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-            and fcntl.fcntl(ro_fd, fcntl.F_GET_SEALS) == SEALS
+            and fcntl.fcntl(ro_fd, _F_GET_SEALS) == SEALS
             and not os.get_inheritable(ro_fd),
             "authority-sdk-readonly-unverified",
         )
@@ -1089,7 +1092,7 @@ def build_approval_deployment(
         and sdk_info.st_uid == 0
         and not sdk_info.st_mode & 0o7022
         and fcntl.fcntl(sdk_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-        and fcntl.fcntl(sdk_fd, fcntl.F_GET_SEALS) == SEALS,
+        and fcntl.fcntl(sdk_fd, _F_GET_SEALS) == SEALS,
         "authority-sdk-fd-unverified",
     )
     record = build_deployment_record(

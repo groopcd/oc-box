@@ -23,6 +23,7 @@ AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
     from rich.cells import cell_len
     from textual import events
+    from textual.filter import monochrome_style
     from textual.geometry import Offset
     from textual.selection import Selection
     from textual.widgets import Collapsible, Input, Select, Switch, TabbedContent
@@ -160,7 +161,11 @@ class DashboardSelectionTests(FastAsyncioTestCase):
         )
         selected = [segment for segment in strip if segment.text.strip()]
         self.assertTrue(selected, "the selected visible cells must contain text/glyphs")
-        background = app.screen.get_component_rich_style("screen--selection").bgcolor
+        selection_style = app.screen.get_component_rich_style("screen--selection")
+        if app.no_color:
+            # The compositor has already applied Textual's monochrome filter.
+            selection_style = monochrome_style(selection_style)
+        background = selection_style.bgcolor
         self.assertIsNotNone(background)
         for segment in selected:
             self.assertIsNotNone(segment.style)

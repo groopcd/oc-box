@@ -5,6 +5,7 @@ python3 -B tests/smoke_native_tabs_v2.py --opencode /path/to/opencode-v2
 Only fresh private synthetic HOME/XDG directories and a stdio-owned server are
 used. No Podman, shared service, real credentials, transcript logging or native
 state-file edits. Native opens/closes/picker actions own every tab-state write.
+Each new client must open its command palette before checking saved membership.
 The helper's production client_command environment bridge is retained; only
 its outer Podman exec boundary is replaced with local execution.
 """
@@ -15,6 +16,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -38,6 +40,25 @@ from smoke_session_sync_v2 import (
 from oc_box import native_tabs, opencode_compat
 from oc_box import oc_box as box
 from oc_box import opencode_v2_io as bridge
+
+
+TERMINAL_QUERY = re.compile(
+    rb"\x1b(?:\[(?:[?>]?[0-9;]*[cnu]|\?[0-9;]+\$p|[0-9;]*t)"
+    rb"|\](?:10|11);\?(?:\x07|\x1b\\))"
+)
+TERMINAL_REPLIES = {
+    b"\x1b[c": b"\x1b[?6c",
+    b"\x1b[0c": b"\x1b[?6c",
+    b"\x1b[>c": b"\x1b[>0;0;0c",
+    b"\x1b[>0c": b"\x1b[>0;0;0c",
+    b"\x1b[5n": b"\x1b[0n",
+    b"\x1b[6n": b"\x1b[1;1R",
+    b"\x1b[?6n": b"\x1b[?1;1R",
+    b"\x1b[?u": b"\x1b[?0u",
+    b"\x1b[18t": b"\x1b[8;40;140t",
+    b"\x1b[14t": b"\x1b[4;640;1120t",
+    b"\x1b[16t": b"\x1b[6;16;8t",
+}
 
 
 class Client:
@@ -72,11 +93,33 @@ class Client:
             os.close(slave)
         self.close_glyph = False
         self.tail = b""
+        self.query_tail = b""
         self.terminal_state = "text"
         self.palette_labels = ()
         self.palette_max = 0
         self.palette_tail = b" "
         self.palette_match = False
+
+    def reply_to_terminal_queries(self, data):
+        # A bare PTY does not answer OpenTUI's startup queries. Model the
+        # configured xterm and keep only a bounded suffix for split escapes.
+        content = self.query_tail + data
+        consumed = 0
+        for match in TERMINAL_QUERY.finditer(content):
+            query = match.group()
+            response = TERMINAL_REPLIES.get(query)
+            if query.startswith(b"\x1b]10;"):
+                response = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"
+            elif query.startswith(b"\x1b]11;"):
+                response = b"\x1b]11;rgb:0000/0000/0000\x1b\\"
+            elif query.startswith(b"\x1b[?") and query.endswith(b"$p"):
+                response = query[:-2] + b";2$y"
+            if response:
+                os.write(self.master, response)
+            consumed = match.end()
+        tail = content[consumed:][-48:]
+        escape = tail.find(b"\x1b")
+        self.query_tail = tail[escape:] if escape >= 0 else b""
 
     def observe_palette(self, data):
         # Match printable labels, not bytes inside terminal control strings.
@@ -132,6 +175,7 @@ class Client:
                 return
             self.close_glyph |= "✕".encode() in self.tail + data
             self.tail = data[-3:]
+            self.reply_to_terminal_queries(data)
             self.observe_palette(data)
 
     def send(self, value, settle=0.2):
@@ -165,7 +209,7 @@ class Client:
         self.send(title.encode(), 0.5)
         self.send(b"\r", 0.3)
 
-    def wait_for_palette_label(self, keys, *labels):
+    def wait_for_label(self, keys, *labels):
         self.palette_labels = tuple(b" " + label + b" " for label in labels)
         self.palette_max = max(len(item) for item in self.palette_labels)
         self.palette_match = False
@@ -182,15 +226,25 @@ class Client:
             self.palette_max = 0
             self.palette_tail = b" "
 
+    def ready(self):
+        # Saved membership may already match before this process can take input.
+        self.wait_for_label(
+            b"",
+            b"Ask anything",
+            b"Connect a provider",
+            b"SyntheticKeep",
+            b"SyntheticClosedNativeTab",
+        )
+        self.wait_for_label(b"\x10", b"Search commands", b"Commands")
+        self.send(b"\x1b")
+
     def close(self):
         try:
             if self.process.poll() is None:
                 try:
-                    self.wait_for_palette_label(
-                        b"\x10", b"Search commands", b"Commands"
-                    )
+                    self.wait_for_label(b"\x10", b"Search commands", b"Commands")
                     # The search field must not itself echo the exact result label.
-                    self.wait_for_palette_label(b"Exit the ap", b"Exit the app")
+                    self.wait_for_label(b"Exit the ap", b"Exit the app")
                     self.send(b"\r")
                 except OSError:
                     raise FixtureFailure(
@@ -309,6 +363,7 @@ def exercise(binary, root, *, probe=False):
             def client(selected, expected):
                 process = Client(binary, env, project, native.endpoint, selected)
                 try:
+                    process.ready()
                     process.wait(
                         lambda: snapshot().tabs == tuple(expected),
                         "expected membership",

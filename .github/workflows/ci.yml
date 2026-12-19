@@ -52,7 +52,7 @@ jobs:
               --require-hashes --only-binary=:all: --no-deps \
               --upgrade -r tools/release-build-requirements.lock
           else
-            "$RUNNER_TEMP/tests/bin/python" -m pip install 'cryptography>=44' 'textual>=8.2.8,<9' 'pyte>=0.8.2,<0.9'
+            "$RUNNER_TEMP/tests/bin/python" -m pip install 'cryptography>=51.0.1' 'textual>=8.2.8,<9' 'pyte>=0.8.2,<0.9'
           fi
       - name: Run unit and documentation regressions
         env:
@@ -108,7 +108,7 @@ jobs:
           ln -sf ../@opencode/cli-linux-x64/bin/opencode "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           test -x "$RUNNER_TEMP/opencode-v2/node_modules/.bin/opencode"
           python3 -m venv "$RUNNER_TEMP/global-vault-tests"
-          "$RUNNER_TEMP/global-vault-tests/bin/python" -m pip install 'cryptography>=44'
+          "$RUNNER_TEMP/global-vault-tests/bin/python" -m pip install 'cryptography>=51.0.1'
       - name: Offline V1 and V2 native integration
         run: |
           export PATH="$RUNNER_TEMP/opencode-v1/node_modules/.bin:$PATH"
@@ -155,7 +155,7 @@ jobs:
           test -x "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode"
           "$RUNNER_TEMP/opencode-v23-floor/node_modules/.bin/opencode" --version
           python3 -m venv "$RUNNER_TEMP/v23-vault-tests"
-          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=44'
+          "$RUNNER_TEMP/v23-vault-tests/bin/python" -m pip install 'cryptography>=51.0.1'
       - name: Offline native V2-only lifecycle and global-vault regressions
         run: |
           python3 -B tools/run_smokes.py --workers 3 --github-annotations <<'EOF'

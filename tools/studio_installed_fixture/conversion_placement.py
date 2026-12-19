@@ -22,9 +22,10 @@ ROLES = ("worker", "runner", "exercise")
 _FRAME = struct.Struct("!4s32s16sQIIII32sI" + "QQ" * 5)
 _CRED = struct.Struct("=3i")
 _FD = struct.Struct("=i")
-_SEALS = (
-    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-)
+# Linux fcntl UAPI; keep the pinned helper independent of package imports.
+_F_ADD_SEALS = 1033
+_F_GET_SEALS = 1034
+_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 _CGROUP = Path("/sys/fs/cgroup")
 
 
@@ -148,7 +149,7 @@ def seal(
     )
     try:
         require(os.write(fd, frame) == len(frame))
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _SEALS)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
         return fd
     except BaseException:
         os.close(fd)
@@ -222,7 +223,7 @@ class Loan:
         require(
             stat.S_ISREG(info.st_mode)
             and info.st_uid == 0
-            and fcntl.fcntl(scope_fd, fcntl.F_GET_SEALS) == _SEALS
+            and fcntl.fcntl(scope_fd, _F_GET_SEALS) == _SEALS
             and info.st_size == _FRAME.size
         )
         fields = _FRAME.unpack(os.pread(scope_fd, _FRAME.size, 0))

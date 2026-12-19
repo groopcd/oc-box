@@ -134,7 +134,7 @@ def _record(fd, expected, boot, source, runner):
         and info.st_uid == 0
         and not info.st_mode & 0o7022
         and 0 < info.st_size <= 4096
-        and fcntl.fcntl(fd, fcntl.F_GET_SEALS) == placement._SEALS
+        and fcntl.fcntl(fd, placement._F_GET_SEALS) == placement._SEALS
     )
     raw = os.pread(fd, info.st_size, 0)
     _require(len(raw) == info.st_size and sha256(raw).hexdigest() == expected)
@@ -210,7 +210,7 @@ def warm_sdk(archive, expected, policy, deadline_ns):
         and info.st_uid == 0
         and not info.st_mode & 0o7022
         and fcntl.fcntl(archive, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-        and fcntl.fcntl(archive, fcntl.F_GET_SEALS) == placement._SEALS
+        and fcntl.fcntl(archive, placement._F_GET_SEALS) == placement._SEALS
         and _hex(expected, _SHA)
         and policy == provision.sdk_policy_sha256()
     )

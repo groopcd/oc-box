@@ -1,12 +1,58 @@
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from tools import check_upstream_opencode as upstream
+
+
+class UpstreamWorkflowTests(unittest.TestCase):
+    def test_only_the_scheduled_reporting_path_can_write_issues(self):
+        workflow = (
+            Path(__file__).resolve().parents[1]
+            / ".github/workflows/upstream-opencode.yml"
+        ).read_text()
+        sections = re.split(
+            r"^  ([a-z_]+):\n", workflow.split("\njobs:\n", 1)[1], flags=re.M
+        )
+        jobs = dict(zip(sections[1::2], sections[2::2]))
+        report, record, verdict = (
+            jobs[name] for name in ("report", "record", "verdict")
+        )
+
+        for path, event in ((report, "workflow_dispatch"), (record, "schedule")):
+            with self.subTest(event=event):
+                self.assertIn("    needs: [discover, compatibility]\n", path)
+                self.assertIn(
+                    "    if: >-\n"
+                    f"      !cancelled() && github.event_name == '{event}' &&\n"
+                    "      needs.discover.outputs.has_versions == 'true'\n",
+                    path,
+                )
+        self.assertIn("    permissions:\n      contents: read\n    outputs:\n", report)
+        self.assertNotIn("GH_TOKEN:", report)
+        self.assertIn("check_upstream_opencode.py report --out", report)
+        self.assertEqual(workflow.count("issues: write"), 1)
+        self.assertIn(
+            "    permissions:\n      contents: read\n      issues: write\n", record
+        )
+        self.assertIn("GH_TOKEN: ${{ github.token }}", record)
+        self.assertIn("check_upstream_opencode.py report --record --out", record)
+
+        self.assertIn("    needs: [report, record]\n", verdict)
+        self.assertIn(
+            "!cancelled() && (needs.report.result == 'success' || needs.record.result == 'success')",
+            verdict,
+        )
+        for output in ("verdict", "details"):
+            self.assertIn(
+                f"needs.report.outputs.{output} || needs.record.outputs.{output}",
+                verdict,
+            )
 
 
 class UpstreamDiscoveryTests(unittest.TestCase):

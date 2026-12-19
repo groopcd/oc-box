@@ -284,7 +284,7 @@ def check_archives(directory):
         core_reqs = [r for r in requirements if "extra ==" not in r]
         extra_reqs = [r for r in requirements if "extra ==" in r]
         assert len(core_reqs) == 3, requirements
-        assert any(r.startswith("cryptography>=44") for r in core_reqs), requirements
+        assert "cryptography>=51.0.1" in core_reqs, requirements
         for dependency, lower, upper in (
             ("textual", ">=8.2.8", "<9"),
             ("pyte", ">=0.8.2", "<0.9"),
@@ -294,10 +294,7 @@ def check_archives(directory):
                 for r in core_reqs
             ), requirements
         assert len(extra_reqs) == 3, requirements
-        assert any(
-            r.startswith("cryptography>=44") and 'extra == "vault"' in r
-            for r in extra_reqs
-        ), requirements
+        assert 'cryptography>=51.0.1; extra == "vault"' in extra_reqs, requirements
         for dependency, lower, upper in (
             ("textual", ">=8.2.8", "<9"),
             ("pyte", ">=0.8.2", "<0.9"),
@@ -691,7 +688,7 @@ def check(directory, *, with_vault=False, with_tui=False):
         environment = work / "venv"
         home = work / "home"
         home.mkdir()
-        venv.EnvBuilder(with_pip=True).create(environment)
+        venv.EnvBuilder(with_pip=True, symlinks=True).create(environment)
         python = environment / "bin/python"
         # A positive allowlist also makes leaked parent provider credentials
         # unavailable to test commands or package installation subprocesses.
