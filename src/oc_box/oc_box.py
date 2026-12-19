@@ -7915,18 +7915,29 @@ def purge(path, data, args, *, before_effects=None):
             raise BoxError("Purge cancelled.")
     # Refusal here must not enter the ordinary stop in the finally below.
     before_effects()
+    sync_source = (
+        inspect_owned(data)
+        if not standalone
+        and not (args.delete_sessions or args.all)
+        and not skip_history
+        and project.is_dir()
+        else None
+    )
+    if sync_source:
+        try:
+            opencode_compat.require_runtime_release(
+                data.get("opencode_version", "1.0.0")
+            )
+        except ValueError as exc:
+            raise BoxError(
+                f"{exc} Run a normal launch or 'oc-box sync' with a patched host "
+                "release before purge; no resources were deleted."
+            ) from None
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
-        if (
-            not standalone
-            and not (args.delete_sessions or args.all)
-            and not skip_history
-            and inspect_owned(data)
-            and Path(data["project"]).is_dir()
-        ):
-            info = inspect_owned(data)
-            if not info["State"]["Running"]:
+        if sync_source:
+            if not sync_source["State"]["Running"]:
                 podman("start", data["container"], capture=True)
             sync_sessions(path, data)
     finally:

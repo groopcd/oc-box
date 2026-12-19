@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -106,6 +107,27 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
                     self.fail("An affected native service accepted a named lease.")
             preflight.assert_not_called()
             socket.assert_not_called()
+
+    def test_plain_purge_retains_an_affected_guest_instead_of_starting_its_server(self):
+        data = {**self.data, "opencode_version": "2.2.5"}
+        box.atomic_json(self.path, data)
+        args = SimpleNamespace(yes=True, delete_sessions=False, all=False)
+        with (
+            patch.object(box, "detect_opencode_release", return_value="2.6.4"),
+            patch.object(
+                box, "inspect_owned", return_value={"State": {"Running": False}}
+            ),
+            patch.object(box, "podman") as podman,
+            patch.object(box, "sync_sessions") as sync,
+            patch.object(box, "stop_container") as stop,
+            patch.object(box, "remove_resources") as remove,
+            self.assertRaisesRegex(box.BoxError, "at least stable 2.2.6"),
+        ):
+            box.purge(self.path, data, args, before_effects=lambda: None)
+        for operation in (podman, sync, stop, remove):
+            operation.assert_not_called()
+        self.assertTrue(self.path.is_file())
+        self.assertTrue(self.project.is_dir())
 
     def test_v2_local_database_path_handler_never_elects_a_service(self):
         for release in ("2.2.6", "2.2.7"):
