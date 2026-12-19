@@ -54,6 +54,11 @@ class DashboardBackendTests(unittest.TestCase):
             run=Mock(),
         )
         self.backend = backend.DashboardBackend(self.box)
+        executable = patch.object(
+            self.backend, "_admitted_host_executable", return_value="opencode"
+        )
+        executable.start()
+        self.addCleanup(executable.stop)
 
     def test_construction_and_empty_inventory_never_discover_or_start_services(self):
         self.assertEqual(self.backend.inventory(), [])
@@ -179,6 +184,18 @@ class DashboardBackendTests(unittest.TestCase):
         with self.assertRaises(backend.DashboardError) as caught:
             self.backend.host_request("GET", "/api/info")
         self.assertNotIn("never-display", str(caught.exception))
+
+    def test_explicit_host_api_does_not_start_an_affected_release(self):
+        dashboard = backend.DashboardBackend(self.box)
+        with (
+            patch.object(backend.shutil, "which", return_value="/bin/opencode"),
+            patch.object(
+                backend.runtime_safeguard, "read_version", return_value="2.2.5"
+            ),
+            self.assertRaisesRegex(backend.DashboardError, "at least stable 2.2.6"),
+        ):
+            dashboard.host_request("GET", "/api/info")
+        self.box.run.assert_not_called()
 
     def test_host_connection_pins_process_and_refuses_after_disconnect(self):
         info = {"version": "2.2.6", "pid": 42}

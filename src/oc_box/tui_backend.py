@@ -1154,6 +1154,19 @@ class DashboardBackend:
         self._issue_fix_approvals(reviews, collection, resource_fix._REVIEW_EPOCH)
         return report
 
+    def _admitted_host_executable(self, env):
+        path = env.get("PATH") or os.defpath
+        executable = shutil.which("opencode", path=path)
+        if executable is not None:
+            try:
+                release = runtime_safeguard.read_version(
+                    self.box, executable, path=path
+                )
+                opencode_compat.require_runtime_release(release)
+            except (self.box.BoxError, ValueError) as exc:
+                raise DashboardError(str(exc)) from None
+        return executable
+
     def host_request(self, method, target, value=None):
         """Explicit host connection; native CLI may start its normal host service.
 
@@ -1165,7 +1178,10 @@ class DashboardBackend:
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
         env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-        command = ["opencode", "api", method.lower(), target]
+        executable = self._admitted_host_executable(env)
+        if executable is None:
+            raise DashboardError("Host OpenCode API unavailable or unsupported.")
+        command = [executable, "api", method.lower(), target]
         if value is not None:
             command.extend(["--data", json.dumps(value)])
         try:
@@ -1199,16 +1215,9 @@ class DashboardBackend:
                 return None
         elif _clean_abs_path(env.get("HOME")) is None:
             return None
-        executable = shutil.which("opencode", path=env.get("PATH") or os.defpath)
+        executable = self._admitted_host_executable(env)
         if not executable:
             return None
-        try:
-            release = runtime_safeguard.read_version(
-                self.box, executable, path=env.get("PATH") or os.defpath
-            )
-            opencode_compat.require_runtime_release(release)
-        except (self.box.BoxError, ValueError) as exc:
-            raise DashboardError(str(exc)) from None
         return _EphemeralHostService(executable, env)
 
     def _ephemeral_host_connection_request(self, service, method, target, value=None):
