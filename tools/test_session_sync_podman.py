@@ -2660,7 +2660,7 @@ class RecoveryHarness(Harness):
             self.source_fence = True
         return response
 
-    def observe_popen(self, command, *args, **options):
+    def observe_popen(self, command, *args, spawn=None, **options):
         reader = (
             self.closed.is_set()
             and (self.box.PACKAGE / "history_reader.py").read_text() in command
@@ -2682,7 +2682,8 @@ class RecoveryHarness(Harness):
             )
         if reader:
             self.reader_attempts += 1
-        child = self.raw_popen(command, *args, **options)
+        launch = self.raw_popen if spawn is None else spawn
+        child = launch(command, *args, **options)
         if reader:
             self.readers.append(child)
         return child
@@ -2746,6 +2747,7 @@ class RecoveryHarness(Harness):
         self.raw_run, self.raw_popen = self.box.run, subprocess.Popen
         self.raw_api, self.raw_shutdown = self.service.api, self.service.Owner.shutdown
         self.raw_recovery = self.box.history_recovery.recover
+        wait_history = self.service.wait_history
         publish = self.service.Owner.publish
         unchanged = self.box.workspace_control.unchanged
         owner_thread = threading.get_ident()
@@ -2782,13 +2784,32 @@ class RecoveryHarness(Harness):
 
             return forward
 
+        def wait_full_budget(*args, **options):
+            # The launcher only opts the unwrapped waiter into fast-fail. Keep
+            # this historical fixture on the real default 30-second wait.
+            require(not options.get("after_exit_cancel", False))
+            return wait_history(*args, **options)
+
+        class ObservedPopen(self.raw_popen):
+            # Preserve the process type while observing real launches. The owner
+            # checks for a native Popen before exposing its live history worker.
+            def __init__(process, command, *args, **options):
+                initialize = super().__init__
+
+                def spawn(*args, **options):
+                    initialize(*args, **options)
+                    return process
+
+                self.observe_popen(command, *args, spawn=spawn, **options)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(self.f.no_vault_probe())
             for target, name, replacement in (
                 (self.box, "run_tui", client),
                 (self.box, "run", self.observe_run),
-                (subprocess, "Popen", self.observe_popen),
+                (subprocess, "Popen", ObservedPopen),
                 (self.service, "api", self.observe_api),
+                (self.service, "wait_history", wait_full_budget),
                 (self.box.history_recovery, "recover", self.observe_recovery),
                 (self.service.Owner, "publish", published),
                 (self.box.workspace_control, "unchanged", stop_intent),

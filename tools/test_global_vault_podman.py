@@ -59,6 +59,7 @@ from tools.native_host_profile import (
     native_identity,
 )
 from tools.test_v2_podman import (
+    ARCHIVE_CONTROL_ENV,
     digest_home,
     native_env,
     storage_config,
@@ -860,6 +861,7 @@ env['OPENCODE_CONFIG_CONTENT']=json.dumps({'snapshots':False,'formatter':False,'
         assert os.environ.get(name) == '1'
         env[name]=os.environ[name]
 """
+    code += ARCHIVE_CONTROL_ENV
     code += "os.execve(binary,[binary,*sys.argv[1:]],env)\n"
     return (
         "#!"

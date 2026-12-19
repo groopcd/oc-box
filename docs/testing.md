@@ -2232,6 +2232,9 @@ real verified host archives and final stopped state. The cancellation case uses
 independent control processes; the stop process is preloaded but cannot invoke
 the CLI until the real timeout/owner closure, then publishes intent before held
 admission is released. Missing reproduction is a failure, not a drained-job pass.
+The host runner wraps the native waiter to exercise its full default budget rather
+than the opt-in exit-cancel fast-fail path. The wrapper does not supply a timeout
+value or substitute a readiness result.
 Only forwarding observers are permitted; selector support must preserve actual
 production fences, never manufacture them. Reports retain fixed categories and
 source/native/runner identities, never argv/env/transcripts.

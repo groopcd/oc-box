@@ -631,6 +631,11 @@ class CardLayoutTests(FastAsyncioTestCase):
                 self.assertFalse(pressure.collapsed)
                 self.assertFalse(details.collapsed)
                 self.assertEqual(ws_card.region.height, inspector.region.height)
+                host_cards = app.query_one("#system-report")
+                self.assertEqual(
+                    host_cards.region.height,
+                    len(host_cards.render().plain.splitlines()),
+                )
                 self.assertEqual(activity_card.region.bottom, dashboard.region.bottom)
 
     async def test_wide_threshold_many_workspaces_and_session_lease_keep_layout_flush(

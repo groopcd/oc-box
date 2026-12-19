@@ -550,8 +550,8 @@ def service_session_catalog(request):
         cursors.add(cursor)
 
 
-def verified_web_sessions(request, members):
-    """Read-only membership intersection, with native GET identity verification."""
+def verified_web_sessions(request, members, *, directory=None):
+    """Verify catalog members, or stop at the first eligible open workspace tab."""
     if (
         not isinstance(members, list)
         or len(members) > 4096
@@ -564,11 +564,11 @@ def verified_web_sessions(request, members):
         or len(set(members)) != len(members)
     ):
         raise FixedError(INVENTORY_ENTRY)
-    catalog = {info["id"] for info in service_session_catalog(request)}
+    if directory is None:
+        catalog = {info["id"] for info in service_session_catalog(request)}
+        members = [ident for ident in members if ident in catalog]
     verified = []
     for ident in members:
-        if ident not in catalog:
-            continue
         try:
             reply = request("GET", "/api/session/" + quote(ident, safe=""))
         except HTTPError as error:
@@ -581,7 +581,14 @@ def verified_web_sessions(request, members):
         info = web_session_info(reply.get("data"))
         if info["id"] != ident:
             raise FixedError(INVENTORY_INCONSISTENT)
-        verified.append(info)
+        if directory is None:
+            verified.append(info)
+        elif (
+            info["location"]["directory"] == directory
+            and info.get("parentID") is None
+            and info["time"].get("archived") is None
+        ):
+            return [info]
     return verified
 
 
@@ -2319,11 +2326,13 @@ def main(argv):
                 else checked_export(request, settings["session"])
             )
             print(json.dumps(value, separators=(",", ":")), flush=True)
-    elif action == "web-sessions":
+    elif action in ("web-sessions", "open-tab-sessions"):
         settings = json.load(sys.stdin)
-        # Mandatory existing endpoint: never discover/start a service here.
+        tabs = action == "open-tab-sessions"
         value = verified_web_sessions(
-            endpoint_request(settings["endpoint"]), settings["members"]
+            endpoint_request(settings["endpoint"], no_redirect=tabs),
+            settings["members"],
+            directory=settings["directory"] if tabs else None,
         )
         print(json.dumps(value), flush=True)
     elif action == "interrupted-repair-probe" and (

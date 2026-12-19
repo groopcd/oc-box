@@ -175,12 +175,18 @@ class LogRaw(_CurrentLogSelection, SelectableRichLog):
 class _StatusDashboard(VerticalScroll):
     def on_resize(self, _event):
         if self.app.is_running:
-            self.app._sync_status_layout()
+            # The host cards can change height when their new width is rendered.
+            self.call_after_refresh(self.app._sync_status_layout)
 
 
+LIVE_LIMIT_STEPS = (
+    ("cpu", "0.5 core"),
+    ("memory", "1 GiB"),
+    ("pids", f"{tui_limits.PIDS_STEP} PIDs"),
+)
 LIMIT_STEPS = {
     f"limit-{resource}-{action}": (resource, direction)
-    for resource in ("cpu", "memory")
+    for resource, _ in LIVE_LIMIT_STEPS
     for action, direction in (("less", -1), ("more", 1))
 }
 SAVED_LIMITS_UNAVAILABLE = (
@@ -692,7 +698,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     .card { border: round $primary 25%; background: $surface; padding: 0 1; }
     .card-title { height: 1; color: $primary; text-style: bold; }
     .card-caption { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
-    #workspace-card { width: 1fr; height: 16; margin-right: 1; }
+    #workspace-card { width: 1fr; height: 17; margin-right: 1; }
     #workspace-card-header { height: 1; }
     #workspace-card-header .card-title { width: 1fr; text-wrap: nowrap;
       text-overflow: ellipsis; }
@@ -713,6 +719,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
       width: 7; height: 1; margin-right: 2; background: $surface; }
     #limit-cpu-controls { offset: 0 3; }
     #limit-memory-controls { offset: 0 6; }
+    #limit-pids-controls { offset: 0 8; }
     #workspace-limit-card .limit-step-row Button { width: 3; min-width: 0;
       height: 1; padding: 0; border: none; }
     #workspace-limit-card .limit-step-row Button:focus,
@@ -1002,10 +1009,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                     yield WorkspaceInspector(
                                         "workspace", id="full-diagnostics"
                                     )
-                                    for resource, step in (
-                                        ("cpu", "0.5 core"),
-                                        ("memory", "1 GiB"),
-                                    ):
+                                    for resource, step in LIVE_LIMIT_STEPS:
                                         with Horizontal(
                                             id=f"limit-{resource}-controls",
                                             classes="limit-step-row",
@@ -1018,7 +1022,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 button = Button(
                                                     label,
                                                     id=f"limit-{resource}-{action}",
-                                                    tooltip=f"Stage {step} {action} {resource}; "
+                                                    tooltip=f"Stage {step} {action}; "
                                                     "changes only on Apply.",
                                                     disabled=True,
                                                     compact=True,
@@ -1486,11 +1490,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         source_text = self._text_snapshots.get(
             "#workspace-source-context", "Native sessions: not connected."
         )
+        # WorkspaceInspector has eleven content rows (or one empty-state row)
+        # plus its top and bottom borders.
+        diag_h = 13 if item else 3
 
         if not compact:
             inspector_w = min(58, max(36, round(base_w * 0.42)))
             inspector_w = min(inspector_w, max(36, base_w - 65))
-            diag_h = 12 if item else 3
             source_h = self._wrapped_lines(source_text, max(1, inspector_w - 2))
             overview_h = diag_h + source_h + 3
             half_w = max(1, (base_w - 1) // 2)
@@ -1546,7 +1552,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         else:
             side_by_side = not p_open and not d_open and base_w >= 82
             p_h = d_h = None
-            diag_h = 12 if item else 3
             source_h = self._wrapped_lines(source_text, max(1, base_w - 2))
             inspector_h = 1 if inspector.collapsed else (1 + diag_h + source_h + 3)
             if not p_open and not d_open:
@@ -1600,6 +1605,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
         layout_key = (
             compact,
+            system_h,
             inspector_width_style,
             ws_h,
             side_by_side,
@@ -1611,6 +1617,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
         if layout_key != self._status_layout_key:
             self._status_layout_key = layout_key
+            # Use the measured rows for layout too: an automatic height can
+            # retain wrapping from before a resize or scrollbar change.
+            system.styles.height = system_h
             inspector.styles.width = inspector_width_style
             workspace_card.styles.height = ws_h
             details_row.set_class(side_by_side, "-side-by-side")
@@ -2718,7 +2727,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             or not callable(getattr(self.backend, "apply_live_limits", None))
         ):
             return None
-        return tui_limits.LimitTarget.from_report(item)
+        return tui_limits.LimitTarget.from_report(item, include_pids=True)
 
     def _render_limits(self, item):
         target = self._limit_target(item)
@@ -2730,7 +2739,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             )
         editable = target is not None and not self._resource_change_busy()
         candidate = (draft or tui_limits.LimitDraft(target)) if editable else None
-        for resource in ("cpu", "memory"):
+        for resource, _ in LIVE_LIMIT_STEPS:
             self.query_one(f"#limit-{resource}-controls", Horizontal).display = (
                 item is not None
             )
@@ -2739,7 +2748,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 not candidate or candidate.step(resource, direction) == candidate
             )
         self.query_one(WorkspaceInspector).show_limit_draft(
-            draft.captions() if draft else ("", ""), controls=item is not None
+            draft.captions() if draft else ("", "", ""), controls=item is not None
         )
         apply = self.query_one("#apply-live-limits", Button)
         apply.disabled = not (editable and draft and draft.pending)
@@ -2816,13 +2825,16 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._limit_recheck = outcome != "verified"
         if outcome == "verified":
             for item in self.report["workspaces"]:
-                if tui_limits.LimitTarget.from_report(item) != draft.target:
+                observed = tui_limits.LimitTarget.from_report(item, include_pids=True)
+                if observed != draft.target:
                     continue
                 changes = {}
                 if draft.cpu is not None:
                     changes["cpu_cores"] = draft.cpu / tui_limits.CPU_UNIT
                 if draft.memory is not None:
                     changes["memory_bytes"] = draft.memory
+                if draft.pids is not None:
+                    changes["pids"] = draft.pids
                 for key in ("limits", "effective_limits"):
                     item[key] = {**(item.get(key) or {}), **changes}
                 break
@@ -4318,6 +4330,17 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         elif sessions is not None:
             picker.set_sessions(sessions)
 
+    def _terminal_attachment_refused(self, workspace, error):
+        if error.reason != "owner-session-unselected":
+            self._message(str(error))
+            return
+        if (
+            self.selected == workspace
+            and self.query_one("#content", TabbedContent).active == "terminals"
+        ):
+            self._message(str(error))
+            self._confirm_terminal(selected=True)
+
     @work(thread=True, group="terminal-connect", exit_on_error=False)
     def open_terminal(self, workspace, target):
         if self.read_only or self._terminal_busy:
@@ -4331,7 +4354,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 handle = None
         except TerminalAttachmentError as error:
             if self.is_running:
-                self.call_from_thread(self._message, str(error))
+                self.call_from_thread(
+                    self._terminal_attachment_refused, workspace, error
+                )
         except Exception:
             if self.is_running:
                 self.call_from_thread(

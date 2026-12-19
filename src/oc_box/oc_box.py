@@ -8115,6 +8115,12 @@ def parser():
         help="with terminal, open the restricted maintenance shell instead of a V2 live session client",
     )
     result.add_argument(
+        "--session",
+        dest="terminal_session",
+        metavar="ID",
+        help="with terminal, attach to this verified session in the running V2 workspace",
+    )
+    result.add_argument(
         "--auto-update",
         choices=("on", "off"),
         help="with upgrade, toggle automatic updates for a GitHub installation (not a Python package)",
@@ -9747,6 +9753,26 @@ def _main_command(args, argv):
         raise BoxError(_WEB_ORDER_ERROR)
     if args.maintenance and args.command != "terminal":
         raise BoxError("--maintenance applies only to terminal.")
+    if args.command == "terminal" and args.new:
+        raise BoxError(
+            "'oc-box terminal' attaches to an existing session. Create a conversation "
+            "in OpenCode, then attach with 'oc-box terminal --session ID'."
+        )
+    if args.terminal_session is not None:
+        if (
+            args.command != "terminal"
+            or args.maintenance
+            or args.status
+            or args.about
+            or args.version
+        ):
+            raise BoxError(
+                "--session requires 'oc-box terminal' without --maintenance."
+            )
+        if len(args.terminal_session) > 203 or not valid_session_id(
+            args.terminal_session
+        ):
+            raise BoxError("--session must be a valid native session ID.")
     if args.image_preview is not None and (
         args.command not in ("start", "reset")
         or args.status
@@ -10653,9 +10679,24 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
-                selected_session = workspace_service.require_session(
-                    sys.modules[__name__], connection
-                )
+                selected_session = args.terminal_session
+                if selected_session is None:
+                    selected_session = workspace_service.require_session(
+                        sys.modules[__name__], connection
+                    )
+                else:
+                    try:
+                        matches = workspace_service.terminal_session_matches(
+                            sys.modules[__name__], data, connection, selected_session
+                        )
+                    except (BoxError, OSError, ValueError, subprocess.SubprocessError):
+                        raise BoxError(
+                            "Could not verify the requested session with the running workspace."
+                        ) from None
+                    if not matches:
+                        raise BoxError(
+                            "The requested session does not match this workspace's project directory."
+                        )
                 command = workspace_service.client_command(
                     sys.modules[__name__],
                     data,
@@ -10836,6 +10877,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     return workspace_service.web_session(
                         sys.modules[__name__], data, connection, args
                     )
+    if args.terminal_session is not None:
+        raise BoxError(
+            "'oc-box terminal --session' requires a ready OpenCode 2.x workspace."
+        )
     if recheck_route is not None:
         recheck_route()
     with workspace_lock(path), contextlib.ExitStack() as launch_context:
