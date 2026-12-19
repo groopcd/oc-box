@@ -10,6 +10,7 @@ on:
         options:
           - quick
           - full
+          - studio-browser-files
 
 permissions:
   contents: read
@@ -125,6 +126,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "stage-source failed with exit code $LASTEXITCODE" }
 
       - name: Phase 2 — Install, doctor, vault PTY, and V1/V2 smoke checks inside WSL2
+        if: ${{ inputs.profile != 'studio-browser-files' }}
         run: |
           $ErrorActionPreference = 'Stop'
           wsl.exe -d $env:WSL_DISTRO -u tester -- python3 -B /home/tester/src/oc-box/tools/wsl2_ci_checks.py phase2 `
@@ -148,6 +150,7 @@ jobs:
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Phase 3a — Live rootless Podman fixtures and ext4 vs Windows DrvFs boundaries
+        if: ${{ inputs.profile != 'studio-browser-files' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $drvfsWin = Join-Path $env:WSL_WORK_DIR 'drvfs-probe'
@@ -185,7 +188,7 @@ jobs:
           if ($winContent -ne 'drvfs-ok') { throw "Unexpected DrvFs sentinel content on Windows: $winContent" }
 
       - name: Phase 3b — Windows Host to WSL2 127.0.0.1 Studio loopback forwarding probe
-        if: ${{ !cancelled() && steps.stage_source.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.profile != 'studio-browser-files' && steps.stage_source.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $bridgeWin = Join-Path $env:WSL_WORK_DIR 'studio-bridge'
@@ -372,6 +375,27 @@ jobs:
           wsl.exe -d $env:WSL_DISTRO -u root -- cp /tmp/wsl2-phase3c-report.json $reportWsl
           if ($LASTEXITCODE -ne 0) { throw "copying phase3c report failed" }
 
+      - name: Verify published Studio attachment drafts in Windows Edge
+        if: ${{ inputs.profile == 'studio-browser-files' }}
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wheel = '/home/tester/tmp/oc_box-2.1.84.dev0-py3-none-any.whl'
+          $source = 'https://files.pythonhosted.org/packages/0d/85/61394af262d5ad8418dce67513691fe8362ba88301c930028135116e76f3/oc_box-2.1.84.dev0-py3-none-any.whl'
+          wsl.exe -d $env:WSL_DISTRO -u tester '--' curl '-fsSL' '--max-time' '45' '-o' $wheel $source
+          if ($LASTEXITCODE -ne 0) { throw 'The published wheel download failed.' }
+          $venv = Join-Path $env:WSL_WORK_DIR 'edge-probe-venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the browser probe environment.' }
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m pip install '--only-binary=:all:' '--quiet' 'playwright==1.57.0'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not provision the browser driver.' }
+          & $python -B tools/wsl2_studio_attachment_browser.py --distro $env:WSL_DISTRO `
+            --host /home/tester/src/oc-box/tools/wsl2_studio_attachment_host.py --wheel $wheel `
+            --opencode /home/tester/tmp/opencode-bins/v2/node_modules/.bin/opencode `
+            --report (Join-Path $env:WSL_REPORT_DIR 'windows-edge-studio-files.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Studio browser attachment checks were incomplete.' }
+
       - name: Teardown dedicated WSL2 distro
         if: always()
         run: |
@@ -379,6 +403,7 @@ jobs:
           if ($env:WSL_DISTRO) {
             wsl.exe --terminate $env:WSL_DISTRO 2>$null
             wsl.exe --unregister $env:WSL_DISTRO 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'Dedicated WSL fixture unregister could not be verified.' }
           }
 
       - name: Upload sanitized WSL2 acceptance reports

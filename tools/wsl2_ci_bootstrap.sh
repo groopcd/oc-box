@@ -226,13 +226,13 @@ cmd_stage_source() {
   [[ "$actual_sha" == "$expected_sha" ]] || die "staged SHA mismatch: $actual_sha != $expected_sha"
   [[ -z "$(git -C "$repo_dest" status --porcelain)" ]] || die "staged repo is dirty"
 
-  # Install unmodified OpenCode V1 (1.19.5) and V2 (2.2.6) without npm lifecycle scripts (matches ci.yml).
+  # Install unmodified OpenCode V1 (1.19.5) and V2 (2.6.4) without npm lifecycle scripts.
   npm install --prefix "$opencode_dir/v1" --ignore-scripts --no-audit --no-fund opencode-ai@1.19.5
   mkdir -p "$opencode_dir/v1/node_modules/.bin"
   ln -sf ../opencode-linux-x64/bin/opencode "$opencode_dir/v1/node_modules/.bin/opencode"
   test -x "$opencode_dir/v1/node_modules/.bin/opencode"
 
-  npm install --prefix "$opencode_dir/v2" --ignore-scripts --no-audit --no-fund @opencode/cli@2.2.6
+  npm install --prefix "$opencode_dir/v2" --ignore-scripts --no-audit --no-fund @opencode/cli@2.6.4
   mkdir -p "$opencode_dir/v2/node_modules/.bin"
   ln -sf ../@opencode/cli-linux-x64/bin/opencode "$opencode_dir/v2/node_modules/.bin/opencode"
   test -x "$opencode_dir/v2/node_modules/.bin/opencode"
