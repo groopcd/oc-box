@@ -22,9 +22,10 @@ _FRAME = "stock-original-area-frame-unverified"
 _RETIREMENT = "stock-original-area-retirement-unverified"
 _REVIEW_SECONDS = 60
 _STOP_RESERVE = 0.5
-_SEALS = (
-    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-)
+# Linux fcntl UAPI; some Python builds do not export the seal names.
+_F_ADD_SEALS = 1033
+_F_GET_SEALS = 1034
+_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 
 
 class AreaUnverified(Exception):
@@ -159,7 +160,7 @@ def _packed_frame(request, frame, deadline):
     fd = frame.fd
     _require(
         not _call(os.get_inheritable, _FRAME, fd)
-        and _call(fcntl.fcntl, _FRAME, fd, fcntl.F_GET_SEALS) & _SEALS == _SEALS,
+        and _call(fcntl.fcntl, _FRAME, fd, _F_GET_SEALS) & _SEALS == _SEALS,
         _FRAME,
     )
     info = _call(os.fstat, _FRAME, fd)

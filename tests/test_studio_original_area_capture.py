@@ -11,6 +11,7 @@ from tools.studio_installed_fixture import original_area_capture as area
 
 
 _RECTS = visible._CROPS
+_F_SEAL_SEAL = 0x0001
 
 
 class FixtureProducer:
@@ -30,12 +31,7 @@ class FixtureProducer:
         self.retire = Mock(side_effect=self._retire)
         self.layout = {}
         self.padding = b""
-        self.seals = (
-            fcntl.F_SEAL_SEAL
-            | fcntl.F_SEAL_SHRINK
-            | fcntl.F_SEAL_GROW
-            | fcntl.F_SEAL_WRITE
-        )
+        self.seals = _F_SEAL_SEAL | 0x0002 | 0x0004 | 0x0008  # plus SHRINK, GROW, WRITE
 
     def capture(self, **changes):
         return area.AreaCapture(
@@ -63,7 +59,7 @@ class FixtureProducer:
         try:
             written = os.write(fd, packed + self.padding)
             assert written == len(packed) + len(self.padding)
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, self.seals)
+            fcntl.fcntl(fd, area._F_ADD_SEALS, self.seals)
         except BaseException:
             os.close(fd)
             raise
@@ -205,7 +201,7 @@ class AreaCaptureTests(unittest.TestCase):
                 None,
             ),
             ("extra descriptor bytes", {}, b"outside crop", None),
-            ("mutable descriptor", {}, b"", fcntl.F_SEAL_SEAL),
+            ("mutable descriptor", {}, b"", _F_SEAL_SEAL),
         )
         for case, layout, padding, seals in cases:
             with self.subTest(case=case), patch.object(area.os, "pread") as read:

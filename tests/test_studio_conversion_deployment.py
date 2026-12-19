@@ -82,7 +82,7 @@ class DeploymentTests(TestCase):
             os.write(archive, archive_bytes)
             fcntl.fcntl(
                 archive,
-                fcntl.F_ADD_SEALS,
+                inputs.placement._F_ADD_SEALS,
                 inputs.placement._SEALS,
             )
             archive_fd = files.enter_context(
@@ -183,7 +183,9 @@ class DeploymentTests(TestCase):
                         os.write(alternate, replacement)
                         if mutation == "concatenated-sdk":
                             fcntl.fcntl(
-                                alternate, fcntl.F_ADD_SEALS, inputs.placement._SEALS
+                                alternate,
+                                inputs.placement._F_ADD_SEALS,
+                                inputs.placement._SEALS,
                             )
                         candidate_sdk = files.enter_context(
                             open(f"/proc/self/fd/{alternate}", "rb")
@@ -195,7 +197,11 @@ class DeploymentTests(TestCase):
                     os.fchmod(descriptor, 0o400)
                     raw = json.dumps(record).encode()
                     os.write(descriptor, raw)
-                    fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, inputs.placement._SEALS)
+                    fcntl.fcntl(
+                        descriptor,
+                        inputs.placement._F_ADD_SEALS,
+                        inputs.placement._SEALS,
+                    )
                     expected = (
                         "0" * 64
                         if mutation == "expected-digest"

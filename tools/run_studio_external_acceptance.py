@@ -94,9 +94,9 @@ _APPROVAL_CERTIFICATE = struct.Struct("!4s32s16sQIIII32sI" + "QQ" * 5)
 _APPROVAL_HANDOFF_FLAG = "--studio-conversion-approval-fd"
 _APPROVAL_HANDOFF_MAGIC = b"SCA2"
 _APPROVAL_HANDOFF_FRAME = struct.Struct("!4s32s16s20s20s32s")
-_APPROVAL_HANDOFF_SEALS = (
-    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-)
+# Linux fcntl UAPI; some Python builds do not export the seal names.
+_F_GET_SEALS = 1034
+_APPROVAL_HANDOFF_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008  # SEAL, SHRINK, GROW, WRITE
 _SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)  # Linux amd64 UAPI.
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
 _SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)  # Linux amd64 UAPI.
@@ -2891,14 +2891,11 @@ def _approval_words(words):
 def _approval_bootstrap_cutoff(fd, boot):
     """Read an immutable time cap before loading the code that authenticates it."""
     row = os.fstat(fd)
-    seals = (
-        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-    )
     require(
         stat.S_ISREG(row.st_mode)
         and row.st_uid == 0
         and row.st_size == _APPROVAL_CERTIFICATE.size
-        and fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals
+        and fcntl.fcntl(fd, _F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
     )
     magic, _, observed_boot, cutoff_ns, *_ = _APPROVAL_CERTIFICATE.unpack(
         os.pread(fd, _APPROVAL_CERTIFICATE.size, 0)
@@ -3797,7 +3794,7 @@ def _receive_conversion_approval_handoff(files, fd_text, *, argv, args):
             and rec_info.st_uid == 0
             and not rec_info.st_mode & 0o7022
             and 0 < rec_info.st_size <= 4096
-            and fcntl.fcntl(record_fd, fcntl.F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
+            and fcntl.fcntl(record_fd, _F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
         )
         raw = os.pread(record_fd, rec_info.st_size, 0)
         expected_sha256 = digest_bytes.hex()
@@ -3825,7 +3822,7 @@ def _receive_conversion_approval_handoff(files, fd_text, *, argv, args):
             and not sdk_info.st_mode & 0o7022
             and 0 < sdk_info.st_size <= 256 * _MIB
             and fcntl.fcntl(sdk_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-            and fcntl.fcntl(sdk_fd, fcntl.F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
+            and fcntl.fcntl(sdk_fd, _F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
         )
         files.enter_context(rights_files.pop_all())
         return ConversionApprovalInput(
