@@ -48,7 +48,7 @@ jobs:
           # root. Never run source scripts here; the evaluator is a fresh job.
           if [[ "$LANGUAGE" == actions ]]; then test -d .github/workflows; fi
           printf 'Candidate: `%s`\n' "$CANDIDATE" >> "$GITHUB_STEP_SUMMARY"
-      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
@@ -58,7 +58,7 @@ jobs:
           config: |
             paths-ignore:
               - tests
-      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           output: ${{ runner.temp }}/oc-box-codeql
           upload: never
