@@ -75,6 +75,12 @@ summary["fixed_categories"] = sorted(set(categories))
 archive = re.findall(r"^host-archive-refusal category=([a-z-]+) mutated=(true|false) cleanup_failed=(true|false)$", text, re.MULTILINE)
 if archive:
     summary["direct_archive_refusals"] = archive[-4:]
+identity_checks = re.findall(r"^host-archive-identity-check step=([a-z-]+) line=(\d{1,5})$", text, re.MULTILINE)
+if identity_checks:
+    summary["direct_archive_identity_checks"] = identity_checks[-4:]
+oracles = re.findall(r"^host-recovery-oracle ([01]{6})$", text, re.MULTILINE)
+if oracles:
+    summary["recovery_oracle"] = [dict(zip(("timeout", "eligible", "cancelled_pairs", "not_interrupted", "minimum_elapsed", "owner_closed"), (code == "1" for code in row))) for row in oracles[-2:]]
 vault_failure = re.search(r"^global-vault fixture: FAILED phase=first-global-owning-launch stage=([a-z0-9-]+) class=([A-Za-z0-9]+) program=([A-Za-z0-9-]+) exit_code=(-?\d+|None) stderr_category=([a-z0-9-]+)", text, re.MULTILINE)
 if vault_failure:
     summary["vault_first_launch"] = dict(zip(("stage", "class", "program", "exit", "stderr_category"), vault_failure.groups()))

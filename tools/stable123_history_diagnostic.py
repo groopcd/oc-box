@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import traceback
 
 
 path = Path(sys.argv[1])
@@ -20,6 +21,29 @@ def load_source(*args, **kwargs):
     loaded = original(*args, **kwargs)
     archive = importlib.import_module("oc_box.host_archive_service")
     direct = archive.archive_session_direct
+
+    def trace_identity(method, label):
+        def observed(*args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            except archive.DirectArchiveError as exc:
+                if exc.category == "identity":
+                    location = traceback.extract_tb(exc.__traceback__)[-1].lineno
+                    print(
+                        f"host-archive-identity-check step={label} line={location}",
+                        file=diagnostic_output,
+                        flush=True,
+                    )
+                raise
+
+        return observed
+
+    archive._Child.check = trace_identity(archive._Child.check, "process")
+    archive._Child.own_socket = trace_identity(archive._Child.own_socket, "socket")
+    archive._authenticated_peer = trace_identity(
+        archive._authenticated_peer, "auth-peer"
+    )
+    archive._verify_ready = trace_identity(archive._verify_ready, "native-readiness")
 
     def observe(*args, **kwargs):
         try:
@@ -39,4 +63,28 @@ def load_source(*args, **kwargs):
 
 
 runner.load_source = load_source
+reproduction = runner.RecoveryHarness.reproduction
+
+
+def observe_reproduction(harness):
+    try:
+        return reproduction(harness)
+    except runner.Refusal:
+        facts = (
+            isinstance(harness.timeout, harness.box.HistoryWaitTimeout),
+            getattr(harness.timeout, "recovery_eligible", None) is True,
+            harness.cancelled_pairs >= 2,
+            not getattr(harness.timeout, "interrupted_foreground", False),
+            harness.elapsed >= 29,
+            harness.owner_closed is True,
+        )
+        print(
+            "host-recovery-oracle " + "".join("1" if fact else "0" for fact in facts),
+            file=diagnostic_output,
+            flush=True,
+        )
+        raise
+
+
+runner.RecoveryHarness.reproduction = observe_reproduction
 raise SystemExit(runner.main(sys.argv[2:]))
