@@ -33,11 +33,9 @@ from urllib.parse import urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 if __package__:
-    from . import lifecycle_output, native_tabs, opencode_compat, startup_output
+    from . import lifecycle_output, startup_output
 else:
     import lifecycle_output
-    import native_tabs
-    import opencode_compat
     import startup_output
 
 CONNECTION = contextvars.ContextVar("oc_box_v2_connection")
@@ -2408,6 +2406,16 @@ def wait_history(
         waiter.sleep_poll_delay()
 
 
+def _require_runtime_release(release):
+    # History readers also use this module in an isolated flat layout.
+    if __package__:
+        from . import opencode_compat
+    else:
+        import opencode_compat
+
+    opencode_compat.require_runtime_release(release)
+
+
 class Owner:
     def __init__(
         self,
@@ -2445,7 +2453,7 @@ class Owner:
 
     def __enter__(self):
         box = self.box
-        opencode_compat.require_runtime_release(self.data.get("opencode_version"))
+        _require_runtime_release(self.data.get("opencode_version"))
         if self._retained_studio is not None:
             self._retained_studio._require_held()
             if self._retained_studio._resident_requested:
@@ -2770,9 +2778,10 @@ class Owner:
     def default_session(self, *, admission=False):
         """Select an audited default, or verify only the existing binding for a lease."""
         if __package__:
-            from . import history_recovery
+            from . import history_recovery, native_tabs
         else:
             import history_recovery
+            import native_tabs
 
         with self.condition:
             previous = self.session
@@ -2845,6 +2854,11 @@ class Owner:
             threading.Thread(target=self.handle, args=(stream,), daemon=True).start()
 
     def handle(self, stream):
+        if __package__:
+            from . import native_tabs
+        else:
+            import native_tabs
+
         assert self.child is not None
         held = False
         with stream:
@@ -3059,7 +3073,7 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
     Borrowers must not close it, read additional replies, or treat a same-user
     PID and connected descriptor as proof of the native owner's generation.
     """
-    opencode_compat.require_runtime_release(data.get("opencode_version"))
+    _require_runtime_release(data.get("opencode_version"))
     safeguard = getattr(box, "runtime_safeguard", None)
     engine_env = None
     inspected = None
