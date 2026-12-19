@@ -1827,13 +1827,15 @@ workspace.
 
 For a selected running workspace, **−** / **+** by the CPU, RAM, and
 PIDs readings stage changes in half-core, 1 GiB, and 512-task steps,
-respectively.  A bracketed value shows the staged limit; usage readings
-still show the current limits.  Select **Apply** next to **Scan sizes**
-to clear the draft and apply the staged changes together in the
-background, without leaving the dashboard.  It is disabled with no
-changes, in demo or read-only mode, or for an ineligible workspace.
-Unknown and unlimited values cannot be adjusted.  Changing workspace or
-observing a different baseline discards the draft.
+respectively.  A bracketed value shows the staged limit.  The CPU, RAM,
+and PIDs bars use the observed limits; staged values do not change the
+bars.  An unavailable or unlimited PIDs cap shows ‘limit n/a’ in the
+bar.  Select **Apply** next to **Scan sizes** to clear the draft and
+apply the staged changes together in the background, without leaving the
+dashboard.  It is disabled with no changes, in demo or read-only mode,
+or for an ineligible workspace.  Unknown and unlimited values cannot be
+adjusted.  Changing workspace or observing a different baseline discards
+the draft.
 
 Apply uses local rootless Podman and verifies the same running container
 on cgroup v2.  When the runtime places the process in a verified
@@ -6821,20 +6823,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options201407
-Node: Lifecycle and persistence299963
-Node: Distribution images302382
-Node: Sessions and recovery308038
-Node: Devices and host permissions314724
-Node: Resource reports317081
-Node: Configuration and environment319421
-Node: Files330802
-Node: Exit status341712
-Node: Examples343120
-Node: Troubleshooting345288
-Node: Installation and manuals357955
-Node: Authors and license368539
-Node: See also369146
+Node: Options201526
+Node: Lifecycle and persistence300082
+Node: Distribution images302501
+Node: Sessions and recovery308157
+Node: Devices and host permissions314843
+Node: Resource reports317200
+Node: Configuration and environment319540
+Node: Files330921
+Node: Exit status341831
+Node: Examples343239
+Node: Troubleshooting345407
+Node: Installation and manuals358074
+Node: Authors and license368658
+Node: See also369265
 
 End Tag Table
 

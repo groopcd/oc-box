@@ -355,8 +355,10 @@ These views work in read-only mode. Dashboard refresh does not drive the host
 monitor or authorize a limit change.
 
 In **Selected workspace**, use **−** and **+** beside CPU, RAM, or PIDs to stage
-live limits in 0.5-core, 1 GiB, or 512-task steps. **Apply** updates the selected
-running workspace after checking the container and its cgroup. A lower PIDs limit
+live limits in 0.5-core, 1 GiB, or 512-task steps. The bars use the observed
+limits while an edit is staged; the PIDs bar shows `limit n/a` for an unavailable
+or unlimited cap. **Apply** updates the selected running workspace after
+checking the container and its cgroup. A lower PIDs limit
 must stay above the current task count. The saved workspace limits stay unchanged.
 
 **Fix**, next to **Apply**, is greyed out without a warning or critical pressure
