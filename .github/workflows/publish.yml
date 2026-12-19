@@ -33,8 +33,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  stable_host_evidence:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/candidate/stable123-host-gates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [history, snapshot, stop-cancel, vault, lifecycle]
+    env:
+      CANDIDATE_COMMIT: 789df36098f75e81de718022f377dd444fc26927
+      HOST_CHECK: ${{ matrix.check }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.CANDIDATE_COMMIT }}
+          path: candidate
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Provision the disposable unprivileged Podman host
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test ! -e /.dockerenv && test ! -e /run/.containerenv
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+          test -z "$(git -C candidate status --porcelain)"
+          apt_root=$(mktemp -d /tmp/oc-box-ci-apt.XXXXXXXX)
+          chmod 755 "$apt_root"
+          apt_config=$(python3 tools/ci_ubuntu_apt.py --output "$apt_root/config" --mirror azure --force-ipv4)
+          sudo apt-get -c "$apt_config" update
+          sudo apt-get -c "$apt_config" install -y --no-install-recommends podman passt uidmap fuse-overlayfs slirp4netns catatonit age dbus-user-session
+          account=$(id -un)
+          if ! grep -q "^${account}:" /etc/subuid; then sudo usermod --add-subuids 1000000-1065535 "$account"; fi
+          if ! grep -q "^${account}:" /etc/subgid; then sudo usermod --add-subgids 1000000-1065535 "$account"; fi
+          sudo loginctl enable-linger "$account"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          "$RUNNER_TEMP/fixture-python/bin/python" -m pip install --only-binary=:all: 'cryptography>=44'
+          npm install --prefix "$RUNNER_TEMP/native-v2" --ignore-scripts --no-audit --no-fund @opencode/cli@2.2.6
+          if [[ "$HOST_CHECK" == lifecycle ]]; then
+            npm install --prefix "$RUNNER_TEMP/native-v1" --ignore-scripts --no-audit --no-fund opencode-ai@1.19.5
+          fi
+      - name: Run the exact-source private host fixture
+        run: bash tools/stable123_host_evidence.sh
+
   candidate_resolve:
-    if: github.repository == 'groopcd/oc-box'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
