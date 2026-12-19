@@ -15,7 +15,7 @@ oc-box sync --repair-interrupted [--project PATH | --workspace ID]
 oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
-oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
+oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -1905,9 +1905,12 @@ are not host acceptance.
 
 ### terminal
 
-On V2, the default connects to the active session's native persistent shell
-terminal, also shown in OpenCode's TUI/web terminal panel. It can run concurrently
-with those clients. The currently controlled running PTY is reused (otherwise
+On V2, the default uses an eligible open workspace session. If automatic
+selection does not find one, open a conversation in OpenCode or select an
+existing session explicitly with `oc-box terminal --session ses_example`.
+In the dashboard's Terminals tab, **Choose session…** selects one explicitly.
+The native persistent shell can run concurrently with OpenCode's TUI/web
+terminal panel. The currently controlled running PTY is reused (otherwise
 the last running PTY), or a new session terminal is created when none exists.
 It uses the session project and the running server's environment. `Ctrl-]`
 detaches without ending the shell; reattach to retain shell variables and state.
@@ -3398,6 +3401,10 @@ oc-box web --ssh-host user@devbox --project /work/demo --remote-oc-box /opt/oc-b
 ```
 
 ### --session ID
+
+With `terminal`, select an existing session in the running OpenCode V2 workspace.
+The session must be verified at the workspace's native project directory.
+This option cannot be combined with `--maintenance` and does not create a conversation.
 
 With `web`, explicitly open an active native root session at the workspace's
 registered project directory. When attaching in default interactive mode

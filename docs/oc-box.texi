@@ -52,7 +52,7 @@ oc-box sync --repair-interrupted [--project PATH | --workspace ID]
 oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
-oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
+oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -665,7 +665,7 @@ The Logs tab defaults to @code{log/activity.jsonl} under the configured state ro
 
 @section terminal
 
-On V2, the default connects to the active session's native persistent shell terminal, also shown in OpenCode's TUI/web terminal panel. It can run concurrently with those clients. The currently controlled running PTY is reused (otherwise the last running PTY), or a new session terminal is created when none exists. It uses the session project and the running server's environment. @code{Ctrl-]} detaches without ending the shell; reattach to retain shell variables and state. Typing @code{exit} ends the shell. Connection takes interactive control and propagates terminal dimensions; TUI/web clients can regain control in their terminal panel. It does not forward new host credentials, refresh config/auth, or take the exclusive lifecycle lock. A ready active V2 owner is required; start @code{oc-box} or @code{oc-box web} first. Exit the attached client to release its lease without stopping other clients. Use @code{--maintenance} for the shell described below. On V1 the existing maintenance-shell default is retained.
+On V2, the default uses an eligible open workspace session. If automatic selection does not find one, open a conversation in OpenCode or select an existing session explicitly with @code{oc-box terminal --session ses_example}. In the dashboard's Terminals tab, **Choose session…** selects one explicitly. The native persistent shell can run concurrently with OpenCode's TUI/web terminal panel. The currently controlled running PTY is reused (otherwise the last running PTY), or a new session terminal is created when none exists. It uses the session project and the running server's environment. @code{Ctrl-]} detaches without ending the shell; reattach to retain shell variables and state. Typing @code{exit} ends the shell. Connection takes interactive control and propagates terminal dimensions; TUI/web clients can regain control in their terminal panel. It does not forward new host credentials, refresh config/auth, or take the exclusive lifecycle lock. A ready active V2 owner is required; start @code{oc-box} or @code{oc-box web} first. Exit the attached client to release its lease without stopping other clients. Use @code{--maintenance} for the shell described below. On V1 the existing maintenance-shell default is retained.
 
 Open an interactive maintenance shell in an existing workspace container instead of starting OpenCode. Select the current project, @code{--project PATH}, or @code{--workspace ID}. The [logging options](#launcher-diagnostics) also apply to @code{terminal}. Run from a real host terminal with TTY input/output; piped or redirected input/output is refused.
 
@@ -1248,6 +1248,8 @@ oc-box web --ssh-host user@@devbox --project /work/demo --remote-oc-box /opt/oc-
 @end example
 
 @section --session ID
+
+With @code{terminal}, select an existing session in the running OpenCode V2 workspace. The session must be verified at the workspace's native project directory. This option cannot be combined with @code{--maintenance} and does not create a conversation.
 
 With @code{web}, explicitly open an active native root session at the workspace's registered project directory. When attaching in default interactive mode without @code{--session}, Studio tries the owner's remembered session, then open terminal tabs or recent root sessions. It skips sessions that cannot be verified as active roots at that directory. If none qualify, Studio opens the workspace views without selecting a session.
 

@@ -94,7 +94,11 @@ fi
             "--auto-memory-max",
             "--auto-swap-max",
         }
-        self.assertEqual(set(self.complete("-")), main_options - reset_only)
+        self.assertEqual(
+            set(self.complete("-")), main_options - reset_only - {"--session"}
+        )
+        self.assertIn("--session", self.complete("terminal", "--"))
+        self.assertEqual(self.complete("terminal", "--session", ""), [])
         self.assertTrue(reset_only <= set(self.complete("reset", "--")))
         for command in ("start", "sync", "stop", "status"):
             self.assertTrue(reset_only.isdisjoint(self.complete(command, "--")))

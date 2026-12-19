@@ -956,7 +956,8 @@ def require_session(box, connection):
     ident = connection.get("session")
     if not box.valid_session_id(ident):
         raise box.BoxError(
-            "No open native session is selected. Open one in OpenCode or start with --new."
+            "No open native session could be verified. Open a workspace session in "
+            "OpenCode, or select one with 'oc-box terminal --session ID'."
         )
     return ident
 
@@ -1319,8 +1320,8 @@ def client_command(
     return result
 
 
-def tab_inventory(box, data, connection, *, timeout=4, engine_env=None):
-    """Read admission metadata through the existing providerless client only."""
+def tab_inventory(box, data, connection, members, *, timeout=4, engine_env=None):
+    """Check ordered admission candidates through the existing private service."""
     if connection.get("workspace") != data["id"]:
         raise box.BoxError("Native tab inventory does not match the workspace.")
     validate_endpoint(connection)
@@ -1332,7 +1333,7 @@ def tab_inventory(box, data, connection, *, timeout=4, engine_env=None):
             *_SYSTEM_PYTHON_HELPER,
             "-c",
             (box.PACKAGE / "opencode_v2_io.py").read_text(),
-            "sessions",
+            "open-tab-sessions",
             box.CONTAINER_OPENCODE,
         ],
         **({"engine_env": engine_env} if engine_env is not None else {}),
@@ -1343,6 +1344,7 @@ def tab_inventory(box, data, connection, *, timeout=4, engine_env=None):
             {
                 "directory": box.container_project(data),
                 "endpoint": {key: connection[key] for key in ("url", "password")},
+                "members": list(members),
             }
         ),
         capture=True,
@@ -1350,7 +1352,7 @@ def tab_inventory(box, data, connection, *, timeout=4, engine_env=None):
         timeout=timeout,
     )
     inventory = json.loads(result.stdout)
-    if not isinstance(inventory, list):
+    if not isinstance(inventory, list) or len(inventory) > 1:
         raise box.BoxError("Invalid native tab inventory.")
     return inventory
 
@@ -1416,6 +1418,18 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     # None convention. run still checks command failure; nonempty malformed JSON
     # must remain an error rather than being mistaken for a no-content success.
     return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def terminal_session_matches(box, data, connection, session):
+    """Verify an explicitly selected session against the attached workspace."""
+    reply = api(box, data, connection, "GET", "/api/session/" + session)
+    info = reply.get("data", reply) if isinstance(reply, dict) else None
+    location = info.get("location") if isinstance(info, dict) else None
+    return (
+        isinstance(location, dict)
+        and info.get("id") == session
+        and location.get("directory") == box.container_project(data)
+    )
 
 
 _DEFAULT_API = api
@@ -2775,12 +2789,19 @@ class Owner:
                 snapshot = native_tabs.inspect(
                     self.box, self.data, connection=self.connection, **engine_options
                 )
-                if snapshot.status == "invalid" or (
-                    snapshot.status == "valid" and not snapshot.tabs
+                if snapshot.status == "invalid":
+                    return None
+                members = snapshot.tabs
+                if previous in members:
+                    members = (previous, *(tab for tab in members if tab != previous))
+                elif snapshot.status == "missing" and self.box.valid_session_id(
+                    previous
                 ):
+                    members = (previous,)
+                if not members:
                     return None
                 inventory = tab_inventory(
-                    self.box, self.data, self.connection, **engine_options
+                    self.box, self.data, self.connection, members, **engine_options
                 )
                 return native_tabs.revalidate(
                     snapshot,

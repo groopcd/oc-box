@@ -57,7 +57,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box repair [--project PATH | --workspace ID]
      oc-box repair --workspace ID --private-home
-     oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
+     oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -2121,21 +2121,24 @@ acceptance.
 4.15 terminal
 =============
 
-On V2, the default connects to the active session's native persistent
-shell terminal, also shown in OpenCode's TUI/web terminal panel.  It can
-run concurrently with those clients.  The currently controlled running
-PTY is reused (otherwise the last running PTY), or a new session
-terminal is created when none exists.  It uses the session project and
-the running server's environment.  ‘Ctrl-]’ detaches without ending the
-shell; reattach to retain shell variables and state.  Typing ‘exit’ ends
-the shell.  Connection takes interactive control and propagates terminal
-dimensions; TUI/web clients can regain control in their terminal panel.
-It does not forward new host credentials, refresh config/auth, or take
-the exclusive lifecycle lock.  A ready active V2 owner is required;
-start ‘oc-box’ or ‘oc-box web’ first.  Exit the attached client to
-release its lease without stopping other clients.  Use ‘--maintenance’
-for the shell described below.  On V1 the existing maintenance-shell
-default is retained.
+On V2, the default uses an eligible open workspace session.  If
+automatic selection does not find one, open a conversation in OpenCode
+or select an existing session explicitly with ‘oc-box terminal --session
+ses_example’.  In the dashboard's Terminals tab, **Choose session…**
+selects one explicitly.  The native persistent shell can run
+concurrently with OpenCode's TUI/web terminal panel.  The currently
+controlled running PTY is reused (otherwise the last running PTY), or a
+new session terminal is created when none exists.  It uses the session
+project and the running server's environment.  ‘Ctrl-]’ detaches without
+ending the shell; reattach to retain shell variables and state.  Typing
+‘exit’ ends the shell.  Connection takes interactive control and
+propagates terminal dimensions; TUI/web clients can regain control in
+their terminal panel.  It does not forward new host credentials, refresh
+config/auth, or take the exclusive lifecycle lock.  A ready active V2
+owner is required; start ‘oc-box’ or ‘oc-box web’ first.  Exit the
+attached client to release its lease without stopping other clients.
+Use ‘--maintenance’ for the shell described below.  On V1 the existing
+maintenance-shell default is retained.
 
 Open an interactive maintenance shell in an existing workspace container
 instead of starting OpenCode.  Select the current project, ‘--project
@@ -3740,6 +3743,11 @@ searching remote ‘PATH’ and standard user install locations.
 
 5.17 -session ID
 ================
+
+With ‘terminal’, select an existing session in the running OpenCode V2
+workspace.  The session must be verified at the workspace's native
+project directory.  This option cannot be combined with ‘--maintenance’
+and does not create a conversation.
 
 With ‘web’, explicitly open an active native root session at the
 workspace's registered project directory.  When attaching in default
@@ -6811,22 +6819,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description6761
-Node: Commands12741
-Node: Options201175
-Node: Lifecycle and persistence299476
-Node: Distribution images301895
-Node: Sessions and recovery307551
-Node: Devices and host permissions314237
-Node: Resource reports316594
-Node: Configuration and environment318934
-Node: Files330315
-Node: Exit status341225
-Node: Examples342633
-Node: Troubleshooting344801
-Node: Installation and manuals357468
-Node: Authors and license368052
-Node: See also368659
+Node: Description6776
+Node: Commands12756
+Node: Options201407
+Node: Lifecycle and persistence299963
+Node: Distribution images302382
+Node: Sessions and recovery308038
+Node: Devices and host permissions314724
+Node: Resource reports317081
+Node: Configuration and environment319421
+Node: Files330802
+Node: Exit status341712
+Node: Examples343120
+Node: Troubleshooting345288
+Node: Installation and manuals357955
+Node: Authors and license368539
+Node: See also369146
 
 End Tag Table
 

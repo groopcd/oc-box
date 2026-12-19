@@ -1267,10 +1267,66 @@ class WorkspaceServiceTests(unittest.TestCase):
             ),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            with self.assertRaisesRegex(box.BoxError, "No open native session"):
+            with self.assertRaisesRegex(
+                box.BoxError, "No open native session"
+            ) as refusal:
                 box.main(["terminal", "--workspace", self.data["id"]])
+            self.assertIn("oc-box terminal --session ID", str(refusal.exception))
+            self.assertNotIn("--new", str(refusal.exception))
         for operation in (gateway, native, client, prepare, credentials):
             operation.assert_not_called()
+
+    def test_explicit_terminal_validates_session_directory_without_an_owner_default(
+        self,
+    ):
+        connection = {**self.connection, "session": None}
+        workspace_directory = box.container_project(self.data)
+        for directory in (workspace_directory, "/foreign"):
+            with (
+                self.subTest(directory=directory),
+                patch.object(box, "check_backend"),
+                patch.object(box, "workspace_lock") as lock,
+                contextlib.redirect_stdout(io.StringIO()),
+                patch("sys.stdin.isatty", return_value=True),
+                patch("sys.stdout.isatty", return_value=True),
+                patch.object(
+                    service, "attach", return_value=contextlib.nullcontext(connection)
+                ),
+                patch.object(
+                    service,
+                    "api",
+                    return_value={
+                        "data": {
+                            "id": "ses_explicit",
+                            "location": {"directory": directory},
+                        }
+                    },
+                ) as api,
+                patch.object(service, "client_command") as client,
+                patch("oc_box.terminal_ui.run_tui", return_value=7) as relay,
+            ):
+                args = [
+                    "terminal",
+                    "--workspace",
+                    self.data["id"],
+                    "--session",
+                    "ses_explicit",
+                ]
+                if directory == workspace_directory:
+                    self.assertEqual(box.main(args), 7)
+                    self.assertEqual(
+                        client.call_args.args[3][-2:], ["ses_explicit", directory]
+                    )
+                    relay.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(box.BoxError, "project directory"):
+                        box.main(args)
+                    client.assert_not_called()
+                    relay.assert_not_called()
+                api.assert_called_once_with(
+                    box, self.data, connection, "GET", "/api/session/ses_explicit"
+                )
+                lock.assert_not_called()
 
     def test_secondary_tui_preserves_unbound_home_instead_of_forcing_history_root(self):
         connection = {**self.connection, "session": None}
