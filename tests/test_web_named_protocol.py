@@ -110,7 +110,11 @@ class OwnerProtocolTests(unittest.TestCase):
         self.patch(patch.object(box, "inspect_owned", return_value=self.info))
         self.patch(patch.object(ui_state, "available", return_value=True))
         self.patch(
-            patch.object(service.Owner, "default_session", lambda owner: owner.session)
+            patch.object(
+                service.Owner,
+                "default_session",
+                lambda owner, *, admission=False: owner.session,
+            )
         )
         self.connector = Mock()
 
