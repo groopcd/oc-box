@@ -48,7 +48,7 @@ jobs:
       matrix:
         check: ${{ fromJSON(inputs.baseline && '["history", "vault", "lifecycle"]' || '["history", "snapshot", "stop-cancel", "vault", "lifecycle"]') }}
     env:
-      CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || '789df36098f75e81de718022f377dd444fc26927' }}
+      CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || 'bc294bbffd6b5d575fe2d7a2dd052a1ba0d2f6b9' }}
       HOST_CHECK: ${{ matrix.check }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

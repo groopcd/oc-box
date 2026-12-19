@@ -18,7 +18,9 @@ case "$HOST_CHECK" in
   history|snapshot|stop-cancel)
     extra=()
     if [[ "$HOST_CHECK" != history ]]; then extra+=(--history-recovery-case "$HOST_CHECK"); fi
-    command=("$python" -I -B "$GITHUB_WORKSPACE/tools/test_session_sync_podman.py"
+    runner="$RUNNER_TEMP/source-pinned-history-runner.py"
+    cp "$candidate/tools/test_session_sync_podman.py" "$runner"
+    command=("$python" -I -B "$GITHUB_WORKSPACE/tools/stable123_history_diagnostic.py" "$runner"
       --source "$candidate" --expect-commit "$CANDIDATE_COMMIT" "${common[@]}" "${extra[@]}")
     ;;
   vault)
@@ -68,8 +70,14 @@ if len(reports) == 1:
     if isinstance(exits, list) and all(type(value) is int for value in exits[:12]):
         summary["launcher_exits"] = exits[:12]
 text = Path(log).read_text(errors="replace")
-categories = re.findall(r"category=([A-Za-z0-9-]{1,80})\b", text)
+categories = re.findall(r"(?<![A-Za-z0-9_])category=([A-Za-z0-9-]{1,80})\b", text)
 summary["fixed_categories"] = sorted(set(categories))
+archive = re.findall(r"^host-archive-refusal category=([a-z-]+) mutated=(true|false) cleanup_failed=(true|false)$", text, re.MULTILINE)
+if archive:
+    summary["direct_archive_refusals"] = archive[-4:]
+vault_failure = re.search(r"^global-vault fixture: FAILED phase=first-global-owning-launch stage=([a-z0-9-]+) class=([A-Za-z0-9]+) program=([A-Za-z0-9-]+) exit_code=(-?\d+|None) stderr_category=([a-z0-9-]+)", text, re.MULTILINE)
+if vault_failure:
+    summary["vault_first_launch"] = dict(zip(("stage", "class", "program", "exit", "stderr_category"), vault_failure.groups()))
 phases = re.findall(r"(?:session-history|global-vault) fixture: ([A-Za-z0-9-]{1,80})$", text, re.MULTILINE)
 if phases:
     summary["last_public_phase"] = phases[-1]
