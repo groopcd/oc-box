@@ -78,6 +78,9 @@ if archive:
 identity_checks = re.findall(r"^host-archive-identity-check step=([a-z-]+) line=(\d{1,5})$", text, re.MULTILINE)
 if identity_checks:
     summary["direct_archive_identity_checks"] = identity_checks[-4:]
+warnings = re.findall(r"^host-recovery-warning ([01]{6})$", text, re.MULTILINE)
+if warnings:
+    summary["recovery_warning"] = dict(zip(("concise", "persisted", "interrupted", "background_incomplete", "legacy_nonzero", "ordinary_success"), (code == "1" for code in warnings[-1])))
 oracles = re.findall(r"^host-recovery-oracle ([01]{6})$", text, re.MULTILINE)
 if oracles:
     summary["recovery_oracle"] = [dict(zip(("timeout", "eligible", "cancelled_pairs", "not_interrupted", "minimum_elapsed", "owner_closed"), (code == "1" for code in row))) for row in oracles[-2:]]

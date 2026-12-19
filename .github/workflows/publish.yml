@@ -53,7 +53,7 @@ jobs:
       matrix:
         check: ${{ fromJSON(inputs.baseline && '["history", "vault", "lifecycle"]' || inputs.scope == 'history-and-recovery' && '["history", "snapshot", "stop-cancel"]' || inputs.scope == 'vault' && '["vault"]' || '["history", "snapshot", "stop-cancel", "vault", "lifecycle"]') }}
     env:
-      CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || '4855054b7fe7dfc202ee605914d4a5583a23cff3' }}
+      CANDIDATE_COMMIT: ${{ inputs.baseline && '25487ce30e39244540a3d6b113bdbc0c75d8fb83' || '024a1dca6b6231ae3e8ba48b519f9fd97c111d80' }}
       HOST_CHECK: ${{ matrix.check }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

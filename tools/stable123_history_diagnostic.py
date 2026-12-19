@@ -87,4 +87,32 @@ def observe_reproduction(harness):
 
 
 runner.RecoveryHarness.reproduction = observe_reproduction
+warning_check = runner.RecoveryHarness.verify_interruption_warning
+
+
+def observe_warning(harness):
+    try:
+        return warning_check(harness)
+    except runner.Refusal:
+        output = harness.output.splitlines()
+        warning = harness.warning
+        facts = (
+            "Available history synced. Interrupted work may be incomplete." in output,
+            "Checked persisted history snapshots were synchronized after stopping the workspace."
+            in warning,
+            "Execution was interrupted; completion notices or final results may be missing."
+            in warning,
+            "Background work is not declared complete." in warning,
+            "The original history-wait failure remains nonzero." in warning,
+            any(line.startswith("History synced.") for line in output),
+        )
+        print(
+            "host-recovery-warning " + "".join("1" if fact else "0" for fact in facts),
+            file=diagnostic_output,
+            flush=True,
+        )
+        raise
+
+
+runner.RecoveryHarness.verify_interruption_warning = observe_warning
 raise SystemExit(runner.main(sys.argv[2:]))
