@@ -45,7 +45,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'website/package-lock.json'
       - id: pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Install site dependencies (no lifecycle scripts)
         working-directory: website
         run: npm ci --ignore-scripts
@@ -63,9 +63,15 @@ jobs:
           OC_BOX_BUILD_CHANGELOG: '1'
           OC_BOX_CHANGELOG_RELEASE: ${{ inputs.release_tag }}
         run: npm run build
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/dist
+          include-hidden-files: 'true'
+      - name: Verify required files in the Pages artifact
+        run: |
+          tar -tf "$RUNNER_TEMP/artifact.tar" > "$RUNNER_TEMP/pages-artifact-files"
+          grep -Fxq './.well-known/security.txt' "$RUNNER_TEMP/pages-artifact-files"
+          grep -Fxq './.nojekyll' "$RUNNER_TEMP/pages-artifact-files"
 
   deploy:
     needs: [build, codeql]
