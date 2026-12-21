@@ -4237,8 +4237,9 @@ export function mountLiveStudioShell({
       seen.add(sid);
       ordered.push(fresh || cached);
     }
-    // If no TUI tabs are reported yet and we haven't closed the active real session,
-    // keep the active real session visible in the open tabs section so it has an × button.
+    // A verified terminal list is authoritative, even if Studio is still
+    // showing a conversation from history. Only add that chat as a fallback.
+    if (railData.tuiStatus === "valid") return ordered;
     const activeId = getSessionId();
     if (activeId && activeId !== NEW_CHAT_DRAFT_ID && !seen.has(activeId) && !studioClosedTabs.has(activeId)) {
       const cur = byId.get(activeId);
