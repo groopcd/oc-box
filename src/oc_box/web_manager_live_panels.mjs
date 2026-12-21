@@ -3966,6 +3966,7 @@ export function mountLiveStudioShell({
   const rail = document.createElement("aside");
   rail.id = "studio-sessions-rail";
   rail.setAttribute("aria-label", "Workspace sessions");
+  rail.setAttribute("aria-busy", "true");
   rail.dataset.sessionBlink = "true";
   const railHead = document.createElement("div");
   railHead.className = "studio-rail-head";
@@ -3974,8 +3975,8 @@ export function mountLiveStudioShell({
   const railHeadActions = document.createElement("div");
   railHeadActions.className = "studio-rail-head-actions";
   const railLive = document.createElement("span");
-  railLive.className = "studio-sidebar-state is-running";
-  railLive.textContent = "● Live";
+  railLive.className = "studio-sidebar-state";
+  railLive.textContent = "Checking tabs…";
   const newChatBtn = document.createElement("button");
   newChatBtn.type = "button";
   newChatBtn.id = "studio-rail-new-chat";
@@ -4388,6 +4389,7 @@ export function mountLiveStudioShell({
   }
 
   function renderRail(overrideActiveId = null) {
+    if (!railInitialized) return;
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
     const activeId = overrideActiveId || visualActiveId || getSessionId();
@@ -4584,6 +4586,10 @@ export function mountLiveStudioShell({
         tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
         workspace: typeof data.workspace === "string" ? data.workspace : "",
       };
+      rail.setAttribute("aria-busy", "false");
+      const liveTabs = railData.tuiStatus === "valid";
+      railLive.classList.toggle("is-running", liveTabs);
+      setText(railLive, liveTabs ? "● Live" : railData.tuiStatus === "saved" ? "Saved tabs" : "");
       if (railData.workspace) projName.textContent = railData.workspace;
       renderRail();
       if (blinkChanged) scheduleBlinkClear();

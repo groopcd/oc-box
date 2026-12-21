@@ -1290,21 +1290,24 @@ In default interactive mode, Studio automatically activates all
 workspace views and panels after cryptographic enrollment completes:
 
 - **Chat** for the active session, with full agent/model composer
-switching.  Use ‘--session ID’ to open a specific active root session.
-On OpenCode releases with native question forms, **Questions** appear
-above the composer.  Choose or type answers, or dismiss the question.
-Questions answered in the TUI also clear from Studio.  Completed
-questions and their answers stay visible in the conversation timeline.
-- **Status**, **Sessions** (paginated workspace catalog, favorites,
-archive, unarchive, tree inspection, session-tree delete with host-TTY
-confirmation, and ‘.ocsession’ backup), **Logs** (private activity and
-preparation rings), and **Storage** (with explicit measurement).  -
-**Terminals** (persistent native session shell PTY with resize, pop-out,
-docking, detach, and reconnect).  - **Settings** (host-reviewed saves of
-the five future-client workspace preference booleans in
-‘ui-preferences.json’).  - **Backup/Restore** (live read-only
-‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’ backup/restore, and
-new-directory workspace restore).
+switching.  When attaching, Studio checks verified open terminal tabs
+before using a remembered session and shows the Sessions rail loading
+while it checks.  Use ‘--session ID’ to open a specific active root
+session.  Later tab refreshes leave the selected conversation and unsent
+draft in place.  On OpenCode releases with native question forms,
+**Questions** appear above the composer.  Choose or type answers, or
+dismiss the question.  Questions answered in the TUI also clear from
+Studio.  Completed questions and their answers stay visible in the
+conversation timeline.  - **Status**, **Sessions** (paginated workspace
+catalog, favorites, archive, unarchive, tree inspection, session-tree
+delete with host-TTY confirmation, and ‘.ocsession’ backup), **Logs**
+(private activity and preparation rings), and **Storage** (with explicit
+measurement).  - **Terminals** (persistent native session shell PTY with
+resize, pop-out, docking, detach, and reconnect).  - **Settings**
+(host-reviewed saves of the five future-client workspace preference
+booleans in ‘ui-preferences.json’).  - **Backup/Restore** (live
+read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
+backup/restore, and new-directory workspace restore).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (‘full’/‘portable’) and **Workspace purge** never stop or mutate an
@@ -6833,20 +6836,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options202129
-Node: Lifecycle and persistence300685
-Node: Distribution images303104
-Node: Sessions and recovery308760
-Node: Devices and host permissions315446
-Node: Resource reports317803
-Node: Configuration and environment320143
-Node: Files331524
-Node: Exit status342434
-Node: Examples343842
-Node: Troubleshooting346010
-Node: Installation and manuals358677
-Node: Authors and license369261
-Node: See also369868
+Node: Options202358
+Node: Lifecycle and persistence300914
+Node: Distribution images303333
+Node: Sessions and recovery308989
+Node: Devices and host permissions315675
+Node: Resource reports318032
+Node: Configuration and environment320372
+Node: Files331753
+Node: Exit status342663
+Node: Examples344071
+Node: Troubleshooting346239
+Node: Installation and manuals358906
+Node: Authors and license369490
+Node: See also370097
 
 End Tag Table
 

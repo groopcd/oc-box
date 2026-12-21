@@ -523,7 +523,10 @@ def run_browser_smoke(
                   const fetchNative = window.fetch.bind(window);
                   window.studioFixtureLostReceipt = { action: 0, count: 0 };
                   const transcript = window.studioFixtureHeldTranscript = {
-                    armed: false, release: null, statusStampBeforeReply: null,
+                    armed: true, release: null, statusStampBeforeReply: null,
+                  };
+                  const rail = window.studioFixtureRail = {
+                    armed: true, release: null, replies: 0,
                   };
                   const status = window.studioFixtureHeldStatus = {
                     armed: false, release: null, queued: false,
@@ -536,6 +539,7 @@ def run_browser_smoke(
                     if (opcode === 19) window.studioFixtureHistoryRequests += 1;
                     const drop = fixture.action !== 0 && opcode === fixture.action;
                     const holdTranscript = opcode === 1 && transcript.armed;
+                    const holdRail = opcode === 5 && rail.armed;
                     const holdStatus = opcode === 6 && status.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const sendDuringHold = opcode === 2 && status.release !== null;
@@ -550,6 +554,12 @@ def run_browser_smoke(
                       await new Promise(resolve => { transcript.release = resolve; });
                       transcript.release = null;
                     }
+                    if (holdRail && response.ok && rail.armed) {
+                      rail.armed = false;
+                      await new Promise(resolve => { rail.release = resolve; });
+                      rail.release = null;
+                    }
+                    if (opcode === 5 && response.ok) rail.replies += 1;
                     if (holdStatus && response.ok && status.armed) {
                       status.armed = false;
                       await new Promise(resolve => { status.release = resolve; });
@@ -568,6 +578,30 @@ def run_browser_smoke(
                   };
                 })();""")
                 page.goto(studio_url, wait_until="domcontentloaded", timeout=30_000)
+
+                # The first tab read must render independently of the transcript.
+                rail = page.locator("#studio-sessions-rail")
+                try:
+                    page.wait_for_function(
+                        """() => window.studioFixtureHeldTranscript.release !== null &&
+                                 window.studioFixtureRail.release !== null""",
+                        timeout=15_000,
+                    )
+                    expect(rail).to_have_attribute("aria-busy", "true")
+                    expect(
+                        rail.get_by_text("Checking tabs…", exact=True)
+                    ).to_be_visible()
+                    expect(rail.locator("button.studio-rail-item")).to_have_count(0)
+                    page.evaluate("() => window.studioFixtureRail.release()")
+                    expect(rail).to_have_attribute("aria-busy", "false")
+                    assert page.evaluate(
+                        "() => window.studioFixtureHeldTranscript.release !== null"
+                    )
+                finally:
+                    page.evaluate("""() => {
+                      window.studioFixtureRail.release?.();
+                      window.studioFixtureHeldTranscript.release?.();
+                    }""")
 
                 # 1. Wait for initial unclipped Markdown transcript & sidebar
                 page.wait_for_function(
@@ -942,6 +976,16 @@ def run_browser_smoke(
                 # 4d. First-click session switching + Option A per-session composer draft preservation
                 editor.click()
                 editor.type("UNSENT_TAB1_DRAFT")
+                rail_replies = page.evaluate("() => window.studioFixtureRail.replies")
+                page.wait_for_function(
+                    "count => window.studioFixtureRail.replies > count",
+                    arg=rail_replies,
+                    timeout=12_000,
+                )
+                expect(
+                    rail.locator('button.studio-rail-item[aria-current="true"]')
+                ).to_contain_text("web studio")
+                expect(editor).to_have_value("UNSENT_TAB1_DRAFT")
                 second_tab = page.locator(
                     "#studio-sessions-rail button.studio-rail-item",
                     has_text="second studio tab",

@@ -635,8 +635,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   read reply sockets outside the shared possession lock.
   An admitted read's deadline can close its exchange without shortening the
   owner observation budget or revoking the listeners.
-  An ordinary attached launch treats the owner's saved session as a preference;
-  fallback selection applies the same active-root and directory checks as pairing.
+  An ordinary attached launch checks verified live terminal tabs before the
+  owner's remembered session. Fallback selection uses the same active-root and
+  directory checks as pairing. The initial rail read can run alongside the
+  transcript; rail refreshes do not change the confirmed session or its draft.
 - **Local Studio pairing and Original OpenCode**: Redeem once under the verified
   owner lease. Default live Studio confirms the native pairing without mounting
   or serving Original OpenCode. Restricted Studio keeps the reviewed native

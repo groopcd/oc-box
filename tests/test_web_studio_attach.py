@@ -21,6 +21,7 @@ from oc_box import (
     status_report,
     tui_limit_apply,
     tui_limits,
+    ui_state,
     web_manager_access as access,
     web_manager_native_pair as pairing,
     web_manager_operations as operations,
@@ -140,7 +141,8 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         owner = self._make_owner()
         ident = "ses_explicit"
         with (
-            patch.object(owner, "_open_tui_tabs") as tabs,
+            patch.object(owner, "_reported_tui_tabs") as live,
+            patch.object(owner, "_saved_tui_tabs") as saved,
             patch.object(
                 service,
                 "api",
@@ -148,7 +150,8 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             ) as request,
         ):
             self.assertEqual(owner.resolve_session(ident), ident)
-        tabs.assert_not_called()
+        live.assert_not_called()
+        saved.assert_not_called()
         request.assert_called_once()
         self.assertEqual(request.call_args.args[3:5], ("GET", f"/api/session/{ident}"))
 
@@ -167,7 +170,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         ):
             with (
                 self.subTest(reason=reason),
-                patch.object(owner, "_open_tui_tabs") as tabs,
+                patch.object(owner, "_reported_tui_tabs") as tabs,
                 patch.object(service, "api", return_value={"data": row}) as request,
             ):
                 with self.assertRaises(attach.AttachedStudioError):
@@ -178,18 +181,45 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                     request.call_args.args[3:5], ("GET", f"/api/session/{ident}")
                 )
 
-    def test_resolve_session_prefers_eligible_owner_then_verified_tab(self):
+    def test_resolve_session_prefers_verified_live_tab_over_eligible_owner(self):
         owner = self._make_owner()
         remembered = self.connection["session"]
-        stale = "ses_stale_tab"
-        tab = "ses_open_tab"
+        active = "ses_live_active"
+        first = "ses_live_first"
+        for directory, expected in ((owner.workdir, active), ("/other/project", first)):
+            details = {
+                f"/api/session/{remembered}": _native_root(remembered, owner.workdir),
+                f"/api/session/{active}": _native_root(active, directory),
+                f"/api/session/{first}": _native_root(first, owner.workdir),
+            }
+            live = ui_state.Snapshot("valid", tabs=(first, active), activeRoot=active)
+
+            def api(_b, _d, _c, method, path, payload=None, *, timeout=None):
+                return {"data": details[path]}
+
+            with (
+                self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=live),
+                patch.object(owner, "_saved_tui_tabs") as saved,
+                patch.object(service, "api", side_effect=api) as request,
+            ):
+                self.assertEqual(owner.resolve_session(), expected)
+            saved.assert_not_called()
+            self.assertNotIn(
+                f"/api/session/{remembered}",
+                [call.args[4] for call in request.call_args_list],
+            )
+
+    def test_resolve_session_uses_remembered_then_saved_when_live_is_unavailable(self):
+        owner = self._make_owner()
+        remembered = self.connection["session"]
+        tab = "ses_saved_tab"
         for directory, expected in (
             (owner.workdir, remembered),
             ("/other/project", tab),
         ):
             details = {
                 f"/api/session/{remembered}": _native_root(remembered, directory),
-                f"/api/session/{stale}": _native_root(stale, "/other/project"),
                 f"/api/session/{tab}": _native_root(tab, owner.workdir),
             }
 
@@ -198,12 +228,29 @@ class AttachedStudioOwnerTests(unittest.TestCase):
 
             with (
                 self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=None),
                 patch.object(
-                    owner, "_open_tui_tabs", return_value=([stale, tab], "valid", stale)
-                ),
+                    owner, "_saved_tui_tabs", return_value=([tab], "saved", None)
+                ) as saved,
                 patch.object(service, "api", side_effect=api),
             ):
                 self.assertEqual(owner.resolve_session(), expected)
+            self.assertEqual(saved.call_count, int(expected == tab))
+
+    def test_resolve_session_does_not_restore_saved_tabs_after_verified_empty_report(
+        self,
+    ):
+        owner = self._make_owner()
+        owner._connection["session"] = None
+        with (
+            patch.object(
+                owner, "_reported_tui_tabs", return_value=ui_state.Snapshot("valid")
+            ),
+            patch.object(owner, "_saved_tui_tabs") as saved,
+            patch.object(service, "api", return_value={"data": []}),
+        ):
+            self.assertIsNone(owner.resolve_session())
+        saved.assert_not_called()
 
     def test_resolve_session_checks_recent_details_after_stale_owner_session(self):
         owner = self._make_owner()
@@ -234,8 +281,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
 
             with (
                 self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=None),
                 patch.object(
-                    owner, "_open_tui_tabs", return_value=([], "missing", None)
+                    owner, "_saved_tui_tabs", return_value=([], "missing", None)
                 ),
                 patch.object(service, "api", side_effect=api) as request,
             ):

@@ -1234,13 +1234,12 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   controls();
   composer?.refresh();
   scheduleQueuePoll(0);
+  if (refreshRail) void refreshRail({ wait: true });
   void load(true).finally(() => {
-    if (refreshRail) void refreshRail({ wait: true }).finally(() => {
-      if (refreshSidebar) void refreshSidebar();
-      if (hydrateDashboardPrefs) void hydrateDashboardPrefs();
-      if (slashApi) void slashApi.ensureCatalog(false);
-      if (liveRail) scheduleChatPoll(2500);
-    });
+    if (refreshSidebar) void refreshSidebar();
+    if (hydrateDashboardPrefs) void hydrateDashboardPrefs();
+    if (slashApi) void slashApi.ensureCatalog(false);
+    if (liveRail) scheduleChatPoll(2500);
   });
   return Object.freeze({
     openSession: switchSession,

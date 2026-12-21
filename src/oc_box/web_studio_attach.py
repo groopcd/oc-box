@@ -407,8 +407,8 @@ class AttachedStudioOwner:
             return detail["data"]
         return detail
 
-    def _open_tui_tabs(self, *, deadline=None, check=None):
-        """Read verified open TUI tabs via ui_state or saved tabs.json."""
+    def _reported_tui_tabs(self, *, deadline=None, check=None):
+        """Return a verified live report, including an authoritative empty list."""
         try:
             metadata = ui_state._metadata(self._connection)
             if metadata is not None:
@@ -417,9 +417,12 @@ class AttachedStudioOwner:
                     self._live_read_api(deadline, check),
                 )
                 if snap.status == "valid":
-                    return list(snap.tabs), "valid", snap.activeRoot
+                    return snap
         except Exception:
             pass
+        return None
+
+    def _saved_tui_tabs(self, *, deadline=None, check=None):
         try:
             if check is not None:
                 check()
@@ -436,6 +439,13 @@ class AttachedStudioOwner:
         except Exception:
             pass
         return [], "unavailable", None
+
+    def _open_tui_tabs(self, *, deadline=None, check=None):
+        """Read live membership when available, otherwise saved terminal tabs."""
+        live = self._reported_tui_tabs(deadline=deadline, check=check)
+        if live is not None:
+            return list(live.tabs), "valid", live.activeRoot
+        return self._saved_tui_tabs(deadline=deadline, check=check)
 
     @staticmethod
     def _rail_item(row, tab_set, *, running_ids=(), assistant_map=None):
@@ -1603,7 +1613,7 @@ class AttachedStudioOwner:
         return {"ok": False, "message": "Unknown settings section."}
 
     def resolve_session(self, requested=None):
-        """Resolve an explicit, remembered, or recent root eligible for pairing."""
+        """Resolve an eligible explicit, live, remembered, or recent root."""
         directory = self.workdir
 
         def verify(candidate, request):
@@ -1644,13 +1654,22 @@ class AttachedStudioOwner:
             except Exception:
                 return False
 
+        # A remembered admission default may have come from saved tab state.
+        # Give the running TUI a bounded check before choosing that default.
+        live = self._reported_tui_tabs(deadline=min(deadline, monotonic() + 4))
+        if live is not None:
+            for candidate in (live.activeRoot, *live.tabs):
+                if eligible(candidate):
+                    return candidate
+
         owner_session = self._connection.get("session")
         if eligible(owner_session):
             return owner_session
-        tab_ids, _, tui_active = self._open_tui_tabs(deadline=deadline)
-        for candidate in (tui_active, *tab_ids):
-            if eligible(candidate):
-                return candidate
+        if live is None:
+            tab_ids, _, _ = self._saved_tui_tabs(deadline=deadline)
+            for candidate in tab_ids:
+                if eligible(candidate):
+                    return candidate
 
         try:
             query = (
