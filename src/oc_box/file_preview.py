@@ -185,8 +185,8 @@ def _volume_source(box, data, volume, source):
     return (project, home) if project and home else None
 
 
-def client_binding(box, data, connection, *, engine_env=None):
-    """Read-only host admission for one opted-in, already-owned TUI client."""
+def client_binding(box, data, connection, *, engine_env=None, notify=True):
+    """Verify the project and private home mounts for an existing owner."""
     binding = None
     release = data.get("opencode_version")
     if (
@@ -245,7 +245,7 @@ def client_binding(box, data, connection, *, engine_env=None):
             box.BoxError,
         ):
             pass
-    if binding is None:
+    if binding is None and notify:
         startup_output.line(NOTICE, flush=True)
     return binding
 

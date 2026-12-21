@@ -213,13 +213,13 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
   const refresh = doc.createElement("button");
   mainEl.append(chatChoice, tabs, status);
 
-  let currentSession = "ses_tab1";
+  let currentSession = "ses_hist";
   let draftOpened = 0;
   const switched = [];
   const liveCalls = [];
   let pollPayload = {
     workspace: "orbit-web",
-    active: "ses_tab1",
+    active: "ses_hist",
     tuiStatus: "valid",
     tuiTabs: [
       { id: "ses_tab1", title: "Alpha", archived: false, inTabs: true, updated: 100, running: false, lastAssistant: "msg_a1" },
@@ -270,6 +270,43 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     const railItems1 = mainEl.findAll(n => n.localName === "button" && n.classList.contains("studio-rail-item"));
     assert.equal(railItems1.length, 3);
     assert.ok(!railItems1.some(b => b.classList.contains("is-blink") || b.classList.contains("is-unread")));
+    const openSessions = () => mainEl.findAll(n =>
+      n.classList.contains("studio-rail-row") && n.classList.contains("is-closable")
+    ).map(n => n.children[0].dataset.sessionId);
+    assert.deepEqual(openSessions(), ["ses_tab1", "ses_tab2"],
+      "A remembered Studio conversation does not add a third verified TUI tab");
+    const selectedHistory = railItems1.find(b => b.dataset.sessionId === "ses_hist");
+    assert.equal(selectedHistory.getAttribute("aria-current"), "true");
+    assert.ok(selectedHistory.parentNode.parentNode.classList.contains("studio-rail-history-list"));
+    assert.deepEqual(switched, []);
+    const historyDisclosure = mainEl.findAll(n => n.classList.contains("studio-rail-history"))[0];
+    assert.equal(historyDisclosure.open, false, "History starts closed even when its conversation is selected");
+    historyDisclosure.open = true;
+    historyDisclosure.dispatch("toggle");
+    await shell.refreshRail();
+    assert.equal(historyDisclosure.open, true, "A refresh preserves a manually opened history");
+    historyDisclosure.open = false;
+    historyDisclosure.dispatch("toggle");
+    const historySearch = mainEl.findAll(n => n.id === "studio-rail-search")[0];
+    historySearch.value = "Gamma";
+    historySearch.dispatch("input");
+    assert.equal(historyDisclosure.open, true, "Search reveals matching history");
+    historySearch.value = "";
+    historySearch.dispatch("input");
+    assert.equal(historyDisclosure.open, false, "Clearing search restores the collapsed state");
+
+    pollPayload.tuiStatus = "saved";
+    await shell.refreshRail();
+    assert.deepEqual(openSessions(), ["ses_hist", "ses_tab1", "ses_tab2"]);
+    pollPayload.tuiStatus = "valid";
+    await shell.refreshRail();
+    assert.deepEqual(openSessions(), ["ses_tab1", "ses_tab2"]);
+    assert.equal(historyDisclosure.open, false, "A live refresh keeps manually closed history collapsed");
+    assert.equal(currentSession, "ses_hist");
+    assert.deepEqual(switched, []);
+
+    currentSession = "ses_tab1";
+    shell.syncRailActive("ses_tab1", "Alpha");
 
     // Poll 2: BOTH active ses_tab1 and background ses_tab2 are running ->
     // ONLY background ses_tab2 blinks + gets unread dot; active ses_tab1 stays calm!

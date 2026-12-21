@@ -67,6 +67,13 @@ def _path(value):
     return path
 
 
+def studio_png_path(value):
+    path = _path(value)
+    if not path.lower().endswith(b".png") or b"\\" in path:
+        raise Refused()
+    return path
+
+
 def _object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -358,7 +365,8 @@ def _timeout(*_):
 
 def main():
     try:
-        png = sys.argv[1:] == ["--png"]
+        studio_png = sys.argv[1:] == ["--studio-png"]
+        png = studio_png or sys.argv[1:] == ["--png"]
         if sys.argv[1:] and not png:
             raise Refused()
         signal.signal(signal.SIGALRM, _timeout)
@@ -367,8 +375,14 @@ def main():
             path, roots, expected = _request(sys.stdin.buffer.read(MAX_REQUEST + 1))
             if png and not path.lower().endswith(b".png"):
                 raise Refused()
+            if studio_png:
+                # The only optional mount is the verified private home. The
+                # project binding is pinned for checks but never read here.
+                if roots and (_within(path, roots[0]) or not _within(path, roots[1])):
+                    raise Refused()
+                studio_png_path(path.decode("utf-8"))
             data = _snapshot(path, roots, expected, png=png)
-            if png:
+            if png and not studio_png:
                 # Python -I -S excludes the script directory. Add the shipped
                 # helpers' directory explicitly, never the project / cwd.
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

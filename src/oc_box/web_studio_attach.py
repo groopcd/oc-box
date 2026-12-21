@@ -407,8 +407,8 @@ class AttachedStudioOwner:
             return detail["data"]
         return detail
 
-    def _open_tui_tabs(self, *, deadline=None, check=None):
-        """Read verified open TUI tabs via ui_state or saved tabs.json."""
+    def _reported_tui_tabs(self, *, deadline=None, check=None):
+        """Return a verified live report, including an authoritative empty list."""
         try:
             metadata = ui_state._metadata(self._connection)
             if metadata is not None:
@@ -417,9 +417,12 @@ class AttachedStudioOwner:
                     self._live_read_api(deadline, check),
                 )
                 if snap.status == "valid":
-                    return list(snap.tabs), "valid", snap.activeRoot
+                    return snap
         except Exception:
             pass
+        return None
+
+    def _saved_tui_tabs(self, *, deadline=None, check=None):
         try:
             if check is not None:
                 check()
@@ -436,6 +439,13 @@ class AttachedStudioOwner:
         except Exception:
             pass
         return [], "unavailable", None
+
+    def _open_tui_tabs(self, *, deadline=None, check=None):
+        """Read live membership when available, otherwise saved terminal tabs."""
+        live = self._reported_tui_tabs(deadline=deadline, check=check)
+        if live is not None:
+            return list(live.tabs), "valid", live.activeRoot
+        return self._saved_tui_tabs(deadline=deadline, check=check)
 
     @staticmethod
     def _rail_item(row, tab_set, *, running_ids=(), assistant_map=None):
@@ -1603,7 +1613,7 @@ class AttachedStudioOwner:
         return {"ok": False, "message": "Unknown settings section."}
 
     def resolve_session(self, requested=None):
-        """Resolve an explicit, remembered, or recent root eligible for pairing."""
+        """Resolve an eligible explicit, live, remembered, or recent root."""
         directory = self.workdir
 
         def verify(candidate, request):
@@ -1644,13 +1654,22 @@ class AttachedStudioOwner:
             except Exception:
                 return False
 
+        # A remembered admission default may have come from saved tab state.
+        # Give the running TUI a bounded check before choosing that default.
+        live = self._reported_tui_tabs(deadline=min(deadline, monotonic() + 4))
+        if live is not None:
+            for candidate in (live.activeRoot, *live.tabs):
+                if eligible(candidate):
+                    return candidate
+
         owner_session = self._connection.get("session")
         if eligible(owner_session):
             return owner_session
-        tab_ids, _, tui_active = self._open_tui_tabs(deadline=deadline)
-        for candidate in (tui_active, *tab_ids):
-            if eligible(candidate):
-                return candidate
+        if live is None:
+            tab_ids, _, _ = self._saved_tui_tabs(deadline=deadline)
+            for candidate in tab_ids:
+                if eligible(candidate):
+                    return candidate
 
         try:
             query = (
@@ -1695,9 +1714,94 @@ class AttachedStudioOwner:
             self, active_session, payload
         )
 
-    def live_file_preview(self, payload):
+    def read_container_png(self, path, *, deadline=None, check=None):
+        """Run the bounded image reader in the exact attached container."""
+        if __package__:
+            from . import file_preview, history_recovery, runtime_safeguard
+        else:
+            import file_preview
+            import history_recovery
+            import runtime_safeguard
+
+        box = self.owner.box
+        container = self.identity.container_id
+        engine = ("podman", "--remote=false")
+
+        def verify():
+            if check is not None:
+                check()
+            if not self._in_original_scope():
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+            running = web_named_protocol._running_instance(
+                box,
+                self.data,
+                container,
+                env=self._engine_env,
+                deadline=deadline,
+                engine=engine,
+            )
+            if running != (container, self.identity.started_at):
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+
+        @contextmanager
+        def gate():
+            verify()
+            yield
+
+        mounts = {"roots": []}
+        home = self.data.get("home")
+        if isinstance(home, str) and path.startswith(home + "/"):
+            if check is not None:
+                check()
+            with history_recovery.budget(self._read_timeout(deadline, 5)):
+                binding = file_preview.client_binding(
+                    box,
+                    self.pinned_data(),
+                    self._connection,
+                    engine_env=self._engine_env,
+                    notify=False,
+                )
+            if binding is None or binding[0] != container:
+                return None
+            mounts = binding[1]
+
+        worker = (box.PACKAGE / "file_preview_io.py").read_text()
+        command = [
+            *engine,
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            container,
+            *runtime_safeguard.SYSTEM_HELPER,
+            "-c",
+            worker,
+            "--studio-png",
+        ]
+        result = history_recovery.run_admitted(
+            command,
+            gate,
+            action_deadline=deadline,
+            timeout=12,
+            output_limits=(web_studio_file_preview.MAX_BINARY_BYTES, 4096),
+            input=json.dumps({"path": path, **mounts}).encode(),
+            env=self._engine_env,
+            cwd="/",
+        )
+        if result.returncode or not result.stdout:
+            return None
+        verify()
+        return result.stdout
+
+    def live_file_preview(self, payload, *, deadline=None, check=None):
         """Handle Studio confined workspace file preview or optional host open."""
-        return web_studio_file_preview.live_file_preview(self, payload)
+        return web_studio_file_preview.live_file_preview(
+            self, payload, deadline=deadline, check=check
+        )
 
     def live_send_with_files(self, session_id, payload):
         """Queue a live Studio prompt with validated image/PDF/text attachments."""

@@ -1137,8 +1137,13 @@ In default interactive mode, Studio automatically activates all workspace views
 and panels after cryptographic enrollment completes:
 
 - **Chat** for the active session, with full agent/model composer switching.
-  Use `--session ID` to open a specific active root session. On OpenCode
+  When attaching, Studio checks verified open terminal tabs before using a
+  remembered session and shows the Sessions rail loading while it checks. Use
+  `--session ID` to open a specific active root session. Later tab refreshes
+  leave the selected conversation and unsent draft in place. On OpenCode
   releases with native question forms, **Questions** appear above the composer.
+  Recent history starts collapsed. Studio can preview PNG links from the active
+  container's filesystem and verified private home.
   Choose or type answers, or dismiss the question. Questions answered in the TUI
   also clear from Studio.
   Completed questions and their answers stay visible in the conversation timeline.

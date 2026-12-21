@@ -16,11 +16,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    file_preview,
+    history_recovery,
     native_tabs,
     oc_box as box,
     status_report,
     tui_limit_apply,
     tui_limits,
+    ui_state,
     web_manager_access as access,
     web_manager_native_pair as pairing,
     web_manager_operations as operations,
@@ -140,7 +143,8 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         owner = self._make_owner()
         ident = "ses_explicit"
         with (
-            patch.object(owner, "_open_tui_tabs") as tabs,
+            patch.object(owner, "_reported_tui_tabs") as live,
+            patch.object(owner, "_saved_tui_tabs") as saved,
             patch.object(
                 service,
                 "api",
@@ -148,7 +152,8 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             ) as request,
         ):
             self.assertEqual(owner.resolve_session(ident), ident)
-        tabs.assert_not_called()
+        live.assert_not_called()
+        saved.assert_not_called()
         request.assert_called_once()
         self.assertEqual(request.call_args.args[3:5], ("GET", f"/api/session/{ident}"))
 
@@ -167,7 +172,7 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         ):
             with (
                 self.subTest(reason=reason),
-                patch.object(owner, "_open_tui_tabs") as tabs,
+                patch.object(owner, "_reported_tui_tabs") as tabs,
                 patch.object(service, "api", return_value={"data": row}) as request,
             ):
                 with self.assertRaises(attach.AttachedStudioError):
@@ -178,18 +183,45 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                     request.call_args.args[3:5], ("GET", f"/api/session/{ident}")
                 )
 
-    def test_resolve_session_prefers_eligible_owner_then_verified_tab(self):
+    def test_resolve_session_prefers_verified_live_tab_over_eligible_owner(self):
         owner = self._make_owner()
         remembered = self.connection["session"]
-        stale = "ses_stale_tab"
-        tab = "ses_open_tab"
+        active = "ses_live_active"
+        first = "ses_live_first"
+        for directory, expected in ((owner.workdir, active), ("/other/project", first)):
+            details = {
+                f"/api/session/{remembered}": _native_root(remembered, owner.workdir),
+                f"/api/session/{active}": _native_root(active, directory),
+                f"/api/session/{first}": _native_root(first, owner.workdir),
+            }
+            live = ui_state.Snapshot("valid", tabs=(first, active), activeRoot=active)
+
+            def api(_b, _d, _c, method, path, payload=None, *, timeout=None):
+                return {"data": details[path]}
+
+            with (
+                self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=live),
+                patch.object(owner, "_saved_tui_tabs") as saved,
+                patch.object(service, "api", side_effect=api) as request,
+            ):
+                self.assertEqual(owner.resolve_session(), expected)
+            saved.assert_not_called()
+            self.assertNotIn(
+                f"/api/session/{remembered}",
+                [call.args[4] for call in request.call_args_list],
+            )
+
+    def test_resolve_session_uses_remembered_then_saved_when_live_is_unavailable(self):
+        owner = self._make_owner()
+        remembered = self.connection["session"]
+        tab = "ses_saved_tab"
         for directory, expected in (
             (owner.workdir, remembered),
             ("/other/project", tab),
         ):
             details = {
                 f"/api/session/{remembered}": _native_root(remembered, directory),
-                f"/api/session/{stale}": _native_root(stale, "/other/project"),
                 f"/api/session/{tab}": _native_root(tab, owner.workdir),
             }
 
@@ -198,12 +230,29 @@ class AttachedStudioOwnerTests(unittest.TestCase):
 
             with (
                 self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=None),
                 patch.object(
-                    owner, "_open_tui_tabs", return_value=([stale, tab], "valid", stale)
-                ),
+                    owner, "_saved_tui_tabs", return_value=([tab], "saved", None)
+                ) as saved,
                 patch.object(service, "api", side_effect=api),
             ):
                 self.assertEqual(owner.resolve_session(), expected)
+            self.assertEqual(saved.call_count, int(expected == tab))
+
+    def test_resolve_session_does_not_restore_saved_tabs_after_verified_empty_report(
+        self,
+    ):
+        owner = self._make_owner()
+        owner._connection["session"] = None
+        with (
+            patch.object(
+                owner, "_reported_tui_tabs", return_value=ui_state.Snapshot("valid")
+            ),
+            patch.object(owner, "_saved_tui_tabs") as saved,
+            patch.object(service, "api", return_value={"data": []}),
+        ):
+            self.assertIsNone(owner.resolve_session())
+        saved.assert_not_called()
 
     def test_resolve_session_checks_recent_details_after_stale_owner_session(self):
         owner = self._make_owner()
@@ -234,8 +283,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
 
             with (
                 self.subTest(expected=expected),
+                patch.object(owner, "_reported_tui_tabs", return_value=None),
                 patch.object(
-                    owner, "_open_tui_tabs", return_value=([], "missing", None)
+                    owner, "_saved_tui_tabs", return_value=([], "missing", None)
                 ),
                 patch.object(service, "api", side_effect=api) as request,
             ):
@@ -277,6 +327,90 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 patch.object(native_tabs, "inspect", return_value=snapshot),
             ):
                 self.assertEqual(owner._open_tui_tabs(), expected)
+
+    def test_container_png_reader_checks_container_identity_before_and_after(self):
+        owner = self._make_owner()
+        path = "/var/tmp/synthetic-report/shot.png"
+        original = (self.cid, self.started_at)
+
+        def execute(command, gate, **options):
+            with gate():
+                self.assertEqual(
+                    command[:8],
+                    [
+                        "podman",
+                        "--remote=false",
+                        "exec",
+                        "-i",
+                        "--workdir",
+                        "/",
+                        self.cid,
+                        "/usr/bin/python3",
+                    ],
+                )
+                self.assertEqual(command[-1], "--studio-png")
+                self.assertEqual(
+                    json.loads(options["input"]), {"path": path, "roots": []}
+                )
+                self.assertEqual(options["output_limits"], (4 * 1024 * 1024, 4096))
+                self.assertNotIn(self.connection["password"], " ".join(command))
+                return SimpleNamespace(returncode=0, stdout=b"synthetic snapshot")
+
+        for after in (original, (self.cid, "2026-12-13T00:01:00Z")):
+            with (
+                self.subTest(same_container_start=after == original),
+                patch.object(
+                    web_named_protocol,
+                    "_running_instance",
+                    side_effect=[original, after],
+                ) as inspect,
+                patch.object(history_recovery, "run_admitted", side_effect=execute),
+            ):
+                if after == original:
+                    self.assertEqual(
+                        owner.read_container_png(path), b"synthetic snapshot"
+                    )
+                else:
+                    with self.assertRaises(attach.AttachedStudioError):
+                        owner.read_container_png(path)
+                self.assertEqual(inspect.call_count, 2)
+
+    def test_container_png_reader_requires_a_verified_private_home_mount(self):
+        owner = self._make_owner()
+        home = self.data["home"]
+        path = f"{home}/images/shot.png"
+        mounts = {
+            "roots": [owner.workdir, home],
+            "identities": [["1", "2"], ["1", "3"]],
+        }
+        original = (self.cid, self.started_at)
+
+        def execute(command, gate, **options):
+            with gate():
+                self.assertEqual(json.loads(options["input"]), {"path": path, **mounts})
+                return SimpleNamespace(returncode=0, stdout=b"synthetic snapshot")
+
+        for binding, expected in (
+            (None, None),
+            (("a" * 64, mounts), None),
+            ((self.cid, mounts), b"synthetic snapshot"),
+        ):
+            with (
+                self.subTest(binding=binding),
+                patch.object(
+                    file_preview, "client_binding", return_value=binding
+                ) as checked,
+                patch.object(
+                    web_named_protocol, "_running_instance", return_value=original
+                ),
+                patch.object(
+                    history_recovery, "run_admitted", side_effect=execute
+                ) as reader,
+            ):
+                self.assertEqual(owner.read_container_png(path), expected)
+                self.assertEqual(checked.call_args.args[1]["container"], self.cid)
+                self.assertFalse(checked.call_args.kwargs["notify"])
+                self.assertEqual(reader.call_count, int(expected is not None))
 
     def test_dual_reservations_supports_explicit_manager_port(self):
         with socket.socket() as probe:

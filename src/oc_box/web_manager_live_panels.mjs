@@ -3966,6 +3966,7 @@ export function mountLiveStudioShell({
   const rail = document.createElement("aside");
   rail.id = "studio-sessions-rail";
   rail.setAttribute("aria-label", "Workspace sessions");
+  rail.setAttribute("aria-busy", "true");
   rail.dataset.sessionBlink = "true";
   const railHead = document.createElement("div");
   railHead.className = "studio-rail-head";
@@ -3974,8 +3975,8 @@ export function mountLiveStudioShell({
   const railHeadActions = document.createElement("div");
   railHeadActions.className = "studio-rail-head-actions";
   const railLive = document.createElement("span");
-  railLive.className = "studio-sidebar-state is-running";
-  railLive.textContent = "● Live";
+  railLive.className = "studio-sidebar-state";
+  railLive.textContent = "Checking tabs…";
   const newChatBtn = document.createElement("button");
   newChatBtn.type = "button";
   newChatBtn.id = "studio-rail-new-chat";
@@ -4012,7 +4013,7 @@ export function mountLiveStudioShell({
   search.setAttribute("aria-label", "Search sessions");
   search.autocomplete = "off";
 
-  let historyOpen = null;
+  let historyOpen = false;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
   let lastRailLayoutKey = "";
   let visualActiveId = null;
@@ -4236,8 +4237,9 @@ export function mountLiveStudioShell({
       seen.add(sid);
       ordered.push(fresh || cached);
     }
-    // If no TUI tabs are reported yet and we haven't closed the active real session,
-    // keep the active real session visible in the open tabs section so it has an × button.
+    // A verified terminal list is authoritative, even if Studio is still
+    // showing a conversation from history. Only add that chat as a fallback.
+    if (railData.tuiStatus === "valid") return ordered;
     const activeId = getSessionId();
     if (activeId && activeId !== NEW_CHAT_DRAFT_ID && !seen.has(activeId) && !studioClosedTabs.has(activeId)) {
       const cur = byId.get(activeId);
@@ -4373,7 +4375,7 @@ export function mountLiveStudioShell({
   historySummary.append(_liveEl(document, "span", "", "Recent history"), historyBadge);
   railHistory.append(historySummary, historyList);
   railHistory.addEventListener("toggle", () => {
-    if (!search.value.trim() && railData.tuiTabs.length > 0) historyOpen = railHistory.open;
+    if (!search.value.trim()) historyOpen = railHistory.open;
   });
   const tabRows = new Map(), historyRows = new Map();
 
@@ -4388,6 +4390,7 @@ export function mountLiveStudioShell({
   }
 
   function renderRail(overrideActiveId = null) {
+    if (!railInitialized) return;
     const query = search.value.trim().toLowerCase();
     const match = item => !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query);
     const activeId = overrideActiveId || visualActiveId || getSessionId();
@@ -4397,7 +4400,7 @@ export function mountLiveStudioShell({
     const shownTabs = openTabs.filter(match);
     const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
-    const activeInHist = shownHist.some(it => it.id === activeId);
+    const showHistory = Boolean(query) || historyOpen;
     const draftClosable = openTabs.length > 0 || railData.history.length > 0;
     const heading = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs) ? "OPEN TUI TABS" : "OPEN TABS";
 
@@ -4421,7 +4424,7 @@ export function mountLiveStudioShell({
       isDraft,
       draftClosable,
       heading,
-      activeInHist,
+      showHistory,
       query,
       shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
       shownHist.map(it => [it.id, it.title]),
@@ -4451,9 +4454,7 @@ export function mountLiveStudioShell({
     }
 
     if (shownHist.length > 0) {
-      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
-      const open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
-      if (railHistory.open !== open) railHistory.open = open;
+      if (railHistory.open !== showHistory) railHistory.open = showHistory;
       setText(historyBadge, String(shownHist.length));
       nodes.push(railHistory);
     }
@@ -4584,6 +4585,10 @@ export function mountLiveStudioShell({
         tuiStatus: typeof data.tuiStatus === "string" ? data.tuiStatus : "missing",
         workspace: typeof data.workspace === "string" ? data.workspace : "",
       };
+      rail.setAttribute("aria-busy", "false");
+      const liveTabs = railData.tuiStatus === "valid";
+      railLive.classList.toggle("is-running", liveTabs);
+      setText(railLive, liveTabs ? "● Live" : railData.tuiStatus === "saved" ? "Saved tabs" : "");
       if (railData.workspace) projName.textContent = railData.workspace;
       renderRail();
       if (blinkChanged) scheduleBlinkClear();
