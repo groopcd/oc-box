@@ -70,6 +70,44 @@ fi
         self.assertEqual(result.stderr, b"")
         return result.stdout.decode().rstrip("\0").split("\0") if result.stdout else []
 
+    def test_factory_completion_scopes_options_to_actions(self):
+        self.assertIn("start-review", self.complete("factory", "st"))
+        self.assertEqual(self.complete("factory", "pro"), ["propose-edit"])
+        self.assertEqual(self.complete("factory", "ins"), ["inspect-edit"])
+        self.assertEqual(self.complete("factory", "test"), ["test-edit"])
+        self.assertEqual(self.complete("factory", "app"), ["approve-edit"])
+        self.assertEqual(self.complete("factory", "status", "--j"), ["--json"])
+        self.assertEqual(self.complete("factory", "bridge", "--s"), ["--session"])
+        self.assertEqual(self.complete("factory", "start-review", "--base", ""), [])
+        self.assertNotIn("--session", self.complete("factory", "configure", "--"))
+        self.assertEqual(
+            set(self.complete("factory", "propose-edit", "--")),
+            {
+                "--help",
+                "--workspace",
+                "--project",
+                "--base",
+                "--path",
+                "--coder",
+                "--reviewer",
+            },
+        )
+        self.assertEqual(
+            set(self.complete("factory", "inspect-edit", "--")),
+            {"--help", "--workspace", "--project"},
+        )
+        self.assertEqual(
+            set(self.complete("factory", "test-edit", "F-" + "0" * 16, "--")),
+            {"--help", "--workspace", "--project", "--digest", "--image"},
+        )
+        self.assertEqual(self.complete("factory", "test-edit", "--image", ""), [])
+        self.assertEqual(self.complete("factory", "test-edit", "--image=sha256:"), [])
+        self.assertEqual(
+            set(self.complete("factory", "approve-edit", "--")),
+            {"--help", "--workspace", "--project", "--digest"},
+        )
+        self.assertEqual(self.complete("factory", "approve-edit", "--digest", ""), [])
+
     def test_commands_options_and_enums_track_all_cli_parsers(self):
         commands = next(
             action.choices

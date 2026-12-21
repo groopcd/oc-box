@@ -1005,8 +1005,9 @@ def _validate_chat_prefix(
     send_only_chat,
     manager_settings,
     live_attach_chat,
+    factory=False,
 ):
-    if not 1 <= kind <= 19:
+    if not 1 <= kind <= 21:
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -1014,13 +1015,15 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19) and (
+    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) and (
         not live_attach_chat or read_only_chat or send_only_chat
     ):
         raise IngressError()
-    if kind in (1, 3, 5, 6, 8, 10, 12, 17) and size != _CHAT_HEADER:
+    if kind in (20, 21) and not factory:
         raise IngressError()
-    if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19) and size <= _CHAT_HEADER:
+    if kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and size != _CHAT_HEADER:
+        raise IngressError()
+    if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21) and size <= _CHAT_HEADER:
         raise IngressError()
     if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
         raise IngressError()
@@ -1399,6 +1402,7 @@ def _exchange(
                     send_only_chat=send_only_chat,
                     manager_settings=manager_settings,
                     live_attach_chat=live_attach_chat,
+                    factory=getattr(manager_page, "factory", False),
                 )
                 if size > _CHAT_HEADER + _CHAT_TEXT_MAX:
                     if (
@@ -1449,7 +1453,7 @@ def _exchange(
                     elif kind == 7:
                         # Allow the bounded actuator to verify Podman and cgroup readback.
                         deadline = max(deadline, monotonic() + 30.0)
-                    elif kind in (12, 15):
+                    elif kind in (12, 15, 21):
                         deadline = max(deadline, monotonic() + 15.0)
             else:
                 while len(body) < size:

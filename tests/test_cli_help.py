@@ -22,6 +22,7 @@ _COMMANDS = (
     "credentials",
     "distros",
     "doctor",
+    "factory",
     "list",
     "logs",
     "preferences",
@@ -312,6 +313,31 @@ class CliHelpTests(unittest.TestCase):
         ]
         self.assertEqual([len(indices) for indices in matches], [1, 1, 1], output)
         self.assertEqual(len({indices[0] for indices in matches}), 3, output)
+
+    def test_factory_action_help_is_inert_and_scoped(self):
+        for action, flags in (
+            ("serve", ""),
+            ("status", "--json"),
+            ("configure", "--coder --reviewer"),
+            ("start-review", "--base --head --coder --reviewer"),
+            ("propose-edit", "--base --path --coder --reviewer"),
+            ("inspect-edit", ""),
+            ("test-edit", "--digest --image"),
+            ("approve-edit", "--digest"),
+            ("bridge", "--session --base --head"),
+        ):
+            with self.subTest(action=action):
+                output = self.help(
+                    "factory", action, "--help", command=f"factory {action}"
+                )
+                self.assert_options(
+                    output,
+                    show=f"{_SELECTORS} {flags}",
+                    hide=(
+                        "--no-vault --journald --goal --apply --test-command "
+                        "--test-config --privileged"
+                    ),
+                )
 
     def test_dedicated_logs_and_web_help_distinguish_reading_from_mirroring(self):
         logs = self.help("logs", "--help", command="logs")

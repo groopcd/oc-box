@@ -12,7 +12,8 @@ optional `pyte`, verifying:
   - The composer queues a prompt while a Status response is held
   - Upward scrolling pages older chat without replacing the visible anchor
   - Live limit controls apply increases and decreases through the signed action
-  - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
+   - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
+   - Factory shares the Studio shell, uses signed controls, and stays selected with a clean offline view
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
     PTY row adaptation on toggle at both 1600x900 and 1440x900 viewports
@@ -48,6 +49,7 @@ def _child_script(opencode_bin: str) -> str:
 import http.server, json, os, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -364,8 +366,57 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     if value is not None:
                         effective[key] = value
 
+            factory = {{"paused": False}}
+
+            def factory_snapshot(workspace_id, *, state_root):
+                assert workspace_id == ws_data["id"] and state_root == box.state_root()
+                return {{
+                    "workspace_id": workspace_id, "generation": "b" * 32, "ready": True, **factory,
+                    "capabilities": ["pause_queue", "resume_queue", "start_review", "reconcile_run", "approve_edit", "test_edit"],
+                    "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
+                                   "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}}]
+                                 + ([{{"id": "diff-review", "label": "Two-model diff review",
+                                      "models": {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}}}]
+                                    if factory["paused"] else []),
+                    "runs": [{{"id": "F-0000000000000001", "label": "Review fixture", "state": "running",
+                                "source": "studio", "base": "main", "head": "feature",
+                                "steps": [{{"id": "coder", "label": "Implementation reviewer",
+                                           "state": "running", "model": "fixture/coder",
+                                           "activity": "Reviewing <fixture>", "session_id": s1}}]}},
+                             {{"id": "F-0000000000000003", "workflow": "patch-proposal",
+                               "label": "Python code proposal", "state": "awaiting_approval",
+                               "base": "a" * 40, "path": "pkg/<example>.py", "digest": "ab" * 32,
+                               "patch_available": True, "candidate": "PRIVATE_CANDIDATE_FIXTURE",
+                               "test_image": "sha256:" + "cd" * 32, "test_result": "passed",
+                               "steps": [{{"label": "Coder"}}, {{"label": "Independent reviewer"}}]}},
+                             {{"id": "F-0000000000000004", "workflow": "patch-proposal",
+                               "label": "Uncertain proposal fixture", "state": "uncertain",
+                               "steps": [{{"label": "Coder", "state": "uncertain"}}]}},
+                             {{"id": "F-0000000000000005", "workflow": "patch-proposal",
+                               "label": "Unverified proposal fixture",
+                               "state": "awaiting_approval" if factory["paused"] else "test_failed",
+                               "test_result": "unverified" if factory["paused"] else "failed",
+                               "test_image": "sha256:" + "ef" * 32,
+                               "digest": "ab" * 32, "patch_available": True}}],
+                }}
+
+            def factory_action(workspace_id, action, payload, *, state_root, expected_generation):
+                assert workspace_id == ws_data["id"] and state_root == box.state_root()
+                assert expected_generation == "b" * 32
+                if action == "start_review":
+                    assert factory["paused"] and payload == {{
+                        "base": "main", "head": "feature", "source": "studio",
+                        "coder": "fixture/coder", "reviewer": "fixture/reviewer",
+                    }}
+                    return {{"run_id": "F-0000000000000002"}}
+                assert action == "pause_queue" and not factory["paused"] and payload == {{}}
+                factory["paused"] = True
+                return {{}}
+
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
+                 patch.object(attach, "_factory_client", return_value=SimpleNamespace( \\
+                     snapshot=factory_snapshot, call=factory_action, FactoryError=ValueError)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
                  patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
                  patch.object(limit_apply, "apply", fake_apply), \\
@@ -521,7 +572,8 @@ def run_browser_smoke(
                 # real signed requests, preserving native transport and Origin checks.
                 page.add_init_script("""(() => {
                   const fetchNative = window.fetch.bind(window);
-                  window.studioFixtureLostReceipt = { action: 0, count: 0 };
+                  window.studioFixtureLostReceipt = { action: 20, count: 0 };
+                  const factory = window.studioFixtureHeldFactory = { armed: false, release: null };
                   const transcript = window.studioFixtureHeldTranscript = {
                     armed: true, release: null, statusStampBeforeReply: null,
                   };
@@ -541,6 +593,7 @@ def run_browser_smoke(
                     const holdTranscript = opcode === 1 && transcript.armed;
                     const holdRail = opcode === 5 && rail.armed;
                     const holdStatus = opcode === 6 && status.armed;
+                    const holdFactory = opcode === 20 && factory.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
@@ -564,6 +617,11 @@ def run_browser_smoke(
                       status.armed = false;
                       await new Promise(resolve => { status.release = resolve; });
                       status.release = null;
+                    }
+                    if (holdFactory && response.ok && factory.armed) {
+                      factory.armed = false;
+                      await new Promise(resolve => { factory.release = resolve; });
+                      factory.release = null;
                     }
                     if (sendDuringHold && response.ok && status.release !== null) {
                       status.queued = (await response.clone().json()).status === "queued";
@@ -618,7 +676,7 @@ def run_browser_smoke(
                     timeout=30_000,
                 )
 
-                # The default header has no alternate view, even during polling.
+                # The default header never mounts the Original OpenCode view.
                 for selector in (
                     "#studio-open-chat",
                     "#studio-open-stock",
@@ -626,6 +684,153 @@ def run_browser_smoke(
                 ):
                     assert page.locator(selector).count() == 0, selector
                 assert page.locator("#studio-frame iframe").count() == 0
+
+                # The verified Factory view replaces only the conversation pane.
+                factory_tab = page.locator("#studio-factory-tabs").get_by_role(
+                    "button", name="Factory"
+                )
+                expect(factory_tab).to_be_visible(timeout=12_000)
+                composer_input = page.locator("#workspace-studio-composer textarea")
+                composer_input.fill("Keep this native-session draft")
+                factory_tab.click()
+                factory_panel = page.locator("#studio-factory")
+                offline = factory_panel.get_by_text("Factory is offline", exact=False)
+                expect(offline).to_be_visible()
+                expect(factory_panel.get_by_role("heading", name="Runs")).to_be_hidden()
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 0, count: 0})"
+                )
+                expect(
+                    factory_panel.get_by_text("Reviewing <fixture>", exact=False)
+                ).to_be_visible(timeout=12_000)
+                expect(
+                    factory_panel.get_by_text("fixture/independent", exact=False)
+                ).to_be_visible()
+                proposal = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000003"
+                )
+                digest = "ab" * 32
+                for text in (
+                    "awaiting_approval",
+                    "Path: pkg/<example>.py",
+                    f"Bound candidate digest: {digest}",
+                    "Isolated test: passed",
+                    "Test image: sha256:" + "cd" * 32,
+                    "oc-box factory inspect-edit F-0000000000000003",
+                    f"oc-box factory approve-edit F-0000000000000003 --digest {digest}",
+                    "Independent reviewer",
+                ):
+                    expect(proposal.get_by_text(text, exact=False)).to_be_visible()
+                expect(proposal.get_by_text("PRIVATE_CANDIDATE_FIXTURE")).to_have_count(
+                    0
+                )
+                expect(proposal.locator("example")).to_have_count(0)
+                expect(proposal.get_by_role("button")).to_have_count(0)
+                expect(proposal.get_by_text("test-edit", exact=False)).to_have_count(0)
+                retry_proposal = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000005"
+                )
+                for text in (
+                    "test_failed",
+                    "Isolated test: failed",
+                    "Test image: sha256:" + "ef" * 32,
+                    f"oc-box factory test-edit F-0000000000000005 --digest {digest} --image sha256:IMAGE_ID",
+                ):
+                    expect(
+                        retry_proposal.get_by_text(text, exact=False)
+                    ).to_be_visible()
+                expect(
+                    retry_proposal.get_by_text("approve-edit", exact=False)
+                ).to_have_count(0)
+                expect(retry_proposal.get_by_role("button")).to_have_count(0)
+                expect(
+                    factory_panel.get_by_text(
+                        "oc-box factory retire-edit F-0000000000000004", exact=False
+                    )
+                ).to_be_visible()
+                expect(
+                    factory_panel.get_by_role("button", name="Check outcome")
+                ).to_have_count(0)
+                expect(page.locator("#studio-sessions-rail")).to_be_visible()
+                expect(composer_input).to_be_hidden()
+                expect(
+                    factory_panel.get_by_role("button", name="Queue review")
+                ).to_be_disabled()
+                rail_toggle = page.locator("#studio-toggle-rail")
+                rail_toggle.click()
+                assert page.evaluate("""() => Math.abs(document.getElementById('studio-factory').getBoundingClientRect().left -
+                    document.getElementById('studio-chat-choice').getBoundingClientRect().left) < 1""")
+                rail_toggle.click()
+                factory_panel.get_by_role("button", name="Pause queue").click()
+                expect(
+                    factory_panel.get_by_role("button", name="Resume queue")
+                ).to_be_visible(timeout=12_000)
+                expect(
+                    factory_panel.get_by_text("fixture/reviewer", exact=False)
+                ).to_be_visible()
+                expect(
+                    retry_proposal.get_by_text("Isolated test: unverified")
+                ).to_be_visible()
+                expect(
+                    retry_proposal.get_by_text("test-edit", exact=False)
+                ).to_have_count(0)
+                expect(
+                    retry_proposal.get_by_text("approve-edit", exact=False)
+                ).to_have_count(0)
+                start = factory_panel.locator("[data-factory-start]")
+                expect(start.get_by_role("button", name="Queue review")).to_be_enabled(
+                    timeout=12_000
+                )
+                start.locator('input[name="base"]').fill("main")
+                start.locator('input[name="head"]').fill("feature")
+                start.get_by_role("button", name="Queue review").click()
+                expect(
+                    factory_panel.get_by_text("Review queued.", exact=False)
+                ).to_be_visible(timeout=12_000)
+                page.evaluate("window.studioFixtureHeldFactory.armed = true")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldFactory.release !== null",
+                    timeout=12_000,
+                )
+                chat_tab = page.locator("#studio-factory-tabs").get_by_role(
+                    "button", name="Chat"
+                )
+                chat_tab.click()
+                expect(proposal).to_have_count(0)
+                factory_tab.click()
+                expect(offline).to_be_visible()
+                page.evaluate("""() => {
+                  const runs = document.querySelector('[data-factory-runs]');
+                  window.studioFixtureStaleFactoryPaint = false;
+                  window.dispatchEvent(new Event('offline'));
+                  const observer = new MutationObserver(() => {
+                    if (runs.textContent.includes('Review fixture')) window.studioFixtureStaleFactoryPaint = true;
+                  });
+                  observer.observe(runs, {childList: true});
+                  Object.assign(window.studioFixtureLostReceipt, {action: 20, count: 0});
+                  window.studioFixtureHeldFactory.release();
+                }""")
+                page.wait_for_function(
+                    "() => window.studioFixtureLostReceipt.count > 0", timeout=12_000
+                )
+                assert not page.evaluate("window.studioFixtureStaleFactoryPaint")
+                expect(offline).to_be_visible()
+                expect(factory_tab).to_have_attribute("aria-pressed", "true")
+                expect(
+                    factory_panel.get_by_text("Review fixture", exact=True)
+                ).to_have_count(0)
+                expect(proposal).to_have_count(0)
+                expect(retry_proposal).to_have_count(0)
+                expect(
+                    factory_panel.get_by_role("button", name="Resume queue")
+                ).to_be_hidden()
+                chat_tab.click()
+                expect(composer_input).to_be_visible()
+                expect(composer_input).to_have_value("Keep this native-session draft")
+                composer_input.fill("")
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 0, count: 0})"
+                )
 
                 queue = page.locator(".studio-queue")
                 expect(queue.get_by_role("heading", name="3 queued")).to_be_visible(
@@ -1537,6 +1742,7 @@ def run_browser_smoke(
                     "live_limits_increase_and_decrease": True,
                     "questions_checked": expects_questions,
                     "original_view_absent": True,
+                    "factory_offline_selection_and_stale_reply_fence": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,

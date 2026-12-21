@@ -47,7 +47,7 @@ _RESERVE_SECONDS = 20
 _SIZE = 32
 _CHAT_KEY = b"oc-box/studio-manager/chat-key/v1\0"
 _CHAT_ACTION = b"oc-box/studio-manager/chat-action/v1\0"
-_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17, 19})
+_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17, 19, 20})
 _CHAT_SESSION_READS = frozenset({1, 10, 12, 17, 19})
 _CHAT_SELECTION_ACTIONS = frozenset({4, 13, 14})
 _ORIGINAL_MOUNT = b"oc-box/studio-manager/original-mount/v1\0"
@@ -358,6 +358,7 @@ class _Possession:
         grant_seconds=None,
         auto_panels=False,
         live_operations=False,
+        factory_enabled=False,
     ):
         self._owner, self._allocation = owner, allocation
         self._chat_enabled = bool(chat)
@@ -365,6 +366,7 @@ class _Possession:
         self._send_only_chat = bool(send_only_chat)
         self._auto_panels_enabled = bool(auto_panels)
         self._live_ops_enabled = bool(live_operations)
+        self._factory_enabled = factory_enabled
         self._chat_requires_read_grant = self._read_only_chat or self._send_only_chat
         self._chat_key = self._chat_proof = self._chat = self._chat_active = None
         self._chat_sequence = 0
@@ -1111,8 +1113,13 @@ class _Possession:
             selection_action = live_panels and kind in _CHAT_SELECTION_ACTIONS
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
-            live_read_op = kind in (6, 8, 10, 12, 17, 19) and live_panels
-            live_write_op = kind in (7, 9) and attached_full and self._settings_enabled
+            live_factory = kind in (20, 21) and live_panels and self._factory_enabled
+            live_read_op = (kind in (6, 8, 10, 12, 17, 19) and live_panels) or (
+                kind == 20 and live_factory
+            )
+            live_write_op = (
+                kind in (7, 9) and attached_full and self._settings_enabled
+            ) or (kind == 21 and live_factory)
             live_send_attach = kind == 11 and live_panels
             live_command_op = kind in (13, 14) and live_panels
             live_preview_op = kind == 15 and live_panels
@@ -1126,9 +1133,9 @@ class _Possession:
             if len(body_view) > max_body:
                 return
             if (
-                (kind in (1, 3, 5, 6, 8, 10, 12, 17) and len(body_view) != 0)
+                (kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and len(body_view) != 0)
                 or (
-                    kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19)
+                    kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21)
                     and len(body_view) == 0
                 )
                 or (
@@ -1172,7 +1179,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:
@@ -2326,6 +2333,13 @@ def bind_possession(
         ):
             state._finish_native_return(request, event)
 
+    factory_enabled = (
+        _auto_panels
+        and _chat is not None
+        and not (_read_only_chat or _send_only_chat or _workspace_only)
+        and owners._is_attached(owner)
+        and getattr(owner, "_factory_local", False) is True
+    )
     try:
         fixed_page = (
             ingress.page.load(
@@ -2345,6 +2359,7 @@ def bind_possession(
                     else {}
                 ),
                 **({"live_operations": True} if _live_operations else {}),
+                **({"factory": True} if factory_enabled else {}),
                 **({"tls_bounce": True} if _tls_bounce else {}),
             )
             if _manager_page
@@ -2428,6 +2443,7 @@ def bind_possession(
             grant_seconds=_grant_seconds,
             auto_panels=_auto_panels,
             live_operations=_live_operations,
+            factory_enabled=factory_enabled,
         )
         return state
     except BaseException as error:

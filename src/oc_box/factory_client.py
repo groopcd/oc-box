@@ -1,0 +1,174 @@
+"""Bounded local client for the opt-in Factory coordinator."""
+
+import json
+import os
+import re
+import socket
+import struct
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:
+    from . import workspace_service
+else:
+    import workspace_service
+
+WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
+GENERATION = re.compile(r"[0-9a-f]{32}")
+RUN_ID = re.compile(r"F-[0-9a-f]{16}")
+MODEL = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
+)
+TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+REQUEST_LIMIT = 4096
+REPLY_LIMIT = 64 * 1024
+VERSION = 1
+
+ERRORS = {
+    "unavailable": "Factory is not available for this workspace.",
+    "invalid": "Invalid Factory request.",
+    "invalid-edit": "Choose a full commit ID, a relative Python file path, and a bounded edit goal.",
+    "unverified": "Factory could not verify the request outcome. Check the run list before retrying.",
+    "busy": "The Factory queue is full.",
+    "not-found": "No matching Factory run was found in this workspace.",
+    "models-required": "Choose two different provider/model IDs in the Factory workflow first.",
+    "models-changed": "The displayed Factory review models changed. Review the current models before queuing again.",
+    "not-cancellable": "This Factory run is no longer cancellable.",
+    "not-reconcilable": "This Factory run does not have a pending outcome to verify.",
+    "patch-unavailable": "The patch is not available in this Factory coordinator. Check the native sessions for the original results.",
+    "not-approvable": "Approval requires a successful independent review and a verified isolated test pass for this patch.",
+    "not-testable": "This proposal is not available for testing. Inspect a reviewed proposal and use its exact digest.",
+    "not-retirable": "Only proposals with an uncertain outcome can be retired.",
+    "digest-mismatch": "The patch digest does not match the candidate. Inspect the proposal before approving it.",
+    "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
+}
+
+
+class FactoryError(ValueError):
+    def __init__(self, code):
+        self.code = code if code in ERRORS else "unverified"
+        super().__init__(ERRORS[self.code])
+
+
+def address(workspace_id, *, state_root=None, create=False):
+    if not isinstance(workspace_id, str) or not WORKSPACE_ID.fullmatch(workspace_id):
+        raise FactoryError("invalid")
+    if state_root is None:
+        if __package__:
+            from .oc_box import state_root
+        else:
+            from oc_box import state_root
+
+        root = state_root()
+    else:
+        root = Path(state_root)
+    box = SimpleNamespace(state_root=lambda: root, BoxError=FactoryError)
+    try:
+        live = workspace_service.socket_path(box, {"id": workspace_id}, create=create)
+        endpoint = live.with_name("f-" + live.name)
+        if len(os.fsencode(endpoint)) >= 108:
+            raise FactoryError("unavailable")
+        return endpoint
+    except (OSError, ValueError):
+        raise FactoryError("unavailable") from None
+
+
+def same_user(stream, *, peer_pid=None):
+    pid, uid, _ = struct.unpack(
+        "3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    return uid == os.getuid() and (peer_pid is None or pid == peer_pid)
+
+
+def read_record(stream, limit, *, timeout=1):
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    while len(line) < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        stream.settimeout(remaining)
+        part = stream.recv(min(4096, limit - len(line)))
+        if not part:
+            break
+        line.extend(part)
+        if b"\n" in part:
+            break
+    if not line.endswith(b"\n") or b"\n" in line[:-1]:
+        raise FactoryError("invalid")
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise FactoryError("invalid")
+    return value
+
+
+def encode_record(value, limit):
+    wire = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+    if len(wire) > limit:
+        raise FactoryError("invalid")
+    return wire
+
+
+def call(
+    workspace_id, action, payload=None, *, state_root=None, expected_generation=None
+):
+    """Send one request to the exact workspace's same-user coordinator."""
+    endpoint = address(workspace_id, state_root=state_root)
+    request = {
+        "version": VERSION,
+        "workspace_id": workspace_id,
+        "action": action,
+        "payload": {} if payload is None else payload,
+    }
+    if expected_generation is not None:
+        if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
+            expected_generation
+        ):
+            raise FactoryError("invalid")
+        request["generation"] = expected_generation
+    wire = encode_record(request, REQUEST_LIMIT)
+    dispatched = False
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(3)
+            stream.connect(str(endpoint))
+            if not same_user(stream):
+                raise FactoryError("unavailable")
+            dispatched = True
+            stream.sendall(wire)
+            response = read_record(stream, REPLY_LIMIT, timeout=3)
+    except (OSError, ValueError, RecursionError) as error:
+        code = "unverified" if dispatched else "unavailable"
+        if isinstance(error, FactoryError) and error.code == "unavailable":
+            code = error.code
+        raise FactoryError(code) from None
+    if (
+        response.get("version") != VERSION
+        or response.get("workspace_id") != workspace_id
+    ):
+        raise FactoryError("unverified")
+    if isinstance(response.get("error"), str):
+        raise FactoryError(response["error"])
+    if not isinstance(response.get("data"), dict):
+        raise FactoryError("unverified")
+    return response["data"]
+
+
+def snapshot(workspace_id, *, state_root=None):
+    """Read Factory state without starting the coordinator or preparing a workspace."""
+    try:
+        view = call(workspace_id, "snapshot", state_root=state_root)
+    except FactoryError:
+        return None
+    if (
+        view.get("ready") is not True
+        or view.get("workspace_id") != workspace_id
+        or not isinstance(view.get("generation"), str)
+        or not GENERATION.fullmatch(view["generation"])
+        or not isinstance(view.get("capabilities"), list)
+        or not isinstance(view.get("workflows"), list)
+        or not isinstance(view.get("runs"), list)
+    ):
+        return None
+    return view

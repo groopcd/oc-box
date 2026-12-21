@@ -139,6 +139,242 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertFalse(owner._in_original_scope())
         self.assertIsNone(owner.current(deadline=monotonic() + 5))
 
+    def test_factory_reads_and_writes_are_bound_to_the_verified_workspace(self):
+        owner = self._make_owner()
+        wid = owner.identity.workspace_id
+        generation = "b" * 32
+        models = {"coder": "fixture/coder", "reviewer": "fixture/reviewer"}
+        check = Mock()
+        snapshot = {
+            "workspace_id": wid,
+            "generation": generation,
+            "ready": True,
+            "paused": False,
+            "capabilities": [
+                "start_review",
+                "cancel_run",
+                "reconcile_run",
+                "approve_edit",
+                "test_edit",
+            ],
+            "workflows": [{"id": "diff-review", "models": models}],
+            "runs": [
+                {"id": "F-running", "state": "running", "cancel_requested": True},
+                {
+                    "id": "F-check",
+                    "state": "uncertain",
+                    "reason": "outcome",
+                    "steps": [
+                        {"state": "submitting", "activity": "Waiting on native review"}
+                    ],
+                },
+                {
+                    "id": "F-proposal",
+                    "workflow": "patch-proposal",
+                    "state": "uncertain",
+                    "steps": [{"state": "uncertain"}],
+                },
+                {
+                    "id": "F-test-queued",
+                    "workflow": "patch-proposal",
+                    "state": "test_queued",
+                },
+                {"id": "F-testing", "workflow": "patch-proposal", "state": "testing"},
+            ],
+            "private_field": "never projected",
+        }
+        client = SimpleNamespace(
+            FactoryError=ValueError,
+            snapshot=Mock(return_value=snapshot),
+            call=Mock(return_value={}),
+        )
+
+        def action(name, *, expected=generation, **payload):
+            request = {"action": name, "payload": payload}
+            if expected is not None:
+                request["generation"] = expected
+            return owner.live_factory_action(json.dumps(request), check=check)
+
+        with patch.object(
+            attach, "_factory_client", return_value=client
+        ) as factory_client:
+            self.assertEqual(
+                owner.live_factory_snapshot(check=check), {"factory": None}
+            )
+            factory_client.assert_not_called()
+            owner._factory_local = True
+            factory_client.return_value = None
+            self.assertEqual(
+                owner.live_factory_snapshot(check=check), {"factory": None}
+            )
+            self.assertEqual(action("pause_queue"), {"status": "unavailable"})
+            factory_client.return_value = client
+            value = owner.live_factory_snapshot(check=check)["factory"]
+            client.snapshot.assert_called_once_with(wid, state_root=box.state_root())
+            self.assertEqual(value["generation"], generation)
+            self.assertNotIn("approve_edit", value["capabilities"])
+            self.assertNotIn("test_edit", value["capabilities"])
+            self.assertNotIn("private_field", value)
+            self.assertTrue(value["runs"][0]["cancel_requested"])
+            self.assertEqual(value["runs"][1]["reason"], "outcome")
+            client.call.assert_not_called()
+
+            client.snapshot.return_value = {**snapshot, "workspace_id": "0" * 32}
+            self.assertEqual(
+                owner.live_factory_snapshot(check=check), {"factory": None}
+            )
+            self.assertEqual(
+                action("start_review", base="main", head="topic", **models),
+                {"status": "unavailable"},
+            )
+            client.snapshot.return_value = {**snapshot, "generation": None}
+            self.assertEqual(
+                owner.live_factory_snapshot(check=check), {"factory": None}
+            )
+            client.snapshot.return_value = snapshot
+            self.assertEqual(
+                action("reconcile_run", expected=None, run_id="F-check"),
+                {"status": "refused"},
+            )
+            self.assertEqual(
+                action("reconcile_run", expected="a" * 32, run_id="F-check"),
+                {"status": "unavailable"},
+            )
+            self.assertEqual(
+                action("start_review", base="main", head="topic", workspace_id=wid),
+                {"status": "refused"},
+            )
+            self.assertEqual(
+                action("start_review", base="main", head="topic"), {"status": "refused"}
+            )
+            self.assertEqual(action("pause_queue"), {"status": "refused"})
+            self.assertEqual(
+                action("cancel_run", run_id="F-running"), {"status": "refused"}
+            )
+            self.assertEqual(
+                action("cancel_run", run_id="F-foreign"), {"status": "refused"}
+            )
+            self.assertEqual(
+                action("reconcile_run", run_id="F-proposal"), {"status": "refused"}
+            )
+            self.assertEqual(
+                action("approve_edit", run_id="F-proposal", digest="a" * 64),
+                {"status": "refused"},
+            )
+            self.assertEqual(
+                action(
+                    "test_edit",
+                    run_id="F-proposal",
+                    digest="a" * 64,
+                    image="sha256:" + "b" * 64,
+                ),
+                {"status": "refused"},
+            )
+            for run_id in ("F-test-queued", "F-testing"):
+                self.assertEqual(
+                    action("cancel_run", run_id=run_id), {"status": "refused"}
+                )
+            client.call.assert_not_called()
+
+            check.side_effect = [None, RuntimeError("Expired owner")]
+            with self.assertRaises(RuntimeError):
+                action("reconcile_run", run_id="F-check")
+            client.call.assert_not_called()
+            check.side_effect = None
+            self.assertEqual(
+                action("reconcile_run", run_id="F-check"), {"status": "applied"}
+            )
+            client.call.assert_called_once_with(
+                wid,
+                "reconcile_run",
+                {"run_id": "F-check"},
+                state_root=box.state_root(),
+                expected_generation=generation,
+            )
+            self.assertEqual(
+                action("start_review", base="main", head="topic", **models),
+                {"status": "applied"},
+            )
+            client.call.assert_called_with(
+                wid,
+                "start_review",
+                {"base": "main", "head": "topic", "source": "studio", **models},
+                state_root=box.state_root(),
+                expected_generation=generation,
+            )
+            changed = ValueError()
+            changed.code = "models-changed"
+            client.call.side_effect = changed
+            self.assertEqual(
+                action("start_review", base="main", head="topic", **models),
+                {"status": "models-changed"},
+            )
+
+    def test_factory_proposal_projection_only_admits_bounded_metadata(self):
+        proposal = {
+            "id": "F-0000000000000001",
+            "workflow": "patch-proposal",
+            "path": "pkg/example.py",
+            "digest": "ab" * 32,
+            "patch_available": True,
+            "test_image": "sha256:" + "cd" * 32,
+            "test_result": "passed",
+            "prompt": "private prompt",
+            "candidate": "private candidate",
+            "source_text": "private source",
+            "steps": [{"label": "Independent reviewer", "output": "private output"}],
+        }
+        wid = "a" * 32
+        snapshot = {
+            "workspace_id": wid,
+            "generation": "b" * 32,
+            "ready": True,
+            "paused": False,
+            "capabilities": [],
+            "runs": [proposal, {**proposal, "workflow": "diff-review"}],
+        }
+        client = SimpleNamespace(
+            FactoryError=ValueError, snapshot=lambda *_a, **_kw: snapshot
+        )
+        projected, review = attach._factory_snapshot(client, wid, None)["runs"]
+        self.assertEqual(projected["path"], proposal["path"])
+        self.assertEqual(projected["digest"], proposal["digest"])
+        self.assertIs(projected["patch_available"], True)
+        self.assertEqual(projected["test_image"], proposal["test_image"])
+        self.assertEqual(projected["test_result"], "passed")
+        self.assertEqual(projected["steps"][0]["label"], "Independent reviewer")
+        self.assertNotIn("private", json.dumps(projected))
+        self.assertTrue(
+            {
+                "path",
+                "digest",
+                "patch_available",
+                "test_image",
+                "test_result",
+            }.isdisjoint(review)
+        )
+
+        for path, digest, image, result in (
+            ("x" * 257, "A" * 64, "sha256:" + "A" * 64, "Passed"),
+            ("é" * 129, "a" * 64 + "\n", "sha256:" + "a" * 64 + "\n", "passed\n"),
+            ("pkg/\x1bfixture.py", "a" * 63, "repo/example:tag", "succeeded"),
+            (None, 1, None, ["passed"]),
+        ):
+            with self.subTest(path=path, digest=digest, image=image, result=result):
+                proposal.update(
+                    path=path,
+                    digest=digest,
+                    patch_available=1,
+                    test_image=image,
+                    test_result=result,
+                )
+                run = attach._factory_snapshot(client, wid, None)["runs"][0]
+                self.assertEqual(run["path"], "")
+                self.assertEqual(run["digest"], "")
+                self.assertIs(run["patch_available"], False)
+                self.assertEqual(run["test_image"], "")
+                self.assertEqual(run["test_result"], "")
+
     def test_resolve_session_accepts_explicit_eligible_root_without_fallback(self):
         owner = self._make_owner()
         ident = "ses_explicit"

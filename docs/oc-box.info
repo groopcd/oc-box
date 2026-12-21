@@ -58,6 +58,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box repair [--project PATH | --workspace ID]
      oc-box repair --workspace ID --private-home
      oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
+     oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -101,10 +102,10 @@ The command defaults to ‘start’.  For the shared launcher commands, such
 as ‘create’, ‘start’, ‘reset’, ‘stop’, ‘sync’ and ‘terminal’, options
 may appear before or after the command.  Put dedicated commands
 (‘addon’, ‘attach’, ‘backup’, ‘backup-info’, ‘completion’, ‘doctor’,
-‘logs’, ‘preferences’, ‘restore’, ‘secrets’, ‘share’, ‘tui’ and ‘web’)
-first.  Run the launcher on the host as your regular user, without sudo.
-It manages rootless Podman; container root is mapped to the unprivileged
-host user.
+‘factory’, ‘logs’, ‘preferences’, ‘restore’, ‘secrets’, ‘share’, ‘tui’
+and ‘web’) first.  Run the launcher on the host as your regular user,
+without sudo.  It manages rootless Podman; container root is mapped to
+the unprivileged host user.
 
 ‘CREATE-OPTIONS’ cover container setup, initial model, native TUI
 features, and vault/history choices for a brand-new workspace.
@@ -2135,7 +2136,126 @@ disable search.  See ‘docs/tui.md’ for design, installation and safety
 boundaries.  Demo/headless/native offline checks are not host
 acceptance.
 
-4.15 terminal
+4.15 factory
+============
+
+Factory is an opt-in foreground coordinator for an existing private
+OpenCode 2.x workspace.  The first workflow runs two independent,
+read-only reviews of the same committed Git diff.  The two roles use
+different OpenCode model IDs; they do not edit the checkout or run
+tests.  Select models already configured in the workspace.  The diff is
+sent to the selected providers, and review replies stay in the native
+sessions.
+
+Run the workspace normally, then start ‘oc-box factory serve’ in another
+host terminal.  Open a third terminal to configure and queue work, or
+use the Factory tab in the workspace interfaces.  The tab remains
+visible when Factory is offline; it clears run information and disables
+actions.  Inspection never starts Factory, starts a workspace, or
+unlocks the vault.
+
+     oc-box factory serve --workspace WORKSPACE_ID
+     oc-box factory configure --workspace WORKSPACE_ID \
+       --coder provider-a/coding-model --reviewer provider-b/review-model
+     oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD
+     oc-box factory status --workspace WORKSPACE_ID --json
+
+Each action accepts ‘--project PATH’ or ‘--workspace ID’ after the
+action name, and otherwise selects the registered current directory.
+‘start-review’ can override either role with ‘--coder’ or ‘--reviewer’
+for that run only.  A model may include ‘#variant’.  ‘pause’ and
+‘resume’ control queue admission.  Reviews started from either Factory
+tab use the model pair shown in that tab.  If the saved pair changed
+before admission, the run is refused so you can review the current
+choices.  ‘cancel RUN_ID’ requests cancellation of that run.  ‘reconcile
+RUN_ID’ checks an unconfirmed native outcome without resending the
+prompt.  After an uncertain submission, check the run list before
+starting another review.
+
+From a host terminal, ‘propose-edit’ requests a patch for one Python
+file in a full pinned Git commit.  Provide the file's
+repository-relative path.  Supply a nonempty, printable goal on stdin,
+up to 1024 UTF-8 bytes.  At a terminal, enter one line with input
+hidden; a pipe can supply multiple lines and ends at EOF. The goal is
+not a command-line argument.  Use the configured model pair or override
+either role with ‘--coder’ or ‘--reviewer’.
+
+     oc-box factory propose-edit --workspace WORKSPACE_ID \
+       --base BASE_COMMIT --path src/example.py
+     oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
+
+The coder and independent reviewer use separate native sessions with
+deny-all tool permissions.  Source and prompt material are sent to the
+selected model providers, and the native sessions are retained.  Factory
+checks Python syntax without executing the proposed file.  The proposal
+and independent review do not run tests.
+
+Use ‘status’ to find the run and its progress.  ‘inspect-edit’ writes
+only the patch to stdout; its verified SHA-256 digest and state go to
+stderr.  The digest binds the base commit, file path, and patch.  The
+patch is available through ‘inspect-edit’ only while the current Factory
+coordinator retains it in memory.  After the independent review accepts
+the patch, the proposal is ‘awaiting_test’.  If the reviewer requests
+changes, the proposal is ‘changes_requested’.
+
+Use ‘test-edit’ to queue tests for the exact lowercase SHA-256 digest
+reported by ‘inspect-edit’.  Select a trusted image in your login
+account's default rootless Podman store, with ‘/usr/bin/python3’ and the
+project's test dependencies already installed.  Factory does not pull
+images.  ‘--image’ takes the full image content ID in ‘sha256:’ form.
+Get the actual ID from ‘podman image inspect’; image names, tags, and
+abbreviated IDs are not accepted by ‘test-edit’.
+
+     IMAGE_ID=$(podman image inspect --format '{{.Id}}' localhost/factory-python-tests:local)
+     oc-box factory test-edit RUN_ID --digest SHA256 \
+       --image "sha256:${IMAGE_ID#sha256:}" --workspace WORKSPACE_ID
+
+Factory tests the pinned proposal in a separate rootless container, with
+no network, host mounts, inherited privileges, or provider credentials.
+It runs fixed Python ‘unittest’ discovery under ‘tests/’, with imports
+from the project root, ‘src/’, and the image's system site-package
+directories.  Factory does not run ‘.pth’ startup hooks or accept a
+custom test command.  The snapshot contains the pinned tree and the
+sealed replacement, with up to 1,024 committed regular files and an 8
+MiB final archive.  Committed Python bytecode and cache directories are
+refused.  Tests do not write to the original checkout.  Factory does not
+put the goal, source, or patch in command arguments or logs.
+
+Check ‘status’ for ‘test_queued’ and ‘testing’.  The suite must report
+success, including at least one successful test or subtest.  This
+records the suite's result, not an independent attestation of what
+arbitrary test code did.  A pass for that digest moves the proposal to
+‘awaiting_approval’; a known failure leaves it in ‘test_failed’ and you
+can explicitly queue another test with ‘test-edit’.  Factory holds an
+unverified outcome without retrying.  ‘retire-edit RUN_ID’ lets Factory
+reclaim an uncertain proposal record without repeating the job or
+modifying its native sessions.  Normal shutdown verifies runner cleanup.
+After a hard stop, the runner's engine timeout bounds a started test,
+but Factory does not assume the container was removed or try to recreate
+it on restart.
+
+After a verified pass, read the patch and explicitly approve its exact
+digest.  Approval records the decision as ‘approved’; it does not apply
+the patch, modify the working tree, push, or run tests.
+
+     oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
+
+For an ordinary OpenCode terminal session, authorize a temporary Client
+MCP bridge from the host.  A bridge without commits is read-only.
+Passing both full commit IDs approves at most one start of the selected
+review, using the model choices captured when the bridge opened.  Git
+must resolve both inputs to the exact approved commit IDs:
+
+     oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
+       --base BASE_COMMIT --head HEAD_COMMIT
+
+The authorized session can discover the preset, request that review, and
+check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90
+seconds of inactivity, or ten minutes total.  It does not change
+installed OpenCode configuration.  Ordinary subagents remain available
+for ad hoc work that does not need a tracked Factory run.
+
+4.16 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -2223,7 +2343,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.16 reset
+4.17 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -2309,7 +2429,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.17 repair
+4.18 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -2365,7 +2485,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.18 purge
+4.19 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -2551,7 +2671,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.19 list
+4.20 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -2578,7 +2698,7 @@ machine-readable output.
 
      oc-box list
 
-4.20 distros
+4.21 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -2589,7 +2709,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.21 status
+4.22 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -2608,7 +2728,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.22 logs
+4.23 logs
 =========
 
 Read the [oc-box activity
@@ -2698,7 +2818,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.23 upgrade
+4.24 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -2866,7 +2986,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.24 uninstall
+4.25 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -2909,7 +3029,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.25 secrets
+4.26 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -3084,7 +3204,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.26 credentials
+4.27 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -3187,7 +3307,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.27 backup
+4.28 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -3269,7 +3389,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.28 Include host settings for migration
+4.29 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -3308,7 +3428,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.29 backup-info
+4.30 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -3341,7 +3461,7 @@ authentication chunk.  Wrong keys, corruption, missing/extra components,
 unsupported versions, or unsafe outer envelope paths are rejected before
 restore activation.
 
-4.30 restore
+4.31 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -3448,7 +3568,7 @@ incomplete restores), and retry to a new destination.  Orphan staging
 directories may need manual host removal after inspection; the launcher
 never deletes a caller-supplied tree on marker alone.
 
-4.31 Restore host settings on a new machine
+4.32 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -6836,22 +6956,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description6776
-Node: Commands12756
-Node: Options202488
-Node: Lifecycle and persistence301044
-Node: Distribution images303463
-Node: Sessions and recovery309119
-Node: Devices and host permissions315805
-Node: Resource reports318162
-Node: Configuration and environment320502
-Node: Files331883
-Node: Exit status342793
-Node: Examples344201
-Node: Troubleshooting346369
-Node: Installation and manuals359036
-Node: Authors and license369620
-Node: See also370227
+Node: Description6870
+Node: Commands12850
+Node: Options209260
+Node: Lifecycle and persistence307816
+Node: Distribution images310235
+Node: Sessions and recovery315891
+Node: Devices and host permissions322577
+Node: Resource reports324934
+Node: Configuration and environment327274
+Node: Files338655
+Node: Exit status349565
+Node: Examples350973
+Node: Troubleshooting353141
+Node: Installation and manuals365808
+Node: Authors and license376392
+Node: See also376999
 
 End Tag Table
 

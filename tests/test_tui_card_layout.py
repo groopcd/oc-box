@@ -80,14 +80,29 @@ class CardLayoutTests(FastAsyncioTestCase):
         region = app.screen.find_widget(widget)
         self.assertEqual(region.region.intersection(region.clip), region.region)
 
-    async def test_wide_navigation_and_compact_picker_keep_all_seven_sections(self):
+    async def test_wide_navigation_and_compact_picker_keep_sections_and_offline_factory(
+        self,
+    ):
         backend = TwoWorkspaces()
         app = DashboardApp(backend, demo=True, read_only=True)
+        sections = (
+            "status",
+            "settings",
+            "sessions",
+            "terminals",
+            "logs",
+            "storage",
+            "backups",
+            "factory",
+        )
         with patch.object(app, "_tick"):
             async with app.run_test(size=(140, 44)) as pilot:
                 await self.ready(app, pilot)
                 self.assertEqual(app.theme, "oc-box-navy")
-                self.assertEqual(len(app.query(".nav-choice")), 7)
+                self.assertEqual(
+                    tuple(button.id for button in app.query(".nav-choice")),
+                    tuple(f"nav-{key}" for key in sections),
+                )
                 self.assertFalse(app.query_one("#section-picker").display)
                 self.assertTrue(app.query_one("#sidebar").display)
                 for label, key in app.SECTIONS:
@@ -97,6 +112,9 @@ class CardLayoutTests(FastAsyncioTestCase):
                         app.query_one("#content", TabbedContent).active, key
                     )
                     self.assertTrue(app.query_one(f"#nav-{key}").has_class("-selected"))
+                self.assertIn(
+                    "offline", str(app.query_one("#factory-summary", Static).content)
+                )
                 for size in ((80, 24), (100, 30)):
                     await pilot.resize_terminal(*size)
                     await pilot.pause()

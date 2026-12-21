@@ -2434,6 +2434,34 @@ class WorkspaceServiceTests(unittest.TestCase):
         )
         stream.close.assert_called_once()
 
+    def test_factory_readiness_probes_owner_without_a_lease_or_credentials(self):
+        owner = service.Owner(box, self.path, self.data)
+        owner.child = Mock()
+        owner.ready = True
+        owner.default_session = Mock(
+            side_effect=AssertionError("Probes must not select a session")
+        )
+        for returncode, expected in ((None, b'{"ready":true}\n'), (0, b"")):
+            with self.subTest(returncode=returncode):
+                owner.child.poll.return_value = returncode
+                client, accepted = socket.socketpair()
+                with client, accepted:
+                    client.sendall(
+                        (
+                            json.dumps(
+                                {
+                                    "action": "factory-readiness",
+                                    "workspace": self.data["id"],
+                                }
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    owner.handle(accepted)
+                    self.assertEqual(client.recv(2048), expected)
+                self.assertEqual(owner.clients, 0)
+        owner.default_session.assert_not_called()
+
     def test_info_refresh_holds_only_a_temporary_metadata_lease(self):
         owner = service.Owner(box, self.path, self.data)
         program = (

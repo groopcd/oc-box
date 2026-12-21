@@ -3865,6 +3865,7 @@ export function mountLiveStudioShell({
   document, mainEl, status, tabs, chatChoice, refresh,
   alive, runLive, listenerOptions, getSessionId, switchSession,
   openNewChatDraft = null, createNewSession = null, onDashboardPrefsChange = null,
+  onLayoutChange = null,
 }) {
   const svgNS = "http://www.w3.org/2000/svg";
   const icon = pathD => {
@@ -3942,6 +3943,7 @@ export function mountLiveStudioShell({
     syncRailVisibility();
     handleLivePanel?.syncVisibility();
     sessionSidebarApi?.setDock(pane === "sidebar" ? "right" : "rail", mainEl, () => applyLayout("focus", "none"));
+    onLayoutChange?.(next);
   }
 
   for (const [key, label] of [

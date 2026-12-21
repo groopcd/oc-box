@@ -8014,6 +8014,7 @@ def parser():
             "tui",
             "share",
             "attach",
+            "factory",
             "preferences",
             "runtime-check",
         ),
@@ -8924,6 +8925,12 @@ def main(argv=None):
         else:
             from sharing import cli
         return cli(sys.modules[__name__], arguments[1:])
+    if arguments and arguments[0] == "factory":
+        if __package__:
+            from .factory_cli import cli
+        else:
+            from factory_cli import cli
+        return cli(sys.modules[__name__], arguments[1:])
     if arguments and arguments[0] == "tui":
         if __package__:
             from .tui import cli
@@ -9766,6 +9773,8 @@ def _main_command(args, argv):
         raise BoxError(
             "Use 'oc-box attach' first, followed by PATH or --broker and --session; see 'oc-box attach --help'."
         )
+    if args.command == "factory":
+        raise BoxError("Use 'oc-box factory ACTION'; see 'oc-box factory --help'.")
     if args.command == "preferences":
         raise BoxError(
             "Use 'oc-box preferences' first, followed by its workspace selector."

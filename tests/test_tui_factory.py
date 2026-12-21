@@ -1,0 +1,598 @@
+"""Synthetic Textual Pilot coverage for optional workspace Factory controls."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from copy import deepcopy
+import importlib.util
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+try:
+    from tui_test_support import FastAsyncioTestCase
+except ImportError:
+    from tests.tui_test_support import FastAsyncioTestCase
+
+from oc_box.tui import DemoBackend
+
+AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
+if AVAILABLE:
+    from textual.widgets import Button, DataTable, Input, Select, Static, TabbedContent
+
+    from oc_box import tui_factory
+    from oc_box.tui_app import DashboardApp
+
+
+WORKSPACE = "a" * 32
+OTHER = "c" * 32
+GENERATION = "d" * 32
+RUN = "F-" + "1" * 16
+SESSION = "ses_" + "a" * 32
+
+
+class _Backend(DemoBackend):
+    def __init__(self, root):
+        self.box = SimpleNamespace(state_root=lambda: root)
+        self.state = "running"
+
+    def collect(self, *, scan_storage=False):
+        report = super().collect(scan_storage=scan_storage)
+        first = report["workspaces"][0]
+        first["state"] = self.state
+        report["workspaces"].append(
+            dict(
+                first,
+                workspace_id=OTHER,
+                project="/home/demo/projects/other",
+                state="running",
+            )
+        )
+        return report
+
+
+class _Factory:
+    class FactoryError(Exception):
+        def __init__(self, code="unavailable"):
+            self.code = code
+
+    def __init__(self, *capabilities):
+        self.calls = []
+        self.view = {
+            "workspace_id": WORKSPACE,
+            "generation": GENERATION,
+            "ready": True,
+            "paused": False,
+            "capabilities": list(capabilities),
+            "workflows": [
+                {
+                    "id": "diff-review",
+                    "label": "Two-model diff review",
+                    "models": {"coder": "sample/one", "reviewer": "sample/two#low"},
+                }
+            ],
+            "runs": [
+                {
+                    "id": RUN,
+                    "label": "Two-model diff review",
+                    "state": "running",
+                    "base": "main",
+                    "head": "feature",
+                    "steps": [
+                        {
+                            "id": "coder",
+                            "label": "Implementation reviewer",
+                            "model": "sample/one",
+                            "state": "running",
+                            "activity": "Reviewing the pinned diff",
+                            "session_id": SESSION,
+                            "output": "private output fixture",
+                        },
+                        {"id": "reviewer", "session_id": "bad\x1b[31midentifier"},
+                    ],
+                }
+            ],
+        }
+
+    def snapshot(self, workspace, *, state_root):
+        return deepcopy(self.view) if workspace == WORKSPACE else None
+
+    def call(self, workspace, action, payload, *, state_root, expected_generation):
+        self.calls.append(
+            (
+                workspace,
+                action,
+                payload,
+                state_root,
+                threading.get_ident(),
+                expected_generation,
+            )
+        )
+        if expected_generation != self.view.get("generation"):
+            raise self.FactoryError
+        if action == "start_review":
+            review = next(
+                flow for flow in self.view["workflows"] if flow["id"] == "diff-review"
+            )
+            if any(
+                payload.get(role) != model for role, model in review["models"].items()
+            ):
+                raise self.FactoryError("models-changed")
+        if action in ("pause_queue", "resume_queue"):
+            self.view["paused"] = action == "pause_queue"
+        if action == "cancel_run":
+            self.view["runs"][0]["cancel_requested"] = True
+        return {}
+
+
+@unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
+class DashboardFactoryTests(FastAsyncioTestCase):
+    async def settle(self, app, pilot):
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        # A report or action can enqueue a Factory snapshot while finishing.
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+    @asynccontextmanager
+    async def dashboard(self, api, *, read_only=False, size=(120, 40)):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = _Backend(root)
+            app = DashboardApp(backend, read_only=read_only)
+            with patch.object(
+                tui_factory,
+                "_client",
+                return_value=api,
+                side_effect=ImportError if api is None else None,
+            ):
+                async with app.run_test(size=size) as pilot:
+                    app._poll_timer.pause()
+                    await self.settle(app, pilot)
+                    yield app, pilot, root
+
+    def assert_factory_offline(self, app):
+        self.assertEqual(app.query_one(TabbedContent).active, "factory")
+        self.assertTrue(app.query_one("#nav-factory", Button).display)
+        self.assertIn("offline", str(app.query_one("#factory-summary", Static).content))
+        runs = app.query_one("#factory-runs", DataTable)
+        self.assertEqual(runs.row_count, 0)
+        self.assertFalse(runs.display)
+        self.assertFalse(app.query_one("#factory-actions").display)
+        self.assertFalse(app.query_one("#factory-workflows").display)
+        self.assertFalse(app.query_one("#factory-run-details").display)
+        self.assertNotIn(
+            SESSION, str(app.query_one("#factory-run-details", Static).content)
+        )
+
+    async def test_offline_factory_keeps_existing_shortcuts_and_nav(self):
+        async with self.dashboard(None) as (app, pilot, root):
+            await pilot.press("8")
+            self.assert_factory_offline(app)
+            await pilot.press("7")
+            self.assertEqual(app.query_one(TabbedContent).active, "backups")
+            await pilot.click("#nav-factory")
+            self.assert_factory_offline(app)
+            self.assertEqual(list(root.iterdir()), [])
+
+    async def test_compact_read_only_stays_on_factory_on_switch_or_stop(self):
+        api = _Factory("start_review", "cancel_run")
+        async with self.dashboard(api, read_only=True, size=(80, 24)) as (
+            app,
+            pilot,
+            root,
+        ):
+            section = app.query_one("#section-picker", Select)
+            section.value = "factory"
+            await pilot.pause()
+            self.assertEqual(app.query_one(TabbedContent).active, "factory")
+            self.assertFalse(app.query_one("#factory-actions").display)
+            self.assertIn(
+                "sample/two#low",
+                str(app.query_one("#factory-workflows", Static).content),
+            )
+            stages = str(app.query_one("#factory-run-details", Static).content)
+            self.assertIn(SESSION, stages)
+            self.assertIn("Reviewing the pinned diff", stages)
+            self.assertNotIn("identifier", stages)
+            self.assertNotIn("private output fixture", stages)
+
+            live_view = api.view
+            api.view = None
+            app.action_refresh()
+            await self.settle(app, pilot)
+            self.assertEqual(section.value, "factory")
+            self.assert_factory_offline(app)
+            api.view = live_view
+            app.action_refresh()
+            await self.settle(app, pilot)
+            self.assertEqual(section.value, "factory")
+            self.assertEqual(app.query_one("#factory-runs", DataTable).row_count, 1)
+
+            app.query_one("#workspace-picker", Select).value = OTHER
+            await self.settle(app, pilot)
+            self.assertEqual(app.selected, OTHER)
+            self.assertEqual(section.value, "factory")
+            self.assert_factory_offline(app)
+
+            app.query_one("#workspace-picker", Select).value = WORKSPACE
+            await self.settle(app, pilot)
+            self.assertEqual(app.selected, WORKSPACE)
+            self.assertEqual(section.value, "factory")
+            self.assertEqual(app.query_one("#factory-runs", DataTable).row_count, 1)
+            app.backend.state = "stopped"
+            app.action_refresh()
+            await self.settle(app, pilot)
+            self.assertEqual(section.value, "factory")
+            self.assert_factory_offline(app)
+            self.assertEqual(api.calls, [])
+            self.assertEqual(list(root.iterdir()), [])
+
+    async def test_capability_controls_dispatch_off_loop_and_refresh(self):
+        api = _Factory(
+            "start_review",
+            "configure_review",
+            "pause_queue",
+            "resume_queue",
+            "cancel_run",
+        )
+        async with self.dashboard(api) as (app, pilot, root):
+            await pilot.click("#nav-factory")
+            self.assertEqual(app.query_one(TabbedContent).active, "factory")
+            self.assertFalse(app.query_one("#factory-reconcile_run", Button).display)
+            await pilot.click("#factory-start_review")
+            app.screen.query_one("#factory-base", Input).value = "main"
+            app.screen.query_one("#factory-head", Input).value = "feature"
+            await pilot.click("#factory-form-submit")
+            await self.settle(app, pilot)
+            self.assertEqual(
+                api.calls[-1][:4],
+                (
+                    WORKSPACE,
+                    "start_review",
+                    {
+                        "base": "main",
+                        "head": "feature",
+                        "source": "textual",
+                        "coder": "sample/one",
+                        "reviewer": "sample/two#low",
+                    },
+                    root,
+                ),
+            )
+            self.assertNotEqual(api.calls[-1][4], threading.get_ident())
+            self.assertEqual(api.calls[-1][5], GENERATION)
+            self.assertFalse(app.query_one("#factory-start_review", Button).disabled)
+
+            await pilot.click("#factory-configure_review")
+            self.assertEqual(
+                app.screen.query_one("#factory-coder", Input).value, "sample/one"
+            )
+            app.screen.query_one("#factory-reviewer", Input).value = "sample/three#high"
+            await pilot.click("#factory-form-submit")
+            await self.settle(app, pilot)
+            self.assertEqual(
+                api.calls[-1][1:3],
+                (
+                    "configure_review",
+                    {"coder": "sample/one", "reviewer": "sample/three#high"},
+                ),
+            )
+
+            await pilot.click("#factory-pause_queue")
+            await self.settle(app, pilot)
+            self.assertEqual(api.calls[-1][1:3], ("pause_queue", {}))
+            self.assertFalse(app.query_one("#factory-pause_queue", Button).display)
+            self.assertTrue(app.query_one("#factory-resume_queue", Button).display)
+            await pilot.click("#factory-resume_queue")
+            await self.settle(app, pilot)
+            self.assertEqual(api.calls[-1][1:3], ("resume_queue", {}))
+            await pilot.click("#factory-cancel_run")
+            await self.settle(app, pilot)
+            self.assertEqual(api.calls[-1][1:3], ("cancel_run", {"run_id": RUN}))
+            self.assertTrue(app.query_one("#factory-cancel_run", Button).disabled)
+
+            api.view["capabilities"].append("reconcile_run")
+            run = api.view["runs"][0]
+            run.update(state="uncertain", reason="outcome", cancel_requested=False)
+            run["steps"][0]["state"] = "uncertain"
+            app.action_refresh()
+            await self.settle(app, pilot)
+            await pilot.click("#factory-reconcile_run")
+            await self.settle(app, pilot)
+            self.assertEqual(api.calls[-1][1:3], ("reconcile_run", {"run_id": RUN}))
+
+            count = len(api.calls)
+            await pilot.click("#factory-configure_review")
+            self.assertEqual(
+                app.screen.query_one("#factory-coder", Input).value, "sample/one"
+            )
+            api.view = None
+            app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assert_factory_offline(app)
+            self.assertFalse(app.screen.query("#factory-coder"))
+            self.assertEqual(len(api.calls), count)
+
+    async def test_open_review_form_keeps_the_pair_it_displays_during_model_refresh(
+        self,
+    ):
+        api = _Factory("start_review")
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            await pilot.click("#factory-start_review")
+            displayed = app.screen.query_one("#factory-approved-models", Static)
+            self.assertIn("sample/two#low", str(displayed.content))
+            api.view["workflows"][0]["models"]["reviewer"] = "sample/replacement"
+            app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertIn("sample/two#low", str(displayed.content))
+            app.screen.query_one("#factory-base", Input).value = "main"
+            app.screen.query_one("#factory-head", Input).value = "feature"
+            with patch.object(app, "_message") as message:
+                await pilot.click("#factory-form-submit")
+                await self.settle(app, pilot)
+                message.assert_any_call(
+                    "The Factory models changed. Review the current choices before queuing again."
+                )
+            self.assertEqual(api.calls[-1][2]["reviewer"], "sample/two#low")
+
+    async def test_patch_proposal_watch_and_diff_review_use_separate_models(self):
+        api = _Factory("start_review", "cancel_run", "reconcile_run", "approve_edit")
+        digest = "ab" * 32
+        image = "sha256:" + "cd" * 32
+        proposal_models = {
+            "id": "patch-proposal",
+            "label": "Python code proposal",
+            "models": {"coder": "sample/edit", "reviewer": "sample/independent"},
+        }
+        api.view["workflows"].insert(0, proposal_models)
+        proposal = {
+            "id": RUN,
+            "workflow": "patch-proposal",
+            "label": "Python code proposal",
+            "state": "awaiting_approval",
+            "base": "a" * 40,
+            "head": "",
+            "path": "pkg/[literal].py",
+            "digest": digest,
+            "patch_available": True,
+            "test_image": image,
+            "test_result": "passed",
+            "steps": [
+                {"label": "Coder", "state": "completed"},
+                {"label": "Independent reviewer", "state": "completed"},
+            ],
+            "candidate": "private candidate text",
+            "prompt": "private prompt text",
+        }
+        api.view["runs"] = [proposal]
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            details = app.query_one("#factory-run-details", Static)
+            workflows = app.query_one("#factory-workflows", Static)
+            self.assertIn("sample/independent", str(workflows.content))
+            for expected in (
+                "Python code proposal · awaiting_approval",
+                "Base: " + proposal["base"],
+                "Path: pkg/[literal].py",
+                f"Bound candidate digest: {digest}",
+                "Isolated test: passed",
+                f"Test image: {image}",
+                f"oc-box factory inspect-edit {RUN}",
+                f"oc-box factory approve-edit {RUN} --digest {digest}",
+                "Independent reviewer",
+            ):
+                self.assertIn(expected, str(details.content))
+            self.assertNotIn("private", str(details.content))
+            self.assertFalse(panel.query("#factory-approve_edit"))
+            self.assertTrue(panel.query_one("#factory-cancel_run", Button).disabled)
+            self.assertEqual(api.calls, [])
+
+            proposal.update(state="uncertain", digest="C" * 64, patch_available=False)
+            proposal["steps"][1]["state"] = "uncertain"
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertIn("Bound candidate digest: —", str(details.content))
+            self.assertNotIn("inspect-edit", str(details.content))
+            self.assertNotIn("approve-edit", str(details.content))
+            self.assertIn(f"oc-box factory retire-edit {RUN}", str(details.content))
+            self.assertFalse(panel.query_one("#factory-reconcile_run", Button).display)
+
+            proposal["state"] = "running"
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            await pilot.click("#factory-cancel_run")
+            await self.settle(app, pilot)
+            self.assertEqual(api.calls[-1][1:3], ("cancel_run", {"run_id": RUN}))
+
+            await pilot.click("#factory-start_review")
+            displayed = str(
+                app.screen.query_one("#factory-approved-models", Static).content
+            )
+            self.assertIn("sample/two#low", displayed)
+            self.assertNotIn("sample/independent", displayed)
+            app.screen.query_one("#factory-base", Input).value = "main"
+            app.screen.query_one("#factory-head", Input).value = "feature"
+            await pilot.click("#factory-form-submit")
+            await self.settle(app, pilot)
+            self.assertEqual(
+                api.calls[-1][2],
+                {
+                    "base": "main",
+                    "head": "feature",
+                    "source": "textual",
+                    "coder": "sample/one",
+                    "reviewer": "sample/two#low",
+                },
+            )
+
+            api.view["workflows"] = [proposal_models]
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertTrue(panel.query_one("#factory-start_review", Button).disabled)
+            app.query_one("#workspace-picker", Select).value = OTHER
+            await self.settle(app, pilot)
+            self.assert_factory_offline(app)
+            self.assertNotIn(proposal["path"], str(details.content))
+            self.assertNotIn(image, str(details.content))
+
+    async def test_proposal_test_stage_gates_host_guidance(self):
+        api = _Factory("cancel_run", "test_edit", "approve_edit")
+        digest = "ab" * 32
+        image = "sha256:" + "cd" * 32
+        run = {"id": RUN, "workflow": "patch-proposal", "path": "pkg/example.py"}
+        api.view["runs"] = [run]
+        cases = (
+            ("awaiting_test", digest, True, "", "", True),
+            ("test_queued", digest, True, image, "queued", False),
+            ("testing", digest, True, image, "running", False),
+            ("test_failed", digest, True, image, "failed", True),
+            ("test_failed", digest, False, image, "failed", False),
+            ("test_failed", digest + "\n", True, image, "failed", False),
+            ("awaiting_approval", digest, True, "", "", False),
+            ("awaiting_approval", digest, True, image, "unverified", False),
+            ("awaiting_approval", digest, True, image.upper(), "PASSED", False),
+            ("awaiting_approval", digest, True, image + "\n", ["passed"], False),
+            ("changes_requested", digest, True, image, "passed", False),
+            ("approved", digest, True, image, "passed", False),
+            ("retired", digest, False, image, "unverified", False),
+        )
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            details = app.query_one("#factory-run-details", Static)
+            for state, bound, available, test_image, result, can_test in cases:
+                with self.subTest(
+                    state=state, digest=bound, patch_available=available, result=result
+                ):
+                    run.update(
+                        state=state,
+                        digest=bound,
+                        patch_available=available,
+                        test_image=test_image,
+                        test_result=result,
+                    )
+                    panel.refresh_snapshot()
+                    await self.settle(app, pilot)
+                    text = str(details.content).splitlines()
+                    self.assertIn(f"{RUN} · {state}", text)
+                    self.assertIn(
+                        f"Test image: {image if test_image == image else '—'}", text
+                    )
+                    expected_result = (
+                        result
+                        if result
+                        in ("queued", "running", "failed", "unverified", "passed")
+                        else "—"
+                    )
+                    self.assertIn(f"Isolated test: {expected_result}", text)
+                    commands = "\n".join(text)
+                    self.assertEqual("oc-box factory test-edit" in commands, can_test)
+                    if can_test:
+                        self.assertIn(
+                            f"oc-box factory test-edit {RUN} --digest {digest} --image sha256:IMAGE_ID",
+                            commands,
+                        )
+                    self.assertNotIn("oc-box factory approve-edit", commands)
+                    self.assertTrue(
+                        panel.query_one("#factory-cancel_run", Button).disabled
+                    )
+            self.assertFalse(panel.query("#factory-test_edit"))
+            self.assertFalse(panel.query("#factory-approve_edit"))
+            self.assertEqual(api.calls, [])
+
+    async def test_replacement_generation_retires_forms_and_fences_stale_actions(self):
+        api = _Factory("configure_review", "pause_queue")
+        replacement = "e" * 32
+        next_replacement = "f" * 32
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            await pilot.click("#factory-configure_review")
+            self.assertEqual(
+                app.screen.query_one("#factory-coder", Input).value, "sample/one"
+            )
+
+            factory = app.query_one(tui_factory.FactoryPanel)
+            api.view["generation"] = replacement
+            factory.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertEqual(app.query_one(TabbedContent).active, "factory")
+            self.assertFalse(app.screen.query("#factory-coder"))
+            self.assertEqual(api.calls, [])
+
+            # The coordinator can be replaced again after this snapshot was
+            # painted. The displayed generation must be used for the request.
+            api.view["generation"] = next_replacement
+            await pilot.click("#factory-pause_queue")
+            await self.settle(app, pilot)
+            self.assertEqual(len(api.calls), 1)
+            self.assertEqual(api.calls[-1][5], replacement)
+            self.assertFalse(api.view["paused"])
+
+            await pilot.click("#factory-pause_queue")
+            await self.settle(app, pilot)
+            self.assertEqual(len(api.calls), 2)
+            self.assertEqual(api.calls[-1][5], next_replacement)
+            self.assertTrue(api.view["paused"])
+
+            api.view.pop("generation")
+            factory.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertFalse(app.query_one("#factory-actions").display)
+            self.assertEqual(app.query_one("#factory-runs", DataTable).row_count, 1)
+
+    async def test_inflight_read_cannot_repopulate_factory_after_workspace_switch(self):
+        api = _Factory("start_review")
+        loop = asyncio.get_running_loop()
+        started = {key: asyncio.Event() for key in (WORKSPACE, OTHER)}
+        release = {key: threading.Event() for key in (WORKSPACE, OTHER)}
+        switched = asyncio.Event()
+        snapshot = api.snapshot
+
+        def delayed_snapshot(workspace, *, state_root):
+            result = snapshot(workspace, state_root=state_root)
+            loop.call_soon_threadsafe(started[workspace].set)
+            if not release[workspace].wait(timeout=10):
+                raise TimeoutError
+            return result
+
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            self.assertEqual(app.query_one("#factory-runs", DataTable).row_count, 1)
+            choose_workspace = app._choose_workspace
+
+            def track_choice(target):
+                choose_workspace(target)
+                if app.selected == OTHER:
+                    switched.set()
+
+            with (
+                patch.object(api, "snapshot", side_effect=delayed_snapshot),
+                patch.object(app, "_choose_workspace", side_effect=track_choice),
+            ):
+                try:
+                    app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+                    await asyncio.wait_for(started[WORKSPACE].wait(), timeout=5)
+                    picker = app.query_one("#workspace-picker", Select)
+                    picker.value = OTHER
+                    # Interleave a status result before Changed reaches the app.
+                    app._apply_report(deepcopy(app.report), False)
+                    await asyncio.wait_for(switched.wait(), timeout=5)
+                    self.assertEqual(picker.value, OTHER)
+                    self.assert_factory_offline(app)
+
+                    release[WORKSPACE].set()
+                    await asyncio.wait_for(started[OTHER].wait(), timeout=5)
+                    # The stale response has been processed, and the new
+                    # workspace's own response cannot have cleared it yet.
+                    self.assert_factory_offline(app)
+                finally:
+                    for gate in release.values():
+                        gate.set()
+                await self.settle(app, pilot)
+            self.assert_factory_offline(app)
+            self.assertEqual(api.calls, [])

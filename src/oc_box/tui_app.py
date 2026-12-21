@@ -46,6 +46,7 @@ if __package__:
         workspace_reset,
     )
     from .tui_backend import DashboardError, plain, TerminalAttachmentError
+    from .tui_factory import FactoryPanel
     from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
         JOURNAL_LIMIT,
@@ -101,6 +102,7 @@ else:
     import tui_limits
     import workspace_reset
     from tui_backend import DashboardError, plain, TerminalAttachmentError
+    from tui_factory import FactoryPanel
     from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
         JOURNAL_LIMIT,
@@ -640,6 +642,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ("Logs", "logs"),
         ("Storage", "storage"),
         ("Backups", "backups"),
+        ("Factory", "factory"),
     )
     CSS = """
     Screen { layout: vertical; }
@@ -811,6 +814,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         ("5", "tab('logs')", "Logs"),
         ("6", "tab('storage')", "Storage"),
         ("7", "tab('backups')", "Backup/restore"),
+        Binding("8", "tab('factory')", show=False),
     ]
 
     def __init__(self, backend, *, read_only=False, selected=None, demo=False):
@@ -1220,6 +1224,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     yield StoragePanel(read_only=self.read_only, demo=self.demo)
                 with TabPane("Backup/restore", id="backups"):
                     yield BackupPanel(read_only=self.read_only, demo=self.demo)
+                with TabPane("Factory", id="factory"):
+                    yield FactoryPanel()
         yield Static(
             "Synthetic demo · fixed sample readings · no host data"
             if self.demo
@@ -1634,7 +1640,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self._activity_rows = activity_rows
             self._render_overview_activity()
 
-    def _sync_workspace_picker(self):
+    def _sync_workspace_picker(self, *, preserve_pending=False):
         choices = tuple(
             (
                 item["workspace_id"],
@@ -1643,6 +1649,16 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             for item in self.report["workspaces"]
         )
         picker = self.query_one("#workspace-picker", Select)
+        selected = self.selected if choices else "__none__"
+        if (
+            preserve_pending
+            and picker.value != selected
+            and any(picker.value == ident for ident, _ in choices)
+            and not self._clipboard_private()
+        ):
+            # A status response can arrive before the picker's Changed event
+            # bubbles to the app. Preserve that choice for its normal handler.
+            selected = picker.value
         with picker.prevent(Select.Changed):
             if choices != self._picker_options:
                 picker.set_options(
@@ -1651,7 +1667,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 )
                 self._picker_options = choices
             picker.disabled = not choices
-            selected = self.selected if choices else "__none__"
             if picker.value != selected:
                 picker.value = selected
 
@@ -2022,6 +2037,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             interval = self._monitoring_settings["interval"]
             auto = self._monitoring_settings["auto_refresh"]
             follow = self.query_one("#log-follow", Switch).value
+            factory = self.query_one(FactoryPanel)
         except NoMatches:
             # A timer callback can already be queued while child widgets are
             # unmounting. Shutdown must not turn it into a UI failure.
@@ -2032,6 +2048,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             and time.monotonic() - self._last_report >= interval
         ):
             self.refresh_report()
+        if auto:
+            factory.refresh_snapshot(interval)
         if (
             follow
             and not self._log_lock.locked()
@@ -2042,6 +2060,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     def action_refresh(self):
         self.refresh_report()
         self.refresh_logs()
+        self.query_one(FactoryPanel).refresh_snapshot()
         if (
             self.catalog
             and self.query_one("#content", TabbedContent).active == "sessions"
@@ -2136,7 +2155,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 self._workspace_selection_revision += 1
                 self._update_text("#workspace-limits-result", "")
                 self._session_source_changed()
-        self._sync_workspace_picker()
+        self._sync_workspace_picker(preserve_pending=True)
         pressure_counts = Counter()
         workspace_rows = []
         for item in workspaces:
@@ -2450,6 +2469,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._render_management()
         self._sync_session_scope_default()
         item = self._workspace()
+        self.query_one(FactoryPanel).track_workspace(item)
         self._render_scan_button("#scan-storage", available=item is not None)
         self._render_context()
         self._update_monitor("#full-diagnostics", item)

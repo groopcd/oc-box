@@ -16,6 +16,7 @@ honestly refused.
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hmac
+from importlib import import_module
 import json
 import math
 import os
@@ -122,6 +123,25 @@ _POLL_GONE = (
 )
 _TERMINAL_CHALLENGE_DOMAIN = b"oc-box/studio-manager/terminal-challenge/v1\0"
 _TERMINAL_DOMAIN = b"oc-box/studio-manager/terminal-selection/v1\0"
+_FACTORY_ARGUMENTS = {
+    "start_review": ({"base", "head", "coder", "reviewer"}, set()),
+    "configure_review": ({"coder", "reviewer"}, set()),
+    "pause_queue": (set(), set()),
+    "resume_queue": (set(), set()),
+    "cancel_run": ({"run_id"}, set()),
+    "reconcile_run": ({"run_id"}, set()),
+}
+_FACTORY_ACTIVE_RUNS = frozenset({"queued", "running"})
+_FACTORY_GENERATION = re.compile(r"[0-9a-f]{32}")
+_FACTORY_DIGEST = re.compile(r"[0-9a-f]{64}")
+_FACTORY_TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+_FACTORY_TEST_RESULTS = frozenset(
+    {"queued", "running", "passed", "failed", "unverified", "cancelled"}
+)
+_FACTORY_UNSETTLED_STEPS = frozenset({"submitting", "running", "uncertain"})
+_FACTORY_REASONS = frozenset(
+    {"admission", "capture", "interrupted", "outcome", "deadline"}
+)
 _DESKTOP_ENV_KEYS = (
     "DISPLAY",
     "WAYLAND_DISPLAY",
@@ -181,6 +201,99 @@ def _probe_live_info(box, data, connection):
     ):
         raise AttachedStudioError("Live OpenCode service identity did not match.")
     return pid, version
+
+
+def _factory_client():
+    module = f"{__package__}.factory_client" if __package__ else "factory_client"
+    try:
+        return import_module(module)
+    except ImportError:
+        return None
+
+
+def _factory_text(value, limit):
+    if type(value) is str and len(value) <= limit and value.isprintable():
+        try:
+            if len(value.encode("utf-8")) <= limit:
+                return value
+        except UnicodeError:
+            pass
+    return ""
+
+
+def _factory_rows(value, limit):
+    if type(value) is list:
+        return (row for row in value[:limit] if type(row) is dict)
+    return ()
+
+
+def _factory_fields(row, *fields):
+    return {key: _factory_text(row.get(key), 256) for key in fields}
+
+
+def _factory_snapshot(client, workspace_id, state_root):
+    try:
+        value = client.snapshot(workspace_id, state_root=state_root)
+    except client.FactoryError:
+        return None
+    if (
+        type(value) is not dict
+        or value.get("workspace_id") != workspace_id
+        or value.get("ready") is not True
+        or type(generation := value.get("generation")) is not str
+        or _FACTORY_GENERATION.fullmatch(generation) is None
+        or type(value.get("paused")) is not bool
+        or type(capabilities := value.get("capabilities")) is not list
+    ):
+        return None
+    workflows = []
+    for row in _factory_rows(value.get("workflows"), 8):
+        models = row.get("models")
+        workflows.append(
+            {
+                **_factory_fields(row, "id", "label"),
+                "models": _factory_fields(
+                    models if type(models) is dict else {}, "coder", "reviewer"
+                ),
+            }
+        )
+    runs = []
+    for row in _factory_rows(value.get("runs"), 24):
+        reason = _factory_text(row.get("reason"), 32)
+        run = {
+            **_factory_fields(
+                row, "id", "workflow", "label", "state", "source", "base", "head"
+            ),
+            "reason": reason if reason in _FACTORY_REASONS else "",
+            "cancel_requested": row.get("cancel_requested") is True,
+            "steps": [
+                _factory_fields(
+                    step, "id", "label", "model", "state", "activity", "session_id"
+                )
+                for step in _factory_rows(row.get("steps"), 4)
+            ],
+        }
+        if run["workflow"] == "patch-proposal":
+            digest = _factory_text(row.get("digest"), 64)
+            image = _factory_text(row.get("test_image"), 71)
+            result = _factory_text(row.get("test_result"), 10)
+            run.update(
+                path=_factory_text(row.get("path"), 256),
+                digest=digest if _FACTORY_DIGEST.fullmatch(digest) else "",
+                patch_available=row.get("patch_available") is True,
+                test_image=image if _FACTORY_TEST_IMAGE.fullmatch(image) else "",
+                test_result=result if result in _FACTORY_TEST_RESULTS else "",
+            )
+        runs.append(run)
+    return {
+        "workspace_id": workspace_id,
+        "generation": generation,
+        "ready": True,
+        "paused": value["paused"],
+        "capabilities": [name for name in _FACTORY_ARGUMENTS if name in capabilities],
+        "workflows": workflows,
+        "runs": runs,
+    }
 
 
 class AttachedStudioOwner:
@@ -276,6 +389,7 @@ class AttachedStudioOwner:
         self._retired = False
         self._gateway_claimed = False
         self._reviewed_gateway = None
+        self._factory_local = False
         self._lock = Lock()
         self._status_lock = Lock()
         self._host_sampler = None
@@ -1704,6 +1818,95 @@ class AttachedStudioOwner:
             active_session=active_session,
         )
 
+    def live_factory_snapshot(self, *, check):
+        """Project only a ready Factory from this verified local workspace."""
+        check()
+        client = _factory_client() if self._factory_local else None
+        value = (
+            _factory_snapshot(
+                client, self.identity.workspace_id, self.owner.box.state_root()
+            )
+            if client
+            else None
+        )
+        check()
+        return {"factory": value}
+
+    def live_factory_action(self, text, *, check):
+        """Recheck availability and the live capability immediately before a write."""
+        try:
+            request = json.loads(text)
+        except (ValueError, RecursionError):
+            return {"status": "refused"}
+        if (
+            type(request) is not dict
+            or request.keys() != {"action", "payload", "generation"}
+            or type(generation := request["generation"]) is not str
+            or _FACTORY_GENERATION.fullmatch(generation) is None
+            or type(action := request["action"]) is not str
+            or action not in _FACTORY_ARGUMENTS
+            or type(payload := request["payload"]) is not dict
+        ):
+            return {"status": "refused"}
+        required, optional = _FACTORY_ARGUMENTS[action]
+        if not required <= payload.keys() <= required | optional or any(
+            not _factory_text(value, 256).strip() for value in payload.values()
+        ):
+            return {"status": "refused"}
+        check()
+        client = _factory_client() if self._factory_local else None
+        if client is None:
+            return {"status": "unavailable"}
+        workspace_id = self.identity.workspace_id
+        state_root = self.owner.box.state_root()
+        snapshot = _factory_snapshot(client, workspace_id, state_root)
+        if snapshot is None or snapshot["generation"] != generation:
+            return {"status": "unavailable"}
+        if action not in snapshot["capabilities"]:
+            return {"status": "refused"}
+        if (action == "pause_queue" and snapshot["paused"]) or (
+            action == "resume_queue" and not snapshot["paused"]
+        ):
+            return {"status": "refused"}
+        if action in ("cancel_run", "reconcile_run"):
+            run = next(
+                (row for row in snapshot["runs"] if row["id"] == payload["run_id"]),
+                None,
+            )
+            if run is None or run["cancel_requested"]:
+                return {"status": "refused"}
+            if action == "cancel_run" and run["state"] not in _FACTORY_ACTIVE_RUNS:
+                return {"status": "refused"}
+            if action == "reconcile_run" and (
+                run["workflow"] == "patch-proposal"
+                or run["state"] != "uncertain"
+                or not any(
+                    step["state"] in _FACTORY_UNSETTLED_STEPS for step in run["steps"]
+                )
+            ):
+                return {"status": "refused"}
+        if action == "start_review":
+            payload = {**payload, "source": "studio"}
+        check()
+        try:
+            result = client.call(
+                workspace_id,
+                action,
+                payload,
+                state_root=state_root,
+                expected_generation=generation,
+            )
+        except client.FactoryError as error:
+            code = getattr(error, "code", None)
+            if code in ("unavailable", "models-required", "models-changed", "busy"):
+                return {"status": code}
+            if code in ("invalid", "not-found", "not-cancellable", "not-reconcilable"):
+                return {"status": "refused"}
+            return {"status": "unconfirmed"}
+        if type(result) is not dict:
+            return {"status": "unconfirmed"}
+        return {"status": "refused" if result.get("ok") is False else "applied"}
+
     def live_run_command(self, active_session, payload):
         """Execute a server slash command or built-in Studio slash action."""
         return web_studio_commands.live_run_command(self, active_session, payload)
@@ -2338,6 +2541,7 @@ def run_live_studio(
     selected_root = attached.resolve_session(requested_session)
     full_mode = not read_only and not send_only
     has_session = selected_root is not None
+    attached._factory_local = full_mode and has_session and not ssh_mode
 
     allocation = None
     transport = None

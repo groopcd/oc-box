@@ -17,6 +17,7 @@ oc\-box reset [\-\-project PATH | \-\-workspace ID] [\-\-plan] [\-\-recreate] [R
 oc\-box repair [\-\-project PATH | \-\-workspace ID]
 oc\-box repair \-\-workspace ID \-\-private\-home
 oc\-box terminal [\-\-project PATH | \-\-workspace ID] [\-\-session ID | \-\-maintenance] [LIFECYCLE\-LOG\-OPTIONS]
+oc\-box factory ACTION [\-\-project PATH | \-\-workspace ID] [ACTION\-OPTIONS]
 oc\-box share PATH [\-\-project PATH | \-\-workspace ID] [\-\-acknowledge\-risk]
 oc\-box attach PATH \-\-session ID [\-\-project PATH | \-\-workspace ID] [\-\-text TEXT] [\-\-send] [\-\-acknowledge\-risk]
 oc\-box attach \-\-broker \-\-session ID [\-\-project PATH | \-\-workspace ID]
@@ -58,7 +59,7 @@ oc\-box COMMAND \-\-help
 .fam T
 .fi
 .PP
-The command defaults to \fBstart\fR\&. For the shared launcher commands, such as \fBcreate\fR, \fBstart\fR, \fBreset\fR, \fBstop\fR, \fBsync\fR and \fBterminal\fR, options may appear before or after the command. Put dedicated commands (\fBaddon\fR, \fBattach\fR, \fBbackup\fR, \fBbackup\-info\fR, \fBcompletion\fR, \fBdoctor\fR, \fBlogs\fR, \fBpreferences\fR, \fBrestore\fR, \fBsecrets\fR, \fBshare\fR, \fBtui\fR and \fBweb\fR) first. Run the launcher on the host as your regular user, without sudo. It manages rootless Podman; container root is mapped to the unprivileged host user.
+The command defaults to \fBstart\fR\&. For the shared launcher commands, such as \fBcreate\fR, \fBstart\fR, \fBreset\fR, \fBstop\fR, \fBsync\fR and \fBterminal\fR, options may appear before or after the command. Put dedicated commands (\fBaddon\fR, \fBattach\fR, \fBbackup\fR, \fBbackup\-info\fR, \fBcompletion\fR, \fBdoctor\fR, \fBfactory\fR, \fBlogs\fR, \fBpreferences\fR, \fBrestore\fR, \fBsecrets\fR, \fBshare\fR, \fBtui\fR and \fBweb\fR) first. Run the launcher on the host as your regular user, without sudo. It manages rootless Podman; container root is mapped to the unprivileged host user.
 .PP
 \fBCREATE\-OPTIONS\fR cover container setup, initial model, native TUI features, and vault/history choices for a brand\-new workspace. \fBSTART\-OPTIONS\fR cover session selection, model, container setup, native TUI features and credential delivery. \fBRESET\-OPTIONS\fR use the corresponding reset options (plus \fB\-\-opencode\-version\fR for standalone workspaces) but do not import a host session. See [create](#create), [start](#start) and [reset](#reset) for their effects, or \fBoc\-box create \-\-help\fR, \fBoc\-box start \-\-help\fR and \fBoc\-box reset \-\-help\fR for the scoped flags. \fBCREDENTIAL\-OPTIONS\fR are \fB\-\-credential\-mode\fR, \fB\-\-env\-secret\fR, \fB\-\-vault\-secret\fR and \fB\-\-clear\-credentials\fR; see [credentials](#credentials).
 .PP
@@ -628,6 +629,70 @@ The dashboard cannot delete backup files: it cannot guarantee that a path still 
 The Terminals tab embeds the existing native persistent\-session terminal client through a local PTY and optional \fBpyte\fR emulator, not a new container shell. Attachment validates the selected source's membership; a foreign session/host archive is not authority for a workspace shell. Create/takeover requires explicit confirmation. If the running owner has no open session selected, \fBConnect owner session…\fR opens \fBChoose session…\fR for that workspace. Select an existing session and confirm before a terminal attaches. Closing the dashboard closes its clients/leases only, not the workspace owner or native persistent PTY. This is not a complete xterm implementation: no mouse, images, complex\-grapheme or extended\-keyboard support is promised. Actual embedded rendering/input/resize/detach acceptance still needs a new clean\-host interactive run. Immediate attachment refusals include fixed categories such as \fBworkspace\-not\-running\fR, \fBworkspace\-identity\fR, \fBowner\-unavailable\fR, \fBsession\-unavailable\fR or \fBclient\-launch\fR\&. They identify the failed stage without printing native output, credentials or control replies. Compare the ordinary \fBoc\-box terminal \-\-project PATH\fR attach\-only path for the same running workspace; do not reset, repair or start a replacement merely to bypass a refusal.
 .PP
 The Logs tab defaults to \fBlog/\:activity.jsonl\fR under the configured state root, with rotations \fB\&.1\fR through \fB\&.3\fR: four files capped at 256 KiB each, private files 0600/log directory 0700. An existing owned, non\-group/world\-writable state root can retain its legacy permissions; it is not automatically chmodded. Readers do not create files. The dashboard shares validated severity and message formatting with \fBoc\-box logs\fR, but displays all retained levels, including \fBdebug\fR\&. Generated entries include only fixed categories and allowlisted metadata. The ordinary log buffer retains up to 2,000 entries, with up to 1,000 private\-journal entries read per refresh. **Load mirror** explicitly reads a separate snapshot of up to 1,000 current\-user system\-journal entries; the mirror does not participate in ordinary follow or the ordinary buffer's cap. There is no native OpenCode logfile reader. Podman logs are a separate explicit opt\-in for a selected verified owned container: tail 500 lines, 1 MiB byte cap, 10\-second timeout, memory only. Common credential redaction is best\-effort, not proof that arbitrary secrets are absent. Source filters/follow controls do not disable search. See \fBdocs/\:tui.md\fR for design, installation and safety boundaries. Demo/headless/native offline checks are not host acceptance.
+.SS factory
+.PP
+Factory is an opt\-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read\-only reviews of the same committed Git diff. The two roles use different OpenCode model IDs; they do not edit the checkout or run tests. Select models already configured in the workspace. The diff is sent to the selected providers, and review replies stay in the native sessions.
+.PP
+Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault.
+.PP
+.nf
+.fam C
+oc\-box factory serve \-\-workspace WORKSPACE_ID
+oc\-box factory configure \-\-workspace WORKSPACE_ID \e
+  \-\-coder provider\-a/coding\-model \-\-reviewer provider\-b/review\-model
+oc\-box factory start\-review \-\-workspace WORKSPACE_ID \-\-base main \-\-head HEAD
+oc\-box factory status \-\-workspace WORKSPACE_ID \-\-json
+.fam T
+.fi
+.PP
+Each action accepts \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR after the action name, and otherwise selects the registered current directory. \fBstart\-review\fR can override either role with \fB\-\-coder\fR or \fB\-\-reviewer\fR for that run only. A model may include \fB#variant\fR\&. \fBpause\fR and \fBresume\fR control queue admission. Reviews started from either Factory tab use the model pair shown in that tab. If the saved pair changed before admission, the run is refused so you can review the current choices. \fBcancel RUN_ID\fR requests cancellation of that run. \fBreconcile RUN_ID\fR checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
+.PP
+From a host terminal, \fBpropose\-edit\fR requests a patch for one Python file in a full pinned Git commit. Provide the file's repository\-relative path. Supply a nonempty, printable goal on stdin, up to 1024 UTF\-8 bytes. At a terminal, enter one line with input hidden; a pipe can supply multiple lines and ends at EOF. The goal is not a command\-line argument. Use the configured model pair or override either role with \fB\-\-coder\fR or \fB\-\-reviewer\fR\&.
+.PP
+.nf
+.fam C
+oc\-box factory propose\-edit \-\-workspace WORKSPACE_ID \e
+  \-\-base BASE_COMMIT \-\-path src/example.py
+oc\-box factory inspect\-edit RUN_ID \-\-workspace WORKSPACE_ID
+.fam T
+.fi
+.PP
+The coder and independent reviewer use separate native sessions with deny\-all tool permissions. Source and prompt material are sent to the selected model providers, and the native sessions are retained. Factory checks Python syntax without executing the proposed file. The proposal and independent review do not run tests.
+.PP
+Use \fBstatus\fR to find the run and its progress. \fBinspect\-edit\fR writes only the patch to stdout; its verified SHA\-256 digest and state go to stderr. The digest binds the base commit, file path, and patch. The patch is available through \fBinspect\-edit\fR only while the current Factory coordinator retains it in memory. After the independent review accepts the patch, the proposal is \fBawaiting_test\fR\&. If the reviewer requests changes, the proposal is \fBchanges_requested\fR\&.
+.PP
+Use \fBtest\-edit\fR to queue tests for the exact lowercase SHA\-256 digest reported by \fBinspect\-edit\fR\&. Select a trusted image in your login account's default rootless Podman store, with \fB/\:usr/\:bin/\:python3\fR and the project's test dependencies already installed. Factory does not pull images. \fB\-\-image\fR takes the full image content ID in \fBsha256:\fR form. Get the actual ID from \fBpodman image inspect\fR; image names, tags, and abbreviated IDs are not accepted by \fBtest\-edit\fR\&.
+.PP
+.nf
+.fam C
+IMAGE_ID=$(podman image inspect \-\-format '{{.Id}}' localhost/factory\-python\-tests:local)
+oc\-box factory test\-edit RUN_ID \-\-digest SHA256 \e
+  \-\-image "sha256:${IMAGE_ID#sha256:}" \-\-workspace WORKSPACE_ID
+.fam T
+.fi
+.PP
+Factory tests the pinned proposal in a separate rootless container, with no network, host mounts, inherited privileges, or provider credentials. It runs fixed Python \fBunittest\fR discovery under \fBtests/\:\fR, with imports from the project root, \fBsrc/\:\fR, and the image's system site\-package directories. Factory does not run \fB\&.pth\fR startup hooks or accept a custom test command. The snapshot contains the pinned tree and the sealed replacement, with up to 1,024 committed regular files and an 8 MiB final archive. Committed Python bytecode and cache directories are refused. Tests do not write to the original checkout. Factory does not put the goal, source, or patch in command arguments or logs.
+.PP
+Check \fBstatus\fR for \fBtest_queued\fR and \fBtesting\fR\&. The suite must report success, including at least one successful test or subtest. This records the suite's result, not an independent attestation of what arbitrary test code did. A pass for that digest moves the proposal to \fBawaiting_approval\fR; a known failure leaves it in \fBtest_failed\fR and you can explicitly queue another test with \fBtest\-edit\fR\&. Factory holds an unverified outcome without retrying. \fBretire\-edit RUN_ID\fR lets Factory reclaim an uncertain proposal record without repeating the job or modifying its native sessions. Normal shutdown verifies runner cleanup. After a hard stop, the runner's engine timeout bounds a started test, but Factory does not assume the container was removed or try to recreate it on restart.
+.PP
+After a verified pass, read the patch and explicitly approve its exact digest. Approval records the decision as \fBapproved\fR; it does not apply the patch, modify the working tree, push, or run tests.
+.PP
+.nf
+.fam C
+oc\-box factory approve\-edit RUN_ID \-\-digest SHA256 \-\-workspace WORKSPACE_ID
+.fam T
+.fi
+.PP
+For an ordinary OpenCode terminal session, authorize a temporary Client MCP bridge from the host. A bridge without commits is read\-only. Passing both full commit IDs approves at most one start of the selected review, using the model choices captured when the bridge opened. Git must resolve both inputs to the exact approved commit IDs:
+.PP
+.nf
+.fam C
+oc\-box factory bridge \-\-workspace WORKSPACE_ID \-\-session ses_example \e
+  \-\-base BASE_COMMIT \-\-head HEAD_COMMIT
+.fam T
+.fi
+.PP
+The authorized session can discover the preset, request that review, and check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90 seconds of inactivity, or ten minutes total. It does not change installed OpenCode configuration. Ordinary subagents remain available for ad hoc work that does not need a tracked Factory run.
 .SS terminal
 .PP
 On V2, the default uses an eligible open workspace session. If automatic selection does not find one, open a conversation in OpenCode or select an existing session explicitly with \fBoc\-box terminal \-\-session ses_example\fR\&. In the dashboard's Terminals tab, **Choose session…** selects one explicitly. The native persistent shell can run concurrently with OpenCode's TUI/web terminal panel. The currently controlled running PTY is reused (otherwise the last running PTY), or a new session terminal is created when none exists. It uses the session project and the running server's environment. \fBCtrl\-]\fR detaches without ending the shell; reattach to retain shell variables and state. Typing \fBexit\fR ends the shell. Connection takes interactive control and propagates terminal dimensions; TUI/web clients can regain control in their terminal panel. It does not forward new host credentials, refresh config/auth, or take the exclusive lifecycle lock. A ready active V2 owner is required; start \fBoc\-box\fR or \fBoc\-box web\fR first. Exit the attached client to release its lease without stopping other clients. Use \fB\-\-maintenance\fR for the shell described below. On V1 the existing maintenance\-shell default is retained.

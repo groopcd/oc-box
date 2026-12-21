@@ -180,9 +180,309 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20]);
 const sessionReadKinds = new Set([1, 10, 12, 17, 19]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
+
+function mountFactoryView({ document, main, runLive, alive, listenerOptions, showChat, openLayout, canOpen }) {
+  const nav = document.getElementById("studio-factory-tabs");
+  const panel = document.getElementById("studio-factory");
+  const mastheadEnd = main.querySelector("#studio-masthead .studio-top-end");
+  if (!nav || !panel || !mastheadEnd) return null;
+  mastheadEnd.prepend(nav);
+  const [chatTab, factoryTab] = nav.querySelectorAll("button");
+  const queue = panel.querySelector("[data-factory-queue]");
+  const pause = panel.querySelector("[data-factory-pause]");
+  const workflows = panel.querySelector("[data-factory-workflows]");
+  const configure = panel.querySelector("[data-factory-configure]");
+  const start = panel.querySelector("[data-factory-start]");
+  const feedback = panel.querySelector("[data-factory-feedback]");
+  const runsTitle = panel.querySelector("[data-factory-runs-title]");
+  const runs = panel.querySelector("[data-factory-runs]");
+  const win = document.defaultView;
+  let snapshot = null, timer = null, epoch = 0;
+  let reading = false, writing = false, needsRefresh = true;
+  let runsKey = null;
+  let reviewModels = {};
+
+  const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
+  const watching = () => online() && !panel.hidden;
+  const visible = () => watching() && snapshot !== null;
+  const has = action => snapshot?.capabilities.includes(action) === true;
+  const mayWrite = action => visible() && !writing && !needsRefresh && has(action);
+  const queueAction = () => snapshot?.paused ? "resume_queue" : "pause_queue";
+  const canCancel = run => run.id && !run.cancel_requested && ["queued", "running"].includes(run.state);
+  const canReconcile = run => run.workflow !== "patch-proposal" && run.id &&
+    !run.cancel_requested && run.state === "uncertain" &&
+    run.steps.some(step => ["submitting", "running", "uncertain"].includes(step.state));
+  const runActions = [
+    ["cancel_run", "Cancel run", canCancel],
+    ["reconcile_run", "Check outcome", canReconcile],
+  ];
+  const reasons = {
+    admission: "Native review could not be admitted.",
+    capture: "The pinned diff could not be captured.",
+    interrupted: "The worker was interrupted.",
+    outcome: "The native session did not confirm the review outcome.",
+    deadline: "The worker reached its review deadline.",
+  };
+  const accepted = {
+    start_review: "Review queued. The steps show when the worker starts.",
+    configure_review: "Review models saved.",
+    pause_queue: "Queue paused.",
+    resume_queue: "Queue resumed.",
+    cancel_run: "Cancellation requested. Check the run state for confirmation.",
+    reconcile_run: "Outcome check requested. Check the run state for the result.",
+  };
+  const modelInputs = [configure.elements.coder, configure.elements.reviewer];
+
+  function element(tag, text) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    return node;
+  }
+
+  function appendProposalDetails(card, run) {
+    const path = typeof run.path === "string" && run.path.length <= 256 ? run.path : "";
+    const digest = typeof run.digest === "string" && run.digest.length === 64 &&
+      /^[0-9a-f]{64}$/u.test(run.digest) ? run.digest : "";
+    const image = typeof run.test_image === "string" && run.test_image.length === 71 &&
+      /^sha256:[0-9a-f]{64}$/u.test(run.test_image) ? run.test_image : "";
+    const result = ["queued", "running", "passed", "failed", "unverified", "cancelled"].includes(run.test_result)
+      ? run.test_result : "";
+    card.append(element("p", `Path: ${path || "Not available"}`));
+    card.append(element("p", `Bound candidate digest: ${digest || "Not available"}`));
+    card.append(element("p", `Isolated test: ${result || "Not available"}`));
+    card.append(element("p", `Test image: ${image || "Not available"}`));
+    if (typeof run.id !== "string" || /^F-[0-9a-f]{16}$/u.exec(run.id)?.[0] !== run.id) return;
+    if (run.state === "uncertain") {
+      card.append(element("p", `To retire the record from the host: oc-box factory retire-edit ${run.id}`));
+    }
+    if (run.patch_available === true) {
+      card.append(element("p", `From the project directory on the host: oc-box factory inspect-edit ${run.id}`));
+      if (digest && ["awaiting_test", "test_failed"].includes(run.state)) {
+        card.append(element("p", `From the project directory on the host: oc-box factory test-edit ${run.id} --digest ${digest} --image sha256:IMAGE_ID`));
+      }
+      if (digest && run.state === "awaiting_approval" && result === "passed") {
+        card.append(element("p", `After review: oc-box factory approve-edit ${run.id} --digest ${digest}`));
+      }
+    }
+  }
+
+  function updateControls() {
+    syncTab();
+    start.hidden = !has("start_review");
+    configure.hidden = !has("configure_review");
+    pause.hidden = !has(queueAction());
+    pause.disabled = !mayWrite(queueAction());
+    pause.textContent = snapshot?.paused ? "Resume queue" : "Pause queue";
+    start.querySelector("button").disabled = !mayWrite("start_review") || !reviewModels.coder || !reviewModels.reviewer;
+    configure.querySelector("button").disabled = !mayWrite("configure_review");
+    for (const button of runs.querySelectorAll("button")) {
+      button.hidden = !has(button.dataset.factoryAction);
+      button.disabled = !mayWrite(button.dataset.factoryAction);
+    }
+  }
+
+  function syncTab() {
+    factoryTab.disabled = panel.hidden && !canOpen();
+  }
+
+  function showSessions() {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    factoryTab.setAttribute("aria-pressed", "false");
+    chatTab.setAttribute("aria-pressed", "true");
+    showChat(true);
+    suspend();
+  }
+
+  function clearSnapshot() {
+    const restoreFocus = alive() && !document.hidden && !panel.hidden && panel.contains(document.activeElement);
+    snapshot = null;
+    needsRefresh = true;
+    runsKey = null;
+    reviewModels = {};
+    const offline = "Factory is offline for this workspace. Start it separately to see runs and use queue controls.";
+    if (queue.textContent !== offline) queue.textContent = offline;
+    configure.reset();
+    for (const input of modelInputs) input.placeholder = "";
+    start.reset();
+    workflows.replaceChildren();
+    runsTitle.hidden = true;
+    runs.replaceChildren();
+    feedback.textContent = "";
+    updateControls();
+    if (restoreFocus) factoryTab.focus({ preventScroll: true });
+  }
+
+  function accept(value) {
+    if (value?.ready !== true || !/^[0-9a-f]{32}$/u.test(value.workspace_id) ||
+        typeof value.generation !== "string" || value.generation.length !== 32 || !/^[0-9a-f]{32}$/u.test(value.generation) ||
+        !Array.isArray(value.capabilities) || !Array.isArray(value.workflows) || !Array.isArray(value.runs)) {
+      clearSnapshot();
+      return;
+    }
+    if (snapshot && (snapshot.workspace_id !== value.workspace_id || snapshot.generation !== value.generation)) {
+      clearSnapshot();
+    }
+    snapshot = value;
+    needsRefresh = false;
+    const status = value.paused ? "Queue paused" : "Queue open";
+    if (queue.textContent !== status) queue.textContent = status;
+    runsTitle.hidden = false;
+    const review = value.workflows.find(workflow => workflow.id === "diff-review");
+    reviewModels = review?.models ?? {};
+    for (const input of modelInputs) input.placeholder = reviewModels[input.name] || "provider/model";
+    workflows.replaceChildren(...value.workflows.map(workflow => element(
+      "li", `${workflow.label || workflow.id} · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`,
+    )));
+    const key = JSON.stringify(value.runs);
+    if (key !== runsKey) {
+      runsKey = key;
+      runs.replaceChildren();
+      if (!value.runs.length) runs.append(element("p", "No Factory runs yet."));
+      for (const run of value.runs) {
+        const card = element("article");
+        card.append(element("h4", run.label || run.workflow || run.id));
+        const proposal = run.workflow === "patch-proposal";
+        const refs = proposal && run.base ? `Base: ${run.base}` :
+          run.base && run.head ? `${run.base} → ${run.head}` : run.head || run.base;
+        card.append(element("p", [run.id, run.state, run.source, refs].filter(Boolean).join(" · ")));
+        if (run.cancel_requested) card.append(element("p", "Cancellation pending in the worker."));
+        if (proposal) appendProposalDetails(card, run);
+        else if (Object.hasOwn(reasons, run.reason)) card.append(element("p", reasons[run.reason]));
+        const steps = element("ol");
+        for (const step of run.steps) {
+          const item = element("li");
+          item.append(element("strong", step.label || step.id));
+          item.append(element("p", [step.model, step.state, step.activity].filter(Boolean).join(" · ")));
+          if (step.session_id) item.append(element("code", step.session_id));
+          steps.append(item);
+        }
+        if (run.steps.length) card.append(steps);
+        for (const [action, label, allowed] of runActions) {
+          if (!allowed(run)) continue;
+          const button = element("button", label);
+          button.type = "button";
+          button.dataset.factoryAction = action;
+          button.setAttribute("aria-label", `${label} ${run.id}`);
+          button.addEventListener("click", event => {
+            if (event.isTrusted && snapshot?.runs.some(row => row.id === run.id && allowed(row))) {
+              void mutate(action, { run_id: run.id });
+            }
+          });
+          card.append(button);
+        }
+        runs.append(card);
+      }
+    }
+    updateControls();
+  }
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (watching() && !reading && !writing) timer = setTimeout(refresh, delay);
+  }
+
+  async function refresh() {
+    if (!watching() || reading || writing) return;
+    const ticket = epoch;
+    reading = true;
+    try {
+      const value = await runLive(20);
+      if (watching() && epoch === ticket) accept(value?.factory);
+    } catch {
+      if (epoch === ticket) clearSnapshot();
+    } finally {
+      reading = false;
+      schedule(epoch === ticket ? (snapshot ? 3000 : 6000) : 0);
+    }
+  }
+
+  async function mutate(action, payload) {
+    if (!mayWrite(action)) return;
+    const generation = snapshot.generation;
+    const ticket = ++epoch;
+    writing = needsRefresh = true;
+    updateControls();
+    feedback.textContent = "Submitting Factory action…";
+    try {
+      const result = await runLive(21, JSON.stringify({ action, payload, generation }));
+      if (!online() || epoch !== ticket) return;
+      if (result?.status === "unavailable") clearSnapshot();
+      else if (result?.status === "applied") {
+        feedback.textContent = accepted[action];
+        if (action === "configure_review") configure.reset();
+        if (action === "start_review") start.reset();
+      } else if (result?.status === "busy") feedback.textContent = "The Factory queue is full.";
+      else if (result?.status === "models-required") feedback.textContent = "Choose two different provider/model IDs for the review.";
+      else if (result?.status === "models-changed") feedback.textContent = "The Factory models changed. Review the current choices before queuing again.";
+      else if (result?.status === "refused") feedback.textContent = "Factory refused this action.";
+      else if (result === null) feedback.textContent = "Studio is busy. No Factory action was sent.";
+      else feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
+    } catch {
+      if (online() && epoch === ticket) {
+        feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
+      }
+    } finally {
+      writing = false;
+      schedule(0);
+    }
+  }
+
+  function suspend() {
+    epoch += 1;
+    clearTimeout(timer);
+    clearSnapshot();
+  }
+
+  chatTab.addEventListener("click", event => {
+    if (event.isTrusted && alive()) showSessions();
+  }, listenerOptions);
+  factoryTab.addEventListener("click", event => {
+    if (!event.isTrusted || !alive() || !canOpen() || !panel.hidden) return;
+    openLayout();
+    showChat(false);
+    panel.hidden = false;
+    chatTab.setAttribute("aria-pressed", "false");
+    factoryTab.setAttribute("aria-pressed", "true");
+    updateControls();
+    schedule(0);
+  }, listenerOptions);
+  pause.addEventListener("click", event => {
+    if (event.isTrusted) void mutate(queueAction(), {});
+  }, listenerOptions);
+  start.addEventListener("submit", event => {
+    event.preventDefault();
+    if (event.isTrusted && reviewModels.coder && reviewModels.reviewer) {
+      void mutate("start_review", {
+        base: start.elements.base.value.trim(), head: start.elements.head.value.trim(),
+        coder: reviewModels.coder, reviewer: reviewModels.reviewer,
+      });
+    }
+  }, listenerOptions);
+  configure.addEventListener("submit", event => {
+    event.preventDefault();
+    if (event.isTrusted) {
+      const models = Object.fromEntries(modelInputs.map(input => [input.name, input.value.trim() || reviewModels[input.name] || ""]));
+      void mutate("configure_review", models);
+    }
+  }, listenerOptions);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) suspend();
+    else schedule(0);
+  }, listenerOptions);
+  win.addEventListener("offline", suspend, listenerOptions);
+  win.addEventListener("online", () => schedule(0), listenerOptions);
+  for (const event of ["popstate", "hashchange"]) {
+    win.addEventListener(event, () => { suspend(); schedule(0); }, listenerOptions);
+  }
+  listenerOptions.signal.addEventListener("abort", suspend, { once: true });
+  clearSnapshot();
+  nav.hidden = false;
+  return { showSessions, visible, syncTab };
+}
 
 function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly = false, sendOnly = false, liveRail = false, livePanelsMod = null, slashMod = null) {
   const mount = document.getElementById("studio-chat");
@@ -233,6 +533,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let queue = null;
   let forceScrollEnd = false;
   let scrollEndRaf = null;
+  let factory = null;
 
   const independentRead = (kind, sample = null) => liveRail && sample === null && liveReadKinds.has(kind);
   const readReady = kind => {
@@ -387,6 +688,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   function controls() {
     refresh.disabled = pending !== null || opening || reads.has(1);
     if (liveRail) {
+      factory?.syncTab();
       transcript.updateEarlier?.();
       return;
     }
@@ -438,7 +740,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       new DataView(prefix.buffer).setUint32(0, ++ordinal);
       prefix[4] = kind;
       const tag = await sign(key, "oc-box/studio-manager/chat-action/v1\0", prefix, value);
-      if (!current()) throw new TypeError();
+      if (!current() || (kind === 21 && !factory?.visible())) throw new TypeError();
       const body = concatBytes(prefix, tag, value);
       let buffer;
       if (allowLarge && onProgress && livePanelsMod?.postBinaryWithProgress) {
@@ -558,6 +860,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   async function createNewSession() {
     if (!liveRail || !alive()) return;
+    factory?.showSessions();
     slashApi?.hideAll();
     const ok = await withPriority(async () => {
       if (!alive() || pending || opening) return false;
@@ -582,6 +885,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
 
   function openNewChatDraft() {
     if (!liveRail || !alive()) return;
+    factory?.showSessions();
     switchSeq += 1;
     switching = false;
     invalidateSessionReads();
@@ -1111,6 +1415,8 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         /^ses[A-Za-z0-9_-]{1,125}$/u.exec(nextID)?.[0] !== nextID) return;
     const seq = ++switchSeq;
     switching = true;
+    factory?.showSessions();
+    controls();
     invalidateSessionReads();
     boundSession = null;
     composer?.refresh();
@@ -1171,6 +1477,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
         alive, runLive, listenerOptions, getSessionId: () => root.sessionID, switchSession,
         openNewChatDraft,
         createNewSession,
+        onLayoutChange: mode => { if (mode === "manager") factory?.showSessions(); },
         onDashboardPrefsChange: p => {
           transcript.setInlineTimestamps?.(p?.inlineTimestamps !== false);
           setSessionBlink(p?.sessionBlink !== false);
@@ -1188,6 +1495,23 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       reportTuiSync = shell.reportTuiSync || (() => {});
       applyStudioLayout = shell.applyLayout || (() => {});
       focusRailSearch = shell.focusRailSearch || (() => {});
+      factory = mountFactoryView({
+        document, main: mainEl, runLive, alive, listenerOptions,
+        showChat: visible => {
+          if (!alive()) return;
+          mount.hidden = mount.inert = !visible;
+          if (visible) {
+            scheduleChatPoll(0);
+            scheduleQueuePoll(0);
+          } else {
+            stopChatPoll();
+            stopQueuePoll();
+            slashApi?.hideAll();
+          }
+        },
+        openLayout: () => { if (mainEl.dataset.layout === "manager") applyStudioLayout("studio"); },
+        canOpen: () => !pending && !opening && !switching,
+      });
     }
   }
 

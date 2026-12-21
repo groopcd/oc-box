@@ -2248,6 +2248,17 @@ class OriginalPairTransport:
                     result = self._owner.live_status_snapshot(
                         deadline=deadline, check=checked
                     )
+                elif (
+                    action_kind in (20, 21)
+                    and live_panels_allowed
+                    and getattr(state, "_factory_enabled", False)
+                ):
+                    if action_kind == 20:
+                        result = self._owner.live_factory_snapshot(check=checked)
+                    else:
+                        result = self._owner.live_factory_action(
+                            action_text, check=checked
+                        )
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json
 

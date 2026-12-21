@@ -16,6 +16,7 @@ oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTI
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
 oc-box terminal [--project PATH | --workspace ID] [--session ID | --maintenance] [LIFECYCLE-LOG-OPTIONS]
+oc-box factory ACTION [--project PATH | --workspace ID] [ACTION-OPTIONS]
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
@@ -59,7 +60,7 @@ oc-box COMMAND --help
 The command defaults to `start`. For the shared launcher commands, such as
 `create`, `start`, `reset`, `stop`, `sync` and `terminal`, options may appear before or
 after the command. Put dedicated commands (`addon`, `attach`, `backup`, `backup-info`,
-`completion`, `doctor`, `logs`, `preferences`, `restore`, `secrets`, `share`,
+`completion`, `doctor`, `factory`, `logs`, `preferences`, `restore`, `secrets`, `share`,
 `tui` and `web`) first. Run the launcher on the host as your regular user,
 without sudo. It manages rootless Podman; container root is mapped to the
 unprivileged host user.
@@ -1919,6 +1920,127 @@ credential redaction is best-effort, not proof that arbitrary secrets are absent
 Source filters/follow controls do not disable search. See `docs/tui.md` for
 design, installation and safety boundaries. Demo/headless/native offline checks
 are not host acceptance.
+
+### factory
+
+Factory is an opt-in foreground coordinator for an existing private OpenCode 2.x
+workspace. The first workflow runs two independent, read-only reviews of the
+same committed Git diff. The two roles use different OpenCode model IDs; they
+do not edit the checkout or run tests. Select models already configured in the
+workspace. The diff is sent to the selected providers, and review replies stay
+in the native sessions.
+
+Run the workspace normally, then start `oc-box factory serve` in another host
+terminal. Open a third terminal to configure and queue work, or use the Factory
+tab in the workspace interfaces. The tab remains visible when Factory is
+offline; it clears run information and disables actions. Inspection never
+starts Factory, starts a workspace, or unlocks the vault.
+
+```sh
+oc-box factory serve --workspace WORKSPACE_ID
+oc-box factory configure --workspace WORKSPACE_ID \
+  --coder provider-a/coding-model --reviewer provider-b/review-model
+oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD
+oc-box factory status --workspace WORKSPACE_ID --json
+```
+
+Each action accepts `--project PATH` or `--workspace ID` after the action name,
+and otherwise selects the registered current directory. `start-review` can
+override either role with `--coder` or `--reviewer` for that run only. A model
+may include `#variant`. `pause` and `resume` control queue admission.
+Reviews started from either Factory tab use the model pair shown in that tab.
+If the saved pair changed before admission, the run is refused so you can
+review the current choices.
+`cancel RUN_ID` requests cancellation of that run. `reconcile RUN_ID` checks an
+unconfirmed native outcome without resending the prompt. After an uncertain
+submission, check the run list before starting another review.
+
+From a host terminal, `propose-edit` requests a patch for one Python file in a
+full pinned Git commit. Provide the file's repository-relative path. Supply a
+nonempty, printable goal on stdin, up to 1024 UTF-8 bytes. At a terminal, enter
+one line with input hidden; a pipe can supply multiple lines and ends at EOF.
+The goal is not a command-line argument. Use the configured model pair or
+override either role with `--coder` or `--reviewer`.
+
+```sh
+oc-box factory propose-edit --workspace WORKSPACE_ID \
+  --base BASE_COMMIT --path src/example.py
+oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
+```
+
+The coder and independent reviewer use separate native sessions with deny-all
+tool permissions. Source and prompt material are sent to the selected model
+providers, and the native sessions are retained. Factory checks Python syntax
+without executing the proposed file. The proposal and independent review do not
+run tests.
+
+Use `status` to find the run and its progress. `inspect-edit` writes only the
+patch to stdout; its verified SHA-256 digest and state go to stderr. The digest
+binds the base commit, file path, and patch. The patch is available through
+`inspect-edit` only while the current Factory coordinator retains it in memory.
+After the independent review accepts the patch, the proposal is `awaiting_test`.
+If the reviewer requests changes, the proposal is `changes_requested`.
+
+Use `test-edit` to queue tests for the exact lowercase SHA-256 digest reported by
+`inspect-edit`. Select a trusted image in your login account's default rootless
+Podman store, with `/usr/bin/python3` and the project's test dependencies already
+installed. Factory does not pull images.
+`--image` takes the full image content ID in `sha256:` form.
+Get the actual ID from `podman image inspect`; image names, tags, and abbreviated
+IDs are not accepted by `test-edit`.
+
+```sh
+IMAGE_ID=$(podman image inspect --format '{{.Id}}' localhost/factory-python-tests:local)
+oc-box factory test-edit RUN_ID --digest SHA256 \
+  --image "sha256:${IMAGE_ID#sha256:}" --workspace WORKSPACE_ID
+```
+
+Factory tests the pinned proposal in a separate rootless container, with no
+network, host mounts, inherited privileges, or provider credentials. It runs
+fixed Python `unittest` discovery under `tests/`, with imports from the project
+root, `src/`, and the image's system site-package directories. Factory does
+not run `.pth` startup hooks or accept a custom test command. The snapshot
+contains the pinned tree and the sealed replacement, with up to 1,024 committed
+regular files and an 8 MiB final archive. Committed Python bytecode and cache
+directories are refused. Tests do not write to the original checkout. Factory
+does not put the goal, source, or patch in command arguments or logs.
+
+Check `status` for `test_queued` and `testing`. The suite must report success,
+including at least one successful test or subtest. This records the suite's
+result, not an independent attestation of what arbitrary test code did. A pass for that digest
+moves the proposal to `awaiting_approval`; a known failure leaves it in
+`test_failed` and you can explicitly queue another test with `test-edit`.
+Factory holds an unverified outcome without retrying. `retire-edit RUN_ID`
+lets Factory reclaim an uncertain proposal record without repeating the job or
+modifying its native sessions.
+Normal shutdown verifies runner cleanup. After a hard stop, the runner's
+engine timeout bounds a started test, but Factory does not assume the container
+was removed or try to recreate it on restart.
+
+After a verified pass, read the patch and explicitly approve its exact digest.
+Approval records the decision as `approved`; it does not apply the patch,
+modify the working tree, push, or run tests.
+
+```sh
+oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
+```
+
+For an ordinary OpenCode terminal session, authorize a temporary Client MCP
+bridge from the host. A bridge without commits is read-only. Passing both full
+commit IDs approves at most one start of the selected review, using the model
+choices captured when the bridge opened. Git must resolve both inputs to the
+exact approved commit IDs:
+
+```sh
+oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
+  --base BASE_COMMIT --head HEAD_COMMIT
+```
+
+The authorized session can discover the preset, request that review, and check
+its returned run ID. The bridge closes on disconnect, Ctrl+C, 90 seconds of
+inactivity, or ten minutes total. It does not change installed OpenCode
+configuration. Ordinary subagents remain available for ad hoc work that does
+not need a tracked Factory run.
 
 ### terminal
 

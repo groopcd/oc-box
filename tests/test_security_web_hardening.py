@@ -755,6 +755,64 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
                 self.assertEqual(self._dispatch(state, frame, busy_status), [])
         busy_status.assert_not_called()
 
+    def test_factory_opcodes_require_full_local_studio_and_spend_signed_ordinals(self):
+        state, key = self._make_possession()
+        pause = (
+            b'{"action":"pause_queue","payload":{},"generation":"' + b"b" * 32 + b'"}'
+        )
+        for kind, body in ((20, b""), (21, pause)):
+            flags = dict(
+                read_only_chat=False,
+                send_only_chat=False,
+                manager_settings=True,
+                live_attach_chat=True,
+                factory=True,
+            )
+            size = ingress._CHAT_HEADER + len(body)
+            ingress._validate_chat_prefix(kind, size, **flags)
+            for flag in (
+                "factory",
+                "live_attach_chat",
+                "read_only_chat",
+                "send_only_chat",
+            ):
+                with (
+                    self.subTest(kind=kind, flag=flag),
+                    self.assertRaises(ingress.IngressError),
+                ):
+                    ingress._validate_chat_prefix(
+                        kind, size, **{**flags, flag: not flags[flag]}
+                    )
+
+        with patch.object(possession.owners, "_is_attached", return_value=True):
+            state._factory_enabled = False
+            discovery = _sign_chat(key, 9, 20)
+            action = _sign_chat(key, 1, 21, pause)
+            relay = Mock(return_value={"status": "applied"})
+            for frame in (discovery, action):
+                self.assertEqual(self._dispatch(state, frame, relay), [])
+            relay.assert_not_called()
+
+            state._factory_enabled = True
+            for flag in ("_read_only_chat", "_send_only_chat"):
+                with self.subTest(mode=flag), patch.object(state, flag, True):
+                    for frame in (discovery, action):
+                        self.assertEqual(self._dispatch(state, frame, relay), [])
+            relay.assert_not_called()
+            self.assertEqual(
+                self._dispatch(state, _sign_chat(b"X" * 32, 1, 21, pause), relay), []
+            )
+            self.assertEqual(
+                self._dispatch(state, discovery, relay), [{"status": "applied"}]
+            )
+            self.assertEqual(
+                self._dispatch(state, action, relay), [{"status": "applied"}]
+            )
+            self.assertEqual(relay.call_args.args[0].live_action, (21, pause.decode()))
+            for frame in (discovery, action):
+                self.assertEqual(self._dispatch(state, frame, relay), [])
+            self.assertEqual(relay.call_count, 2)
+
     def test_live_selection_epoch_withholds_old_and_during_switch_reads(self):
         state, key = self._make_possession()
         reading, release_read = threading.Event(), threading.Event()

@@ -2915,6 +2915,10 @@ class Owner:
                             b'{"error":"Workspace service is not ready; retry after startup."}\n'
                         )
                         return
+                    if request.get("action") == "factory-readiness":
+                        if self.child.poll() is None:
+                            stream.sendall(b'{"ready":true}\n')
+                        return
                     if request.get("action") not in ("info", "attach"):
                         return
                     # Even an info refresh owns a temporary lease across its

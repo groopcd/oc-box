@@ -56,7 +56,7 @@ _HTML = (
     b'<link rel="stylesheet" href="/oc-box/studio/web_studio_composer.css">\n'
     b"<main><h1>Studio manager</h1>:mode:\n"
     b'<p id="studio-launch" role="status":tls-bounce:>Starting the Studio launch.</p>\n'
-    b':chat:<div id="studio-frame" data-native-origin=":native:"></div>\n'
+    b':chat::factory:<div id="studio-frame" data-native-origin=":native:"></div>\n'
     b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>\n'
     b'<nav id="studio-approved-panels" aria-label="Approved workspace panels" hidden></nav>\n'
     b'<div id="studio-status" hidden></div>'
@@ -71,6 +71,33 @@ _FRAME = (
     b"Linking the original workspace.</p>\n"
     b'<script type="module" src="/oc-box/studio/frame-bootstrap.mjs"></script></html>\n'
 )
+_FACTORY = b"""\
+<nav id="studio-factory-tabs" aria-label="Workspace views" hidden>
+  <button type="button" aria-pressed="true" aria-controls="studio-chat">Chat</button>
+  <button type="button" aria-pressed="false" aria-controls="studio-factory">Factory</button>
+</nav>
+<section id="studio-factory" aria-labelledby="studio-factory-title" hidden>
+  <header>
+    <h2 id="studio-factory-title">Factory</h2>
+    <p data-factory-queue role="status"></p>
+    <button type="button" data-factory-pause hidden disabled>Pause queue</button>
+  </header>
+  <ul data-factory-workflows aria-label="Workflows and models"></ul>
+  <form data-factory-configure hidden>
+    <label>Coder model <input name="coder" maxlength="256" autocomplete="off"></label>
+    <label>Reviewer model <input name="reviewer" maxlength="256" autocomplete="off"></label>
+    <button type="submit" disabled>Save review models</button>
+  </form>
+  <form data-factory-start hidden>
+    <label>Base ref <input name="base" required maxlength="256" autocomplete="off"></label>
+    <label>Head ref <input name="head" required maxlength="256" autocomplete="off"></label>
+    <button type="submit" disabled>Queue review</button>
+  </form>
+  <p data-factory-feedback role="status"></p>
+  <h3 data-factory-runs-title hidden>Runs</h3>
+  <div data-factory-runs></div>
+</section>
+"""
 
 
 def reply(body, mime, *, policy=b""):
@@ -107,6 +134,7 @@ class _Page:
     chat_composer_style: bytes | None = None
     live_panels: bytes | None = None
     slash_panel: bytes | None = None
+    factory: bool = False
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -137,6 +165,7 @@ def load(
     single_lifetime_terminal=True,
     live_operations=False,
     tls_bounce=False,
+    factory=False,
 ):
     """Read only fixed trusted installation assets, before accepting requests.
 
@@ -160,6 +189,17 @@ def load(
         or type(single_lifetime_terminal) is not bool
         or type(live_operations) is not bool
         or type(tls_bounce) is not bool
+        or type(factory) is not bool
+        or (
+            factory
+            and (
+                not auto_panels
+                or not chat
+                or read_only_chat
+                or send_only_chat
+                or workspace_only
+            )
+        )
         or (terminal and not (workspace_only or auto_panels))
         or (read_only_chat and send_only_chat)
         or ((read_only_chat or send_only_chat) and not chat)
@@ -317,6 +357,7 @@ def load(
             .replace(b":mode:", mode_label)
             .replace(b":tls-bounce:", b' data-tls-bounce="true"' if tls_bounce else b"")
             .replace(b":chat:", chat_html)
+            .replace(b":factory:", _FACTORY if factory else b"")
             .replace(
                 b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>',
                 approval_tag,
@@ -368,4 +409,5 @@ def load(
         script("web_manager_slash.mjs", limit=_READ_PANELS_LIMIT)
         if auto_panels and chat and not read_only_chat and not send_only_chat
         else None,
+        factory=factory,
     )

@@ -763,6 +763,25 @@ errors. The
 pipelines. This fixture replaces the outer Podman exec boundary with local
 processes and does not replace external-host rootless-Podman acceptance.
 
+### Factory review and offline navigation
+
+Run the Factory unit/Pilot cases and the native Client MCP smoke from the
+repository root:
+
+```sh
+uv run --no-project --with-editable . --with cryptography \
+  python -B -m unittest discover -s tests -p 'test_*factory*.py'
+uv run --no-project --with-editable . python -B tests/smoke_factory_mcp_v2.py \
+  --opencode /path/to/opencode
+```
+
+The MCP smoke uses stock OpenCode with synthetic caller sessions and a local
+lease adapter. It checks caller and workspace binding, single-use queue
+admission, exact-run status, and removal on lease close. The Studio browser
+smoke also verifies that Factory stays selected while offline, clears the
+previous run view, rejects stale responses, and preserves the Chat draft.
+Neither fixture establishes real rootless-Podman worker execution.
+
 ### Reviewed 5573965 candidate evidence
 
 The following is a review of retained evidence for clean
