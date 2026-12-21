@@ -109,11 +109,12 @@ class OwnerProtocolTests(unittest.TestCase):
         )
         self.patch(patch.object(box, "inspect_owned", return_value=self.info))
         self.patch(patch.object(ui_state, "available", return_value=True))
+        # This wire fixture has no native metadata service behind its held pipe.
         self.patch(
             patch.object(
                 service.Owner,
-                "default_session",
-                lambda owner, *, admission=False: owner.session,
+                "_select_default_session",
+                lambda owner, *, admission: (owner.session, False),
             )
         )
         self.connector = Mock()
