@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from oc_box import native_tabs, oc_box as box, workspace_service as service
+from oc_box import native_tabs, oc_box as box, ui_state, workspace_service as service
 from oc_box import opencode_v2_io as native
 
 
@@ -335,6 +335,51 @@ class NativeTabRoutingTests(unittest.TestCase):
             self.assertEqual(owner.default_session(), "ses_c")
         inspect.assert_not_called()
         catalog.assert_not_called()
+
+    def test_live_owner_tabs_authorize_unaudited_attach_without_caching_a_binding(self):
+        data = {**self.data, "opencode_version": "2.7.42"}
+        owner = service.Owner(box, self.path, data)
+        owner.connection = self.connection
+        owner.child = Mock(**{"poll.return_value": None})
+        owner.publish("ses_c")
+        cases = (
+            (("ses_archived", "ses_child", "ses_b"), "ses_b"),
+            ((), None),
+            (("ses_a", "ses_c"), "ses_c"),
+        )
+        for members, expected in cases:
+            for action in ("info", "attach"):
+                with self.subTest(members=members, action=action):
+                    report = ui_state.Snapshot(
+                        "valid", tabs=members, source="owner-tui"
+                    )
+                    with (
+                        patch.object(
+                            ui_state, "read_snapshot", return_value=report
+                        ) as read,
+                        patch.object(native_tabs, "inspect") as saved,
+                        patch.object(
+                            service, "tab_inventory", return_value=self.inventory
+                        ),
+                    ):
+                        client, server = socket.socketpair()
+                        worker = threading.Thread(target=owner.handle, args=(server,))
+                        worker.start()
+                        with client:
+                            client.settimeout(4)
+                            request = {"action": action, "workspace": data["id"]}
+                            client.sendall((json.dumps(request) + "\n").encode())
+                            self.assertEqual(
+                                service.read_control(client)["session"], expected
+                            )
+                        worker.join(timeout=4)
+                        self.assertFalse(worker.is_alive())
+                    read.assert_called_once_with(
+                        box, data, self.connection, timeout=2, owner_tabs=True
+                    )
+                    saved.assert_not_called()
+                    self.assertEqual(owner.session, "ses_c")
+                    self.assertEqual(owner.clients, 0)
 
     def test_unaudited_owner_control_only_verifies_its_original_binding(self):
         present = native_tabs.Snapshot("valid", ("ses_a", "ses_c"))

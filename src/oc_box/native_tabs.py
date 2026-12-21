@@ -20,8 +20,8 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
-# Opening a browser is explicit browsing. Using saved membership to choose an
-# automatic startup/default session retains its separately audited versions.
+# Saved membership may choose an automatic default only on audited releases.
+# Live owner reports can authorize an attached default independently.
 LEGACY_AUTO_RESUME_RELEASES = frozenset(("2.2.6", "2.2.7", "2.3.0"))
 AUTO_RESUME_RELEASES = LEGACY_AUTO_RESUME_RELEASES | {
     "2.6.1",

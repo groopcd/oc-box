@@ -322,6 +322,10 @@ def verified_snapshot(settings, request):
     snapshot = _report(first, metadata)
     if snapshot.status != "valid":
         return snapshot
+    if settings.get("owner_tabs") and (
+        snapshot.source != "owner-tui" or not first["tabsEnabled"]
+    ):
+        return Snapshot("missing", reason="owner-tabs-unavailable")
     cached = {}
 
     def get(ident):
@@ -405,7 +409,9 @@ def request_tab_action(metadata, directory, action, session_id, request):
         return False
 
 
-def read_snapshot(box, data, connection, *, timeout=4):
+def read_snapshot(
+    box, data, connection, *, timeout=4, owner_tabs=False, engine_env=None
+):
     """Read-only private-lease consumer; absence never elects/refreshes a server."""
     try:
         if (
@@ -429,12 +435,14 @@ def read_snapshot(box, data, connection, *, timeout=4):
             "directory": box.container_project(data),
             "metadata": metadata,
             "timeout": timeout,
+            "owner_tabs": owner_tabs,
         }
         command = box.workspace_service.client_command(
             box,
             data,
             connection,
             ["python3", "-I", "-S", "-B", "-c", Path(__file__).read_text()],
+            **({"engine_env": engine_env} if engine_env is not None else {}),
         )
         result = box.run(
             command,
@@ -463,6 +471,7 @@ def read_snapshot(box, data, connection, *, timeout=4):
             if (
                 not _nonce(answer.client)
                 or answer.source not in ("owner-tui", "single-tui")
+                or (owner_tabs and answer.source != "owner-tui")
                 or answer.reason is not None
                 or (
                     (answer.source == "owner-tui")
@@ -524,6 +533,7 @@ REASONS = frozenset(
         "ambiguous",
         "absent",
         "reported-unknown",
+        "owner-tabs-unavailable",
         "native-400",
         "native-401",
         "native-403",

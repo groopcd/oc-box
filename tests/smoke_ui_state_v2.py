@@ -770,6 +770,13 @@ def exercise(binary, root):
                         transport.snapshot().tabs == (first, second, read),
                         "ordered-real-tabs",
                     )
+                    require(
+                        ui_state.read_snapshot(
+                            transport.box, transport.data, connection, owner_tabs=True
+                        ).tabs
+                        == (first, second, read),
+                        "owner-only-real-tabs",
+                    )
                     owner.control(native, "blur")
 
                     def native_blurred():
@@ -824,6 +831,13 @@ def exercise(binary, root):
                     require(
                         transport.snapshot().selected == second,
                         "single-client-exact-route",
+                    )
+                    require(
+                        ui_state.read_snapshot(
+                            transport.box, transport.data, connection, owner_tabs=True
+                        ).reason
+                        == "owner-tabs-unavailable",
+                        "single-client-not-owner-tabs",
                     )
                     old_epoch = native(
                         "POST",
