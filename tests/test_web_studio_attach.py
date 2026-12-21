@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    history_recovery,
     native_tabs,
     oc_box as box,
     status_report,
@@ -325,6 +326,53 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 patch.object(native_tabs, "inspect", return_value=snapshot),
             ):
                 self.assertEqual(owner._open_tui_tabs(), expected)
+
+    def test_scratch_png_reader_checks_container_identity_before_and_after(self):
+        owner = self._make_owner()
+        path = "/tmp/opencode/synthetic-report/shot.png"
+        original = (self.cid, self.started_at)
+
+        def execute(command, gate, **options):
+            with gate():
+                self.assertEqual(
+                    command[:8],
+                    [
+                        "podman",
+                        "--remote=false",
+                        "exec",
+                        "-i",
+                        "--workdir",
+                        "/",
+                        self.cid,
+                        "/usr/bin/python3",
+                    ],
+                )
+                self.assertEqual(command[-1], "--studio-png")
+                self.assertEqual(
+                    json.loads(options["input"]), {"path": path, "roots": []}
+                )
+                self.assertEqual(options["output_limits"], (4 * 1024 * 1024, 4096))
+                self.assertNotIn(self.connection["password"], " ".join(command))
+                return SimpleNamespace(returncode=0, stdout=b"synthetic snapshot")
+
+        for after in (original, (self.cid, "2026-12-13T00:01:00Z")):
+            with (
+                self.subTest(same_container_start=after == original),
+                patch.object(
+                    web_named_protocol,
+                    "_running_instance",
+                    side_effect=[original, after],
+                ) as inspect,
+                patch.object(history_recovery, "run_admitted", side_effect=execute),
+            ):
+                if after == original:
+                    self.assertEqual(
+                        owner.read_container_png(path), b"synthetic snapshot"
+                    )
+                else:
+                    with self.assertRaises(attach.AttachedStudioError):
+                        owner.read_container_png(path)
+                self.assertEqual(inspect.call_count, 2)
 
     def test_dual_reservations_supports_explicit_manager_port(self):
         with socket.socket() as probe:

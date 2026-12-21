@@ -2343,7 +2343,9 @@ class OriginalPairTransport:
 
                     payload = _json.loads(action_text)
                     checked()
-                    result = self._owner.live_file_preview(payload)
+                    result = self._owner.live_file_preview(
+                        payload, deadline=deadline, check=checked
+                    )
                 else:
                     result = None
                 checked()

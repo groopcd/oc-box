@@ -679,6 +679,27 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                 pdf = wfp.live_file_preview(fake, {"path": "doc.pdf"})
                 self.assertTrue(pdf["ok"] and pdf["kind"] == "pdf")
 
+                scratch = "/tmp/opencode/synthetic-report/shot.png"
+                with patch.object(
+                    fake, "read_container_png", create=True, return_value=_tiny_png()
+                ) as read:
+                    scratch_image = wfp.live_file_preview(fake, {"path": scratch})
+                    self.assertTrue(scratch_image["ok"], scratch_image)
+                    self.assertEqual(scratch_image["mime"], "image/png")
+                    self.assertFalse(scratch_image["hostOpenAllowed"])
+                    for target, action in (
+                        (scratch, "open_host"),
+                        ("/tmp/other.png", "preview"),
+                        ("/tmp/opencode/../other.png", "preview"),
+                        ("/tmp/opencode/.ssh/other.png", "preview"),
+                        ("/tmp/opencode/readme.txt", "preview"),
+                    ):
+                        refusal = wfp.live_file_preview(
+                            fake, {"path": target, "action": action}
+                        )
+                        self.assertEqual(refusal["reason"], "outside-workspace")
+                    read.assert_called_once_with(scratch, deadline=None, check=None)
+
                 # 2. Security boundaries fail closed
                 for bad_path in (
                     "../outside.txt",

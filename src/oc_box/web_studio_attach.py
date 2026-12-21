@@ -1714,9 +1714,76 @@ class AttachedStudioOwner:
             self, active_session, payload
         )
 
-    def live_file_preview(self, payload):
+    def read_container_png(self, path, *, deadline=None, check=None):
+        """Run the bounded scratch-image reader in the exact attached container."""
+        if __package__:
+            from . import history_recovery, runtime_safeguard
+        else:
+            import history_recovery
+            import runtime_safeguard
+
+        box = self.owner.box
+        container = self.identity.container_id
+        engine = ("podman", "--remote=false")
+
+        def verify():
+            if check is not None:
+                check()
+            if not self._in_original_scope():
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+            running = web_named_protocol._running_instance(
+                box,
+                self.data,
+                container,
+                env=self._engine_env,
+                deadline=deadline,
+                engine=engine,
+            )
+            if running != (container, self.identity.started_at):
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+
+        @contextmanager
+        def gate():
+            verify()
+            yield
+
+        worker = (box.PACKAGE / "file_preview_io.py").read_text()
+        command = [
+            *engine,
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            container,
+            *runtime_safeguard.SYSTEM_HELPER,
+            "-c",
+            worker,
+            "--studio-png",
+        ]
+        result = history_recovery.run_admitted(
+            command,
+            gate,
+            action_deadline=deadline,
+            timeout=12,
+            output_limits=(web_studio_file_preview.MAX_BINARY_BYTES, 4096),
+            input=json.dumps({"path": path, "roots": []}).encode(),
+            env=self._engine_env,
+            cwd="/",
+        )
+        if result.returncode or not result.stdout:
+            return None
+        verify()
+        return result.stdout
+
+    def live_file_preview(self, payload, *, deadline=None, check=None):
         """Handle Studio confined workspace file preview or optional host open."""
-        return web_studio_file_preview.live_file_preview(self, payload)
+        return web_studio_file_preview.live_file_preview(
+            self, payload, deadline=deadline, check=check
+        )
 
     def live_send_with_files(self, session_id, payload):
         """Queue a live Studio prompt with validated image/PDF/text attachments."""

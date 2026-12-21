@@ -24,6 +24,7 @@ MAX_MOUNTINFO = 4 * 1024 * 1024
 READ_DEADLINE = 3
 REFUSAL = 1
 BLOCKED = (b"/proc", b"/sys", b"/dev", b"/run")
+STUDIO_PNG_ROOT = b"/tmp/opencode/"
 ARCHITECTURES = {
     "x86_64",
     "aarch64",
@@ -62,6 +63,17 @@ def _path(value):
         or not path.startswith(b"/")
         or any(part in (b"", b".", b"..") for part in path[1:].split(b"/"))
         or any(_within(path, blocked) for blocked in BLOCKED)
+    ):
+        raise Refused()
+    return path
+
+
+def studio_png_path(value):
+    path = _path(value)
+    if (
+        not path.startswith(STUDIO_PNG_ROOT)
+        or not path.lower().endswith(b".png")
+        or b"\\" in path
     ):
         raise Refused()
     return path
@@ -358,7 +370,8 @@ def _timeout(*_):
 
 def main():
     try:
-        png = sys.argv[1:] == ["--png"]
+        studio_png = sys.argv[1:] == ["--studio-png"]
+        png = studio_png or sys.argv[1:] == ["--png"]
         if sys.argv[1:] and not png:
             raise Refused()
         signal.signal(signal.SIGALRM, _timeout)
@@ -367,8 +380,12 @@ def main():
             path, roots, expected = _request(sys.stdin.buffer.read(MAX_REQUEST + 1))
             if png and not path.lower().endswith(b".png"):
                 raise Refused()
+            if studio_png:
+                if roots:
+                    raise Refused()
+                studio_png_path(path.decode("utf-8"))
             data = _snapshot(path, roots, expected, png=png)
-            if png:
+            if png and not studio_png:
                 # Python -I -S excludes the script directory. Add the shipped
                 # helpers' directory explicitly, never the project / cwd.
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

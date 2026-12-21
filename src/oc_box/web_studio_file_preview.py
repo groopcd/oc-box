@@ -5,6 +5,7 @@ Reads files strictly inside the verified workspace project directory using Linux
 refuses known secret/credential filenames fail-closed, sanitizes PNG and static
 HTML copies via ``file_preview_png`` / ``file_open_formats``, and only delegates
 to ``file_preview_host.open_artifact`` when the workspace enables ``host_file_open``.
+Container scratch PNGs use the active owner's separate mount-confined reader.
 """
 
 import base64
@@ -422,7 +423,41 @@ def _validate_image(mime, raw):
     return None
 
 
-def live_file_preview(owner, payload):
+def _preview_container_png(owner, raw_path, *, deadline, check):
+    try:
+        path = file_preview_io.studio_png_path(raw_path).decode("utf-8")
+    except file_preview_io.Refused:
+        return None
+    if _is_sensitive_path(path.split("/")[1:]):
+        return None
+
+    raw = owner.read_container_png(path, deadline=deadline, check=check)
+    if raw is None:
+        return {
+            "ok": False,
+            "reason": "unavailable",
+            "message": "File could not be read inside the active workspace container.",
+        }
+    checked = _validate_image("image/png", raw)
+    if checked is None or len(checked) > MAX_BINARY_BYTES:
+        return {
+            "ok": False,
+            "reason": "invalid-format",
+            "message": "PNG is invalid or exceeds the preview limit.",
+        }
+    return {
+        "ok": True,
+        "kind": "image",
+        "name": posixpath.basename(path),
+        "relPath": path,
+        "mime": "image/png",
+        "size": len(checked),
+        "dataB64": base64.b64encode(checked).decode("ascii"),
+        "hostOpenAllowed": False,
+    }
+
+
+def live_file_preview(owner, payload, *, deadline=None, check=None):
     """Handle signed opcode 15: confined workspace file preview or host open."""
     if not isinstance(payload, dict):
         return {
@@ -449,6 +484,12 @@ def live_file_preview(owner, payload):
 
     resolved = _normalize_rel_path(raw_path, host_root, container_root)
     if resolved is None:
+        if action == "preview":
+            artifact = _preview_container_png(
+                owner, raw_path, deadline=deadline, check=check
+            )
+            if artifact is not None:
+                return artifact
         return {
             "ok": False,
             "reason": "outside-workspace",
