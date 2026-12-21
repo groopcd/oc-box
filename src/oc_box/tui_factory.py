@@ -8,7 +8,15 @@ import time
 from textual import work
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Label, Static, TabbedContent
+from textual.widgets import (
+    Button,
+    DataTable,
+    Input,
+    Label,
+    Select,
+    Static,
+    TabbedContent,
+)
 
 if __package__:
     from .tui_backend import plain
@@ -538,6 +546,7 @@ class FactoryPanel(Vertical, can_focus=True):
             and ready is self._ready
             and self._scope is not None
             and self._scope[0] == app.selected
+            and app.query_one("#workspace-picker", Select).value == app.selected
             and self._supports(action)
             and self._run_supports(action, self._runs.get(run_id))
         )

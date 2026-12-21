@@ -46,7 +46,7 @@ class Native:
     def submit(self, session_id, message_id, text):
         self.submitted[session_id] = (message_id, text)
 
-    def result(self, session_id, message_id):
+    def result(self, session_id, message_id, model):
         # Both sessions must be dispatched before either one is awaited.
         if len(self.submitted) != 2 or self.submitted[session_id][0] != message_id:
             raise AssertionError(session_id)
@@ -145,10 +145,15 @@ class FactoryTests(unittest.TestCase):
                     stop = threading.Event()
                     job = book.claim(stop)
                     bad_session = job["steps"][1]["session_id"]
+                    expected_models = {
+                        step["session_id"]: step["model"] for step in job["steps"]
+                    }
+                    test = self
 
                     class FailingReviewer(Native):
-                        def result(self, session_id, message_id):
-                            text = super().result(session_id, message_id)
+                        def result(self, session_id, message_id, model):
+                            test.assertEqual(model, expected_models[session_id])
+                            text = super().result(session_id, message_id, model)
                             if session_id == bad_session:
                                 raise SettledNativeFailure
                             return text

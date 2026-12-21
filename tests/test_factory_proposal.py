@@ -57,7 +57,8 @@ class Native:
     def submit(self, session_id, message_id, text):
         self.calls.append(("submit", session_id, message_id, text))
 
-    def result(self, session_id, message_id):
+    def result(self, session_id, message_id, model):
+        assert ("open", session_id, model) in self.calls
         self.calls.append(("result", session_id, message_id))
         if sum(call[0] == "open" for call in self.calls) == 1:
             return self.draft
@@ -257,6 +258,7 @@ class FactoryProposalTests(unittest.TestCase):
             self.assertEqual(
                 (row["state"], row["test_result"]), ("cancelled", "cancelled")
             )
+            self.assertFalse(row["patch_available"])
             with self.assertRaises(factory_client.FactoryError):
                 book.request("approve_edit", {"run_id": run_id, "digest": digest})
 

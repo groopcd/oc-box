@@ -126,7 +126,7 @@ class NativeWorkerTests(unittest.TestCase):
             {"action": "read", "resource": "*", "effect": "allow"}
         )
         with self.assertRaises(native.NativeError) as error:
-            self.worker.result(SESSION, MESSAGE)
+            self.worker.result(SESSION, MESSAGE, "fixture/model")
         self.assertEqual(error.exception.category, "session")
 
     def test_uncertain_prompt_is_never_replayed(self):
@@ -149,22 +149,36 @@ class NativeWorkerTests(unittest.TestCase):
         )
         self.turn = [self.user, {**self.assistant, "model": other}, self.idle]
         with self.assertRaises(native.NativeError) as error:
-            self.worker.result(SESSION, MESSAGE)
+            self.worker.result(SESSION, MESSAGE, "fixture/model")
         self.assertEqual(error.exception.category, "result")
 
     def test_reconciliation_requires_whole_exact_successful_turn(self):
         # A fresh adapter has no local admission state and performs only GETs.
         self.session["outcome"] = "succeeded"
-        self.assertIsNone(self.worker.result(SESSION, MESSAGE))
+        self.assertIsNone(self.worker.result(SESSION, MESSAGE, "fixture/model"))
         self.turn = [self.user, self.assistant]
-        self.assertIsNone(self.worker.result(SESSION, MESSAGE))
+        self.assertIsNone(self.worker.result(SESSION, MESSAGE, "fixture/model"))
         self.turn.append(self.idle)
         self.cursor = {"next": "native-page", "previous": "native-previous"}
-        self.assertEqual(self.worker.result(SESSION, MESSAGE), "synthetic finding")
+        self.assertEqual(
+            self.worker.result(SESSION, MESSAGE, "fixture/model"), "synthetic finding"
+        )
+        other = {**MODEL, "variant": "other"}
+        with (
+            patch.dict(
+                self.session,
+                model=other,
+                metadata=native.session_metadata(WORKSPACE, SESSION, other),
+            ),
+            patch.dict(self.assistant, model=other),
+            self.assertRaises(native.NativeError) as error,
+        ):
+            self.worker.result(SESSION, MESSAGE, "fixture/model")
+        self.assertEqual(error.exception.category, "result")
         for field, value in (("id", "msg_other"), ("metadata", {})):
             with self.subTest(field=field), patch.dict(self.user, {field: value}):
                 with self.assertRaises(native.NativeError):
-                    self.worker.result(SESSION, MESSAGE)
+                    self.worker.result(SESSION, MESSAGE, "fixture/model")
         for failure in (
             {"finish": "length"},
             {"model": {**MODEL, "id": "other"}},
@@ -177,15 +191,15 @@ class NativeWorkerTests(unittest.TestCase):
         ):
             with self.subTest(failure=failure), patch.dict(self.assistant, failure):
                 with self.assertRaises(native.NativeError) as error:
-                    self.worker.result(SESSION, MESSAGE)
+                    self.worker.result(SESSION, MESSAGE, "fixture/model")
                 self.assertEqual(error.exception.category, "native-failure")
         with patch.dict(self.idle, {"outcome": "failed"}):
             with self.assertRaises(native.NativeError) as error:
-                self.worker.result(SESSION, MESSAGE)
+                self.worker.result(SESSION, MESSAGE, "fixture/model")
             self.assertEqual(error.exception.category, "native-failure")
         self.cursor["next"] = "incomplete-page"
         with self.assertRaises(native.NativeError):
-            self.worker.result(SESSION, MESSAGE)
+            self.worker.result(SESSION, MESSAGE, "fixture/model")
         self.worker._post.assert_not_called()
 
     def test_interrupt_needs_consumed_prompt_and_durable_interrupted_turn(self):
@@ -500,6 +514,38 @@ class FileCaptureTests(unittest.TestCase):
         self.assertIsInstance(self.worker.capture_test_tree(base), bytes)
         self.assert_refused(base[:40], "fixture.py")
         self.assert_tree_refused(base[:40])
+
+    def test_source_requires_an_intact_commit_tree_and_literal_blob(self):
+        directory = self.repo / "pkg"
+        directory.mkdir()
+        (directory / "fixture.py").write_bytes(b"value = 1\n")
+        (directory / "sibling.py").write_bytes(b"value = 2\n")
+        base = self.commit()
+        path = "pkg/fixture.py"
+
+        def proof(file):
+            return subprocess.check_output(
+                ("git", "-C", str(self.repo), "cat-file", "--batch"),
+                input=f"{base}\n{base}:\n{base}:pkg\n{base}:pkg/{file}\n".encode(
+                    "ascii"
+                ),
+            )
+
+        exact = proof("fixture.py")
+        self.assertEqual(self.worker.capture_file(base, path), "value = 1\n")
+        for label, reply in (
+            ("commit", exact.replace(b"fixture\n", b"changed\n", 1)),
+            ("tree", exact.replace(b"100644 fixture.py\0", b"100644 another.py\0", 1)),
+            ("blob", exact.replace(b"value = 1\n", b"value = 3\n", 1)),
+            ("sibling", proof("sibling.py")),
+            ("trailing", exact + b"\n"),
+        ):
+            with (
+                self.subTest(label=label),
+                patch.object(self.worker, "_worker", return_value=reply),
+            ):
+                self.assertNotEqual(reply, exact)
+                self.assert_refused(base, path)
 
     def test_refuses_symlink_gitlink_directory_and_noncanonical_mode(self):
         (self.repo / "regular.py").write_text("pass\n")

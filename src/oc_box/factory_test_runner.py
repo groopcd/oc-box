@@ -26,13 +26,24 @@ _MAX_ARCHIVE = 8 * 1024 * 1024
 _MAX_FILES = 1024
 _CLIENT_SECONDS = 60
 _ENGINE_SECONDS = _CLIENT_SECONDS + 5
+_CPU_QUOTA = _CPU_PERIOD = 100_000  # --cpus=1
 _MEMORY = 256 * 1024 * 1024
 _PIDS = 64
 _TMPFS = "rw,nodev,nosuid,noexec,mode=1777,size=32m"
 _USER = "65534:65534"
-_PASS, _FAIL, _BAD_ARCHIVE = 80, 81, 82
-_RECEIPTS = {_PASS: b"factory-unittest:passed\n", _FAIL: b"factory-unittest:failed\n"}
+_PASS, _FAIL, _BAD_ARCHIVE, _BAD_LIMITS = 80, 81, 82, 83
+_RECEIPTS = {
+    _PASS: b"factory-unittest:passed\n",
+    _FAIL: b"factory-unittest:failed\n",
+    _BAD_LIMITS: b"factory-unittest:bad-limits\n",
+}
 _MAX_RECEIPT = max(map(len, _RECEIPTS.values()))
+_CGROUP_LIMITS = {
+    "cpu.max": f"{_CPU_QUOTA} {_CPU_PERIOD}\n".encode("ascii"),
+    "memory.max": f"{_MEMORY}\n".encode("ascii"),
+    "pids.max": f"{_PIDS}\n".encode("ascii"),
+    "memory.swap.max": b"0\n",  # --memory-swap includes memory.
+}
 
 _MESSAGES = {
     "image": "Factory tests require an exact local Linux image ID.",
@@ -60,8 +71,9 @@ class TestRunnerError(ValueError):
 _HELPER = (
     f"""MAX_ARCHIVE = {_MAX_ARCHIVE}
 MAX_FILES = {_MAX_FILES}
-PASS, FAIL, BAD_ARCHIVE = {_PASS}, {_FAIL}, {_BAD_ARCHIVE}
+PASS, FAIL, BAD_ARCHIVE, BAD_LIMITS = {_PASS}, {_FAIL}, {_BAD_ARCHIVE}, {_BAD_LIMITS}
 RECEIPTS = {_RECEIPTS!r}
+CGROUP_LIMITS = {_CGROUP_LIMITS!r}
 """
     + r"""
 import os
@@ -71,6 +83,24 @@ import site
 import sys
 import tarfile
 import unittest
+
+
+def limits_are_enforced():
+    cgroup = Path('/sys/fs/cgroup')
+    try:
+        # A private cgroup namespace puts the runner at its root. Also verify
+        # the runner is a member of the cgroup whose controller files we read.
+        pid = str(os.getpid()).encode('ascii')
+        return (
+            Path('/proc/self/cgroup').read_bytes() == b'0::/\n'
+            and all(
+                (cgroup / name).read_bytes() == value
+                for name, value in CGROUP_LIMITS.items()
+            )
+            and pid in (cgroup / 'cgroup.procs').read_bytes().splitlines()
+        )
+    except OSError:
+        return False
 
 
 def extract(stream, root):
@@ -148,6 +178,9 @@ def suite(root, output):
 
 
 if __name__ == '__main__':
+    if not limits_are_enforced():
+        os.write(1, RECEIPTS[BAD_LIMITS])
+        os._exit(BAD_LIMITS)
     os.umask(0o077)
     root = Path('/tmp/project')
     root.mkdir()
@@ -385,8 +418,8 @@ def _inspect_layout(scratch, name, ident):
             or host["Memory"] != _MEMORY
             or host["MemorySwap"] != _MEMORY
             or host["PidsLimit"] != _PIDS
-            or host["CpuPeriod"] != 100000
-            or host["CpuQuota"] != 100000
+            or host["CpuPeriod"] != _CPU_PERIOD
+            or host["CpuQuota"] != _CPU_QUOTA
             or host["LogConfig"]["Type"] != "none"
             or user != _USER
             or workdir != "/tmp"
@@ -445,13 +478,21 @@ def _start(scratch, ident, archive, stop, cancelled):
             if remaining <= 0:
                 raise TestRunnerError("outcome", uncertain=True)
             interval = min(remaining, 0.1)
-            if eof and not payload:
+            if eof:
+                child.stdin.close()
                 try:
-                    return child.wait(timeout=interval), bytes(receipt)
+                    code = child.wait(timeout=interval)
                 except subprocess.TimeoutExpired:
                     continue
+                # Only the pre-extraction refusal can be verified without
+                # transporting the whole archive.
+                if payload and (
+                    code != _BAD_LIMITS or receipt != _RECEIPTS[_BAD_LIMITS]
+                ):
+                    raise TestRunnerError("outcome", uncertain=True)
+                return code, bytes(receipt)
             ready, writable, _ = select.select(
-                [] if eof else [stdout], [stdin] if payload else [], [], interval
+                [stdout], [] if child.stdin.closed else [stdin], [], interval
             )
             if ready:
                 chunk = os.read(stdout, _MAX_RECEIPT + 1 - len(receipt))
@@ -459,8 +500,11 @@ def _start(scratch, ident, archive, stop, cancelled):
                 receipt.extend(chunk)
                 if len(receipt) > _MAX_RECEIPT:
                     raise TestRunnerError("outcome", uncertain=True)
-            if writable:
-                payload = payload[os.write(stdin, payload[:65536]) :]
+            if writable and not eof:
+                try:
+                    payload = payload[os.write(stdin, payload[:65536]) :]
+                except BrokenPipeError:
+                    child.stdin.close()
                 if not payload:
                     child.stdin.close()
     finally:
@@ -511,12 +555,10 @@ def _run(scratch, archive, stop, cancelled):
             or state.get("OOMKilled") is not False
             or type(state.get("ExitCode")) is not int
             or code != state["ExitCode"]
-            or code not in {_PASS, _FAIL, _BAD_ARCHIVE}
+            or code not in {_PASS, _FAIL, _BAD_ARCHIVE, _BAD_LIMITS}
             or receipt != _RECEIPTS.get(code, b"")
         ):
             raise TestRunnerError(category, uncertain=True)
-        if code == _BAD_ARCHIVE:
-            raise TestRunnerError("archive")
     except native_preflight._Unreaped:
         unreaped = True
         raise TestRunnerError("cleanup", uncertain=True) from None
@@ -531,6 +573,10 @@ def _run(scratch, archive, stop, cancelled):
                 scratch.clean(name, _PHASE, ident)
             except (Exception, KeyboardInterrupt):
                 raise TestRunnerError("cleanup", uncertain=True) from None
+    if code == _BAD_ARCHIVE:
+        raise TestRunnerError("archive")
+    if code == _BAD_LIMITS:
+        raise TestRunnerError("layout")
     _check_cancel(stop, cancelled)
     return code == _PASS
 

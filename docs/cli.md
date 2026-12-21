@@ -1969,8 +1969,9 @@ oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
 ```
 
 The coder and independent reviewer use separate native sessions with deny-all
-tool permissions. Source and prompt material are sent to the selected model
-providers, and the native sessions are retained. Factory checks Python syntax
+tool permissions. Factory verifies the file against the pinned commit before
+sending source and prompt material to the selected model providers. The native
+sessions are retained. Factory checks Python syntax
 without executing the proposed file. The proposal and independent review do not
 run tests.
 
@@ -1996,7 +1997,8 @@ oc-box factory test-edit RUN_ID --digest SHA256 \
 ```
 
 Factory tests the pinned proposal in a separate rootless container, with no
-network, host mounts, inherited privileges, or provider credentials. It runs
+network, host mounts, inherited privileges, or provider credentials. It checks
+the effective cgroup resource limits before running project code. It runs
 fixed Python `unittest` discovery under `tests/`, with imports from the project
 root, `src/`, and the image's system site-package directories. Factory does
 not run `.pth` startup hooks or accept a custom test command. The snapshot

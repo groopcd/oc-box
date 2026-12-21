@@ -41,6 +41,42 @@ def framed(data):
     return len(data).to_bytes(4, "big") + data
 
 
+def guest_command(work, *, overrides=None, system_packages=None):
+    work = Path(work)
+    (work / "cgroup").mkdir()
+    fixtures = {
+        "proc-cgroup": b"0::/\n",
+        "cgroup/cpu.max": b"100000 100000\n",
+        "cgroup/memory.max": b"268435456\n",
+        "cgroup/memory.swap.max": b"0\n",
+        "cgroup/pids.max": b"64\n",
+    }
+    fixtures.update(overrides or {})
+    for path, content in fixtures.items():
+        if content is not None:
+            (work / path).write_bytes(content)
+    setup = ""
+    if "cgroup/cgroup.procs" not in fixtures:
+        procs = work / "cgroup/cgroup.procs"
+        setup += (
+            "import os\nfrom pathlib import Path\n"
+            f"Path({str(procs)!r}).write_text(str(os.getpid()) + '\\n')\n"
+        )
+    if system_packages is not None:
+        setup += (
+            f"import site\nsite.getsitepackages = lambda: [{str(system_packages)!r}]\n"
+        )
+    script = runner._HELPER
+    for production, fixture in (
+        ("/proc/self/cgroup", "proc-cgroup"),
+        ("/sys/fs/cgroup", "cgroup"),
+        ("/tmp/project", "project"),
+        ("/tmp/home", "home"),
+    ):
+        script = script.replace(repr(production), repr(str(work / fixture)))
+    return sys.executable, "-I", "-S", "-B", "-c", setup + script
+
+
 class Engine:
     def __init__(self):
         self.calls = []
@@ -358,6 +394,38 @@ class LifecycleTests(unittest.TestCase):
         )
         self.assertFalse(engine.created)
 
+    def test_limit_rejection_requires_exact_exit_receipt_and_cleanup(self):
+        receipt = b"factory-unittest:bad-limits\n"
+        for state_code, output, remove_error, expected in (
+            (83, receipt, False, ("layout", False)),
+            (83, b"", False, ("outcome", True)),
+            (83, receipt[:-1], False, ("outcome", True)),
+            (83, receipt + b"x", False, ("outcome", True)),
+            (83, runner._RECEIPTS[80], False, ("outcome", True)),
+            (80, receipt, False, ("outcome", True)),
+            (83, receipt, True, ("cleanup", True)),
+        ):
+            engine = Engine()
+            engine.client_exit = 83
+            engine.exit_code = state_code
+            engine.receipt = output
+            engine.rm_error = remove_error
+            with (
+                self.subTest(
+                    state_code=state_code, output=output, remove_error=remove_error
+                ),
+                self.assertRaises(runner.TestRunnerError) as caught,
+            ):
+                self.run_engine(engine)
+            self.assertEqual(
+                (caught.exception.category, caught.exception.uncertain), expected
+            )
+            self.assertTrue(engine.started)
+            self.assertEqual(engine.calls.count(("rm", IDENT)), 1)
+            self.assertEqual(engine.created, remove_error)
+            if not remove_error:
+                self.assertEqual(engine.calls[-2:], [("container", "exists")] * 2)
+
     def test_unverified_exit_or_cleanup_never_returns_a_test_result(self):
         for attr, value, category in (
             ("client_exit", 125, "outcome"),
@@ -442,6 +510,54 @@ raise SystemExit(80 if int.from_bytes(data[:4], 'big') == len(data[4:]) == 20971
             ),
         )
 
+    def test_guest_limit_rejection_does_not_need_complete_archive_transport(self):
+        data = archive(
+            ("tests/test_rejected.py", tarfile.REGTYPE, b"import os\nos._exit(80)\n"),
+            ("padding", tarfile.REGTYPE, bytes(2 * 1024 * 1024)),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            command = guest_command(work, overrides={"cgroup/pids.max": b"max\n"})
+            with patch.object(
+                native_preflight, "_engine_command", return_value=command
+            ):
+                self.assertEqual(
+                    runner._start(
+                        SimpleNamespace(podman="podman", env={}),
+                        IDENT,
+                        data,
+                        Event(),
+                        lambda: False,
+                    ),
+                    (83, b"factory-unittest:bad-limits\n"),
+                )
+            self.assertFalse((Path(work) / "project").exists())
+
+    def test_test_completion_receipt_requires_complete_archive_transport(self):
+        data = bytes(2 * 1024 * 1024)
+        client = r"""
+import sys
+sys.stdout.buffer.write(b'factory-unittest:passed\n')
+sys.exit(80)
+"""
+        with (
+            patch.object(
+                native_preflight,
+                "_engine_command",
+                return_value=(sys.executable, "-I", "-c", client),
+            ),
+            self.assertRaises(runner.TestRunnerError) as caught,
+        ):
+            runner._start(
+                SimpleNamespace(podman="podman", env={}),
+                IDENT,
+                data,
+                Event(),
+                lambda: False,
+            )
+        self.assertEqual(
+            (caught.exception.category, caught.exception.uncertain), ("outcome", True)
+        )
+
     def test_cancellation_and_timeout_reap_blocked_stdin_client(self):
         for cancel in (True, False):
             child = []
@@ -475,16 +591,49 @@ raise SystemExit(80 if int.from_bytes(data[:4], 'big') == len(data[4:]) == 20971
 
 
 class GuestHelperTests(unittest.TestCase):
+    def test_unverified_guest_limits_exit_before_reading_or_extracting_project(self):
+        cases = (
+            ("proc-cgroup", b"0::/other\n"),
+            ("cgroup/cgroup.procs", b"0\n"),
+            ("cgroup/cpu.max", b"max 100000\n"),
+            ("cgroup/cpu.max", b"100000 50000\n"),
+            ("cgroup/memory.max", b"max\n"),
+            ("cgroup/memory.swap.max", b"max\n"),
+            ("cgroup/memory.swap.max", None),
+            ("cgroup/pids.max", b"65\n"),
+        )
+        for path, content in cases:
+            with (
+                self.subTest(path=path, content=content),
+                tempfile.TemporaryDirectory() as work,
+            ):
+                command = guest_command(work, overrides={path: content})
+                # Leave stdin open and empty; reaching extraction would block.
+                with subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ) as child:
+                    try:
+                        code = child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        raise
+                    self.assertEqual(code, 83)
+                    self.assertEqual(
+                        child.stdout.read(), b"factory-unittest:bad-limits\n"
+                    )
+                    self.assertEqual(child.stderr.read(), b"")
+                self.assertFalse((Path(work) / "project").exists())
+
     def test_early_exit_with_passing_exit_code_has_no_completion_receipt(self):
         data = archive(
             ("tests/test_early.py", tarfile.REGTYPE, b"import os\nos._exit(80)\n")
         )
         with tempfile.TemporaryDirectory() as work:
-            script = runner._HELPER.replace("/tmp/project", work + "/project").replace(
-                "/tmp/home", work + "/home"
-            )
             result = subprocess.run(
-                (sys.executable, "-I", "-S", "-B", "-c", script),
+                guest_command(work),
                 input=framed(data),
                 capture_output=True,
                 timeout=5,
@@ -520,24 +669,6 @@ class GuestHelperTests(unittest.TestCase):
                 self.assertEqual(list(Path(work).iterdir()), [root])
 
     def test_fixed_suite_imports_project_and_src_and_requires_tests(self):
-        check = """
-import os
-import sys
-import tempfile
-helper = {'__name__': 'factory_helper_test'}
-exec(sys.argv[1], helper)
-with tempfile.TemporaryDirectory() as work, open(os.devnull, 'w') as quiet:
-    parent = helper['Path'](work)
-    root = parent / 'candidate'
-    root.mkdir()
-    system_packages = parent / 'image-packages'
-    system_packages.mkdir()
-    (system_packages / 'image_dependency.py').write_text('constant = 7')
-    (system_packages / 'unwanted.pth').write_text('import sys; sys.exit(91)')
-    helper['site'].getsitepackages = lambda: [str(system_packages)]
-    helper['extract'](sys.stdin.buffer, root)
-    raise SystemExit(helper['suite'](root, quiet))
-"""
         test = b"""import unittest
 from project_module import expected
 from src_module import actual
@@ -571,12 +702,19 @@ class SyntheticTests(unittest.TestCase):
                 ("src/src_module.py", tarfile.REGTYPE, b"actual = 7"),
                 ("tests/test_synthetic.py", tarfile.REGTYPE, source),
             )
-            with self.subTest(status=status):
-                child = subprocess.run(
-                    (sys.executable, "-I", "-S", "-B", "-c", check, runner._HELPER),
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as work:
+                system_packages = Path(work) / "image-packages"
+                system_packages.mkdir()
+                (system_packages / "image_dependency.py").write_text("constant = 7")
+                (system_packages / "unwanted.pth").write_text(
+                    "import sys; sys.exit(91)"
+                )
+                result = subprocess.run(
+                    guest_command(work, system_packages=system_packages),
                     input=framed(data),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
                     timeout=5,
                 )
-                self.assertEqual(child.returncode, status)
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stdout, runner._RECEIPTS[status])
+                self.assertEqual(result.stderr, b"")

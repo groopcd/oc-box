@@ -1936,6 +1936,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "    print(json.dumps(asset))\n"
             "elif method == 'PATCH':\n"
             "    state['release']['draft'] = False\n"
+            "    state['release']['immutable'] = not state['mutable_on_patch']\n"
             "    state['release']['published_at'] = '2026-11-13T00:00:00Z'\n"
             "    if state.get('drop_asset_on_patch'):\n"
             "        state['release']['assets'] = state['release']['assets'][:-1]\n"
@@ -2067,6 +2068,18 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 all_names,
                 [],
             ),
+            (
+                "mutable-after-patch",
+                [],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
         )
         for (
             label,
@@ -2092,11 +2105,13 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     else None,
                     "assets": list(initial_assets),
                 }
+                mutable_on_patch = label == "mutable-after-patch"
                 state_file = work / "state.json"
                 state_file.write_text(
                     json.dumps(
                         {
                             "release": rel,
+                            "mutable_on_patch": mutable_on_patch,
                             "drop_asset_on_patch": drop_on_patch,
                             "extra_releases": extra_releases,
                             "delay_listing_until": delay_listing_until,
@@ -2166,7 +2181,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 )
                 self.assertEqual(sleeps, expected_sleeps)
                 patched = any(line.startswith("PATCH ") for line in calls)
-                if ok:
+                if ok or mutable_on_patch:
                     self.assertTrue(patched)
                     self.assertEqual(
                         json.loads(state_file.read_text())["release"]["draft"], False

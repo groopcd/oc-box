@@ -394,7 +394,9 @@ class _RunBook:
                     head="",
                     path=run["path"],
                     digest=run["digest"] or "",
-                    patch_available=run["id"] in self._patches,
+                    patch_available=(
+                        run["state"] in _PATCH_STATES and run["id"] in self._patches
+                    ),
                     test_image=run.get("test_image") or "",
                     test_result=run.get("test_result") or "",
                 )
@@ -809,7 +811,7 @@ def _review_prompt(role, diff):
 
 def _observe_step(book, run_id, step, native, native_error):
     try:
-        result = native.result(step["session_id"], step["message_id"])
+        result = native.result(step["session_id"], step["message_id"], step["model"])
     except native_error as exc:
         if getattr(exc, "category", None) != "native-failure" or getattr(
             exc, "uncertain", False
@@ -941,7 +943,7 @@ def _proposal_turn(book, run_id, step, prompt, stop, deadline, native, native_er
         while not stop.is_set() and not book.cancelled(run_id):
             if time.monotonic() >= deadline:
                 raise _ProposalEnd("uncertain", "deadline")
-            result = native.result(session_id, message_id)
+            result = native.result(session_id, message_id, step["model"])
             if result is not None:
                 return result
             stop.wait(1)

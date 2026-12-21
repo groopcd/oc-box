@@ -2185,10 +2185,11 @@ either role with ‘--coder’ or ‘--reviewer’.
      oc-box factory inspect-edit RUN_ID --workspace WORKSPACE_ID
 
 The coder and independent reviewer use separate native sessions with
-deny-all tool permissions.  Source and prompt material are sent to the
-selected model providers, and the native sessions are retained.  Factory
-checks Python syntax without executing the proposed file.  The proposal
-and independent review do not run tests.
+deny-all tool permissions.  Factory verifies the file against the pinned
+commit before sending source and prompt material to the selected model
+providers.  The native sessions are retained.  Factory checks Python
+syntax without executing the proposed file.  The proposal and
+independent review do not run tests.
 
 Use ‘status’ to find the run and its progress.  ‘inspect-edit’ writes
 only the patch to stdout; its verified SHA-256 digest and state go to
@@ -2212,14 +2213,15 @@ abbreviated IDs are not accepted by ‘test-edit’.
 
 Factory tests the pinned proposal in a separate rootless container, with
 no network, host mounts, inherited privileges, or provider credentials.
-It runs fixed Python ‘unittest’ discovery under ‘tests/’, with imports
-from the project root, ‘src/’, and the image's system site-package
-directories.  Factory does not run ‘.pth’ startup hooks or accept a
-custom test command.  The snapshot contains the pinned tree and the
-sealed replacement, with up to 1,024 committed regular files and an 8
-MiB final archive.  Committed Python bytecode and cache directories are
-refused.  Tests do not write to the original checkout.  Factory does not
-put the goal, source, or patch in command arguments or logs.
+It checks the effective cgroup resource limits before running project
+code.  It runs fixed Python ‘unittest’ discovery under ‘tests/’, with
+imports from the project root, ‘src/’, and the image's system
+site-package directories.  Factory does not run ‘.pth’ startup hooks or
+accept a custom test command.  The snapshot contains the pinned tree and
+the sealed replacement, with up to 1,024 committed regular files and an
+8 MiB final archive.  Committed Python bytecode and cache directories
+are refused.  Tests do not write to the original checkout.  Factory does
+not put the goal, source, or patch in command arguments or logs.
 
 Check ‘status’ for ‘test_queued’ and ‘testing’.  The suite must report
 success, including at least one successful test or subtest.  This
@@ -6958,20 +6960,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6870
 Node: Commands12850
-Node: Options209260
-Node: Lifecycle and persistence307816
-Node: Distribution images310235
-Node: Sessions and recovery315891
-Node: Devices and host permissions322577
-Node: Resource reports324934
-Node: Configuration and environment327274
-Node: Files338655
-Node: Exit status349565
-Node: Examples350973
-Node: Troubleshooting353141
-Node: Installation and manuals365808
-Node: Authors and license376392
-Node: See also376999
+Node: Options209392
+Node: Lifecycle and persistence307948
+Node: Distribution images310367
+Node: Sessions and recovery316023
+Node: Devices and host permissions322709
+Node: Resource reports325066
+Node: Configuration and environment327406
+Node: Files338787
+Node: Exit status349697
+Node: Examples351105
+Node: Troubleshooting353273
+Node: Installation and manuals365940
+Node: Authors and license376524
+Node: See also377131
 
 End Tag Table
 

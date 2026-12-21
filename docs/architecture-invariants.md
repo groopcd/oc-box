@@ -298,13 +298,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Diffs and prompts use private transport and replies remain in native history.
   Reserve identifiers and persist admission intent before sending. A coordinator
   restart never replays input. Reconciliation may verify an exact outstanding
-  native reply but must never resubmit a prompt. Browsing or an idle Factory
-  coordinator does not hold a native workspace lease.
+  native reply against its saved model but must never resubmit a prompt.
+  Browsing or an idle Factory coordinator does not hold a native workspace lease.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
-  and literal path, skipping the working tree and index. Models run in separate
-  deny-all native sessions. The writer returns bounded source text; a compile-only
-  check never executes it. The reviewer must return a decision for the exact
+  and literal path, skipping the working tree and index. Verify the commit,
+  ancestor trees and blob on the host before sending source to a model. Models
+  run in separate deny-all native sessions. The writer returns bounded source
+  text; a compile-only check never executes it. The reviewer must return a decision for the exact
   digest of the pinned commit, path and patch. The private run store records the
   digest and admission state, never the goal, source text or patch. Only an
   explicit inspection on the host receives a retained patch; approval binds the
@@ -319,9 +320,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   archive into a separate rootless runner; never bind the project, private home,
   or a credential socket. Require an offline network, read-only image root,
   bounded temporary storage, a fixed unittest command, and verified labelled
-  cleanup. Do not retain source, runner stdout/stderr, or credentials in the
-  registry. Persist test admission before execution. An unverified or interrupted
-  run cannot be retried automatically or count towards approval. Only a verified
+  cleanup. Verify effective cgroup limits before running project code. Do not
+  retain source, runner stdout/stderr, or credentials in the registry. Persist
+  test admission before execution. An unverified or interrupted run cannot be
+  retried automatically or count towards approval. Only a verified
   pass of the exact candidate can unlock the digest-bound host approval.
 - **`history_recovery.py` / `history_reader.py` / `workspace_control.py`**: One
   bounded persisted-history snapshot after audited live timeouts: shell-only on

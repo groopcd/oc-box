@@ -24,7 +24,6 @@ _FILE_PATH = re.compile(
 )
 _CONTAINER = re.compile(r"[a-f0-9]{64}")
 _FILE_PATH_LIMIT = 200
-_FILE_LIMIT = 12 * 1024
 _DIFF_LIMIT = 128 * 1024
 _PROMPT_LIMIT = _DIFF_LIMIT + 4096
 _RESULT_LIMIT = 64 * 1024
@@ -62,7 +61,7 @@ class NativeError(ValueError):
 _GIT_WORKER = (
     f"FILE_PATH = {_FILE_PATH.pattern!r}\n"
     f"FILE_PATH_LIMIT = {_FILE_PATH_LIMIT}\n"
-    f"FILE_LIMIT = {_FILE_LIMIT}\n"
+    f"FILE_PROOF_LIMIT = {factory_test_input._FILE_PROOF_LIMIT}\n"
     f"TREE_LISTING_LIMIT = {factory_test_input._LISTING_LIMIT}\n"
     f"TREE_OBJECTS_LIMIT = {factory_test_input._OBJECTS_LIMIT}\n"
     f"TREE_FILE_COUNT = {factory_test_input._FILE_COUNT}\n"
@@ -143,40 +142,19 @@ def commit(project, rev):
         raise ValueError
     return oid[:-1].decode("ascii")
 
-def exact_tree_entry(tree, name, mode, blob):
-    # ls-tree normalizes modes such as 100664 to 100644. Verify the raw entry
-    # in the pinned parent tree as well, using the repository's OID width.
-    start = 0
-    while start < len(tree):
-        end = tree.index(b"\0", start)
-        entry_mode, _, entry_name = tree[start:end].partition(b" ")
-        start = end + 1 + len(blob)
-        if entry_name == name:
-            return entry_mode == mode and tree[end + 1:start] == blob
-    return False
-
 def capture_file(project, base, path):
     if (type(base) is not str or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base)
         or type(path) is not str or len(path) > FILE_PATH_LIMIT or not re.fullmatch(FILE_PATH, path)
         or not scoped(project) or commit(project, base) != base):
         return
-    listing = git(project, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree",
-                            "--abbrev=" + str(len(base)), base, "--", path], 512)
-    metadata, _, listed_path = listing.partition(b"\t")
-    match = re.fullmatch(rb"(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})", metadata)
-    if match is None or listed_path != path.encode("ascii") + b"\0" or len(match[2]) != len(base):
-        return
-    mode, raw_oid = match.groups()
-    oid = raw_oid.decode("ascii")
-    parent, _, name = path.rpartition("/")
-    tree = git(project, ["cat-file", "tree", "--", base + ":" + parent], 2 * 1024 * 1024)
-    if (not exact_tree_entry(tree, name.encode("ascii"), mode, bytes.fromhex(oid))
-        or git(project, ["cat-file", "-t", "--", oid], 16) != b"blob\n"):
-        return
-    source = git(project, ["cat-file", "blob", "--", oid], FILE_LIMIT)
-    if b"\0" not in source and b"\r" not in source:
-        source.decode("utf-8")
-        sys.stdout.buffer.write(base.encode("ascii") + b"\0" + source)
+    parts = path.split("/")
+    # Resolve each ancestor literally. The host checks the raw object's ID
+    # and follows each name itself before using the proposed source.
+    expressions = [base]
+    expressions.extend(base + ":" + "/".join(parts[:i]) for i in range(len(parts) + 1))
+    data = git(project, ["cat-file", "--batch"], FILE_PROOF_LIMIT,
+               ("\n".join(expressions) + "\n").encode("ascii"))
+    sys.stdout.buffer.write(data)
 
 def capture_tree(project, base):
     if (type(base) is not str or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base)
@@ -542,21 +520,16 @@ class NativeReview:
             or not _FILE_PATH.fullmatch(path)
         ):
             raise NativeError("capture-file")
-        raw = self._worker(
-            _GIT_WORKER, (self._project, base, path, "file"), "capture-file"
-        )
         try:
-            commit, source = raw.split(b"\0", 1)
-            if (
-                commit == base.encode("ascii")
-                and len(source) <= _FILE_LIMIT
-                and b"\0" not in source
-                and b"\r" not in source
-            ):
-                return source.decode("utf-8")
-        except ValueError:
-            pass
-        raise NativeError("capture-file")
+            bundle = self._worker(
+                _GIT_WORKER,
+                (self._project, base, path, "file"),
+                "capture-file",
+                output_limit=factory_test_input._FILE_PROOF_LIMIT,
+            )
+            return factory_test_input.read_source(base, path, bundle).decode("utf-8")
+        except (UnicodeError, factory_test_input.TestInputError):
+            raise NativeError("capture-file") from None
 
     def capture_test_tree(self, base) -> bytes:
         """Capture a bounded object bundle for exactly the pinned commit."""
@@ -751,29 +724,32 @@ class NativeReview:
             raise NativeError("result")
         return messages
 
-    def result(self, session_id, message_id):
+    def result(self, session_id, message_id, model_string):
         if not _fits(_MESSAGE, message_id):
             raise NativeError("result")
-        self._session(session_id)
+        expected = _model(model_string)
+        if (
+            self._session(session_id)["model"] != expected
+            or self._opened.get(session_id, expected) != expected
+        ):
+            raise NativeError("result")
         turn = self._turn(session_id, message_id)
         if not turn or turn[-1]["type"] != "idle" or not self._inbox_empty(session_id):
             return None
         info = self._session(session_id)
+        if info["model"] != expected:
+            raise NativeError("result")
         idle = turn[-1]
         if idle.get("outcome") != "succeeded" or idle.get("error"):
             raise NativeError("native-failure")
-        if (
-            info.get("outcome") != "succeeded"
-            or self._opened.get(session_id, info["model"]) != info["model"]
-            or len(turn) != 3
-        ):
+        if info.get("outcome") != "succeeded" or len(turn) != 3:
             raise NativeError("result")
         assistant = turn[1]
         time = assistant.get("time")
         content = assistant.get("content")
         if (
             assistant.get("agent") != _AGENT
-            or assistant.get("model") != info["model"]
+            or assistant.get("model") != expected
             or assistant.get("finish") != "stop"
             or assistant.get("error")
             or type(time) is not dict

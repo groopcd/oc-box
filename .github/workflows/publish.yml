@@ -691,6 +691,7 @@ jobs:
           published = json.loads((runner_temp / "oc-box-published-release.json").read_text())
           assert published.get("id") == release_id
           assert published.get("draft") is False
+          assert published.get("immutable") is True
           assert published.get("tag_name") == release_tag
           assert published.get("prerelease") is release_tag.endswith(".dev0")
           assets = published.get("assets")

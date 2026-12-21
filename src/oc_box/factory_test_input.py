@@ -20,6 +20,8 @@ _LISTING_LIMIT = _ENTRY_COUNT * (_PATH_LIMIT + 80)
 _COMMIT_LIMIT = 64 * 1024
 _OBJECTS_LIMIT = _ARCHIVE_LIMIT + _COMMIT_LIMIT + 96 * (_FILE_COUNT + 1)
 _BUNDLE_LIMIT = 65 + 4 + _LISTING_LIMIT + _OBJECTS_LIMIT
+_FILE_PROOF_LIMIT = 8 * 1024 * 1024
+_DIRECTORY_LIMIT = 2 * 1024 * 1024
 _MODE_KIND = {b"100644": b"blob", b"100755": b"blob", b"040000": b"tree"}
 _OID = re.compile(rb"[a-f0-9]{40}|[a-f0-9]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
@@ -61,6 +63,65 @@ def _object_at(bundle, offset, kind, oid, maximum):
     if _git_oid(kind, body, len(oid)) != oid:
         raise TestInputError("tree")
     return body, end + 1
+
+
+def _commit_root(bundle, offset, base):
+    commit, offset = _object_at(bundle, offset, b"commit", base, _COMMIT_LIMIT)
+    header = commit.partition(b"\n")[0]
+    root = header[5:]
+    if (
+        not header.startswith(b"tree ")
+        or len(root) != len(base)
+        or not _OID.fullmatch(root)
+    ):
+        raise TestInputError("tree")
+    return root, offset
+
+
+def _child_oid(tree, name, modes, width):
+    # Read the raw mode: ls-tree can normalize a noncanonical mode to 100644.
+    offset = 0
+    found = None
+    oid_size = width // 2
+    while offset < len(tree):
+        end = tree.find(b"\0", offset)
+        if end == -1 or end + 1 + oid_size > len(tree):
+            raise TestInputError("tree")
+        mode, _, entry_name = tree[offset:end].partition(b" ")
+        offset = end + 1 + oid_size
+        if entry_name == name:
+            if found is not None or mode not in modes:
+                raise TestInputError("tree")
+            found = tree[end + 1 : offset].hex().encode("ascii")
+    if found is None:
+        raise TestInputError("tree")
+    return found
+
+
+def read_source(base: str, path: str, bundle: bytes) -> bytes:
+    """Verify a commit-to-blob chain before returning source to the caller."""
+    if (
+        type(bundle) is not bytes
+        or len(bundle) > _FILE_PROOF_LIMIT
+        or not factory_edit.valid_path(path)
+    ):
+        raise TestInputError("tree")
+    raw_base = base.encode("ascii")
+    if not _OID.fullmatch(raw_base):
+        raise TestInputError("tree")
+    oid, offset = _commit_root(bundle, 0, raw_base)
+    *directories, filename = path.encode("ascii").split(b"/")
+    for name in directories:
+        tree, offset = _object_at(bundle, offset, b"tree", oid, _DIRECTORY_LIMIT)
+        oid = _child_oid(tree, name, (b"40000",), len(raw_base))
+    tree, offset = _object_at(bundle, offset, b"tree", oid, _DIRECTORY_LIMIT)
+    oid = _child_oid(tree, filename, (b"100644", b"100755"), len(raw_base))
+    source, offset = _object_at(
+        bundle, offset, b"blob", oid, factory_edit._SOURCE_LIMIT
+    )
+    if offset != len(bundle) or b"\0" in source or b"\r" in source:
+        raise TestInputError("tree")
+    return source
 
 
 def _manifest(listing, root):
@@ -154,17 +215,7 @@ def _read_bundle(base, bundle):
     if listing_size > _LISTING_LIMIT or not 0 < len(bundle) - offset <= _OBJECTS_LIMIT:
         raise TestInputError("tree")
 
-    commit, object_offset = _object_at(
-        bundle, offset, b"commit", raw_base, _COMMIT_LIMIT
-    )
-    tree_header = commit.partition(b"\n")[0]
-    root = tree_header[5:]
-    if (
-        not tree_header.startswith(b"tree ")
-        or len(root) != len(raw_base)
-        or not _OID.fullmatch(root)
-    ):
-        raise TestInputError("tree")
+    root, object_offset = _commit_root(bundle, offset, raw_base)
     files = {}
     for path, (mode, oid) in _manifest(bundle[start:offset], root).items():
         data, object_offset = _object_at(

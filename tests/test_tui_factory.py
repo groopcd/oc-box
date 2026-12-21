@@ -563,6 +563,9 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         async with self.dashboard(api) as (app, pilot, _):
             await pilot.press("8")
             self.assertEqual(app.query_one("#factory-runs", DataTable).row_count, 1)
+            panel = app.query_one(tui_factory.FactoryPanel)
+            request = (panel._ready, "start_review", None)
+            self.assertTrue(panel._can_dispatch(request))
             choose_workspace = app._choose_workspace
 
             def track_choice(target):
@@ -579,6 +582,8 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                     await asyncio.wait_for(started[WORKSPACE].wait(), timeout=5)
                     picker = app.query_one("#workspace-picker", Select)
                     picker.value = OTHER
+                    self.assertEqual(app.selected, WORKSPACE)
+                    self.assertFalse(panel._can_dispatch(request))
                     # Interleave a status result before Changed reaches the app.
                     app._apply_report(deepcopy(app.report), False)
                     await asyncio.wait_for(switched.wait(), timeout=5)
