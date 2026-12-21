@@ -155,6 +155,8 @@ def verify(root, tag, release, *, allow_draft=False):
     identity = check_release.validate(
         root, publish=True, tag=tag, release=release, allow_draft=allow_draft
     )
+    if release.get("draft") is False and release.get("immutable") is not True:
+        raise ValueError("GitHub must confirm an immutable published release")
     artifacts.published_asset_inventory(release)
     studio_acceptance = None
     if check_release.studio_profile(root, commit=identity["commit"]) is not None:

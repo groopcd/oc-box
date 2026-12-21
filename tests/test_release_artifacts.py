@@ -2365,6 +2365,7 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         super().setUp()
         self.select_channel("devel")
         self.release = self.publication()
+        self.release["immutable"] = True
         self.paths = self.write_archives()
         self.version = self.identity["distribution_version"]
         self.endpoint = f"https://pypi.org/pypi/oc-box/{self.version}/json"
@@ -2529,6 +2530,20 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
             published.NoRedirect().redirect_request(
                 None, None, 302, "", {}, "https://pypi.org/pypi/oc-box/json"
             )
+
+    def test_published_release_requires_immutable_true_before_pypi_lookup(self):
+        release = self.release.copy()
+        del release["immutable"]
+        for fields in ({}, {"immutable": False}, {"immutable": 1}):
+            self.release = {**release, **fields}
+            for allow_draft in (False, True):
+                with self.subTest(fields=fields, allow_draft=allow_draft):
+                    observed = self.run_cli(
+                        {self.endpoint: self.error(self.endpoint, 404)},
+                        expected=None,
+                        allow_draft=allow_draft,
+                    )
+                    self.assertEqual(observed, [])
 
     def test_studio_duplicate_skip_requires_approval_and_both_immutable_assets(self):
         policy = self.root / check_release.STUDIO_POLICY
@@ -2696,6 +2711,7 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
             ),
             3,
         )
+        del self.release["immutable"]
         self.release = {
             **self.release,
             "id": 77,
@@ -2705,15 +2721,18 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
         }
         # Without --allow-draft, draft release refuses before any network request.
         self.assertEqual(self.run_cli({}, expected=None, allow_draft=False), [])
-        # With --allow-draft and PyPI 404, reports false (ready to publish).
-        observed = self.run_cli(
-            {self.endpoint: self.error(self.endpoint, 404)},
-            expected="false",
-            allow_draft=True,
-        )
-        self.assertEqual(
-            [request.full_url for _, request, _ in observed], [self.endpoint]
-        )
+        # With --allow-draft and PyPI 404, both sanitized and API drafts are eligible.
+        for fields in ({}, {"immutable": False}):
+            with self.subTest(fields=fields):
+                self.release.update(fields)
+                observed = self.run_cli(
+                    {self.endpoint: self.error(self.endpoint, 404)},
+                    expected="false",
+                    allow_draft=True,
+                )
+                self.assertEqual(
+                    [request.full_url for _, request, _ in observed], [self.endpoint]
+                )
         # With --allow-draft when version already exists on PyPI, refuses (never returns true).
         metadata = self.metadata()
         self.assertEqual(
