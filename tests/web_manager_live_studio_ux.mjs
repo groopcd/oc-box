@@ -279,6 +279,21 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     assert.equal(selectedHistory.getAttribute("aria-current"), "true");
     assert.ok(selectedHistory.parentNode.parentNode.classList.contains("studio-rail-history-list"));
     assert.deepEqual(switched, []);
+    const historyDisclosure = mainEl.findAll(n => n.classList.contains("studio-rail-history"))[0];
+    assert.equal(historyDisclosure.open, false, "History starts closed even when its conversation is selected");
+    historyDisclosure.open = true;
+    historyDisclosure.dispatch("toggle");
+    await shell.refreshRail();
+    assert.equal(historyDisclosure.open, true, "A refresh preserves a manually opened history");
+    historyDisclosure.open = false;
+    historyDisclosure.dispatch("toggle");
+    const historySearch = mainEl.findAll(n => n.id === "studio-rail-search")[0];
+    historySearch.value = "Gamma";
+    historySearch.dispatch("input");
+    assert.equal(historyDisclosure.open, true, "Search reveals matching history");
+    historySearch.value = "";
+    historySearch.dispatch("input");
+    assert.equal(historyDisclosure.open, false, "Clearing search restores the collapsed state");
 
     pollPayload.tuiStatus = "saved";
     await shell.refreshRail();
@@ -286,6 +301,7 @@ test("Sessions rail: + new chat draft, × close tab with TUI RPC sync, and activ
     pollPayload.tuiStatus = "valid";
     await shell.refreshRail();
     assert.deepEqual(openSessions(), ["ses_tab1", "ses_tab2"]);
+    assert.equal(historyDisclosure.open, false, "A live refresh keeps manually closed history collapsed");
     assert.equal(currentSession, "ses_hist");
     assert.deepEqual(switched, []);
 

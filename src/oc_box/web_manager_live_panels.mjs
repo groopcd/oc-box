@@ -4013,7 +4013,7 @@ export function mountLiveStudioShell({
   search.setAttribute("aria-label", "Search sessions");
   search.autocomplete = "off";
 
-  let historyOpen = null;
+  let historyOpen = false;
   let railData = { tuiTabs: [], history: [], tuiStatus: "missing", workspace: "" };
   let lastRailLayoutKey = "";
   let visualActiveId = null;
@@ -4375,7 +4375,7 @@ export function mountLiveStudioShell({
   historySummary.append(_liveEl(document, "span", "", "Recent history"), historyBadge);
   railHistory.append(historySummary, historyList);
   railHistory.addEventListener("toggle", () => {
-    if (!search.value.trim() && railData.tuiTabs.length > 0) historyOpen = railHistory.open;
+    if (!search.value.trim()) historyOpen = railHistory.open;
   });
   const tabRows = new Map(), historyRows = new Map();
 
@@ -4400,7 +4400,7 @@ export function mountLiveStudioShell({
     const shownTabs = openTabs.filter(match);
     const nonTabHist = railData.history.filter(it => !openSet.has(it.id));
     const shownHist = nonTabHist.filter(match);
-    const activeInHist = shownHist.some(it => it.id === activeId);
+    const showHistory = Boolean(query) || historyOpen;
     const draftClosable = openTabs.length > 0 || railData.history.length > 0;
     const heading = railData.tuiStatus === "valid" && openTabs.every(it => it.inTabs) ? "OPEN TUI TABS" : "OPEN TABS";
 
@@ -4424,7 +4424,7 @@ export function mountLiveStudioShell({
       isDraft,
       draftClosable,
       heading,
-      activeInHist,
+      showHistory,
       query,
       shownTabs.map(it => [it.id, it.title, Boolean(it.inTabs)]),
       shownHist.map(it => [it.id, it.title]),
@@ -4454,9 +4454,7 @@ export function mountLiveStudioShell({
     }
 
     if (shownHist.length > 0) {
-      const shouldOpen = Boolean(query) || railData.tuiTabs.length === 0 || activeInHist || historyOpen === true;
-      const open = historyOpen === false && !query && railData.tuiTabs.length > 0 ? false : shouldOpen;
-      if (railHistory.open !== open) railHistory.open = open;
+      if (railHistory.open !== showHistory) railHistory.open = showHistory;
       setText(historyBadge, String(shownHist.length));
       nodes.push(railHistory);
     }

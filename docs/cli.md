@@ -1142,7 +1142,8 @@ and panels after cryptographic enrollment completes:
   `--session ID` to open a specific active root session. Later tab refreshes
   leave the selected conversation and unsent draft in place. On OpenCode
   releases with native question forms, **Questions** appear above the composer.
-  Studio can preview PNG links under `/tmp/opencode/` from the active container.
+  Recent history starts collapsed. Studio can preview PNG links from the active
+  container's filesystem and verified private home.
   Choose or type answers, or dismiss the question. Questions answered in the TUI
   also clear from Studio.
   Completed questions and their answers stay visible in the conversation timeline.

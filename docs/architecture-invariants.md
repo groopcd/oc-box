@@ -553,11 +553,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   open only verified private PNG/text/Markdown/static HTML copies. Avoid
   clipboard coupling, active HTML, arbitrary protocol dispatch, and mainline
   patches. Native PTY evidence is not physical Yakuake/Podman acceptance.
-- **Studio scratch image previews**: A trusted click in full live Studio can
-  request a PNG below `/tmp/opencode/` in its verified running container.
-  Check the same owner and container start before and after the bounded read;
-  refuse symlinks, mount crossings, and sensitive paths. Normalize PNG bytes
-  before answering the signed preview. This does not grant host file opens.
+- **Studio container image previews**: A trusted click in full live Studio can
+  request a PNG from the verified running container's own filesystem or its
+  verified private home volume. Check the same owner and container start before
+  and after the bounded read; refuse symlinks, unverified mount crossings, and
+  sensitive paths. Normalize PNG bytes before answering the signed preview.
+  Container previews do not grant host file opens.
 - **`activity_timeline_tui.tsx` / `activity_timeline_events.mjs`**: Optional
   native TUI add-on using the public dialog API and cached message metadata.
   Let OpenCode own Escape and focus restoration; close the dialog if its

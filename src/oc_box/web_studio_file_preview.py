@@ -5,7 +5,7 @@ Reads files strictly inside the verified workspace project directory using Linux
 refuses known secret/credential filenames fail-closed, sanitizes PNG and static
 HTML copies via ``file_preview_png`` / ``file_open_formats``, and only delegates
 to ``file_preview_host.open_artifact`` when the workspace enables ``host_file_open``.
-Container scratch PNGs use the active owner's separate mount-confined reader.
+Container PNGs use the active owner's separate mount-confined reader.
 """
 
 import base64

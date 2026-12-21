@@ -24,7 +24,6 @@ MAX_MOUNTINFO = 4 * 1024 * 1024
 READ_DEADLINE = 3
 REFUSAL = 1
 BLOCKED = (b"/proc", b"/sys", b"/dev", b"/run")
-STUDIO_PNG_ROOT = b"/tmp/opencode/"
 ARCHITECTURES = {
     "x86_64",
     "aarch64",
@@ -70,11 +69,7 @@ def _path(value):
 
 def studio_png_path(value):
     path = _path(value)
-    if (
-        not path.startswith(STUDIO_PNG_ROOT)
-        or not path.lower().endswith(b".png")
-        or b"\\" in path
-    ):
+    if not path.lower().endswith(b".png") or b"\\" in path:
         raise Refused()
     return path
 
@@ -381,7 +376,9 @@ def main():
             if png and not path.lower().endswith(b".png"):
                 raise Refused()
             if studio_png:
-                if roots:
+                # The only optional mount is the verified private home. The
+                # project binding is pinned for checks but never read here.
+                if roots and (_within(path, roots[0]) or not _within(path, roots[1])):
                     raise Refused()
                 studio_png_path(path.decode("utf-8"))
             data = _snapshot(path, roots, expected, png=png)

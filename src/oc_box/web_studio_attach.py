@@ -1715,10 +1715,11 @@ class AttachedStudioOwner:
         )
 
     def read_container_png(self, path, *, deadline=None, check=None):
-        """Run the bounded scratch-image reader in the exact attached container."""
+        """Run the bounded image reader in the exact attached container."""
         if __package__:
-            from . import history_recovery, runtime_safeguard
+            from . import file_preview, history_recovery, runtime_safeguard
         else:
+            import file_preview
             import history_recovery
             import runtime_safeguard
 
@@ -1751,6 +1752,23 @@ class AttachedStudioOwner:
             verify()
             yield
 
+        mounts = {"roots": []}
+        home = self.data.get("home")
+        if isinstance(home, str) and path.startswith(home + "/"):
+            if check is not None:
+                check()
+            with history_recovery.budget(self._read_timeout(deadline, 5)):
+                binding = file_preview.client_binding(
+                    box,
+                    self.pinned_data(),
+                    self._connection,
+                    engine_env=self._engine_env,
+                    notify=False,
+                )
+            if binding is None or binding[0] != container:
+                return None
+            mounts = binding[1]
+
         worker = (box.PACKAGE / "file_preview_io.py").read_text()
         command = [
             *engine,
@@ -1770,7 +1788,7 @@ class AttachedStudioOwner:
             action_deadline=deadline,
             timeout=12,
             output_limits=(web_studio_file_preview.MAX_BINARY_BYTES, 4096),
-            input=json.dumps({"path": path, "roots": []}).encode(),
+            input=json.dumps({"path": path, **mounts}).encode(),
             env=self._engine_env,
             cwd="/",
         )

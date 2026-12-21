@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    file_preview,
     history_recovery,
     native_tabs,
     oc_box as box,
@@ -327,9 +328,9 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             ):
                 self.assertEqual(owner._open_tui_tabs(), expected)
 
-    def test_scratch_png_reader_checks_container_identity_before_and_after(self):
+    def test_container_png_reader_checks_container_identity_before_and_after(self):
         owner = self._make_owner()
-        path = "/tmp/opencode/synthetic-report/shot.png"
+        path = "/var/tmp/synthetic-report/shot.png"
         original = (self.cid, self.started_at)
 
         def execute(command, gate, **options):
@@ -373,6 +374,43 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                     with self.assertRaises(attach.AttachedStudioError):
                         owner.read_container_png(path)
                 self.assertEqual(inspect.call_count, 2)
+
+    def test_container_png_reader_requires_a_verified_private_home_mount(self):
+        owner = self._make_owner()
+        home = self.data["home"]
+        path = f"{home}/images/shot.png"
+        mounts = {
+            "roots": [owner.workdir, home],
+            "identities": [["1", "2"], ["1", "3"]],
+        }
+        original = (self.cid, self.started_at)
+
+        def execute(command, gate, **options):
+            with gate():
+                self.assertEqual(json.loads(options["input"]), {"path": path, **mounts})
+                return SimpleNamespace(returncode=0, stdout=b"synthetic snapshot")
+
+        for binding, expected in (
+            (None, None),
+            (("a" * 64, mounts), None),
+            ((self.cid, mounts), b"synthetic snapshot"),
+        ):
+            with (
+                self.subTest(binding=binding),
+                patch.object(
+                    file_preview, "client_binding", return_value=binding
+                ) as checked,
+                patch.object(
+                    web_named_protocol, "_running_instance", return_value=original
+                ),
+                patch.object(
+                    history_recovery, "run_admitted", side_effect=execute
+                ) as reader,
+            ):
+                self.assertEqual(owner.read_container_png(path), expected)
+                self.assertEqual(checked.call_args.args[1]["container"], self.cid)
+                self.assertFalse(checked.call_args.kwargs["notify"])
+                self.assertEqual(reader.call_count, int(expected is not None))
 
     def test_dual_reservations_supports_explicit_manager_port(self):
         with socket.socket() as probe:

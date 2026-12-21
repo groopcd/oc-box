@@ -603,6 +603,11 @@ def run_browser_smoke(
                       window.studioFixtureHeldTranscript.release?.();
                     }""")
 
+                recent_history = rail.locator("details.studio-rail-history")
+                expect(recent_history).to_have_js_property("open", False)
+                recent_history.locator("summary").click()
+                expect(recent_history).to_have_js_property("open", True)
+
                 # 1. Wait for initial unclipped Markdown transcript & sidebar
                 page.wait_for_function(
                     """() => {

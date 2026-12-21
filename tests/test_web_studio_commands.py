@@ -679,7 +679,7 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                 pdf = wfp.live_file_preview(fake, {"path": "doc.pdf"})
                 self.assertTrue(pdf["ok"] and pdf["kind"] == "pdf")
 
-                scratch = "/tmp/opencode/synthetic-report/shot.png"
+                scratch = "/var/tmp/synthetic-report/shot.png"
                 with patch.object(
                     fake, "read_container_png", create=True, return_value=_tiny_png()
                 ) as read:
@@ -689,7 +689,7 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                     self.assertFalse(scratch_image["hostOpenAllowed"])
                     for target, action in (
                         (scratch, "open_host"),
-                        ("/tmp/other.png", "preview"),
+                        ("/proc/other.png", "preview"),
                         ("/tmp/opencode/../other.png", "preview"),
                         ("/tmp/opencode/.ssh/other.png", "preview"),
                         ("/tmp/opencode/readme.txt", "preview"),
