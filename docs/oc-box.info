@@ -492,10 +492,13 @@ After upgrading from a build that changed the URL on every launch, use
 state for the current scope, V1 and legacy/first V2 launches retain
 latest-root selection.  Explicit owning-launch ‘--resume’, import and
 model selections retain their deliberate selection behavior; ‘--new’
-starts another conversation in the same environment.  Additional clients
-use only the existing owner's verified open default or native home,
-never a new historical selection.  Archived roots remain synchronized
-but are never chosen automatically.
+starts another conversation in the same environment.  On other stable
+OpenCode 2.x releases, additional clients can also select an open root
+when the workspace's running terminal reports verified tabs.  Without a
+verified open default, the terminal offers native Home or the session
+picker.  Historical sessions aren't chosen for an attached client just
+because they were used recently.  Archived roots remain synchronized but
+are never chosen automatically.
 
      mkdir -p ~/devel/demo
      oc-box --project ~/devel/demo
@@ -6830,20 +6833,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options201917
-Node: Lifecycle and persistence300473
-Node: Distribution images302892
-Node: Sessions and recovery308548
-Node: Devices and host permissions315234
-Node: Resource reports317591
-Node: Configuration and environment319931
-Node: Files331312
-Node: Exit status342222
-Node: Examples343630
-Node: Troubleshooting345798
-Node: Installation and manuals358465
-Node: Authors and license369049
-Node: See also369656
+Node: Options202129
+Node: Lifecycle and persistence300685
+Node: Distribution images303104
+Node: Sessions and recovery308760
+Node: Devices and host permissions315446
+Node: Resource reports317803
+Node: Configuration and environment320143
+Node: Files331524
+Node: Exit status342434
+Node: Examples343842
+Node: Troubleshooting346010
+Node: Installation and manuals358677
+Node: Authors and license369261
+Node: See also369868
 
 End Tag Table
 

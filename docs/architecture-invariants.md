@@ -656,10 +656,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   loopback URL stable across launches. Never enumerate remote tab stores or
   create a native service registration to influence the storage key.
   Refusals retain the existing unavailable/index behavior and native Home
-  option. Keep the exact
-  automatic owner startup/default-session allowlist and the separate history,
-  recovery, sharing, and authentication guards independent. Public SDK and
-  private layout compatibility are not established for all 2.x. Browser
+  option. Keep the exact automatic startup and saved-default allowlist. On other
+  stable V2 releases, attached clients may select an open root from a fresh
+  report with tabs enabled from the exact owner TUI, verified through the same
+  private service. That report does not replace the owner's saved binding.
+  Keep history, recovery, sharing, and authentication guards independent. Public
+  SDK and private layout compatibility are not established for all 2.x. Browser
   attachments remain explicitly enabled, trusted File-only, and manually sent.
   Admit only native releases with tested real-browser draft scoping and
   no-automatic-Send semantics; authenticated version or a DOM feature check

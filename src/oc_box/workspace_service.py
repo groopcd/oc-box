@@ -2776,22 +2776,26 @@ class Owner:
                 guarded.launching = False
 
     def default_session(self, *, admission=False):
-        """Select an audited default, or verify only the existing binding for a lease."""
+        session, _ = self._select_default_session(admission=admission)
+        return session
+
+    def _select_default_session(self, *, admission):
+        """Return the default and whether live owner tabs authorized selection."""
         if __package__:
-            from . import history_recovery, native_tabs
+            from . import history_recovery, native_tabs, ui_state
         else:
             import history_recovery
             import native_tabs
+            import ui_state
 
         with self.condition:
             previous = self.session
         release = self.data.get("opencode_version")
         may_reselect = release in native_tabs.AUTO_RESUME_RELEASES
-        if not may_reselect:
-            if not admission or not native_tabs.supports_web_tabs(release):
-                return previous
-            if not self.box.valid_session_id(previous):
-                return None
+        if not may_reselect and (
+            not admission or not native_tabs.supports_web_tabs(release)
+        ):
+            return previous, False
         try:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
@@ -2802,17 +2806,37 @@ class Owner:
                 if self._reviewed_engine is not None
                 else contextlib.nullcontext(),
             ):
-                snapshot = native_tabs.inspect(
-                    self.box, self.data, connection=self.connection, **engine_options
-                )
+                live = False
+                if not may_reselect:
+                    report = ui_state.read_snapshot(
+                        self.box,
+                        self.data,
+                        self.connection,
+                        timeout=2,
+                        owner_tabs=True,
+                        **engine_options,
+                    )
+                    live = report.status == "valid"
+                    if not live and not self.box.valid_session_id(previous):
+                        return None, False
+                if live:
+                    snapshot = native_tabs.Snapshot("valid", report.tabs)
+                    may_reselect = True
+                else:
+                    snapshot = native_tabs.inspect(
+                        self.box,
+                        self.data,
+                        connection=self.connection,
+                        **engine_options,
+                    )
                 if snapshot.status == "invalid":
-                    return None
+                    return None, False
                 members = snapshot.tabs
                 if not may_reselect:
                     # A missing scope permits only a verified legacy binding.
                     # A saved scope is authoritative even when it is empty.
                     if snapshot.status != "missing" and previous not in members:
-                        return None
+                        return None, False
                     members = (previous,)
                 elif previous in members:
                     members = (previous, *(tab for tab in members if tab != previous))
@@ -2821,7 +2845,7 @@ class Owner:
                 ):
                     members = (previous,)
                 if not members:
-                    return None
+                    return None, live
                 inventory = tab_inventory(
                     self.box, self.data, self.connection, members, **engine_options
                 )
@@ -2831,7 +2855,9 @@ class Owner:
                     previous,
                     directory=self.box.container_project(self.data),
                 )
-                return selected if may_reselect or selected == previous else None
+                return (
+                    selected if may_reselect or selected == previous else None
+                ), live
         except (
             self.box.BoxError,
             native_tabs.TabError,
@@ -2840,7 +2866,7 @@ class Owner:
             ValueError,
             subprocess.SubprocessError,
         ):
-            return None
+            return None, False
 
     def serve(self):
         assert self.listener is not None
@@ -2895,7 +2921,7 @@ class Owner:
                     # metadata I/O. Only attach retains it after the reply.
                     self.clients += 1
                     held = True
-                selected = self.default_session(admission=True)
+                selected, live = self._select_default_session(admission=True)
                 with self.condition:
                     if self.closing or self.child.poll() is not None:
                         stream.sendall(
@@ -2907,8 +2933,8 @@ class Owner:
                         in native_tabs.AUTO_RESUME_RELEASES
                     ):
                         self.session = selected
-                    elif selected != self.session:
-                        # A refusal does not replace the owner's original binding.
+                    elif not live and selected != self.session:
+                        # Without live proof keep only the original binding.
                         selected = None
                     connection = dict(self.connection)
                 stream.sendall(

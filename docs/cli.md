@@ -404,8 +404,11 @@ you want.
 Without saved native state for the current scope, V1 and legacy/first V2 launches
 retain latest-root selection. Explicit owning-launch `--resume`, import and model
 selections retain their deliberate selection behavior; `--new` starts another
-conversation in the same environment. Additional clients use only the existing
-owner's verified open default or native home, never a new historical selection.
+conversation in the same environment. On other stable OpenCode 2.x releases,
+additional clients can also select an open root when the workspace's running
+terminal reports verified tabs. Without a verified open default, the terminal
+offers native Home or the session picker. Historical sessions aren't chosen for
+an attached client just because they were used recently.
 Archived roots remain synchronized but are never chosen automatically.
 
 ```sh

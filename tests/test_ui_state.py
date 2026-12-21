@@ -97,6 +97,25 @@ class SnapshotTests(unittest.TestCase):
                 self.assertTrue(route.startswith("/api/session/"))
                 self.assertIsNone(body)
 
+    def test_owner_tab_requests_require_the_owner_and_enabled_tabs(self):
+        self.settings["owner_tabs"] = True
+        for value in (
+            report(client=ALTERNATE, source="single-tui"),
+            report(tabsEnabled=False, tabs=[], activeRoot=None),
+        ):
+            self.value = value
+            self.calls.clear()
+            self.assertEqual(
+                ui.verified_snapshot(self.settings, self.request),
+                ui.Snapshot("missing", reason="owner-tabs-unavailable"),
+            )
+            self.assertEqual(len(self.calls), 1)
+
+        self.value = report(routeType="home", selected=None, tabs=[], activeRoot=None)
+        snapshot = ui.verified_snapshot(self.settings, self.request)
+        self.assertEqual(snapshot.status, "valid")
+        self.assertEqual(snapshot.tabs, ())
+
     def test_home_plugin_and_disabled_tabs_do_not_invent_selection(self):
         for route in ("home", "plugin"):
             self.value = report(routeType=route, selected=None, activeRoot=None)
@@ -378,7 +397,9 @@ class WiringTests(unittest.TestCase):
         )
         self.assertEqual(names["OC_BOX_UI_STATE_CLIENT"], OWNER)
 
-    def readiness_reply(self, _box, _data, _connection, _method, route, *_args, **_kwargs):
+    def readiness_reply(
+        self, _box, _data, _connection, _method, route, *_args, **_kwargs
+    ):
         if route.startswith("/api/plugin?"):
             return {"data": [ACTIVE_PLUGIN]}
         return self.ping
@@ -446,7 +467,9 @@ class WiringTests(unittest.TestCase):
                 patch.object(ui.time, "sleep"),
             ):
                 self.assertFalse(ui.available(self.native, self.data, self.connection))
-            self.assertEqual([call.args[3] for call in api.call_args_list], ["GET", "GET"])
+            self.assertEqual(
+                [call.args[3] for call in api.call_args_list], ["GET", "GET"]
+            )
 
     def test_new_stable_patches_still_require_the_exact_reporting_protocol(self):
         for release in ("2.3.2", "2.4.0", "2.99.123"):
