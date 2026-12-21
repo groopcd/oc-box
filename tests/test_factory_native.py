@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from oc_box import factory_native as native
+from oc_box import oc_box as box
 
 
 WORKSPACE = "a" * 32
@@ -250,6 +251,93 @@ class NativeWorkerTests(unittest.TestCase):
 
 
 class OwnerAndCaptureTests(unittest.TestCase):
+    def test_device_worker_pins_container_without_inventing_a_guard_binding(self):
+        cid = "1" * 64
+        data = {
+            "id": WORKSPACE,
+            "project": PROJECT,
+            "container": "workspace",
+            "devices": ["/dev/kvm"],
+        }
+        inspected = {"Id": cid, "State": {"StartedAt": "initial", "Pid": 42}}
+        host_env = {"PATH": "/usr/bin:/bin"}
+        local_engine = {**host_env, "XDG_RUNTIME_DIR": "/fixture/run"}
+        guarded = {"_runtime_container": cid, "_runtime_digest": "2" * 64}
+        cases = (
+            ("ordinary device workspace", {}, None, True),
+            ("guarded device workspace", guarded, local_engine, True),
+            ("missing guarded engine", guarded, None, False),
+        )
+        for label, binding, engine_env, accepted in cases:
+            control, peer = socket.socketpair()
+
+            @contextmanager
+            def attach(_box, path, registration, *, create_runtime):
+                self.assertFalse(create_runtime)
+                with native.workspace_service._device_engine_scope(
+                    registration, binding.get("_runtime_container"), engine_env
+                ):
+                    yield SimpleNamespace(
+                        stream=control,
+                        connection={
+                            "url": "http://127.0.0.1:1234",
+                            "password": "a" * 32,
+                            "version": "2.6.6",
+                            **binding,
+                        },
+                    )
+
+            responses = [
+                {"version": "2.6.6", "pid": 11},
+                {"directory": PROJECT, "project": {"id": "p"}},
+            ]
+            with (
+                self.subTest(label=label),
+                control,
+                peer,
+                patch.object(native.workspace_service, "_attach_control", attach),
+                patch.object(
+                    native.workspace_service,
+                    "validate_workspace",
+                    return_value=inspected,
+                ),
+                patch.object(box, "maintenance_host_env", return_value=host_env),
+                patch.object(
+                    native.subprocess,
+                    "run",
+                    side_effect=[
+                        SimpleNamespace(
+                            returncode=0,
+                            stdout=b"200\n" + json.dumps(response).encode(),
+                        )
+                        for response in responses
+                    ],
+                ) as spawn,
+            ):
+                review = native.NativeReview(box, Path("registry"), data)
+                if not accepted:
+                    with self.assertRaises(native.NativeError) as error, review:
+                        self.fail("Worker attached without a guarded engine binding")
+                    self.assertEqual(error.exception.category, "owner")
+                    spawn.assert_not_called()
+                    continue
+                with review:
+                    pass
+                self.assertEqual(spawn.call_count, 2)
+                prefix = [
+                    "podman",
+                    *(["--remote=false"] if engine_env else []),
+                    "exec",
+                    "-i",
+                    "--workdir",
+                    "/",
+                    cid,
+                ]
+                for call in spawn.call_args_list:
+                    (command,) = call.args
+                    self.assertEqual(command[: len(prefix)], prefix)
+                    self.assertEqual(call.kwargs["env"], engine_env or host_env)
+
     def test_owner_generation_change_fences_subsequent_io(self):
         box = SimpleNamespace(container_project=lambda _: PROJECT)
         data = {"id": WORKSPACE, "container": "workspace"}

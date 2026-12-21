@@ -313,7 +313,8 @@ class NativeReview:
             self._port = urlsplit(endpoint["url"]).port
             self._project = self._box.container_project(self._data)
             self._identity = self._observe()
-            self._connection["_runtime_container"] = self._identity[0]
+            # Pin the inspected container separately from the attachment's
+            # guarded engine binding.
             self._pinned_data = {**self._data, "container": self._identity[0]}
             info = self._http("/api/info", "owner")
             if (
