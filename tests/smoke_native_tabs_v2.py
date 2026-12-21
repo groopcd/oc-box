@@ -294,7 +294,7 @@ def exercise(binary, root, *, probe=False):
         )
     )
     release = opencode_compat.version(bounded([binary, "--version"], env, project))
-    eligible = release in ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
+    eligible = release in ("2.3.0", "2.6.1", "2.6.3", "2.6.4", "2.6.5", "2.6.6")
     eligible = eligible and release in native_tabs.AUTO_RESUME_RELEASES
     require(
         native_tabs.supports_web_tabs(release) if probe else eligible,

@@ -91,7 +91,7 @@ class NativeTabRoutingTests(unittest.TestCase):
             ),
             "explicit-new": (native_tabs.Snapshot("valid"), ["--new"], "ses_new"),
             "explicit-import": (native_tabs.Snapshot("valid"), [], "ses_c"),
-            "newer-patch-no-auto-tab-selection": (
+            "unaudited-release-uses-history-default": (
                 native_tabs.Snapshot("valid", ("ses_a",)),
                 [],
                 "ses_c",
@@ -101,14 +101,14 @@ class NativeTabRoutingTests(unittest.TestCase):
             (release, name, snapshot, options, expected)
             for name, (snapshot, options, expected) in cases.items()
             for release in (
-                ("2.3.2", "2.6.2", "2.6.5")
-                if name == "newer-patch-no-auto-tab-selection"
-                else ("2.3.0", "2.6.1", "2.6.3", "2.6.4")
+                ("2.3.2", "2.6.0", "2.6.2", "2.6.7")
+                if name == "unaudited-release-uses-history-default"
+                else ("2.3.0", "2.6.1", "2.6.3", "2.6.4", "2.6.5", "2.6.6")
             )
         ]
         for release, name, snapshot, options, expected in matrix:
             with self.subTest(release=release, case=name):
-                newer_patch = name == "newer-patch-no-auto-tab-selection"
+                unaudited = name == "unaudited-release-uses-history-default"
                 data = {**self.data, "opencode_version": release}
                 args = box.parser().parse_args(["start", *options])
                 state = {
@@ -167,7 +167,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     inspect.call_count,
-                    int(not options and name != "explicit-import" and not newer_patch),
+                    int(not options and name != "explicit-import" and not unaudited),
                 )
                 sync.assert_called_once_with(self.path, data)
                 self.assertEqual(state, before)
@@ -377,7 +377,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 None,
             ),
         }
-        data = {**self.data, "opencode_version": "2.6.5"}
+        data = {**self.data, "opencode_version": "2.6.7"}
         for action in ("info", "attach"):
             for name, (snapshot, native_reply, published, expected) in cases.items():
                 with self.subTest(action=action, case=name):

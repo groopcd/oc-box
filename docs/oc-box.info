@@ -484,12 +484,12 @@ Switch session to reopen one.  OpenCode records tab membership/order,
 not the exact focused tab; oc-box chooses only a verified open,
 unarchived root.
 
-This behavior uses the audited native 2.2.6/2.2.7/2.3.0 and
-2.6.1/2.6.3/2.6.4 storage contracts.  OpenCode 2.6 saves tabs per server
-URL; oc-box keeps the normal workspace's private URL stable.  After
-upgrading from a build that changed the URL on every launch, reopen the
-tabs you want once from **Switch session**.  Without saved native state
-for the current scope, V1 and legacy/first V2 launches retain
+This behavior uses the audited native 2.2.6, 2.2.7, 2.3.0, 2.6.1, and
+2.6.3 through 2.6.6 storage contracts.  OpenCode 2.6 saves tabs per
+server URL; oc-box keeps the normal workspace's private URL stable.
+After upgrading from a build that changed the URL on every launch, use
+**Switch session** to reopen the tabs you want.  Without saved native
+state for the current scope, V1 and legacy/first V2 launches retain
 latest-root selection.  Explicit owning-launch ‘--resume’, import and
 model selections retain their deliberate selection behavior; ‘--new’
 starts another conversation in the same environment.  Additional clients
@@ -6830,20 +6830,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6776
 Node: Commands12756
-Node: Options201909
-Node: Lifecycle and persistence300465
-Node: Distribution images302884
-Node: Sessions and recovery308540
-Node: Devices and host permissions315226
-Node: Resource reports317583
-Node: Configuration and environment319923
-Node: Files331304
-Node: Exit status342214
-Node: Examples343622
-Node: Troubleshooting345790
-Node: Installation and manuals358457
-Node: Authors and license369041
-Node: See also369648
+Node: Options201917
+Node: Lifecycle and persistence300473
+Node: Distribution images302892
+Node: Sessions and recovery308548
+Node: Devices and host permissions315234
+Node: Resource reports317591
+Node: Configuration and environment319931
+Node: Files331312
+Node: Exit status342222
+Node: Examples343630
+Node: Troubleshooting345798
+Node: Installation and manuals358465
+Node: Authors and license369049
+Node: See also369656
 
 End Tag Table
 
