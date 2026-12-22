@@ -7,14 +7,18 @@ import ssl
 import struct
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from oc_box import factory_relay as relay
 
 
-KEY = "sk-synthetic-provider-key"
+KEY = "SYNTHETIC-PROVIDER-KEY"
 TOKEN = "synthetic-agent-token"
+# A made-up value in the shape of a GitHub sign-in token.
+SIGNIN = "gho_" + "SYNTHETIC0NOT0A0REAL0TOKEN".ljust(36, "0")
+COPILOT_HOST = "https://api.business.githubcopilot.com"
 
 
 def route(api="openai-chat", base="http://127.0.0.1:9/v1", **changes):
@@ -28,6 +32,7 @@ def chat(**extra):
         "model": "fixture-model",
         "messages": [{"role": "user", "content": "hello"}],
         "stream": True,
+        "stream_options": {"include_usage": True},
         **extra,
     }
 
@@ -95,6 +100,120 @@ class RouteTests(unittest.TestCase):
 
     def test_the_key_is_not_part_of_the_route_representation(self):
         self.assertNotIn(KEY, repr(route()))
+
+
+def copilot(api="openai-responses", model="gpt-5.4", **changes):
+    values = {"provider": "github-copilot", "base_url": COPILOT_HOST, "key": SIGNIN}
+    values.update(changes)
+    return relay.CopilotRoute(model=model, api=api, **values)
+
+
+def signin(kind="oauth", active=True, integration="github-copilot", **metadata):
+    value = {"type": kind, "refresh": SIGNIN, "key": SIGNIN, "metadata": metadata}
+    return {"integrationID": integration, "active": active, "value": value}
+
+
+def catalog(ident="claude-sonnet-4.5", package="anthropic", **changes):
+    entry = {
+        "providerID": "github-copilot",
+        "id": ident,
+        "package": f"@opencode/ai/providers/{package}",
+        "settings": {"baseURL": COPILOT_HOST + "/v1"},
+        "limit": {"context": 200000, "input": 128000, "output": 16000},
+        "capabilities": {"tools": True},
+        "variants": [{"id": "high", "body": {"output_config": {"effort": "high"}}}],
+    }
+    entry.update(changes)
+    return entry
+
+
+class CopilotRouteTests(unittest.TestCase):
+    def refused(self, code, action):
+        with self.assertRaises(relay.RouteError) as raised:
+            action()
+        self.assertEqual(raised.exception.code, code)
+        self.assertNotIn("gho_", str(raised.exception))
+
+    def test_only_the_exact_copilot_hosts_are_accepted(self):
+        for url, enterprise in (
+            ("https://api.githubcopilot.com", ""),
+            ("https://api.individual.githubcopilot.com", ""),
+            ("https://api.enterprise.githubcopilot.com/", ""),
+            ("https://copilot-api.company.ghe.com", "company.ghe.com"),
+        ):
+            with self.subTest(url=url):
+                relay.copilot_origin(url, enterprise)
+        for url, enterprise in (
+            ("https://api.github.com", ""),
+            ("https://github.com", ""),
+            ("http://api.githubcopilot.com", ""),
+            ("https://api.githubcopilot.com.attacker.example", ""),
+            ("https://other.githubcopilot.com", ""),
+            ("https://api.githubcopilot.com@attacker.example", ""),
+            ("https://api.githubcopilot.com:8443", ""),
+            ("https://api.githubcopilot.com?x=1", ""),
+            ("http://127.0.0.1:1", ""),
+            ("https://api.company.ghe.com", "company.ghe.com"),
+            ("https://api.githubcopilot.com", "company.ghe.com"),
+            ("https://copilot-api.other.ghe.com", "company.ghe.com"),
+            ("https://copilot-api.github.com", "github.com"),
+            ("https://copilot-api.a/b", "a/b"),
+        ):
+            with self.subTest(url=url, enterprise=enterprise):
+                self.refused("route", lambda: relay.copilot_origin(url, enterprise))
+
+    def test_only_one_active_sign_in_is_used(self):
+        self.assertEqual(relay.copilot_credential([signin()])[0], SIGNIN)
+        for entries in (
+            [],
+            [signin(active=False)],
+            [signin(integration="openai")],
+            [signin(), signin()],
+            [signin(kind="wellknown")],
+            None,
+        ):
+            with self.subTest(entries=entries and len(entries)):
+                self.refused("signin", lambda: relay.copilot_credential(entries))
+
+    def test_a_route_comes_from_the_workspace_catalog_and_sign_in(self):
+        built = relay.CopilotRoute.from_native(
+            "claude-sonnet-4.5", [catalog()], [signin()]
+        )
+        self.assertEqual(
+            (built.api, built.base_url, built.output, built.ident),
+            ("anthropic", COPILOT_HOST, 16000, "claude-sonnet-4.5"),
+        )
+        self.assertNotIn("gho_", repr(built))
+
+    def test_entries_that_would_misdirect_or_leak_are_refused(self):
+        leaking = [{"id": "x", "headers": {"Authorization": f"Bearer {SIGNIN}"}}]
+        for code, entry in (
+            ("route", catalog(settings={"baseURL": "https://api.github.com"})),
+            ("route", catalog(settings={})),
+            ("model", catalog(package="google")),
+            ("model", catalog(limit={"output": "many"})),
+            ("model", catalog(settings=None)),
+            ("model", catalog(variants=["high"])),
+            ("credential", catalog(variants=leaking)),
+        ):
+            with self.subTest(entry=entry):
+                self.refused(
+                    code,
+                    lambda: relay.CopilotRoute.from_native(
+                        entry["id"], [entry], [signin()]
+                    ),
+                )
+        self.refused(
+            "model",
+            lambda: relay.CopilotRoute.from_native("absent", [catalog()], [signin()]),
+        )
+        self.refused("auto", lambda: copilot(model="auto"))
+        self.refused(
+            "oauth",
+            lambda: relay.ModelRoute(
+                "github-copilot", "m", "openai-chat", COPILOT_HOST, SIGNIN
+            ),
+        )
 
 
 class RequestPolicyTests(unittest.TestCase):
@@ -261,7 +380,9 @@ class RequestPolicyTests(unittest.TestCase):
                 self.assertEqual(str(raised.exception), "body")
 
 
-class ModelRelayTests(unittest.TestCase):
+class UpstreamTests(unittest.TestCase):
+    """A loopback stand-in for the provider, and relays in front of it."""
+
     def setUp(self):
         test = self
         self.received = []
@@ -289,18 +410,35 @@ class ModelRelayTests(unittest.TestCase):
         self.addCleanup(upstream.shutdown)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = os.path.join(directory.name, "model.sock")
-        self.relay = relay.ModelRelay(
-            self.path,
-            route(base=f"http://127.0.0.1:{upstream.server_port}/v1"),
-            TOKEN,
-        )
-        self.addCleanup(self.relay.close)
+        self.directory = directory.name
+        self.port = upstream.server_port
+        self.base = f"http://127.0.0.1:{upstream.server_port}/v1"
+        self.dialled = []
 
-    def post(self, body=None, path="/model/chat/completions", token=TOKEN, **headers):
-        connection = UnixHTTP(self.path)
+    def connect(self, url):
+        """Keeps the host pin intact while the connection stays on loopback."""
+        self.dialled.append(f"{url.scheme}://{url.netloc}")
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+
+    def serve(self, model_route, name="model.sock", **options):
+        path = os.path.join(self.directory, name)
+        served = relay.ModelRelay(path, model_route, TOKEN, **options)
+        self.addCleanup(served.close)
+        self.path = path
+        return served
+
+    def post(
+        self,
+        body=None,
+        path="/model/chat/completions",
+        token=TOKEN,
+        method="POST",
+        socket_path=None,
+        **headers,
+    ):
+        connection = UnixHTTP(socket_path or self.path)
         connection.request(
-            "POST",
+            method,
             path,
             json.dumps(chat() if body is None else body),
             {"Authorization": f"Bearer {token}", **headers},
@@ -309,6 +447,12 @@ class ModelRelayTests(unittest.TestCase):
         data = response.read()
         connection.close()
         return response, data
+
+
+class ModelRelayTests(UpstreamTests):
+    def setUp(self):
+        super().setUp()
+        self.relay = self.serve(route(base=self.base))
 
     def test_the_relay_replaces_the_agent_token_with_the_real_key(self):
         response, data = self.post(
@@ -371,6 +515,271 @@ class ModelRelayTests(unittest.TestCase):
                 seen = data + json.dumps(response.getheaders()).encode()
                 self.assertNotIn(KEY[:8].encode(), seen)
                 self.assertNotIn(b"attacker", seen)
+
+
+class CopilotRelayTests(UpstreamTests):
+    def test_the_sign_in_is_attached_and_headers_are_rebuilt(self):
+        self.serve(copilot(), connect=self.connect)
+        body = {
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}],
+            "store": False,
+        }
+        response, data = self.post(
+            body,
+            "/model/responses",
+            **{
+                "Host": "api.github.com",
+                "Cookie": "a=b",
+                "User-Agent": "attacker",
+                "Copilot-Session-Token": "forged",
+                "X-MCP-Toolsets": "all",
+                "X-GitHub-Api-Version": "1999-01-01",
+                "x-initiator": "agent",
+            },
+        )
+        self.assertEqual(response.status, 200)
+        self.assertNotIn(SIGNIN.encode(), data)
+        path, headers, _ = self.received[0]
+        self.assertEqual(path, "/responses")
+        self.assertEqual(self.dialled, [COPILOT_HOST])
+        self.assertEqual(headers["Authorization"], f"Bearer {SIGNIN}")
+        self.assertEqual(headers["User-Agent"], "opencode")
+        self.assertEqual(headers["X-GitHub-Api-Version"], "2026-08-01")
+        self.assertEqual(headers["x-initiator"], "user")
+        for name in ("Cookie", "Copilot-Session-Token", "X-MCP-Toolsets"):
+            self.assertNotIn(name, headers)
+        self.assertNotEqual(headers["Host"], "api.github.com")
+
+    def test_tool_follow_ups_and_betas_follow_the_stock_rules(self):
+        self.serve(copilot("anthropic", "claude-sonnet-4.5"), connect=self.connect)
+        result = {"type": "tool_result", "tool_use_id": "1", "content": "ok"}
+        body = {
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": [result]}],
+        }
+        beta = "mcp-client-2025-04-04,interleaved-thinking-2025-05-14"
+        self.post(body, "/model/v1/messages", **{"anthropic-beta": beta})
+        path, headers, _ = self.received[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertEqual(headers["x-initiator"], "agent")
+        self.assertEqual(headers["anthropic-beta"], "interleaved-thinking-2025-05-14")
+
+    def test_nothing_but_the_one_inference_call_reaches_copilot(self):
+        served = self.serve(copilot(), connect=self.connect)
+        body = {"model": "gpt-5.4", "input": "x"}
+        for path in (
+            "/model/models",
+            "/model/copilot_internal/user",
+            "/copilot_internal/user",
+            "/model/mcp/",
+            "/model/agents",
+            "/model/chat/completions",
+            "/model/v1/messages",
+            "/model/responses?x=1",
+            "/model/responses/../mcp/",
+            "http://api.github.com/user",
+            "//api.github.com/user",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(body, path)[0].status, 404)
+        for method in ("GET", "CONNECT", "DELETE"):
+            with self.subTest(method=method):
+                response, _ = self.post(body, "/model/responses", method=method)
+                self.assertEqual(response.status, 501)
+        for extra, code in (
+            ({"service_tier": "priority"}, "field"),
+            ({"service_tier": "default"}, "field"),
+            ({"store": True}, "field"),
+            ({"model": "gpt-6"}, "model"),
+            ({"tools": [{"type": "mcp", "server_url": "https://x.invalid"}]}, "tool"),
+            ({"input": [{"type": "item_reference", "id": "x"}]}, "content"),
+        ):
+            with self.subTest(extra=extra):
+                response, data = self.post({**body, **extra}, "/model/responses")
+                self.assertEqual(response.status, 403)
+                self.assertIn(code.encode(), data)
+        self.assertEqual(self.post(body, "/model/responses", "wrong")[0].status, 401)
+        self.assertEqual(self.received, [])
+        self.assertEqual(served.budgets[0].used_requests, 0)
+
+
+def events(*values, done=False):
+    chunks = [f"data: {json.dumps(value)}\n\n".encode() for value in values]
+    if done:
+        chunks.append(b"data: [DONE]\n\n")
+    return (200, {"Content-Type": "text/event-stream"}, chunks)
+
+
+CHAT_REPLY = events(
+    {"choices": [{"delta": {"content": "x"}}], "usage": None},
+    {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+    done=True,
+)
+
+
+class BudgetTests(UpstreamTests):
+    def served(self, budgets, api="openai-chat", output=1000, name="model.sock"):
+        model_route = route(api, self.base, output=output)
+        return self.serve(model_route, name, budgets=budgets)
+
+    def test_requests_stop_at_the_budget(self):
+        budget = relay.Budget(requests=2, tokens=10**6)
+        served = self.served([budget])
+        self.reply = CHAT_REPLY
+        for expected in (200, 200, 403, 403):
+            response, data = self.post()
+            self.assertEqual(response.status, expected)
+        self.assertIn(b"spending limit is used up (budget-requests)", data)
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(budget.exhausted, "requests")
+        self.assertEqual(served.stats["refused"], {"budget-requests": 2})
+
+    def test_reported_tokens_are_charged_for_every_format(self):
+        anthropic = events(
+            {
+                "type": "message_start",
+                "message": {
+                    "usage": {
+                        "input_tokens": 7,
+                        "cache_read_input_tokens": 90,
+                        "cache_creation_input_tokens": 3,
+                        "output_tokens": 1,
+                    }
+                },
+            },
+            {"type": "message_delta", "usage": {"output_tokens": 25}},
+            {"type": "message_stop"},
+        )
+        responses = events(
+            {"type": "response.output_text.delta", "delta": "x"},
+            {
+                "type": "response.completed",
+                "response": {
+                    "usage": {
+                        "input_tokens": 50,
+                        "output_tokens": 5,
+                        "total_tokens": 55,
+                    }
+                },
+            },
+        )
+        whole = (
+            200,
+            {"Content-Type": "application/json"},
+            [json.dumps({"usage": {"total_tokens": 9}}).encode()],
+        )
+        messages = {"model": "fixture-model", "max_tokens": 5, "messages": []}
+        for number, (api, path, body, reply, expected) in enumerate(
+            (
+                ("openai-chat", "chat/completions", chat(), CHAT_REPLY, 120),
+                ("anthropic", "messages", messages, anthropic, 125),
+                (
+                    "openai-responses",
+                    "responses",
+                    {"model": "fixture-model", "input": "x"},
+                    responses,
+                    55,
+                ),
+                ("openai-chat", "chat/completions", chat(stream=False), whole, 9),
+            )
+        ):
+            with self.subTest(api=api, expected=expected):
+                budget = relay.Budget()
+                self.served([budget], api, name=f"{number}.sock")
+                self.reply = reply
+                self.assertEqual(self.post(body, f"/model/{path}")[0].status, 200)
+                self.settled(budget)
+                self.assertEqual(budget.used_tokens, expected)
+
+    def settled(self, budget):
+        for _ in range(200):
+            if not budget.reserved:
+                return
+            time.sleep(0.01)
+        self.fail("the reservation was never settled")
+
+    def test_cut_or_unreported_replies_cost_the_whole_reservation(self):
+        partial = events(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 4}}}
+        )
+        silent = events({"choices": []}, done=True)
+        messages = {"model": "fixture-model", "max_tokens": 700, "messages": []}
+        for number, (api, path, body, reply, least) in enumerate(
+            (
+                ("anthropic", "messages", messages, partial, 700),
+                ("openai-chat", "chat/completions", chat(), silent, 1000),
+                ("openai-chat", "chat/completions", chat(max_tokens=40), silent, 40),
+            )
+        ):
+            with self.subTest(number=number):
+                budget = relay.Budget()
+                self.served([budget], api, name=f"{number}.sock")
+                self.reply = reply
+                self.post(body, f"/model/{path}")
+                self.settled(budget)
+                self.assertTrue(least <= budget.used_tokens < least + 100, budget)
+
+    def test_a_request_that_may_not_fit_is_never_sent(self):
+        budget = relay.Budget(requests=10, tokens=999)
+        self.served([budget])  # the route may answer with up to 1000 tokens
+        for body in (chat(), chat(max_tokens=1, max_completion_tokens=5000)):
+            response, data = self.post(body)
+            self.assertEqual(response.status, 403)
+            self.assertIn(b"budget-tokens", data)
+        self.assertEqual((self.received, budget.used_tokens), ([], 0))
+        self.assertEqual(budget.exhausted, "tokens")
+
+    def test_provider_errors_cost_no_tokens(self):
+        budget = relay.Budget()
+        self.served([budget])
+        for status in (429, 500, 401):
+            self.reply = (status, {}, [b"no"])
+            self.assertEqual(self.post()[0].status, status)
+        self.settled(budget)
+        self.assertEqual((budget.used_requests, budget.used_tokens), (3, 0))
+
+    def test_agents_of_one_run_share_a_budget(self):
+        shared = relay.Budget(requests=100, tokens=1300)
+        first, second = relay.Budget(), relay.Budget()
+        self.served([first, shared], name="first.sock")
+        self.served([second, shared], name="second.sock")
+        self.reply = CHAT_REPLY
+        one = os.path.join(self.directory, "first.sock")
+        two = os.path.join(self.directory, "second.sock")
+        for path in (one, two, one):
+            self.assertEqual(self.post(socket_path=path)[0].status, 200)
+            self.settled(shared)
+        response, data = self.post(socket_path=two)
+        self.assertIn(b"run-budget-tokens", data)
+        self.assertEqual(shared.used_tokens, 360)
+        self.assertEqual((first.used_requests, second.used_requests), (2, 1))
+        self.assertEqual((shared.exhausted, second.exhausted), ("tokens", None))
+
+    def test_runs_get_one_default_budget_each_and_relays_are_never_unlimited(self):
+        self.assertIs(relay.run_budget("run-a"), relay.run_budget("run-a"))
+        self.assertIsNot(relay.run_budget("run-a"), relay.run_budget("run-b"))
+        self.assertEqual(
+            (relay.run_budget("run-a").requests, relay.run_budget("run-a").tokens),
+            (relay.RUN_REQUESTS, relay.RUN_TOKENS),
+        )
+        own = self.serve(route(base=self.base)).budgets
+        self.assertEqual(
+            [(b.requests, b.tokens) for b in own],
+            [(relay.AGENT_REQUESTS, relay.AGENT_TOKENS)],
+        )
+        with self.assertRaises(ValueError):
+            relay.Budget(requests=-1)
+
+    def test_one_completion_at_the_standard_price_is_all_that_is_bought(self):
+        for extra in ({"n": 5}, {"service_tier": "priority"}, {"speed": "fast"}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(relay.Refusal):
+                    relay.check_request(route(), json.dumps(chat(**extra)).encode())
+        body = json.dumps({"model": "fixture-model", "messages": [], "stream": True})
+        sent = json.loads(relay.check_request(route(), body.encode()))
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
 
 
 def client_hello(server_name):
