@@ -272,6 +272,12 @@ def _fits(pattern, value):
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
+def _control_secrets(connection):
+    password = connection["password"]
+    authorization = base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    return password, authorization
+
+
 def _model(value):
     if not _fits(factory_client.MODEL, value):
         raise NativeError("models")
@@ -570,6 +576,7 @@ class NativeReview:
 
     def models(self):
         """List enabled built-in/native chat choices, without provider settings."""
+        hidden = _control_secrets(self._connection)
         catalog = {}
         for item in self._model_catalog():
             if type(item) is not dict or item.get("enabled") is not True:
@@ -585,7 +592,9 @@ class NativeReview:
             ):
                 continue
             model = f"{provider}/{ident}"
-            if not _fits(factory_client.MODEL, model):
+            if not _fits(factory_client.MODEL, model) or any(
+                secret in model for secret in hidden
+            ):
                 continue
             if model in catalog or len(catalog) >= _CATALOG_LIMIT:
                 raise NativeError("models")
@@ -594,6 +603,7 @@ class NativeReview:
                 type(label) is not str
                 or not label.strip()
                 or not all(char.isprintable() for char in label)
+                or any(secret in label for secret in hidden)
             ):
                 label = model
             label = (
@@ -610,6 +620,7 @@ class NativeReview:
                         for variant in variants
                         if type(variant) is str
                         and "#" not in variant
+                        and not any(secret in variant for secret in hidden)
                         and _fits(factory_client.MODEL, model + "#" + variant)
                     }
                 )[:_VARIANT_LIMIT],
@@ -840,11 +851,7 @@ class NativeReview:
         text = self.result(session_id, message_id, model_string)
         if text is None:
             raise NativeError("result")
-        password = self._connection["password"]
-        authorization = base64.b64encode(f"opencode:{password}".encode()).decode(
-            "ascii"
-        )
-        hidden = (password, authorization)
+        hidden = _control_secrets(self._connection)
         if any(secret in text for secret in hidden):
             raise NativeError("result")
         text = text.replace("\r\n", "\n").replace("\r", "\n")

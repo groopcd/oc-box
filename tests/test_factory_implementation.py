@@ -5,7 +5,7 @@ import os
 import socket
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 from oc_box import (
@@ -108,7 +108,9 @@ class WorkflowNative:
 
 class ImplementationWorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.book, directory = self.enterContext(run_book())
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.book, directory = stack.enter_context(run_book())
         self.state_path = directory / "runs.json"
         self.stop = threading.Event()
         self.payload = {

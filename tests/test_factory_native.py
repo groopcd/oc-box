@@ -273,6 +273,7 @@ class NativeWorkerTests(unittest.TestCase):
     def test_workspace_catalog_projects_only_enabled_models_and_supported_variants(
         self,
     ):
+        self.worker._connection = {"password": "synthetic-private-password"}
         self.worker._http.side_effect = None
         self.worker._http.return_value = {
             "location": {"directory": PROJECT},
@@ -300,7 +301,7 @@ class NativeWorkerTests(unittest.TestCase):
                 {
                     "providerID": "fixture",
                     "id": "a",
-                    "label": "bad\u001b label",
+                    "label": "synthetic-private-password",
                     "enabled": True,
                     "variants": [],
                 },
