@@ -1607,7 +1607,16 @@ class _ProposalEnd(Exception):
 
 
 def _start_proposal_turn(
-    book, run_id, step, prompt, stop, deadline, native, native_error
+    book,
+    run_id,
+    step,
+    prompt,
+    stop,
+    deadline,
+    native,
+    native_error,
+    *,
+    fence_owner=False,
 ):
     role, session_id, message_id = step["id"], step["session_id"], step["message_id"]
     if stop.is_set() or book.cancelled(run_id):
@@ -1623,6 +1632,8 @@ def _start_proposal_turn(
             raise _ProposalEnd("cancelled")
         native.submit(session_id, message_id, prompt)
     except native_error as exc:
+        if fence_owner and exc.category == "owner":
+            raise
         state = "uncertain" if getattr(exc, "uncertain", False) else "failed"
         raise _ProposalEnd(state, "admission") from None
     book.update(run_id, role=role, state="running")
@@ -1734,6 +1745,8 @@ def _observe_candidate_review(book, run_id, step, candidate, native, native_erro
     except factory_edit.EditError:
         book.update(run_id, role=role, state="failed")
     except native_error as exc:
+        if exc.category == "owner":
+            raise
         settled = exc.category == "native-failure" and not exc.uncertain
         book.update(run_id, role=role, state="failed" if settled else "uncertain")
     else:
@@ -1755,6 +1768,7 @@ def _candidate_test_result(image, archive, stop, cancelled, test_runner=None):
         if exc.uncertain:
             return "unverified"
         return "cancelled" if exc.category == "cancelled" else "failed"
+    # This is the suite's reported result after verified runner cleanup.
     return "passed" if passed is True else "failed"
 
 
@@ -1762,66 +1776,106 @@ def _verify_implementation(
     book, run, candidate, archive, goal, stop, deadline, native, native_error
 ):
     run_id, image = run["id"], run["test_image"]
+    runner_stop = threading.Event()
 
     def cancelled():
-        return stop.is_set() or book.cancelled(run_id) or time.monotonic() >= deadline
+        return (
+            runner_stop.is_set()
+            or stop.is_set()
+            or book.cancelled(run_id)
+            or time.monotonic() >= deadline
+        )
 
-    if cancelled() or not book.admit_implementation_test(run_id, candidate, stop):
+    if cancelled():
+        return
+    native._check()
+    if not book.admit_implementation_test(run_id, candidate, stop):
         return
     # Only the runner is threaded. The native attachment, models and prompts
     # stay with the coordinator, and only the sealed bytes enter the executor.
+    owner_lost = False
     with ThreadPoolExecutor(max_workers=1) as executor:
-        test = executor.submit(_candidate_test_result, image, archive, stop, cancelled)
-        pending = {}
-        for step in run["steps"][2:]:
-            if cancelled():
-                break
-            role = step["id"]
-            prompt = factory_edit.review_prompt(
-                candidate, focus=_IMPLEMENTATION_REVIEWS[role], goal=goal
+        test = None
+        try:
+            test = executor.submit(
+                _candidate_test_result, image, archive, runner_stop, cancelled
             )
-            try:
-                _start_proposal_turn(
-                    book, run_id, step, prompt, stop, deadline, native, native_error
-                )
-            except _ProposalEnd as exc:
-                book.update(run_id, role=role, state=exc.state)
-            else:
-                pending[role] = step
-
-        while (pending or test is not None) and not cancelled():
-            if test is not None and test.done():
-                book.record_implementation_test(
-                    run_id, candidate.digest, image, test.result(), stop
-                )
-                test = None
-            for role, step in tuple(pending.items()):
+            pending = {}
+            for step in run["steps"][2:]:
                 if cancelled():
                     break
-                if _observe_candidate_review(
-                    book, run_id, step, candidate, native, native_error
-                ):
-                    del pending[role]
-            if pending or test is not None:
-                stop.wait(0.1 if not pending else 1)
-
-        if book.cancelled(run_id) and not stop.is_set():
-            for role, step in pending.items():
-                if stop.is_set():
-                    break
+                native._check()
+                role = step["id"]
+                prompt = factory_edit.review_prompt(
+                    candidate, focus=_IMPLEMENTATION_REVIEWS[role], goal=goal
+                )
                 try:
-                    native.interrupt(step["session_id"])
-                except native_error:
-                    state = "uncertain"
+                    _start_proposal_turn(
+                        book,
+                        run_id,
+                        step,
+                        prompt,
+                        stop,
+                        deadline,
+                        native,
+                        native_error,
+                        fence_owner=True,
+                    )
+                except _ProposalEnd as exc:
+                    book.update(run_id, role=role, state=exc.state)
                 else:
-                    state = "cancelled"
-                book.update(run_id, role=role, state=state)
+                    pending[role] = step
+
+            while (pending or test is not None) and not cancelled():
+                # The controller can remain available after this attachment
+                # dies. Check it even when the runner is the only pending job.
+                native._check()
+                if test is not None and test.done():
+                    book.record_implementation_test(
+                        run_id, candidate.digest, image, test.result(), stop
+                    )
+                    test = None
+                for role, step in tuple(pending.items()):
+                    if cancelled():
+                        break
+                    if _observe_candidate_review(
+                        book, run_id, step, candidate, native, native_error
+                    ):
+                        del pending[role]
+                if pending or test is not None:
+                    stop.wait(1)
+
+            if book.cancelled(run_id) and not stop.is_set():
+                for role, step in pending.items():
+                    if stop.is_set():
+                        break
+                    native._check()
+                    try:
+                        native.interrupt(step["session_id"])
+                    except native_error as exc:
+                        if exc.category == "owner":
+                            raise
+                        state = "uncertain"
+                    else:
+                        state = "cancelled"
+                    book.update(run_id, role=role, state=state)
+        except native_error as exc:
+            if exc.category != "owner":
+                raise
+            owner_lost = True
+        finally:
+            # Signal before waiting for runner cleanup, even if a scheduler
+            # write failed and the coordinator's global stop is not set yet.
+            runner_stop.set()
         if test is not None:
-            # The runner handles interruption and verifies cleanup before
-            # returning; shutdown never races it with a second engine call.
+            # A result not recorded before cancellation cannot unlock approval.
+            # Preserve unverified cleanup rather than reporting cancellation.
+            result = "unverified" if test.result() == "unverified" else "cancelled"
             book.record_implementation_test(
-                run_id, candidate.digest, image, test.result(), stop
+                run_id, candidate.digest, image, result, stop
             )
+    if owner_lost:
+        raise _ProposalEnd("cancelled", "interrupted")
 
 
 def _drive_implementation(book, run, stop, native_review, native_error):

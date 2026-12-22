@@ -1,6 +1,7 @@
 """The bounded implementation workflow verifies one seal before manual approval."""
 
 import json
+import os
 import socket
 import threading
 import unittest
@@ -165,7 +166,8 @@ class ImplementationWorkflowTests(unittest.TestCase):
         both_reviews = threading.Event()
 
         def runner(image, archive, stop, cancelled):
-            self.assertEqual((image, archive, stop), (IMAGE, ARCHIVE, self.stop))
+            self.assertEqual((image, archive), (IMAGE, ARCHIVE))
+            self.assertIsNot(stop, self.stop)
             saved = json.loads(self.state_path.read_bytes())["runs"][0]
             self.assertEqual(
                 (saved["digest"], saved["test_result"]), (CANDIDATE.digest, "running")
@@ -306,6 +308,96 @@ class ImplementationWorkflowTests(unittest.TestCase):
         self.assert_approval_refused(run_id)
         with self.assertRaisesRegex(factory_client.FactoryError, "pending outcome"):
             self.book.request("reconcile_run", {"run_id": run_id})
+
+    def test_attachment_loss_cancels_the_runner_after_both_reviews_are_saved(self):
+        run_id = self.start()
+        native = WorkflowNative(self.book, run_id)
+        reviews_saved = threading.Event()
+        record_review = self.book.record_implementation_review
+
+        def record(*args):
+            record_review(*args)
+            if args[1] == "independent_reviewer":
+                reviews_saved.set()
+
+        def runner(_image, _archive, stop, _cancelled):
+            self.assertTrue(reviews_saved.wait(4))
+            native.owner = False
+            self.assertTrue(
+                stop.wait(4), "attachment loss must cancel the remaining test"
+            )
+            self.assertFalse(self.stop.is_set())
+            raise factory_test_runner.TestRunnerError("cancelled")
+
+        with patch.object(
+            self.book, "record_implementation_review", side_effect=record
+        ):
+            self.drive(native, runner)
+        self.assertEqual(native.interrupted, [])
+        row = self.row()
+        self.assertEqual((row["state"], row["test_result"]), ("cancelled", "cancelled"))
+        self.assertEqual(self.stages()["reviewer"]["outcome"], "accepted")
+        self.assertEqual(self.stages()["independent_reviewer"]["outcome"], "accepted")
+        self.assert_approval_refused(run_id)
+
+    def test_explicit_review_owner_error_fences_the_remaining_native_work(self):
+        run_id = self.start()
+        native = WorkflowNative(self.book, run_id)
+        native.replies["reviewer"] = factory_native.NativeError("owner")
+
+        def runner(_image, _archive, stop, _cancelled):
+            self.assertTrue(stop.wait(4))
+            self.assertFalse(self.stop.is_set())
+            # A pass delivered after the fence cannot count toward approval.
+            return True
+
+        self.drive(native, runner)
+        self.assertEqual(native.review_calls, ["reviewer"])
+        self.assertEqual(native.interrupted, [])
+        row = self.row()
+        self.assertEqual((row["state"], row["test_result"]), ("uncertain", "cancelled"))
+        self.assert_approval_refused(run_id)
+
+    def test_failed_state_write_signals_the_runner_before_waiting_for_it(self):
+        run_id = self.start()
+        native = WorkflowNative(self.book, run_id)
+        runner_started = threading.Event()
+        runner_cancelled = threading.Event()
+        replace = os.replace
+
+        def fail_second_review_save(*args, **kwargs):
+            if self.book._find(run_id)["review_results"]["independent_reviewer"]:
+                self.assertTrue(runner_started.wait(4))
+                raise OSError("synthetic state write failure")
+            return replace(*args, **kwargs)
+
+        def runner(_image, _archive, stop, _cancelled):
+            runner_started.set()
+            self.assertTrue(
+                stop.wait(4), "save failure must signal before executor shutdown"
+            )
+            self.assertFalse(self.stop.is_set())
+            runner_cancelled.set()
+            return True
+
+        with (
+            patch.object(
+                factory_service.os, "replace", side_effect=fail_second_review_save
+            ),
+            self.assertRaises(factory_client.FactoryError) as failure,
+        ):
+            self.drive(native, runner)
+        self.assertEqual(failure.exception.code, "storage")
+        self.assertTrue(runner_cancelled.is_set())
+        self.assertTrue(self.book.broken)
+        saved = json.loads(self.state_path.read_bytes())["runs"][0]
+        self.assertEqual(saved["test_result"], "running")
+        self.book = factory_service._RunBook(self.book.directory, WORKSPACE)
+        self.assertEqual(self.row()["state"], "uncertain")
+        self.assertEqual(self.stages()["test"]["state"], "uncertain")
+        self.assertEqual(self.stages()["reviewer"]["outcome"], "accepted")
+        self.assertIsNone(self.stages()["independent_reviewer"]["outcome"])
+        self.assert_approval_refused(run_id)
 
     def test_restart_revokes_unapproved_artifact_and_keeps_start_receipt(self):
         run_id = self.start()
