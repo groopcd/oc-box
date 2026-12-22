@@ -49,13 +49,15 @@ class UnixHTTP(http.client.HTTPConnection):
 
 class RouteTests(unittest.TestCase):
     def test_oauth_and_other_sign_ins_are_refused_with_fixed_reasons(self):
-        build = lambda provider, credential: relay.ModelRoute.from_credential(
-            provider,
-            "fixture-model",
-            "openai-chat",
-            "https://api.example.invalid/v1",
-            credential,
-        )
+        def build(provider, credential):
+            return relay.ModelRoute.from_credential(
+                provider,
+                "fixture-model",
+                "openai-chat",
+                "https://api.example.invalid/v1",
+                credential,
+            )
+
         self.assertEqual(build("openai", {"type": "api", "key": KEY}).key, KEY)
         for provider, credential, code in (
             ("openai", {"type": "oauth", "access": "a", "refresh": "r"}, "oauth"),
@@ -179,7 +181,10 @@ class RequestPolicyTests(unittest.TestCase):
                 "content",
             ),
         ]
-        responses = lambda **extra: {"model": "fixture-model", "input": "t", **extra}
+
+        def responses(**extra):
+            return {"model": "fixture-model", "input": "t", **extra}
+
         cases += [
             ("openai-responses", responses(previous_response_id="r"), "field"),
             ("openai-responses", responses(conversation="c"), "field"),
@@ -203,11 +208,14 @@ class RequestPolicyTests(unittest.TestCase):
             output = {"type": "function_call_output", "call_id": "c", "output": [part]}
             cases.append(("openai-responses", responses(input=[message]), "content"))
             cases.append(("openai-responses", responses(input=[output]), "content"))
-        messages = lambda *content, **extra: {
-            "model": "fixture-model",
-            "messages": [{"role": "user", "content": list(content)}],
-            **extra,
-        }
+
+        def messages(*content, **extra):
+            return {
+                "model": "fixture-model",
+                "messages": [{"role": "user", "content": list(content)}],
+                **extra,
+            }
+
         remote = {"type": "image", "source": {"type": "url", "url": url}}
         cases += [
             ("anthropic", messages(mcp_servers=[{"url": url}]), "field"),

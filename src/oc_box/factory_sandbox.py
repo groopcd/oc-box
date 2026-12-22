@@ -331,7 +331,9 @@ _SELF_ONLY = {
 def seccomp_program():
     """Classic BPF as (code, jump-true, jump-false, value) tuples."""
     source = []
-    argument = lambda index: (_LD, 16 + 8 * index)
+
+    def argument(index):
+        return (_LD, 16 + 8 * index)
 
     def rule(number, *body):
         source.append((_LD, 0))
@@ -698,7 +700,9 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
         step = "setup"
         _drop_capabilities()
         step = "landlock"
-        _apply_landlock([(descriptor, RESOLVE_UNIX) for descriptor in forwards.values()])
+        _apply_landlock(
+            [(descriptor, RESOLVE_UNIX) for descriptor in forwards.values()]
+        )
         step = "seccomp"
         install_seccomp(seccomp_program())
         step = "network"

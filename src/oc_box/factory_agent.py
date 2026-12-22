@@ -43,6 +43,16 @@ _REPLY_LIMIT = 8 * 1024 * 1024
 _EXPORT_LIMIT = 64 * 1024 * 1024
 _OUTPUT_LIMIT = 64 * 1024
 _TAG_LIMIT = 5000
+# For the coordinator's own steps inside the sandbox: nothing from the agent's
+# home, toolchains or virtual environment may stand in for a system tool.
+_STEP_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "HOME": "/nonexistent",
+    "TMPDIR": "/tmp",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
 
 REASONS = {
     "agent": "Use short run and agent names made of letters, digits, '.', '_' or '-'.",
@@ -286,7 +296,6 @@ def reap(gid, rounds=500):
 
 # ---- scripts that run inside the sandbox --------------------------------------
 _CLONE_SCRIPT = r"""set -eu
-export GIT_CONFIG_GLOBAL=/dev/null
 git init -q --object-format="$2" clone
 cd clone
 git index-pack --stdin >/dev/null
@@ -302,7 +311,6 @@ printf 'node_modules/\n__pycache__/\n.venv/\n' >>.git/info/exclude
 rm -rf ../setup
 """
 _STATUS_SCRIPT = r"""set -eu
-export GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
 cd clone
 g() {
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
@@ -448,6 +456,13 @@ class Agent:
 
     def _spec(self, argv, *, box=None, env=None, cwd=None, forward=None, api_fd=None):
         box = box or self.box
+        # The private /tmp. Earlier sandboxed code can replace it, which would
+        # make every later launch refuse; nothing of that launch still runs.
+        scratch = os.path.join(box, "tmp")
+        if os.path.islink(scratch) or not os.path.isdir(scratch):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(scratch)
+            os.mkdir(scratch, 0o700)
         gid = 200000 + secrets.randbelow(2**31 - 300000)
         self._gids.add(gid)
         return {
@@ -464,8 +479,8 @@ class Agent:
             "server_port": SERVER_PORT,
         }
 
-    def _reap(self):
-        for gid in list(self._gids):
+    def _reap(self, *gids):
+        for gid in gids or list(self._gids):
             if not reap(gid):
                 raise AgentError("survivors")
             self._gids.discard(gid)
@@ -507,7 +522,8 @@ class Agent:
         finally:
             process.kill()
             process.wait()
-            self._reap()  # also closes pipes held by anything left behind
+            # Also closes pipes held by anything left behind.
+            self._reap(spec["gid"])
             reader.join(30)
             process.stdout.close()
         return status, bytes(output), bool(cut)
@@ -529,6 +545,7 @@ class Agent:
         ):
             status, _, _ = self._run(
                 ["/bin/sh", "-c", ":"],
+                env=_STEP_ENV,
                 forward={MODEL_PORT: model},
                 api_fd=listener.fileno(),
             )
@@ -585,6 +602,7 @@ class Agent:
                     original.object_format,
                     self.name,
                 ],
+                env=_STEP_ENV,
                 stdin=pack,
                 timeout=1800,
             )
@@ -838,11 +856,11 @@ class Agent:
                 server.wait()
             server.stdout.close()
             self._server = None
-        self._reap()
-        if self._relay is not None:
+        if self._relay is not None:  # close the way out before sweeping
             self._relay.close()
             self.relay_stats = self._relay.stats
             self._relay = None
+        self._reap()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(self._ctl, "api.sock"))
         if self.state == "running":
@@ -857,7 +875,7 @@ class Agent:
         bundle_path = os.path.join(self._results, "result.bundle")
         flag = "1" if commit_leftovers else "0"
         status, output, cut = self._run(
-            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag]
+            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag], env=_STEP_ENV
         )
         lines = output.decode("ascii", "replace").split()
         if status != 0 or cut or not lines or not lines[-1].isdigit():
@@ -882,6 +900,7 @@ class Agent:
                 "HEAD",
                 f"^{base}",
             ],
+            env=_STEP_ENV,
             timeout=1800,
             limit=_BUNDLE_LIMIT,
         )
@@ -898,7 +917,7 @@ class Agent:
     def _review_bundle(self, data, bundle_path, uncommitted):
         original = self._original
         _remove_tree(self._review)
-        for name in ("home", "tmp", "setup"):
+        for name in ("tmp", "setup"):
             os.makedirs(os.path.join(self._review, name), 0o700)
         with open(os.path.join(self._review, "in.bundle"), "xb") as handle:
             handle.write(data)
@@ -917,6 +936,7 @@ class Agent:
                     original.object_format,
                 ],
                 box=self._review,
+                env=_STEP_ENV,
                 stdin=pack,
                 timeout=1800,
                 limit=_REVIEW_LIMIT,

@@ -5,7 +5,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -536,7 +535,9 @@ class KernelSandboxTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_a_kernel_that_reports_itself_older_is_refused(self):
-        uname26 = lambda: ctypes.CDLL(None).personality(0x0020000)
+        def uname26():
+            ctypes.CDLL(None).personality(0x0020000)
+
         self.refuse("kernel", preexec_fn=uname26)
 
     def test_missing_kernel_features_refuse_before_the_command_runs(self):

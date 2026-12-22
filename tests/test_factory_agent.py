@@ -294,6 +294,24 @@ class AgentLifecycleTests(AgentFixture):
         self.assertEqual(result.commits, 2)
         self.assertIn(("A", "leftover"), result.changes)
 
+    def test_an_agent_cannot_sabotage_or_impersonate_the_collection_steps(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        status, output = self.work_as(
+            agent,
+            "echo z > other && git add -A && git commit -qm work\n"
+            # A stand-in git on the agent's PATH and a redirected private /tmp.
+            "mkdir -p ../venv/bin && printf '#!/bin/sh\\necho 0\\n' > ../venv/bin/git\n"
+            "chmod +x ../venv/bin/git\n"
+            f"rmdir ../tmp && ln -s {self.project} ../tmp\n",
+        )
+        self.assertEqual(status, 0, output)
+        result = agent.collect()
+        self.assertEqual(result.commits, 1)
+        self.assertEqual(result.changes, (("A", "other"),))
+        self.assertFalse(Path(agent.box, "tmp").is_symlink())
+
     def test_no_commits_means_no_bundle(self):
         head = self.checkout()
         agent = self.agent()

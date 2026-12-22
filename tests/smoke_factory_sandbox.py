@@ -389,7 +389,15 @@ def lifecycle(args, agent, project, facts, tcp, canary):
         result,
     )
     quarantine = facts["work"] / "quarantine.git"
-    git(facts["work"], "clone", "-q", "--bare", "--no-hardlinks", str(project), str(quarantine))
+    git(
+        facts["work"],
+        "clone",
+        "-q",
+        "--bare",
+        "--no-hardlinks",
+        str(project),
+        str(quarantine),
+    )
     git(quarantine, "fetch", "-q", result.bundle, "HEAD:refs/agents/smoke")
     check(
         "bundle imports into a quarantine repository",
@@ -472,7 +480,9 @@ def main():
             for path in before.keys() | after.keys()
             if before.get(path) != after.get(path)
         )
-        check("the original checkout is unchanged, including .git", not changed, changed)
+        check(
+            "the original checkout is unchanged, including .git", not changed, changed
+        )
     finally:
         canary.kill()
         canary.wait()
