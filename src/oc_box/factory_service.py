@@ -1412,8 +1412,17 @@ def _owner_is_ready(address, stamp, peer_pid, workspace_id):
         return False
 
 
-def _listen(endpoint, book, native_review, native_error, owner_is_current):
-    stop = threading.Event()
+def _listen(
+    endpoint,
+    book,
+    native_review,
+    native_error,
+    owner_is_current,
+    *,
+    stop=None,
+    ready=None,
+):
+    stop = threading.Event() if stop is None else stop
     with socket.socket(socket.AF_UNIX) as server:
         if os.path.lexists(endpoint):
             if not _owned(endpoint.lstat(), stat.S_ISSOCK):
@@ -1436,6 +1445,8 @@ def _listen(endpoint, book, native_review, native_error, owner_is_current):
             server.listen(8)
             server.settimeout(0.5)
             worker.start()
+            if ready is not None:
+                ready.set()
             while not stop.is_set() and owner_is_current():
                 try:
                     stream, _ = server.accept()
@@ -1456,7 +1467,7 @@ def _listen(endpoint, book, native_review, native_error, owner_is_current):
         raise FactoryError("storage")
 
 
-def serve(box, path, data):
+def serve(box, path, data, *, stop=None, ready=None):
     """Explicit foreground launch. Idle observation does not hold a native lease."""
     if __package__:
         from . import native_preflight
@@ -1493,4 +1504,12 @@ def serve(box, path, data):
         )
         book = _RunBook(directory, workspace_id)
         with native_preflight._termination():
-            _listen(address, book, native_review, NativeError, owner_is_current)
+            _listen(
+                address,
+                book,
+                native_review,
+                NativeError,
+                owner_is_current,
+                stop=stop,
+                ready=ready,
+            )

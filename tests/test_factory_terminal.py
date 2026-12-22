@@ -1,0 +1,161 @@
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from oc_box import factory_terminal as menu
+
+
+WORKSPACE = "1" * 32
+GENERATION = "2" * 32
+BASE, HEAD = "3" * 40, "4" * 40
+RUN = "F-" + "5" * 16
+CALLER = "ses_native_root"
+CONNECTION = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+MODELS = {"coder": "synthetic/coder", "reviewer": "synthetic/reviewer"}
+
+
+class FactoryTerminalTests(unittest.TestCase):
+    def setUp(self):
+        self.box = SimpleNamespace(
+            BoxError=RuntimeError, state_root=lambda: "/synthetic/state"
+        )
+        self.path = Path("workspace.json")
+        self.data = {"id": WORKSPACE}
+        self.owner = SimpleNamespace(
+            ready=True, closing=False, connection=CONNECTION.copy()
+        )
+        self.snapshot = {
+            "generation": GENERATION,
+            "capabilities": ["start_workflow"],
+            "runs": [{"id": RUN, "state": "complete"}],
+            "workflows": [{"id": "diff-review", "models": MODELS}],
+        }
+
+    def test_owner_closes_only_the_coordinator_it_started(self):
+        stopped = Event()
+
+        def serve(box, path, data, *, stop, ready):
+            ready.set()
+            if stop.wait(3):
+                stopped.set()
+
+        for existing in (self.snapshot, None):
+            with (
+                self.subTest(existing=existing is not None),
+                patch.object(menu.factory_client, "snapshot", return_value=existing),
+                patch.object(
+                    menu.factory_service, "serve", side_effect=serve
+                ) as worker,
+            ):
+                owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
+                try:
+                    owner_menu.start()
+                finally:
+                    owner_menu.close()
+                self.assertEqual(worker.call_count, int(existing is None))
+                self.assertEqual(stopped.is_set(), existing is None)
+
+    def use_menu(self, replies, *, owner_pid=os.getpid(), before_admit=None):
+        terminal = Mock()
+        terminal.line.side_effect = replies
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=owner_pid, connection=CONNECTION.copy())
+
+        @contextmanager
+        def native(*args):
+            yield SimpleNamespace(
+                capture=lambda *_: (BASE, HEAD, "private synthetic diff")
+            )
+
+        with (
+            patch.object(menu.workspace_service, "_attach_control", attach),
+            patch.object(
+                menu.factory_mcp, "_native_source", return_value="fixed helper"
+            ),
+            patch.object(menu.factory_mcp, "_native_root", return_value=True),
+            patch.object(menu.factory_native, "NativeReview", native),
+            patch.object(
+                menu.factory_client,
+                "snapshot",
+                side_effect=[self.snapshot, before_admit or self.snapshot],
+            ),
+            patch.object(
+                menu.factory_client,
+                "start_review_workflow",
+                return_value={"run_id": RUN},
+            ) as start,
+            patch.object(
+                menu.factory_client,
+                "read_findings",
+                return_value={"text": "Synthetic finding.", "truncated": False},
+            ) as findings,
+            patch.object(menu.secrets, "token_hex", return_value="1b2c3d"),
+        ):
+            menu.open_menu(
+                self.box,
+                self.path,
+                self.data,
+                self.owner,
+                CALLER,
+                terminal,
+                deadline=monotonic() + 10,
+                cancelled=lambda: False,
+            )
+        written = "".join(call.args[0] for call in terminal.write.call_args_list)
+        self.assertNotIn(CONNECTION["password"], written)
+        self.assertNotIn("private synthetic diff", written)
+        return start, findings, written
+
+    def test_only_exact_host_confirmation_admits_a_workflow(self):
+        choices = [b"r\n", b"base\n", b"\n"]
+        denied = (
+            (b"\n", os.getpid(), None),
+            (b"START 1b2c3d\n", os.getpid() + 1, None),
+            (b"START 1b2c3d\n", os.getpid(), {**self.snapshot, "generation": "f" * 32}),
+        )
+        for answer, pid, latest in denied:
+            with self.subTest(answer=answer, owner_pid=pid, latest=latest):
+                start, _, _ = self.use_menu(
+                    [*choices, answer, b"\n"], owner_pid=pid, before_admit=latest
+                )
+                start.assert_not_called()
+        start, _, shown = self.use_menu([*choices, b"START 1b2c3d\n", b"\n"])
+        self.assertIn(f"Base: {BASE}\nHead: {HEAD}\n", shown)
+        self.assertIn(f"Factory review queued: {RUN}", shown)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args, (WORKSPACE,))
+        self.assertEqual(
+            {
+                key: value
+                for key, value in start.call_args.kwargs.items()
+                if key != "request_key"
+            },
+            {
+                "base": BASE,
+                "head": HEAD,
+                "source": "terminal",
+                **MODELS,
+                "state_root": "/synthetic/state",
+                "expected_generation": GENERATION,
+            },
+        )
+        self.assertTrue(
+            start.call_args.kwargs["request_key"].startswith(GENERATION + ".")
+        )
+
+    def test_reading_findings_cannot_admit_work(self):
+        start, findings, shown = self.use_menu(
+            [b"f\n", RUN.encode() + b"\n", b"coder\n", b"\n"]
+        )
+        start.assert_not_called()
+        findings.assert_called_once_with(
+            self.box, self.path, self.data, RUN, "coder", expected_generation=GENERATION
+        )
+        self.assertIn("Synthetic finding.", shown)

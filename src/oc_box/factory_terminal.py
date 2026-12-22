@@ -1,0 +1,277 @@
+"""Host-owned Factory menu for the private native terminal relay."""
+
+import hmac
+import os
+import secrets
+from threading import Event, Thread
+from time import monotonic
+
+if __package__:
+    from . import (
+        factory_client,
+        factory_mcp,
+        factory_native,
+        factory_service,
+        workspace_service,
+    )
+else:
+    import factory_client
+    import factory_mcp
+    import factory_native
+    import factory_service
+    import workspace_service
+
+
+class OwnerMenu:
+    """Keep the opted-in coordinator scoped to the foreground workspace owner."""
+
+    def __init__(self, box, path, data, owner):
+        self.box, self.path, self.data, self.owner = box, path, data, owner
+        self._stop = Event()
+        self._ready = Event()
+        self._exited = Event()
+        self._thread = None
+
+    def start(self):
+        if not self.owner.ready or self.owner.closing:
+            raise self.box.BoxError(
+                "Factory requires the ready private workspace owner."
+            )
+        if (
+            factory_client.snapshot(self.data["id"], state_root=self.box.state_root())
+            is not None
+        ):
+            # An explicitly started coordinator has its own lifecycle.
+            return
+        self._thread = Thread(target=self._serve, name="oc-box-factory-owner")
+        self._thread.start()
+        if not self._ready.wait(8) or self._exited.is_set():
+            self.close()
+            raise self.box.BoxError("Factory could not start for this workspace owner.")
+
+    def _serve(self):
+        try:
+            factory_service.serve(
+                self.box, self.path, self.data, stop=self._stop, ready=self._ready
+            )
+        except (self.box.BoxError, ValueError, OSError):
+            # A startup refusal produces a fixed foreground message.
+            pass
+        finally:
+            self._exited.set()
+            self._ready.set()
+
+    def open(self, session, terminal, *, deadline, cancelled):
+        open_menu(
+            self.box,
+            self.path,
+            self.data,
+            self.owner,
+            session,
+            terminal,
+            deadline=deadline,
+            cancelled=cancelled,
+        )
+
+    def close(self):
+        if self._thread is not None:
+            self._stop.set()
+            if self._thread.ident is not None:
+                self._thread.join()
+            self._thread = None
+
+
+def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled):
+    """Treat a native menu request as advisory; admit work only from host input."""
+    workspace_id = data["id"]
+    state_root = box.state_root()
+
+    def ended():
+        return cancelled() or owner.closing or monotonic() >= deadline
+
+    def show(text):
+        if ended():
+            return False
+        try:
+            terminal.write(text, deadline=deadline)
+        except OSError:
+            return False
+        return True
+
+    def ask(text):
+        if ended():
+            return None
+        try:
+            terminal.discard_typeahead()
+            if not show(text):
+                return None
+            reply = terminal.line(deadline=deadline, cancelled=ended)
+        except (OSError, EOFError):
+            return None
+        if reply is None or ended():
+            return None
+        return reply.decode("ascii").strip()
+
+    def verified(attached):
+        return (
+            not ended()
+            and attached.peer_pid == os.getpid()
+            and attached.connection.get("url") == owner.connection.get("url")
+            and hmac.compare_digest(
+                attached.connection["password"], owner.connection["password"]
+            )
+            and factory_mcp._native_root(
+                box, data, attached.connection, factory_mcp._native_source(box), session
+            )
+            and not ended()
+        )
+
+    if not factory_mcp._session_id(session) or factory_mcp.FACTORY_SESSION_ID.fullmatch(
+        session
+    ):
+        return
+    try:
+        with workspace_service._attach_control(
+            box, path, data, create_runtime=False
+        ) as attached:
+            if not verified(attached):
+                raise factory_client.FactoryError("unavailable")
+            view = factory_client.snapshot(workspace_id, state_root=state_root)
+            if view is None:
+                raise factory_client.FactoryError("unavailable")
+            generation = view["generation"]
+            show("\nFactory · live workspace\n")
+            for row in view["runs"][:8]:
+                if type(row) is not dict:
+                    continue
+                run_id, state = row.get("id"), row.get("state")
+                if (
+                    isinstance(run_id, str)
+                    and factory_client.RUN_ID.fullmatch(run_id)
+                    and isinstance(state, str)
+                    and state in factory_mcp.RUN_STATES
+                ):
+                    show(f"  {run_id}  {state}\n")
+            choice = ask(
+                "[r] Start review  [v] View run  [f] Read findings  [Enter] Back: "
+            )
+            if choice in ("v", "f"):
+                run_id = ask("Factory run ID: ")
+                if (
+                    not run_id
+                    or not factory_client.RUN_ID.fullmatch(run_id)
+                    or not verified(attached)
+                ):
+                    return
+                if choice == "v":
+                    latest = factory_client.snapshot(
+                        workspace_id, state_root=state_root
+                    )
+                    if latest is None or latest["generation"] != generation:
+                        raise factory_client.FactoryError("unavailable")
+                    _show_run(latest, run_id, show)
+                    ask("Press Enter to return to OpenCode. ")
+                    return
+                role = ask("Review role [coder/reviewer]: ")
+                if role not in ("coder", "reviewer") or not verified(attached):
+                    return
+                finding = factory_client.read_findings(
+                    box, path, data, run_id, role, expected_generation=generation
+                )
+                show("\n" + finding["text"] + "\n")
+                if finding["truncated"]:
+                    show(
+                        "Findings clipped. Open native session "
+                        + finding["session_id"]
+                        + " for the full review.\n"
+                    )
+                ask("Press Enter to return to OpenCode. ")
+            elif choice == "r":
+                models = factory_mcp._review_models(view)
+                if models is None:
+                    raise factory_client.FactoryError("models-required")
+                base_ref = ask("Base Git revision: ")
+                if not base_ref:
+                    return
+                head_ref = ask("Head Git revision [HEAD]: ")
+                if head_ref is None or not verified(attached):
+                    return
+                with factory_native.NativeReview(box, path, data) as native:
+                    base, head, _ = native.capture(base_ref, head_ref or "HEAD")
+                challenge = "START " + secrets.token_hex(3)
+                receipt = ask(
+                    f"\nCaller: {session}\nBase: {base}\nHead: {head}\n"
+                    f"Coder: {models['coder']}\nReviewer: {models['reviewer']}\n"
+                    "Factory will send this committed diff to the selected providers.\n"
+                    f"Type {challenge} to queue exactly one review: "
+                )
+                if receipt != challenge or not verified(attached):
+                    return
+                latest = factory_client.snapshot(workspace_id, state_root=state_root)
+                if latest is None or latest["generation"] != generation:
+                    raise factory_client.FactoryError("unavailable")
+                if factory_mcp._review_models(latest) != models:
+                    raise factory_client.FactoryError("models-changed")
+                if ended():
+                    return
+                started = factory_client.start_review_workflow(
+                    workspace_id,
+                    base=base,
+                    head=head,
+                    source="terminal",
+                    **models,
+                    request_key=factory_client.new_review_request_key(generation),
+                    state_root=state_root,
+                    expected_generation=generation,
+                )
+                run_id = started.get("run_id")
+                if not isinstance(run_id, str) or not factory_client.RUN_ID.fullmatch(
+                    run_id
+                ):
+                    raise factory_client.FactoryError("unverified")
+                show(f"\nFactory review queued: {run_id}\n")
+                ask("Press Enter to return to OpenCode. ")
+    except factory_client.FactoryError as error:
+        show(f"\n{error}\n")
+        ask("Press Enter to return to OpenCode. ")
+    except factory_native.NativeError:
+        show(
+            "\nFactory could not verify the selected native workspace or Git revisions.\n"
+        )
+        ask("Press Enter to return to OpenCode. ")
+    except (box.BoxError, OSError, EOFError, ValueError, TypeError, KeyError):
+        # A closed TTY or lease cannot authorize anything. Do not retry an
+        # unconfirmed start or surface raw terminal/native diagnostics.
+        return
+
+
+def _show_run(view, run_id, show):
+    for row in view["runs"]:
+        if type(row) is not dict or row.get("id") != run_id:
+            continue
+        state = row.get("state")
+        if type(state) is not str or state not in factory_mcp.RUN_STATES:
+            break
+        show(f"\n{run_id}  {state}\n")
+        stages = row.get("stages", row.get("steps"))
+        roles = {
+            "pin-diff": "Pin committed diff",
+            "coder": "Implementation reviewer",
+            "reviewer": "Independent reviewer",
+            "collect-findings": "Collect findings",
+        }
+        if isinstance(stages, list):
+            for stage in stages[: len(roles)]:
+                if not isinstance(stage, dict):
+                    continue
+                stage_id, state = stage.get("id"), stage.get("state")
+                if (
+                    isinstance(stage_id, str)
+                    and stage_id in roles
+                    and isinstance(state, str)
+                    and state
+                    in (*factory_mcp.RUN_STATES, "creating", "submitting", "blocked")
+                ):
+                    show(f"  {roles[stage_id]}: {state}\n")
+        return
+    raise factory_client.FactoryError("not-found")
