@@ -1052,15 +1052,28 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
         workflow = (APP / ".github/workflows/linkedin.yml").read_text()
         for name, consumer in (
             ("inspect", "Generate preview without posting"),
-            ("announcement", "Announce or reconcile the existing post"),
+            ("artwork", None),
         ):
             with self.subTest(job=name):
                 job = _job_block(workflow, name)
                 self.assertIn('git archive "$GITHUB_WORKFLOW_SHA"', job)
-                self.assertLess(
-                    job.index('bash "$policy/tools/check_release_artwork.sh"'),
-                    job.index(consumer),
-                )
+                audit = job.index('bash "$policy/tools/check_release_artwork.sh"')
+                if consumer:
+                    self.assertLess(audit, job.index(consumer))
+        artwork = _job_block(workflow, "artwork")
+        self.assertIn("contents: read", artwork)
+        self.assertNotIn("contents: write", artwork)
+        self.assertNotIn("secrets.", artwork)
+        announcement = _job_block(workflow, "announcement")
+        self.assertIn("needs: artwork\n", announcement)
+        self.assertNotIn("check_release_artwork", announcement)
+        self.assertNotIn("audit_release_python", announcement)
+        self.assertIn(
+            '"$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock"',
+            announcement,
+        )
+        self.assertEqual(announcement.count("pip --isolated install"), 1)
+        self.assertIn("--require-hashes --only-binary=:all: --no-deps", announcement)
         helper = (APP / "tools/check_release_artwork.sh").read_text()
         self.assertIn("--require-hashes --only-binary=:all: --no-deps", helper)
         callers = [
