@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,8 +41,8 @@ def snapshot(root):
     """The working tree as a user sees it, including file identity and times."""
     found = {}
     for directory, names, files in os.walk(root):
-        if directory == str(root):
-            names.remove(".git")
+        if directory == str(root):  # Git's own folder, wherever it is
+            names[:] = [name for name in names if name not in (".git", ".repo")]
         for name in [*names, *files]:
             path = os.path.join(directory, name)
             info = os.lstat(path)
@@ -514,13 +515,13 @@ class InterruptionTests(CheckoutFixture):
                         self.apply(payload)
                     self.assertEqual(raised.exception.code, "interrupted")
                     self.assertEqual(
-                        stages.recover(str(self.project)), {"state": "restored"}
+                        stages.recover(str(self.project))["state"], "restored"
                     )
                 else:
                     stages.recover(str(self.project))
                 self.assertEqual(snapshot(self.project), before)
                 self.assert_no_leftovers()
-        self.assertEqual(stages.recover(str(self.project)), {"state": "clean"})
+        self.assertEqual(stages.recover(str(self.project))["state"], "clean")
         self.assertEqual(self.apply(payload)["state"], "applied")
 
     def test_recovery_keeps_what_the_user_changed_since(self):
@@ -528,19 +529,187 @@ class InterruptionTests(CheckoutFixture):
         done = self.process(payload, "SIGKILL", 3)
         self.assertEqual(done.returncode, -signal.SIGKILL)
         self.write("app.py", b"edited after the crash\n")
-        with self.assertRaises(stages.ApplyError) as raised:
-            stages.recover(str(self.project))
-        self.assertEqual(raised.exception.code, "incomplete")
-        self.assertEqual(raised.exception.paths, ["app.py"])
+        reply = stages.recover(str(self.project))
+        self.assertEqual(reply, {"state": "restored", "kept": ["app.py"], "saved": []})
         self.assertEqual(
             (self.project / "app.py").read_bytes(), b"edited after the crash\n"
         )
         self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
-        self.assertTrue((self.project / ".git/oc-box-apply/old/0").is_file())
-        # Once the user moves the edit away, recovery can finish.
-        os.rename(self.project / "app.py", self.root / "saved")
-        self.assertEqual(stages.recover(str(self.project)), {"state": "restored"})
-        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+        self.assert_no_leftovers()
+
+    def test_two_versions_of_the_users_content_are_both_kept(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        # A late write through an open handle, then a new file in its place.
+        (self.project / ".git/oc-box-apply/old/0").write_bytes(b"late write\n")
+        self.write("app.py", b"newer\n")
+        reply = stages.recover(str(self.project))
+        ((path, place),) = reply["saved"]
+        self.assertEqual((reply["state"], path), ("restored", "app.py"))
+        self.assertEqual((self.project / ".git" / place).read_bytes(), b"late write\n")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"newer\n")
+        self.assert_no_leftovers()
+
+    def test_a_save_during_apply_never_blocks_later_ones(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        real = os.link
+
+        def edit_in_place(source, target, **kwargs):
+            if target == "keep.txt" and source.isdigit():
+                self.write("app.py", b"value = 2\nmine\n")  # our new file
+                self.write("keep.txt", b"also mine\n")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", edit_in_place):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "kept")
+        self.assertEqual(raised.exception.paths, ["app.py"])
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\nmine\n")
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"also mine\n")
+        self.assert_no_leftovers()
+        self.assert_refused("dirty", payload)
+        git(self.project, "reset", "-q", "--hard")
+        self.assertEqual(self.apply(payload)["state"], "applied")
+
+
+class HardeningTests(CheckoutFixture):
+    def test_a_journal_too_large_to_read_back_is_refused_before_moving(self):
+        with unittest.mock.patch.object(stages, "_JOURNAL_LIMIT", 200):
+            self.assert_refused("limit", self.everything())
+        self.assert_no_leftovers()
+
+    def test_rollback_does_not_depend_on_the_journal_file(self):
+        before = snapshot(self.project)
+        real = os.link
+
+        def damage(source, target, **kwargs):
+            if target == "file.py":
+                (self.project / ".git/oc-box-apply/journal").write_text("{")
+                raise OSError(28, "full")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", damage):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(self.everything())
+        self.assertEqual(raised.exception.code, "failed")
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_a_damaged_journal_is_reported_and_never_guessed_at(self):
+        stage = self.project / ".git/oc-box-apply"
+        stage.mkdir()
+        for text in ("{", "[]", '{"state": "applying", "ops": [{}]}'):
+            with self.subTest(text=text):
+                (stage / "journal").write_text(text)
+                with self.assertRaises(stages.ApplyError) as raised:
+                    stages.recover(str(self.project))
+                self.assertEqual(raised.exception.code, "incomplete")
+                self.assertTrue((stage / "journal").exists())
+
+    def test_paths_too_deep_or_long_to_write_are_refused(self):
+        for path in ("d/" * 70 + "f", "zz/" + "n" * 300, "/".join(["n" * 200] * 11)):
+            with self.subTest(path=path[:20]):
+                payload = {
+                    "version": 1,
+                    "base": self.base,
+                    "entries": [
+                        {
+                            "path": "app.py",
+                            "old": self.committed("app.py"),
+                            "new": None,
+                        },
+                        {"path": path, "old": None, "new": ["100644", encode(b"x")]},
+                    ],
+                }
+                self.assert_refused("unsafe", payload)
+        self.assert_no_leftovers()
+
+    def test_a_folder_git_would_read_as_a_repository_is_refused(self):
+        config = b'[core]\n\tpager = "touch ran; cat"\n'
+        head = ("vendor/HEAD", b"ref: refs/heads/main\n")
+        for extra in (
+            (("vendor/objects/keep", b""), ("vendor/refs/keep", b"")),
+            (("vendor/commondir", b"../elsewhere\n"),),
+        ):
+            with self.subTest(extra=extra):
+                payload = self.payload(head, ("vendor/config", config), *extra)
+                self.assert_refused("bare", payload)
+        # One that is already committed may not be reconfigured either.
+        for name, data in (head, ("fixture/objects/k", b""), ("fixture/refs/k", b"")):
+            self.write(name.replace("vendor", "fixture"), data)
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "fixture")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        self.assert_refused("bare", self.payload(("fixture/config", config)))
+        self.assert_refused("bare", self.payload(("fixture/hooks/x", b"x\n")))
+
+    def test_the_git_folder_is_protected_under_any_name(self):
+        git(
+            self.project,
+            "init",
+            "-q",
+            "--separate-git-dir",
+            str(self.project / ".repo"),
+        )
+        hook = (".repo/hooks/pre-commit", b"#!/bin/sh\n", "100755")
+        self.assert_refused("unsafe", self.payload(hook))
+        for target in (b".repo/config", b".repo"):  # nor a link leading there
+            self.assert_refused("symlink", self.payload(("way", target, "120000")))
+        self.assertFalse((self.project / ".repo/hooks/pre-commit").exists())
+
+    def acl(self, *entries):
+        return struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perm, who) for tag, perm, who in entries
+        )
+
+    def test_access_rules_and_attributes_survive_or_apply_refuses(self):
+        anyone = 0xFFFFFFFF
+        rules = self.acl(
+            (1, 6, anyone), (2, 6, 65534), (4, 0, anyone), (16, 6, anyone), (32, 0, 0)
+        )
+        rules = rules[:-4] + struct.pack("<I", anyone)
+        target = self.project / "app.py"
+        try:
+            os.setxattr(target, "system.posix_acl_access", rules)
+            os.setxattr(target, "user.note", b"keep")
+        except OSError:
+            self.skipTest("this filesystem has no access rules")
+        before = (target.stat().st_mode, os.getxattr(target, "system.posix_acl_access"))
+        self.apply(self.payload(("app.py", b"value = 2\n")))
+        self.assertEqual(
+            (target.stat().st_mode, os.getxattr(target, "system.posix_acl_access")),
+            before,
+        )
+        self.assertEqual(os.getxattr(target, "user.note"), b"keep")
+        # A new file would not inherit a folder's default rules: refuse.
+        (self.project / "private").mkdir()
+        os.setxattr(self.project / "private", "system.posix_acl_default", rules)
+        self.assert_refused("attributes", self.payload(("private/new", b"x\n")))
+
+    def test_a_clean_crlf_checkout_is_applied_with_its_line_endings(self):
+        self.write("app.py", b"one\ntwo\n")
+        git(self.project, "commit", "-qam", "lines")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "config", "core.autocrlf", "true")
+        (self.project / "app.py").unlink()
+        git(self.project, "checkout", "-q", "app.py")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"one\r\ntwo\r\n")
+        payload = self.payload(("app.py", b"one\n2\n"), ("keep.txt", None))
+        before = snapshot(self.project)
+        with unittest.mock.patch.object(stages, "_head", side_effect=[self.base, ""]):
+            with self.assertRaises(stages.ApplyError):
+                self.apply(payload)
+        self.assertEqual(snapshot(self.project), before)
+        self.apply(payload)
+        self.assertEqual((self.project / "app.py").read_bytes(), b"one\r\n2\r\n")
+        self.assertEqual(git(self.project, "diff", "--numstat", "app.py")[:3], "1\t1")
+        # Endings Git did not convert are still the user's change.
+        git(self.project, "config", "--unset", "core.autocrlf")
+        git(self.project, "reset", "-q", "--hard")
+        self.write("app.py", b"one\r\ntwo\r\n")
+        self.assert_refused("dirty", payload, ["app.py"])
 
 
 if __name__ == "__main__":
