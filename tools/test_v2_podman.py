@@ -34,6 +34,7 @@ from oc_box import (
     backup_crypto as crypto,
     backups,
     credentials,
+    history_reader,
     oc_box as box,
     opencode_compat as compat,
     opencode_v2_io as history_io,
@@ -235,7 +236,12 @@ def write_wrapper(root, v1, v2, *, refresh=False):
             raise ValueError(
                 "Refusing to replace an unfamiliar retained fixture selector"
             )
-    code = """import json,os,pathlib,sys
+    fence = history_reader.fence_environment({}, version=NATIVE_VERSIONS["2"])
+    code = (
+        "fence="
+        + repr(fence)
+        + "\n"
+        + """import json,os,pathlib,sys
 root=pathlib.Path(__file__).resolve().parents[1]
 major=(root/'host-major').read_text().strip()
 paths=json.loads((root/'executables.json').read_text())
@@ -251,8 +257,15 @@ env['OPENCODE_DISABLE_PROJECT_CONFIG']='1'
 env['OPENCODE_PURE']='1'
 env['OPENCODE_DISABLE_AUTOUPDATE']='1'
 env['OPENCODE_CONFIG_CONTENT']=json.dumps({'snapshot':False,'formatter':False,'lsp':False,'autoupdate':False} if major=='1' else {'snapshots':False,'formatter':False,'update':'disable','policies':[{'action':'plugin.use','resource':'*','effect':'deny'}]})
+# The launcher's history archive runs a private, fenced stdio server and
+# authenticates it with a per-process password. No other call receives one.
+if sys.argv[1:3]==['serve','--stdio']:
+    assert all(os.environ.get(name)==value for name,value in fence.items())
+    env.update(fence)
+    env['OPENCODE_PASSWORD']=os.environ['OPENCODE_PASSWORD']
 os.execve(paths[major],[paths[major],*sys.argv[1:]],env)
 """
+    )
     binary.write_text("#!" + sys.executable + "\n" + code)
     binary.chmod(0o700)
     (root / "executables.json").write_text(json.dumps({"1": str(v1), "2": str(v2)}))
