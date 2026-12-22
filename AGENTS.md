@@ -71,6 +71,14 @@ Every agent working in this repository must always follow these rules:
   without pausing to ask again—while still reporting verbosely after each
   phase, passing every verification/safety/credential check, and stopping to
   ask if a concrete blocker, failure, or unrequested gated action arises.
+- **Social media is off by default:** Never post, schedule, preview or generate
+  social media content (LinkedIn, Buffer or any other network), including through
+  release automation or WordPress auto-sharing, unless the user explicitly asks
+  for it. Authorization to publish a release does not cover social media. No
+  release pipeline may run a social step without an explicit per-publication
+  request. Keep the repository switches `LINKEDIN_ANNOUNCEMENTS` and
+  `LINKEDIN_EDITORIAL_ENABLED` set to `false`; turn one on only for a requested
+  post and turn it off again afterwards.
 
 ### Coordination and delegation hygiene
 

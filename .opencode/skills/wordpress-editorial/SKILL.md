@@ -48,10 +48,13 @@ Every WordPress release or editorial article must follow these layout defaults:
 
 ## Companion LinkedIn and public-copy rules
 
+- **Social media is off by default:** Do not post, preview or generate social
+  content unless the user explicitly asks. Before publishing a WordPress post,
+  make sure it will not be auto-shared to social networks.
 - **Release announcements via Buffer:** Follow `docs/release-announcements.md`.
-  Devel publication only previews and never auto-posts; show the full preview
-  copy and rendered card and obtain explicit approval before dispatching (unless
-  explicitly pre-authorized by the user).
+  Publication runs a LinkedIn step only when `run_linkedin` is selected, and
+  devel only previews. Show the full preview copy and rendered card and obtain
+  explicit approval before posting (unless explicitly pre-authorized by the user).
 - **Standalone LinkedIn articles / PDF carousels:** Follow
   `docs/linkedin-editorial.md`. Keep editorial workflows separate from release
   tags and Studio publication runs.
