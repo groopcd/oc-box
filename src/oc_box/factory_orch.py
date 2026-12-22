@@ -769,6 +769,8 @@ class Orchestrator:
         return finished
 
     def _set_changes(self, agent, changes, total):
+        if agent.id not in protocol.TASK_IDS:
+            return  # a resolver's or reviewer's copy holds everyone's work
         found = []
         for item in changes if isinstance(changes, list) else ():
             if not isinstance(item, dict):
@@ -2062,7 +2064,7 @@ class Orchestrator:
                             self.changed.notify_all()
                     if (
                         count % _CHANGE_TICKS == 0
-                        and agent.role == "builder"
+                        and agent.id in protocol.TASK_IDS
                         and agent.state in ("working", "asking")
                     ):
                         self._ask_changes(run, agent)

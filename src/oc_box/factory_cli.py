@@ -406,7 +406,8 @@ def _print_run(protocol, run):
     if run["agents"]:
         print("Agents:")
     for agent in run["agents"]:
-        files = f" ({agent['changes_total']} files)" if agent["changes_total"] else ""
+        total = agent["changes_total"]
+        files = f" ({total} file{'s' * (total != 1)})" if total else ""
         print(
             f"  {agent['id']}  {agent['name']}  {agent['state']}{files}"
             f"  {agent['latest']}"
