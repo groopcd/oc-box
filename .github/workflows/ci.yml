@@ -46,7 +46,7 @@ jobs:
           shellcheck --shell=bash completions/oc-box
           python -m venv "$RUNNER_TEMP/tests"
           if [[ "$PYTHON_VERSION" == '3.13' ]]; then
-            # Matches publish.yml:build 1:1 (includes hash-pinned Pillow 13).
+            # Use the same hash-pinned package environment as publish.yml:build.
             python tools/release_python_deps.py --verify-lock tools/release-build-requirements.lock
             "$RUNNER_TEMP/tests/bin/python" -m pip install \
               --require-hashes --only-binary=:all: --no-deps \

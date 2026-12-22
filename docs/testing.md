@@ -1593,10 +1593,10 @@ behavior, credential-safe requests, durable pre-mutation claims, rerun receipts
 and read-only reconciliation after uncertain outcomes. Existing release-channel
 and artifact-validator regressions remain independent and unchanged.
 `tests/test_release_card.py` checks deterministic bounded 1200×630 PNG rendering
-with optional Pillow; source/publication CI installs it only in isolated test
-tools, never as an ordinary oc-box dependency. These offline checks neither
-connect a real profile nor certify LinkedIn delivery. See
-[setup and limits](release-announcements.md); no live posting test is implied.
+with optional Pillow. The isolated LinkedIn workflow runs rendering tests after
+its own dependency gate; package CI runs the dependency-free input and refusal
+checks. These checks neither connect a real profile nor certify LinkedIn
+delivery. See [setup and limits](release-announcements.md).
 
 ### Ubuntu CI package bootstrap
 

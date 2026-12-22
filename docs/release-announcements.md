@@ -128,8 +128,11 @@ template must also fit that UTF-16 bound.
 The branded card contains the release version, selected channel, key features
 and drawn workspace/pipeline artwork. Devel text and cards explicitly say
 experimental; they do not present incomplete acceptance as a stable recommendation.
-No generative AI service is involved. Rendering uses Pillow in a throwaway
-Actions virtual environment, not in the ordinary oc-box installation.
+No generative AI service is involved. Rendering uses the separate
+`tools/release-artwork-requirements.lock` in a throwaway Actions virtual
+environment. Both preview and announcement require the artwork dependency audit
+and rendering tests to pass. Package publication has its own independent build
+environment and audit.
 
 To use the existing README TUI screenshot **unchanged** instead of the generic
 card, add this exact standalone line to the release body:
@@ -335,11 +338,19 @@ are never logged. Mutations are not retried.
 Offline checks:
 
 ```sh
-uv run --no-project --with 'Pillow>=11,<13' python -B -m unittest discover -s tests -p 'test_release_*.py' -v
+python3 -B -m unittest discover -s tests -p 'test_release_*.py' -v
 ```
 
-These cover rendering, both channel summaries, full-copy/UTF-16 bounds, exact
-review hashes, workflow routing and pre-checkout approval, historical-tool
+Run the rendering tests in the audited artwork environment with Python 3.13 on
+Linux:
+
+```sh
+work=$(mktemp -d)
+bash tools/check_release_artwork.sh "$work/renderer"
+```
+
+These checks cover rendering, both channel summaries, full-copy/UTF-16 bounds,
+exact review hashes, workflow routing and pre-checkout approval, historical-tool
 refusals and canonical selected-source verification, public package verification,
 fixed-origin requests, disabled posting, expected refusals, durable claims,
 reruns and uncertain-outcome reconciliation using synthetic mocked services.
