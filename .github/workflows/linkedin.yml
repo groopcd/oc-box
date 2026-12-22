@@ -4,9 +4,9 @@ on:
   workflow_call:
     inputs:
       action:
-        description: Preview never posts; stable callers default to announce
+        description: Preview never posts; callers must request announce explicitly
         type: string
-        default: announce
+        default: preview
       release_tag:
         required: true
         type: string
