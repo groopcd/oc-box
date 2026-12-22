@@ -28,6 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from oc_box import (  # noqa: E402
     factory_cli,
     factory_client,
+    factory_engine_stages,
     factory_native,
     factory_orch,
     factory_orch_daemon,
@@ -507,6 +509,32 @@ def kill_coordinator(config):
     until(dead, 10)
 
 
+def interrupt_an_apply(project):
+    """Leave a real apply unfinished: it wrote, then died before committing."""
+    base = git(project, "rev-parse", "HEAD").strip()
+    old = git(project, "rev-parse", "HEAD:README.md").strip()
+    content = base64.b64encode(b"half written\n").decode()
+    entry = {"path": "README.md", "old": ["100644", old], "new": ["100644", content]}
+    payload = {"version": 1, "base": base, "entries": [entry]}
+    write = factory_engine_stages._write
+
+    def die(*args):
+        write(*args)
+        raise KeyboardInterrupt
+
+    def no_rollback(*args):
+        raise KeyboardInterrupt
+
+    with (
+        patch.object(factory_engine_stages, "_write", die),
+        patch.object(factory_engine_stages, "_undo", no_rollback),
+        contextlib.suppress(KeyboardInterrupt),
+    ):
+        factory_engine_stages.apply(
+            str(project), payload, factory_engine_stages.digest(payload)
+        )
+
+
 def run_folder(config, run_id):
     return Path(config["engine_home"], ".local/state/oc-box-factory/runs", run_id)
 
@@ -784,6 +812,29 @@ def drive_conflict(box, config, project, reviewer):
         run,
     )
     check("titles are not saved", run["title"] == run_id, run["title"])
+
+    original = (project / "README.md").read_text()
+    interrupt_an_apply(project)
+    check(
+        "an apply was left unfinished",
+        (project / "README.md").read_text() == "half written\n",
+    )
+    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    check(
+        "apply asks for recovery first",
+        status != 0 and "recover" in str(status),
+        (status, output),
+    )
+    check("the run offers recovery", show(box, run_id)["recoverable"])
+    _, listing = cli(box, "runs")
+    check("the run list shows it", "[recover available]" in listing, listing)
+    status, output = cli(box, "recover", run_id)
+    check(
+        "recover puts the original back",
+        status == 0 and (project / "README.md").read_text() == original,
+        (status, output),
+    )
+    check("nothing is left to recover", not show(box, run_id)["recoverable"])
     status, output = cli(box, "apply", run_id, "--head", result["head"])
     check("apply after a restart", status == 0, (status, output))
     check(

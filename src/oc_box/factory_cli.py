@@ -439,8 +439,8 @@ def _print_run(protocol, run):
         _print_result(protocol, run, result)
     if run["state"] == "awaiting_plan":
         print(f"Start the agents: oc-box factory approve-plan {run['id']}")
-    if run["state"] == "uncertain":
-        print(f"Recover an interrupted apply: oc-box factory recover {run['id']}")
+    if run["recoverable"]:
+        print(f"Recover the unfinished apply: oc-box factory recover {run['id']}")
 
 
 def _print_result(protocol, run, result):
@@ -548,7 +548,11 @@ def _orchestrate(box, client, path, data, args):
             print(json.dumps(view, ensure_ascii=True, separators=(",", ":")))
             return
         for row in view["runs"]:
-            print(f"{row['id']}  {row['state']}  {row['title']}  ({row['summary']})")
+            recover = "  [recover available]" if row["recoverable"] else ""
+            print(
+                f"{row['id']}  {row['state']}  {row['title']}  "
+                f"({row['summary']}){recover}"
+            )
         if not view["runs"]:
             print("No orchestrator runs.")
     elif action == "goal":
@@ -657,9 +661,17 @@ def _orchestrate(box, client, path, data, args):
             if detail:
                 print(detail)
             result = shown["result"]
-            if result and "checkout" in result["apply"]["blockers"]:
+            if action == "recover":
+                if shown["recoverable"]:
+                    raise box.BoxError("Recovery did not finish; try it again.")
+            elif shown["recoverable"]:
+                raise box.BoxError(
+                    "Recover the unfinished apply first: oc-box factory recover "
+                    + shown["id"]
+                )
+            elif result and "checkout" in result["apply"]["blockers"]:
                 raise box.BoxError(protocol.BLOCKER_TEXT["checkout"])
-            if action == "apply":
+            else:
                 raise box.BoxError("The changes were not applied.")
     elif action == "shutdown":
         write("orch_shutdown", {}, view)

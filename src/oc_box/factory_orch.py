@@ -279,6 +279,7 @@ class Run:
         self.result, self.diff, self.outputs = None, "", {}
         self.checks_passed, self.reviews = None, []
         self.checkout_blocked = False
+        self.interrupted = False  # an unfinished apply blocked this one
         self.grants, self.hosts = set(), set()
         self.details = {}
         self.revision = 0
@@ -1425,6 +1426,10 @@ class Orchestrator:
             "stopped": "Stopped",
         }[state]
 
+    def _recoverable(self, run):
+        """Whether to offer recovery: a doubtful or blocked apply in the checkout."""
+        return run.state == "uncertain" or (run.state == "ready" and run.interrupted)
+
     def _row(self, run):
         waiting = bool(run.requests)
         return {
@@ -1439,6 +1444,7 @@ class Orchestrator:
             or int(run.state in ("awaiting_plan", "ready")),
             "revision": run.revision,
             "created_at": run.created_at,
+            "recoverable": self._recoverable(run),
         }
 
     def _stages(self, run):
@@ -1463,7 +1469,7 @@ class Orchestrator:
         }
         stages = []
         for index, stage in enumerate(protocol.STAGES):
-            detail = defaults.get(stage) or run.details.get(stage, "")
+            detail = run.details.get(stage) or defaults.get(stage, "")
             stages.append(
                 {
                     "id": stage,
@@ -1883,6 +1889,7 @@ class Orchestrator:
             if run.state != "ready":
                 raise FactoryError("not-appliable")
             run.state, run.checkout_blocked = "applying", False
+            run.interrupted = False
             run.details.pop("apply", None)
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written
@@ -1921,9 +1928,11 @@ class Orchestrator:
                 run.state, run.reason = "applied", None
                 run.diff, run.outputs = "", {}
                 run.result = None
+                run.details.pop("apply", None)
             elif outcome.state == "ready":
                 run.state, run.reason = "ready", None
                 run.checkout_blocked = outcome.reason == "checkout"
+                run.interrupted = bool(context) and context.refusal == "interrupted"
             elif outcome.state == "failed":
                 run.state, run.reason, run.failed_stage = "failed", "artifact", 4
             else:
@@ -1932,49 +1941,50 @@ class Orchestrator:
 
     def _orch_recover(self, run_id):
         with self.lock:
-            run = self._find(run_id)
-            if run.state != "uncertain" or not run.head or run.base == "HEAD":
+            if not self._recoverable(self._find(run_id)):
                 raise FactoryError("not-appliable")
         if not self._host.owner_ready():
             raise FactoryError("owner-required")
         with self.lock:
-            if run.state != "uncertain":
+            run = self._find(run_id)
+            if not self._recoverable(run):
                 raise FactoryError("not-appliable")
+            before = run.state
             run.state, run.reason = "applying", None
-            run.details["apply"] = "Recovering an unfinished apply"
+            run.details.pop("apply", None)
             self._touch(run)
-        self._writer(self._recover, run)
+        self._writer(self._recover, run, before)
         return {"ok": True}
 
-    def _recover(self, run):
-        reply, link = {}, None
+    def _recover(self, run, before):
+        """``before`` is "uncertain" (this run's apply) or "ready" (blocked)."""
+        outcome, link = None, None
         try:
             with self._host.admission(30):
                 link, _ = self._engine(run.id, "tool")
-                reply = link.call("stage-recover", {}, 600)
+                outcome = factory_orch_stages.run_recover(_Stages(self, run, link))
+                if outcome.state == "applied" and before == "uncertain":
+                    with contextlib.suppress(protocol.EngineError):
+                        link.call("remove", {}, 300)
         except Exception:
             pass
         finally:
             if link is not None:
                 self._discard_link(link)
-        state = reply.get("state")
         with self.lock:
-            if state == "applied":
+            if outcome is None:
+                outcome = protocol.Outcome("ready", "checkout")
+                run.details["apply"] = "The workspace was not ready; try again"
+            unfinished = outcome.reason == "checkout"
+            if before == "uncertain" and unfinished:
+                run.state, run.reason, run.failed_stage = "uncertain", "uncertain", 4
+            elif before == "uncertain" and outcome.state == "applied":
                 run.state, run.reason = "applied", None
                 run.result, run.diff, run.outputs = None, "", {}
-                run.details["apply"] = "The changes were applied"
-            elif state in ("restored", "clean"):
-                # Applying again checks the files first, so nothing runs twice.
+            else:  # originals are back; applying again checks the files first
                 run.state, run.reason = "ready", None
+                run.interrupted, run.checkout_blocked = unfinished, False
                 run.verify = run.result is None
-                run.details["apply"] = (
-                    "Your files were put back"
-                    if state == "restored"
-                    else "No unfinished apply was found"
-                )
-            else:
-                run.state, run.reason, run.failed_stage = "uncertain", "uncertain", 4
-                run.details["apply"] = "Recovery did not finish; check your checkout"
             self._touch(run)
 
     def _orch_shutdown(self):
@@ -2154,10 +2164,14 @@ class _Stages:
         self.prepare = plan["prepare"]
         self.results = list(results)
         self.sent = set()
+        self.refusal = None  # why the engine refused the apply
 
     def engine(self, operation, args, timeout):
         self.sent.add(operation)
-        return self._link.call(operation, args, timeout)
+        reply = self._link.call(operation, args, timeout)
+        if operation == "stage-apply" and reply.get("state") == "refused":
+            self.refusal = reply.get("code")
+        return reply
 
     def run_agent(self, agent_id, role, prompt, *, source, access):
         return self._orchestrator._stage_agent(

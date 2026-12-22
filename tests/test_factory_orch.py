@@ -669,8 +669,10 @@ class RunTests(OrchestratorCase):
     def test_a_changed_container_or_stop_request_fails_runs(self):
         run_id = self.building()
         self.host.container = ("d" * 64, "again", 2)
-        run = self.in_state(run_id, "failed")
-        self.assertEqual(run["reason"], "container")
+        # The coordinator exits after failing its runs, so read them directly.
+        run = self.orchestrator.runs[run_id]
+        self.until(lambda: run.state == "failed")
+        self.assertEqual(run.reason, "container")
         self.assertTrue(self.orchestrator.lost)
 
     def test_start_is_idempotent_limited_and_checked(self):
@@ -763,18 +765,62 @@ class ApplyTests(OrchestratorCase):
             self.apply_run(run_id)
         self.assertEqual(raised.exception.code, "not-appliable")
 
+    def test_an_earlier_unfinished_apply_is_offered_for_recovery(self):
+        run_id = self.ready()
+        self.assertFalse(self.view(run_id)["recoverable"])
+        self.refused("not-appliable", "orch_recover", run_id=run_id)
+
+        def refused(ctx):
+            ctx.engine("stage-apply", {}, timeout=1)
+            ctx.progress("apply", "Recover the unfinished apply first")
+            return protocol.Outcome("ready", "checkout")
+
+        self.engines.override["stage-apply"] = lambda link, args: {
+            "state": "refused",
+            "code": "interrupted",
+            "paths": [],
+        }
+        with patch.object(factory_orch.factory_orch_stages, "run_apply", refused):
+            self.apply_run(run_id)
+            run = self.until(
+                lambda: (r := self.view(run_id))["recoverable"] and r
+            )
+        self.assertEqual(run["state"], "ready")
+        self.assertEqual(
+            run["stages"][4]["detail"], "Recover the unfinished apply first"
+        )
+        self.assertTrue(self.call("orch_snapshot")["runs"][0]["recoverable"])
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "applied",
+            "kept": [],
+            "saved": [],
+        }
+        self.call("orch_recover", run_id=run_id)
+        run = self.until(
+            lambda: not (r := self.view(run_id))["recoverable"]
+            and r["state"] == "ready"
+            and r
+        )
+        # Another run's apply was finished; this one is still to be applied.
+        self.assertEqual(run["result"]["apply"]["blockers"], [])
+
     def test_an_unclear_apply_is_recovered_on_request(self):
         run_id = self.ready()
         self.outcomes = [("uncertain", "uncertain")]
         self.apply_run(run_id)
         run = self.in_state(run_id, "uncertain")
         self.assertEqual(run["result"]["apply"]["blockers"], ["state"])
-        self.engines.override["stage-recover"] = lambda link, args: {
-            "state": "restored"
-        }
+        self.assertTrue(run["recoverable"])
+        replies = [{"state": "incomplete", "code": "busy", "paths": []}]
+        replies.append({"state": "restored", "kept": [], "saved": []})
+        self.engines.override["stage-recover"] = lambda link, args: replies.pop(0)
+        self.call("orch_recover", run_id=run_id)
+        run = self.in_state(run_id, "uncertain")
+        self.assertTrue(run["recoverable"])  # it can be tried again
         self.call("orch_recover", run_id=run_id)
         run = self.in_state(run_id, "ready")
-        self.assertEqual(run["stages"][4]["detail"], "Your decision")
+        self.assertEqual(run["stages"][4]["detail"], "Recovered")
+        self.assertFalse(run["recoverable"])
         self.refused("not-appliable", "orch_recover", run_id=run_id)
         self.call("orch_discard", run_id=run_id)
         self.assertEqual(self.view(run_id)["state"], "discarded")
