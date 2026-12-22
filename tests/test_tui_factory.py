@@ -1720,8 +1720,17 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             self.assertEqual(api.calls, [])
 
     async def test_every_action_and_findings_button_fits_inside_the_pane(self):
-        for size in ((120, 40), (80, 24), (60, 20)):
-            with self.subTest(size=size):
+        # The stacked fallback applies when Textual changes what wrapping uses.
+        self.assertTrue(tui_factory._CAN_WRAP)
+        for size, wrap in (
+            ((120, 40), True),
+            ((80, 24), True),
+            ((60, 20), True),
+            ((80, 24), False),
+        ):
+            with self.subTest(size=size, wrap=wrap), patch.object(
+                tui_factory, "_CAN_WRAP", wrap
+            ):
                 api = _implementation_coordinator()
                 api.view["capabilities"].extend(
                     ("configure_review", "pause_queue", "cancel_run")
@@ -1744,6 +1753,9 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                         container = panel.query_one(row)
                         buttons = [b for b in container.query(Button) if b.display]
                         self.assertEqual(len(buttons), count)
+                        rows = {button.region.y for button in buttons}
+                        if not wrap:
+                            self.assertEqual(len(rows), count)
                         for index, button in enumerate(buttons):
                             label = str(button.label)
                             self.assertTrue(

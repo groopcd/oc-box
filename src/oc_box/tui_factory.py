@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from fractions import Fraction
 import re
 import time
@@ -10,7 +11,7 @@ import time
 from textual import constants, work
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.geometry import NULL_OFFSET, Region
+from textual.geometry import NULL_OFFSET, Region, Spacing
 from textual.layout import Layout, WidgetPlacement
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -560,12 +561,28 @@ class _WrapLayout(Layout):
         return placements
 
 
+def _wrap_supported():
+    """Whether this Textual release still has the internals wrapping relies on."""
+    try:
+        inspect.signature(Widget._get_box_model).bind(
+            None, None, None, None, None, greedy=True
+        )
+        WidgetPlacement(Region(), NULL_OFFSET, Spacing(), None, 0, False, False, False)
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+_CAN_WRAP = _wrap_supported()
+
+
 class _WrapRow(Widget):
     DEFAULT_CSS = "_WrapRow { height: auto; }"
 
     @property
     def layout(self):
-        return _WrapLayout()
+        # Without wrapping, stack the buttons so none is lost off screen.
+        return _WrapLayout() if _CAN_WRAP else super().layout
 
 
 class _FactoryAction(Button):
