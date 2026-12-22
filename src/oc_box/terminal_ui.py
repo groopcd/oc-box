@@ -9,11 +9,13 @@ import pty
 import re
 import select
 import signal
+import struct
 import subprocess
 import sys
 import termios
 import time
 import tty
+import unicodedata
 
 if __package__:
     from . import host_drop_input, startup_output
@@ -73,10 +75,85 @@ _FACTORY_PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
 _FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}")
 _FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
 _FACTORY_FRAME_SECONDS = 1.0
-_FACTORY_OPEN_SECONDS = 120.0
+_FACTORY_OPEN_SECONDS = 600.0
 _FACTORY_OPEN_COOLDOWN = 2.0
 _FACTORY_LINE_LIMIT = 1024
 _FACTORY_IO_SLICE = 0.05
+# The app redraws from its own screen model, so a menu painted over it stays
+# until the app sees a size change. Give a proxied resize time to arrive.
+_FACTORY_REPAINT_SECONDS = 0.5
+# Modes under which the host terminal sends input that the user did not type.
+_REPORTING_MODES = frozenset(
+    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048)
+)
+_CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
+_CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*)?\Z")
+
+
+class _HostModes:
+    """Follow the modes that the native app left on the host terminal."""
+
+    def __init__(self):
+        self._tail = b""
+        self._reporting = {}
+        self._hidden_cursor = self._no_wrap = self._kitty_keys = False
+        self._modify_keys = b""
+
+    def feed(self, content):
+        data = self._tail + content
+        end = 0
+        for match in _CSI.finditer(data):
+            end = match.end()
+            self._apply(*match.groups())
+        tail = _CSI_TAIL.search(data, end)
+        self._tail = tail.group() if tail and len(tail.group()) <= 64 else b""
+
+    def _apply(self, prefix, parameters, final):
+        if prefix == b"?" and final in (b"h", b"l"):
+            enabled = final == b"h"
+            for number in parameters.split(b";"):
+                mode = int(number) if number.isdigit() else None
+                if mode == 25:
+                    self._hidden_cursor = not enabled
+                elif mode == 7:
+                    self._no_wrap = not enabled
+                elif mode in _REPORTING_MODES:
+                    # Mouse modes replace each other, so keep the latest last.
+                    self._reporting.pop(mode, None)
+                    if enabled:
+                        self._reporting[mode] = None
+        elif prefix in (b">", b"=") and final == b"u":
+            self._kitty_keys = True
+        elif prefix == b">" and final == b"m":
+            resource, _, value = parameters.partition(b";")
+            if resource == b"4":
+                self._modify_keys = b"" if value == b"0" else value
+
+    def suspend(self):
+        """Return bytes that give a host menu a quiet, empty screen."""
+        output = "".join(f"\x1b[?{mode}l" for mode in self._reporting).encode()
+        if self._kitty_keys:
+            output += b"\x1b[>0u"
+        if self._modify_keys:
+            output += b"\x1b[>4;0m"
+        # End a synchronized update, then reset attributes, scroll region and
+        # character set before clearing.
+        return output + (
+            b"\x1b[?2026l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
+        )
+
+    def resume(self):
+        output = b"\x1b[0m\x1b[2J\x1b[H"
+        output += "".join(f"\x1b[?{mode}h" for mode in self._reporting).encode()
+        if self._kitty_keys:
+            output += b"\x1b[<u"
+        if self._modify_keys:
+            output += b"\x1b[>4;" + self._modify_keys + b"m"
+        if self._no_wrap:
+            output += b"\x1b[?7l"
+        if self._hidden_cursor:
+            output += b"\x1b[?25l"
+        return output
 
 
 class _FactoryFrames:
@@ -241,7 +318,10 @@ class _FactoryTerminal:
         """Write host-provided plain UTF-8 text with raw-terminal newlines."""
         if any(not char.isprintable() and char not in "\n\t" for char in text):
             raise ValueError("Factory host terminal requires plain text.")
-        data = memoryview(text.replace("\n", "\r\n").encode("utf-8"))
+        self._send(text.replace("\n", "\r\n").encode("utf-8"), deadline)
+
+    def _send(self, content, deadline):
+        data = memoryview(content)
         while data:
             if not self._ready(deadline, lambda: False, reading=False):
                 raise TimeoutError("Factory host terminal is unavailable.")
@@ -253,13 +333,14 @@ class _FactoryTerminal:
                 raise OSError("Factory host terminal is unavailable.")
             data = data[count:]
 
-    def line(self, *, deadline, cancelled, prompt=None):
-        """Read one non-echoed UTF-8 line, including a normalized newline.
+    def line(self, *, deadline, cancelled, prompt=None, echo=False):
+        """Read one UTF-8 line, including a normalized newline.
 
         A caller may supply the prompt here to flush typeahead immediately
         before displaying it. Callers writing their own prompt must flush
-        immediately before that write. Invalid lines are drained, never split
-        into further answers.
+        immediately before that write. Only printable characters are echoed,
+        and only on request. Invalid lines are drained, never split into
+        further answers.
         """
         if prompt is not None:
             self.discard_typeahead()
@@ -269,6 +350,7 @@ class _FactoryTerminal:
         self._prompt_armed = False
         answer = bytearray()
         invalid = False
+        shown = codecs.getincrementaldecoder("utf-8")("replace")
         while self._ready(deadline, cancelled, reading=True):
             try:
                 chunk = os.read(self._input, _FACTORY_LINE_LIMIT + 1)
@@ -282,6 +364,8 @@ class _FactoryTerminal:
                     self._active = False
                     return None
                 if value in (10, 13):
+                    if echo:
+                        self._send(b"\r\n", deadline)
                     if (
                         invalid
                         or self.cancelled()
@@ -301,24 +385,38 @@ class _FactoryTerminal:
                 if invalid:
                     continue
                 if value in (8, 127):
-                    while answer and answer.pop() & 0xC0 == 0x80:
-                        pass
+                    removed = bytearray()
+                    while answer:
+                        removed.insert(0, answer.pop())
+                        if removed[0] & 0xC0 != 0x80:
+                            break
+                    if echo and removed:
+                        char = removed.decode("utf-8", "replace")[0]
+                        cells = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+                        self._send(b"\b \b" * cells, deadline)
+                        shown.reset()
                 elif value < 32 or len(answer) >= _FACTORY_LINE_LIMIT:
                     invalid = True
                 else:
                     answer.append(value)
+                    if echo:
+                        char = shown.decode(bytes((value,)))
+                        if char.isprintable() and char:
+                            self._send(char.encode("utf-8"), deadline)
         return None
 
 
-def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped):
+def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped, modes):
     deadline = time.monotonic() + _FACTORY_OPEN_SECONDS
     terminal = _FactoryTerminal(input_fd, output_fd, deadline, stopped)
     blocking = {fd: os.get_blocking(fd) for fd in (input_fd, output_fd)}
-    input_safe = False
+    input_safe = suspended = False
     try:
         for fd in blocking:
             os.set_blocking(fd, False)
         if not terminal.cancelled():
+            suspended = True
+            terminal._send(modes.suspend(), deadline)
             termios.tcflush(input_fd, termios.TCIFLUSH)
             callback(
                 session_id, terminal, deadline=deadline, cancelled=terminal.cancelled
@@ -327,8 +425,11 @@ def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped):
         # A caller failure must not display raw errors or break the native TUI.
         if not terminal.cancelled():
             try:
-                terminal.write(
-                    "\noc-box: Factory host menu did not complete.\n", deadline=deadline
+                terminal.line(
+                    deadline=deadline,
+                    cancelled=terminal.cancelled,
+                    prompt="\noc-box: Factory host menu did not complete.\n"
+                    "Press Enter to return to OpenCode. ",
                 )
             except (OSError, termios.error):
                 pass
@@ -343,6 +444,11 @@ def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped):
         finally:
             for fd, value in blocking.items():
                 os.set_blocking(fd, value)
+        if suspended and input_safe:
+            try:
+                write_all(output_fd, modes.resume())
+            except OSError:
+                pass
     return input_safe
 
 
@@ -393,6 +499,7 @@ def run_tui(
         if factory_open is not None and factory_terminal_available(input_fd, output_fd)
         else None
     )
+    host_modes = None if factory_frames is None else _HostModes()
     relay_errors = ()
     if preview_relay is not None:
         if __package__:
@@ -423,6 +530,17 @@ def run_tui(
                     pass
 
             resize()
+
+            def shrink():
+                """Change the size once so the app repaints its whole screen."""
+                try:
+                    size = fcntl.ioctl(output_fd, termios.TIOCGWINSZ, b"\0" * 8)
+                    rows, *rest = struct.unpack("HHHH", size)
+                    size = struct.pack("HHHH", max(rows - 1, 1), *rest)
+                    fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+                except OSError:
+                    pass
+
             # A separate session provides the same terminal semantics as a
             # directly attached podman exec. Acquire a controlling terminal.
             child_code = "import fcntl,os,sys,termios; os.setsid(); fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])"
@@ -470,6 +588,7 @@ def run_tui(
         next_update = started
         stdin_open = True
         next_factory_open = started
+        repaint_due = None
 
         def banner(clear=False):
             nonlocal banner_row, mark_cleanup
@@ -536,6 +655,8 @@ def run_tui(
             if (loading or factory_frames is not None) and detector.feed(output):
                 loading = False
             if output:
+                if host_modes is not None:
+                    host_modes.feed(output)
                 write_all(output_fd, output)
 
         def factory_stopped():
@@ -549,12 +670,20 @@ def run_tui(
             if file_drops is not None:
                 private_output = file_drops.pending_output()
                 if private_output:
+                    if host_modes is not None:
+                        host_modes.feed(private_output)
                     write_all(output_fd, private_output)
             if loading and now >= next_update and safe_to_paint():
                 banner()
                 next_update = now + refresh
             readers = [master] + ([input_fd] if stdin_open else [])
-            ready, _, _ = select.select(readers, [], [], refresh)
+            wait = refresh
+            if repaint_due is not None:
+                wait = max(0, min(wait, repaint_due - now))
+            ready, _, _ = select.select(readers, [], [], wait)
+            if repaint_due is not None and time.monotonic() >= repaint_due:
+                repaint_due = None
+                resize()
             if preview_relay is not None:
                 preview_relay.check()
             paused_for_factory = False
@@ -612,7 +741,10 @@ def run_tui(
                                 input_fd,
                                 output_fd,
                                 factory_stopped,
+                                host_modes,
                             )
+                            shrink()
+                            repaint_due = time.monotonic() + _FACTORY_REPAINT_SECONDS
                             next_factory_open = (
                                 time.monotonic() + _FACTORY_OPEN_COOLDOWN
                             )

@@ -78,7 +78,14 @@ class FactoryTerminalTests(unittest.TestCase):
             owner_menu.start()
         self.assertIsNone(owner_menu._thread)
 
-    def use_menu(self, replies, *, owner_pid=os.getpid(), before_admit=None):
+    def use_menu(
+        self,
+        replies,
+        *,
+        owner_pid=os.getpid(),
+        before_admit=None,
+        finding="Synthetic finding.",
+    ):
         terminal = Mock()
         terminal.line.side_effect = replies
 
@@ -112,7 +119,7 @@ class FactoryTerminalTests(unittest.TestCase):
             patch.object(
                 menu.factory_client,
                 "read_findings",
-                return_value={"text": "Synthetic finding.", "truncated": False},
+                return_value={"text": finding, "truncated": False},
             ) as findings,
             patch.object(
                 menu.factory_client, "read_models", return_value={"models": CATALOG}
@@ -184,6 +191,56 @@ class FactoryTerminalTests(unittest.TestCase):
             self.box, self.path, self.data, RUN, "coder", expected_generation=GENERATION
         )
         self.assertIn("Synthetic finding.", shown)
+
+    def test_unprintable_model_text_is_shown_instead_of_closing_the_menu(self):
+        _, _, shown = self.use_menu(
+            [b"f\n", b"1\n", b"coder\n", b"\n"], finding="a\xa0b\u3000c\u202ed"
+        )
+        self.assertIn("a b c d", shown)
+
+    def test_runs_are_chosen_by_number_and_changes_need_confirmation(self):
+        with patch.object(menu.factory_client, "call") as call:
+            self.use_menu([b"c\n", b"1\n", b"yes\n", b"\n"])
+            _, _, refused = self.use_menu([b"c\n", b"1\n", b"y\n", b"\n"])
+            _, _, missing = self.use_menu([b"c\n", b"2\n", b"\n"])
+            self.use_menu([b"p\n", b"\n"])
+            self.snapshot["paused"] = True
+            _, _, resumed = self.use_menu([b"p\n", b"\n"])
+        self.assertIn("Nothing was cancelled.", refused)
+        self.assertIn("No run was selected.", missing)
+        self.assertIn("queue paused", resumed)
+        common = {
+            "state_root": "/synthetic/state",
+            "expected_generation": GENERATION,
+        }
+        self.assertEqual(
+            [(item.args, item.kwargs) for item in call.call_args_list],
+            [
+                ((WORKSPACE, "cancel_run", {"run_id": RUN}), common),
+                ((WORKSPACE, "pause_queue"), common),
+                ((WORKSPACE, "resume_queue"), common),
+            ],
+        )
+
+    def test_implementation_runs_name_their_reviewers_by_their_own_roles(self):
+        view = {
+            "runs": [
+                {
+                    "id": RUN,
+                    "state": "running",
+                    "workflow": menu.factory_client.IMPLEMENTATION_WORKFLOW,
+                    "stages": [
+                        {"id": "reviewer", "state": "complete"},
+                        {"id": "independent_reviewer", "state": "running"},
+                    ],
+                }
+            ]
+        }
+        shown = Mock()
+        menu._show_run(view, RUN, shown)
+        text = "".join(call.args[0] for call in shown.call_args_list)
+        self.assertIn("Correctness reviewer: complete", text)
+        self.assertIn("Independent regression reviewer: running", text)
 
     def test_implementation_inputs_require_the_exact_source_and_image(self):
         image = "sha256:" + "6" * 64

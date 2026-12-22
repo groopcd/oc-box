@@ -1,10 +1,12 @@
 """Factory advisory frames and host-only prompts through the native PTY relay."""
 
 import errno
+import fcntl
 import os
 from pathlib import Path
 import pty
 import select
+import struct
 import subprocess
 import sys
 import termios
@@ -293,6 +295,90 @@ class FactoryNativeRelayTests(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+    def test_host_menu_quiets_terminal_modes_and_repaints_the_app(self):
+        driver = r"""
+import fcntl, os, sys, termios
+from oc_box import terminal_ui
+
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+def open_menu(session_id, terminal, *, deadline, cancelled):
+    answer = terminal.line(
+        prompt='CHOICE: ', deadline=deadline, cancelled=cancelled, echo=True
+    )
+    terminal.write('GOT ' + answer.decode(), deadline=deadline)
+
+raise SystemExit(terminal_ui.run_tui(
+    [sys.executable, '-I', '-B', '-c', sys.argv[1]],
+    show_loading=False, factory_open=open_menu,
+))
+"""
+        enabled = b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[>5u"
+        guest = rf"""
+import os, signal, tty
+tty.setraw(0)
+sizes = []
+def resized(*_):
+    sizes.append(os.get_terminal_size(0).lines)
+    os.write(1, b'SIZE %d;' % sizes[-1])
+signal.signal(signal.SIGWINCH, resized)
+os.write(1, b'APP-SCREEN' + {enabled!r} + {FRAME!r})
+while len(sizes) < 2:
+    signal.pause()
+"""
+        master, slave = pty.openpty()
+        for fd in (master, slave):
+            self.addCleanup(os.close, fd)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", driver, guest],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        )
+        output = bytearray()
+
+        def expect(text):
+            deadline = time.monotonic() + 5
+            while text not in output and (remaining := deadline - time.monotonic()) > 0:
+                if select.select([master], [], [], remaining)[0]:
+                    output.extend(os.read(master, 8192))
+            self.assertIn(text, output)
+
+        try:
+            expect(b"CHOICE: ")
+            shown = bytes(output)
+            menu = shown.index(b"CHOICE: ")
+            for sequence in (b"?1003l", b"?1006l", b"?2004l", b">0u", b"2J"):
+                self.assertLess(shown.index(b"\x1b[" + sequence), menu)
+            os.write(master, "abç\x7fc\r".encode())
+            expect(b"SIZE 24;")
+            shown = bytes(output)
+            self.assertIn("abç\b \bc\r\nGOT abc".encode(), shown)
+            restored = shown[shown.index(b"GOT abc") : shown.index(b"SIZE 23;")]
+            for sequence in (b"?1003h", b"?1006h", b"?2004h", b"<u", b"?25l"):
+                self.assertIn(b"\x1b[" + sequence, restored)
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_host_modes_follow_split_output_and_keep_the_latest_mouse_mode_last(self):
+        modes = terminal_ui._HostModes()
+        for chunk in (
+            b"text\x1b[?10",
+            b"03;1000h\x1b[?1003h\x1b[?2004h\x1b",
+            b"[?2004l",
+        ):
+            modes.feed(chunk)
+        self.assertNotIn(b"2004", modes.suspend())
+        self.assertIn(b"\x1b[?1000h\x1b[?1003h", modes.resume())
+        self.assertNotIn(b"?25l", modes.resume())
+        self.assertNotIn(b"u", modes.resume())
 
     def test_pipe_is_transparent_even_with_callback(self):
         code = f"""

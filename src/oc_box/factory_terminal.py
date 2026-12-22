@@ -104,7 +104,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         if ended():
             return False
         try:
-            terminal.write(text, deadline=deadline)
+            terminal.write(_plain(text), deadline=deadline)
         except OSError:
             return False
         return True
@@ -113,12 +113,27 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         if ended():
             return None
         try:
-            reply = terminal.line(deadline=deadline, cancelled=ended, prompt=text)
+            reply = terminal.line(
+                deadline=deadline, cancelled=ended, prompt=_plain(text), echo=True
+            )
         except (OSError, EOFError):
             return None
         if reply is None or ended():
             return None
         return reply.decode("utf-8").strip()
+
+    def leave(message):
+        show(f"\n{message}\n")
+        ask("Press Enter to return to OpenCode. ")
+
+    def pick(runs):
+        choice = ask("Run number or ID: ")
+        if choice and choice.isascii() and choice.isdecimal() and len(choice) <= 2:
+            if 1 <= int(choice) <= len(runs):
+                return runs[int(choice) - 1]
+        if choice and factory_client.RUN_ID.fullmatch(choice):
+            return choice
+        return None
 
     def verified(attached):
         return (
@@ -148,7 +163,11 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
             if view is None:
                 raise factory_client.FactoryError("unavailable")
             generation = view["generation"]
-            show("\nFactory · live workspace\n")
+            paused = view.get("paused") is True
+            show(
+                "\nFactory · live workspace" + (" · queue paused" if paused else "") + "\n"
+            )
+            runs = []
             for row in view["runs"][:8]:
                 if type(row) is not dict:
                     continue
@@ -159,7 +178,8 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     and isinstance(state, str)
                     and state in _RUN_STATES
                 ):
-                    show(f"  {run_id}  {state}\n")
+                    runs.append(run_id)
+                    show(f"  {len(runs)}. {run_id}  {state}\n")
             implementation = any(
                 isinstance(item, dict)
                 and item.get("id") == factory_client.IMPLEMENTATION_WORKFLOW
@@ -170,16 +190,16 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
             choice = ask(
                 "[r] Start review  "
                 + ("[i] Implement Python change  " if implementation else "")
-                + "[v] View run  [f] Read findings  [Enter] Back: "
+                + "\n[v] View run  [f] Read findings  [c] Cancel run  "
+                + ("[p] Resume queue" if paused else "[p] Pause queue")
+                + "\n[Enter] Back: "
             )
-            if choice in ("v", "f"):
-                run_id = ask("Factory run ID: ")
-                if (
-                    not run_id
-                    or not factory_client.RUN_ID.fullmatch(run_id)
-                    or not verified(attached)
-                ):
-                    return
+            if choice == "":
+                return
+            if choice in ("v", "f", "c"):
+                run_id = pick(runs)
+                if run_id is None or not verified(attached):
+                    return leave("No run was selected. Nothing was changed.")
                 if choice == "v":
                     latest = factory_client.snapshot(
                         workspace_id, state_root=state_root
@@ -189,13 +209,26 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     _show_run(latest, run_id, show)
                     ask("Press Enter to return to OpenCode. ")
                     return
+                if choice == "c":
+                    if ask(f"Type yes to cancel {run_id}: ") != "yes" or not verified(
+                        attached
+                    ):
+                        return leave("Nothing was cancelled.")
+                    factory_client.call(
+                        workspace_id,
+                        "cancel_run",
+                        {"run_id": run_id},
+                        state_root=state_root,
+                        expected_generation=generation,
+                    )
+                    return leave(f"Cancellation requested: {run_id}")
                 role = ask("Review role [coder/reviewer/independent_reviewer]: ")
                 if role not in (
                     "coder",
                     "reviewer",
                     "independent_reviewer",
                 ) or not verified(attached):
-                    return
+                    return leave("That is not a review role.")
                 finding = factory_client.read_findings(
                     box, path, data, run_id, role, expected_generation=generation
                 )
@@ -207,13 +240,23 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                         + " for the full review.\n"
                     )
                 ask("Press Enter to return to OpenCode. ")
+            elif choice == "p":
+                if not verified(attached):
+                    return leave("Nothing was changed.")
+                factory_client.call(
+                    workspace_id,
+                    "resume_queue" if paused else "pause_queue",
+                    state_root=state_root,
+                    expected_generation=generation,
+                )
+                return leave("Queue resumed." if paused else "Queue paused.")
             elif choice == "r":
                 base_ref = ask("Base Git revision: ")
                 if not base_ref:
-                    return
+                    return leave("Nothing was started.")
                 head_ref = ask("Head Git revision [HEAD]: ")
                 if head_ref is None or not verified(attached):
-                    return
+                    return leave("Nothing was started.")
                 catalog = factory_client.read_models(
                     box, path, data, expected_generation=generation
                 )["models"]
@@ -226,7 +269,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     default=saved.get("coder", ""),
                 )
                 if models is None or not verified(attached):
-                    return
+                    return leave("Nothing was started.")
                 with factory_native.NativeReview(box, path, data) as native:
                     base, head, _ = native.capture(base_ref, head_ref or "HEAD")
                 challenge = "START " + secrets.token_hex(3)
@@ -237,7 +280,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     f"Type {challenge} to queue exactly one review: "
                 )
                 if receipt != challenge or not verified(attached):
-                    return
+                    return leave("The code did not match. Nothing was started.")
                 latest = factory_client.snapshot(workspace_id, state_root=state_root)
                 if latest is None or latest["generation"] != generation:
                     raise factory_client.FactoryError("unavailable")
@@ -258,12 +301,11 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     run_id
                 ):
                     raise factory_client.FactoryError("unverified")
-                show(f"\nFactory review queued: {run_id}\n")
-                ask("Press Enter to return to OpenCode. ")
+                leave(f"Factory review queued: {run_id}")
             elif choice == "i" and implementation:
                 inputs = _implementation_inputs(ask)
                 if inputs is None or not verified(attached):
-                    return
+                    return leave("That input was not accepted. Nothing was started.")
                 catalog = factory_client.read_models(
                     box, path, data, expected_generation=generation
                 )["models"]
@@ -274,17 +316,18 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     ("implementer", "reviewer", "independent_reviewer"),
                 )
                 if models is None or not verified(attached):
-                    return
+                    return leave("Nothing was started.")
                 challenge = "START " + secrets.token_hex(3)
                 receipt = ask(
                     f"\nCaller: {session}\nBase: {inputs['base']}\nFile: {inputs['path']}\n"
+                    f"Goal: {inputs['goal']}\n"
                     f"Image: {inputs['image']}\nImplementer: {models['implementer']}\n"
                     f"Reviewers: {models['reviewer']}, {models['independent_reviewer']}\n"
                     "Factory will send source and change details to the selected providers and run offline tests.\n"
                     f"Type {challenge} to queue exactly one implementation: "
                 )
                 if receipt != challenge or not verified(attached):
-                    return
+                    return leave("The code did not match. Nothing was started.")
                 started = factory_client.start_implementation_workflow(
                     workspace_id,
                     **inputs,
@@ -294,8 +337,9 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     state_root=state_root,
                     expected_generation=generation,
                 )
-                show(f"\nFactory implementation queued: {started['run_id']}\n")
-                ask("Press Enter to return to OpenCode. ")
+                leave(f"Factory implementation queued: {started['run_id']}")
+            else:
+                return leave("That is not a menu choice. Nothing was started.")
     except factory_client.FactoryError as error:
         show(f"\n{error}\n")
         ask("Press Enter to return to OpenCode. ")
@@ -310,6 +354,13 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         return
 
 
+def _plain(text):
+    """Make model and catalog text safe for the host terminal."""
+    return "".join(
+        char if char.isprintable() or char in "\n\t" else " " for char in text
+    )
+
+
 def _implementation_inputs(ask):
     base = ask("Full base commit: ")
     if not factory_native._fits(factory_native._OBJECT, base):
@@ -320,7 +371,7 @@ def _implementation_inputs(ask):
     image = ask("Trusted local image ID (sha256:…): ")
     if not factory_native._fits(factory_client.TEST_IMAGE, image):
         return None
-    goal = ask("Goal (input hidden): ")
+    goal = ask("Goal: ")
     if not factory_edit.valid_goal(goal):
         return None
     return {"base": base, "path": path, "image": image, "goal": goal}
@@ -393,17 +444,13 @@ def _show_run(view, run_id, show):
             break
         show(f"\n{run_id}  {state}\n")
         stages = row.get("stages", row.get("steps"))
-        roles = {
-            "pin-diff": "Pin committed diff",
-            "coder": "Implementation reviewer",
-            "reviewer": "Independent reviewer",
-            "collect-findings": "Collect findings",
-            "plan": "Plan",
-            "implement": "Implement",
-            "independent_reviewer": "Regression reviewer",
-            "test": "Offline tests",
-            "approve": "Approval",
-        }
+        # Implementation and review runs share role IDs with different meanings.
+        known = (
+            factory_service._implementation_stages()
+            if row.get("workflow") == factory_client.IMPLEMENTATION_WORKFLOW
+            else factory_service._review_stages()
+        )
+        roles = {stage["id"]: stage["label"] for stage in known}
         if isinstance(stages, list):
             for stage in stages[: len(roles)]:
                 if not isinstance(stage, dict):
