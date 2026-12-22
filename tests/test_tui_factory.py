@@ -896,6 +896,232 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             self.assertNotIn("approve-edit", str(details.content))
             self.assertEqual(api.calls, [])
 
+    async def test_catalog_review_allows_one_model_and_keeps_exact_receipt_inputs(self):
+        api = _implementation_coordinator()
+        api.view["capabilities"].append("model_catalog")
+        api.view["workflows"][0]["models"] = {}
+        api.lose_after_admission = True
+        reads = []
+
+        def read_models(box, path, data, *, expected_generation):
+            reads.append((box, path, data, expected_generation, threading.get_ident()))
+            return {
+                "workspace_id": WORKSPACE,
+                "generation": expected_generation,
+                "models": [
+                    {
+                        "model": "local/single",
+                        "label": "[bold]Model[/bold]",
+                        "variants": ["low"],
+                    }
+                ],
+            }
+
+        async with self.dashboard(api, size=(80, 24)) as (app, pilot, root):
+            with patch.object(api, "read_models", side_effect=read_models, create=True):
+                await pilot.press("8")
+                self.assertEqual(reads, [])
+                await pilot.click("#factory-start_review")
+                await self.settle(app, pilot)
+                screen = app.screen
+                self.assertEqual(
+                    reads[0][:-1],
+                    (
+                        app.backend.box,
+                        root / "workspace.json",
+                        {"id": WORKSPACE},
+                        GENERATION,
+                    ),
+                )
+                self.assertNotEqual(reads[0][-1], threading.get_ident())
+                default = screen.query_one("#factory-model-default", Select)
+                submit = screen.query_one("#factory-form-submit", Button)
+                self.assertIs(default.value, Select.NULL)
+                self.assertTrue(submit.disabled)
+                screen.query_one("#factory-base", Input).value = "main"
+                screen.query_one("#factory-head", Input).value = "feature"
+                default.focus()
+                await pilot.press("enter", "down", "enter")
+                self.assertEqual(default.value, "local/single")
+                self.assertFalse(submit.disabled)
+                submit.focus()
+                await pilot.press("enter")
+                await self.settle(app, pilot)
+                self.assertEqual(api.starts[0][3]["coder"], "local/single")
+                self.assertEqual(api.starts[0][3]["reviewer"], "local/single")
+                self.assertTrue(app.query_one("#factory-verify_review", Button).display)
+                await pilot.click("#factory-verify_review")
+                await self.settle(app, pilot)
+                self.assertEqual(api.starts[0][3], api.starts[1][3])
+                self.assertEqual(len(api.keys), 1)
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(
+                    app.query_one(tui_factory.FactoryPanel)._current_run()["id"],
+                    NEW_RUN,
+                )
+
+    async def test_catalog_implementation_uses_exact_overrides_and_preserves_input_while_loading(
+        self,
+    ):
+        api = _implementation_coordinator()
+        api.view["capabilities"].append("model_catalog")
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        sent = []
+
+        def read_models(box, path, data, *, expected_generation):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(timeout=10):
+                raise TimeoutError
+            return {
+                "workspace_id": WORKSPACE,
+                "generation": expected_generation,
+                "models": [
+                    {"model": "local/one", "label": "One", "variants": []},
+                    {"model": "local/two", "label": "Two", "variants": []},
+                    {"model": "bad#invalid", "label": "Invalid", "variants": []},
+                ],
+            }
+
+        def start(workspace, **payload):
+            sent.append((workspace, payload))
+            api.view["runs"].append(
+                {"workflow": "python-implementation", "id": NEW_RUN}
+            )
+            return {"run_id": NEW_RUN}
+
+        async with self.dashboard(api, size=(80, 24)) as (app, pilot, _):
+            with (
+                patch.object(api, "read_models", side_effect=read_models, create=True),
+                patch.object(
+                    api, "start_implementation_workflow", side_effect=start, create=True
+                ),
+            ):
+                await pilot.press("8")
+                try:
+                    await pilot.click("#factory-start_implementation")
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    screen = app.screen
+                    for key in ("base", "path", "image"):
+                        screen.query_one(
+                            f"#factory-implementation-{key}", Input
+                        ).value = IMPLEMENTATION[key]
+                    goal = screen.query_one("#factory-implementation-goal", TextArea)
+                    goal.text = GOAL
+                    default = screen.query_one("#factory-model-default", Select)
+                    submit = screen.query_one("#factory-form-submit", Button)
+                    self.assertTrue(default.disabled)
+                    self.assertTrue(submit.disabled)
+                finally:
+                    release.set()
+                await self.settle(app, pilot)
+                self.assertEqual(goal.text, GOAL)
+                self.assertEqual(
+                    screen.query_one("#factory-implementation-path", Input).value,
+                    IMPLEMENTATION["path"],
+                )
+                self.assertFalse(default.disabled)
+                self.assertTrue(submit.disabled)
+                default.value = "local/one"
+                screen.query_one("#factory-model-reviewer", Select).value = "local/two"
+                await pilot.pause()
+                self.assertFalse(submit.disabled)
+                submit.focus()
+                await pilot.press("enter")
+                await self.settle(app, pilot)
+                self.assertEqual(goal.text, "")
+                self.assertEqual(len(sent), 1)
+                workspace, payload = sent[0]
+                self.assertEqual(workspace, WORKSPACE)
+                self.assertEqual(
+                    {
+                        key: payload[key]
+                        for key in ("implementer", "reviewer", "independent_reviewer")
+                    },
+                    {
+                        "implementer": "local/one",
+                        "reviewer": "local/two",
+                        "independent_reviewer": "local/one",
+                    },
+                )
+                self.assertEqual(payload["goal"], GOAL)
+
+    async def test_catalog_expiry_and_foreign_catalog_cannot_enable_start(self):
+        api = _implementation_coordinator()
+        api.view["capabilities"].append("model_catalog")
+        started = asyncio.Event()
+        release = threading.Event()
+        retired = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def held_catalog(box, path, data, *, expected_generation):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(timeout=10):
+                raise TimeoutError
+            return {
+                "workspace_id": WORKSPACE,
+                "generation": expected_generation,
+                "models": [{"model": "local/old", "label": "Old", "variants": []}],
+            }
+
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            with patch.object(
+                api, "read_models", side_effect=held_catalog, create=True
+            ):
+                try:
+                    await pilot.click("#factory-start_review")
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    screen = app.screen
+                    old_default = screen.query_one("#factory-model-default", Select)
+                    expire = screen.expire
+
+                    def track_expiry():
+                        expire()
+                        retired.set()
+
+                    with patch.object(screen, "expire", side_effect=track_expiry):
+                        api.view["generation"] = "e" * 32
+                        panel.refresh_snapshot()
+                        await asyncio.wait_for(retired.wait(), timeout=5)
+                finally:
+                    release.set()
+                await self.settle(app, pilot)
+                self.assertIsNot(app.screen, screen)
+                self.assertTrue(old_default.disabled)
+                self.assertIs(old_default.value, Select.NULL)
+            picker = app.query_one("#workspace-picker", Select)
+            picker.value = OTHER
+            await self.settle(app, pilot)
+            self.assert_factory_offline(app)
+            picker.value = WORKSPACE
+            await self.settle(app, pilot)
+            foreign = {
+                "workspace_id": OTHER,
+                "generation": "e" * 32,
+                "models": [{"model": "local/other", "label": "Other", "variants": []}],
+            }
+            with patch.object(api, "read_models", return_value=foreign, create=True):
+                await pilot.click("#factory-start_implementation")
+                await self.settle(app, pilot)
+                self.assertTrue(
+                    app.screen.query_one("#factory-model-default", Select).disabled
+                )
+                self.assertTrue(
+                    app.screen.query_one("#factory-form-submit", Button).disabled
+                )
+                self.assertIn(
+                    "unavailable",
+                    str(
+                        app.screen.query_one("#factory-catalog-status", Static).content
+                    ),
+                )
+                await pilot.press("escape")
+            self.assertEqual(api.keys, [])
+            self.assertEqual(api.starts, [])
+
     async def test_lost_start_can_recover_exact_receipt_after_replacement(self):
         api = _WorkflowFactory()
         api.lose_after_admission = True

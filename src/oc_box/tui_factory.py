@@ -8,6 +8,7 @@ import time
 
 from textual import constants, work
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -79,7 +80,8 @@ _FORMS = {
 
 
 _RUN_ACTIONS = ("cancel_run", "reconcile_run")
-_START_ACTIONS = ("start_review", "start_workflow")
+_CATALOG_REVIEW = "start_catalog_review"
+_START_ACTIONS = ("start_review", "start_workflow", _CATALOG_REVIEW)
 _IMPLEMENTATION = "python-implementation"
 _IMPLEMENTATION_MODELS = ("implementer", "reviewer", "independent_reviewer")
 _STAGE_IDS = {
@@ -109,6 +111,13 @@ _IMPLEMENTATION_FIELDS = (
     ("independent_reviewer", "Regression reviewer (provider/model#variant)", 255),
 )
 _GOAL_LIMIT = 1024
+_CATALOG_CAPABILITY = "model_catalog"
+_CATALOG_UNAVAILABLE = "The live model list is unavailable. Reopen Start to try again."
+_MODEL_LABELS = {
+    "coder": "Coder",
+    "implementer": "Implementer",
+    "independent_reviewer": "Regression reviewer",
+}
 _OFFLINE = "Factory is offline for the selected workspace."
 _RUN_REASONS = {
     "admission": "Review could not be submitted",
@@ -158,12 +167,14 @@ class _FactoryForm(ModalScreen):
     """
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def __init__(self, action, values, review_models=None):
+    def __init__(self, action, values, review_models=None, model_roles=()):
         super().__init__()
+        self.form_action = action
         self.title, self.fields = _FORMS[action]
         self.values = values
         self.review_models = review_models
         self._expired = False
+        self.model_roles = model_roles
 
     def compose(self):
         with Vertical():
@@ -214,14 +225,19 @@ class _FactoryForm(ModalScreen):
             for key, _ in self.fields
         }
         if all(value and value.isprintable() for value in values.values()):
-            if self.review_models is not None:
+            if self.model_roles:
+                models = self.query_one(_ModelSelection).assignments()
+                if models is None:
+                    return
+                values.update(models, source="textual")
+            elif self.review_models is not None:
                 values.update(self.review_models, source="textual")
             self.dismiss(values)
         else:
             self.query_one("#factory-form-status", Static).update("Enter both values.")
 
 
-def _implementation_form_error(values, goal):
+def _implementation_form_error(values, goal, *, catalog=False):
     if __package__:
         from . import factory_client, factory_edit
     else:
@@ -237,13 +253,126 @@ def _implementation_form_error(values, goal):
     if not factory_client.TEST_IMAGE.fullmatch(values["image"]):
         return "Enter the trusted local image content ID: sha256: and 64 lowercase hex characters."
     models = [values[role] for role in _IMPLEMENTATION_MODELS]
-    if not all(factory_client.MODEL.fullmatch(model) for model in models) or len(
-        {model.partition("#")[0] for model in models}
-    ) != len(models):
+    if not all(factory_client.MODEL.fullmatch(model) for model in models):
+        return "Choose a valid model for each role."
+    if not catalog and len({model.partition("#")[0] for model in models}) != len(
+        models
+    ):
         return _ACTION_MESSAGES["implementation-models-required"]
     if not factory_edit.valid_goal(goal):
         return "Enter a printable implementation goal of up to 1024 UTF-8 bytes."
     return ""
+
+
+def _catalog_rows(result, workspace, generation):
+    if (
+        not isinstance(result, dict)
+        or result.get("workspace_id") != workspace
+        or result.get("generation") != generation
+    ):
+        return []
+    if __package__:
+        from .factory_client import MODEL
+    else:
+        from factory_client import MODEL
+
+    rows = {}
+    for model in _records(result, "models"):
+        ref = model.get("model")
+        if isinstance(ref, str) and "#" not in ref and MODEL.fullmatch(ref):
+            name = _field(model, "label", ref)
+            rows.setdefault(ref, ref if name == ref else f"{name} · {ref}")
+    return [(label, ref) for ref, label in rows.items()]
+
+
+class _ModelSelection(Vertical):
+    DEFAULT_CSS = """
+    _ModelSelection { height: auto; }
+    _ModelSelection Static { height: auto; }
+    """
+
+    def __init__(self, roles):
+        super().__init__()
+        self.roles = roles
+        self._refs = frozenset()
+
+    def compose(self):
+        yield Static(
+            "Loading enabled models…", id="factory-catalog-status", markup=False
+        )
+        yield Label("Default model for all roles")
+        yield Select(
+            (), disabled=True, prompt="Choose a model", id="factory-model-default"
+        )
+        reviewer = "Correctness reviewer" if "implementer" in self.roles else "Reviewer"
+        for role in self.roles:
+            label = _MODEL_LABELS.get(role, reviewer)
+            yield Label(f"{label} override (optional)")
+            yield Select(
+                (), disabled=True, prompt="Use default", id=f"factory-model-{role}"
+            )
+
+    def show_catalog(self, rows):
+        status = self.query_one("#factory-catalog-status", Static)
+        if not rows:
+            status.update(_CATALOG_UNAVAILABLE)
+            return
+        self._refs = frozenset(ref for _, ref in rows)
+        options = [(Content(label), ref) for label, ref in rows]
+        for select in self.query(Select):
+            select.set_options(options)
+            select.disabled = False
+        status.update("Choose a default model. Override any role if needed.")
+
+    def assignments(self):
+        default = self.query_one("#factory-model-default", Select).value
+        if default not in self._refs:
+            return None
+        models = {
+            role: self.query_one(f"#factory-model-{role}", Select).value
+            for role in self.roles
+        }
+        if any(
+            value is not Select.NULL and value not in self._refs
+            for value in models.values()
+        ):
+            return None
+        return {
+            role: default if value is Select.NULL else value
+            for role, value in models.items()
+        }
+
+    def on_select_changed(self):
+        self.screen.query_one("#factory-form-submit", Button).disabled = (
+            self.assignments() is None
+        )
+
+
+class _CatalogReviewForm(_FactoryForm):
+    DEFAULT_CSS = """
+    _CatalogReviewForm VerticalScroll { height: 55vh; }
+    """
+
+    def __init__(self):
+        super().__init__("start_review", {}, model_roles=("coder", "reviewer"))
+
+    def compose(self):
+        with Vertical():
+            yield Label(self.title)
+            with VerticalScroll():
+                for key, label in self.fields:
+                    yield Label(label)
+                    yield Input(max_length=512, id=f"factory-{key}")
+                yield _ModelSelection(self.model_roles)
+            yield Static("", id="factory-form-status", markup=False)
+            with Horizontal():
+                yield Button(
+                    self.title,
+                    id="factory-form-submit",
+                    variant="primary",
+                    disabled=True,
+                )
+                yield Button("Cancel", id="factory-form-cancel")
 
 
 class _ImplementationGoal(TextArea):
@@ -272,22 +401,36 @@ class _ImplementationForm(_FactoryForm):
     #factory-implementation-goal { height: 4; }
     """
 
-    def __init__(self):
-        super().__init__(_IMPLEMENTATION_START, {})
+    def __init__(self, *, catalog=False):
+        super().__init__(
+            _IMPLEMENTATION_START,
+            {},
+            model_roles=_IMPLEMENTATION_MODELS if catalog else (),
+        )
+        self.input_fields = tuple(
+            field
+            for field in _IMPLEMENTATION_FIELDS
+            if field[0] not in self.model_roles
+        )
 
     def compose(self):
         with Vertical():
             yield Label(self.title)
             with VerticalScroll(id="factory-implementation-fields"):
-                for key, label, limit in _IMPLEMENTATION_FIELDS:
+                for key, label, limit in self.input_fields:
                     yield Label(label)
                     yield Input(max_length=limit, id=f"factory-implementation-{key}")
+                if self.model_roles:
+                    yield _ModelSelection(self.model_roles)
                 yield Label("Implementation goal (up to 1024 UTF-8 bytes)")
                 yield _ImplementationGoal(id="factory-implementation-goal")
             yield Static("", id="factory-form-status", markup=False)
             with Horizontal():
                 yield Button(
-                    "Start implementation", id="factory-form-submit", variant="primary"
+                    "Start implementation",
+                    id="factory-form-submit",
+                    variant="primary",
+                    disabled=bool(self.model_roles),
                 )
                 yield Button("Cancel", id="factory-form-cancel")
 
@@ -307,10 +450,15 @@ class _ImplementationForm(_FactoryForm):
     def submit(self):
         values = {
             key: self.query_one(f"#factory-implementation-{key}", Input).value.strip()
-            for key, _, _ in _IMPLEMENTATION_FIELDS
+            for key, _, _ in self.input_fields
         }
+        if self.model_roles:
+            models = self.query_one(_ModelSelection).assignments()
+            if models is None:
+                return
+            values.update(models)
         goal = self.query_one(_ImplementationGoal).text
-        error = _implementation_form_error(values, goal)
+        error = _implementation_form_error(values, goal, catalog=bool(self.model_roles))
         if error:
             self.query_one("#factory-form-status", Static).update(error)
             return
@@ -594,6 +742,8 @@ class FactoryPanel(Vertical, can_focus=True):
         if snapshot is None or replaced:
             self._retire_view()
         self._snapshot = snapshot
+        if snapshot is not None and not replaced:
+            self._expire_changed_start_forms()
         view = snapshot or {}
         self._runs = {
             run["id"]: run
@@ -636,6 +786,11 @@ class FactoryPanel(Vertical, can_focus=True):
                         "Verified Python implementation · Models chosen per run"
                     )
                 continue
+            if flow.get("id") == "diff-review" and self._has_capability(
+                _CATALOG_CAPABILITY
+            ):
+                workflows.append("Diff review · Models chosen per run")
+                continue
             models = flow.get("models")
             if isinstance(models, dict):
                 workflows.append(
@@ -657,6 +812,20 @@ class FactoryPanel(Vertical, can_focus=True):
             self.screen.clear_selection()
         for screen in self.app.screen_stack:
             if isinstance(screen, _FactoryForm):
+                screen.expire()
+
+    def _expire_changed_start_forms(self):
+        for screen in self.app.screen_stack:
+            if not isinstance(screen, _FactoryForm) or not screen.model_roles:
+                continue
+            action = (
+                _CATALOG_REVIEW
+                if screen.form_action == "start_review"
+                else _IMPLEMENTATION_START
+            )
+            if not self._has_capability(_CATALOG_CAPABILITY) or not self._supports(
+                action
+            ):
                 screen.expire()
 
     def _current_run(self):
@@ -896,6 +1065,12 @@ class FactoryPanel(Vertical, can_focus=True):
             return self._pending_review() is not None and self._has_capability(
                 "start_workflow"
             )
+        if action == _CATALOG_REVIEW:
+            return self._has_capability("start_workflow") and self._has_capability(
+                _CATALOG_CAPABILITY
+            )
+        if action == "start_workflow" and self._has_capability(_CATALOG_CAPABILITY):
+            return False
         if action == "start_review" and self._has_capability("start_workflow"):
             return False
         if not self._has_capability(action):
@@ -947,7 +1122,9 @@ class FactoryPanel(Vertical, can_focus=True):
         visible = False
         for button in actions.query(_FactoryAction):
             action = button.id.removeprefix("factory-")
-            if action == "start_review" and self._has_capability("start_workflow"):
+            if action == "start_review" and self._has_capability(_CATALOG_CAPABILITY):
+                action = _CATALOG_REVIEW
+            elif action == "start_review" and self._has_capability("start_workflow"):
                 action = "start_workflow"
             offered = self._supports(action) and not (
                 action == "reconcile_run"
@@ -955,7 +1132,9 @@ class FactoryPanel(Vertical, can_focus=True):
                 and run.get("workflow") in ("patch-proposal", _IMPLEMENTATION)
             )
             target = run["id"] if action in _RUN_ACTIONS and run else None
-            if action == "verify_review":
+            if action == _IMPLEMENTATION_START:
+                target = self._has_capability(_CATALOG_CAPABILITY)
+            elif action == "verify_review":
                 target = pending
             button.request = (self._ready, action, target) if offered else None
             disabled = (
@@ -964,7 +1143,13 @@ class FactoryPanel(Vertical, can_focus=True):
                 or self._awaiting_refresh
                 or (
                     action in _START_ACTIONS
-                    and (pending is not None or not all(self._review_models().values()))
+                    and (
+                        pending is not None
+                        or (
+                            action != _CATALOG_REVIEW
+                            and not all(self._review_models().values())
+                        )
+                    )
                 )
                 or not self._run_supports(action, run)
             )
@@ -1029,6 +1214,8 @@ class FactoryPanel(Vertical, can_focus=True):
             return False
         if action in _START_ACTIONS:
             return self._pending_review() is None
+        if action == _IMPLEMENTATION_START:
+            return self._has_capability(_CATALOG_CAPABILITY) == target
         if action == "verify_review":
             return target is self._pending_review()
         if action in _RUN_ACTIONS:
@@ -1136,23 +1323,87 @@ class FactoryPanel(Vertical, can_focus=True):
                     "Python implementation input is unavailable while Textual developer logging is enabled."
                 )
                 return
-            self.app.push_screen(
-                _ImplementationForm(), lambda payload: self._submit(request, payload)
-            )
+            screen = _ImplementationForm(catalog=bool(target))
+        elif action == _CATALOG_REVIEW:
+            screen = _CatalogReviewForm()
         elif form in _FORMS:
             models = self._review_models()
             if form == "start_review" and not all(models.values()):
                 return
-            self.app.push_screen(
-                _FactoryForm(
-                    form,
-                    models if form == "configure_review" else {},
-                    review_models=models if form == "start_review" else None,
-                ),
-                lambda payload: self._submit(request, payload),
+            screen = _FactoryForm(
+                form,
+                models if form == "configure_review" else {},
+                review_models=models if form == "start_review" else None,
             )
         else:
             self._submit(request, {"run_id": target} if action in _RUN_ACTIONS else {})
+            return
+        if screen.model_roles:
+            scope, generation = self._scope, _generation(self._snapshot)
+            await self.app.push_screen(
+                screen, lambda payload: self._submit(request, payload)
+            )
+            self._read_catalog(screen, scope, request[0], generation)
+        else:
+            self.app.push_screen(screen, lambda payload: self._submit(request, payload))
+
+    def _can_update_catalog(self, screen, scope, ready, generation):
+        app = self.app
+        action = (
+            _CATALOG_REVIEW
+            if screen.form_action == "start_review"
+            else _IMPLEMENTATION_START
+        )
+        return (
+            self.is_attached
+            and screen.is_attached
+            and not screen._expired
+            and screen in app.screen_stack
+            and self._pane_active()
+            and self._workspace_current()
+            and self._scope is scope
+            and self._ready is ready
+            and _generation(self._snapshot) == generation
+            and self._has_capability(_CATALOG_CAPABILITY)
+            and self._supports(action)
+        )
+
+    @work(
+        thread=True,
+        group="factory-catalog",
+        exit_on_error=False,
+        description="Read Factory model catalog",
+    )
+    def _read_catalog(self, screen, scope, ready, generation):
+        app = self.app
+        binding = (screen, scope, ready, generation)
+        if not app.is_running or not app.call_from_thread(
+            self._can_update_catalog, *binding
+        ):
+            return
+        rows = []
+        try:
+            box = app.backend.box
+            path, data = box.find_workspace(workspace_id=scope[0])
+            if (
+                path is not None
+                and isinstance(data, dict)
+                and data.get("id") == scope[0]
+                and app.is_running
+                and app.call_from_thread(self._can_update_catalog, *binding)
+            ):
+                result = _client().read_models(
+                    box, path, data, expected_generation=generation
+                )
+                rows = _catalog_rows(result, scope[0], generation)
+        except Exception:
+            pass
+        if app.is_running:
+            app.call_from_thread(self._finish_catalog, binding, rows)
+
+    def _finish_catalog(self, binding, rows):
+        if self._can_update_catalog(*binding):
+            binding[0].query_one(_ModelSelection).show_catalog(rows)
 
     @work(thread=True, group="factory-findings", exit_on_error=False)
     def _read_findings(self, screen, scope, generation):
@@ -1227,7 +1478,7 @@ class FactoryPanel(Vertical, can_focus=True):
             state_root = app.backend.box.state_root()
             if app.is_running and app.call_from_thread(self._can_dispatch, request):
                 try:
-                    if action == "start_workflow":
+                    if action in ("start_workflow", _CATALOG_REVIEW):
                         approval = _ReviewStart(
                             client.new_review_request_key(generation),
                             payload["base"],
