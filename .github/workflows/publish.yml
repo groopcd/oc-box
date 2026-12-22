@@ -13,8 +13,12 @@ on:
         description: Existing draft or published release tag (required when publishing)
         type: string
         default: ''
+      run_linkedin:
+        description: Run the LinkedIn step (stable posts, devel only previews). Off unless selected
+        type: boolean
+        default: false
       skip_linkedin:
-        description: Skip the LinkedIn preview or announcement for this publication
+        description: Force the LinkedIn step off (it is already off by default)
         type: boolean
         default: false
 
@@ -849,6 +853,7 @@ jobs:
     needs: [candidate, build, publish]
     if: >-
       needs.candidate.outputs.route == 'legacy' &&
+      inputs.run_linkedin &&
       !inputs.skip_linkedin &&
       needs.candidate.outputs.release_skip_linkedin != 'true' &&
       !contains(github.event.release.body || '', '<!-- linkedin:skip -->') &&
