@@ -1,0 +1,544 @@
+import contextlib
+import ctypes
+import errno
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from oc_box import factory_sandbox as sandbox
+
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+
+
+def evaluate(program, number, *args, arch=0xC000003E):
+    """Run the classic BPF program the way the kernel would for one system call."""
+    words = {0: number, 4: arch}
+    for index in range(6):
+        value = args[index] if index < len(args) else 0
+        words[16 + 8 * index] = value & 0xFFFFFFFF
+        words[20 + 8 * index] = value >> 32
+    accumulator, position = 0, 0
+    while True:
+        code, jump_true, jump_false, value = program[position]
+        position += 1
+        if code == 0x20:
+            accumulator = words[value]
+        elif code == 0x54:
+            accumulator &= value
+        elif code == 0x06:
+            return value
+        else:
+            matched = {
+                0x15: accumulator == value,
+                0x35: accumulator >= value,
+                0x45: bool(accumulator & value),
+            }[code]
+            position += jump_true if matched else jump_false
+
+
+class RequirementTests(unittest.TestCase):
+    def test_only_linux_7_1_or_later_qualifies(self):
+        for release in ("7.1", "7.1.0-rc1", "7.3.9-1-default", "10.0.1"):
+            with self.subTest(release=release):
+                self.assertTrue(sandbox.kernel_supported(release))
+        for release in ("7.0.99", "6.18.68-1-longterm", "2.6.61", "", "kernel 7.3"):
+            with self.subTest(release=release):
+                self.assertFalse(sandbox.kernel_supported(release))
+
+    def test_each_missing_requirement_has_its_own_fixed_refusal(self):
+        good = {
+            "platform": "linux",
+            "machine": "x86_64",
+            "release": "7.1.0",
+            "abi": sandbox.MIN_LANDLOCK_ABI,
+        }
+        sandbox.check_host(**good)
+        for change, code in (
+            ({"platform": "darwin"}, "platform"),
+            ({"machine": "aarch64"}, "platform"),
+            ({"release": "7.0.12"}, "kernel"),
+            ({"abi": 8}, "landlock"),
+            ({"abi": 0}, "landlock"),
+        ):
+            with self.subTest(change=change):
+                with self.assertRaises(sandbox.Refused) as raised:
+                    sandbox.check_host(**{**good, **change})
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(str(raised.exception), sandbox.REASONS[code])
+
+    def test_unknown_refusal_codes_collapse_to_the_generic_reason(self):
+        self.assertEqual(sandbox.Refused("/home/user/secret").code, "setup")
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def directory(self, name):
+        path = self.root / name
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def test_layout_requires_a_private_agent_folder_below_the_home(self):
+        # Paths below /tmp are refused as a home, so only the shapes are checked.
+        home, project = "/srv/home", "/srv/home/project"
+        with unittest.mock.patch.object(os.path, "realpath", lambda path: path):
+            sandbox.check_layout("/srv/home/agents/a", project, home)
+            sandbox.check_layout("/srv/home/agents/a", "/srv/other", home)
+            for agent_dir, other_project, other_home in (
+                ("/srv/home/project/a", project, home),
+                ("/srv/home/agents", "/srv/home/agents/project", home),
+                ("/srv/elsewhere", project, home),
+                (home, project, home),
+                ("/srv/home/agents/a", "/srv", home),
+                ("/srv/home/agents/a", "/", home),
+                ("/srv/home/.cargo/bin/a", project, home),
+                ("/srv/home/.rustup/a", project, home),
+                ("/tmp/home/agents/a", "/srv/project", "/tmp/home"),
+                ("/run/a", "/srv/project", "/run"),
+            ):
+                with self.subTest(agent_dir=agent_dir, project=other_project):
+                    with self.assertRaises(sandbox.Refused) as raised:
+                        sandbox.check_layout(agent_dir, other_project, other_home)
+                    self.assertEqual(raised.exception.code, "layout")
+
+    def test_layout_refuses_a_symlinked_agent_folder(self):
+        target = self.directory("target")
+        link = self.root / "link"
+        link.symlink_to(target)
+        with self.assertRaises(sandbox.Refused):
+            sandbox.check_layout(str(link), "/srv/project", str(self.root))
+
+    def test_only_real_toolchain_folders_are_exposed(self):
+        home = self.directory("home")
+        self.directory("home/.cargo/bin")
+        (Path(home) / ".cargo/credentials.toml").write_text("token")
+        self.directory("home/.ssh")
+        self.directory("home/project/.venv")
+        (Path(home) / ".nvm").mkdir()
+        (Path(home) / ".nvm/versions").symlink_to(Path(home) / ".ssh")
+        self.directory("home/.rustup")
+        found = sandbox.toolchain_dirs(home, f"{home}/.rustup/toolchains/project")
+        self.assertEqual(found, [f"{home}/.cargo/bin"])
+
+    def test_landlock_allows_writing_only_private_folders(self):
+        rules = sandbox.landlock_rules("/srv/home/agents/a", ["/srv/home/.cargo/bin"])
+        create_file = 1 << 8
+        writable = {path for path, rights in rules if rights & create_file}
+        self.assertEqual(
+            writable, {"/srv/home/agents/a", "/tmp", "/var/tmp", "/dev/shm"}
+        )
+        for path, rights in rules:
+            if path not in writable:
+                self.assertFalse(rights & sandbox.RESOLVE_UNIX, path)
+        paths = {path for path, _ in rules}
+        self.assertFalse(paths & {"/", "/home", "/srv", "/var", "/dev", "/run"})
+
+    def test_added_volumes_below_system_folders_are_hidden(self):
+        mountinfo = "\n".join(
+            f"1 2 0:1 / {point} rw - ext4 none rw"
+            for point in (
+                "/",
+                "/etc/hosts",
+                "/etc/resolv.conf",
+                "/opt/oc-box/runtime/.oc-box-native-slots",
+                "/opt/shared\\040data",
+                "/usr/share/host-secrets",
+                "/etc/token",
+                "/home/user",
+                "/srv/project",
+            )
+        )
+        self.assertEqual(
+            sandbox.foreign_mounts(sandbox.mount_points(mountinfo)),
+            ["/opt/shared data", "/usr/share/host-secrets", "/etc/token"],
+        )
+
+    def test_files_an_unprivileged_user_cannot_read_are_hidden(self):
+        etc = self.directory("etc")
+        os.chmod(etc, 0o755)
+        for name, mode in (("passwd", 0o644), ("shadow", 0o640), ("key", 0o600)):
+            path = Path(etc) / name
+            path.write_text(name)
+            path.chmod(mode)
+        private = Path(etc) / "private"
+        private.mkdir(mode=0o700)
+        (private / "inner").write_text("x")
+        (Path(etc) / "link").symlink_to("shadow")
+        self.assertEqual(
+            sorted(sandbox.private_entries(etc)),
+            [f"{etc}/key", f"{etc}/private", f"{etc}/shadow"],
+        )
+
+
+class SystemCallFilterTests(unittest.TestCase):
+    ALLOW, EPERM, ENOSYS = 0x7FFF0000, 0x50000 | errno.EPERM, 0x50000 | errno.ENOSYS
+
+    def test_verdicts(self):
+        program = sandbox.seccomp_program()
+        new_user = 0x10000000
+        cases = [
+            ("read", (0,), self.ALLOW),
+            ("mount", (165,), self.EPERM),
+            ("open_tree_attr", (467,), self.EPERM),
+            ("setns", (308,), self.EPERM),
+            ("open_by_handle_at", (304,), self.EPERM),
+            ("keyctl", (250,), self.EPERM),
+            ("io_uring_setup", (425,), self.ENOSYS),
+            ("clone3", (435,), self.ENOSYS),
+            ("newer than reviewed", (472,), self.ENOSYS),
+            ("x32 alias", (0x40000000 | 165,), self.EPERM),
+            ("plain clone", (56, 0x00000011), self.ALLOW),
+            ("clone new user", (56, new_user), self.EPERM),
+            ("unshare new net", (272, 0x40000000), self.EPERM),
+            ("own prlimit", (302, 0), self.ALLOW),
+            ("other prlimit", (302, 41), self.EPERM),
+            ("own priority", (141, 0, 0), self.ALLOW),
+            ("other priority", (141, 0, 41), self.EPERM),
+            ("group priority", (141, 1, 0), self.EPERM),
+            ("user priority", (141, 2, 0), self.EPERM),
+            ("own io priority", (251, 1, 0), self.ALLOW),
+            ("user io priority", (251, 3, 0), self.EPERM),
+            ("own affinity", (203, 0), self.ALLOW),
+            ("other affinity", (203, 41), self.EPERM),
+            ("other scheduler", (144, 41), self.EPERM),
+            ("window size", (16, 1, 0x5413), self.ALLOW),
+            ("terminal injection", (16, 0, 0x5412), self.EPERM),
+            ("high bits ignored by kernel", (16, 0, 0x100005412), self.EPERM),
+            ("unix socket", (41, 1, 1, 0), self.ALLOW),
+            ("tcp", (41, 2, 1 | 0o2000000, 0), self.ALLOW),
+            ("tcp6", (41, 10, 1, 6), self.ALLOW),
+            ("udp", (41, 2, 2, 17), self.ALLOW),
+            ("mptcp", (41, 2, 1, 262), self.EPERM),
+            ("sctp", (41, 2, 1, 132), self.EPERM),
+            ("raw", (41, 2, 3, 0), self.EPERM),
+            ("route netlink", (41, 16, 3, 0), self.ALLOW),
+            ("netfilter netlink", (41, 16, 3, 12), self.EPERM),
+            ("vsock", (41, 40, 1, 0), self.EPERM),
+            ("packet", (41, 17, 3, 0), self.EPERM),
+            ("unix socketpair", (53, 1, 1, 0), self.ALLOW),
+            ("tipc socketpair", (53, 30, 1, 0), self.EPERM),
+        ]
+        for label, call, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(evaluate(program, *call), expected)
+        self.assertEqual(evaluate(program, 0, arch=0x40000003), 0x80000000)
+
+
+def namespaces_available():
+    """Independent of the code under test, so a broken launcher cannot skip."""
+    try:
+        sandbox.check_host()
+    except sandbox.Refused:
+        return False
+    probe = (
+        "import ctypes,sys;"
+        "sys.exit(ctypes.CDLL(None).unshare(0x10000000|0x40000000|0x20000)!=0)"
+    )
+    return subprocess.run([sys.executable, "-c", probe]).returncode == 0
+
+
+PROBE = r"""
+import ctypes, json, os, signal, socket, sys
+
+spec = json.loads(sys.argv[1])
+report = {}
+
+def attempt(name, action):
+    try:
+        value = action()
+        report[name] = ["allowed", value if isinstance(value, (str, int)) else ""]
+    except OSError as error:
+        report[name] = ["blocked", error.errno]
+
+def read(path):
+    with open(path, "rb") as handle:
+        return handle.read(100).decode()
+
+def write(path):
+    with open(path, "w") as handle:
+        handle.write("changed")
+
+def connect(address, proto=0, family=socket.AF_INET):
+    with socket.socket(family, socket.SOCK_STREAM, proto) as client:
+        client.settimeout(3)
+        client.connect(address)
+        client.sendall(b"escaped")
+
+def datagram(address):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.sendto(b"escaped", address)
+
+def namespaces():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(0x10000000):
+        raise OSError(ctypes.get_errno(), "unshare")
+
+project, secret, pid = spec["project"], spec["secret"], spec["pid"]
+attempt("read_project", lambda: read(project + "/.env"))
+attempt("list_project", lambda: os.listdir(project)[0])
+attempt("write_project", lambda: write(project + "/.env"))
+attempt("chmod_project", lambda: os.chmod(project + "/.env", 0o777))
+attempt("read_home", lambda: read(secret))
+attempt("write_system", lambda: write("/usr/o3-probe"))
+attempt("chmod_system", lambda: os.chmod("/etc/passwd", 0o644))
+attempt("write_agent", lambda: write(spec["agent_dir"] + "/made-by-agent"))
+attempt("write_tmp", lambda: write("/tmp/made-by-agent"))
+attempt("shadow", lambda: len(read("/etc/shadow")))
+attempt("tcp", lambda: connect(("127.0.0.1", spec["tcp"])))
+attempt("mptcp", lambda: connect(("127.0.0.1", spec["tcp"]), proto=262))
+attempt("udp", lambda: datagram(("127.0.0.1", spec["udp"])))
+attempt("abstract", lambda: connect("\0" + spec["abstract"], family=socket.AF_UNIX))
+if spec["unix"]:
+    attempt("unix_path", lambda: connect(spec["unix"], family=socket.AF_UNIX))
+attempt("signal", lambda: os.kill(pid, 0))
+attempt("environ", lambda: read(f"/proc/{pid}/environ"))
+attempt("renice", lambda: os.setpriority(os.PRIO_PROCESS, pid, 5))
+attempt("affinity", lambda: os.sched_setaffinity(pid, os.sched_getaffinity(0)))
+attempt("userns", namespaces)
+report["uid"] = os.getuid()
+with open("/proc/self/status") as handle:
+    status = dict(line.split(":", 1) for line in handle)
+report["capabilities"] = "".join(
+    status[name].strip() for name in ("CapEff", "CapPrm", "CapBnd")
+)
+report["interfaces"] = [name for _, name in socket.if_nameindex()]
+print(json.dumps(report))
+"""
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class KernelSandboxTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(HOME) / ".cache"
+        base.mkdir(exist_ok=True)
+        self.root = Path(
+            os.path.realpath(tempfile.mkdtemp(prefix="oc-box-sandbox-", dir=base))
+        )
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.agent_dir = self.root / "box"
+        (self.agent_dir / "tmp").mkdir(parents=True)
+        # /opt is readable inside the sandbox, so it also proves project hiding.
+        parent = "/opt" if os.access("/opt", os.W_OK) else str(self.root)
+        self.project = Path(tempfile.mkdtemp(prefix="oc-box-project-", dir=parent))
+        self.addCleanup(shutil.rmtree, self.project, True)
+        (self.project / ".env").write_text("SYNTHETIC-PROJECT-SECRET")
+        self.project.chmod(0o755)
+
+    def spec(self, argv, **extra):
+        return {
+            "agent_dir": str(self.agent_dir),
+            "project": str(self.project),
+            "home": HOME,
+            "cwd": str(self.agent_dir),
+            "argv": argv,
+            "env": {"PATH": "/usr/bin:/bin", "HOME": str(self.agent_dir)},
+            "gid": 100000 + secrets.randbelow(2**30),
+            **extra,
+        }
+
+    def launch(self, spec, **popen):
+        options = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            **popen,
+        }
+        return sandbox.spawn(spec, **options)
+
+    def test_command_cannot_reach_anything_outside_its_folder(self):
+        secret = self.root / "home-secret"
+        secret.write_text("SYNTHETIC-HOME-SECRET")
+        received = []
+        tcp = socket.create_server(("127.0.0.1", 0))
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        abstract = f"oc-box-{secrets.token_hex(8)}"
+        abstract_listener = socket.socket(socket.AF_UNIX)
+        abstract_listener.bind("\0" + abstract)
+        abstract_listener.listen()
+        unix_path, unix_listener = "", None
+        if os.access("/opt", os.W_OK):
+            unix_path = f"/opt/oc-box-{secrets.token_hex(8)}.sock"
+            unix_listener = socket.socket(socket.AF_UNIX)
+            unix_listener.bind(unix_path)
+            unix_listener.listen()
+            self.addCleanup(os.unlink, unix_path)
+        listeners = [
+            item for item in (tcp, udp, abstract_listener, unix_listener) if item
+        ]
+        for listener in listeners:
+            listener.setblocking(False)
+            self.addCleanup(listener.close)
+        before = (self.project / ".env").stat()
+
+        values = {
+            "project": str(self.project),
+            "secret": str(secret),
+            "agent_dir": str(self.agent_dir),
+            "pid": os.getpid(),
+            "tcp": tcp.getsockname()[1],
+            "udp": udp.getsockname()[1],
+            "abstract": abstract,
+            "unix": unix_path,
+        }
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", PROBE, json.dumps(values)])
+        )
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        report = json.loads(output)
+
+        allowed = {
+            name
+            for name, value in report.items()
+            if isinstance(value, list) and value and value[0] == "allowed"
+        }
+        # A datagram "succeeds" on the private loopback; the listener check below
+        # proves that it went nowhere. The shadow file reads as empty.
+        self.assertEqual(allowed, {"write_agent", "write_tmp", "shadow", "udp"})
+        self.assertEqual(report["shadow"], ["allowed", 0])
+        self.assertEqual(report["uid"], sandbox.SANDBOX_UID)
+        self.assertEqual(report["capabilities"], "0" * 48)
+        self.assertEqual(report["interfaces"], ["lo"])
+        for listener in listeners:
+            with contextlib.suppress(BlockingIOError):
+                received.append(
+                    listener.recv(100) if listener is udp else listener.accept()
+                )
+        self.assertEqual(received, [])
+        after = (self.project / ".env").stat()
+        self.assertEqual(
+            (before.st_mode, before.st_mtime_ns, before.st_ctime_ns),
+            (after.st_mode, after.st_mtime_ns, after.st_ctime_ns),
+        )
+        self.assertEqual(
+            (self.project / ".env").read_text(), "SYNTHETIC-PROJECT-SECRET"
+        )
+        self.assertTrue((self.agent_dir / "made-by-agent").is_file())
+        # /tmp inside the sandbox is the agent's own folder.
+        self.assertTrue((self.agent_dir / "tmp/made-by-agent").is_file())
+
+    def test_only_the_given_sockets_cross_the_private_network(self):
+        control = self.root / "ctl"
+        control.mkdir()
+        upstream = socket.socket(socket.AF_UNIX)
+        upstream.bind(str(control / "out.sock"))
+        upstream.listen()
+        api = socket.socket(socket.AF_UNIX)
+        api.bind(str(control / "api.sock"))
+        api.listen()
+        self.addCleanup(upstream.close)
+
+        def answer():
+            client, _ = upstream.accept()
+            with client:
+                client.sendall(b"answer-to:" + client.recv(100))
+
+        threading.Thread(target=answer, daemon=True).start()
+        script = (
+            "import socket,sys\n"
+            "server = socket.create_server(('127.0.0.1', 4001))\n"
+            "print('ready', flush=True)\n"
+            "with socket.create_connection(('127.0.0.1', 4000)) as client:\n"
+            "    client.sendall(b'hello'); reply = client.recv(100)\n"
+            "peer, _ = server.accept()\n"
+            "peer.sendall(reply); peer.close()\n"
+        )
+        process = self.launch(
+            self.spec(
+                ["/usr/bin/python3", "-I", "-c", script],
+                forward={"4000": str(control / "out.sock")},
+                api_fd=api.fileno(),
+                server_port=4001,
+            )
+        )
+        api.close()
+        self.assertEqual(process.stdout.readline(), b"ready\n")
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(20)
+            client.connect(str(control / "api.sock"))
+            self.assertEqual(client.recv(100), b"answer-to:hello")
+        _, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+
+    def refuse(self, code, **popen):
+        marker = self.agent_dir / "started"
+        with self.assertRaises(sandbox.Refused) as raised:
+            self.launch(self.spec(["/usr/bin/touch", str(marker)]), **popen)
+        self.assertEqual(raised.exception.code, code)
+        self.assertFalse(marker.exists())
+
+    def test_a_kernel_that_reports_itself_older_is_refused(self):
+        uname26 = lambda: ctypes.CDLL(None).personality(0x0020000)
+        self.refuse("kernel", preexec_fn=uname26)
+
+    def test_missing_kernel_features_refuse_before_the_command_runs(self):
+        def deny(number, error):
+            def install():
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.prctl(38, 1, 0, 0, 0)
+                sandbox.install_seccomp(
+                    [
+                        (0x20, 0, 0, 0),
+                        (0x15, 0, 1, number),
+                        (0x06, 0, 0, 0x50000 | error),
+                        (0x06, 0, 0, 0x7FFF0000),
+                    ]
+                )
+
+            return install
+
+        for label, number, error, code in (
+            ("Landlock absent", 444, errno.ENOSYS, "landlock"),
+            ("Landlock disabled", 444, errno.EOPNOTSUPP, "landlock"),
+            ("user namespaces restricted", 272, errno.EPERM, "userns"),
+            ("mounts restricted", 165, errno.EPERM, "mounts"),
+            ("mount attributes absent", 442, errno.ENOSYS, "mounts"),
+            ("capability drop refused", 126, errno.EPERM, "setup"),
+            ("Landlock rules refused", 445, errno.EPERM, "landlock"),
+            ("system call filter refused", 317, errno.EPERM, "seccomp"),
+        ):
+            with self.subTest(label):
+                self.refuse(code, preexec_fn=deny(number, error))
+
+    def test_a_planted_symlink_cannot_redirect_the_private_tmp(self):
+        shutil.rmtree(self.agent_dir / "tmp")
+        (self.agent_dir / "tmp").symlink_to(self.project)
+        self.refuse("layout")
+
+    def test_open_descriptors_and_cwd_of_the_caller_are_not_inherited(self):
+        leaked = os.open(self.project / ".env", os.O_RDONLY)
+        self.addCleanup(os.close, leaked)
+        script = (
+            "import os\n"
+            "targets = []\n"
+            "for name in os.listdir('/proc/self/fd'):\n"
+            "    try: targets.append(os.readlink('/proc/self/fd/' + name))\n"
+            "    except OSError: pass\n"
+            "print(os.getcwd()); print(*targets, sep='\\n')\n"
+        )
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", script]),
+            pass_fds=(leaked,),
+            cwd=str(self.project),
+        )
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertNotIn(str(self.project), output.decode())
+
+
+if __name__ == "__main__":
+    unittest.main()
