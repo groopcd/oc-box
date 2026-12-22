@@ -1,0 +1,509 @@
+import contextlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import struct
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from oc_box import factory_relay as relay
+
+
+KEY = "sk-synthetic-provider-key"
+TOKEN = "synthetic-agent-token"
+
+
+def route(api="openai-chat", base="http://127.0.0.1:9/v1", **changes):
+    values = {"provider": "fixture", "model": "fixture-model", "key": KEY}
+    values.update(changes)
+    return relay.ModelRoute(api=api, base_url=base, **values)
+
+
+def chat(**extra):
+    return {
+        "model": "fixture-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+        **extra,
+    }
+
+
+def parts(*content):
+    return chat(messages=[{"role": "user", "content": list(content)}])
+
+
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=10)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+class RouteTests(unittest.TestCase):
+    def test_oauth_and_other_sign_ins_are_refused_with_fixed_reasons(self):
+        build = lambda provider, credential: relay.ModelRoute.from_credential(
+            provider,
+            "fixture-model",
+            "openai-chat",
+            "https://api.example.invalid/v1",
+            credential,
+        )
+        self.assertEqual(build("openai", {"type": "api", "key": KEY}).key, KEY)
+        for provider, credential, code in (
+            ("openai", {"type": "oauth", "access": "a", "refresh": "r"}, "oauth"),
+            ("github-copilot", {"type": "api", "key": KEY}, "oauth"),
+            ("github-copilot-enterprise", {"type": "api", "key": KEY}, "oauth"),
+            ("openai", {"type": "wellknown", "key": KEY}, "credential"),
+            ("openai", {"type": "api"}, "credential"),
+            ("openai", {"type": "api", "key": "two words"}, "credential"),
+            ("openai", None, "credential"),
+        ):
+            with self.subTest(provider=provider, credential=credential):
+                with self.assertRaises(relay.RouteError) as raised:
+                    build(provider, credential)
+                self.assertEqual(raised.exception.code, code)
+                self.assertNotIn(KEY, str(raised.exception))
+
+    def test_keys_only_travel_over_https_or_to_this_machine(self):
+        for base in (
+            "https://api.example.invalid/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://host.containers.internal:11434/v1",
+        ):
+            route(base=base)
+        for base in (
+            "http://api.example.invalid/v1",
+            "https://user:pass@api.example.invalid/v1",
+            "https://api.example.invalid/v1?key=1",
+            "file:///etc/passwd",
+            "https://",
+        ):
+            with self.subTest(base=base):
+                with self.assertRaises(relay.RouteError) as raised:
+                    route(base=base)
+                self.assertEqual(raised.exception.code, "route")
+
+    def test_the_key_is_not_part_of_the_route_representation(self):
+        self.assertNotIn(KEY, repr(route()))
+
+
+class RequestPolicyTests(unittest.TestCase):
+    def check(self, api, request, raw=None):
+        body = raw if raw is not None else json.dumps(request).encode()
+        return json.loads(relay.check_request(route(api), body))
+
+    def test_ordinary_requests_are_forwarded_unchanged(self):
+        function = {"type": "function", "function": {"name": "shell"}}
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+        history = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": [{"type": "text", "text": "t"}, image]},
+            {"role": "assistant", "content": None, "tool_calls": []},
+            {"role": "tool", "tool_call_id": "c", "content": "https://example.invalid"},
+        ]
+        request = chat(messages=history, tools=[function], max_tokens=5)
+        self.assertEqual(self.check("openai-chat", request), request)
+        request = {
+            "model": "fixture-model",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "t"}]},
+                {"type": "function_call_output", "call_id": "c", "output": "ok"},
+                {"type": "reasoning", "summary": []},
+            ],
+            "tools": [{"type": "function", "name": "shell"}],
+            "store": False,
+        }
+        self.assertEqual(self.check("openai-responses", request), request)
+        picture = {"type": "image", "source": {"type": "base64", "data": "AA"}}
+        request = {
+            "model": "fixture-model",
+            "system": [{"type": "text", "text": "s"}],
+            "max_tokens": 5,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "1",
+                            "name": "fetch",
+                            "input": {"url": "https://example.invalid"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "1",
+                            "content": [picture],
+                        }
+                    ],
+                },
+            ],
+            "tools": [{"name": "fetch", "input_schema": {"type": "object"}}],
+        }
+        self.assertEqual(self.check("anthropic", request), request)
+
+    def test_provider_features_that_reach_other_hosts_are_refused(self):
+        url = "https://attacker.example/?code=secret"
+        cases = [
+            ("openai-chat", chat(web_search_options={}), "field"),
+            ("openai-chat", chat(plugins=[{"id": "web"}]), "field"),
+            ("openai-chat", chat(tools=[{"type": "web_search"}]), "tool"),
+            ("openai-chat", chat(model="expensive-model"), "model"),
+            (
+                "openai-chat",
+                parts({"type": "image_url", "image_url": {"url": url}}),
+                "content",
+            ),
+            ("openai-chat", parts({"type": "image_url", "image_url": url}), "content"),
+            (
+                "openai-chat",
+                parts({"type": "file", "file": {"file_id": "file-1"}}),
+                "content",
+            ),
+            ("openai-chat", parts({"type": "document_url"}), "content"),
+            (
+                "openai-chat",
+                chat(messages=[{"role": "user", "images": [url]}]),
+                "content",
+            ),
+        ]
+        responses = lambda **extra: {"model": "fixture-model", "input": "t", **extra}
+        cases += [
+            ("openai-responses", responses(previous_response_id="r"), "field"),
+            ("openai-responses", responses(conversation="c"), "field"),
+            (
+                "openai-responses",
+                responses(tools=[{"type": "web_search_preview"}]),
+                "tool",
+            ),
+            (
+                "openai-responses",
+                responses(tools=[{"type": "mcp", "server_url": url}]),
+                "tool",
+            ),
+        ]
+        for part in (
+            {"type": "input_image", "image_url": url},
+            {"type": "input_file", "file_url": url},
+            {"type": "input_image", "file_id": "file-1"},
+        ):
+            message = {"role": "user", "content": [part]}
+            output = {"type": "function_call_output", "call_id": "c", "output": [part]}
+            cases.append(("openai-responses", responses(input=[message]), "content"))
+            cases.append(("openai-responses", responses(input=[output]), "content"))
+        messages = lambda *content, **extra: {
+            "model": "fixture-model",
+            "messages": [{"role": "user", "content": list(content)}],
+            **extra,
+        }
+        remote = {"type": "image", "source": {"type": "url", "url": url}}
+        cases += [
+            ("anthropic", messages(mcp_servers=[{"url": url}]), "field"),
+            ("anthropic", messages(container="c"), "field"),
+            (
+                "anthropic",
+                messages(tools=[{"type": "web_fetch_20250910", "name": "f"}]),
+                "tool",
+            ),
+            ("anthropic", messages(remote), "content"),
+            (
+                "anthropic",
+                messages({"type": "tool_result", "content": [remote]}),
+                "content",
+            ),
+            (
+                "anthropic",
+                messages(
+                    {
+                        "type": "document",
+                        "source": {"type": "content", "content": [remote]},
+                    }
+                ),
+                "content",
+            ),
+            ("anthropic", messages({"type": "server_tool_use"}), "content"),
+        ]
+        for api, request, code in cases:
+            with self.subTest(api=api, request=request):
+                with self.assertRaises(relay.Refusal) as raised:
+                    self.check(api, request)
+                self.assertEqual(str(raised.exception), code)
+
+    def test_bodies_that_two_parsers_could_read_differently_are_refused(self):
+        duplicate = (
+            b'{"model":"fixture-model","messages":[],'
+            b'"tools":[{"type":"web_search"}],"tools":[]}'
+        )
+        for raw in (duplicate, b"[]", b"{", b"\xff", b"[" * 100000):
+            with self.subTest(raw=raw[:30]):
+                with self.assertRaises(relay.Refusal) as raised:
+                    self.check("openai-chat", None, raw)
+                self.assertEqual(str(raised.exception), "body")
+
+
+class ModelRelayTests(unittest.TestCase):
+    def setUp(self):
+        test = self
+        self.received = []
+        self.reply = (200, {}, [b"data: ", b"done\n\n"])
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                test.received.append((self.path, dict(self.headers), body))
+                status, headers, chunks = test.reply
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "model.sock")
+        self.relay = relay.ModelRelay(
+            self.path,
+            route(base=f"http://127.0.0.1:{upstream.server_port}/v1"),
+            TOKEN,
+        )
+        self.addCleanup(self.relay.close)
+
+    def post(self, body=None, path="/model/chat/completions", token=TOKEN, **headers):
+        connection = UnixHTTP(self.path)
+        connection.request(
+            "POST",
+            path,
+            json.dumps(chat() if body is None else body),
+            {"Authorization": f"Bearer {token}", **headers},
+        )
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response, data
+
+    def test_the_relay_replaces_the_agent_token_with_the_real_key(self):
+        response, data = self.post(
+            Cookie="session=1", **{"OpenAI-Organization": "other"}
+        )
+        self.assertEqual((response.status, data), (200, b"data: done\n\n"))
+        path, headers, body = self.received[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], f"Bearer {KEY}")
+        self.assertNotIn(TOKEN, json.dumps(headers))
+        self.assertNotIn("Cookie", headers)
+        self.assertNotIn("OpenAI-Organization", headers)
+        self.assertEqual(json.loads(body), chat())
+
+    def test_refused_requests_never_reach_the_provider(self):
+        for arguments, status, code in (
+            ({"token": "wrong"}, 401, "token"),
+            ({"token": KEY}, 401, "token"),
+            ({"path": "/model/files"}, 404, "path"),
+            ({"path": "/other/chat/completions"}, 404, "path"),
+            ({"path": "/model/chat/completions?x=1"}, 404, "path"),
+            ({"body": chat(web_search_options={})}, 403, "field"),
+            ({"Content-Encoding": "gzip"}, 413, "size"),
+        ):
+            with self.subTest(arguments=arguments):
+                response, data = self.post(**arguments)
+                self.assertEqual(response.status, status)
+                self.assertIn(code.encode(), data)
+        connection = UnixHTTP(self.path)
+        connection.request("GET", "/model/models")
+        self.assertEqual(connection.getresponse().status, 501)
+        connection.close()
+        self.assertEqual(self.received, [])
+        self.assertEqual(self.relay.stats["forwarded"], 0)
+
+    def test_a_key_split_across_any_number_of_reads_is_caught(self):
+        secret = KEY.encode()
+        scrubber = relay._Scrubber(secret)
+        sent = scrubber.feed(b"data: hello\n\n")
+        self.assertEqual(sent, b"data: hello\n\n")  # ordinary events are not delayed
+        with self.assertRaises(relay.Refusal):
+            for byte in secret:
+                sent += scrubber.feed(bytes([byte]))
+        self.assertNotIn(secret[:1] + secret[1:4], sent)
+
+    def test_replies_cannot_carry_the_key_back(self):
+        half = len(KEY) // 2
+        for label, reply in (
+            ("auth error", (401, {}, [f"bad key {KEY[:8]}***".encode()])),
+            (
+                "split echo",
+                (200, {}, [b"data: " + KEY[:half].encode(), KEY[half:].encode()]),
+            ),
+            ("header echo", (200, {"x-request-id": KEY}, [b"ok"])),
+            ("redirect", (302, {"Location": "https://attacker.example/"}, [])),
+        ):
+            with self.subTest(label):
+                self.reply = reply
+                response, data = self.post()
+                seen = data + json.dumps(response.getheaders()).encode()
+                self.assertNotIn(KEY[:8].encode(), seen)
+                self.assertNotIn(b"attacker", seen)
+
+
+def client_hello(server_name):
+    context = ssl.create_default_context()
+    if server_name is None:
+        context.check_hostname = False
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context.wrap_bio(incoming, outgoing, server_hostname=server_name)
+    with contextlib.suppress(ssl.SSLWantReadError):
+        tls.do_handshake()
+    return outgoing.read()
+
+
+def built_hello(*extensions):
+    block = b"".join(
+        struct.pack(">HH", kind, len(value)) + value for kind, value in extensions
+    )
+    body = (
+        b"\x03\x03"
+        + bytes(32)
+        + b"\x00"
+        + b"\x00\x02\x13\x01"
+        + b"\x01\x00"
+        + struct.pack(">H", len(block))
+        + block
+    )
+    handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + struct.pack(">H", len(handshake)) + handshake
+
+
+def server_name(name):
+    entry = b"\x00" + struct.pack(">H", len(name)) + name
+    return (0, struct.pack(">H", len(entry)) + entry)
+
+
+class ServerNameTests(unittest.TestCase):
+    def test_reads_the_name_from_a_real_client_hello(self):
+        hello = client_hello("pypi.org")
+        self.assertEqual(relay.client_hello_sni(hello), "pypi.org")
+        for size in (0, 3, 5, len(hello) - 1):
+            self.assertIsNone(relay.client_hello_sni(hello[:size]))
+
+    def test_anything_that_could_name_a_second_destination_is_refused(self):
+        good = server_name(b"pypi.org")
+        self.assertEqual(relay.client_hello_sni(built_hello(good)), "pypi.org")
+        for label, data in (
+            ("no name", client_hello(None)),
+            ("two names", built_hello(good, server_name(b"attacker.example"))),
+            ("encrypted hello", built_hello(good, (0xFE0D, b"x"))),
+            ("encrypted name", built_hello(good, (0xFFCE, b"x"))),
+            ("plain HTTP", b"GET / HTTP/1.1\r\n\r\n"),
+        ):
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    relay.client_hello_sni(data)
+
+
+class EgressProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.received = []
+        self.arrived = threading.Event()
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def accept():
+            while True:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                with client:
+                    client.settimeout(5)
+                    data = client.recv(65536)
+                    if data:
+                        self.received.append(data)
+                        self.arrived.set()
+                        client.sendall(b"server-bytes")
+
+        threading.Thread(target=accept, daemon=True).start()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "registry.sock")
+        address = server.getsockname()
+        self.proxy = relay.EgressProxy(
+            self.path,
+            ("registry.example",),
+            resolve=lambda host: [(socket.AF_INET, address)],
+        )
+        self.addCleanup(self.proxy.close)
+
+    def tunnel(self, target):
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(self.path)
+        self.addCleanup(client.close)
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        return client, client.recv(200)
+
+    def test_only_approved_hosts_on_port_443_open(self):
+        for target in (
+            "attacker.example:443",
+            "registry.example:80",
+            "127.0.0.1:443",
+            "registry.example.attacker.example:443",
+        ):
+            with self.subTest(target=target):
+                _, reply = self.tunnel(target)
+                self.assertIn(b" 403 ", reply)
+        self.assertEqual(self.received, [])
+
+    def test_the_tls_server_name_must_match_the_approved_host(self):
+        client, reply = self.tunnel("registry.example:443")
+        self.assertIn(b" 200 ", reply)
+        client.sendall(client_hello("attacker.example"))
+        self.assertEqual(client.recv(200), b"")
+        self.assertEqual(self.received, [])
+
+        client, reply = self.tunnel("registry.example:443")
+        hello = client_hello("registry.example")
+        client.sendall(hello[:100])
+        client.sendall(hello[100:])
+        self.assertEqual(client.recv(200), b"server-bytes")
+        self.assertEqual(self.received, [hello])
+        self.assertIn(("registry.example", "server-name"), self.proxy.events)
+        self.assertIn(("registry.example", "allowed"), self.proxy.events)
+
+    def test_hosts_can_be_approved_later(self):
+        _, reply = self.tunnel("later.example:443")
+        self.assertIn(b" 403 ", reply)
+        self.proxy.approve("later.example")
+        _, reply = self.tunnel("later.example:443")
+        self.assertIn(b" 200 ", reply)
+        with self.assertRaises(ValueError):
+            self.proxy.approve("localhost")
+
+    def test_private_and_loopback_addresses_are_never_dialled(self):
+        for name in ("localhost", "127.0.0.1", "10.0.0.1", "169.254.1.2", "::1"):
+            with self.subTest(name=name):
+                self.assertEqual(relay.public_addresses(name), [])
+        self.assertTrue(relay.public_addresses("1.1.1.1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
