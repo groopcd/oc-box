@@ -353,6 +353,27 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Stop every process of a launch before collecting or removing its folder;
     keep the folder if that cannot be confirmed. Server replies, exports, paths
     and command output are untrusted. OpenCode prompts are not a boundary.
+- **Factory orchestrator (`factory_orch*.py`, `factory_engine*.py`,
+  `factory_note.py`):** The host coordinator makes every decision; the engine in
+  the workspace container only runs agents and reports. Everything it reports is
+  untrusted: validate it, clip it and render it as plain text.
+  - Model keys never reach the host. `factory_engine.read_provider_secret` is the
+    only code that reads a secret, and only the chosen provider's. Catalog
+    entries lose configured keys, headers and request bodies on arrival, and
+    listing decides support without reading any secret.
+  - Persist only run facts (`factory/orch-v1.json`): never goals, titles, plans,
+    notes, commands, grants, output or keys, there or in logs. Nothing resumes
+    after a restart, and `ready` results are derived from disk again.
+  - Never resend after an unconfirmed prompt, reply or apply. A turn is over
+    only when every sent prompt was seen, no input waits and nothing is pending.
+  - Session rules deny each Code Mode tool family by name: those tools run even
+    with `execute` denied. Reviewers run with project configuration disabled.
+  - A note's sender is the socket it arrived on. Only builders get a network
+    gate; approval is enforced there, outside the agent.
+  - Apply and recovery run only on the user's request, under workspace
+    admission; persist `applying` first and never exit while either writes.
+  - Hold the owner's lease only while a run works or waits. A changed container
+    or stop request fails those runs.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,
