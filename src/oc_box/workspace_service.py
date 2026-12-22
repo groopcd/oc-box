@@ -1051,6 +1051,7 @@ def client_command(
     inline_timestamps=False,
     live_history_sync_sidebar=False,
     features_sidebar=None,
+    factory_open=None,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -1129,7 +1130,8 @@ def client_command(
     ]
     # An embedded client has its own local PTY even when the dashboard's
     # Python stdio isn't a TTY (e.g. headless terminal protocol fixtures).
-    if force_tty or (interactive and sys.stdin.isatty() and sys.stdout.isatty()):
+    tty = force_tty or (interactive and sys.stdin.isatty() and sys.stdout.isatty())
+    if tty:
         command.extend(["-t", "--detach-keys="])
     command.extend(
         [
@@ -1155,14 +1157,26 @@ def client_command(
     }
     preview_host_open = None
     preview_alt_click = False
-    if (
+    native_tui = (
         interactive
         and len(arguments) >= 2
         and arguments[:2] == [box.CONTAINER_OPENCODE, box.container_project(data)]
         and "--server" in arguments
         and arguments[arguments.index("--server") + 1 :]
         and arguments[arguments.index("--server") + 1] == connection["url"]
+    )
+    if factory_open is not None and not (
+        callable(factory_open)
+        and native_tui
+        and ui_owner
+        and tty
+        and not force_tty
+        and live_connection() is connection
     ):
+        raise box.BoxError("Factory requires the interactive private owner TUI.")
+    if native_tui:
+        if factory_open is not None:
+            names["OC_BOX_FACTORY_TUI"] = "1"
         if __package__:
             from . import ui_state
         else:
@@ -1317,6 +1331,8 @@ def client_command(
     if preview_host_open is not None:
         result.preview_host_open = preview_host_open
         result.preview_alt_click = preview_alt_click
+    if factory_open is not None:
+        result.factory_open = factory_open
     return result
 
 
@@ -2774,6 +2790,21 @@ class Owner:
             self.session, self.ready = session, True
             if guarded:
                 guarded.launching = False
+
+    def factory_menu_ready(self):
+        with self.condition:
+            return (
+                self.ready
+                and not self.closing
+                and self._named_stop_token is None
+                and self._guest_stop_token is None
+                and self._retained_studio is None
+                and self.bound
+                and self.listener is not None
+                and self.child is not None
+                and self.child.poll() is None
+                and live_connection() is self.connection
+            )
 
     def default_session(self, *, admission=False):
         session, _ = self._select_default_session(admission=admission)

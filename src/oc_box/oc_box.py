@@ -549,12 +549,14 @@ def run_tui(command, *, file_drops=None):
             ),
             "preview_open": preview_open,
         }
+    factory_open = getattr(command, "factory_open", None)
     return relay(
         command,
         env=getattr(command, "environment", None),
         **getattr(command, "engine_spawn_options", {}),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
+        **({"factory_open": factory_open} if callable(factory_open) else {}),
     )
 
 
@@ -7254,7 +7256,34 @@ def native_tab_selection(data, last, connection):
     return selected, False
 
 
+_FACTORY_OWNER_REQUIRED = (
+    "--factory requires an owning 'oc-box start' in a foreground host terminal."
+)
+_FACTORY_VERSION_REQUIRED = "--factory requires a stable native OpenCode 2.x TUI."
+
+
+def _factory_foreground():
+    try:
+        return (
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def launch_client(path, data, args, version, exported, owner=None):
+    factory_requested = getattr(args, "factory", False)
+    if factory_requested and (
+        args.command != "start"
+        or type(owner) is not workspace_service.Owner
+        or owner.path != path
+        or owner.data is not data
+    ):
+        raise BoxError(_FACTORY_OWNER_REQUIRED)
+    if factory_requested and not native_tabs.supports_web_tabs(version):
+        raise BoxError(_FACTORY_VERSION_REQUIRED)
     force_full_sids = set()
     if exported is not None:
         if isinstance(exported, dict) and valid_session_id(
@@ -7397,6 +7426,7 @@ def launch_client(path, data, args, version, exported, owner=None):
     if owner is not None and callable(getattr(owner, "set_live_history_sync", None)):
         owner.set_live_history_sync(live_sync is not None)
     live_sync_stop = None
+    factory_menu = None
     try:
         if args.command == "web":
             assert owner is not None
@@ -7414,6 +7444,27 @@ def launch_client(path, data, args, version, exported, owner=None):
                     args,
                 )
         else:
+            if factory_requested:
+                if not (_factory_foreground() and owner.factory_menu_ready()):
+                    raise BoxError(_FACTORY_OWNER_REQUIRED)
+                try:
+                    if __package__:
+                        from .factory_terminal import OwnerMenu
+                    else:
+                        from factory_terminal import OwnerMenu
+                    factory_menu = OwnerMenu(sys.modules[__name__], path, data, owner)
+                    factory_menu.start()
+                except (
+                    BoxError,
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    ImportError,
+                    subprocess.SubprocessError,
+                ):
+                    raise BoxError(
+                        "Factory could not start for this owner. Check 'oc-box factory status' from the host."
+                    ) from None
             if not lifecycle_output.concise():
                 startup_output.line(
                     "oc-box: Opening OpenCode; plugins and MCP servers may need time to initialize.",
@@ -7466,6 +7517,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     interactive=True,
                     ui_owner=True,
                     file_preview=file_open,
+                    **(
+                        {"factory_open": factory_menu.open}
+                        if factory_menu is not None
+                        else {}
+                    ),
                     **({"activity_timeline": True} if activity_timeline else {}),
                     **({"inline_timestamps": True} if inline_timestamps else {}),
                     **(
@@ -7509,8 +7565,18 @@ def launch_client(path, data, args, version, exported, owner=None):
             if owner:
                 owner.wait_clients()
         finally:
-            if live_sync is not None:
-                live_sync_stop = live_sync.stop(timeout=35.0)
+            earlier_failure = sys.exc_info()[0] is not None
+            try:
+                if factory_menu is not None:
+                    factory_menu.close()
+            except (BoxError, OSError, ValueError, RuntimeError):
+                message = "Factory shutdown could not be verified."
+                if not earlier_failure:
+                    raise BoxError(message) from None
+                startup_output.line(f"oc-box: {message}", file=sys.stderr, flush=True)
+            finally:
+                if live_sync is not None:
+                    live_sync_stop = live_sync.stop(timeout=35.0)
     if owner:
         owner._client_exit_code = code
     handoff = history_sync_policy.collect_live_sync_handoff(
@@ -8229,6 +8295,11 @@ def parser():
         "--model",
         metavar="PROVIDER/MODEL",
         help="choose the native OpenCode model for the launch; use provider/model syntax",
+    )
+    result.add_argument(
+        "--factory",
+        action="store_true",
+        help="open the Factory menu for this owning host OpenCode 2.x TUI launch",
     )
     image_preview_choice = result.add_mutually_exclusive_group()
     image_preview_choice.add_argument(
@@ -9611,6 +9682,17 @@ def _validate_standalone_options(args):
 
 
 def _main_command(args, argv):
+    if getattr(args, "factory", False) and (
+        args.command != "start"
+        or _informational_request(args)
+        or args.lifecycle_diagnostics
+        or args.capture_preparation
+        or os.environ.get("OC_BOX_CONTAINER") == "1"
+        or os.path.lexists("/.dockerenv")
+        or os.path.lexists("/run/.containerenv")
+        or not _factory_foreground()
+    ):
+        raise BoxError(_FACTORY_OWNER_REQUIRED)
     _validate_reset_options(args)
     _validate_standalone_options(args)
     if getattr(args, "repair_interrupted", False):
@@ -10261,6 +10343,8 @@ def _main_command(args, argv):
 
 def _workspace_command(args, argv, routing, *, owning_start_option):
     supervised = runtime_safeguard.studio_supervised() is True
+    if getattr(args, "factory", False) and supervised:
+        raise BoxError(_FACTORY_OWNER_REQUIRED)
     selection = None
     reset_selection = None
     backend_checked = False
@@ -10580,6 +10664,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 with loading_stage("Checking OpenCode version", stage="version"):
                     version = detect_opencode_release(isolated=args.command == "web")
         opencode_compat.require_runtime_release(version)
+        if getattr(args, "factory", False) and not native_tabs.supports_web_tabs(
+            version
+        ):
+            raise BoxError(_FACTORY_VERSION_REQUIRED)
         if args.command == "web":
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
@@ -10770,6 +10858,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                     "Studio conversion supervision requires an eligible owning start."
                 )
             recheck_route()
+            if getattr(args, "factory", False):
+                raise BoxError(
+                    "--factory requires the owning TUI. Exit the current owner before using 'oc-box start --factory'."
+                )
             if any(
                 (
                     args.new,
@@ -11194,6 +11286,7 @@ def _locked_workspace_command(
         _validate_web_release(args, args._opencode_release)
     if (
         args.image_preview
+        or getattr(args, "factory", False)
         or getattr(args, "host_file_open", None) is True
         or args.host_drop is True
         or effective_host_clipboard(args)
@@ -11202,6 +11295,10 @@ def _locked_workspace_command(
         or getattr(args, "features_sidebar", None) is not None
     ):
         version = resolve_workspace_version(data, args)
+        if getattr(args, "factory", False) and not native_tabs.supports_web_tabs(
+            version
+        ):
+            raise BoxError(_FACTORY_VERSION_REQUIRED)
         if args.image_preview:
             if opencode_compat.major(version) != 2:
                 raise BoxError("--image-preview requires native OpenCode 2.x.")

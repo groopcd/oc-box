@@ -154,7 +154,7 @@ _oc_box()
 
     case $command in
         create) options="$help --project $standalone_create $create_launch $launch_logs $preparation" ;;
-        start) options="$help $selectors $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
+        start) options="$help $selectors $launch $launch_logs $preparation --factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
         reset) options="$help $selectors ${launch/--import-session /} --opencode-version --verify-runtime --no-verify-runtime $launch_logs $preparation $reset" ;;
         sync) options="$help $selectors $launch_logs $preparation --persisted --repair-interrupted --cpus --memory --pids-limit" ;;
         stop) options="$help $selectors $launch_logs" ;;
@@ -205,7 +205,7 @@ _oc_box()
             (( positional == 0 )) && options+=' activity-timeline inline-timestamps'
             (( positional == 1 )) && options+=' on off' ;;
         list|distros|runtime-check) options=$help ;;
-        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
+        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
     esac
     if (( ! ended )); then
         _oc_box_words "$options"
