@@ -7274,7 +7274,7 @@ def _factory_foreground():
 
 
 def launch_client(path, data, args, version, exported, owner=None):
-    factory_requested = getattr(args, "factory", False)
+    factory_requested = getattr(args, "factory", False) is True
     if factory_requested and (
         args.command != "start"
         or type(owner) is not workspace_service.Owner
