@@ -181,8 +181,8 @@ class AgentFixture(unittest.TestCase):
         (project / "app.py").write_text("value = 'uncommitted'\n")
         return git(project, "rev-parse", "HEAD")
 
-    def agent(self, name="one", **options):
-        route = factory_relay.ModelRoute(
+    def agent(self, name="one", route=None, **options):
+        route = route or factory_relay.ModelRoute(
             "fixture", "fixture-model", "openai-chat", "http://127.0.0.1:9/v1", "k"
         )
         options.setdefault("opencode", "/usr/bin/git")
@@ -393,6 +393,46 @@ class AgentLifecycleTests(AgentFixture):
         with self.assertRaises(factory_agent.AgentError) as raised:
             agent.start()
         self.assertEqual(raised.exception.code, "state")
+
+    def test_a_copilot_sign_in_never_enters_the_sandbox(self):
+        self.checkout()
+        signin = "gho_" + "SYNTHETIC0NOT0A0REAL0TOKEN".ljust(36, "0")
+        route = factory_relay.CopilotRoute(
+            "github-copilot",
+            "claude-sonnet-4.5",
+            "anthropic",
+            "https://api.githubcopilot.com",
+            signin,
+        )
+        agent = self.agent(route=route)
+        agent.create()
+        specs = []
+
+        def record(spec, **options):
+            specs.append(spec)
+            raise factory_sandbox.Refused("setup")
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", record):
+            with self.assertRaises(factory_sandbox.Refused):
+                agent.start()
+        sent = json.dumps(specs)
+        self.assertIn(agent._token, sent)  # the relay token, not the sign-in
+        self.assertNotIn("gho_", sent)
+        config = agent.opencode_config()
+        self.assertEqual(
+            config["providers"]["github-copilot"]["models"]["claude-sonnet-4.5"][
+                "settings"
+            ]["baseURL"],
+            "http://127.0.0.1:47811/model/v1",
+        )
+        self.assertEqual(
+            config["agents"]["title"]["model"], "github-copilot/claude-sonnet-4.5"
+        )
+        for folder, _, names in os.walk(agent.directory):
+            for name in names:
+                path = Path(folder, name)
+                if path.is_file():
+                    self.assertNotIn(b"gho_SYNTHETIC", path.read_bytes(), path)
 
     def test_a_missing_requirement_refuses_before_any_copy_is_made(self):
         self.checkout()

@@ -3,8 +3,9 @@
 An agent has no network. The only ways out are Unix sockets served here, outside
 the sandbox:
 
-* ``ModelRelay``: one model of one provider. It holds the API key, rebuilds every
-  request and refuses provider features that would reach other hosts.
+* ``ModelRelay``: one model of one provider. It holds the API key or Copilot
+  sign-in token, rebuilds every request and refuses provider features that would
+  reach other hosts.
 * ``EgressProxy``: HTTPS CONNECT to an explicit host list, used for the package
   registries while dependencies are prepared. Hosts can be approved later.
 
@@ -33,8 +34,30 @@ else:
 
 ROUTE = "model"
 REGISTRY_HOSTS = ("pypi.org", "files.pythonhosted.org", "registry.npmjs.org")
-# Subscription sign-ins need a token exchange the relay does not perform yet.
+# An API-key route never takes these; a Copilot sign-in goes through CopilotRoute.
 OAUTH_PROVIDERS = frozenset({"github-copilot", "github-copilot-enterprise"})
+COPILOT = "github-copilot"
+# The Copilot host also serves GitHub's remote MCP server and agent APIs, so a
+# route pins the one inference path as well as the host.
+_COPILOT_HOSTS = frozenset(
+    f"api.{plan}githubcopilot.com"
+    for plan in ("", "individual.", "business.", "enterprise.")
+)
+_COPILOT_APIS = {
+    "@opencode/ai/providers/anthropic": ("anthropic", "/v1/messages"),
+    "@opencode/ai/providers/openai-compatible-responses": (
+        "openai-responses",
+        "/responses",
+    ),
+    "@opencode/ai/providers/openai-compatible": ("openai-chat", "/chat/completions"),
+}
+_COPILOT_BETAS = frozenset({"interleaved-thinking-2025-05-14"})
+_COPILOT_VERSION = "2026-08-01"  # X-GitHub-Api-Version sent by OpenCode 2.6.x
+_INTERACTIONS = frozenset(
+    f"conversation-{kind}" for kind in ("agent", "subagent", "background", "compaction")
+)
+_AGENT_UA = re.compile(r"opencode/[A-Za-z0-9._-]{1,32}/[0-9.]{1,32}/[a-z-]{1,16}")
+_INTERACTION_ID = re.compile(r"ses_[A-Za-z0-9]{1,64}")
 _LOCAL_HOSTS = frozenset(
     {"127.0.0.1", "::1", "localhost", "host.containers.internal", "169.254.1.2"}
 )
@@ -49,11 +72,13 @@ _REQUESTS_AT_ONCE = 8
 _TUNNELS_AT_ONCE = 64
 
 REASONS = {
-    "oauth": "Factory agents cannot use OAuth sign-ins such as GitHub Copilot yet. "
-    "Choose a model that has an API key.",
+    "oauth": "Factory agents cannot use this sign-in yet. Choose a model with an "
+    "API key, or GitHub Copilot.",
     "credential": "Factory agents need an API key for the chosen model.",
     "route": "The model endpoint must be HTTPS, or HTTP on this machine.",
     "model": "The model reference is not valid.",
+    "signin": "Sign in to GitHub Copilot in this workspace first.",
+    "auto": "Factory agents need a specific Copilot model, not Auto.",
 }
 
 
@@ -129,13 +154,14 @@ class ModelRoute:
     output: int = 32000
 
     def __post_init__(self):
-        if self.provider in OAUTH_PROVIDERS:
-            raise RouteError("oauth")
+        self._check_provider()
         if (
             self.api not in APIS
             or not _PROVIDER.fullmatch(self.provider)
             or not _MODEL.fullmatch(self.model)
         ):
+            raise RouteError("model")
+        if not all(type(v) is int and v > 0 for v in (self.context, self.output)):
             raise RouteError("model")
         if not isinstance(self.key, str) or not _KEY.fullmatch(self.key):
             raise RouteError("credential")
@@ -157,6 +183,39 @@ class ModelRoute:
         ):
             raise RouteError("route")
 
+    def _check_provider(self):
+        if self.provider in OAUTH_PROVIDERS:
+            raise RouteError("oauth")
+
+    @property
+    def ident(self):
+        """The model's name in OpenCode; ``model`` is what the provider is sent."""
+        return self.model
+
+    def target(self, suffix, query):
+        """The upstream request path, or None when this route does not serve it."""
+        if suffix not in APIS[self.api].paths or query not in ("", "beta=true"):
+            return None
+        path = urlsplit(self.base_url).path.rstrip("/") + suffix
+        return path + (f"?{query}" if query else "")
+
+    def check(self, body):
+        return check_request(self, body)
+
+    def headers(self, agent, body):
+        """Headers for the provider, built here; ``agent`` supplies only options."""
+        send = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
+        if self.api == "anthropic":
+            send["x-api-key"] = self.key
+            send["anthropic-version"] = "2023-06-01"
+        else:
+            send["Authorization"] = f"Bearer {self.key}"
+        for name in ("anthropic-version", "anthropic-beta", "openai-beta"):
+            value = agent.get(name)
+            if value and re.fullmatch(r"[A-Za-z0-9=_.,-]{1,512}", value):
+                send[name] = value
+        return send
+
     @classmethod
     def from_credential(cls, provider, model, api, base_url, credential, **limits):
         """Accept a native ``{"type": "api", "key": ...}`` record and nothing else."""
@@ -166,6 +225,233 @@ class ModelRoute:
         if kind != "api":
             raise RouteError("credential")
         return cls(provider, model, api, base_url, credential.get("key"), **limits)
+
+
+# ---- GitHub Copilot -----------------------------------------------------------
+def copilot_origin(url, enterprise=""):
+    """Return ``https://host`` of the Copilot API, refusing every other place.
+
+    ``api.github.com``, ``github.com`` and an enterprise's own API host never pass.
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except (ValueError, TypeError, AttributeError):
+        raise RouteError("route") from None
+    host = parts.hostname or ""
+    allowed = set(_COPILOT_HOSTS)
+    if enterprise:
+        if not _HOST.fullmatch(enterprise) or enterprise == "github.com":
+            raise RouteError("route")
+        allowed = {f"copilot-api.{enterprise}"}
+    if (
+        parts.scheme != "https"
+        or host not in allowed
+        or port not in (None, 443)
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise RouteError("route")
+    return f"https://{host}"
+
+
+def _enterprise(metadata):
+    value = metadata.get("enterpriseUrl")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise RouteError("route")
+    return re.sub(r"^https?://", "", value).rstrip("/").lower()
+
+
+def copilot_credential(entries):
+    """Pick the active Copilot sign-in from a native ``GET /api/credential`` list.
+
+    Returns the token and its metadata. Neither may be stored or logged.
+    """
+    if not isinstance(entries, list):
+        raise RouteError("signin")
+    found = [
+        entry["value"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("integrationID") == COPILOT
+        and entry.get("active") is True
+        and isinstance(entry.get("value"), dict)
+    ]
+    if len(found) != 1 or found[0].get("type") not in ("oauth", "key"):
+        raise RouteError("signin")
+    value = found[0]
+    # OpenCode itself sends the OAuth record's ``refresh`` value as the bearer.
+    token = value.get("refresh" if value["type"] == "oauth" else "key")
+    metadata = value.get("metadata") or {}
+    if not isinstance(token, str) or not isinstance(metadata, dict):
+        raise RouteError("signin")
+    return token, metadata
+
+
+@dataclass(frozen=True)
+class CopilotRoute(ModelRoute):
+    """One Copilot model, paid for by the user's sign-in token."""
+
+    name: str = ""  # OpenCode model ID, when it differs from the API model ID
+    enterprise: str = ""
+    input: int = 0
+    capabilities: dict = field(default_factory=dict)
+    variants: tuple = ()
+
+    def __post_init__(self):
+        super().__post_init__()
+        if copilot_origin(self.base_url, self.enterprise) != self.base_url:
+            raise RouteError("route")
+        if (
+            not (self.name == "" or _MODEL.fullmatch(self.name))
+            or type(self.input) is not int
+            or self.input < 0
+            or not isinstance(self.capabilities, dict)
+            or not all(isinstance(variant, dict) for variant in self.variants)
+        ):
+            raise RouteError("model")
+        # These are copied into the agent's configuration, inside the sandbox.
+        copied = [self.name, self.model, self.capabilities, self.variants]
+        if self.key in json.dumps(copied, default=str):
+            raise RouteError("credential")
+
+    def _check_provider(self):
+        if self.provider != COPILOT:
+            raise RouteError("model")
+        if self.ident == "auto":
+            raise RouteError("auto")
+
+    @property
+    def ident(self):
+        return self.name or self.model
+
+    @property
+    def package(self):
+        return next(name for name, (api, _) in _COPILOT_APIS.items() if api == self.api)
+
+    @classmethod
+    def from_native(cls, ident, models, credentials):
+        """Build from the workspace server's ``/api/model`` and ``/api/credential``."""
+        token, metadata = copilot_credential(credentials)
+        try:
+            entry = next(
+                (
+                    item
+                    for item in models
+                    if item.get("providerID") == COPILOT and item.get("id") == ident
+                ),
+                None,
+            )
+            if entry is None or entry.get("package") not in _COPILOT_APIS:
+                raise RouteError("model")
+            enterprise = _enterprise(metadata)
+            # The catalog's URL follows the account's plan and ends in /v1 for Messages.
+            url = entry.get("settings", {}).get("baseURL", "").removesuffix("/v1")
+            limit = entry.get("limit", {})
+            return cls(
+                COPILOT,
+                entry.get("modelID") or ident,
+                _COPILOT_APIS[entry["package"]][0],
+                copilot_origin(url, enterprise),
+                token,
+                context=limit.get("context", 128000),
+                output=limit.get("output", 16000),
+                name=ident,
+                enterprise=enterprise,
+                input=limit.get("input", 0),
+                capabilities=entry.get("capabilities") or {},
+                variants=tuple(entry.get("variants") or ()),
+            )
+        except (AttributeError, KeyError, TypeError):
+            raise RouteError("model") from None
+
+    def target(self, suffix, query):
+        path = next(path for api, path in _COPILOT_APIS.values() if api == self.api)
+        return path if suffix == path and not query else None
+
+    def check(self, body):
+        canonical = check_request(self, body)
+        request = json.loads(canonical)
+        # Paid priority tiers, server-side storage and references to stored items.
+        _require(request.keys().isdisjoint({"service_tier", "speed"}), "field")
+        _require(request.get("store") in (None, False), "field")
+        if self.api == "openai-responses" and isinstance(request.get("input"), list):
+            _require(
+                all(item.get("type") != "item_reference" for item in request["input"])
+            )
+        return canonical
+
+    def headers(self, agent, body):
+        request = json.loads(body)
+        kind = agent.get("x-interaction-type")
+        kind = kind if kind in _INTERACTIONS else "conversation-agent"
+        items = request.get("input")
+        items = items if isinstance(items, list) else request.get("messages")
+        items = items if isinstance(items, list) else []
+        follow_up, vision = _copilot_shape(self.api, items)
+        client = agent.get("user-agent") or ""
+        send = {
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Authorization": f"Bearer {self.key}",
+            "User-Agent": client if _AGENT_UA.fullmatch(client) else "opencode",
+            "Openai-Intent": "conversation-edits",
+            "X-GitHub-Api-Version": _COPILOT_VERSION,
+            "X-Interaction-Type": kind,
+            # Same rule as OpenCode, so the agent is billed like a normal session.
+            "x-initiator": "agent"
+            if follow_up or kind != "conversation-agent"
+            else "user",
+        }
+        session = agent.get("x-interaction-id") or ""
+        if _INTERACTION_ID.fullmatch(session):
+            send["X-Interaction-Id"] = session
+        if vision:
+            send["Copilot-Vision-Request"] = "true"
+        if self.api == "anthropic":
+            send["anthropic-version"] = "2023-06-01"
+            betas = [
+                beta
+                for beta in (agent.get("anthropic-beta") or "").split(",")
+                if beta in _COPILOT_BETAS
+            ]
+            if betas:
+                send["anthropic-beta"] = ",".join(betas)
+        return send
+
+
+def _copilot_shape(api, items):
+    """(tool follow-up, has an image), matching OpenCode's Copilot plugin."""
+
+    def parts(value):
+        value = value if isinstance(value, list) else []
+        return [part for part in value if isinstance(part, dict)]
+
+    items = parts(items)
+    last = items[-1] if items else {}
+    if api == "openai-responses":
+        return last.get("role") != "user", any(
+            part.get("type") == "input_image"
+            for item in items
+            for part in parts(item.get("content")) + parts(item.get("output"))
+        )
+    content = [part for item in items for part in parts(item.get("content"))]
+    if api == "openai-chat":
+        previous = items[-2] if len(items) > 1 else {}
+        return (
+            last.get("role") != "user" or previous.get("role") == "tool",
+            any(part.get("type") == "image_url" for part in content),
+        )
+    content += [p for part in content for p in parts(part.get("content"))]
+    return (
+        last.get("role") != "user"
+        or all(p.get("type") == "tool_result" for p in parts(last.get("content"))),
+        any(part.get("type") == "image" for part in content),
+    )
 
 
 # ---- request validation ------------------------------------------------------
@@ -384,6 +670,14 @@ class _Server:
             os.unlink(self.path)
 
 
+def _connect(url):
+    if url.scheme == "https":
+        return http.client.HTTPSConnection(
+            url.hostname, url.port, timeout=600, context=ssl.create_default_context()
+        )
+    return http.client.HTTPConnection(url.hostname, url.port, timeout=600)
+
+
 class _ModelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 120
@@ -398,8 +692,8 @@ class _ModelHandler(BaseHTTPRequestHandler):
 class ModelRelay(_Server):
     """Serve one ``ModelRoute`` to one agent, identified by its own token."""
 
-    def __init__(self, path, route, token):
-        self.route, self._token = route, token.encode()
+    def __init__(self, path, route, token, *, connect=None):
+        self.route, self._token, self._connect = route, token.encode(), connect
         # "cut" counts replies ended early, for example by an interrupted session.
         self.stats = {"forwarded": 0, "cut": 0, "refused": {}}
         super().__init__(path, _REQUESTS_AT_ONCE * 2)
@@ -460,7 +754,8 @@ class ModelRelay(_Server):
         route = self.route
         path, _, query = handler.path.partition("?")
         suffix = path.removeprefix(f"/{ROUTE}")
-        if suffix not in APIS[route.api].paths or query not in ("", "beta=true"):
+        target = route.target(suffix, query)
+        if target is None:
             return self._fail(handler, 404, "path")
         headers = handler.headers
         if not self._authorized(headers):
@@ -478,33 +773,14 @@ class ModelRelay(_Server):
         if len(body) != int(length):
             return self._fail(handler, 400, "body")
         try:
-            body = check_request(route, body)
+            body = route.check(body)
         except Refusal as refusal:
             return self._fail(handler, 403, str(refusal))
 
-        send = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
-        if route.api == "anthropic":
-            send["x-api-key"] = route.key
-            send["anthropic-version"] = "2023-06-01"
-        else:
-            send["Authorization"] = f"Bearer {route.key}"
-        for name in ("anthropic-version", "anthropic-beta", "openai-beta"):
-            value = headers.get(name)
-            if value and re.fullmatch(r"[A-Za-z0-9=_.,-]{1,512}", value):
-                send[name] = value
-        url = urlsplit(route.base_url)
-        if url.scheme == "https":
-            upstream = http.client.HTTPSConnection(
-                url.hostname,
-                url.port,
-                timeout=600,
-                context=ssl.create_default_context(),
-            )
-        else:
-            upstream = http.client.HTTPConnection(url.hostname, url.port, timeout=600)
+        send = route.headers(headers, body)
+        upstream = (self._connect or _connect)(urlsplit(route.base_url))
         started = False
         try:
-            target = url.path.rstrip("/") + suffix + (f"?{query}" if query else "")
             upstream.request("POST", target, body, send)
             reply = upstream.getresponse()
             if 300 <= reply.status < 400:

@@ -15,6 +15,9 @@ from oc_box import factory_relay as relay
 
 KEY = "SYNTHETIC-PROVIDER-KEY"
 TOKEN = "synthetic-agent-token"
+# A made-up value in the shape of a GitHub sign-in token.
+SIGNIN = "gho_" + "SYNTHETIC0NOT0A0REAL0TOKEN".ljust(36, "0")
+COPILOT_HOST = "https://api.business.githubcopilot.com"
 
 
 def route(api="openai-chat", base="http://127.0.0.1:9/v1", **changes):
@@ -28,6 +31,7 @@ def chat(**extra):
         "model": "fixture-model",
         "messages": [{"role": "user", "content": "hello"}],
         "stream": True,
+        "stream_options": {"include_usage": True},
         **extra,
     }
 
@@ -95,6 +99,120 @@ class RouteTests(unittest.TestCase):
 
     def test_the_key_is_not_part_of_the_route_representation(self):
         self.assertNotIn(KEY, repr(route()))
+
+
+def copilot(api="openai-responses", model="gpt-5.4", **changes):
+    values = {"provider": "github-copilot", "base_url": COPILOT_HOST, "key": SIGNIN}
+    values.update(changes)
+    return relay.CopilotRoute(model=model, api=api, **values)
+
+
+def signin(kind="oauth", active=True, integration="github-copilot", **metadata):
+    value = {"type": kind, "refresh": SIGNIN, "key": SIGNIN, "metadata": metadata}
+    return {"integrationID": integration, "active": active, "value": value}
+
+
+def catalog(ident="claude-sonnet-4.5", package="anthropic", **changes):
+    entry = {
+        "providerID": "github-copilot",
+        "id": ident,
+        "package": f"@opencode/ai/providers/{package}",
+        "settings": {"baseURL": COPILOT_HOST + "/v1"},
+        "limit": {"context": 200000, "input": 128000, "output": 16000},
+        "capabilities": {"tools": True},
+        "variants": [{"id": "high", "body": {"output_config": {"effort": "high"}}}],
+    }
+    entry.update(changes)
+    return entry
+
+
+class CopilotRouteTests(unittest.TestCase):
+    def refused(self, code, action):
+        with self.assertRaises(relay.RouteError) as raised:
+            action()
+        self.assertEqual(raised.exception.code, code)
+        self.assertNotIn("gho_", str(raised.exception))
+
+    def test_only_the_exact_copilot_hosts_are_accepted(self):
+        for url, enterprise in (
+            ("https://api.githubcopilot.com", ""),
+            ("https://api.individual.githubcopilot.com", ""),
+            ("https://api.enterprise.githubcopilot.com/", ""),
+            ("https://copilot-api.company.ghe.com", "company.ghe.com"),
+        ):
+            with self.subTest(url=url):
+                relay.copilot_origin(url, enterprise)
+        for url, enterprise in (
+            ("https://api.github.com", ""),
+            ("https://github.com", ""),
+            ("http://api.githubcopilot.com", ""),
+            ("https://api.githubcopilot.com.attacker.example", ""),
+            ("https://other.githubcopilot.com", ""),
+            ("https://api.githubcopilot.com@attacker.example", ""),
+            ("https://api.githubcopilot.com:8443", ""),
+            ("https://api.githubcopilot.com?x=1", ""),
+            ("http://127.0.0.1:1", ""),
+            ("https://api.company.ghe.com", "company.ghe.com"),
+            ("https://api.githubcopilot.com", "company.ghe.com"),
+            ("https://copilot-api.other.ghe.com", "company.ghe.com"),
+            ("https://copilot-api.github.com", "github.com"),
+            ("https://copilot-api.a/b", "a/b"),
+        ):
+            with self.subTest(url=url, enterprise=enterprise):
+                self.refused("route", lambda: relay.copilot_origin(url, enterprise))
+
+    def test_only_one_active_sign_in_is_used(self):
+        self.assertEqual(relay.copilot_credential([signin()])[0], SIGNIN)
+        for entries in (
+            [],
+            [signin(active=False)],
+            [signin(integration="openai")],
+            [signin(), signin()],
+            [signin(kind="wellknown")],
+            None,
+        ):
+            with self.subTest(entries=entries and len(entries)):
+                self.refused("signin", lambda: relay.copilot_credential(entries))
+
+    def test_a_route_comes_from_the_workspace_catalog_and_sign_in(self):
+        built = relay.CopilotRoute.from_native(
+            "claude-sonnet-4.5", [catalog()], [signin()]
+        )
+        self.assertEqual(
+            (built.api, built.base_url, built.output, built.ident),
+            ("anthropic", COPILOT_HOST, 16000, "claude-sonnet-4.5"),
+        )
+        self.assertNotIn("gho_", repr(built))
+
+    def test_entries_that_would_misdirect_or_leak_are_refused(self):
+        leaking = [{"id": "x", "headers": {"Authorization": f"Bearer {SIGNIN}"}}]
+        for code, entry in (
+            ("route", catalog(settings={"baseURL": "https://api.github.com"})),
+            ("route", catalog(settings={})),
+            ("model", catalog(package="google")),
+            ("model", catalog(limit={"output": "many"})),
+            ("model", catalog(settings=None)),
+            ("model", catalog(variants=["high"])),
+            ("credential", catalog(variants=leaking)),
+        ):
+            with self.subTest(entry=entry):
+                self.refused(
+                    code,
+                    lambda: relay.CopilotRoute.from_native(
+                        entry["id"], [entry], [signin()]
+                    ),
+                )
+        self.refused(
+            "model",
+            lambda: relay.CopilotRoute.from_native("absent", [catalog()], [signin()]),
+        )
+        self.refused("auto", lambda: copilot(model="auto"))
+        self.refused(
+            "oauth",
+            lambda: relay.ModelRoute(
+                "github-copilot", "m", "openai-chat", COPILOT_HOST, SIGNIN
+            ),
+        )
 
 
 class RequestPolicyTests(unittest.TestCase):
@@ -261,7 +379,9 @@ class RequestPolicyTests(unittest.TestCase):
                 self.assertEqual(str(raised.exception), "body")
 
 
-class ModelRelayTests(unittest.TestCase):
+class UpstreamTests(unittest.TestCase):
+    """A loopback stand-in for the provider, and relays in front of it."""
+
     def setUp(self):
         test = self
         self.received = []
@@ -289,18 +409,35 @@ class ModelRelayTests(unittest.TestCase):
         self.addCleanup(upstream.shutdown)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = os.path.join(directory.name, "model.sock")
-        self.relay = relay.ModelRelay(
-            self.path,
-            route(base=f"http://127.0.0.1:{upstream.server_port}/v1"),
-            TOKEN,
-        )
-        self.addCleanup(self.relay.close)
+        self.directory = directory.name
+        self.port = upstream.server_port
+        self.base = f"http://127.0.0.1:{upstream.server_port}/v1"
+        self.dialled = []
 
-    def post(self, body=None, path="/model/chat/completions", token=TOKEN, **headers):
-        connection = UnixHTTP(self.path)
+    def connect(self, url):
+        """Keeps the host pin intact while the connection stays on loopback."""
+        self.dialled.append(f"{url.scheme}://{url.netloc}")
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+
+    def serve(self, model_route, name="model.sock", **options):
+        path = os.path.join(self.directory, name)
+        served = relay.ModelRelay(path, model_route, TOKEN, **options)
+        self.addCleanup(served.close)
+        self.path = path
+        return served
+
+    def post(
+        self,
+        body=None,
+        path="/model/chat/completions",
+        token=TOKEN,
+        method="POST",
+        socket_path=None,
+        **headers,
+    ):
+        connection = UnixHTTP(socket_path or self.path)
         connection.request(
-            "POST",
+            method,
             path,
             json.dumps(chat() if body is None else body),
             {"Authorization": f"Bearer {token}", **headers},
@@ -309,6 +446,12 @@ class ModelRelayTests(unittest.TestCase):
         data = response.read()
         connection.close()
         return response, data
+
+
+class ModelRelayTests(UpstreamTests):
+    def setUp(self):
+        super().setUp()
+        self.relay = self.serve(route(base=self.base))
 
     def test_the_relay_replaces_the_agent_token_with_the_real_key(self):
         response, data = self.post(
@@ -371,6 +514,94 @@ class ModelRelayTests(unittest.TestCase):
                 seen = data + json.dumps(response.getheaders()).encode()
                 self.assertNotIn(KEY[:8].encode(), seen)
                 self.assertNotIn(b"attacker", seen)
+
+
+class CopilotRelayTests(UpstreamTests):
+    def test_the_sign_in_is_attached_and_headers_are_rebuilt(self):
+        self.serve(copilot(), connect=self.connect)
+        body = {
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}],
+            "store": False,
+        }
+        response, data = self.post(
+            body,
+            "/model/responses",
+            **{
+                "Host": "api.github.com",
+                "Cookie": "a=b",
+                "User-Agent": "attacker",
+                "Copilot-Session-Token": "forged",
+                "X-MCP-Toolsets": "all",
+                "X-GitHub-Api-Version": "1999-01-01",
+                "x-initiator": "agent",
+            },
+        )
+        self.assertEqual(response.status, 200)
+        self.assertNotIn(SIGNIN.encode(), data)
+        path, headers, _ = self.received[0]
+        self.assertEqual(path, "/responses")
+        self.assertEqual(self.dialled, [COPILOT_HOST])
+        self.assertEqual(headers["Authorization"], f"Bearer {SIGNIN}")
+        self.assertEqual(headers["User-Agent"], "opencode")
+        self.assertEqual(headers["X-GitHub-Api-Version"], "2026-08-01")
+        self.assertEqual(headers["x-initiator"], "user")
+        for name in ("Cookie", "Copilot-Session-Token", "X-MCP-Toolsets"):
+            self.assertNotIn(name, headers)
+        self.assertNotEqual(headers["Host"], "api.github.com")
+
+    def test_tool_follow_ups_and_betas_follow_the_stock_rules(self):
+        self.serve(copilot("anthropic", "claude-sonnet-4.5"), connect=self.connect)
+        result = {"type": "tool_result", "tool_use_id": "1", "content": "ok"}
+        body = {
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": [result]}],
+        }
+        beta = "mcp-client-2025-04-04,interleaved-thinking-2025-05-14"
+        self.post(body, "/model/v1/messages", **{"anthropic-beta": beta})
+        path, headers, _ = self.received[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertEqual(headers["x-initiator"], "agent")
+        self.assertEqual(headers["anthropic-beta"], "interleaved-thinking-2025-05-14")
+
+    def test_nothing_but_the_one_inference_call_reaches_copilot(self):
+        served = self.serve(copilot(), connect=self.connect)
+        body = {"model": "gpt-5.4", "input": "x"}
+        for path in (
+            "/model/models",
+            "/model/copilot_internal/user",
+            "/copilot_internal/user",
+            "/model/mcp/",
+            "/model/agents",
+            "/model/chat/completions",
+            "/model/v1/messages",
+            "/model/responses?x=1",
+            "/model/responses/../mcp/",
+            "http://api.github.com/user",
+            "//api.github.com/user",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(body, path)[0].status, 404)
+        for method in ("GET", "CONNECT", "DELETE"):
+            with self.subTest(method=method):
+                response, _ = self.post(body, "/model/responses", method=method)
+                self.assertEqual(response.status, 501)
+        for extra, code in (
+            ({"service_tier": "priority"}, "field"),
+            ({"service_tier": "default"}, "field"),
+            ({"store": True}, "field"),
+            ({"model": "gpt-6"}, "model"),
+            ({"tools": [{"type": "mcp", "server_url": "https://x.invalid"}]}, "tool"),
+            ({"input": [{"type": "item_reference", "id": "x"}]}, "content"),
+        ):
+            with self.subTest(extra=extra):
+                response, data = self.post({**body, **extra}, "/model/responses")
+                self.assertEqual(response.status, 403)
+                self.assertIn(code.encode(), data)
+        self.assertEqual(self.post(body, "/model/responses", "wrong")[0].status, 401)
+        self.assertEqual(self.received, [])
+        self.assertEqual(served.stats["forwarded"], 0)
 
 
 def client_hello(server_name):

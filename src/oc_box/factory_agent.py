@@ -649,6 +649,8 @@ class Agent:
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
         route = self.route
+        if isinstance(route, factory_relay.CopilotRoute):
+            return self._copilot_config(route)
         name = f"{route.provider}/{route.model}"
         return {
             "update": "disable",
@@ -672,6 +674,40 @@ class Agent:
                             },
                         }
                     },
+                }
+            },
+        }
+
+    def _copilot_config(self, route):
+        """No sign-in inside the sandbox: only this model, pointed at the relay."""
+        base = f"http://127.0.0.1:{MODEL_PORT}/{factory_relay.ROUTE}"
+        settings = {
+            # Messages wants /v1 in its base URL, as in OpenCode's Copilot plugin.
+            "baseURL": base + ("/v1" if route.api == "anthropic" else ""),
+            "apiKey": self._token,
+        }
+        limit = {"context": route.context, "output": route.output}
+        if route.input:
+            limit["input"] = route.input
+        model = {
+            "name": route.ident,
+            "modelID": route.model,
+            "package": route.package,
+            "settings": settings,
+            "limit": limit,
+            "variants": list(route.variants),
+        }
+        if route.capabilities:
+            model["capabilities"] = route.capabilities
+        name = f"{route.provider}/{route.ident}"
+        return {
+            "update": "disable",
+            "model": name,
+            "agents": {"title": {"model": name}},
+            "providers": {
+                route.provider: {
+                    "settings": {"apiKey": self._token},
+                    "models": {route.ident: model},
                 }
             },
         }
@@ -793,12 +829,14 @@ class Agent:
             raise AgentError("api")
         return base + session + suffix
 
-    def session(self, *, agent="build", permissions=None):
+    def session(self, *, agent="build", permissions=None, variant=None):
         body = {
             "location": {"directory": self.clone},
             "agent": agent,
-            "model": {"providerID": self.route.provider, "id": self.route.model},
+            "model": {"providerID": self.route.provider, "id": self.route.ident},
         }
+        if variant is not None:
+            body["model"]["variant"] = variant
         if permissions is not None:
             body["permissions"] = permissions
         reply = self._json("POST", "/api/session", body)

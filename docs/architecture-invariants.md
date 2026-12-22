@@ -337,8 +337,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets. The relay holds the model key,
     forwards only allowlisted, re-serialized requests (no provider-side tools or
-    remote URLs) and refuses OAuth sign-ins. Package registries are reachable
+    remote URLs) and refuses other OAuth sign-ins. Package registries are reachable
     only during preparation, before the agent first starts.
+  - GitHub Copilot uses the workspace sign-in only through `CopilotRoute`: an
+    exact Copilot API host and its one inference path (the host also serves
+    GitHub's MCP server and agent APIs), headers rebuilt from scratch, and the
+    token never in an agent's config, environment, files or logs.
   - Never run host Git or any unsandboxed process in an agent's folder, and
     never read a file there by path. Results leave as a bundle from the
     sandbox's standard output, checked in a second throwaway sandbox.
