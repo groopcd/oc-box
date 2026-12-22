@@ -260,6 +260,34 @@ os.execve(paths[major],[paths[major],*sys.argv[1:]],env)
     return binary
 
 
+@contextlib.contextmanager
+def private_native_selector(wrapper):
+    """Resolve host OpenCode only through the fixture's private selector."""
+
+    # Signatures must match the product functions they replace.
+    def release(*, isolated=False):
+        return compat.version(
+            box.run(
+                [str(wrapper), "--version"],
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                private=True,
+                timeout=15,
+            ).stdout
+        )
+
+    def command(data, *arguments):
+        return compat.command(
+            data.get("opencode_version", "1.0.0"), str(wrapper), arguments
+        )
+
+    with (
+        patch.object(box, "detect_opencode_release", side_effect=release),
+        patch.object(box, "host_command", side_effect=command),
+    ):
+        yield
+
+
 def storage_config(root):
     # Separate both persistent graphroot and transient runroot; sharing the
     # host's /run/user/.../containers runroot can mix Libpod database identities.
@@ -996,26 +1024,7 @@ def retry_downgrade(root):
             patch.dict(os.environ, isolated_env(root), clear=True),
             patch.object(vault, "vault_path", return_value=root / "vault/vault.json"),
             patch.object(Path, "home", return_value=root / "host-home"),
-            patch.object(
-                box,
-                "detect_opencode_release",
-                side_effect=lambda: compat.version(
-                    box.run(
-                        [str(wrapper), "--version"],
-                        stdin=subprocess.DEVNULL,
-                        capture=True,
-                        private=True,
-                        timeout=15,
-                    ).stdout
-                ),
-            ),
-            patch.object(
-                box,
-                "host_command",
-                side_effect=lambda data, *arguments: compat.command(
-                    data.get("opencode_version", "1.0.0"), str(wrapper), arguments
-                ),
-            ),
+            private_native_selector(wrapper),
         ):
             box.check_backend(feature="launch")
             path, source = workspace(
@@ -1311,26 +1320,7 @@ def run(root, v1, v2, distro, *, resume=False):
             patch.dict(os.environ, isolated_env(root), clear=True),
             patch.object(vault, "vault_path", return_value=root / "vault/vault.json"),
             patch.object(Path, "home", return_value=root / "host-home"),
-            patch.object(
-                box,
-                "detect_opencode_release",
-                side_effect=lambda: compat.version(
-                    box.run(
-                        [str(wrapper), "--version"],
-                        capture=True,
-                        private=True,
-                        stdin=subprocess.DEVNULL,
-                        timeout=15,
-                    ).stdout
-                ),
-            ),
-            patch.object(
-                box,
-                "host_command",
-                side_effect=lambda data, *arguments: compat.command(
-                    data.get("opencode_version", "1.0.0"), str(wrapper), arguments
-                ),
-            ),
+            private_native_selector(wrapper),
         ):
             box.check_backend(feature="launch")
             crypto.tools()
