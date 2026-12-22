@@ -295,6 +295,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   models in independent native sessions; these roles cannot edit the checkout.
   The coordinator retains run and native admission identifiers, model references,
   commit references, and closed-set state in the private workspace registry.
+  The versioned review workflow pins the diff before admitting either native
+  turn, admits both roles before polling, and joins their verified results.
+  A generation-bound start key can recover the same admitted run. An expired
+  or evicted receipt cannot authorize a duplicate start. Keep a completed role
+  available even when its sibling fails or needs reconciliation.
   Diffs and prompts use private transport and replies remain in native history.
   Reserve identifiers and persist admission intent before sending. A coordinator
   restart never replays input. Reconciliation may verify an exact outstanding
