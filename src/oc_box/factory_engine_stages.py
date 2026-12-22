@@ -10,11 +10,20 @@ hook is involved, and nothing is staged or committed. Every file to be replaced
 must hold exactly its committed content. Originals are renamed aside and new files
 linked in, with a journal in the Git folder: a failure puts the originals back,
 and ``recover`` does the same after the process was killed.
+
+Recovery, for the coordinator. It changes the checkout, so only on the user's
+request: ``factory_orch_stages.run_recover(ctx)``, which calls ``stage-recover``
+with ``{}``. It needs no run data, so any engine of the workspace will do. Offer
+it when apply reports an unfinished apply (``code`` ``interrupted``), ends
+uncertain, or a run was left ``applying``. Reply: ``{"state": "clean" |
+"restored" | "applied", "kept": [path], "saved": [[path, place]]}`` or
+``{"state": "incomplete", "code", "paths"}``; calling again is safe. ``kept``
+paths hold content the user changed, which was left alone. ``saved`` originals
+could not go back and are at ``place`` below the Git folder.
 """
 
 import base64
 import contextlib
-import difflib
 import errno
 import fcntl
 import hashlib
@@ -1263,15 +1272,16 @@ if not {name(path) for path in changed if path} <= conflicted:
 
 
 def markers(commit, path):
+    # Counted by kind: an existing "=======" line must not excuse a "<<<<<<<".
     shown = run("cat-file", "blob", commit + ":" + path, stderr=subprocess.DEVNULL)
-    if shown.returncode:
-        return 0
-    pattern = rb"(?m)^(?:(?:<{7}|>{7}|\|{7})(?: [^\n]*)?|={7})\r?$"
-    return len(re.findall(pattern, shown.stdout))
+    content = b"" if shown.returncode else shown.stdout
+    kinds = (rb"<{7}(?: [^\n]*)?", rb">{7}(?: [^\n]*)?", rb"\|{7}(?: [^\n]*)?", rb"={7}")
+    return [len(re.findall(rb"(?m)^" + kind + rb"\r?$", content)) for kind in kinds]
 
 
-if any(markers(resolved, path) > markers(base, path) for path in conflicted):
-    done({"error": "conflicts"})
+for path in conflicted:
+    if any(map(int.__gt__, markers(resolved, path), markers(base, path))):
+        done({"error": "conflicts"})
 if tree(resolved) == tree(base):
     done({"empty": True})
 commit = commit_on(base, tree(resolved))
@@ -1283,8 +1293,8 @@ done({"head": commit})
 _DERIVE_SCRIPT = (
     _PRELUDE
     + r"""
-base, limit = args[0], int(args[1])
-(data,) = frames()
+base, limit, shown = args[0], int(args[1]), int(args[2])
+data, excludes = frames()
 head = fetch(data, "refs/factory/combined")
 if text("rev-list", "--parents", "-n", "1", head).split() != [head, base]:
     done({"error": "artifact"})
@@ -1307,48 +1317,138 @@ for side in (0, 1):
         done({"error": "artifact"})
 contents = {}
 for oid in set(blob_ids(0) + blob_ids(1)):
-    contents[oid] = base64.b64encode(git("cat-file", "blob", oid)).decode("ascii")
+    contents[oid] = git("cat-file", "blob", oid)
+
+
+def encoded(data):
+    return None if data is None else base64.b64encode(data).decode("ascii")
+
+
+# The diff is Git's: a pure Python one can take minutes on unlucky input.
+empty = git("hash-object", "-w", "--stdin", input=b"").decode("ascii").strip()
 for entry in entries:
-    entry.extend([contents.get(entry[3]), contents.get(entry[4])])
-done({"head": head, "entries": entries})
+    sides = [contents.get(entry[3]), contents.get(entry[4])]
+    before, after = (side or b"" for side in sides)
+    hunks = b"" if before == after else None
+    if hunks is None and max(len(before), len(after)) <= shown \
+            and b"\0" not in before + after:
+        pair = [entry[3 + n] if sides[n] is not None else empty for n in (0, 1)]
+        out = git("diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                  "--text", "--unified=3", *pair)
+        start = out.find(b"\n@@")
+        hunks = out[start + 1:] if start >= 0 else b""
+        if len(hunks) > 4 * shown:
+            hunks = None
+    entry.extend([encoded(sides[0]), encoded(sides[1]), encoded(hunks)])
+
+# A folder Git would treat as a repository runs the commands in its config.
+listed = {}
+for path in git("ls-tree", "-r", "-z", "--name-only", head).split(b"\0"):
+    parts = name(path).split("/")
+    for index in range(1, len(parts)):
+        folder = "/".join(parts[:index])
+        listed.setdefault(folder, set()).add(parts[index].casefold())
+layouts = {folder for folder, names in listed.items()
+           if "head" in names and ("commondir" in names or {"objects", "refs"} <= names)}
+bare = [e[0] for e in entries if e[2] != "000000" and any(
+    e[0].startswith(folder + "/") for folder in layouts)]
+
+# New files the ignore rules will hide from "git status" after applying.
+git("reset", "-q", "--hard", head)
+with open(os.path.join(clone, ".git", "info", "exclude"), "wb") as handle:
+    handle.write(excludes)
+added = b"".join(os.fsencode(e[0]) + b"\0" for e in entries if e[1] == "000000")
+ignored = []
+if added:
+    found = run("check-ignore", "--no-index", "-z", "--stdin", input=added)
+    if found.returncode not in (0, 1):
+        done({"error": "engine"})
+    ignored = [name(path) for path in found.stdout.split(b"\0") if path]
+done({"head": head, "entries": entries, "bare": bare, "ignored": ignored})
 """
 )
 
 _LOAD_SCRIPT = (
     _PRELUDE
     + r"""
-trusted = args[0]  # the base commit for a reviewer's copy, else empty
+import shutil
+
+mode, base = args
 data, diff = frames()
 head = fetch(data, "refs/factory/combined")
-git("update-ref", "HEAD", head)
-git("reset", "-q", "--hard")
+# The copy as the user's checkout is: undo what preparing changed in it.
+git("reset", "-q", "--hard", base)
+tokens = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
+             tree(base), tree(head)).split(b"\0")
+changes = []
+for index in range(0, len(tokens) - 1, 2):
+    fields = tokens[index].decode("ascii").lstrip(":").split()
+    changes.append((fields[4], name(tokens[index + 1]), fields[1], fields[3]))
 
 
-def steers(path):
-    parts = path.lower().split("/")
-    return bool({".opencode", ".claude", ".agents"} & set(parts)) or parts[-1] in (
-        "opencode.json", "opencode.jsonc", ".mcp.json",
-        "agents.md", "claude.md", "context.md")
+def blob(oid):
+    return git("cat-file", "blob", oid)
 
 
-if trusted:
-    # A reviewer's OpenCode must not take setup, plugins or instructions from
-    # the change it is judging: that code could answer in the model's place.
-    changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
-                  tree(trusted), tree(head)).split(b"\0")
-    paths = [path for path in (name(token) for token in changed if token)
-             if steers(path)]
-    for path in paths:
+def clear(target):
+    if os.path.islink(target) or os.path.isfile(target):
+        os.unlink(target)
+    elif os.path.isdir(target):
+        shutil.rmtree(target)
+
+
+if mode == "review":
+    # A reviewer's OpenCode reads setup, plugins and instructions from the
+    # working tree, through links and references too. So the tree stays at base
+    # and the change is data beside it, under names that mean nothing to it.
+    folder = os.path.join(clone, "_factory_review")
+    clear(folder)
+    os.makedirs(os.path.join(folder, "new"))
+    index = []
+    for number, (status, path, new_mode, oid) in enumerate(changes, 1):
+        copy = None
+        if new_mode not in ("000000", "160000"):
+            label = os.fsencode(os.path.basename(path))[:80].decode("utf-8", "ignore")
+            copy = "new/%04d-%s.factory-new" % (number, label)
+            with open(os.path.join(folder, copy), "wb") as handle:
+                handle.write(blob(oid))
+        index.append(json.dumps([status, new_mode, path, copy]))
+    with open(os.path.join(folder, "index.txt"), "w") as handle:
+        handle.write("\n".join(index) + "\n")
+    with open(os.path.join(folder, "changes.diff"), "wb") as handle:
+        handle.write(diff)
+else:
+    # Exactly the bytes apply writes: no attribute may convert them.
+    git("update-ref", "HEAD", head)
+    git("read-tree", head)
+    for status, path, new_mode, oid in changes:
         target = os.path.join(clone, path)
         if os.path.islink(target) or os.path.isfile(target):
             os.unlink(target)
-    for path in paths:
-        if run("cat-file", "-e", trusted + ":" + path,
-               stderr=subprocess.DEVNULL).returncode == 0:
-            git("--literal-pathspecs", "checkout", "-q", trusted, "--", path)
-if diff:
-    with open(os.path.join(clone, ".git", "factory-review.diff"), "wb") as handle:
-        handle.write(diff)
+    for status, path, new_mode, oid in changes:
+        parent = os.path.dirname(path)
+        while new_mode == "000000" and parent:
+            try:
+                os.rmdir(os.path.join(clone, parent))
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+    for status, path, new_mode, oid in changes:
+        if new_mode == "000000":
+            continue
+        target = os.path.join(clone, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if new_mode == "160000":
+            os.makedirs(target, exist_ok=True)
+            continue
+        clear(target)
+        if new_mode == "120000":
+            os.symlink(blob(oid), os.fsencode(target))
+            continue
+        with open(target, "xb") as handle:
+            handle.write(blob(oid))
+            if new_mode == "100755":
+                os.fchmod(handle.fileno(), 0o755)
 done({"head": head})
 """
 )
@@ -1461,15 +1561,30 @@ def _visible(text):
     )
 
 
-def _lines(data):
-    parts = data.decode("utf-8").split("\n")
-    lines = [_visible(part) + "\n" for part in parts[:-1]]
-    if parts[-1]:
-        lines.append(_visible(parts[-1]) + "\n\\ No newline at end of file\n")
-    return lines
+# Highest first: only the first hundred are listed.
+_SEVERITY = (
+    "opencode",
+    "git-hook",
+    "ignored",
+    "submodule",
+    "ci",
+    "tooling",
+    "symlink",
+    "build",
+    "ignore-rules",
+    "executable",
+    "script",
+    "not-shown",
+)
 
 
-def _section(path, old, new):
+def _severity(flag):
+    path, category = flag
+    rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
+    return rank, path
+
+
+def _section(path, old, new, hunks, note=""):
     """``(diff text, lines added, lines removed, content left out)``."""
     label = _visible(path)
     header = f"diff --git a/{label} b/{label}\n"
@@ -1479,36 +1594,33 @@ def _section(path, old, new):
         header += f"deleted file mode {old[0]}\n"
     elif old[0] != new[0]:
         header += f"old mode {old[0]}\nnew mode {new[0]}\n"
+    header += note
     before, after = old[2] if old else b"", new[2] if new else b""
     if before == after:
         return header, 0, 0, False
-    if max(len(before), len(after)) <= _FILE_SHOWN and b"\0" not in before + after:
+    if hunks is not None:
         with contextlib.suppress(UnicodeError):
-            body = list(
-                difflib.unified_diff(
-                    _lines(before),
-                    _lines(after),
-                    "/dev/null" if old is None else f"a/{label}",
-                    "/dev/null" if new is None else f"b/{label}",
-                )
-            )
-            added = sum(line.startswith("+") for line in body[2:])
-            removed = sum(line.startswith("-") for line in body[2:])
-            return header + "".join(body), added, removed, False
-    note = (
+            lines = [_visible(line) for line in hunks.decode("utf-8").split("\n")]
+            added = sum(line.startswith("+") for line in lines)
+            removed = sum(line.startswith("-") for line in lines)
+            first = "/dev/null" if old is None else f"a/{label}"
+            second = "/dev/null" if new is None else f"b/{label}"
+            body = f"--- {first}\n+++ {second}\n" + "\n".join(lines)
+            return header + body, added, removed, False
+    summary = (
         f"Content not shown (binary or large): {len(before)} -> {len(after)} bytes, "
         f"new sha256 {hashlib.sha256(after).hexdigest()}\n"
     )
-    return header + note, None, None, True
+    return header + summary, None, None, True
 
 
 def _changes(entries, base):
-    """``(path, old, new)`` with each side ``(mode, object, content)`` or None."""
+    """``(path, old, new, hunks)``; a side is ``(mode, object, content)`` or None."""
     algorithm = "sha1" if len(base) == 40 else "sha256"
     if not 0 < len(entries) <= MAX_ENTRIES:
         raise StageError("artifact")
     changes = []
-    for path, old_mode, new_mode, old_oid, new_oid, *encoded in entries:
+    for path, old_mode, new_mode, old_oid, new_oid, *encoded, hunks in entries:
         sides = []
         for mode, oid, content in zip(
             (old_mode, new_mode), (old_oid, new_oid), encoded
@@ -1519,11 +1631,35 @@ def _changes(entries, base):
                 if blob.hexdigest() != oid:
                     raise StageError("artifact")
             sides.append(None if mode == "000000" else (mode, oid, data))
-        changes.append((path, *sides))
+        if hunks is not None:
+            hunks = base64.b64decode(hunks, validate=True)
+        changes.append((path, *sides, hunks))
     return changes
 
 
-def _derive(engine, base):
+def _local_rules(project):
+    """The checkout's own ignore rules and its hook folder, if inside it."""
+    info = _git(
+        project,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+    ).rstrip("\n")
+    named = _config(project, "core.excludesFile", "path") or "~/.config/git/ignore"
+    rules = b""
+    for path in (os.path.join(project, os.path.expanduser(named)), info):
+        with contextlib.suppress(OSError):
+            if os.path.isfile(path):
+                with open(path, "rb") as handle:
+                    rules += handle.read(1 << 20) + b"\n"
+    hooks = _config(project, "core.hooksPath", "path")
+    if hooks:
+        hooks = os.path.relpath(os.path.join(project, hooks), project)
+    return rules, hooks
+
+
+def _derive(engine, base, excludes=b""):
     """Read the stored combined bundle again, in a fresh sandbox."""
     state = _state(engine)
     if state["base"] != base:
@@ -1533,12 +1669,12 @@ def _derive(engine, base):
             engine,
             agent,
             _DERIVE_SCRIPT,
-            [base, str(MAX_CONTENT)],
-            [_load(engine, _COMBINED)],
+            [base, str(MAX_CONTENT), str(_FILE_SHOWN)],
+            [_load(engine, _COMBINED), excludes],
         )
     if report["head"] != state["head"]:
         raise StageError("artifact")
-    return state, _changes(report["entries"], base)
+    return state, _changes(report["entries"], base), report
 
 
 def _payload(base, changes):
@@ -1551,7 +1687,7 @@ def _payload(base, changes):
                 "old": old and list(old[:2]),
                 "new": new and [new[0], base64.b64encode(new[2]).decode("ascii")],
             }
-            for path, old, new in changes
+            for path, old, new, _ in changes
         ],
     }
 
@@ -1608,15 +1744,22 @@ def _resolved(engine, args):
         if report.get("empty"):
             return {"empty": True}
         _keep(engine, agent, report["head"])
-    _save(engine, _STATE, json.dumps({**state, "head": report["head"]}).encode())
+    state = {**state, "head": report["head"], "resolved": True}
+    _save(engine, _STATE, json.dumps(state).encode())
     return {"head": report["head"]}
 
 
 def _describe(engine, args):
-    state, changes = _derive(engine, args["base"])
+    base = args["base"]
+    excludes, hooks = _local_rules(os.path.realpath(engine.project))
+    state, changes, report = _derive(engine, base, excludes)
+    ignored, layouts = set(report["ignored"]), set(report["bare"])
     files, flags, blocked, sections, size = [], set(), [], [], 0
-    for path, old, new in changes:
-        section, added, removed, hidden = _section(path, old, new)
+    for path, old, new, hunks in changes:
+        note = ""
+        if path in ignored:
+            note = "(ignored here: git status will not show this file)\n"
+        section, added, removed, hidden = _section(path, old, new, hunks, note)
         size += len(section.encode("utf-8"))
         if size > _DIFF_LIMIT:
             raise StageError("artifact")
@@ -1628,24 +1771,36 @@ def _describe(engine, args):
         files.append(
             {"path": shown, "status": status, "added": added, "removed": removed}
         )
-        for category in factory_result.categories((new or old)[0], path):
-            flags.add((shown, category))
+        found = set(factory_result.categories((new or old)[0], path))
         if path.split("/")[-1] == ".gitignore":
-            flags.add((shown, "ignore-rules"))  # can hide new files from status
+            found.add("ignore-rules")  # can hide new files from status
         if hidden:
-            flags.add((shown, "not-shown"))
+            found.add("not-shown")
+        if path in ignored:
+            found.add("ignored")
+        if hooks and (path == hooks or path.startswith(hooks + "/")):
+            found.add("git-hook")  # the checkout runs hooks from there
+        flags.update((shown, category) for category in found)
         reason = blocked_reason(
             path, old and old[0], new and new[0], new[2] if new else b""
         )
-        if reason:
-            blocked.append([shown, reason])
+        if reason or path in layouts:
+            blocked.append([shown, reason or "bare"])
+    try:  # what apply later writes must be what is shown here
+        approved = digest(_payload(base, changes))
+    except ApplyError:
+        raise StageError("artifact") from None
     _save(engine, _SHOWN, "".join(sections).encode("utf-8"))
-    _save(engine, _STATE, json.dumps({**state, "described": True}).encode())
+    state = {**state, "described": True, "digest": approved}
+    _save(engine, _STATE, json.dumps(state).encode())
     return {
         "head": state["head"],
         "files": files[:200],
         "files_total": len(files),
-        "flags": [{"path": p, "category": c} for p, c in sorted(flags)[:100]],
+        "flags": [
+            {"path": path, "category": category}
+            for path, category in sorted(flags, key=_severity)[:100]
+        ],
         "flags_total": len(flags),
         "blocked": blocked[:20],
     }
@@ -1658,26 +1813,36 @@ def _diff_page(engine, args):
     return {"text": text[start:end], "next": end if end < len(text) else None}
 
 
-def _checkout(engine, agent, *, review):
-    state, trusted, shown = _state(engine), "", b""
-    if review and state.get("described"):
-        trusted, shown = state["base"], _load(engine, _SHOWN)
-        if len(shown) <= _INLINE_DIFF:
-            shown = b""  # it is in the prompt
-    _scripted(engine, agent, _LOAD_SCRIPT, [trusted], [_load(engine, _COMBINED), shown])
+def _checkout(engine, agent, mode):
+    state, shown = _state(engine), b""
+    if mode == "review":
+        if not state.get("described"):
+            raise StageError("artifact")
+        shown = _load(engine, _SHOWN)
+    _scripted(
+        engine,
+        agent,
+        _LOAD_SCRIPT,
+        [mode, state["base"]],
+        [_load(engine, _COMBINED), shown],
+    )
 
 
 def load_bundle(engine, agent, name):
-    """Check the combined result out in a freshly created agent copy.
+    """Give a freshly created agent copy the combined result.
 
-    A resolver, before the result is described, gets the commit with conflict
-    markers as it is. A reviewer gets OpenCode setup and instruction files as
-    they were at base, and a diff too large for its prompt in
-    ``.git/factory-review.diff``.
+    Only a resolver, while a collision is unresolved, gets it checked out, with
+    its conflict markers. Everyone else is a reviewer: the working tree stays at
+    base and ``_factory_review/`` holds ``changes.diff``, ``index.txt`` and the
+    new version of each changed file under a neutral name.
     """
     if name != "combined":
         raise StageError("artifact")
-    _checkout(engine, agent, review=True)
+    state = _state(engine)
+    unresolved = state.get("conflicts") and not (
+        state.get("resolved") or state.get("described")
+    )
+    _checkout(engine, agent, "head" if unresolved else "review")
 
 
 _CHECK_COPIES = {}
@@ -1706,7 +1871,7 @@ def _checks_open(engine, args):
         if args["prepare"]:
             steps = agent.prepare(args["prepare"], timeout=_WORK_TIMEOUT)
         if side == "head":
-            _checkout(engine, agent, review=False)
+            _checkout(engine, agent, "head")
     except BaseException:
         agent.cleanup(keep_result=False)
         raise
@@ -1737,14 +1902,17 @@ def _check(engine, args):
 def _apply_stored(engine, args):
     """Write the approved commit's changes into the user's checkout."""
     base = args["base"]
-    state, changes = _derive(engine, base)
+    state, changes, _ = _derive(engine, base)
     if state["head"] != args["head"]:
         raise StageError("artifact")
-    payload = _payload(base, changes)
     try:
-        apply(os.path.realpath(engine.project), payload, digest(payload))
+        apply(
+            os.path.realpath(engine.project),
+            _payload(base, changes),
+            state.get("digest"),  # recorded when the diff was made
+        )
     except ApplyError as error:
-        doubtful = error.code in ("incomplete", "interrupted")
+        doubtful = error.code in ("incomplete", "kept")
         return {
             "state": "uncertain" if doubtful else "refused",
             "code": error.code,
@@ -1754,10 +1922,22 @@ def _apply_stored(engine, args):
 
 
 def _recover_apply(engine, args):
+    """Needs no run data: any engine for the workspace can finish an apply."""
     try:
-        return recover(os.path.realpath(engine.project))
+        result = recover(os.path.realpath(engine.project))
     except ApplyError as error:
-        return {"state": "uncertain", "code": error.code}
+        return {
+            "state": "incomplete",
+            "code": error.code,
+            "paths": [_visible(path)[:200] for path in error.paths[:20]],
+        }
+    return {
+        "state": result["state"],
+        "kept": [_visible(path)[:200] for path in result["kept"][:20]],
+        "saved": [
+            [_visible(path)[:200], place] for path, place in result["saved"][:20]
+        ],
+    }
 
 
 def _handler(function):
@@ -1766,6 +1946,8 @@ def _handler(function):
             return function(engine, args)
         except StageError as error:
             return {"error": error.reason}
+        except ApplyError:  # reading the checkout failed
+            return {"error": "engine"}
         except factory_sandbox.Refused:
             return {"error": "sandbox"}
         except factory_agent.AgentError as error:
