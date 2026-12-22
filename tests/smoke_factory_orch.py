@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""A whole orchestrator run from the CLI, with stock OpenCode and a fake model.
+
+python3 -B tests/smoke_factory_orch.py [--keep]
+
+Runs where the agent sandbox works, normally inside a workspace container. Real:
+the ``factory`` CLI, the detached coordinator started by it, its socket, the
+engine started over stdin, sandboxed stock OpenCode agents, the model relay and
+a Git checkout. Stand-ins: ``podman exec`` (the engine runs as a local process),
+the workspace owner and its container identity, and the workspace's OpenCode
+server (a throwaway one with synthetic keys and a loopback model).
+"""
+
+import argparse
+import base64
+import contextlib
+import http.client
+import io
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from oc_box import (  # noqa: E402
+    factory_cli,
+    factory_client,
+    factory_native,
+    factory_orch,
+    factory_orch_daemon,
+    factory_orch_host,
+    factory_service,
+)
+
+WORKSPACE = "7" * 32
+OPENCODE = "/opt/oc-box/runtime/bin/opencode"
+PASSWORD = "SYNTHETIC-SERVER-PASSWORD"
+CHOSEN, ENV_KEY = "SYNTHETIC-CHOSEN-KEY", "SYNTHETIC-ENV-KEY"
+# Secrets of providers that no agent uses: they must appear nowhere.
+OTHERS = (
+    "SYNTHETIC-OTHER-STORED-KEY",
+    "SYNTHETIC-OTHER-CONFIG-KEY",
+    "SYNTHETIC-OTHER-HEADER",
+    "SYNTHETIC-OTHER-ENV-KEY",
+)
+NOTE = "greet(name) returns Hello, <name>!"
+GREET = 'def greet(name):\n    return f"Hello, {name}!"\n'
+TEST = """import unittest
+
+from greet import greet
+
+
+class GreetTests(unittest.TestCase):
+    def test_greets(self):
+        self.assertEqual(greet("Ada"), "Hello, Ada!")
+"""
+FAILURES = []
+
+
+def check(label, condition, detail=""):
+    print(f"{'PASS' if condition else 'FAIL'}  {label}", flush=True)
+    if not condition:
+        FAILURES.append(label)
+        if detail:
+            print(f"      {str(detail)[-3000:]}", flush=True)
+
+
+# ---- the fake model -------------------------------------------------------------
+def _text(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return "".join(part.get("text", "") for part in content or [])
+
+
+def _write(path, content):
+    return ("write", {"path": path, "content": content})
+
+
+def _shell(command):
+    return ("shell", {"command": command})
+
+
+def _script(prompt):
+    """What an agent does, told apart by the goal and task in its prompt."""
+    if "Git conflict markers" in prompt:
+        return [_write("README.md", "A greeting project.\nFrom t1 and t2.\n")]
+    task = "t1" if "Your task (t1," in prompt else "t2"
+    if "SCENARIO-CONFLICT" in prompt:
+        return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
+    if "SCENARIO-STOP" in prompt:
+        return [_shell("sleep 61")]
+    if "SCENARIO-KILL" in prompt:
+        return [_shell("sleep 62")]
+    if task == "t1":
+        return [
+            _shell(f"printf '%s' '{GREET}' > greet.py"),
+            ("factory_note", {"to": "t2", "kind": "interface", "text": NOTE}),
+            _shell("git add greet.py && git commit -qm greet"),
+            _shell("rm -rf build"),
+        ]
+    return [
+        _shell("sleep 6"),
+        _shell("sleep 1"),
+        _shell("curl -sS -m 60 https://docs.example.test/ ; true"),
+        _write("test_greet.py", TEST),
+    ]
+
+
+def _plan(prompt):
+    checks = [{"name": "Unit tests", "argv": ["python3", "-m", "unittest"]}]
+    return {
+        "version": 1,
+        "title": "Add a greeting",
+        "summary": "One module and its test.",
+        "tasks": [
+            {"id": "t1", "name": "Module", "goal": "Add greet.py.", "paths": []},
+            {"id": "t2", "name": "Tests", "goal": "Test greet.py.", "paths": []},
+        ],
+        "checks": [] if "SCENARIO" in prompt else checks,
+    }
+
+
+class Model(BaseHTTPRequestHandler):
+    seen = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = body.get("messages", [])
+        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+        prompt = _text(messages[users[0]]) if users else ""
+        self.seen.append(
+            {
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "prompt": prompt,
+                "users": [_text(messages[i]) for i in users],
+                "tools": [t["function"]["name"] for t in body.get("tools") or []],
+                "results": [_text(m) for m in messages if m.get("role") == "tool"],
+            }
+        )
+        delta, finish = {"content": "Title"}, "stop"
+        if body.get("tools"):
+            delta = {"content": "Done."}
+            if "You are the planner" in prompt:
+                delta = {"content": f"```json\n{json.dumps(_plan(prompt))}\n```"}
+            elif "Review the combined changes" in prompt:
+                head = re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
+                review = {
+                    "head": head,
+                    "decision": "approve",
+                    "findings": [],
+                    "notes": "Small and tested.",
+                }
+                delta = {"content": f"```json\n{json.dumps(review)}\n```"}
+            else:
+                script = _script(prompt)
+                done = sum(1 for m in messages[users[0] :] if m.get("role") == "tool")
+                if done < len(script):
+                    name, arguments = script[done]
+                    delta = {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": f"call_{len(self.seen)}",
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(arguments),
+                                },
+                            }
+                        ]
+                    }
+                    finish = "tool_calls"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        for chunk in (
+            {"choices": [{"index": 0, "delta": delta}]},
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                "usage": usage,
+            },
+        ):
+            head = {"id": "x", "object": "chat.completion.chunk", "created": 0}
+            line = json.dumps({**head, "model": body["model"], **chunk})
+            self.wfile.write(f"data: {line}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+# ---- the workspace -----------------------------------------------------------
+class Box:
+    class BoxError(Exception):
+        pass
+
+    def __init__(self, config):
+        self.config = config
+
+    def state_root(self):
+        return Path(self.config["state"])
+
+    def data(self):
+        return {"id": WORKSPACE, "project": self.config["project"]}
+
+    def find_workspace(self, project=None, workspace=None):
+        return Path(self.config["registration"]), self.data()
+
+
+class Command(list):
+    environment = None
+
+
+class Host:
+    """What ``WorkspaceHost`` does, without Podman or an owner process."""
+
+    def __init__(self, config):
+        self.config = config
+
+    def project(self):
+        return self.config["project"]
+
+    def owner_ready(self):
+        return True
+
+    @contextlib.contextmanager
+    def attach(self):
+        yield {"port": self.config["port"], "password": PASSWORD}
+
+    def identity(self):
+        return ("c" * 64, "2026-01-01T00:00:00Z", 1)
+
+    def stop_baseline(self):
+        return "baseline"
+
+    def stop_unchanged(self, baseline):
+        return True
+
+    def server(self, connection):
+        return connection["port"], connection["password"]
+
+    def engine_command(self, connection, script):
+        # The real command is "podman exec -i ... env -i ... python3 -c script".
+        log = self.config["engine_log"]
+        command = Command(
+            [
+                "/bin/sh",
+                "-c",
+                f'/usr/bin/python3 -I -S -B -c "$0" 2>>{log}.err | tee -a {log}',
+                script,
+            ]
+        )
+        command.environment = {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "HOME": self.config["engine_home"],
+        }
+        return command
+
+    def admission(self, timeout):
+        return contextlib.nullcontext()
+
+
+def serve(config):
+    """The detached coordinator, as ``factory serve --detached`` runs it."""
+    log = open(config["serve_log"], "a", buffering=1)
+    os.dup2(log.fileno(), 2)
+    os.dup2(log.fileno(), 1)
+    box = Box(config)
+    path, _ = box.find_workspace()
+    Path(config["pid_file"]).write_text(str(os.getpid()))
+    with factory_service._state_directory(path, WORKSPACE) as directory:
+        book = factory_service._RunBook(directory, WORKSPACE)
+        address = factory_client.address(
+            WORKSPACE, state_root=box.state_root(), create=True
+        )
+        orchestrator = factory_orch.Orchestrator(
+            Host(config), directory, WORKSPACE, book.generation
+        )
+        factory_service._listen(
+            address,
+            book,
+            None,
+            factory_native.NativeError,
+            lambda: True,
+            orchestrator=orchestrator,
+            detached=True,
+        )
+    return 0
+
+
+def api(config, method, path, body=None):
+    token = base64.b64encode(f"opencode:{PASSWORD}".encode()).decode()
+    connection = http.client.HTTPConnection("127.0.0.1", config["port"], timeout=60)
+    connection.request(
+        method,
+        path,
+        None if body is None else json.dumps(body),
+        {"Authorization": f"Basic {token}", "Content-Type": "application/json"},
+    )
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    return response.status, json.loads(data) if data else None
+
+
+def start_workspace_server(work, project, model_port):
+    """A stock server standing in for the workspace's own, with synthetic keys."""
+    home = work / "server-home"
+    for name in (".config", ".local/share", ".local/state", ".cache", "tmp"):
+        (home / name).mkdir(parents=True, exist_ok=True)
+    upstream = f"http://127.0.0.1:{model_port}"
+    limit = {"context": 100000, "output": 4000}
+    config = {
+        "providers": {
+            "fake": {
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": upstream + "/v1"},
+                "models": {"m": {"name": "Fake", "limit": limit}},
+            },
+            "unused": {
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": upstream + "/x/v1", "apiKey": OTHERS[1]},
+                "headers": {"x-secret": OTHERS[2]},
+                "models": {"u": {"name": "Unused", "limit": limit}},
+            },
+            "groq": {"settings": {"baseURL": upstream + "/groq/v1"}},
+        }
+    }
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "HOME": str(home),
+        "TMPDIR": str(home / "tmp"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "OPENCODE_PASSWORD": PASSWORD,
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
+        "GROQ_API_KEY": ENV_KEY,
+        "MISTRAL_API_KEY": OTHERS[3],
+    }
+    process = subprocess.Popen(
+        [OPENCODE, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
+        env=env,
+        cwd=project,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    line = b""
+    deadline = time.monotonic() + 90
+    while b"\n" not in line and time.monotonic() < deadline:
+        if select.select([process.stdout], [], [], 1)[0]:
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            line += chunk
+    port = int(json.loads(line)["url"].rsplit(":", 1)[1])
+    return process, port
+
+
+def connect_keys(config, project):
+    query = urlencode({"location[directory]": str(project)})
+    for _ in range(60):
+        _, listing = api(config, "GET", f"/api/model?{query}")
+        if listing and listing["data"]:
+            break
+        time.sleep(0.5)
+    for integration, key in (("fake", CHOSEN), ("openai", OTHERS[0])):
+        status, _ = api(
+            config,
+            "POST",
+            f"/api/integration/{integration}/connect/key?{query}",
+            {"key": key},
+        )
+        check(f"synthetic {integration} key stored", status == 204, status)
+    _, listing = api(config, "GET", f"/api/model?{query}")
+    return next(
+        f"groq/{m['id']}"
+        for m in listing["data"]
+        if m["providerID"] == "groq"
+        and m["enabled"]
+        and m.get("type") in (None, "chat")
+    )
+
+
+def git(project, *args):
+    return subprocess.run(
+        ["git", "-C", str(project), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/nonexistent",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "User",
+            "GIT_AUTHOR_EMAIL": "user@example.invalid",
+            "GIT_COMMITTER_NAME": "User",
+            "GIT_COMMITTER_EMAIL": "user@example.invalid",
+        },
+    ).stdout
+
+
+def snapshot_of(project):
+    files = {}
+    for path in sorted(project.rglob("*")):
+        relative = path.relative_to(project).as_posix()
+        if path.is_file() and not relative.startswith(".git/"):
+            files[relative] = path.read_bytes()
+    return files, git(project, "rev-parse", "HEAD"), git(project, "status", "--short")
+
+
+def cli(box, *arguments, stdin=b""):
+    """``oc-box factory ...``: returns (exit status or message, stdout)."""
+    output = io.StringIO()
+    previous = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+    try:
+        with contextlib.redirect_stdout(output):
+            status = factory_cli.cli(box, list(arguments))
+    except box.BoxError as error:
+        status = str(error)
+    finally:
+        sys.stdin = previous
+    return status, output.getvalue()
+
+
+def show(box, run_id):
+    status, output = cli(box, "show", run_id, "--json")
+    if status != 0:
+        raise RuntimeError(status)
+    return json.loads(output)["run"]
+
+
+def start_run(box, goal, *options):
+    status, output = cli(
+        box, "goal", "--model", "fake/m", *options, stdin=goal.encode()
+    )
+    check(f"goal: {goal[:40]}", status == 0, (status, output))
+    return re.search(r"F-[0-9a-f]{16}", output)[0]
+
+
+def wait_for(box, run_id, done, seconds=240):
+    deadline = time.monotonic() + seconds
+    while True:
+        run = show(box, run_id)
+        if done(run) or time.monotonic() > deadline:
+            return run
+        time.sleep(0.3)
+
+
+def settled(run):
+    return run["state"] in ("ready", "failed", "stopped", "uncertain")
+
+
+def running(*argv):
+    """Process IDs, anywhere, running exactly this command."""
+    wanted = b"\0".join(a.encode() for a in argv) + b"\0"
+    found = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            with contextlib.suppress(OSError):
+                if Path(f"/proc/{name}/cmdline").read_bytes() == wanted:
+                    found.append(int(name))
+    return found
+
+
+def until(condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    return condition()
+
+
+def kill_coordinator(config):
+    pid = int(Path(config["pid_file"]).read_text())
+    os.kill(pid, 9)
+
+    def dead():
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ")[1][0] == "Z"
+        except OSError:
+            return True
+
+    until(dead, 10)
+
+
+def run_folder(config, run_id):
+    return Path(config["engine_home"], ".local/state/oc-box-factory/runs", run_id)
+
+
+def files_containing(root, secrets):
+    found = []
+    for path in Path(root).rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with contextlib.suppress(OSError):
+                data = path.read_bytes()
+                found += [(str(path), s) for s in secrets if s.encode() in data]
+    return found
+
+
+def drive(box, config, project, reviewer):
+    goal = b"Add a greet(name) function and a unit test for it."
+    status, output = cli(
+        box,
+        "goal",
+        "--model",
+        "fake/m",
+        "--reviewer",
+        reviewer,
+        "--agents",
+        "2",
+        stdin=goal,
+    )
+    check("factory goal starts a detached coordinator", status == 0, (status, output))
+    run_id = re.search(r"F-[0-9a-f]{16}", output)[0]
+    before = snapshot_of(project)
+
+    answered, seen, shown_plan = [], set(), False
+    deadline = time.monotonic() + 420
+    while time.monotonic() < deadline:
+        run = show(box, run_id)
+        seen.add(run["state"])
+        if run["state"] == "awaiting_plan" and not shown_plan:
+            shown_plan = True
+            check(
+                "the plan has two tasks and one check",
+                len(run["plan"]["tasks"]) == 2 and len(run["plan"]["checks"]) == 1,
+                run["plan"],
+            )
+            status, output = cli(box, "show", run_id)
+            check("show prints the plan", "approve-plan" in output, output)
+            status, _ = cli(box, "approve-plan", run_id)
+            check("approve-plan", status == 0, status)
+        for request in run["requests"]:
+            key = request["id"]
+            if key in {a[0] for a in answered}:
+                continue
+            if request["kind"] == "network":
+                status, _ = cli(box, "answer", run_id, key, "deny")
+            elif request["resources"] == ["sleep 6"]:
+                status, _ = cli(
+                    box, "message", run_id, "t2", stdin=b"Keep the test short."
+                )
+                check("message to a waiting builder", status == 0, status)
+                status, _ = cli(box, "answer", run_id, key, "run")
+            elif request["resources"] == ["rm -rf build"]:
+                status, _ = cli(
+                    box,
+                    "answer",
+                    run_id,
+                    key,
+                    "deny",
+                    "--reply",
+                    stdin=b"Leave the build folder alone.",
+                )
+            else:
+                status, _ = cli(box, "answer", run_id, key, "once")
+            answered.append((key, request["kind"], request, status))
+        if run["state"] in ("ready", "failed", "stopped", "uncertain"):
+            break
+        time.sleep(0.3)
+
+    _, printed = cli(box, "show", run_id)
+    print(printed)
+    run = show(box, run_id)
+    check("the run is ready", run["state"] == "ready", (run["state"], run["reason"]))
+    check(
+        "it passed through planning, approval and building",
+        {"awaiting_plan", "building"} <= seen,
+        seen,
+    )
+    kinds = [(a[1], a[2]["action"], a[3]) for a in answered]
+    for key, kind, request, status in answered:
+        asked = request["host"] or "; ".join(request["resources"])
+        print(f"question {key} from {request['agent_id']}: {kind} {asked[:80]} ({status})")
+    check(
+        "permission questions were asked and answered",
+        any(k == "permission" and s == 0 for k, _, s in kinds),
+        kinds,
+    )
+    check(
+        "the network question was asked and denied",
+        any(
+            k == "network" and a[2]["host"] == "docs.example.test"
+            for a in answered
+            for k in [a[1]]
+        ),
+        kinds,
+    )
+    note = [n for n in run["notes"] if n["text"] == NOTE]
+    check(
+        "the note reached t2", note and note[0]["delivery"] == "delivered", run["notes"]
+    )
+    check(
+        "t2's model saw the note as information from t1",
+        any(
+            "Information from another agent (t1, interface)" in user
+            for request in Model.seen
+            if "Your task (t2," in request["prompt"]
+            for user in request["users"]
+        ),
+    )
+    results = {
+        task: [
+            result
+            for request in Model.seen
+            if f"Your task ({task}," in request["prompt"]
+            for result in request["results"]
+        ]
+        for task in ("t1", "t2")
+    }
+    check(
+        "the gate refused the denied site",
+        any("403" in r for r in results["t2"]),
+        results["t2"][-3:],
+    )
+    check(
+        "'for this run' approved the next matching command without asking",
+        not any(a[2]["resources"] == ["sleep 1"] for a in answered),
+    )
+    check(
+        "the denial reply reached t1, which went on",
+        any("Leave the build folder alone." in r for r in results["t1"]),
+        results["t1"][-3:],
+    )
+    check(
+        "the message reached t2 as the user's",
+        any(
+            "Message from the user:\nKeep the test short." in user
+            for request in Model.seen
+            if "Your task (t2," in request["prompt"]
+            for user in request["users"]
+        ),
+    )
+    check(
+        "two builders finished",
+        [a["state"] for a in run["agents"] if a["role"] == "builder"]
+        == ["done", "done"],
+        run["agents"],
+    )
+    result = run["result"]
+    check(
+        "the check passed and both reviews approve",
+        result
+        and [c["state"] for c in result["checks"]] == ["passed"]
+        and [r["decision"] for r in result["reviews"]] == ["approve", "approve"],
+        result,
+    )
+    keys = {r["auth"] for r in Model.seen if "Review the combined" in r["prompt"]}
+    check("the reviewer used the environment key", keys == {f"Bearer {ENV_KEY}"}, keys)
+    keys = {r["auth"] for r in Model.seen if "Your task (" in r["prompt"]}
+    check("builders used the stored key", keys == {f"Bearer {CHOSEN}"}, keys)
+    check(
+        "read-only agents had only read tools",
+        {
+            tuple(r["tools"])
+            for r in Model.seen
+            if r["tools"] and "planner" in r["prompt"][:40]
+        }
+        == {("glob", "grep", "read")},
+    )
+    check("the original is unchanged before apply", snapshot_of(project) == before)
+
+    status, diff = cli(box, "diff", run_id)
+    check("diff shows both files", "greet.py" in diff and "test_greet.py" in diff, diff)
+    status, output = cli(box, "output", run_id, "Unit tests")
+    check(
+        "output shows the check's output",
+        status == 0 and "OK" in output,
+        (status, output),
+    )
+    status, output = cli(box, "transcript", run_id, "t1")
+    check("transcript shows t1's tool calls", "shell" in output, output)
+
+    # At rest: run data and agents' folders never hold a key.
+    leaked = files_containing(
+        config["engine_home"], (CHOSEN, ENV_KEY, *OTHERS, PASSWORD)
+    )
+    check("no key in the engine's files while ready", not leaked, leaked)
+    status, output = cli(box, "apply", run_id, "--head", "0" * len(result["head"]))
+    check("apply refuses another head", status != 0, (status, output))
+    (project / "greet.py").write_text("mine\n")
+    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    check(
+        "apply refuses an overlapping local file",
+        status != 0 and "checkout" in str(status).lower(),
+        (status, output),
+    )
+    check(
+        "the refused apply left the file alone",
+        (project / "greet.py").read_text() == "mine\n",
+    )
+    (project / "greet.py").unlink()
+    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    check("apply writes the checkout", status == 0, (status, output))
+    check(
+        "the files are applied and uncommitted",
+        (project / "greet.py").read_text() == GREET
+        and (project / "test_greet.py").read_text() == TEST
+        and git(project, "rev-parse", "HEAD") == before[1]
+        and "greet.py" in git(project, "status", "--short"),
+    )
+    check("the run is applied", show(box, run_id)["state"] == "applied")
+    check(
+        "stored results are removed after apply",
+        until(lambda: not run_folder(config, run_id).exists()),
+    )
+
+    state = Path(config["registration"]).parent / "factory/orch-v1.json"
+    saved = state.read_text()
+    check(
+        "the state file holds run facts only",
+        "greet" not in saved.lower() and NOTE not in saved and run_id in saved,
+        saved,
+    )
+    everything = (CHOSEN, ENV_KEY, *OTHERS)
+    leaked = []
+    for name in ("engine_log", "serve_log"):
+        for path in (Path(config[name]), Path(config[name] + ".err")):
+            if path.exists():
+                data = path.read_text(errors="replace")
+                leaked += [(path.name, s) for s in (*everything, PASSWORD) if s in data]
+    check("no key in any engine reply, event or log", not leaked, leaked)
+    leaked = [s for s in everything if s in printed or s in saved]
+    check("no key in CLI output or saved state", not leaked, leaked)
+
+
+def drive_conflict(box, config, project, reviewer):
+    """Two builders collide; a resolver merges; the run survives a kill."""
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "greeting")
+    before = snapshot_of(project)
+    run_id = start_run(
+        box,
+        "SCENARIO-CONFLICT: both edit the README.",
+        "--reviewer",
+        reviewer,
+        "--approval",
+        "start",
+        "--permissions",
+        "auto",
+    )
+    run = wait_for(box, run_id, settled)
+    check("the conflicting run is ready", run["state"] == "ready", run)
+    result = run["result"] or {}
+    check("the conflict was listed", result.get("conflicts") == ["README.md"], result)
+    check(
+        "a resolver agent merged it",
+        [a["state"] for a in run["agents"] if a["id"] == "resolver"] == ["done"],
+        run["agents"],
+    )
+    _, diff = cli(box, "diff", run_id)
+    check("the diff holds the merged line", "+From t1 and t2." in diff, diff)
+    check("still unchanged before apply", snapshot_of(project) == before)
+
+    kill_coordinator(config)
+    run = wait_for(box, run_id, lambda r: r["result"] is not None, 120)
+    check(
+        "a new coordinator reopened the stored results",
+        run["state"] == "ready" and run["result"]["head"] == result.get("head"),
+        run,
+    )
+    check("titles are not saved", run["title"] == run_id, run["title"])
+    status, output = cli(box, "apply", run_id, "--head", result["head"])
+    check("apply after a restart", status == 0, (status, output))
+    check(
+        "the merged line is in the checkout",
+        (project / "README.md").read_text()
+        == "A greeting project.\nFrom t1 and t2.\n",
+    )
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "merged")
+
+
+def drive_stop(box, config, project):
+    """Stopping a run, or killing the coordinator, ends the agents' processes."""
+    before = snapshot_of(project)
+    options = ("--approval", "start", "--permissions", "auto")
+    run_id = start_run(box, "SCENARIO-STOP: wait.", *options)
+    check(
+        "both builders are at work",
+        until(lambda: len(running("sleep", "61")) == 2, 120),
+    )
+    run = show(box, run_id)
+    check(
+        "the run shows two working agents",
+        (run["state"], run["summary"]) == ("building", "2 agents working"),
+        (run["state"], run["summary"]),
+    )
+    status, _ = cli(box, "stop-run", run_id)
+    check("stop-run", status == 0, status)
+    check(
+        "stopping ends the agents' processes",
+        until(lambda: not running("sleep", "61")),
+    )
+    check("the run is stopped", show(box, run_id)["state"] == "stopped")
+    check(
+        "its folder is removed",
+        until(lambda: not run_folder(config, run_id).exists()),
+    )
+
+    run_id = start_run(box, "SCENARIO-KILL: wait.", *options)
+    check(
+        "both builders are at work again",
+        until(lambda: len(running("sleep", "62")) == 2, 120),
+    )
+    kill_coordinator(config)
+    check(
+        "a killed coordinator ends the agents' processes",
+        until(lambda: not running("sleep", "62"), 90),
+    )
+    run = show(box, run_id)
+    check(
+        "the next coordinator reports the run interrupted",
+        (run["state"], run["reason"]) == ("failed", "interrupted"),
+        (run["state"], run["reason"]),
+    )
+    check("the original is unchanged", snapshot_of(project) == before)
+    status, output = cli(box, "shutdown")
+    check("shutdown stops the idle coordinator", status == 0, (status, output))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--serve", metavar="CONFIG", help=argparse.SUPPRESS)
+    parser.add_argument("--keep", action="store_true", help="keep the work folder")
+    args = parser.parse_args(argv)
+    if args.serve:
+        config = json.loads(Path(args.serve).read_text())
+        return serve(config)
+
+    cache = Path.home() / ".cache"
+    cache.mkdir(exist_ok=True)
+    work = Path(os.path.realpath(tempfile.mkdtemp(prefix="oc-box-orch-", dir=cache)))
+    os.environ.pop("OC_BOX_CONTAINER", None)
+    os.environ.pop("XDG_RUNTIME_DIR", None)
+    project = work / "project"
+    project.mkdir()
+    git(project, "init", "-q", "-b", "main")
+    (project / "README.md").write_text("A greeting project.\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "start")
+    registration = work / "registration" / WORKSPACE / "workspace.json"
+    registration.parent.mkdir(parents=True, mode=0o700)
+    registration.write_text("{}")
+    (work / "engine-home").mkdir(mode=0o700)
+    model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    server, port = start_workspace_server(work, project, model.server_address[1])
+    config = {
+        "state": str(work / "state"),
+        "project": str(project),
+        "registration": str(registration),
+        "engine_home": str(work / "engine-home"),
+        "engine_log": str(work / "engine.log"),
+        "serve_log": str(work / "serve.log"),
+        "pid_file": str(work / "serve.pid"),
+        "port": port,
+    }
+    (work / "config.json").write_text(json.dumps(config))
+    box = Box(config)
+    factory_orch_daemon.command = lambda workspace_id: [
+        sys.executable,
+        "-B",
+        os.path.abspath(__file__),
+        "--serve",
+        str(work / "config.json"),
+    ]
+    factory_orch_host.WorkspaceHost = lambda box, path, data: Host(config)
+    try:
+        reviewer = connect_keys(config, project)
+        drive(box, config, project, reviewer)
+        drive_conflict(box, config, project, reviewer)
+        drive_stop(box, config, project)
+    finally:
+        with contextlib.suppress(Exception):
+            cli(box, "shutdown")
+        server.stdin.close()
+        server.wait(30)
+        model.shutdown()
+        if FAILURES:
+            for name in ("serve.log", "engine.log.err"):
+                path = work / name
+                if path.exists():
+                    print(f"--- {name}\n{path.read_text(errors='replace')[-4000:]}")
+        if args.keep or FAILURES:
+            print(f"kept {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
