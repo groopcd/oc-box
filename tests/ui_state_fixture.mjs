@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 const source = await readFile(new URL("../src/oc_box/ui_state_memory.js", import.meta.url))
-const { createMemory, createReporter, TTL, MAX_CLIENTS, MAX_TABS, validReport } =
+const { createMemory, createReporter, factoryRoot, TTL, MAX_CLIENTS, MAX_TABS, validReport } =
   await import("data:text/javascript;base64," + source.toString("base64"))
 
 const generation = "1".repeat(32), ownerClient = "2".repeat(32), alternate = "3".repeat(32)
@@ -63,6 +63,18 @@ for (const changes of [
 ]) assert.equal(validReport(value(changes)), false)
 assert.equal(validReport(value({ routeType: "home", selected: null, activeRoot: null })), true)
 assert.equal(validReport(value({ tabsEnabled: false, tabs: [], activeRoot: null })), true)
+
+const directory = "/example/project"
+const root = { id: "ses_root", location: { directory }, time: { created: 1 } }
+assert.equal(factoryRoot(root, directory), true)
+assert.equal(factoryRoot(undefined, directory), false)
+assert.equal(factoryRoot(root, undefined), false)
+for (const changes of [
+  { id: "ses_bad\x07" }, { id: "ses_bad\n" }, { id: "ses_" + "a".repeat(32) },
+  { location: { directory: "/example/other" } }, { parentID: "ses_parent" },
+  { revert: {} }, { time: undefined }, { time: { archived: 0 } },
+  { metadata: { oc_box_factory_review: null } }, { metadata: [] },
+]) assert.equal(factoryRoot({ ...root, ...changes }, directory), false)
 
 let interval, timer = 0, sequence = 0
 const timers = {

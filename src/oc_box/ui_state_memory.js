@@ -7,6 +7,20 @@ export const nonce = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.te
 export const sessionID = (value) =>
   typeof value === "string" && value.length <= 128 && /^ses[A-Za-z0-9_-]+$/.test(value)
 
+export function factoryRoot(session, directory) {
+  // The coordinator reserves these IDs even after a run ages out.
+  return sessionID(session?.id) && !/^ses_[0-9a-f]{32}$/.test(session.id) &&
+    typeof directory === "string" && directory.length > 0 &&
+    session.location?.directory === directory &&
+    session.parentID == null && session.revert == null &&
+    session.time != null && typeof session.time === "object" && !Array.isArray(session.time) &&
+    session.time.archived == null &&
+    (session.metadata == null || (
+      typeof session.metadata === "object" && !Array.isArray(session.metadata) &&
+      !Object.hasOwn(session.metadata, "oc_box_factory_review")
+    ))
+}
+
 const keys = [
   "generation", "client", "seq", "routeType", "selected", "tabsEnabled", "tabs", "activeRoot", "focus",
 ]

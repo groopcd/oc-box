@@ -1,12 +1,13 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import { UIState } from "./ui_state_rpc.js"
-import { createReporter, MAX_TABS, nonce, sessionID } from "./ui_state_memory.js"
+import { createReporter, factoryRoot, MAX_TABS, nonce, sessionID } from "./ui_state_memory.js"
 
 export default Plugin.define({
   id: "oc-box.ui-state.tui",
   setup(context) {
     const stopReporter = setupReporter(context)
+    setupFactoryCommand(context)
     const runtimeState = {}
     const runtimeListeners = new Set()
     const setRuntime = (key, value) => {
@@ -104,6 +105,53 @@ export default Plugin.define({
     }
   },
 })
+
+function setupFactoryCommand(context) {
+  // The host sets this flag for its owning launch. The frame carries no authority.
+  if (
+    process.env.OC_BOX_FACTORY_TUI !== "1" ||
+    process.env.OC_BOX_CONTAINER !== "1" ||
+    !process.stdout.isTTY ||
+    typeof context.keymap?.layer !== "function" ||
+    typeof context.ui?.router?.current !== "function" ||
+    typeof context.data?.session?.get !== "function" ||
+    typeof context.data?.location?.default !== "function"
+  ) return
+
+  function selectedSession() {
+    try {
+      const route = context.ui.router.current()
+      if (route.type !== "session" || !sessionID(route.sessionID)) return
+      const id = route.sessionID
+      const session = context.data.session.get(id)
+      const directory = context.data.location.default()?.directory
+      if (session?.id === id && factoryRoot(session, directory)) return id
+    } catch {
+      // Missing or incompatible native state leaves the command unavailable.
+    }
+  }
+
+  try {
+    // OpenCode disposes the layer when the plugin is unloaded or reloaded.
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [{
+        id: "oc-box.factory.open",
+        title: "Open Factory",
+        group: "Session",
+        palette: true,
+        slash: { name: "factory" },
+        enabled: () => selectedSession() !== undefined,
+        run: () => {
+          const id = selectedSession()
+          if (id !== undefined) process.stdout.write(`\x1b]778;oc-box-factory:v1:open:${id}\x07`)
+        },
+      }],
+    }))
+  } catch {
+    // An incompatible command API must not disable the other add-ons.
+  }
+}
 
 function setupSidebars(context, options) {
   let historyStopped = false
