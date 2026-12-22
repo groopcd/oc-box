@@ -840,13 +840,22 @@ class FakeOrchestrator:
         if view["result"]["head"] != head:
             raise FactoryError("digest-mismatch")
         apply = view["result"]["apply"]
-        if apply["blockers"]:
+        if set(apply["blockers"]) - {"checkout"}:  # "checkout" may be retried
             raise FactoryError("not-appliable")
         if ("flags" in apply["needs"] and not ack_flags) or (
             "findings" in apply["needs"] and not ack_findings
         ):
             raise FactoryError("ack-required")
         view["state"] = "applying"
+        apply["blockers"] = []
+        return self._done(run)
+
+    def _orch_recover(self, run_id):
+        run = self._find(run_id)
+        view = run.view
+        if view["state"] != "uncertain":
+            raise FactoryError("not-appliable")
+        view.update(state="ready", reason=None)
         return self._done(run)
 
     def _orch_shutdown(self):

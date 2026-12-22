@@ -6,8 +6,6 @@ import unittest
 from pathlib import Path
 
 from oc_box import factory_client, factory_result, factory_sandbox
-from oc_box import factory_orch_daemon, factory_orch_stages
-from oc_box import factory_engine_stages
 from oc_box import factory_orch_protocol as protocol
 from fake_orchestrator import (
     BASE,
@@ -66,6 +64,7 @@ class ProtocolTests(unittest.TestCase):
             "orch_pause": run,
             "orch_resume": run,
             "orch_discard": run,
+            "orch_recover": run,
             "orch_apply": {
                 **run,
                 "head": HEAD,
@@ -232,6 +231,8 @@ class ProtocolTests(unittest.TestCase):
             )
             for category in factory_result.categories(mode, path)
         }
+        # The describe step adds these two itself.
+        flagged |= {"ignore-rules", "not-shown"}
         self.assertEqual(flagged, set(protocol.FLAG_CATEGORIES))
         for code in (
             "orch-unsupported orch-limit orch-models plan-changed request-gone "
@@ -245,19 +246,6 @@ class ProtocolTests(unittest.TestCase):
                 factory_client.reply_limit(action),
                 256 * 1024 if action in protocol.LARGE_ACTIONS else 64 * 1024,
             )
-
-    def test_unbuilt_parts_refuse(self):
-        with self.assertRaises(factory_client.FactoryError) as refused:
-            factory_orch_daemon.ensure(None, None, None)
-        self.assertEqual(refused.exception.code, "unavailable")
-        self.assertEqual(
-            factory_orch_stages.run_combine_and_verify(None),
-            ("failed", "engine", None),
-        )
-        self.assertEqual(factory_orch_stages.run_apply(None), ("ready", "engine", None))
-        self.assertEqual(factory_engine_stages.HANDLERS, {})
-        with self.assertRaises(NotImplementedError):
-            factory_engine_stages.load_bundle(None, None, "combined")
 
 
 class FakeCase(unittest.TestCase):

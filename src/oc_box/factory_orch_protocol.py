@@ -39,6 +39,7 @@ WRITE_ACTIONS = (
     "orch_resume",
     "orch_discard",
     "orch_apply",
+    "orch_recover",
     "orch_shutdown",
 )
 ACTIONS = READ_ACTIONS + WRITE_ACTIONS
@@ -163,6 +164,7 @@ REASONS = (
     "container",
     "engine",
     "uncertain",
+    "budget",
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
@@ -197,6 +199,8 @@ FLAG_CATEGORIES = (
     "build",
     "script",
     "executable",
+    "ignore-rules",
+    "not-shown",
 )
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
@@ -223,6 +227,7 @@ REASON_TEXT = {
     "container": "The workspace container stopped or changed.",
     "engine": "The run engine stopped unexpectedly.",
     "uncertain": "The outcome could not be confirmed. Check your checkout.",
+    "budget": "The model spending limit of an agent or of the run was reached.",
 }
 WARNING_TEXT = {
     "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
@@ -448,6 +453,7 @@ _REQUESTS = {
     "orch_pause": _RUN_REQUEST,
     "orch_resume": _RUN_REQUEST,
     "orch_discard": _RUN_REQUEST,
+    "orch_recover": _RUN_REQUEST,
     "orch_apply": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),

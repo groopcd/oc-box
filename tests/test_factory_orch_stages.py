@@ -457,8 +457,7 @@ class VerifyTests(SeamFixture):
             {
                 ("setup.py", "build"),
                 (".opencode/plugin/x.js", "opencode"),
-                # Not a category of the views; it must still be acknowledged.
-                (".gitignore", "tooling"),
+                (".gitignore", "ignore-rules"),
             },
             flags,
         )
