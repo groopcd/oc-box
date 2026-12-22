@@ -293,7 +293,12 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             )
             self.assertEqual(
                 action("start_review", base="main", head="topic", **models),
-                {"status": "applied"},
+                {"status": "unconfirmed"},
+            )
+            client.call.return_value = {"run_id": "F-000000000000001a"}
+            self.assertEqual(
+                action("start_review", base="main", head="topic", **models),
+                {"status": "applied", "run_id": "F-000000000000001a"},
             )
             client.call.assert_called_with(
                 wid,
@@ -308,6 +313,179 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertEqual(
                 action("start_review", base="main", head="topic", **models),
                 {"status": "models-changed"},
+            )
+
+    def test_factory_findings_and_native_open_require_the_exact_current_step(self):
+        owner = self._make_owner()
+        generation = "b" * 32
+        run_id = "F-000000000000001a"
+        session_id = "ses_factory_review"
+        step = {
+            "id": "coder",
+            "state": "complete",
+            "session_id": session_id,
+            "model": "fixture/coder",
+        }
+        run = {
+            "id": run_id,
+            "workflow": "diff-review",
+            "state": "failed",
+            "steps": [step],
+        }
+        snapshot = {
+            "workspace_id": owner.identity.workspace_id,
+            "generation": generation,
+            "ready": True,
+            "paused": False,
+            "capabilities": ["finding_target"],
+            "runs": [run],
+        }
+        finding = {
+            "run_id": run_id,
+            "role": "coder",
+            "session_id": session_id,
+            "model": step["model"],
+            "text": "Keep <fixture> literal.\nSecond line.",
+            "truncated": False,
+        }
+        client = SimpleNamespace(
+            FactoryError=ValueError,
+            snapshot=Mock(return_value=snapshot),
+            read_findings=Mock(return_value=finding),
+        )
+        deadline = monotonic() + 10
+        check = Mock()
+        params = {"run_id": run_id, "role": "coder", "generation": generation}
+        native_root = {
+            "id": session_id,
+            "location": {"directory": owner.workdir},
+            "time": {"created": 1, "updated": 2},
+            "projectID": "project",
+        }
+
+        def read(**changes):
+            return owner.live_factory_findings(
+                json.dumps({**params, **changes}),
+                deadline=deadline,
+                check=check,
+            )
+
+        def open_session(sid):
+            return owner.live_factory_action(
+                json.dumps(
+                    {
+                        "action": "open_finding_session",
+                        "generation": generation,
+                        "payload": {
+                            "run_id": run_id,
+                            "role": "coder",
+                            "session_id": sid,
+                        },
+                    }
+                ),
+                deadline=deadline,
+                check=check,
+            )
+
+        metadata = {"available": True, "generation": "b" * 32, "ownerClient": "c" * 32}
+        with (
+            patch.object(attach, "_factory_client", return_value=client),
+            patch.object(attach.ui_state, "_metadata", return_value=metadata),
+            patch.object(
+                attach.ui_state, "request_tab_action", return_value=True
+            ) as open_tab,
+            patch.object(
+                owner, "api_request", return_value={"data": native_root}
+            ) as native,
+        ):
+            missing = {"finding": None}
+            self.assertEqual(read(), missing)
+            owner._factory_local = True
+            for changes in (
+                {"role": "reviewer"},
+                {"role": []},
+                {"generation": "c" * 32},
+                {"run_id": "F-000000000000001b"},
+                {"workspace_id": "0" * 32},
+            ):
+                with self.subTest(changes=changes):
+                    self.assertEqual(read(**changes), missing)
+            for replacement in (
+                None,
+                {**snapshot, "workspace_id": "0" * 32},
+                {**snapshot, "capabilities": []},
+                {**snapshot, "runs": [{**run, "workflow": "patch-proposal"}]},
+                {
+                    **snapshot,
+                    "runs": [{**run, "steps": [{**step, "state": "running"}]}],
+                },
+            ):
+                client.snapshot.return_value = replacement
+                self.assertEqual(read(), missing)
+            client.read_findings.assert_not_called()
+
+            client.snapshot.return_value = snapshot
+            self.assertEqual(
+                read(),
+                {
+                    "workspace_id": owner.identity.workspace_id,
+                    "generation": generation,
+                    "finding": finding,
+                    "can_open": True,
+                },
+            )
+            client.read_findings.assert_called_once_with(
+                box,
+                self.path,
+                owner.data,
+                run_id,
+                "coder",
+                expected_generation=generation,
+            )
+            for changes in (
+                {"role": "reviewer"},
+                {"session_id": "ses_foreign"},
+                {"run_id": "F-000000000000001b"},
+                {"model": "fixture/other"},
+            ):
+                client.read_findings.return_value = {**finding, **changes}
+                self.assertEqual(read(), missing)
+
+            def replace_coordinator(*_args, **_kwargs):
+                client.snapshot.return_value = {**snapshot, "generation": "c" * 32}
+                return finding
+
+            client.read_findings.side_effect = replace_coordinator
+            self.assertEqual(read(), missing)
+            self.assertEqual(open_session(session_id), {"status": "unavailable"})
+
+            client.snapshot.return_value = snapshot
+            client.read_findings.side_effect = ValueError("offline fixture")
+            self.assertEqual(read(), missing)
+            client.read_findings.side_effect = None
+            client.read_findings.return_value = finding
+            check.side_effect = [None, None, RuntimeError("Expired owner")]
+            with self.assertRaises(RuntimeError):
+                read()
+            check.side_effect = None
+
+            self.assertEqual(open_session("ses_foreign"), {"status": "unavailable"})
+            native.return_value = {
+                "data": {**native_root, "location": {"directory": "/other"}}
+            }
+            self.assertFalse(read()["can_open"])
+            self.assertEqual(open_session(session_id), {"status": "unavailable"})
+            native.side_effect = box.BoxError("Native open eligibility probe failed")
+            result = read()
+            self.assertEqual(result["finding"], finding)
+            self.assertFalse(result["can_open"])
+            open_tab.assert_not_called()
+            native.side_effect = None
+            native.return_value = {"data": native_root}
+            self.assertEqual(open_session(session_id), {"status": "accepted"})
+            self.assertEqual(
+                open_tab.call_args.args[:4],
+                (metadata, owner.workdir, "open", session_id),
             )
 
     def test_factory_proposal_projection_only_admits_bounded_metadata(self):

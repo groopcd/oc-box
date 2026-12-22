@@ -180,7 +180,7 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20, 22]);
 const sessionReadKinds = new Set([1, 10, 12, 17, 19]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
 
@@ -199,17 +199,33 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const feedback = panel.querySelector("[data-factory-feedback]");
   const runsTitle = panel.querySelector("[data-factory-runs-title]");
   const runs = panel.querySelector("[data-factory-runs]");
+  const findings = panel.querySelector("[data-factory-finding]");
+  const findingsTitle = findings.querySelector("h3");
+  const findingsStatus = findings.querySelector("[data-factory-finding-status]");
+  const findingsText = findings.querySelector("[data-factory-finding-text]");
+  const findingsOpen = findings.querySelector("[data-factory-finding-open]");
+  const findingsOpenStatus = findings.querySelector("[data-factory-finding-open-status]");
   const win = document.defaultView;
   let snapshot = null, timer = null, epoch = 0;
   let reading = false, writing = false, needsRefresh = true;
   let runsKey = null;
   let reviewModels = {};
+  let selected = null, focusSelection = false;
+  let finding = null;
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
   const watching = () => online() && !panel.hidden;
   const visible = () => watching() && snapshot !== null;
   const has = action => snapshot?.capabilities.includes(action) === true;
   const mayWrite = action => visible() && !writing && !needsRefresh && has(action);
+  const runID = id => typeof id === "string" && /^F-[0-9a-f]{16}$/u.exec(id)?.[0] === id;
+  const sameScope = target => target && snapshot?.workspace_id === target.workspace_id &&
+    snapshot.generation === target.generation;
+  const selectedID = () => sameScope(selected) ? selected.run_id : null;
+  const canReadFinding = (run, step) => has("finding_target") && runID(run.id) &&
+    run.workflow === "diff-review" && step.state === "complete" &&
+    ["coder", "reviewer"].includes(step.id) && step.model &&
+    /^ses[A-Za-z0-9_-]{1,125}$/u.exec(step.session_id)?.[0] === step.session_id;
   const queueAction = () => snapshot?.paused ? "resume_queue" : "pause_queue";
   const canCancel = run => run.id && !run.cancel_requested && ["queued", "running"].includes(run.state);
   const canReconcile = run => run.workflow !== "patch-proposal" && run.id &&
@@ -254,7 +270,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     card.append(element("p", `Bound candidate digest: ${digest || "Not available"}`));
     card.append(element("p", `Isolated test: ${result || "Not available"}`));
     card.append(element("p", `Test image: ${image || "Not available"}`));
-    if (typeof run.id !== "string" || /^F-[0-9a-f]{16}$/u.exec(run.id)?.[0] !== run.id) return;
+    if (!runID(run.id)) return;
     if (run.state === "uncertain") {
       card.append(element("p", `To retire the record from the host: oc-box factory retire-edit ${run.id}`));
     }
@@ -269,6 +285,94 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     }
   }
 
+  function clearFindings() {
+    finding = null;
+    findings.hidden = findingsText.hidden = findingsOpen.hidden = true;
+    findingsOpen.disabled = false;
+    findingsTitle.textContent = findingsStatus.textContent = findingsText.textContent = "";
+    findingsOpenStatus.textContent = "";
+  }
+
+  function syncRunSelection() {
+    const id = selectedID();
+    for (const button of runs.querySelectorAll("[data-factory-run]")) {
+      const active = button.dataset.factoryRun === id;
+      button.setAttribute("aria-pressed", String(active));
+      button.closest("article").classList.toggle("studio-factory-selected", active);
+      if (active && focusSelection && watching()) {
+        focusSelection = false;
+        button.focus();
+      }
+    }
+  }
+
+  function selectRun(id) {
+    if (selectedID() !== id) clearFindings();
+    selected = { run_id: id, workspace_id: snapshot.workspace_id, generation: snapshot.generation };
+    focusSelection = false;
+    syncRunSelection();
+  }
+
+  function currentFinding(target) {
+    if (!visible() || finding !== target || !sameScope(target) || selectedID() !== target.run_id) return false;
+    const run = snapshot.runs.find(row => row.id === target.run_id);
+    return run?.steps.some(step => canReadFinding(run, step) && step.id === target.role &&
+      step.session_id === target.session_id && step.model === target.model) === true;
+  }
+
+  async function showFinding(run, step) {
+    if (!visible() || !canReadFinding(run, step)) return;
+    selectRun(run.id);
+    clearFindings();
+    const target = finding = { ...selected, role: step.id, session_id: step.session_id, model: step.model };
+    findings.hidden = false;
+    findingsTitle.textContent = `${step.label || step.id} findings · ${run.id}`;
+    findingsStatus.textContent = "Loading verified findings…";
+    findingsTitle.focus();
+    const { run_id, role, generation } = target;
+    try {
+      const result = await runLive(22, JSON.stringify({ run_id, role, generation }), { wait: true });
+      if (!currentFinding(target)) return;
+      const value = result?.finding;
+      if (result?.workspace_id !== target.workspace_id || result.generation !== generation ||
+          value?.run_id !== run_id || value.role !== role || value.session_id !== target.session_id ||
+          value.model !== target.model || typeof value.text !== "string" || !value.text.trim() ||
+          typeof value.truncated !== "boolean" || typeof result.can_open !== "boolean") throw new TypeError();
+      findingsText.textContent = value.text;
+      findingsText.hidden = false;
+      findingsStatus.textContent = value.truncated ? "Findings clipped." : "";
+      findingsOpen.hidden = !result.can_open;
+    } catch {
+      if (currentFinding(target)) findingsStatus.textContent = "Verified findings are unavailable.";
+    }
+  }
+
+  async function openFindingSession() {
+    const target = finding;
+    if (!target || findingsOpen.hidden || findingsOpen.disabled || !currentFinding(target)) return;
+    const { run_id, role, session_id, generation } = target;
+    findingsOpen.disabled = true;
+    findingsOpenStatus.textContent = "";
+    try {
+      const result = await runLive(21, JSON.stringify({
+        action: "open_finding_session", payload: { run_id, role, session_id }, generation,
+      }));
+      if (!currentFinding(target)) return;
+      if (result?.status === "unavailable") {
+        findingsText.textContent = "";
+        findingsText.hidden = findingsOpen.hidden = true;
+        findingsStatus.textContent = "The Factory session is no longer available.";
+        return;
+      }
+      findingsOpenStatus.textContent = result?.status === "accepted" ? "Open requested in the OpenCode terminal." :
+        "Open request could not be confirmed by the OpenCode terminal.";
+    } catch {
+      if (currentFinding(target)) findingsOpenStatus.textContent = "Open request could not be confirmed by the OpenCode terminal.";
+    } finally {
+      if (finding === target) findingsOpen.disabled = false;
+    }
+  }
+
   function updateControls() {
     syncTab();
     start.hidden = !has("start_review");
@@ -278,7 +382,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     pause.textContent = snapshot?.paused ? "Resume queue" : "Pause queue";
     start.querySelector("button").disabled = !mayWrite("start_review") || !reviewModels.coder || !reviewModels.reviewer;
     configure.querySelector("button").disabled = !mayWrite("configure_review");
-    for (const button of runs.querySelectorAll("button")) {
+    for (const button of runs.querySelectorAll("[data-factory-action]")) {
       button.hidden = !has(button.dataset.factoryAction);
       button.disabled = !mayWrite(button.dataset.factoryAction);
     }
@@ -300,6 +404,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   function clearSnapshot() {
     const restoreFocus = alive() && !document.hidden && !panel.hidden && panel.contains(document.activeElement);
     snapshot = null;
+    clearFindings();
     needsRefresh = true;
     runsKey = null;
     reviewModels = {};
@@ -327,6 +432,11 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       clearSnapshot();
     }
     snapshot = value;
+    if (!sameScope(selected)) {
+      selected = null;
+      focusSelection = false;
+    }
+    if (finding && !currentFinding(finding)) clearFindings();
     needsRefresh = false;
     const status = value.paused ? "Queue paused" : "Queue open";
     if (queue.textContent !== status) queue.textContent = status;
@@ -337,7 +447,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     workflows.replaceChildren(...value.workflows.map(workflow => element(
       "li", `${workflow.label || workflow.id} · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`,
     )));
-    const key = JSON.stringify(value.runs);
+    const key = JSON.stringify([has("finding_target"), value.runs]);
     if (key !== runsKey) {
       runsKey = key;
       runs.replaceChildren();
@@ -349,6 +459,16 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         const refs = proposal && run.base ? `Base: ${run.base}` :
           run.base && run.head ? `${run.base} → ${run.head}` : run.head || run.base;
         card.append(element("p", [run.id, run.state, run.source, refs].filter(Boolean).join(" · ")));
+        if (run.workflow === "diff-review" && runID(run.id)) {
+          const button = element("button", "Select run");
+          button.type = "button";
+          button.dataset.factoryRun = run.id;
+          button.setAttribute("aria-label", `Select run ${run.id}`);
+          button.addEventListener("click", event => {
+            if (event.isTrusted && visible()) selectRun(run.id);
+          });
+          card.append(button);
+        }
         if (run.cancel_requested) card.append(element("p", "Cancellation pending in the worker."));
         if (proposal) appendProposalDetails(card, run);
         else if (Object.hasOwn(reasons, run.reason)) card.append(element("p", reasons[run.reason]));
@@ -358,6 +478,14 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
           item.append(element("strong", step.label || step.id));
           item.append(element("p", [step.model, step.state, step.activity].filter(Boolean).join(" · ")));
           if (step.session_id) item.append(element("code", step.session_id));
+          if (canReadFinding(run, step)) {
+            const button = element("button", `View ${step.label || step.id} findings`);
+            button.type = "button";
+            button.addEventListener("click", event => {
+              if (event.isTrusted) void showFinding(run, step);
+            });
+            item.append(button);
+          }
           steps.append(item);
         }
         if (run.steps.length) card.append(steps);
@@ -377,6 +505,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         runs.append(card);
       }
     }
+    syncRunSelection();
     updateControls();
   }
 
@@ -402,17 +531,24 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
 
   async function mutate(action, payload) {
     if (!mayWrite(action)) return;
-    const generation = snapshot.generation;
+    const { generation, workspace_id } = snapshot;
     const ticket = ++epoch;
     writing = needsRefresh = true;
     updateControls();
     feedback.textContent = "Submitting Factory action…";
     try {
       const result = await runLive(21, JSON.stringify({ action, payload, generation }));
+      const admitted = action === "start_review" && result?.status === "applied" && runID(result.run_id);
+      if (admitted) {
+        if (selectedID() !== result.run_id) clearFindings();
+        selected = { run_id: result.run_id, workspace_id, generation };
+        focusSelection = watching() && epoch === ticket;
+        syncRunSelection();
+      }
       if (!online() || epoch !== ticket) return;
       if (result?.status === "unavailable") clearSnapshot();
-      else if (result?.status === "applied") {
-        feedback.textContent = accepted[action];
+      else if (result?.status === "applied" && (action !== "start_review" || admitted)) {
+        feedback.textContent = admitted ? `${accepted[action]} Run ${result.run_id}.` : accepted[action];
         if (action === "configure_review") configure.reset();
         if (action === "start_review") start.reset();
       } else if (result?.status === "busy") feedback.textContent = "The Factory queue is full.";
@@ -468,6 +604,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       const models = Object.fromEntries(modelInputs.map(input => [input.name, input.value.trim() || reviewModels[input.name] || ""]));
       void mutate("configure_review", models);
     }
+  }, listenerOptions);
+  findingsOpen.addEventListener("click", event => {
+    if (event.isTrusted) void openFindingSession();
   }, listenerOptions);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) suspend();
@@ -540,6 +679,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!alive()) return false;
     if (sessionReadKinds.has(kind) && (switching || opening || changesSelection(pending?.kind))) return false;
     if (kind === 1) return active();
+    if (kind === 22) return factory?.visible() === true;
     if (kind === 19) return liveRail && active() && !mount.inert && root.sessionID !== NEW_DRAFT_ID &&
       boundSession === root.sessionID;
     return true;

@@ -2340,7 +2340,9 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
 }
 
 #studio-factory [data-factory-feedback]:empty,
-#studio-factory [data-factory-workflows]:empty {
+#studio-factory [data-factory-workflows]:empty,
+#studio-factory [data-factory-finding-status]:empty,
+#studio-factory [data-factory-finding-open-status]:empty {
   display: none;
 }
 
@@ -2350,11 +2352,29 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
   margin-block-start: 8px;
 }
 
-#studio-factory article {
+#studio-factory article,
+#studio-factory [data-factory-finding] {
   padding: 10px;
   border: 1px solid var(--workspace-line);
   border-radius: 8px;
   background: var(--workspace-surface);
+}
+
+#studio-factory article.studio-factory-selected {
+  border-color: var(--workspace-accent);
+}
+
+#studio-factory [data-factory-finding] {
+  margin-block-start: 10px;
+}
+
+#studio-factory [data-factory-finding-text] {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#studio-factory li > code + button {
+  margin-inline-start: 8px;
 }
 
 #studio-factory article p,

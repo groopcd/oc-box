@@ -96,6 +96,13 @@ _FACTORY = b"""\
   <p data-factory-feedback role="status"></p>
   <h3 data-factory-runs-title hidden>Runs</h3>
   <div data-factory-runs></div>
+  <section data-factory-finding aria-labelledby="studio-factory-finding-title" hidden>
+    <h3 id="studio-factory-finding-title" tabindex="-1"></h3>
+    <p data-factory-finding-status role="status"></p>
+    <pre data-factory-finding-text dir="auto" hidden></pre>
+    <button type="button" data-factory-finding-open hidden>Open in OpenCode terminal</button>
+    <p data-factory-finding-open-status role="status"></p>
+  </section>
 </section>
 """
 

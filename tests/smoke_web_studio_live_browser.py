@@ -13,7 +13,7 @@ optional `pyte`, verifying:
   - Upward scrolling pages older chat without replacing the visible anchor
   - Live limit controls apply increases and decreases through the signed action
    - Left-rail cleanup (no redundant WORKSPACE MANAGER block) & symmetric Status cards
-   - Factory shares the Studio shell, uses signed controls, and stays selected with a clean offline view
+   - Factory selects the admitted run, shows exact findings, and clears stale/offline results
   - Right-pane Sidebar <-> Inspector toggle with zero duplicate sidebars
   - Attached Terminal zero-scroll viewport fit, Set exact size placement & dynamic
     PTY row adaptation on toggle at both 1600x900 and 1440x900 viewports
@@ -44,7 +44,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _child_script(opencode_bin: str) -> str:
+def _child_script(opencode_bin: str, *, read_only: bool) -> str:
     return f"""
 import http.server, json, os, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
@@ -65,6 +65,7 @@ import oc_box.web_studio_attach as attach
 import oc_box.web_named_protocol as wnp
 import oc_box.web_guest_duplex_exec as duplex_exec
 import oc_box.web_guest_duplex_worker as duplex_worker
+from oc_box import ui_state
 from smoke_web_studio_live_v2 import start_native_server, native_api, seed_studio_history
 
 LONG_MD = (
@@ -302,8 +303,15 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 root=state,
             )
             conn = {{"url": url, "password": pw, "workspace": ws_data["id"], "version": version, "session": remembered}}
+            conn["ui_state"] = {{"available": True, "generation": "b" * 32, "ownerClient": "c" * 32}}
 
             def local_api(_b, _d, c, m, p, v=None, *, timeout=None):
+                if p == ui_state._target("tabAction", str(proj)):
+                    assert m == "POST" and v == {{"input": {{
+                        "generation": "b" * 32, "ownerClient": "c" * 32,
+                        "action": "open", "sessionID": s2,
+                    }}}}
+                    return {{"output": {{"accepted": True}}}}
                 return native_api(c["url"], c["password"], m, p, v)
 
             def local_duplex_command(b):
@@ -367,22 +375,30 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                         effective[key] = value
 
             factory = {{"paused": False}}
+            admitted_run = {{"id": "F-0000000000000002", "workflow": "diff-review",
+                             "label": "Admitted review fixture", "state": "queued", "steps": []}}
 
             def factory_snapshot(workspace_id, *, state_root):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
                 return {{
                     "workspace_id": workspace_id, "generation": "b" * 32, "ready": True, **factory,
-                    "capabilities": ["pause_queue", "resume_queue", "start_review", "reconcile_run", "approve_edit", "test_edit"],
+                    "capabilities": ["pause_queue", "resume_queue", "start_review", "reconcile_run", "approve_edit", "test_edit", "finding_target"],
                     "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
                                    "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}}]
                                  + ([{{"id": "diff-review", "label": "Two-model diff review",
                                       "models": {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}}}]
                                     if factory["paused"] else []),
-                    "runs": [{{"id": "F-0000000000000001", "label": "Review fixture", "state": "running",
+                    "runs": [{{"id": "F-0000000000000001", "workflow": "diff-review", "label": "Review fixture", "state": "running",
                                 "source": "studio", "base": "main", "head": "feature",
                                 "steps": [{{"id": "coder", "label": "Implementation reviewer",
-                                           "state": "running", "model": "fixture/coder",
-                                           "activity": "Reviewing <fixture>", "session_id": s1}}]}},
+                                            "state": "running", "model": "fixture/coder",
+                                            "activity": "Reviewing <fixture>", "session_id": s1}}]}},
+                             {{"id": "F-0000000000000006", "workflow": "diff-review",
+                               "label": "Completed review steps fixture", "state": "failed",
+                               "steps": [{{"id": "coder", "label": "Implementation reviewer",
+                                           "state": "complete", "model": "fixture/coder", "session_id": s2}},
+                                         {{"id": "reviewer", "label": "Independent reviewer",
+                                           "state": "complete", "model": "fixture/reviewer", "session_id": s1}}]}},
                              {{"id": "F-0000000000000003", "workflow": "patch-proposal",
                                "label": "Python code proposal", "state": "awaiting_approval",
                                "base": "a" * 40, "path": "pkg/<example>.py", "digest": "ab" * 32,
@@ -397,8 +413,19 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                "state": "awaiting_approval" if factory["paused"] else "test_failed",
                                "test_result": "unverified" if factory["paused"] else "failed",
                                "test_image": "sha256:" + "ef" * 32,
-                               "digest": "ab" * 32, "patch_available": True}}],
+                                "digest": "ab" * 32, "patch_available": True}}]
+                            + ([admitted_run] if factory.get("started") else []),
                 }}
+
+            def factory_findings(_box, path, data, run_id, role, *, expected_generation):
+                assert _box is box and path == ws_path and data["id"] == ws_data["id"]
+                assert expected_generation == "b" * 32 and run_id == "F-0000000000000006"
+                text, session = {{
+                    "coder": ("Coder finding: <b>literal</b> [link](https://example.invalid)", s2),
+                    "reviewer": ("Reviewer finding: literal independent output", s1),
+                }}[role]
+                return {{"run_id": run_id, "role": role, "session_id": session,
+                         "model": "fixture/" + role, "text": text, "truncated": role == "reviewer"}}
 
             def factory_action(workspace_id, action, payload, *, state_root, expected_generation):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
@@ -408,7 +435,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                         "base": "main", "head": "feature", "source": "studio",
                         "coder": "fixture/coder", "reviewer": "fixture/reviewer",
                     }}
-                    return {{"run_id": "F-0000000000000002"}}
+                    factory["started"] = True
+                    return {{"run_id": admitted_run["id"]}}
                 assert action == "pause_queue" and not factory["paused"] and payload == {{}}
                 factory["paused"] = True
                 return {{}}
@@ -416,7 +444,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach, "_factory_client", return_value=SimpleNamespace( \\
-                     snapshot=factory_snapshot, call=factory_action, FactoryError=ValueError)), \\
+                     snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
+                     FactoryError=ValueError)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
                  patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
                  patch.object(limit_apply, "apply", fake_apply), \\
@@ -424,7 +453,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                  patch.object(ws, "client_command", side_effect=local_client_cmd), \\
                  patch.object(box, "exec_command", side_effect=local_exec_cmd), \\
                  patch.object(duplex_exec, "_command", side_effect=local_duplex_command):
-                attach.run_live_studio(box, ws_path, ws_data, conn, owning=False, no_open=True)
+                attach.run_live_studio(
+                    box, ws_path, ws_data, conn, owning=False, no_open=True,
+                    read_only={read_only!r}, requested_session=s1 if {read_only!r} else None,
+                )
     finally:
         srv.terminate()
         srv.wait(timeout=5)
@@ -461,7 +493,7 @@ def _measure_terminal(page) -> dict:
 
 
 def run_browser_smoke(
-    opencode_bin: Path, browser_name: str, executable: Path | None
+    opencode_bin: Path, browser_name: str, executable: Path | None, *, read_only=False
 ) -> dict:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import expect, sync_playwright
@@ -474,7 +506,12 @@ def run_browser_smoke(
 
     env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
     proc = subprocess.Popen(
-        [sys.executable, "-B", "-c", _child_script(str(opencode_bin))],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _child_script(str(opencode_bin), read_only=read_only),
+        ],
         stdin=slave,
         stdout=slave,
         stderr=slave,
@@ -504,12 +541,16 @@ def run_browser_smoke(
             out.extend(chunk)
             txt = chunk.decode("utf-8", errors="replace")
             buf = (buf + txt)[-2000:]
-            if "[y/N]" in buf or "Approve" in buf:
+            if (
+                "Type APPROVE and press Enter" in buf
+                if read_only
+                else "[y/N]" in buf or "Approve" in buf
+            ):
                 if approved[0] == 0:
                     approved[0] += 1
                     time.sleep(0.15)
                     try:
-                        os.write(master, b"y\n")
+                        os.write(master, b"APPROVE\n" if read_only else b"y\n")
                     except OSError:
                         pass
                     buf = ""
@@ -568,12 +609,44 @@ def run_browser_smoke(
                 context = browser.new_context(viewport={"width": 1600, "height": 900})
                 page = context.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
+                if read_only:
+                    page.goto(studio_url, wait_until="domcontentloaded", timeout=30_000)
+                    approval = page.locator("#studio-approval-check")
+                    expect(approval).to_be_visible(timeout=15_000)
+                    expect(page.locator("#studio-chat")).to_be_hidden()
+                    page.wait_for_function(
+                        "() => !document.getElementById('studio-approval-check').disabled"
+                    )
+                    approval.click()
+                    transcript = page.locator("#workspace-studio-transcript")
+                    expect(
+                        transcript.get_by_text(
+                            "**keep user literal** please review", exact=True
+                        )
+                    ).to_be_visible(timeout=15_000)
+                    expect(
+                        transcript.get_by_text("Unified Assessment", exact=False)
+                    ).to_be_visible()
+                    expect(
+                        transcript.get_by_text("Message clipped.", exact=True)
+                    ).to_be_visible()
+                    expect(transcript.locator("time, a, script")).to_have_count(0)
+                    expect(page.locator("#studio-factory")).to_have_count(0)
+                    expect(page.locator("#workspace-studio-composer")).to_have_count(0)
+                    assert not page_errors, page_errors
+                    return {
+                        "browser": browser_name,
+                        "version": browser_version,
+                        "native_version": native_version[1].decode("ascii"),
+                        "restricted_completed_transcript": True,
+                    }
                 # Gate or drop replies only after the server handles the browser's
                 # real signed requests, preserving native transport and Origin checks.
                 page.add_init_script("""(() => {
                   const fetchNative = window.fetch.bind(window);
                   window.studioFixtureLostReceipt = { action: 20, count: 0 };
                   const factory = window.studioFixtureHeldFactory = { armed: false, release: null };
+                  const finding = window.studioFixtureHeldFinding = { armed: false, release: null };
                   const transcript = window.studioFixtureHeldTranscript = {
                     armed: true, release: null, statusStampBeforeReply: null,
                   };
@@ -594,6 +667,7 @@ def run_browser_smoke(
                     const holdRail = opcode === 5 && rail.armed;
                     const holdStatus = opcode === 6 && status.armed;
                     const holdFactory = opcode === 20 && factory.armed;
+                    const holdFinding = opcode === 22 && finding.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
@@ -622,6 +696,11 @@ def run_browser_smoke(
                       factory.armed = false;
                       await new Promise(resolve => { factory.release = resolve; });
                       factory.release = null;
+                    }
+                    if (holdFinding && response.ok && finding.armed) {
+                      finding.armed = false;
+                      await new Promise(resolve => { finding.release = resolve; });
+                      finding.release = null;
                     }
                     if (sendDuringHold && response.ok && status.release !== null) {
                       status.queued = (await response.clone().json()).status === "queued";
@@ -692,6 +771,9 @@ def run_browser_smoke(
                 expect(factory_tab).to_be_visible(timeout=12_000)
                 composer_input = page.locator("#workspace-studio-composer textarea")
                 composer_input.fill("Keep this native-session draft")
+                chat_session = page.locator("#studio-chat-choice").get_attribute(
+                    "data-session"
+                )
                 factory_tab.click()
                 factory_panel = page.locator("#studio-factory")
                 offline = factory_panel.get_by_text("Factory is offline", exact=False)
@@ -751,6 +833,55 @@ def run_browser_smoke(
                 expect(
                     factory_panel.get_by_role("button", name="Check outcome")
                 ).to_have_count(0)
+                findings = factory_panel.locator("[data-factory-finding]")
+                review = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000006"
+                )
+                coder = review.get_by_role(
+                    "button", name="View Implementation reviewer findings"
+                )
+                reviewer = review.get_by_role(
+                    "button", name="View Independent reviewer findings"
+                )
+                coder.click()
+                expect(findings.locator("pre")).to_have_text(
+                    "Coder finding: <b>literal</b> [link](https://example.invalid)"
+                )
+                expect(findings.locator("pre a, pre b")).to_have_count(0)
+                findings.get_by_role("button", name="Open in OpenCode terminal").click()
+                expect(
+                    factory_panel.get_by_text(
+                        "Open requested in the OpenCode terminal."
+                    )
+                ).to_be_visible()
+                expect(page.locator("#studio-chat-choice")).to_have_attribute(
+                    "data-session", chat_session
+                )
+                reviewer.click()
+                expect(findings.locator("pre")).to_have_text(
+                    "Reviewer finding: literal independent output"
+                )
+                expect(findings.get_by_text("Findings clipped.")).to_be_visible()
+                page.evaluate("window.studioFixtureHeldFinding.armed = true")
+                coder.click()
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldFinding.release !== null"
+                )
+                factory_panel.get_by_role(
+                    "button", name="Select run F-0000000000000001"
+                ).click()
+                expect(findings).to_be_hidden()
+                page.evaluate("window.studioFixtureHeldFinding.release()")
+                expect(findings.locator("pre")).to_be_empty()
+                reviewer.click()
+                expect(findings.locator("pre")).to_have_text(
+                    "Reviewer finding: literal independent output"
+                )
+                context.set_offline(True)
+                expect(findings).to_be_hidden()
+                expect(findings.locator("pre")).to_be_empty()
+                context.set_offline(False)
+                expect(reviewer).to_be_visible(timeout=12_000)
                 expect(page.locator("#studio-sessions-rail")).to_be_visible()
                 expect(composer_input).to_be_hidden()
                 expect(
@@ -766,7 +897,9 @@ def run_browser_smoke(
                     factory_panel.get_by_role("button", name="Resume queue")
                 ).to_be_visible(timeout=12_000)
                 expect(
-                    factory_panel.get_by_text("fixture/reviewer", exact=False)
+                    factory_panel.locator("[data-factory-workflows]").get_by_text(
+                        "fixture/reviewer", exact=False
+                    )
                 ).to_be_visible()
                 expect(
                     retry_proposal.get_by_text("Isolated test: unverified")
@@ -787,6 +920,16 @@ def run_browser_smoke(
                 expect(
                     factory_panel.get_by_text("Review queued.", exact=False)
                 ).to_be_visible(timeout=12_000)
+                expect(
+                    factory_panel.get_by_role(
+                        "button", name="Select run F-0000000000000002"
+                    )
+                ).to_have_attribute("aria-pressed", "true")
+                expect(
+                    factory_panel.get_by_role(
+                        "button", name="Select run F-0000000000000001"
+                    )
+                ).to_have_attribute("aria-pressed", "false")
                 page.evaluate("window.studioFixtureHeldFactory.armed = true")
                 page.wait_for_function(
                     "() => window.studioFixtureHeldFactory.release !== null",
@@ -827,6 +970,9 @@ def run_browser_smoke(
                 chat_tab.click()
                 expect(composer_input).to_be_visible()
                 expect(composer_input).to_have_value("Keep this native-session draft")
+                expect(page.locator("#studio-chat-choice")).to_have_attribute(
+                    "data-session", chat_session
+                )
                 composer_input.fill("")
                 page.evaluate(
                     "Object.assign(window.studioFixtureLostReceipt, {action: 0, count: 0})"
@@ -1743,6 +1889,7 @@ def run_browser_smoke(
                     "questions_checked": expects_questions,
                     "original_view_absent": True,
                     "factory_offline_selection_and_stale_reply_fence": True,
+                    "factory_exact_admission_findings_and_native_open": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,
@@ -1787,10 +1934,17 @@ def main() -> int:
         default=None,
         help="Optional explicit browser executable path.",
     )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Check the scoped read-only transcript.",
+    )
     args = parser.parse_args()
     opencode_bin = args.opencode.resolve(strict=True)
     executable = args.executable.resolve(strict=True) if args.executable else None
-    summary = run_browser_smoke(opencode_bin, args.browser, executable)
+    summary = run_browser_smoke(
+        opencode_bin, args.browser, executable, read_only=args.read_only
+    )
     print("PASS:", json.dumps(summary, sort_keys=True))
     return 0
 

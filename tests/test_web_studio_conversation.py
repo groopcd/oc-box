@@ -112,6 +112,51 @@ class Fixture:
 
 
 class ConversationTests(unittest.TestCase):
+    def test_attached_restricted_transcript_only_projects_bounded_plain_text(self):
+        fixture = Fixture()
+        message = assistant(
+            [{"type": "text", "text": "x" * (studio.MAX_TEXT_BYTES + 50)}]
+        )
+        message["time"]["completed"] = 3
+        fixture.session["revert"] = {"messageID": message["id"]}
+        fixture.pages = {
+            None: page(
+                [
+                    {
+                        "id": "msg_shell",
+                        "type": "shell",
+                        "time": {"created": 3},
+                        "command": "print private",
+                    },
+                    message,
+                    user(files=[{"name": "fixture.txt", "mime": "text/plain"}]),
+                ]
+            )
+        }
+        restricted = fixture.read(live_attached=True, attached_text_only=True)
+        self.assertEqual(
+            set(restricted), {"sessionID", "title", "hasEarlier", "messages"}
+        )
+        question, answer = restricted["messages"]
+        self.assertEqual(
+            question,
+            {"id": "msg_user", "role": "user", "text": "Question", "truncated": False},
+        )
+        self.assertEqual(
+            answer,
+            {
+                "id": "msg_assistant",
+                "role": "assistant",
+                "text": "x" * studio.MAX_TEXT_BYTES,
+                "truncated": True,
+            },
+        )
+        live = fixture.read(live_attached=True)
+        self.assertEqual(live["messages"][0]["files"][0]["name"], "fixture.txt")
+        self.assertEqual(live["messages"][1]["completed"], 3)
+        self.assertEqual(live["messages"][2]["id"], "msg_shell")
+        self.assertEqual(live["revert"], fixture.session["revert"])
+
     def test_live_history_uses_the_native_cursor_and_the_exact_session(self):
         fixture = Fixture()
         fixture.pages = {

@@ -133,6 +133,9 @@ _FACTORY_ARGUMENTS = {
 }
 _FACTORY_ACTIVE_RUNS = frozenset({"queued", "running"})
 _FACTORY_GENERATION = re.compile(r"[0-9a-f]{32}")
+_FACTORY_RUN_ID = re.compile(r"F-[0-9a-f]{16}")
+_FACTORY_FINDING_ROLES = ("coder", "reviewer")
+_FACTORY_FINDING_MAX = 64 * 1024
 _FACTORY_DIGEST = re.compile(r"[0-9a-f]{64}")
 _FACTORY_TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 _FACTORY_TEST_RESULTS = frozenset(
@@ -290,7 +293,11 @@ def _factory_snapshot(client, workspace_id, state_root):
         "generation": generation,
         "ready": True,
         "paused": value["paused"],
-        "capabilities": [name for name in _FACTORY_ARGUMENTS if name in capabilities],
+        "capabilities": [
+            name
+            for name in (*_FACTORY_ARGUMENTS, "finding_target")
+            if name in capabilities
+        ],
         "workflows": workflows,
         "runs": runs,
     }
@@ -1832,7 +1839,136 @@ class AttachedStudioOwner:
         check()
         return {"factory": value}
 
-    def live_factory_action(self, text, *, check):
+    def _factory_finding_context(self, run_id, role, generation, check):
+        if (
+            not self._factory_local
+            or type(run_id) is not str
+            or _FACTORY_RUN_ID.fullmatch(run_id) is None
+            or role not in _FACTORY_FINDING_ROLES
+            or type(generation) is not str
+            or _FACTORY_GENERATION.fullmatch(generation) is None
+        ):
+            return None, None
+        check()
+        client = _factory_client()
+        if client is None:
+            return None, None
+        snapshot = _factory_snapshot(
+            client, self.identity.workspace_id, self.owner.box.state_root()
+        )
+        check()
+        if (
+            snapshot is None
+            or snapshot["generation"] != generation
+            or "finding_target" not in snapshot["capabilities"]
+        ):
+            return None, None
+        for run in snapshot["runs"]:
+            if run["id"] == run_id and run["workflow"] == "diff-review":
+                for step in run["steps"]:
+                    if (
+                        step["id"] == role
+                        and step["state"] == "complete"
+                        and step["model"]
+                        and valid_session(step["session_id"])
+                    ):
+                        return client, step
+        return None, None
+
+    def _factory_finding_root(self, session_id, request):
+        try:
+            metadata = ui_state._metadata(self._connection)
+            if metadata is None:
+                return None
+            row = self._unwrap_session(request("GET", "/api/session/" + session_id))
+            return metadata if is_active_root(row, session_id, self.workdir) else None
+        except Exception:
+            return None
+
+    def live_factory_findings(self, text, *, deadline, check):
+        unavailable = {"finding": None}
+        try:
+            request = json.loads(text)
+        except (ValueError, RecursionError):
+            return unavailable
+        if type(request) is not dict or request.keys() != {
+            "run_id",
+            "role",
+            "generation",
+        }:
+            return unavailable
+        run_id, role, generation = (
+            request[key] for key in ("run_id", "role", "generation")
+        )
+        client, step = self._factory_finding_context(run_id, role, generation, check)
+        if step is None:
+            return unavailable
+        read_findings = getattr(client, "read_findings", None)
+        if not callable(read_findings):
+            return unavailable
+        try:
+            finding = read_findings(
+                self.owner.box,
+                self.owner.path,
+                self.data,
+                run_id,
+                role,
+                expected_generation=generation,
+            )
+            if (
+                type(finding) is not dict
+                or finding.keys()
+                != {"run_id", "role", "session_id", "model", "text", "truncated"}
+                or finding["run_id"] != run_id
+                or finding["role"] != role
+                or finding["session_id"] != step["session_id"]
+                or finding["model"] != step["model"]
+                or type(finding["truncated"]) is not bool
+                or type(finding["text"]) is not str
+                or len(finding["text"].encode("utf-8")) > _FACTORY_FINDING_MAX
+                or not finding["text"].strip()
+            ):
+                return unavailable
+        except (client.FactoryError, UnicodeError):
+            return unavailable
+        check()
+        can_open = (
+            self._factory_finding_root(
+                step["session_id"], self._live_read_api(deadline, check)
+            )
+            is not None
+        )
+        if self._factory_finding_context(run_id, role, generation, check)[1] != step:
+            return unavailable
+        return {
+            "workspace_id": self.identity.workspace_id,
+            "generation": generation,
+            "finding": finding,
+            "can_open": can_open,
+        }
+
+    def _open_factory_finding_session(self, payload, generation, *, deadline, check):
+        if payload.keys() != {"run_id", "role", "session_id"}:
+            return {"status": "refused"}
+        run_id, role, session_id = (
+            payload[key] for key in ("run_id", "role", "session_id")
+        )
+        _, step = self._factory_finding_context(run_id, role, generation, check)
+        if step is None or step["session_id"] != session_id:
+            return {"status": "unavailable"}
+        request = self._live_read_api(deadline, check)
+        metadata = self._factory_finding_root(session_id, request)
+        if (
+            metadata is None
+            or self._factory_finding_context(run_id, role, generation, check)[1] != step
+        ):
+            return {"status": "unavailable"}
+        accepted = ui_state.request_tab_action(
+            metadata, self.workdir, "open", session_id, request
+        )
+        return {"status": "accepted" if accepted else "unconfirmed"}
+
+    def live_factory_action(self, text, *, deadline=None, check):
         """Recheck availability and the live capability immediately before a write."""
         try:
             request = json.loads(text)
@@ -1844,9 +1980,14 @@ class AttachedStudioOwner:
             or type(generation := request["generation"]) is not str
             or _FACTORY_GENERATION.fullmatch(generation) is None
             or type(action := request["action"]) is not str
-            or action not in _FACTORY_ARGUMENTS
             or type(payload := request["payload"]) is not dict
         ):
+            return {"status": "refused"}
+        if action == "open_finding_session":
+            return self._open_factory_finding_session(
+                payload, generation, deadline=deadline, check=check
+            )
+        if action not in _FACTORY_ARGUMENTS:
             return {"status": "refused"}
         required, optional = _FACTORY_ARGUMENTS[action]
         if not required <= payload.keys() <= required | optional or any(
@@ -1905,7 +2046,14 @@ class AttachedStudioOwner:
             return {"status": "unconfirmed"}
         if type(result) is not dict:
             return {"status": "unconfirmed"}
-        return {"status": "refused" if result.get("ok") is False else "applied"}
+        if result.get("ok") is False:
+            return {"status": "refused"}
+        if action == "start_review":
+            run_id = result.get("run_id")
+            if type(run_id) is not str or _FACTORY_RUN_ID.fullmatch(run_id) is None:
+                return {"status": "unconfirmed"}
+            return {"status": "applied", "run_id": run_id}
+        return {"status": "applied"}
 
     def live_run_command(self, active_session, payload):
         """Execute a server slash command or built-in Studio slash action."""

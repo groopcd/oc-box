@@ -2249,15 +2249,19 @@ class OriginalPairTransport:
                         deadline=deadline, check=checked
                     )
                 elif (
-                    action_kind in (20, 21)
+                    action_kind in (20, 21, 22)
                     and live_panels_allowed
                     and getattr(state, "_factory_enabled", False)
                 ):
                     if action_kind == 20:
                         result = self._owner.live_factory_snapshot(check=checked)
-                    else:
+                    elif action_kind == 21:
                         result = self._owner.live_factory_action(
-                            action_text, check=checked
+                            action_text, deadline=deadline, check=checked
+                        )
+                    else:
+                        result = self._owner.live_factory_findings(
+                            action_text, deadline=deadline, check=checked
                         )
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json
@@ -2547,6 +2551,7 @@ class OriginalPairTransport:
                         ident, "version", conversation.NATIVE_VERSION
                     ),
                     live_attached=is_attached,
+                    attached_text_only=is_attached and not live_panels_allowed,
                     live_questions=live_panels_allowed and not history_action,
                     history_key=self._history_key if live_panels_allowed else None,
                     earlier=attempt.live_action[1] if history_action else None,

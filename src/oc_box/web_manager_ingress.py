@@ -1007,7 +1007,7 @@ def _validate_chat_prefix(
     live_attach_chat,
     factory=False,
 ):
-    if not 1 <= kind <= 21:
+    if not 1 <= kind <= 22:
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -1015,15 +1015,18 @@ def _validate_chat_prefix(
         raise IngressError()
     if kind in (7, 9) and (not manager_settings or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) and (
+    if kind in (4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22) and (
         not live_attach_chat or read_only_chat or send_only_chat
     ):
         raise IngressError()
-    if kind in (20, 21) and not factory:
+    if kind in (20, 21, 22) and not factory:
         raise IngressError()
     if kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and size != _CHAT_HEADER:
         raise IngressError()
-    if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21) and size <= _CHAT_HEADER:
+    if (
+        kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22)
+        and size <= _CHAT_HEADER
+    ):
         raise IngressError()
     if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
         raise IngressError()
