@@ -2172,15 +2172,17 @@ overrides per role.  At the host CLI, ‘--model’ sets the default for all
 roles; ‘--coder’ and ‘--reviewer’ can override it for one run.  A model
 may include ‘#variant’.  If you omit the choices for a review, Factory
 can use its saved defaults.  ‘pause’ and ‘resume’ control queue
-admission.  Select a completed review role in the Factory tab to read
-its findings.  The view shows bounded text from that role's verified
-native reply.  On the host, ‘oc-box factory findings RUN_ID --role
-reviewer’ reads the same result; use ‘--role coder’ for the
-implementation review.  A failed read leaves the recorded review outcome
-intact.  ‘cancel RUN_ID’ requests cancellation of that run.  ‘reconcile
-RUN_ID’ checks an unconfirmed native outcome without resending the
-prompt.  After an uncertain submission, check the run list before
-starting another review.
+admission.  ‘status’ also shows, where they apply, the isolated test
+result, a fixed reason for a run that did not succeed, and for a run
+awaiting approval a reminder that the tested code reports its own
+result.  Select a completed review role in the Factory tab to read its
+findings.  The view shows bounded text from that role's verified native
+reply.  On the host, ‘oc-box factory findings RUN_ID --role reviewer’
+reads the same result; use ‘--role coder’ for the implementation review.
+A failed read leaves the recorded review outcome intact.  ‘cancel
+RUN_ID’ requests cancellation of that run.  ‘reconcile RUN_ID’ checks an
+unconfirmed native outcome without resending the prompt.  After an
+uncertain submission, check the run list before starting another review.
 
 From a host terminal, ‘propose-edit’ requests a patch for one Python
 file in a full pinned Git commit.  Provide the file's
@@ -7049,20 +7051,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options213762
-Node: Lifecycle and persistence312884
-Node: Distribution images315303
-Node: Sessions and recovery320959
-Node: Devices and host permissions327645
-Node: Resource reports330002
-Node: Configuration and environment332342
-Node: Files343723
-Node: Exit status354633
-Node: Examples356041
-Node: Troubleshooting358209
-Node: Installation and manuals370876
-Node: Authors and license381460
-Node: See also382067
+Node: Options213966
+Node: Lifecycle and persistence313088
+Node: Distribution images315507
+Node: Sessions and recovery321163
+Node: Devices and host permissions327849
+Node: Resource reports330206
+Node: Configuration and environment332546
+Node: Files343927
+Node: Exit status354837
+Node: Examples356245
+Node: Troubleshooting358413
+Node: Installation and manuals371080
+Node: Authors and license381664
+Node: See also382271
 
 End Tag Table
 

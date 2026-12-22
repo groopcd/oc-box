@@ -1956,6 +1956,9 @@ default model for the run, with optional overrides per role. At the host CLI,
 it for one run. A model may include `#variant`. If you omit the choices for a
 review, Factory can use its saved defaults. `pause` and `resume` control queue
 admission.
+`status` also shows, where they apply, the isolated test result, a fixed reason
+for a run that did not succeed, and for a run awaiting approval a reminder that
+the tested code reports its own result.
 Select a completed review role in the Factory tab to read its findings. The
 view shows bounded text from that role's verified native reply. On the host,
 `oc-box factory findings RUN_ID --role reviewer` reads the same result; use
