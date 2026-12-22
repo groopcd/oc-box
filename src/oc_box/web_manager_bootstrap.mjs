@@ -198,6 +198,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const start = panel.querySelector("[data-factory-start]");
   const implementationForm = panel.querySelector("[data-factory-implementation]");
   const implementationStatus = panel.querySelector("[data-factory-implementation-status]");
+  const implementationAck = panel.querySelector("[data-factory-implementation-ack]");
   const feedback = panel.querySelector("[data-factory-feedback]");
   const startReceipt = panel.querySelector("[data-factory-start-receipt]");
   const startInputs = startReceipt.querySelector("[data-factory-start-inputs]");
@@ -484,11 +485,14 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     syncTab();
     start.hidden = !has(startAction());
     implementationForm.hidden = !has("start_implementation");
-    implementationForm.querySelector("button").disabled = !mayWrite("start_implementation") ||
+    const unconfirmed = !writing && unconfirmedImplementation &&
+      (!snapshot || snapshot.workspace_id === unconfirmedImplementation);
+    // Another start could queue a duplicate, so the user checks the run list first.
+    implementationForm.querySelector("button").disabled = !!unconfirmed || !mayWrite("start_implementation") ||
       (has("model_catalog") && !catalog.modelsFor(implementationForm));
-    implementationStatus.textContent = !writing && unconfirmedImplementation &&
-      (!snapshot || snapshot.workspace_id === unconfirmedImplementation)
+    implementationStatus.textContent = unconfirmed
       ? "Python implementation start could not be confirmed. Check the run list before starting again." : "";
+    implementationAck.hidden = !(unconfirmed && snapshot);
     configure.hidden = !has("configure_review") || has("model_catalog");
     pause.hidden = !has(queueAction());
     pause.disabled = !mayWrite(queueAction());
@@ -751,6 +755,11 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   }, listenerOptions);
   verifyStart.addEventListener("click", event => {
     if (event.isTrusted && pendingStart && !verifyStart.disabled) void mutate("verify_workflow_start", pendingStart);
+  }, listenerOptions);
+  implementationAck.addEventListener("click", event => {
+    if (!event.isTrusted) return;
+    unconfirmedImplementation = null;
+    updateControls();
   }, listenerOptions);
   implementationForm.addEventListener("submit", event => {
     event.preventDefault();

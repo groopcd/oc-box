@@ -126,6 +126,7 @@ _FACTORY = b"""\
     <button type="submit" disabled>Start Python implementation</button>
   </form>
   <p data-factory-implementation-status role="status"></p>
+  <button type="button" data-factory-implementation-ack hidden>I checked the run list</button>
   <p data-factory-feedback role="status"></p>
   <div data-factory-start-receipt hidden>
     <p data-factory-start-inputs></p>

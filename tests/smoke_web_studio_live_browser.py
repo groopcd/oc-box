@@ -1372,6 +1372,13 @@ def run_browser_smoke(
                     other_impl.get_by_text("approve-edit", exact=False)
                 ).to_have_count(0)
                 expect(verify).to_be_hidden()
+                expect(implementation_start).to_be_disabled()
+                factory_panel.get_by_role("button", name="I checked the run list").click()
+                expect(implementation_start).to_be_enabled()
+                expect(goal).to_have_value("PRIVATE_LOST_IMPLEMENTATION_GOAL")
+                expect(
+                    factory_panel.get_by_text("could not be confirmed", exact=False)
+                ).to_have_count(0)
                 for private in (
                     "PRIVATE_FIRST_IMPLEMENTATION_GOAL",
                     "PRIVATE_LOST_IMPLEMENTATION_GOAL",
