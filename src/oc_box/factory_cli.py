@@ -98,7 +98,7 @@ _SELF_REPORTED = "The test result is self-reported, so read the patch before app
 def parser():
     result = argparse.ArgumentParser(
         prog="oc-box factory",
-        description="Manage opt-in Factory reviews, Python implementation runs and edit proposals for a registered workspace. Queued work needs a running coordinator, from 'oc-box factory serve' or from 'oc-box start --factory' (only on the launch that starts the workspace).",
+        description="Run opt-in Factory agents, reviews, Python implementation runs and edit proposals for a registered workspace. Orchestrator commands ('goal', 'show', 'apply', ...) start a background coordinator for an open workspace. Other queued work needs a running coordinator, from 'oc-box factory serve' or from 'oc-box start --factory' (only on the launch that starts the workspace).",
         allow_abbrev=False,
     )
     commands = result.add_subparsers(dest="action", required=True, metavar="ACTION")

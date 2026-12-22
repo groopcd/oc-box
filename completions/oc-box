@@ -70,6 +70,9 @@ _oc_box()
                 --image)
                     [[ $command == factory && $action == test-edit ]] && skip=1
                     continue ;;
+                --planner|--builder|--approval|--permissions|--agents)
+                    [[ $command == factory ]] && skip=1
+                    continue ;;
                 --path)
                     [[ $command == factory && $action == propose-edit ]] && skip=1
                     continue ;;
@@ -141,6 +144,20 @@ _oc_box()
                 return 0 ;;
             --base|--head|--coder|--reviewer|--independent-reviewer|--implementer|--digest)
                 [[ $command == factory ]] && return 0 ;;
+            --planner|--builder)
+                [[ $command == factory ]] && return 0 ;;
+            --approval)
+                if [[ $command == factory ]]; then
+                    _oc_box_words 'ask start'; return 0
+                fi ;;
+            --permissions)
+                if [[ $command == factory ]]; then
+                    _oc_box_words 'ask auto'; return 0
+                fi ;;
+            --agents)
+                if [[ $command == factory ]]; then
+                    _oc_box_words '1 2 3 4'; return 0
+                fi ;;
             --role)
                 if [[ $command == factory && $action == findings ]]; then
                     _oc_box_words 'coder reviewer independent_reviewer'; return 0
@@ -169,8 +186,14 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge' ;;
-                status|models) options+=" $selectors --json" ;;
+                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard shutdown' ;;
+                status|models|agent-models|runs|show) options+=" $selectors --json" ;;
+                serve) options+=" $selectors --detached" ;;
+                goal) options+=" $selectors --base --model --planner --builder --reviewer --approval --permissions --agents" ;;
+                answer)
+                    options+=" $selectors --reply"
+                    (( positional == 2 )) && options+=' once run deny' ;;
+                apply) options+=" $selectors --head --ack-flags --ack-findings" ;;
                 configure) options+=" $selectors --model --coder --reviewer" ;;
                 start-review) options+=" $selectors --base --head --model --coder --reviewer" ;;
                 findings) options+=" $selectors --role" ;;

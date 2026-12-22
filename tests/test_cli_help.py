@@ -316,8 +316,14 @@ class CliHelpTests(unittest.TestCase):
 
     def test_factory_action_help_is_inert_and_scoped(self):
         for action, flags in (
-            ("serve", ""),
+            ("serve", "--detached"),
             ("status", "--json"),
+            ("goal", "--base --model --planner --builder --reviewer --approval "
+             "--permissions --agents"),
+            ("runs", "--json"),
+            ("show", "--json"),
+            ("answer", "--reply"),
+            ("recover", ""),
             ("configure", "--coder --reviewer"),
             ("start-review", "--base --head --coder --reviewer"),
             ("propose-edit", "--base --path --coder --reviewer"),
