@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from oc_box import factory_relay as relay
 
 
-KEY = "sk-synthetic-provider-key"
+KEY = "SYNTHETIC-PROVIDER-KEY"
 TOKEN = "synthetic-agent-token"
 
 

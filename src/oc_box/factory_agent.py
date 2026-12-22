@@ -649,9 +649,12 @@ class Agent:
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
         route = self.route
+        name = f"{route.provider}/{route.model}"
         return {
             "update": "disable",
-            "model": f"{route.provider}/{route.model}",
+            "model": name,
+            # Titles would otherwise ask for a cheaper catalog model.
+            "agents": {"title": {"model": name}},
             "providers": {
                 route.provider: {
                     "package": factory_relay.APIS[route.api].package,
