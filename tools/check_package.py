@@ -116,6 +116,8 @@ _WEB_RUNTIME_FILES = (
     "web_manager_read_panels.mjs",
     "web_manager_logs_copy.mjs",
     "web_manager_operation_panels.mjs",
+    "web_manager_orch.py",
+    "web_manager_orch_panels.mjs",
     "web_manager_terminal.py",
     "web_manager_terminal_view.py",
     "web_manager_terminal_frames.py",

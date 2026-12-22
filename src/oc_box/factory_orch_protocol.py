@@ -1,0 +1,867 @@
+"""Constants and validators for the Factory orchestrator protocol.
+
+Shared by the coordinator, every client surface and the test fixture. It imports
+no other oc-box module. Sizes are UTF-8 bytes unless a name says otherwise.
+
+Text in a view comes from models, agents and project files: render it as plain
+text and never as markup or terminal control sequences.
+"""
+
+import copy
+import json
+import re
+import unicodedata
+from typing import NamedTuple
+
+
+# ---- transport ----------------------------------------------------------------
+CAPABILITY = "orchestrate"  # in the legacy snapshot's capabilities
+REQUEST_LIMIT = 16384
+REPLY_LIMIT = 64 * 1024
+LARGE_REPLY_LIMIT = 256 * 1024
+PAGE_BYTES = 48 * 1024
+READ_ACTIONS = (
+    "orch_snapshot",
+    "orch_run",
+    "orch_models",
+    "orch_diff",
+    "orch_output",
+    "orch_transcript",
+)
+WRITE_ACTIONS = (
+    "orch_start",
+    "orch_approve",
+    "orch_answer",
+    "orch_message",
+    "orch_stop_agent",
+    "orch_stop",
+    "orch_pause",
+    "orch_resume",
+    "orch_discard",
+    "orch_apply",
+    "orch_shutdown",
+)
+ACTIONS = READ_ACTIONS + WRITE_ACTIONS
+LARGE_ACTIONS = ("orch_run", "orch_diff", "orch_output", "orch_transcript")
+
+# ---- counts -------------------------------------------------------------------
+SLOTS = 4  # agents at once in one workspace, all roles
+MIN_AGENTS, DEFAULT_AGENTS, MAX_AGENTS = 1, 3, 4
+UNFINISHED_RUNS = 4
+KEPT_RUNS = 12
+RUN_AGENTS = 10
+TASKS = 6
+TASK_PATHS = 16
+CHECKS = 4
+ARGS = 16
+PREPARE_COMMANDS = 4
+PENDING_REQUESTS = 8  # shown at once; more wait their turn
+REQUEST_ITEMS = 8  # resources, and patterns
+NOTES_SHOWN = 30
+NOTES_PER_AGENT = 10
+NOTES_PER_RUN = 40
+CHANGES = 20
+FILES = 200
+FLAGS = 100
+CONFLICTS = 20
+FINDINGS = 10
+MODELS = 256
+TRANSCRIPT_ENTRIES = 500
+
+# ---- text sizes ---------------------------------------------------------------
+GOAL_BYTES = 4000
+ANSWER_BYTES = 1000
+MESSAGE_BYTES = 2000
+NOTE_BYTES = 500
+TITLE_BYTES = 80
+SUMMARY_BYTES = 80  # one line about a run
+PLAN_SUMMARY_BYTES = 400
+NAME_BYTES = 32
+TASK_BYTES = 1500
+PATH_BYTES = 200
+ARG_BYTES = 200
+ACTION_BYTES = 64
+HOST_BYTES = 253
+RESOURCE_BYTES = 300
+PROMPT_BYTES = 300  # the text of a pending request
+LATEST_BYTES = 120
+DETAIL_BYTES = 80
+FINDING_BYTES = 400
+REVIEW_NOTES_BYTES = 1000
+LABEL_BYTES = 80
+ENTRY_BYTES = 8192  # one transcript entry
+PLAN_REPLY_BYTES = 128 * 1024
+
+# ---- run limits ---------------------------------------------------------------
+STATE_FILE = "orch-v1.json"
+STATE_LIMIT = 64 * 1024
+DIFF_LIMIT = 8 * 1024 * 1024
+INLINE_DIFF_LIMIT = 128 * 1024
+OUTPUT_TAIL = 64 * 1024
+TRANSCRIPT_LIMIT = 256 * 1024  # per agent, in coordinator memory
+ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
+STEP_SECONDS = 15 * 60  # each prepare or check command
+HOST_HOLD_SECONDS = 120
+IDLE_SECONDS = 30 * 60
+PING_SECONDS = 60
+ENGINE_LINE_LIMIT = 1024 * 1024
+NOTE_PORT = 47814
+
+# ---- closed sets --------------------------------------------------------------
+SOURCES = ("cli", "terminal", "textual", "studio")
+APPROVALS = ("ask", "start")
+PERMISSIONS = ("ask", "auto")
+ANSWERS = ("once", "run", "deny")
+GROUPS = ("needs_you", "working", "done", "failed")
+RUN_GROUPS = {
+    "awaiting_plan": "needs_you",
+    "ready": "needs_you",
+    "planning": "working",
+    "preparing": "working",
+    "building": "working",
+    "combining": "working",
+    "verifying": "working",
+    "applying": "working",
+    "applied": "done",
+    "discarded": "done",
+    "failed": "failed",
+    "stopped": "failed",
+    "uncertain": "failed",
+}
+RUN_STATES = tuple(RUN_GROUPS)
+FINISHED_STATES = ("applied", "discarded", "failed", "stopped", "uncertain")
+AGENT_GROUPS = {
+    "queued": "working",
+    "preparing": "working",
+    "working": "working",
+    "asking": "needs_you",
+    "finishing": "working",
+    "done": "done",
+    "failed": "failed",
+    "stopped": "failed",
+}
+AGENT_STATES = tuple(AGENT_GROUPS)
+SLOT_STATES = ("preparing", "working", "asking", "finishing")
+FINISHED_AGENT_STATES = ("done", "failed", "stopped")
+ROLES = ("planner", "builder", "reviewer")
+TASK_IDS = tuple(f"t{number}" for number in range(1, TASKS + 1))
+REVIEWER_IDS = ("r1", "r2")
+AGENT_IDS = ("planner", *TASK_IDS, "resolver", *REVIEWER_IDS)
+REASONS = (
+    "plan",
+    "model",
+    "sandbox",
+    "server",
+    "agent",
+    "blocked",
+    "no-changes",
+    "conflicts",
+    "checks",
+    "artifact",
+    "deadline",
+    "interrupted",
+    "container",
+    "engine",
+    "uncertain",
+)
+STAGES = ("plan", "build", "combine", "verify", "apply")
+STAGE_STATES = ("waiting", "active", "done", "failed")
+WARNINGS = ("uncommitted", "prepare", "skipped")
+# The codes of factory_sandbox.REASONS, which also holds their text.
+UNAVAILABLE = (
+    "platform",
+    "kernel",
+    "landlock",
+    "userns",
+    "mounts",
+    "network",
+    "seccomp",
+    "layout",
+    "setup",
+)
+REQUEST_KINDS = ("permission", "network")
+NOTE_KINDS = ("finding", "interface", "blocker", "question")  # from an agent
+MESSAGE_KIND = "message"  # from the user
+NOTE_TARGETS = ("coordinator", "all", *TASK_IDS)  # an agent's choices
+SENDERS = (*AGENT_IDS, "you", "coordinator")
+RECIPIENTS = (*SENDERS, "all")
+DELIVERIES = ("queued", "delivered", "timeline", "undelivered", "unverified")
+FILE_STATUSES = ("A", "M", "D", "T")
+FLAG_CATEGORIES = (
+    "symlink",
+    "submodule",
+    "opencode",
+    "git-hook",
+    "ci",
+    "tooling",
+    "build",
+    "script",
+    "executable",
+)
+CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
+BASELINES = ("not-run", "passed", "failed")
+DECISIONS = ("pending", "approve", "changes-requested", "invalid")
+APPLY_NEEDS = ("flags", "findings")
+APPLY_BLOCKERS = ("checks", "review", "state", "checkout")
+CATALOG_STATES = ("loading", "ready", "failed")
+TRANSCRIPT_KINDS = ("prompt", "reply", "tool", "note", "status")
+
+# ---- fixed wording shared by the surfaces -------------------------------------
+REASON_TEXT = {
+    "plan": "The planner did not return a usable plan.",
+    "model": "The chosen model could not be used.",
+    "sandbox": "The agent sandbox could not start.",
+    "server": "An agent's OpenCode server stopped.",
+    "agent": "An agent did not finish its turn.",
+    "blocked": "A builder reported that it is blocked and made no changes.",
+    "no-changes": "The builders made no changes.",
+    "conflicts": "The builders' changes could not be combined.",
+    "checks": "A check failed on the combined changes.",
+    "artifact": "The results are missing or too large to verify.",
+    "deadline": "The time limit was reached.",
+    "interrupted": "The run was interrupted.",
+    "container": "The workspace container stopped or changed.",
+    "engine": "The run engine stopped unexpectedly.",
+    "uncertain": "The outcome could not be confirmed. Check your checkout.",
+}
+WARNING_TEXT = {
+    "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
+    "prepare": "Installing dependencies failed; packages may be missing.",
+    "skipped": "A task was skipped because its agent was stopped.",
+}
+BLOCKER_TEXT = {
+    "checks": "A check failed.",
+    "review": "A review is missing or unreadable.",
+    "state": "The run is not ready to apply.",
+    "checkout": "Your checkout no longer fits: HEAD moved, a merge or rebase is "
+    "in progress, or you changed the same files.",
+}
+NEEDS_TEXT = {
+    "flags": "Confirm the flagged files.",
+    "findings": "Confirm the reviewers' objections.",
+}
+NETWORK_WARNING = "The agent can send data to this site."
+
+# ---- identifiers --------------------------------------------------------------
+RUN_ID = re.compile(r"F-[0-9a-f]{16}")
+WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
+GENERATION = re.compile(r"[0-9a-f]{32}")
+REQUEST_KEY = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
+MODEL = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
+)
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+PENDING_ID = re.compile(r"q[1-9][0-9]{0,8}")
+
+
+# ---- the seam between the coordinator and the combine and apply stages --------
+class Outcome(NamedTuple):
+    state: str
+    reason: str | None = None
+    head: str | None = None
+
+
+class EngineError(Exception):
+    """An engine operation failed. ``uncertain`` means it may have taken effect."""
+
+    def __init__(self, code, uncertain=False):
+        self.code, self.uncertain = code, bool(uncertain)
+        super().__init__(code)
+
+
+# ---- text ---------------------------------------------------------------------
+# Control, bidirectional and other format characters, surrogates, line breaks
+# other than LF. Tabs are controls too.
+_UNPRINTABLE = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _allowed(char):
+    return char == "\n" or unicodedata.category(char) not in _UNPRINTABLE
+
+
+def _printable(value):
+    return value.replace("\n", " ").isprintable() or all(map(_allowed, value))
+
+
+def is_text(value, limit, *, lines=False, empty=True):
+    """Printable text of at most ``limit`` bytes; newlines only with ``lines``."""
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and (empty or bool(value.strip()))
+        and (lines or "\n" not in value)
+        and _printable(value)
+        and len(value.encode()) <= limit
+    )
+
+
+def normalize(value):
+    """Tidy typed or pasted input before it is validated. Nothing is cut."""
+    value = value.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return value if _printable(value) else "".join(filter(_allowed, value))
+
+
+def clip(value, limit, *, lines=False):
+    """Make untrusted text safe for a view; a cut value ends with an ellipsis."""
+    value = str(value)[: limit + 1].replace("\r\n", "\n").replace("\t", "    ")
+    if not lines:
+        value = value.replace("\n", " ")
+    if not _printable(value):
+        value = "".join(char if _allowed(char) else "\ufffd" for char in value)
+    data = value.encode()
+    if len(data) <= limit:
+        return value
+    mark = "\u2026" if limit >= 3 else ""
+    return data[: limit - len(mark.encode())].decode("utf-8", "ignore") + mark
+
+
+def page(text, offset, limit=PAGE_BYTES):
+    """One page of already safe text and the next offset, or None at the end."""
+    chunk = text[offset : offset + limit]
+    if len(chunk.encode()) > limit:
+        chunk = chunk.encode()[:limit].decode("utf-8", "ignore")
+    end = offset + len(chunk)
+    return chunk, end if end < len(text) else None
+
+
+def page_entries(entries, offset):
+    """Transcript entries from sequence number ``offset``, and the next one."""
+    chosen, used = [], 0
+    for entry in entries:
+        if entry["seq"] < offset:
+            continue
+        size = len(entry["text"].encode())
+        if chosen and (used + size > PAGE_BYTES or len(chosen) == TRANSCRIPT_ENTRIES):
+            return chosen, entry["seq"]
+        chosen.append(entry)
+        used += size
+    return chosen, None
+
+
+def run_group(state, waiting=False):
+    """``waiting`` is True while the run has a pending request."""
+    return "needs_you" if waiting else RUN_GROUPS[state]
+
+
+def agent_group(state, waiting=False):
+    return "needs_you" if waiting else AGENT_GROUPS[state]
+
+
+# ---- schema -------------------------------------------------------------------
+def _text(limit, *, lines=False, empty=True):
+    return lambda value: is_text(value, limit, lines=lines, empty=empty)
+
+
+def _int(low=0, high=2**53):
+    return lambda value: type(value) is int and low <= value <= high
+
+
+def _choice(values):
+    return lambda value: isinstance(value, str) and value in values
+
+
+def _match(pattern):
+    return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def _bool(value):
+    return type(value) is bool
+
+
+def _null_or(check):
+    return lambda value: value is None or check(value)
+
+
+def _list(check, limit, *, least=0, unique=()):
+    """``unique`` names fields that may not repeat; True compares whole items."""
+
+    def valid(value):
+        if not (
+            type(value) is list
+            and least <= len(value) <= limit
+            and all(map(check, value))
+        ):
+            return False
+        if unique is True:
+            return len(set(value)) == len(value)
+        return all(len({item[key] for item in value}) == len(value) for key in unique)
+
+    return valid
+
+
+def _object(fields, rule=None):
+    def valid(value):
+        return (
+            type(value) is dict
+            and value.keys() == fields.keys()
+            and all(check(value[key]) for key, check in fields.items())
+            and (rule is None or rule(value))
+        )
+
+    return valid
+
+
+def _base(value):
+    return value == "HEAD" or _match(OBJECT_ID)(value)
+
+
+_ARGV = _list(_text(ARG_BYTES), ARGS, least=1)
+_RUN_REQUEST = {"run_id": _match(RUN_ID)}
+_AGENT_REQUEST = {**_RUN_REQUEST, "agent_id": _choice(AGENT_IDS)}
+_OFFSET = {"offset": _int()}
+_REQUESTS = {
+    "orch_snapshot": {},
+    "orch_run": _RUN_REQUEST,
+    "orch_models": {},
+    "orch_diff": {**_RUN_REQUEST, **_OFFSET},
+    "orch_output": {
+        **_RUN_REQUEST,
+        "check": _text(NAME_BYTES, empty=False),
+        **_OFFSET,
+    },
+    "orch_transcript": {**_AGENT_REQUEST, **_OFFSET},
+    "orch_start": {
+        "request_key": _match(REQUEST_KEY),
+        "base": _base,
+        "goal": _text(GOAL_BYTES, lines=True, empty=False),
+        "approval": _choice(APPROVALS),
+        "permissions": _choice(PERMISSIONS),
+        "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
+        "planner_model": _match(MODEL),
+        "builder_model": _match(MODEL),
+        "reviewer_model": _match(MODEL),
+        "source": _choice(SOURCES),
+    },
+    "orch_approve": {**_RUN_REQUEST, "plan_revision": _int(1)},
+    "orch_answer": {
+        **_RUN_REQUEST,
+        "request_id": _match(PENDING_ID),
+        "answer": _choice(ANSWERS),
+        "message": _text(ANSWER_BYTES, lines=True),
+    },
+    "orch_message": {
+        **_AGENT_REQUEST,
+        "text": _text(MESSAGE_BYTES, lines=True, empty=False),
+    },
+    "orch_stop_agent": _AGENT_REQUEST,
+    "orch_stop": _RUN_REQUEST,
+    "orch_pause": _RUN_REQUEST,
+    "orch_resume": _RUN_REQUEST,
+    "orch_discard": _RUN_REQUEST,
+    "orch_apply": {
+        **_RUN_REQUEST,
+        "head": _match(OBJECT_ID),
+        "ack_flags": _bool,
+        "ack_findings": _bool,
+    },
+    "orch_shutdown": {},
+}
+
+
+def valid_request(action, payload):
+    return (
+        isinstance(action, str)
+        and action in _REQUESTS
+        and _object(_REQUESTS[action])(payload)
+    )
+
+
+# Fields a snapshot row and a full run view share.
+_ROW = {
+    "id": _match(RUN_ID),
+    "title": _text(TITLE_BYTES),
+    "group": _choice(GROUPS),
+    "state": _choice(RUN_STATES),
+    "reason": _null_or(_choice(REASONS)),
+    "paused": _bool,
+    "summary": _text(SUMMARY_BYTES),
+    "attention": _int(),
+    "revision": _int(),
+    "created_at": _int(),
+}
+
+
+def _run_grouped(run):
+    return run["group"] in (RUN_GROUPS[run["state"]], "needs_you")
+
+
+def _agent_grouped(agent):
+    return agent["group"] in (AGENT_GROUPS[agent["state"]], "needs_you")
+
+
+_SNAPSHOT = _object(
+    {
+        "workspace_id": _match(WORKSPACE_ID),
+        "generation": _match(GENERATION),
+        "revision": _int(),
+        "available": _bool,
+        "unavailable": _null_or(_choice(UNAVAILABLE)),
+        "owner": _bool,
+        "slots": _object(
+            {"used": _int(0, SLOTS), "total": _int(0, SLOTS)},
+            lambda slots: slots["used"] <= slots["total"],
+        ),
+        "attention": _int(),
+        "runs": _list(_object(_ROW, _run_grouped), KEPT_RUNS, unique=("id",)),
+    },
+    lambda view: not view["available"] or view["unavailable"] is None,
+)
+
+_COUNT = _null_or(_int())  # None: a binary file
+_PATH = _text(PATH_BYTES, empty=False)
+
+_TASK_FIELDS = {
+    "id": _choice(TASK_IDS),
+    "name": _text(NAME_BYTES, empty=False),
+    "goal": _text(TASK_BYTES, lines=True, empty=False),
+    "paths": _list(_PATH, TASK_PATHS, unique=True),
+}
+_TASKS = _list(_object(_TASK_FIELDS), TASKS, least=1, unique=("id", "name"))
+_PLAN_CHECKS = _list(
+    _object(
+        {"name": _text(NAME_BYTES, empty=False), "argv": _ARGV},
+        lambda check: bool(check["argv"][0]),
+    ),
+    CHECKS,
+    unique=("name",),
+)
+_PLAN_VIEW = _object(
+    {
+        "revision": _int(1),
+        "summary": _text(PLAN_SUMMARY_BYTES, lines=True),
+        "tasks": _TASKS,
+        "checks": _PLAN_CHECKS,
+        "prepare": _list(_ARGV, PREPARE_COMMANDS),
+    }
+)
+
+_AGENT = _object(
+    {
+        "id": _choice(AGENT_IDS),
+        "role": _choice(ROLES),
+        "name": _text(NAME_BYTES, empty=False),
+        "model": _match(MODEL),
+        "state": _choice(AGENT_STATES),
+        "group": _choice(GROUPS),
+        "task": _text(TASK_BYTES, lines=True),
+        "latest": _text(LATEST_BYTES),
+        "changes": _list(
+            _object({"path": _PATH, "added": _COUNT, "removed": _COUNT}), CHANGES
+        ),
+        "changes_total": _int(),
+    },
+    _agent_grouped,
+)
+
+_ITEMS = _list(_text(RESOURCE_BYTES, lines=True), REQUEST_ITEMS)
+_PENDING = _object(
+    {
+        "id": _match(PENDING_ID),
+        "agent_id": _choice(AGENT_IDS),
+        "kind": _choice(REQUEST_KINDS),
+        "action": _text(ACTION_BYTES),
+        "resources": _ITEMS,
+        "patterns": _ITEMS,
+        "host": _text(HOST_BYTES),
+        "message": _text(PROMPT_BYTES, lines=True),
+        "held": _bool,
+        "created_at": _int(),
+    },
+    lambda request: request["kind"] != "network" or bool(request["host"]),
+)
+
+_NOTE = _object(
+    {
+        "seq": _int(1),
+        "time": _int(),
+        "from": _choice(SENDERS),
+        "to": _choice(RECIPIENTS),
+        "kind": _choice((*NOTE_KINDS, MESSAGE_KIND)),
+        "text": _text(MESSAGE_BYTES, lines=True),
+        "delivery": _choice(DELIVERIES),
+    },
+    lambda note: (
+        note["kind"] == MESSAGE_KIND or len(note["text"].encode()) <= NOTE_BYTES
+    ),
+)
+
+_RESULT = _object(
+    {
+        "head": _match(OBJECT_ID),
+        "files": _list(
+            _object(
+                {
+                    "path": _PATH,
+                    "status": _choice(FILE_STATUSES),
+                    "added": _COUNT,
+                    "removed": _COUNT,
+                }
+            ),
+            FILES,
+        ),
+        "files_total": _int(),
+        "flags": _list(
+            _object({"path": _PATH, "category": _choice(FLAG_CATEGORIES)}), FLAGS
+        ),
+        "flags_total": _int(),
+        "conflicts": _list(_PATH, CONFLICTS),
+        "checks": _list(
+            _object(
+                {
+                    "name": _text(NAME_BYTES, empty=False),
+                    "argv": _list(_text(ARG_BYTES), ARGS),
+                    "state": _choice(CHECK_STATES),
+                    "baseline": _choice(BASELINES),
+                    "exit": _null_or(_int(-255, 255)),
+                }
+            ),
+            CHECKS,
+            unique=("name",),
+        ),
+        "reviews": _list(
+            _object(
+                {
+                    "agent_id": _choice(REVIEWER_IDS),
+                    "decision": _choice(DECISIONS),
+                    "findings": _list(
+                        _object(
+                            {
+                                "path": _text(PATH_BYTES),
+                                "line": _null_or(_int()),  # None or 0: no line
+                                "text": _text(FINDING_BYTES, lines=True),
+                            }
+                        ),
+                        FINDINGS,
+                    ),
+                    "notes": _text(REVIEW_NOTES_BYTES, lines=True),
+                }
+            ),
+            len(REVIEWER_IDS),
+            unique=("agent_id",),
+        ),
+        "apply": _object(
+            {
+                "allowed": _bool,
+                "needs": _list(_choice(APPLY_NEEDS), len(APPLY_NEEDS), unique=True),
+                "blockers": _list(
+                    _choice(APPLY_BLOCKERS), len(APPLY_BLOCKERS), unique=True
+                ),
+            }
+        ),
+    }
+)
+
+_RUN = _object(
+    {
+        **_ROW,
+        "source": _choice(SOURCES),
+        "base": _base,  # "HEAD" until the commit is known
+        "approval": _choice(APPROVALS),
+        "permissions": _choice(PERMISSIONS),
+        "max_agents": _int(MIN_AGENTS, MAX_AGENTS),
+        "models": _object({role: _match(MODEL) for role in ROLES}),
+        "warnings": _list(_choice(WARNINGS), len(WARNINGS), unique=True),
+        "truncated": _bool,
+        "stages": _list(
+            _object(
+                {
+                    "id": _choice(STAGES),
+                    "state": _choice(STAGE_STATES),
+                    "detail": _text(DETAIL_BYTES),
+                }
+            ),
+            len(STAGES),
+        ),
+        "plan": _null_or(_PLAN_VIEW),
+        "agents": _list(_AGENT, RUN_AGENTS, unique=("id",)),
+        "requests": _list(_PENDING, PENDING_REQUESTS, unique=("id",)),
+        "notes": _list(_NOTE, NOTES_SHOWN, unique=("seq",)),
+        "result": _null_or(_RESULT),
+    },
+    lambda run: (
+        _run_grouped(run) and tuple(stage["id"] for stage in run["stages"]) == STAGES
+    ),
+)
+
+_NEXT = _null_or(_int(1))
+_TEXT_PAGE = _text(PAGE_BYTES, lines=True)
+_REPLIES = {
+    "orch_snapshot": _SNAPSHOT,
+    "orch_run": _object(
+        {
+            "workspace_id": _match(WORKSPACE_ID),
+            "generation": _match(GENERATION),
+            "run": _RUN,
+        }
+    ),
+    "orch_models": _object(
+        {
+            "state": _choice(CATALOG_STATES),
+            "models": _list(
+                _object(
+                    {
+                        "model": _match(MODEL),
+                        "label": _text(LABEL_BYTES),
+                        "supported": _bool,
+                    }
+                ),
+                MODELS,
+                unique=("model",),
+            ),
+        }
+    ),
+    "orch_diff": _object(
+        {"head": _match(OBJECT_ID), "text": _TEXT_PAGE, "next": _NEXT}
+    ),
+    "orch_output": _object({"text": _TEXT_PAGE, "next": _NEXT}),
+    "orch_transcript": _object(
+        {
+            "entries": _list(
+                _object(
+                    {
+                        "seq": _int(1),
+                        "kind": _choice(TRANSCRIPT_KINDS),
+                        "text": _text(ENTRY_BYTES, lines=True),
+                    }
+                ),
+                TRANSCRIPT_ENTRIES,
+                unique=("seq",),
+            ),
+            "next": _NEXT,
+        },
+        lambda view: (
+            sum(len(entry["text"].encode()) for entry in view["entries"]) <= PAGE_BYTES
+        ),
+    ),
+    "orch_start": _object({"run_id": _match(RUN_ID)}),
+}
+_DONE = _object({"ok": lambda value: value is True})
+
+
+def valid_reply(action, data):
+    """The ``data`` of a successful reply to ``action``."""
+    if not isinstance(action, str) or action not in ACTIONS:
+        return False
+    return _REPLIES.get(action, _DONE)(data)
+
+
+def valid_result(result):
+    """A ``result`` view, as the combine stage publishes it."""
+    return _RESULT(result)
+
+
+def valid_note(to, kind, text):
+    """The arguments of an agent's ``factory_note`` tool call."""
+    return (
+        _choice(NOTE_TARGETS)(to)
+        and _choice(NOTE_KINDS)(kind)
+        and is_text(text, NOTE_BYTES, lines=True, empty=False)
+    )
+
+
+# ---- the planner's reply ------------------------------------------------------
+_FENCE = re.compile(
+    r"^[ \t]*```[ \t]*json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.M | re.S | re.I
+)
+_PLAN_REPLY = _object(
+    {
+        "version": lambda value: type(value) is int and value == 1,
+        "title": _text(TITLE_BYTES, empty=False),
+        "summary": _text(PLAN_SUMMARY_BYTES, lines=True),
+        "tasks": _TASKS,
+        "checks": _PLAN_CHECKS,
+    }
+)
+
+
+def _unique_keys(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate key")
+    return value
+
+
+def parse_plan(reply):
+    """``{title, summary, tasks, checks}`` from the planner's final reply, or None.
+
+    The plan is the last fenced ``json`` block, or else the whole reply.
+    """
+    if not isinstance(reply, str) or len(reply) > PLAN_REPLY_BYTES:
+        return None
+    blocks = _FENCE.findall(reply)
+    try:
+        value = json.loads(
+            blocks[-1] if blocks else reply, object_pairs_hook=_unique_keys
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not _PLAN_REPLY(value):
+        return None
+    del value["version"]
+    return value
+
+
+# ---- fitting replies ----------------------------------------------------------
+_ENVELOPE = 1024
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def fit_run(run):
+    """A copy of a run view that fits an ``orch_run`` reply.
+
+    Lists are first cut to their counts. If the reply is still too large, the
+    oldest notes go first, then changes and files, then rarer detail, and
+    ``truncated`` is set. The plan and pending requests are never cut.
+    """
+    run = copy.deepcopy(run)
+    del run["notes"][:-NOTES_SHOWN]
+    del run["requests"][PENDING_REQUESTS:]
+    for agent in run["agents"]:
+        del agent["changes"][CHANGES:]
+    result = run["result"] or {}
+    for key, limit in (("files", FILES), ("flags", FLAGS), ("conflicts", CONFLICTS)):
+        del result.get(key, [])[limit:]
+
+    limit = LARGE_REPLY_LIMIT - _ENVELOPE
+    size = _size(run)
+    if size <= limit:
+        return run
+    run["truncated"] = True
+
+    def trim(items, index=-1):
+        nonlocal size
+        while size > limit and items:
+            size -= _size(items.pop(index)) + bool(items)
+
+    def replace(holder, key, value):
+        nonlocal size
+        if size > limit:
+            size -= _size(holder[key]) - _size(value)
+            holder[key] = value
+
+    trim(run["notes"], 0)
+    for agent in reversed(run["agents"]):
+        trim(agent["changes"])
+    trim(result.get("files", []))
+    for agent in run["agents"]:
+        replace(agent, "task", clip(agent["task"], 200, lines=True))
+    trim(result.get("flags", []))
+    for check in result.get("checks", []):
+        replace(check, "argv", [])  # the plan holds the same commands
+    for review in result.get("reviews", []):
+        trim(review["findings"])
+    return run
+
+
+def fit_models(data):
+    """A copy of an ``orch_models`` view that fits its reply."""
+    models, size = [], _size({**data, "models": []})
+    for model in data["models"][:MODELS]:
+        size += _size(model) + 1
+        if size > REPLY_LIMIT - _ENVELOPE:
+            break
+        models.append(model)
+    return {**data, "models": models}

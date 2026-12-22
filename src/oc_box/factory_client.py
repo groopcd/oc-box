@@ -11,22 +11,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import factory_edit, workspace_service
+    from . import factory_edit, factory_orch_protocol, workspace_service
 else:
     import factory_edit
+    import factory_orch_protocol
     import workspace_service
 
-WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
-GENERATION = re.compile(r"[0-9a-f]{32}")
-REVIEW_REQUEST_KEY = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
+WORKSPACE_ID = factory_orch_protocol.WORKSPACE_ID
+GENERATION = factory_orch_protocol.GENERATION
+REVIEW_REQUEST_KEY = factory_orch_protocol.REQUEST_KEY
 REVIEW_WORKFLOW = "diff-review"
 REVIEW_WORKFLOW_VERSION = 1
 IMPLEMENTATION_WORKFLOW = "python-implementation"
 IMPLEMENTATION_WORKFLOW_VERSION = 1
-RUN_ID = re.compile(r"F-[0-9a-f]{16}")
-MODEL = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
-)
+RUN_ID = factory_orch_protocol.RUN_ID
+MODEL = factory_orch_protocol.MODEL
 TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 REQUEST_LIMIT = 4096
 REPLY_LIMIT = 64 * 1024
@@ -64,6 +63,17 @@ ERRORS = {
     "not-retirable": "Only proposals with an uncertain outcome can be retired.",
     "digest-mismatch": "The patch digest does not match the candidate. Inspect the proposal before approving it.",
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
+    "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
+    "orch-limit": "Factory has as many unfinished runs as it allows. Finish, stop or discard one first.",
+    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key.",
+    "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
+    "request-gone": "That question no longer waits for an answer.",
+    "agent-finished": "That agent has already finished.",
+    "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+    "not-appliable": "These changes cannot be applied now. Read the run's results.",
+    "workspace-stopped": "The workspace container is not running.",
+    "owner-required": "Open the workspace with oc-box start before starting a Factory run.",
+    "ack-required": "Confirm the flagged files and review objections before applying.",
 }
 
 
@@ -139,17 +149,29 @@ def encode_record(value, limit, *, ensure_ascii=True):
 
 
 def reply_limit(action):
-    return (
-        STATUS_REPLY_LIMIT
-        if isinstance(action, str) and action in _STATUS_ACTIONS
-        else REPLY_LIMIT
-    )
+    if isinstance(action, str):
+        if action in _STATUS_ACTIONS:
+            return STATUS_REPLY_LIMIT
+        if action in factory_orch_protocol.LARGE_ACTIONS:
+            return factory_orch_protocol.LARGE_REPLY_LIMIT
+    return REPLY_LIMIT
 
 
 def call(
     workspace_id, action, payload=None, *, state_root=None, expected_generation=None
 ):
     """Send one request to the exact workspace's same-user coordinator."""
+    return _exchange(
+        workspace_id,
+        action,
+        payload,
+        state_root,
+        expected_generation,
+        REQUEST_LIMIT,
+    )
+
+
+def _exchange(workspace_id, action, payload, state_root, generation, request_limit):
     endpoint = address(workspace_id, state_root=state_root)
     request = {
         "version": VERSION,
@@ -157,13 +179,11 @@ def call(
         "action": action,
         "payload": {} if payload is None else payload,
     }
-    if expected_generation is not None:
-        if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
-            expected_generation
-        ):
+    if generation is not None:
+        if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
             raise FactoryError("invalid")
-        request["generation"] = expected_generation
-    wire = encode_record(request, REQUEST_LIMIT, ensure_ascii=False)
+        request["generation"] = generation
+    wire = encode_record(request, request_limit, ensure_ascii=False)
     dispatched = False
     try:
         with socket.socket(socket.AF_UNIX) as stream:
@@ -189,6 +209,50 @@ def call(
     if not isinstance(response.get("data"), dict):
         raise FactoryError("unverified")
     return response["data"]
+
+
+def orch(workspace_id, action, payload=None, *, state_root=None, generation=None):
+    """One validated orchestrator request to the exact workspace's coordinator.
+
+    Writes need the generation of the snapshot the user acted on. After
+    ``unverified``, read the run list before sending anything again.
+    """
+    payload = {} if payload is None else payload
+    if not factory_orch_protocol.valid_request(action, payload) or (
+        generation is None and action in factory_orch_protocol.WRITE_ACTIONS
+    ):
+        raise FactoryError("invalid")
+    try:
+        data = _exchange(
+            workspace_id,
+            action,
+            payload,
+            state_root,
+            generation,
+            factory_orch_protocol.REQUEST_LIMIT,
+        )
+    except FactoryError as error:
+        # An older coordinator calls every action it does not know invalid.
+        if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
+            raise FactoryError("orch-unsupported") from None
+        raise
+    if not factory_orch_protocol.valid_reply(action, data):
+        raise FactoryError("unverified")
+    if action in ("orch_snapshot", "orch_run") and (
+        data["workspace_id"] != workspace_id
+        or generation not in (None, data["generation"])
+        or (action == "orch_run" and data["run"]["id"] != payload["run_id"])
+    ):
+        raise FactoryError("unverified")
+    return data
+
+
+def _lacks_orchestrator(workspace_id, state_root):
+    view = snapshot(workspace_id, state_root=state_root)
+    return (
+        view is not None
+        and factory_orch_protocol.CAPABILITY not in view["capabilities"]
+    )
 
 
 def snapshot(workspace_id, *, state_root=None):
