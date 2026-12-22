@@ -99,6 +99,20 @@ class FlagTests(unittest.TestCase):
         for path in ("src/app.py", "README.md", "docs/setup.py.md"):
             self.assertEqual(factory_result.categories("100644", path), [])
 
+    def test_what_runs_or_instructs_later_is_flagged(self):
+        paths = (
+            "AGENTS.md CLAUDE.md .claude/settings.json .claude/skills/x/SKILL.md "
+            ".agents/skills/x/SKILL.md requirements.txt uv.lock package-lock.json "
+            ".pylintrc bunfig.toml mise.toml .mise.toml .eslintrc.cjs "
+            ".devcontainer.json x.code-workspace .forgejo/workflows/ci.yml "
+            ".travis.yml gradle/wrapper/gradle-wrapper.properties "
+            "Directory.Build.targets pytest.ini .vimrc .nvim.lua "
+            ".helix/languages.toml turbo.json .OpenCode/plugins/x.js go.sum .env.local"
+        ).split()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(factory_result.categories("100644", path))
+
     def test_only_a_bundle_with_one_head_and_a_base_is_accepted(self):
         oid = "a" * 40
         good = f"# v2 git bundle\n-{oid} subject HEAD\n{oid} HEAD\n\nPACK".encode()
