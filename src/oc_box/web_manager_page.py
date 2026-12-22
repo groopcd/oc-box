@@ -28,6 +28,7 @@ CHAT_TRANSCRIPT_STYLE_PATH = b"/oc-box/studio/web_studio_transcript.css"
 CHAT_COMPOSER_STYLE_PATH = b"/oc-box/studio/web_studio_composer.css"
 LIVE_PANELS_PATH = b"/oc-box/studio/web_manager_live_panels.mjs"
 SLASH_PATH = b"/oc-box/studio/web_manager_slash.mjs"
+ORCH_PANEL_PATH = b"/oc-box/studio/web_manager_orch_panels.mjs"
 TERMINAL_ASSETS = (
     "web_manager_terminal_panel.mjs",
     "web_manager_terminal_window.mjs",
@@ -77,8 +78,183 @@ _FACTORY = b"""\
   <button type="button" aria-pressed="false" aria-controls="studio-factory">Factory</button>
 </nav>
 <section id="studio-factory" aria-labelledby="studio-factory-title" hidden>
-  <header>
+  <header class="studio-orch-top">
     <h2 id="studio-factory-title">Factory</h2>
+    <p data-orch-connection role="status"></p>
+    <p data-orch-slots hidden></p>
+  </header>
+  <div class="studio-orch">
+    <nav class="studio-orch-card studio-orch-runs" aria-labelledby="studio-orch-runs-title">
+      <p class="studio-orch-eyebrow">Factory</p>
+      <h3 id="studio-orch-runs-title">Runs</h3>
+      <div data-orch-run-list></div>
+    </nav>
+    <div class="studio-orch-alerts">
+      <div class="studio-orch-requests" data-orch-requests aria-live="polite"></div>
+      <section class="studio-orch-card studio-orch-request" data-orch-attention hidden>
+        <p class="studio-orch-eyebrow">Needs you</p>
+        <h3 data-orch-attention-title></h3>
+        <p data-orch-attention-text></p>
+        <button type="button" class="studio-orch-primary" data-orch-attention-open></button>
+      </section>
+      <section class="studio-orch-card" data-orch-others hidden>
+        <p class="studio-orch-eyebrow">Also waiting for you</p>
+        <ul></ul>
+      </section>
+    </div>
+    <div class="studio-orch-main">
+      <form class="studio-orch-card" data-orch-goal method="post" autocomplete="off" aria-label="New run">
+        <div class="studio-orch-goal-row">
+          <textarea name="goal" rows="1" maxlength="4000" aria-label="Goal" placeholder="Describe what you want done\xe2\x80\xa6"></textarea>
+          <button type="submit" class="studio-orch-primary" disabled>Start agents</button>
+        </div>
+        <div class="studio-orch-choices">
+          <label>Model <select name="model"><option value="">Choose a model</option></select></label>
+          <label>Agents <select name="max_agents">
+            <option value="1">Up to 1</option><option value="2">Up to 2</option>
+            <option value="3" selected>Up to 3</option><option value="4">Up to 4</option>
+          </select></label>
+          <label>Permissions <select name="permissions">
+            <option value="ask">Ask each time</option><option value="auto">Auto</option>
+          </select></label>
+          <label>Plan <select name="approval">
+            <option value="ask">Approve first</option><option value="start">Start right away</option>
+          </select></label>
+          <details>
+            <summary>Models per role</summary>
+            <label>Planner <select name="planner_model"><option value="">Same as Model</option></select></label>
+            <label>Builders <select name="builder_model"><option value="">Same as Model</option></select></label>
+            <label>Reviewers <select name="reviewer_model"><option value="">Same as Model</option></select></label>
+          </details>
+        </div>
+        <p class="studio-orch-muted">Permission prompts are not a security boundary; the agent sandbox is. New websites always ask.</p>
+        <p data-orch-goal-status role="status"></p>
+        <button type="button" data-orch-ack hidden>I checked the run list</button>
+      </form>
+      <p data-orch-feedback role="status"></p>
+      <section class="studio-orch-card" data-orch-notice hidden>
+        <p data-orch-notice-text></p>
+        <button type="button" data-orch-connect hidden>Start Factory</button>
+      </section>
+      <section class="studio-orch-card" data-orch-run aria-labelledby="studio-orch-run-title" hidden>
+        <div class="studio-orch-head">
+          <p class="studio-orch-eyebrow" data-orch-eyebrow></p>
+          <div class="studio-orch-buttons">
+            <button type="button" data-orch-act="pause">Pause</button>
+            <button type="button" data-orch-act="resume">Resume</button>
+            <button type="button" class="studio-orch-danger" data-orch-act="stop">Stop run</button>
+            <button type="button" class="studio-orch-danger" data-orch-act="discard">Discard results</button>
+          </div>
+        </div>
+        <h3 id="studio-orch-run-title" data-orch-run-title tabindex="-1"></h3>
+        <p class="studio-orch-muted" data-orch-run-summary></p>
+        <div class="studio-orch-confirm" data-orch-run-confirm hidden></div>
+        <ul class="studio-orch-warnings" data-orch-warnings></ul>
+        <ol class="studio-orch-stages" data-orch-stages aria-label="Stages"></ol>
+      </section>
+      <section class="studio-orch-card" data-orch-plan aria-label="Plan" hidden>
+        <details data-orch-plan-details>
+          <summary data-orch-plan-title>Plan</summary>
+          <p data-orch-plan-summary></p>
+          <ol class="studio-orch-tasks" data-orch-plan-tasks></ol>
+          <h4>Checks</h4>
+          <ul class="studio-orch-tasks" data-orch-plan-checks></ul>
+          <ul class="studio-orch-tasks" data-orch-plan-prepare></ul>
+          <button type="button" class="studio-orch-primary" data-orch-approve>Approve plan</button>
+        </details>
+      </section>
+      <section class="studio-orch-card studio-orch-flush" data-orch-agents aria-labelledby="studio-orch-agents-title" hidden>
+        <div class="studio-orch-head">
+          <h3 id="studio-orch-agents-title">Agents</h3>
+          <p class="studio-orch-muted">Each builder works in its own private copy</p>
+        </div>
+        <div class="studio-orch-scroll">
+          <table>
+            <thead><tr><th scope="col">Agent</th><th scope="col">Model</th><th scope="col">State</th><th scope="col">Latest</th></tr></thead>
+            <tbody data-orch-agent-rows></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="studio-orch-card" data-orch-notes aria-labelledby="studio-orch-notes-title" hidden>
+        <div class="studio-orch-head">
+          <h3 id="studio-orch-notes-title">Notes between agents</h3>
+          <p class="studio-orch-muted">Delivered by the coordinator \xc2\xb7 reviewers get none</p>
+        </div>
+        <ol class="studio-orch-notes" data-orch-note-list></ol>
+      </section>
+      <section class="studio-orch-card" data-orch-viewer aria-labelledby="studio-orch-viewer-title" hidden>
+        <div class="studio-orch-head">
+          <h3 id="studio-orch-viewer-title" data-orch-viewer-title tabindex="-1"></h3>
+          <button type="button" data-orch-viewer-close>Close</button>
+        </div>
+        <p data-orch-viewer-status role="status"></p>
+        <div class="studio-orch-viewer-body" data-orch-viewer-body tabindex="0"></div>
+        <button type="button" data-orch-viewer-more hidden>Load more</button>
+      </section>
+    </div>
+    <div class="studio-orch-side">
+      <section class="studio-orch-card" data-orch-agent aria-labelledby="studio-orch-agent-name" hidden>
+        <p class="studio-orch-eyebrow">Selected agent</p>
+        <h3 id="studio-orch-agent-name" data-orch-agent-name></h3>
+        <p class="studio-orch-muted" data-orch-agent-meta></p>
+        <p class="studio-orch-task" data-orch-agent-task></p>
+        <div class="studio-orch-changes">
+          <div class="studio-orch-head">
+            <h4>Changes so far</h4>
+            <span class="studio-orch-pill" data-orch-agent-changes-count></span>
+          </div>
+          <ul class="studio-orch-files" data-orch-agent-changes></ul>
+        </div>
+        <div class="studio-orch-buttons">
+          <button type="button" data-orch-agent-transcript>Open transcript</button>
+          <button type="button" data-orch-agent-message aria-expanded="false">Message\xe2\x80\xa6</button>
+          <button type="button" class="studio-orch-danger" data-orch-agent-stop>Stop</button>
+        </div>
+        <form data-orch-message method="post" autocomplete="off" hidden>
+          <textarea name="text" rows="3" maxlength="2000" aria-label="Message to this agent"></textarea>
+          <button type="submit">Send message</button>
+        </form>
+        <div class="studio-orch-confirm" data-orch-agent-confirm hidden></div>
+      </section>
+      <section class="studio-orch-card" data-orch-results aria-labelledby="studio-orch-results-title" hidden>
+        <h3 id="studio-orch-results-title">Results</h3>
+        <ul class="studio-orch-rows" data-orch-results-rows></ul>
+        <div data-orch-files-box hidden>
+          <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
+          <ul class="studio-orch-files" data-orch-files></ul>
+        </div>
+        <div data-orch-conflicts-box hidden>
+          <h4>Conflicts</h4>
+          <ul class="studio-orch-files" data-orch-conflicts></ul>
+        </div>
+        <div data-orch-flags-box hidden>
+          <div class="studio-orch-head"><h4>Flagged files</h4><span class="studio-orch-pill" data-orch-flags-count></span></div>
+          <p class="studio-orch-muted">Review these first: they can run code or change how tools behave.</p>
+          <ul class="studio-orch-files" data-orch-flags></ul>
+        </div>
+        <div data-orch-checks-box hidden>
+          <h4>Checks</h4>
+          <ul class="studio-orch-report" data-orch-checks></ul>
+        </div>
+        <div data-orch-reviews-box hidden>
+          <h4>Reviews</h4>
+          <ul class="studio-orch-report" data-orch-reviews></ul>
+        </div>
+        <form data-orch-apply method="post" autocomplete="off" hidden>
+          <label data-orch-ack-flags><input type="checkbox" name="ack_flags"> I checked the flagged files</label>
+          <label data-orch-ack-findings><input type="checkbox" name="ack_findings"> Apply despite the reviewers' objections</label>
+          <ul class="studio-orch-warnings" data-orch-blockers></ul>
+          <div class="studio-orch-buttons">
+            <button type="button" data-orch-diff>Review diff</button>
+            <button type="submit" class="studio-orch-primary" data-orch-apply-button>Apply to my checkout</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </div>
+  <details class="studio-orch-card" data-factory-classic>
+    <summary>Reviews, proposals and other workflows</summary>
+  <header>
     <p data-factory-queue role="status"></p>
     <button type="button" data-factory-pause hidden disabled>Pause queue</button>
   </header>
@@ -141,6 +317,7 @@ _FACTORY = b"""\
     <button type="button" data-factory-finding-open hidden>Open in OpenCode terminal</button>
     <p data-factory-finding-open-status role="status"></p>
   </section>
+  </details>
 </section>
 """
 
@@ -180,6 +357,7 @@ class _Page:
     live_panels: bytes | None = None
     slash_panel: bytes | None = None
     factory: bool = False
+    orch_panel: bytes | None = None
 
     def frame(self, slot):
         body = self.frame_template.replace(
@@ -455,4 +633,6 @@ def load(
         if auto_panels and chat and not read_only_chat and not send_only_chat
         else None,
         factory=factory,
+        # The bootstrap module imports it even where Factory is not offered.
+        orch_panel=script("web_manager_orch_panels.mjs", limit=_READ_PANELS_LIMIT),
     )

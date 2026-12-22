@@ -47,7 +47,7 @@ _RESERVE_SECONDS = 20
 _SIZE = 32
 _CHAT_KEY = b"oc-box/studio-manager/chat-key/v1\0"
 _CHAT_ACTION = b"oc-box/studio-manager/chat-action/v1\0"
-_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17, 19, 20, 22, 23})
+_CHAT_REFRESH_READS = frozenset({1, 5, 6, 10, 12, 17, 19, 20, 22, 23, 24})
 _CHAT_SESSION_READS = frozenset({1, 10, 12, 17, 19})
 _CHAT_SELECTION_ACTIONS = frozenset({4, 13, 14})
 _ORIGINAL_MOUNT = b"oc-box/studio-manager/original-mount/v1\0"
@@ -1114,14 +1114,16 @@ class _Possession:
             live_switch = kind == 4 and live_panels
             live_rail = kind == 5 and live_panels
             live_factory = (
-                kind in (20, 21, 22, 23) and live_panels and self._factory_enabled
+                kind in (20, 21, 22, 23, 24, 25)
+                and live_panels
+                and self._factory_enabled
             )
             live_read_op = (kind in (6, 8, 10, 12, 17, 19) and live_panels) or (
-                kind in (20, 22, 23) and live_factory
+                kind in (20, 22, 23, 24) and live_factory
             )
             live_write_op = (
                 kind in (7, 9) and attached_full and self._settings_enabled
-            ) or (kind == 21 and live_factory)
+            ) or (kind in (21, 25) and live_factory)
             live_send_attach = kind == 11 and live_panels
             live_command_op = kind in (13, 14) and live_panels
             live_preview_op = kind == 15 and live_panels
@@ -1130,6 +1132,8 @@ class _Possession:
             max_body = (
                 ingress._CHAT_LIVE_ATTACH_MAX
                 if (live_send_attach or live_command_op)
+                else ingress._CHAT_ORCH_MAX
+                if kind == 25
                 else ingress._CHAT_TEXT_MAX
             )
             if len(body_view) > max_body:
@@ -1137,7 +1141,7 @@ class _Possession:
             if (
                 (kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and len(body_view) != 0)
                 or (
-                    kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23)
+                    kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25)
                     and len(body_view) == 0
                 )
                 or (
@@ -1181,7 +1185,7 @@ class _Possession:
             mac.update(body_view)
             if not _matches(mac.digest(), tag):
                 return
-            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23):
+            if kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25):
                 try:
                     text = codecs.decode(body_view, "utf-8")
                 except UnicodeError:

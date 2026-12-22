@@ -1,0 +1,977 @@
+"""Real-browser check of Studio's Factory orchestrator view (Chromium and Firefox).
+
+The real `web_studio_attach.run_live_studio(...)` serves an unmodified OpenCode 2.x
+server in a throwaway HOME, and `FakeOrchestrator` answers on the workspace's real
+Factory socket. A loopback control channel lets the test change what the fake says
+and read the writes it received.
+
+Usage:
+  uv run --no-project --with playwright python -B \\
+    tests/smoke_web_studio_orch_browser.py \\
+    --opencode /path/to/opencode --browser chromium|firefox [--shots DIR]
+"""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import subprocess
+import sys
+import termios
+import threading
+import time
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_CHILD = r"""
+import http.server, json, os, sys, tempfile, threading
+from pathlib import Path
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+repo, opencode = sys.argv[1], sys.argv[2]
+sys.path[:0] = [repo + "/src", repo + "/tests"]
+
+with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
+    root = Path(td)
+    home, proj, state = root / "home", root / "example-app", root / "state"
+    for directory in (home / ".config", proj, state):
+        directory.mkdir(parents=True, mode=0o700)
+    # Nothing below may reach the OpenCode data of whoever runs this.
+    for name in list(os.environ):
+        if name.startswith("OPENCODE") or name == "OC_BOX_CONTAINER":
+            del os.environ[name]
+    os.environ.update(
+        HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
+        XDG_CACHE_HOME=str(home / ".cache"), OC_BOX_STATE_HOME=str(state),
+    )
+
+    import oc_box.oc_box as box
+    import oc_box.workspace_service as ws
+    import oc_box.workspace_control as wc
+    import oc_box.web_studio_attach as attach
+    import oc_box.web_named_protocol as wnp
+    import oc_box.web_guest_duplex_exec as duplex_exec
+    import oc_box.web_guest_duplex_worker as duplex_worker
+    from oc_box import factory_client, factory_orch_daemon
+    from oc_box import factory_orch_protocol as protocol
+    from fake_orchestrator import FakeOrchestrator
+    from smoke_web_studio_live_v2 import start_native_server, native_api
+
+    server, url, password = start_native_server(opencode, home, proj)
+    fake = None
+    lock = threading.Lock()
+    ensured = []
+    extra = {"categories": False, "refuse_ensure": False}
+    try:
+        version = native_api(url, password, "GET", "/api/info")["version"]
+        session = native_api(url, password, "POST", "/api/session", {
+            "location": {"directory": str(proj)}, "title": "example session",
+        })["data"]["id"]
+        path, data = box.create_workspace(proj, "tumbleweed")
+        data.update(ready=True, opencode_version=version, container_project=str(proj))
+        box.atomic_json(path, data)
+        wc.capture(path)
+
+        reads = []
+
+        def serve(scenario):
+            global fake
+            if fake is not None and not fake.closed:
+                with fake._lock:  # the same socket, as a new coordinator
+                    fresh = FakeOrchestrator(box.state_root(), data["id"], scenario)
+                    for name, value in vars(fresh).items():
+                        if name not in ("address", "closed", "_lock", "_stop", "_server", "_thread"):
+                            setattr(fake, name, value)
+                return
+            if fake is not None:
+                fake.close()
+            fake = FakeOrchestrator(box.state_root(), data["id"], scenario)
+            snapshot = fake._orch_snapshot
+
+            def counted():
+                reads.append(fake.generation)
+                return snapshot()
+
+            fake._orch_snapshot = counted
+            fake.start()
+
+        def ensure(_box, _path, _data):
+            ensured.append(True)
+            if extra["refuse_ensure"]:
+                extra["refuse_ensure"] = False
+                raise factory_client.FactoryError("unavailable")
+            if fake.closed:
+                serve("mockup")
+
+        # Flag categories that a later coordinator adds must still be shown.
+        valid_reply = protocol.valid_reply
+
+        def lenient_reply(action, reply):
+            if extra["categories"] and action == "orch_run" and reply["run"]["result"]:
+                known = json.loads(json.dumps(reply))
+                for flag in known["run"]["result"]["flags"]:
+                    if flag["category"] not in protocol.FLAG_CATEGORIES:
+                        flag["category"] = "script"
+                return valid_reply(action, known)
+            return valid_reply(action, reply)
+
+        HOSTILE = '<img src=x onerror="window.__orchXss=1"> [x](javascript:alert(1))'
+
+        def hostile(run):
+            view = run.view
+            view["title"] = "<script>window.__orchXss=1</script>"
+            view["plan"]["summary"] = HOSTILE
+            view["plan"]["tasks"][0]["goal"] = HOSTILE
+            view["agents"][1]["latest"] = HOSTILE
+            view["agents"][2]["task"] = HOSTILE
+            view["notes"][0]["text"] = HOSTILE
+            for request in view["requests"]:
+                request["message"] = HOSTILE
+                if request["kind"] == "permission":
+                    request["resources"] = [HOSTILE]
+
+        def command(body):
+            op = body["op"]
+            if op == "scenario":
+                serve(body["name"])
+                return {}
+            if op == "reads":  # run-list reads of the present coordinator
+                return {"count": reads.count(fake.generation)}
+            if op == "stop":
+                fake.close()
+                return {}
+            if op == "refuse_ensure":
+                extra["refuse_ensure"] = True
+                return {}
+            if op == "ensured":
+                return {"count": len(ensured)}
+            if op == "calls":
+                return {"calls": fake.calls, "generation": fake.generation}
+            if op == "categories":
+                extra["categories"] = True
+            with fake._lock:
+                if op == "advance":
+                    fake.advance()
+                elif op == "fail":
+                    fake.fail_next(body["code"])
+                elif op == "set":
+                    for name, value in body["values"].items():
+                        setattr(fake, name, value)
+                    fake.revision += 1
+                elif op in ("hostile", "categories", "patch"):
+                    run = fake._runs[-1]
+                    if op == "hostile":
+                        hostile(run)
+                    elif op == "categories":
+                        flags = run.view["result"]["flags"]
+                        flags[0]["category"] = "ignore-rules"
+                        flags[1]["category"] = "not-shown"
+                    else:
+                        run.view.update(body["values"])
+                    fake._touch(run)
+            return {}
+
+        class Control(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with lock:
+                    reply = json.dumps(command(body)).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        control = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Control)
+        threading.Thread(target=control.serve_forever, daemon=True).start()
+        print(f"CONTROL http://127.0.0.1:{control.server_address[1]}", flush=True)
+        serve("mockup")
+
+        connection = {
+            "url": url, "password": password, "workspace": data["id"],
+            "version": version, "session": session,
+            "ui_state": {"available": True, "generation": "b" * 32, "ownerClient": "c" * 32},
+        }
+
+        def local_api(_b, _d, c, method, route, value=None, *, timeout=None):
+            return native_api(c["url"], c["password"], method, route, value)
+
+        def local_duplex_command(binding):
+            return box.ContainerCommand(
+                [sys.executable, "-I", "-S", "-B", "-c",
+                 Path(duplex_worker.__file__).read_text(),
+                 str(urlsplit(binding.identity.endpoint).port)],
+                {"PATH": "/usr/bin:/bin"},
+            )
+
+        def local_client_command(*_args, **_kwargs):
+            return box.ContainerCommand(
+                ["/bin/sh", "-c", "exec /bin/sh"], {"PATH": "/usr/bin:/bin"})
+
+        def local_exec_command(_data, args):
+            return box.ContainerCommand(list(args), {"PATH": "/usr/bin:/bin"})
+
+        def sidebar(self, active_session=None, *, deadline=None, check=None):
+            return {"session_id": active_session, "title": "example session"}
+
+        with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \
+             patch.object(attach, "_probe_live_info", return_value=(server.pid, version)), \
+             patch.object(protocol, "valid_reply", lenient_reply), \
+             patch.object(factory_orch_daemon, "ensure", ensure), \
+             patch.object(attach.AttachedStudioOwner, "live_session_sidebar", sidebar), \
+             patch.object(ws, "api", side_effect=local_api), \
+             patch.object(ws, "client_command", side_effect=local_client_command), \
+             patch.object(box, "exec_command", side_effect=local_exec_command), \
+             patch.object(duplex_exec, "_command", side_effect=local_duplex_command):
+            attach.run_live_studio(
+                box, path, data, connection, owning=False, no_open=True,
+                read_only=False, requested_session=None,
+            )
+    finally:
+        if fake is not None:
+            fake.close()
+        server.terminate()
+        server.wait(timeout=5)
+"""
+
+
+class Studio:
+    """The served Studio in a child with its own terminal, and its control channel."""
+
+    def __init__(self, opencode):
+        master, slave = pty.openpty()
+
+        def terminal():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if name != "OC_BOX_CONTAINER" and not name.startswith("OPENCODE")
+        }
+        self.process = subprocess.Popen(
+            [sys.executable, "-B", "-c", _CHILD, str(REPO_ROOT), str(opencode)],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=terminal,
+            close_fds=True,
+        )
+        os.close(slave)
+        self.master = master
+        self.output = bytearray()
+        deadline = time.monotonic() + 60
+        self.url = self.control = None
+        while time.monotonic() < deadline and not (self.url and self.control):
+            self._read(0.1)
+            text = self.output.decode("utf-8", "replace")
+            if match := re.search(
+                r"http://manager\.[0-9a-f]+\.localhost:\d+/studio#[A-Za-z0-9_-]+", text
+            ):
+                self.url = match[0]
+            if match := re.search(r"CONTROL (http://127\.0\.0\.1:\d+)", text):
+                self.control = match[1]
+        if not (self.url and self.control):
+            self.close()
+            raise AssertionError(f"Studio did not start:\n{self.text()}")
+        self._stop = threading.Event()
+        self._pump = threading.Thread(target=self._drain, daemon=True)
+        self._pump.start()
+
+    def _read(self, timeout):
+        if select.select([self.master], [], [], timeout)[0]:
+            try:
+                chunk = os.read(self.master, 4096)
+            except OSError:
+                time.sleep(timeout)
+                return
+            self.output.extend(chunk)
+
+    def _drain(self):
+        while not self._stop.is_set():
+            self._read(0.1)
+
+    def text(self):
+        return self.output.decode("utf-8", "replace")[-4000:]
+
+    def __call__(self, op, **values):
+        request = urllib.request.Request(
+            self.control, json.dumps({"op": op, **values}).encode(), method="POST"
+        )
+        with urllib.request.urlopen(request, timeout=20) as reply:
+            return json.load(reply)
+
+    def calls(self):
+        return self("calls")["calls"]
+
+    def last_call(self, action, after=0, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            found = [
+                payload for name, payload in self.calls()[after:] if name == action
+            ]
+            if found:
+                return found[-1]
+            time.sleep(0.1)
+        raise AssertionError(f"No {action} call: {self.calls()[after:]}")
+
+    def close(self):
+        if hasattr(self, "_stop"):
+            self._stop.set()
+            self._pump.join(timeout=2)
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        os.close(self.master)
+
+
+def launch(playwright, name, executable):
+    options = {"headless": True}
+    if executable is not None:
+        options["executable_path"] = str(executable)
+    if name == "chromium":
+        options["args"] = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+        return playwright.chromium.launch(**options)
+    options["firefox_user_prefs"] = {"network.proxy.type": 0}
+    return playwright.firefox.launch(**options)
+
+
+def open_factory(page, studio):
+    from playwright.sync_api import expect
+
+    page.goto(studio.url, wait_until="domcontentloaded", timeout=30_000)
+    tab = page.locator("#studio-factory-tabs").get_by_role("button", name="Factory")
+    expect(tab).to_be_visible(timeout=30_000)
+    expect(tab).to_be_enabled(timeout=30_000)
+    tab.click()
+    panel = page.locator("#studio-factory")
+    expect(panel.locator("[data-orch-connection]")).to_have_text(
+        "● Connected", timeout=15_000
+    )
+    return tab, panel
+
+
+class Flow:
+    """One browser page driving the view; each method is one behavior."""
+
+    def __init__(self, page, studio, browser_name, shots):
+        from playwright.sync_api import expect
+
+        self.page, self.studio, self.expect = page, studio, expect
+        self.browser_name, self.shots = browser_name, shots
+        self.tab = page.locator("#studio-factory-tabs").get_by_role(
+            "button", name="Factory"
+        )
+        self.panel = page.locator("#studio-factory")
+        self.checked = []
+
+    def at(self, selector):
+        return self.panel.locator(selector)
+
+    def button(self, name, within=None):
+        root = self.panel if within is None else self.at(within)
+        return root.get_by_role("button", name=name, exact=True)
+
+    def run_button(self, title):
+        return self.at("[data-orch-run-list]").get_by_role("button", name=title)
+
+    def shot(self, name, full=False):
+        if self.shots:
+            self.page.screenshot(
+                path=str(self.shots / f"{self.browser_name}-{name}.png"),
+                full_page=full,
+            )
+
+    def text(self, selector, value, **options):
+        self.expect(self.at(selector)).to_contain_text(value, timeout=10_000, **options)
+
+    def scenario(self, name, title=None):
+        self.studio("scenario", name=name)
+        # The second read proves the view has drawn the first.
+        deadline = time.monotonic() + 10
+        while self.studio("reads")["count"] < 2:
+            assert time.monotonic() < deadline, "The view stopped reading"
+            time.sleep(0.1)
+        self.expect(self.at("[data-orch-connection]")).to_have_text(
+            "● Connected", timeout=10_000
+        )
+        if title:
+            self.run_button(title).click()
+            self.expect(self.at("[data-orch-run-title]")).to_have_text(title)
+
+    def count(self):
+        return len(self.studio.calls())
+
+    def nothing_sent(self, after):
+        self.page.wait_for_timeout(1500)
+        assert self.count() == after, self.studio.calls()[after:]
+
+    def choose_models(self):
+        model = self.at('[data-orch-goal] [name="model"]')
+        self.expect(model.locator("option")).to_have_count(4, timeout=10_000)
+        self.expect(model.locator("option[disabled]")).to_have_count(1)
+        model.select_option("example-a/sol")
+
+    # ---- behaviors ------------------------------------------------------------
+    def overview(self):
+        expect = self.expect
+        self.text("[data-orch-slots]", "3 of 4 agent slots in use")
+        expect(self.tab.locator(".studio-orch-badge")).to_have_text("2")
+        for heading in ("Needs you · 2", "Working · 1", "Done · 1", "Failed · 1"):
+            expect(
+                self.at("[data-orch-run-list]").get_by_role("heading", name=heading)
+            ).to_be_visible()
+        expect(self.at("[data-orch-run-title]")).to_have_text(
+            "Add a workspace summary command"
+        )
+        classic = self.at("[data-factory-classic]")
+        expect(classic).not_to_have_attribute("open", "")
+        expect(self.at("[data-factory-queue]")).to_be_hidden()
+        rows = self.at("[data-orch-agent-rows] tr")
+        expect(rows).to_have_count(6)
+        rows.filter(has_text="Tests").click()
+        expect(self.at("[data-orch-agent-name]")).to_have_text("Tests")
+        expect(self.at("[data-orch-agent-changes]")).to_contain_text(
+            "tests/test_summary.py"
+        )
+        expect(self.at("[data-orch-agent-changes]")).to_contain_text("+48")
+        expect(self.at("[data-orch-note-list] li")).to_have_count(3)
+        expect(self.at("[data-orch-stages] li")).to_have_count(5)
+        self.shot("mockup-1600")
+        self.page.set_viewport_size({"width": 1440, "height": 845})
+        self.shot("mockup-1440")
+        self.page.set_viewport_size({"width": 1600, "height": 900})
+        self.checked.append("mockup_overview")
+
+    def requests_and_keyboard(self):
+        expect = self.expect
+        cards = self.at("[data-orch-requests] section")
+        expect(cards).to_have_count(2)
+        permission, network = cards.nth(0), cards.nth(1)
+        expect(permission).to_contain_text("Tests agent asks to run")
+        expect(permission.locator("pre")).to_have_text("pip install pytest-mock")
+        expect(permission).to_contain_text("pip install *")
+        expect(network).to_contain_text("wants to reach a website")
+        expect(network).to_contain_text("The agent can send data to this site.")
+        # Focus survives the one-second redraws.
+        once = permission.get_by_role("button", name="Allow once", exact=True)
+        once.focus()
+        self.page.wait_for_timeout(2500)
+        expect(once).to_be_focused()
+        before = self.count()
+        self.page.keyboard.press("Enter")
+        answer = self.studio.last_call("orch_answer", before)
+        assert answer["answer"] == "once" and answer["message"] == "", answer
+        expect(cards).to_have_count(1, timeout=10_000)
+        expect(cards.first.get_by_role("button").first).to_be_focused(timeout=10_000)
+        reply = cards.first.get_by_role("button", name="Reply…")
+        reply.click()
+        box = cards.first.get_by_role("textbox", name="Reply to the agent")
+        expect(box).to_be_focused()
+        box.press("Escape")
+        expect(box).to_be_hidden()
+        expect(reply).to_be_focused()
+        reply.click()
+        box.fill("Use the vendored copy.")
+        self.page.wait_for_timeout(2200)
+        expect(box).to_have_value("Use the vendored copy.")
+        expect(box).to_be_focused()
+        before = self.count()
+        cards.first.get_by_role("button", name="Send reply and deny").click()
+        answer = self.studio.last_call("orch_answer", before)
+        assert answer["answer"] == "deny", answer
+        assert answer["message"] == "Use the vendored copy.", answer
+        expect(cards).to_have_count(0, timeout=10_000)
+        for name, choice in (("Allow for this run", "run"), ("Deny", "deny")):
+            self.scenario("mockup", "Add a workspace summary command")
+            expect(cards).to_have_count(2, timeout=10_000)
+            before = self.count()
+            cards.first.get_by_role("button", name=name, exact=True).click()
+            answer = self.studio.last_call("orch_answer", before)
+            assert answer["answer"] == choice, answer
+            expect(cards).to_have_count(1, timeout=10_000)
+        # The keyboard picks a run, and the choice keeps focus.
+        flaky = self.run_button("Flaky import test")
+        flaky.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.at("[data-orch-run-title]")).to_have_text("Flaky import test")
+        self.page.wait_for_timeout(2200)
+        expect(flaky).to_be_focused()
+        expect(flaky).to_have_attribute("aria-current", "true")
+        expect(cards).to_have_count(0)
+        self.checked.append("requests_and_keyboard")
+
+    def agents_messages_and_run_controls(self):
+        expect = self.expect
+        self.scenario("mockup", "Add a workspace summary command")
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Command").click()
+        self.button("Message…").click()
+        box = self.panel.get_by_role("textbox", name="Message to this agent")
+        expect(box).to_be_focused()
+        box.fill("Keep the output under 20 lines.\n\tThanks")
+        # Another agent has its own draft, and this one comes back.
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Tests").click()
+        expect(box).to_be_hidden()
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Command").click()
+        expect(box).to_have_value("Keep the output under 20 lines.\n\tThanks")
+        before = self.count()
+        self.button("Send message").click()
+        sent = self.studio.last_call("orch_message", before)
+        assert sent["agent_id"] == "t1", sent
+        assert sent["text"] == "Keep the output under 20 lines.\n    Thanks", sent
+        expect(box).to_have_value("")
+        expect(self.at("[data-orch-note-list] li").last).to_contain_text(
+            "You → Command", timeout=10_000
+        )
+        opener = self.button("Open transcript")
+        opener.click()
+        expect(self.at("[data-orch-viewer-title]")).to_have_text("Transcript · Command")
+        expect(self.at("[data-orch-viewer-title]")).to_be_focused()
+        self.text("[data-orch-viewer-body]", "Keep the output under 20 lines.")
+        self.page.keyboard.press("Escape")
+        expect(self.at("[data-orch-viewer]")).to_be_hidden()
+        expect(opener).to_be_focused()
+        stop = self.at("[data-orch-agent-stop]")
+        before = self.count()
+        stop.click()
+        keep = self.button("Keep it")
+        expect(keep).to_be_focused()
+        keep.press("Enter")
+        expect(stop).to_be_focused()
+        self.nothing_sent(before)
+        stop.click()
+        self.button("Stop agent").click()
+        assert self.studio.last_call("orch_stop_agent", before)["agent_id"] == "t1"
+        expect(stop).to_be_disabled(timeout=10_000)
+        # Reviewers take no messages.
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Reviewer 1").click()
+        expect(self.at("[data-orch-agent-message]")).to_be_hidden()
+        before = self.count()
+        self.button("Pause").click()
+        self.studio.last_call("orch_pause", before)
+        self.text("[data-orch-eyebrow]", "Paused")
+        self.button("Resume").click()
+        self.studio.last_call("orch_resume", before)
+        expect(self.button("Pause")).to_be_visible(timeout=10_000)
+        before = self.count()
+        self.button("Stop run").click()
+        keep = self.button("Keep running")
+        expect(keep).to_be_focused()
+        self.page.wait_for_timeout(2200)
+        expect(keep).to_be_focused()
+        keep.click()
+        self.nothing_sent(before)
+        self.button("Stop run").click()
+        self.at("[data-orch-run-confirm]").get_by_role(
+            "button", name="Stop run"
+        ).click()
+        self.studio.last_call("orch_stop", before)
+        self.text("[data-orch-eyebrow]", "Stopped")
+        self.checked.append("agents_messages_and_run_controls")
+
+    def start(self):
+        expect = self.expect
+        self.scenario("mockup")
+        goal = self.at('[data-orch-goal] [name="goal"]')
+        start = self.button("Start agents")
+        self.choose_models()
+        self.at("[data-orch-goal] summary").click()
+        self.at('[data-orch-goal] [name="reviewer_model"]').select_option(
+            "example-b/sonnet#high"
+        )
+        self.at('[data-orch-goal] [name="max_agents"]').select_option("2")
+        self.at('[data-orch-goal] [name="permissions"]').select_option("auto")
+        self.at('[data-orch-goal] [name="approval"]').select_option("start")
+        goal.fill("Add a status command.\nCover it with tests.")
+        before = self.count()
+        self.studio("fail", code="unverified")
+        start.click()
+        self.text("[data-orch-feedback]", "could not be confirmed. It was not sent")
+        expect(start).to_be_disabled()
+        expect(goal).to_have_value("Add a status command.\nCover it with tests.")
+        goal.press("Control+Enter")
+        self.page.wait_for_timeout(3500)
+        starts = [c for c in self.studio.calls()[before:] if c[0] == "orch_start"]
+        assert len(starts) == 1, starts
+        sent = starts[0][1]
+        generation = self.studio("calls")["generation"]
+        assert sent.pop("request_key").startswith(generation + "."), sent
+        assert sent == {
+            "base": "HEAD",
+            "goal": "Add a status command.\nCover it with tests.",
+            "approval": "start",
+            "permissions": "auto",
+            "max_agents": 2,
+            "planner_model": "example-a/sol",
+            "builder_model": "example-a/sol",
+            "reviewer_model": "example-b/sonnet#high",
+            "source": "studio",
+        }, sent
+        # The run exists all the same, and the list is where to find that out.
+        expect(self.run_button("Add a status command.")).to_have_count(1)
+        self.button("I checked the run list").click()
+        expect(goal).to_be_focused()
+        self.studio("fail", code="orch-limit")
+        start.click()
+        self.text("[data-orch-feedback]", "as many unfinished runs as it allows")
+        expect(goal).to_have_value("Add a status command.\nCover it with tests.")
+        expect(start).to_be_enabled(timeout=10_000)
+        # A coordinator with room for the run; the choices and the goal remain.
+        self.scenario("mockup")
+        expect(self.at('[data-orch-goal] [name="reviewer_model"]')).to_have_value(
+            "example-b/sonnet#high"
+        )
+        expect(start).to_be_enabled(timeout=10_000)
+        # Over 4 KiB on the wire, which only this request kind carries.
+        long_goal = '"' * 3900
+        goal.fill(long_goal)
+        before = self.count()
+        goal.press("Control+Enter")
+        assert self.studio.last_call("orch_start", before)["goal"] == long_goal
+        expect(goal).to_have_value("", timeout=10_000)
+        self.scenario("mockup")
+        goal.fill("é" * 2001)
+        before = self.count()
+        expect(start).to_be_enabled(timeout=10_000)
+        start.click()
+        self.text("[data-orch-feedback]", "4,000 bytes or less")
+        self.nothing_sent(before)
+        goal.fill("Add a status command.")
+        expect(start).to_be_enabled(timeout=10_000)
+        goal.press("Control+Enter")
+        self.studio.last_call("orch_start", before)
+        expect(goal).to_have_value("", timeout=10_000)
+        expect(self.at("[data-orch-run-title]")).to_have_text(
+            "Add a status command.", timeout=10_000
+        )
+        self.checked.append("start_unconfirmed_and_refused")
+
+    def plan(self):
+        expect = self.expect
+        self.scenario("plan")
+        expect(self.at("[data-orch-attention-title]")).to_have_text(
+            "Approve the plan", timeout=10_000
+        )
+        expect(self.button("Approve plan")).to_be_visible()
+        self.button("Go to plan").click()
+        expect(self.button("Approve plan")).to_be_focused()
+        self.shot("plan")
+        before = self.count()
+        self.button("Approve plan").click()
+        assert self.studio.last_call("orch_approve", before)["plan_revision"] == 1
+        expect(self.button("Approve plan")).to_be_hidden(timeout=10_000)
+        self.checked.append("plan_approval")
+
+    def ready_review_and_apply(self):
+        expect = self.expect
+        self.scenario("ready")
+        apply = self.button("Apply to my checkout")
+        expect(apply).to_be_disabled(timeout=10_000)
+        self.studio("categories")
+        flags = self.at("[data-orch-flags]")
+        expect(flags).to_contain_text("ignore-rules", timeout=10_000)
+        expect(flags).to_contain_text("not-shown")
+        self.button("Review diff").click()
+        added = self.at("[data-orch-viewer-body] .studio-orch-add")
+        expect(added.first).to_be_visible(timeout=10_000)
+        expect(self.at("[data-orch-viewer-body]")).to_contain_text(
+            "+    summary = summarize()"
+        )
+        self.button("Show output").click()
+        expect(self.at("[data-orch-viewer-title]")).to_have_text("Output of Unit tests")
+        self.text("[data-orch-viewer-body]", "passed")
+        self.button("Close").click()
+        boxes = self.at("[data-orch-apply] input[type=checkbox]")
+        expect(boxes).to_have_count(2)
+        boxes.nth(0).check()
+        expect(apply).to_be_disabled()
+        boxes.nth(1).check()
+        expect(apply).to_be_enabled()
+        self.page.wait_for_timeout(2200)
+        expect(boxes.nth(0)).to_be_checked()
+        expect(apply).to_be_enabled()
+        self.shot("ready")
+        self.at("[data-orch-results]").scroll_into_view_if_needed()
+        self.shot("ready-results")
+        before = self.count()
+        apply.click()
+        sent = self.studio.last_call("orch_apply", before)
+        assert sent["ack_flags"] is True and sent["ack_findings"] is True, sent
+        assert sent["head"] == "b" * 40, sent
+        expect(apply).to_be_hidden(timeout=10_000)
+        self.checked.append("flags_findings_diff_output_apply")
+
+    def failed(self):
+        expect = self.expect
+        self.scenario("failed", "Start without a sandbox")
+        self.text("[data-orch-run-summary]", "The agent sandbox could not start.")
+        expect(self.at("[data-orch-results] [data-orch-apply]")).to_be_hidden()
+        self.run_button("Overlapping rewrite").click()
+        self.text("[data-orch-conflicts]", "src/example_cli.py")
+        expect(self.button("Apply to my checkout")).to_be_hidden()
+        self.run_button("Import cleanup").click()
+        self.text("[data-orch-run-summary]", "A check failed on the combined changes.")
+        self.text("[data-orch-blockers]", "A check failed.")
+        self.text("[data-orch-checks]", "Failed")
+        expect(self.button("Apply to my checkout")).to_be_hidden()
+        expect(self.button("Review diff")).to_be_enabled()
+        self.shot("failed")
+        before = self.count()
+        self.button("Discard results").click()
+        self.button("Discard").click()
+        self.studio.last_call("orch_discard", before)
+        expect(self.at("[data-orch-eyebrow]")).to_contain_text(
+            "Discarded", timeout=10_000
+        )
+        self.checked.append("failed_and_discard")
+
+    def unavailable(self):
+        expect = self.expect
+        self.scenario("unavailable")
+        self.text("[data-orch-notice-text]", "Linux 7.1 or later")
+        expect(self.button("Start agents")).to_be_disabled()
+        self.shot("unavailable")
+        self.scenario("mockup")
+        self.choose_models()
+        expect(self.button("Start agents")).to_be_enabled(timeout=10_000)
+        self.studio("set", values={"owner": False})
+        self.text("[data-orch-goal-status]", "oc-box start")
+        expect(self.button("Start agents")).to_be_disabled()
+        self.checked.append("sandbox_unavailable_and_no_owner")
+
+    def hostile(self):
+        expect = self.expect
+        self.scenario("mockup")
+        self.studio("hostile")
+        expect(self.at("[data-orch-run-title]")).to_have_text(
+            "<script>window.__orchXss=1</script>", timeout=10_000
+        )
+        self.text("[data-orch-requests]", "<img src=x onerror=")
+        self.text("[data-orch-note-list]", "[x](javascript:alert(1))")
+        assert self.at("img, a, script, iframe").count() == 0
+        assert self.page.evaluate("window.__orchXss") is None
+        self.checked.append("untrusted_text")
+
+    def offline_and_restart(self):
+        expect = self.expect
+        self.scenario("mockup", "Add a workspace summary command")
+        self.choose_models()
+        goal = self.at('[data-orch-goal] [name="goal"]')
+        goal.fill("A typed goal")
+        cards = self.at("[data-orch-requests] section")
+        cards.first.get_by_role("button", name="Reply…").click()
+        cards.first.get_by_role("textbox").fill("A typed reply")
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Command").click()
+        self.button("Message…").click()
+        self.panel.get_by_role("textbox", name="Message to this agent").fill("A note")
+        before = self.count()
+        self.page.evaluate("window.dispatchEvent(new Event('offline'))")
+        expect(self.at("[data-orch-connection]")).to_have_text("Offline")
+        expect(self.at("[data-orch-run]")).to_be_hidden()
+        expect(cards).to_have_count(0)
+        expect(self.at("[data-orch-agents]")).to_be_hidden()
+        expect(self.at("[data-orch-results]")).to_be_hidden()
+        expect(self.at("[data-orch-run-list] button")).to_have_count(0)
+        expect(self.button("Start agents")).to_be_disabled()
+        expect(goal).to_have_value("A typed goal")
+        expect(self.at('[data-orch-goal] [name="model"]')).to_have_value(
+            "example-a/sol"
+        )
+        self.shot("offline")
+        self.page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(cards).to_have_count(2, timeout=10_000)
+        expect(cards.first.get_by_role("textbox")).to_have_value("A typed reply")
+        self.at("[data-orch-agent-rows] tr").filter(has_text="Command").click()
+        expect(
+            self.panel.get_by_role("textbox", name="Message to this agent")
+        ).to_have_value("A note")
+        assert self.count() == before
+        # No coordinator: stale runs go, and only an explicit press starts one.
+        ensured = self.studio("ensured")["count"]
+        self.studio("stop")
+        expect(self.at("[data-orch-connection]")).to_have_text(
+            "Not running", timeout=10_000
+        )
+        expect(self.at("[data-orch-run]")).to_be_hidden()
+        expect(goal).to_have_value("A typed goal")
+        expect(self.button("Start agents")).to_be_disabled()
+        connect = self.button("Start Factory")
+        connect.focus()
+        self.page.wait_for_timeout(2500)
+        expect(connect).to_be_focused()
+        assert self.studio("ensured")["count"] == ensured
+        # Reads that find nothing leave focus where the user put it.
+        summary = self.at("[data-factory-classic] > summary")
+        summary.focus()
+        self.page.wait_for_timeout(2500)
+        expect(summary).to_be_focused()
+        self.shot("not-running")
+        # A refused start of the coordinator stays on screen across later reads.
+        self.studio("refuse_ensure")
+        connect.click()
+        self.text("[data-orch-feedback]", "Factory is not available")
+        self.page.wait_for_timeout(2500)
+        self.text("[data-orch-feedback]", "Factory is not available")
+        connect.click()
+        expect(self.at("[data-orch-connection]")).to_have_text(
+            "● Connected", timeout=15_000
+        )
+        assert self.studio("ensured")["count"] == ensured + 2
+        expect(self.button("Start agents")).to_be_enabled(timeout=10_000)
+        expect(goal).to_have_value("A typed goal")
+        goal.fill("")
+        self.checked.append("offline_typed_input_and_coordinator_restart")
+
+    def limits_and_narrow(self):
+        expect = self.expect
+        self.scenario("limits")
+        # The newest run that needs the user is the one at every maximum.
+        self.at("[data-orch-run-list] button").first.click()
+        expect(self.at("[data-orch-warnings]")).to_contain_text(
+            "Some older detail was left out", timeout=15_000
+        )
+        self.shot("limits")
+        self.no_overflow()
+        self.scenario("mockup", "Add a workspace summary command")
+        for width, height in ((1100, 800), (800, 900), (420, 860)):
+            self.page.set_viewport_size({"width": width, "height": height})
+            self.page.wait_for_timeout(400)
+            expect(self.button("Start agents")).to_be_visible()
+            self.no_overflow()
+            self.shot(f"narrow-{width}")
+        cards = self.at("[data-orch-requests] section")
+        cards.first.get_by_role(
+            "button", name="Allow once"
+        ).scroll_into_view_if_needed()
+        expect(cards.first.get_by_role("button", name="Allow once")).to_be_in_viewport()
+        self.shot("narrow-420-full", full=True)
+        self.page.set_viewport_size({"width": 1600, "height": 900})
+        self.checked.append("maximum_sizes_and_narrow_widths")
+
+    def no_overflow(self):
+        widths = self.page.evaluate(
+            """() => [document.documentElement, document.getElementById("studio-factory")]
+              .map(node => [node.scrollWidth, node.clientWidth])"""
+        )
+        assert all(scroll <= client + 1 for scroll, client in widths), widths
+
+    def badge_from_chat(self):
+        expect = self.expect
+        self.scenario("mockup")
+        badge = self.tab.locator(".studio-orch-badge")
+        expect(badge).to_have_text("2", timeout=10_000)
+        chat = self.page.locator("#studio-factory-tabs").get_by_role(
+            "button", name="Chat"
+        )
+        chat.click()
+        expect(self.panel).to_be_hidden()
+        expect(self.page.locator("#studio-chat")).to_be_visible()
+        expect(badge).to_have_text("2")
+        self.studio("scenario", name="failed")
+        expect(badge).to_be_hidden(timeout=25_000)
+        self.tab.click()
+        expect(self.at("[data-orch-run-title]")).to_be_visible(timeout=10_000)
+        self.checked.append("badge_while_in_chat")
+
+    def classic(self):
+        expect = self.expect
+        self.at("[data-factory-classic] > summary").click()
+        expect(self.at("[data-factory-queue]")).to_be_visible()
+        self.checked.append("classic_section")
+
+
+def run_browser_smoke(opencode, browser_name, executable, shots):
+    from playwright.sync_api import sync_playwright
+
+    studio = Studio(opencode)
+    errors = []
+    try:
+        with sync_playwright() as playwright:
+            browser = launch(playwright, browser_name, executable)
+            try:
+                page = browser.new_context(
+                    viewport={"width": 1600, "height": 900}
+                ).new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+
+                def console(message):
+                    # Studio serves no favicon.
+                    if message.type == "error" and "favicon" not in str(
+                        message.location
+                    ):
+                        errors.append(message.text)
+
+                page.on("console", console)
+                open_factory(page, studio)
+                flow = Flow(page, studio, browser_name, shots)
+                for step in (
+                    flow.overview,
+                    flow.requests_and_keyboard,
+                    flow.agents_messages_and_run_controls,
+                    flow.start,
+                    flow.plan,
+                    flow.ready_review_and_apply,
+                    flow.failed,
+                    flow.unavailable,
+                    flow.hostile,
+                    flow.offline_and_restart,
+                    flow.limits_and_narrow,
+                    flow.badge_from_chat,
+                    flow.classic,
+                ):
+                    print(f"step {step.__name__}", file=sys.stderr, flush=True)
+                    step()
+                assert not errors, errors
+                return {
+                    "browser": browser_name,
+                    "version": browser.version,
+                    "checked": flow.checked,
+                    "page_errors": errors,
+                }
+            except BaseException:
+                if shots:
+                    page.screenshot(path=str(shots / f"{browser_name}-failure.png"))
+                print(studio.text(), file=sys.stderr)
+                print(errors, file=sys.stderr)
+                raise
+            finally:
+                browser.close()
+    finally:
+        studio.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--browser", choices=("chromium", "firefox"), required=True)
+    parser.add_argument("--executable", type=Path)
+    parser.add_argument("--shots", type=Path, help="Save screenshots here.")
+    args = parser.parse_args()
+    if args.shots:
+        args.shots.mkdir(parents=True, exist_ok=True)
+    summary = run_browser_smoke(
+        args.opencode.resolve(strict=True),
+        args.browser,
+        args.executable.resolve(strict=True) if args.executable else None,
+        args.shots,
+    )
+    print("PASS:", json.dumps(summary, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -903,7 +903,9 @@ def run_browser_smoke(
                     "data-session"
                 )
                 factory_tab.click()
-                factory_panel = page.locator("#studio-factory")
+                # The earlier workflows sit collapsed below the orchestrator view.
+                factory_panel = page.locator("#studio-factory [data-factory-classic]")
+                factory_panel.locator("> summary").click()
                 offline = factory_panel.get_by_text("Factory is offline", exact=False)
                 expect(offline).to_be_visible()
                 expect(factory_panel.get_by_role("heading", name="Runs")).to_be_hidden()

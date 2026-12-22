@@ -41,6 +41,7 @@ DOCUMENT_PATH = b"/oc-box/studio/document"
 CHAT_PATH = b"/oc-box/studio/chat"
 _CHAT_HEADER = 37  # 4-byte ordinal, 1-byte action, 32-byte HMAC.
 _CHAT_TEXT_MAX = 4096
+_CHAT_ORCH_MAX = 16 * 1024  # a Factory goal or message, kind 25
 _CHAT_LIVE_ATTACH_MAX = 36 * 1024 * 1024
 _CHAT_REPLY_MAX = 512 * 1024
 _CHAT_REPLY_CHUNK = 16 * 1024
@@ -140,6 +141,7 @@ class Operation(Enum):
     MANAGER_STUDIO_STYLE = "manager-studio-style"
     MANAGER_LIVE_PANELS = "manager-live-panels"
     MANAGER_SLASH = "manager-slash"
+    MANAGER_ORCH_PANEL = "manager-orch-panel"
     CHAT_TRANSCRIPT_STYLE = "chat-transcript-style"
     CHAT_COMPOSER_STYLE = "chat-composer-style"
     CHAT = "native-chat"
@@ -227,6 +229,7 @@ _PAGE_ASSETS = {
     Operation.MANAGER_STUDIO_STYLE: page.STUDIO_STYLE_PATH,
     Operation.MANAGER_LIVE_PANELS: page.LIVE_PANELS_PATH,
     Operation.MANAGER_SLASH: page.SLASH_PATH,
+    Operation.MANAGER_ORCH_PANEL: page.ORCH_PANEL_PATH,
     Operation.CHAT_TRANSCRIPT_STYLE: page.CHAT_TRANSCRIPT_STYLE_PATH,
     Operation.CHAT_COMPOSER_STYLE: page.CHAT_COMPOSER_STYLE_PATH,
 }
@@ -1007,7 +1010,7 @@ def _validate_chat_prefix(
     live_attach_chat,
     factory=False,
 ):
-    if not 1 <= kind <= 23:
+    if not 1 <= kind <= 25:
         raise IngressError()
     if read_only_chat and kind not in (1, 3):
         raise IngressError()
@@ -1034,18 +1037,21 @@ def _validate_chat_prefix(
         21,
         22,
         23,
+        24,
+        25,
     ) and (not live_attach_chat or read_only_chat or send_only_chat):
         raise IngressError()
-    if kind in (20, 21, 22, 23) and not factory:
+    if kind in (20, 21, 22, 23, 24, 25) and not factory:
         raise IngressError()
     if kind in (1, 3, 5, 6, 8, 10, 12, 17, 20) and size != _CHAT_HEADER:
         raise IngressError()
     if (
-        kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23)
+        kind in (2, 4, 7, 9, 11, 13, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25)
         and size <= _CHAT_HEADER
     ):
         raise IngressError()
-    if kind not in (11, 13, 14) and size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+    limit = _CHAT_ORCH_MAX if kind == 25 else _CHAT_TEXT_MAX
+    if kind not in (11, 13, 14) and size > _CHAT_HEADER + limit:
         raise IngressError()
 
 
@@ -1424,7 +1430,7 @@ def _exchange(
                     live_attach_chat=live_attach_chat,
                     factory=getattr(manager_page, "factory", False),
                 )
-                if size > _CHAT_HEADER + _CHAT_TEXT_MAX:
+                if size > _CHAT_HEADER + _CHAT_TEXT_MAX and kind != 25:
                     if (
                         chat_admit is not None
                         and chat_admit(ordinal, kind, size) is not True
@@ -1468,7 +1474,7 @@ def _exchange(
                         )
                     if len(body) != size or not no_surplus():
                         raise IngressError()
-                    if kind in (13, 14):
+                    if kind in (13, 14, 25):  # 25 may start the coordinator
                         deadline = max(deadline, monotonic() + 45.0)
                     elif kind == 7:
                         # Allow the bounded actuator to verify Podman and cgroup readback.
@@ -1929,6 +1935,8 @@ def _exchange(
                 raw = manager_page.live_panels
             elif operation is Operation.MANAGER_SLASH:
                 raw = manager_page.slash_panel
+            elif operation is Operation.MANAGER_ORCH_PANEL:
+                raw = manager_page.orch_panel
             elif operation is Operation.CHAT_TRANSCRIPT_STYLE:
                 raw = manager_page.chat_transcript_style
             elif operation is Operation.CHAT_COMPOSER_STYLE:
