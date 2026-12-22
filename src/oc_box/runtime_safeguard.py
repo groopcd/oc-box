@@ -774,8 +774,8 @@ def repair_private_home(box, path, data):
 
 
 _SLOT_ENGINE_ERROR = (
-    "Protected runtime slot staging requires the audited local Podman 6.2.0 "
-    "overlay/SQLite store."
+    "Protected runtime slot staging requires an audited local Podman 6.2.0 or "
+    "6.2.1 overlay/SQLite store."
 )
 
 

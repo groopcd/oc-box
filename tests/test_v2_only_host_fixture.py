@@ -918,11 +918,11 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
             del good["store"]["configFile"]
             with self.assertRaises(safety.FixtureError):
                 fixture.validate_store_info(root, good, root / "temporary")
-            for version in ("6.1.4", "6.2.0"):
+            for version in ("6.1.4", "6.2.0", "6.2.1"):
                 with self.subTest(version=version):
                     good["version"]["Version"] = version
                     fixture.validate_store_info(root, good, root / "temporary")
-            good["version"]["Version"] = "6.2.1"
+            good["version"]["Version"] = "6.2.2"
             with self.assertRaisesRegex(safety.FixtureError, "store-info-shape"):
                 fixture.validate_store_info(root, good, root / "temporary")
 

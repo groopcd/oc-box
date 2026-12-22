@@ -581,9 +581,9 @@ An optional, opt-in read-only runtime-slot layout (‘digest-slot’, schema
 --runtime-slots’.  It runs natively on stock rootless Podman and stock
 ‘crun’ without a custom OCI runtime, and never modifies or converts
 existing schema-1 ‘npm-global’ workspaces.  Host-side stopped slot
-staging requires the audited local Podman 6.2.0 overlay/SQLite store
-profile (matching ‘purge --discard-guarded’) and fails closed before
-creating any workspace or Podman resources on unsupported stores.
+staging requires an audited local Podman 6.2.0 or 6.2.1 overlay/SQLite
+store profile (matching ‘purge --discard-guarded’) and fails closed
+before creating any workspace or Podman resources on unsupported stores.
 Slot-capable containers run with ‘--security-opt=no-new-privileges’,
 ‘--ulimit=core=0:0’, and a dedicated private local volume
 (‘oc-box-slots-<id>’) mounted read-only (‘:ro,Z,nocopy,nosuid,nodev’,
@@ -3055,16 +3055,16 @@ copy.
 
 For a runtime-guarded workspace, plain purge is history-preserving only
 and rejects ‘--all’ and ‘--delete-sessions’.  It requires the original
-stopped container and private home on the verified local rootless Podman
-6.2.0 overlay/SQLite profile.  The native runtime must be ready, use the
-canonical CLI layout, and be a canonical stable OpenCode 2.x (‘>=
-2.4.0’) release that passes the audited closed-world SQLite schema,
-startup-work, wire, and projection capability checks (unrecognized
-tables, virtual/shadow tables, unsafe ‘space’/‘blob_v2’/‘blobs’ state,
-pending migrations, or unsupported layouts fail closed before removal).
-Device mappings, extra Podman options, and uncertain transitions are not
-admitted.  No runtime is installed and no vault or provider credentials
-are refreshed.
+stopped container and private home on a verified local rootless Podman
+6.2.0 or 6.2.1 overlay/SQLite profile.  The native runtime must be
+ready, use the canonical CLI layout, and be a canonical stable OpenCode
+2.x (‘>= 2.4.0’) release that passes the audited closed-world SQLite
+schema, startup-work, wire, and projection capability checks
+(unrecognized tables, virtual/shadow tables, unsafe
+‘space’/‘blob_v2’/‘blobs’ state, pending migrations, or unsupported
+layouts fail closed before removal).  Device mappings, extra Podman
+options, and uncertain transitions are not admitted.  No runtime is
+installed and no vault or provider credentials are refreshed.
 
 The guarded path uses one verified Podman store throughout the final
 history sync and stopped-state check.  Only then can it remove the exact
@@ -3142,19 +3142,19 @@ exports are retained.  The whole registration moves intact to private
 in the selected store, the review shows a metadata-only retirement; this
 does not prove absence in another store.
 
-Podman verification uses the local rootless Podman 6.2.0 overlay/SQLite
-profile and host Python 3.11 or later with SQLite support.  Standard
-configuration layers and drop-ins are supported when the native store
-and effective options can be verified; cleanup does not change those
-files.  The store must already be initialized for the current host boot.
-Cleanup skips workspaces that are active or ambiguous, have unresolved
-Studio custody or an incomplete restore or conversion, or are guarded
-with surviving resources.  Additional labeled volumes and networks
-require individual inspection; images, shared caches and unrelated
-resources are never pruned.  An unconfirmed removal stops the pass and
-keeps the remaining registration and resources for inspection.  Do not
-change the reviewed resources with other Podman or filesystem commands
-during cleanup.
+Podman verification uses a local rootless Podman 6.2.0 or 6.2.1
+overlay/SQLite profile and host Python 3.11 or later with SQLite
+support.  Standard configuration layers and drop-ins are supported when
+the native store and effective options can be verified; cleanup does not
+change those files.  The store must already be initialized for the
+current host boot.  Cleanup skips workspaces that are active or
+ambiguous, have unresolved Studio custody or an incomplete restore or
+conversion, or are guarded with surviving resources.  Additional labeled
+volumes and networks require individual inspection; images, shared
+caches and unrelated resources are never pruned.  An unconfirmed removal
+stops the pass and keeps the remaining registration and resources for
+inspection.  Do not change the reviewed resources with other Podman or
+filesystem commands during cleanup.
 
 To deliberately discard a guarded or fenced workspace without attempting
 startup or final history sync, use:
@@ -3175,11 +3175,11 @@ neither resumes the workspace nor makes its project eligible for
 automatic re-creation.
 
 This recovery mode requires host Python 3.11 or later with SQLite
-support and the checked Podman 6.2.0 rootless overlay/SQLite profile.
-It uses sealed copies of the engine and storage configuration and
-verifies the existing database and boot marker before opening the store.
-Standard layered configuration uses the audited Podman lookup order and
-verifies the sealed store and options.  Module and environment
+support and a checked Podman 6.2.0 or 6.2.1 rootless overlay/SQLite
+profile.  It uses sealed copies of the engine and storage configuration
+and verifies the existing database and boot marker before opening the
+store.  Standard layered configuration uses the audited Podman lookup
+order and verifies the sealed store and options.  Module and environment
 overrides, pre-exec hooks, custom event-log paths and unsupported merge
 forms still refuse.  The original container or a matching private home
 with a verified conversion receipt must identify the local store.  An
@@ -5610,10 +5610,10 @@ or ‘reset’.
 
 Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
 2) OpenCode 2.x workspace on stock rootless Podman and stock ‘crun’.
-Host-side stopped slot staging requires the audited local Podman 6.2.0
-overlay/SQLite store profile (matching ‘purge --discard-guarded’) and
-fails closed before workspace creation on unsupported stores.  Mounts
-the verified host OpenCode binary read-only
+Host-side stopped slot staging requires an audited local Podman 6.2.0 or
+6.2.1 overlay/SQLite store profile (matching ‘purge --discard-guarded’)
+and fails closed before workspace creation on unsupported stores.
+Mounts the verified host OpenCode binary read-only
 (‘:ro,Z,nocopy,nosuid,nodev’, ‘EROFS’ to container root) from a
 dedicated local volume (‘oc-box-slots-<id>’), stages binaries on the
 host while stopped via ‘openat2’ and ‘renameat2(RENAME_NOREPLACE)’ under
@@ -7533,20 +7533,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options238020
-Node: Lifecycle and persistence337447
-Node: Distribution images339866
-Node: Sessions and recovery345522
-Node: Devices and host permissions352208
-Node: Resource reports354565
-Node: Configuration and environment356905
-Node: Files369180
-Node: Exit status380090
-Node: Examples381498
-Node: Troubleshooting383666
-Node: Installation and manuals396333
-Node: Authors and license406917
-Node: See also407524
+Node: Options238053
+Node: Lifecycle and persistence337487
+Node: Distribution images339906
+Node: Sessions and recovery345562
+Node: Devices and host permissions352248
+Node: Resource reports354605
+Node: Configuration and environment356945
+Node: Files369220
+Node: Exit status380130
+Node: Examples381538
+Node: Troubleshooting383706
+Node: Installation and manuals396373
+Node: Authors and license406957
+Node: See also407564
 
 End Tag Table
 

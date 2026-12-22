@@ -725,8 +725,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   verified resource disposal. Empty alternate storage does not establish
   absence; incomplete or unverified outcomes stop the pass and do not authorize
   a retry or startup.
-- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 disposal
-  profile. Snapshot standard packaged/site/user configuration and drop-ins,
+- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 and 6.2.1
+  disposal profiles. 6.2.1 was admitted because its `cmd/`, `libpod/define`,
+  SQLite state and vendored storage/common modules match 6.2.0; repeat that
+  comparison before admitting another release. Snapshot standard packaged/site/user configuration and drop-ins,
   following its audited lookup and merge forms. Guarded disposal resolves and
   pins concrete store paths, reads only the existing `DBConfig` row, and checks
   the current kernel boot marker before opening the native runtime. Use sealed
