@@ -2178,8 +2178,11 @@ an unbound home state; location/catalog clients may retain their normal lease.
 
 The provider-free native tab PTY fixture exercises literal rendered X-close,
 final-tab close, quit/relaunch, and explicit picker reopening on 2.3.0, 2.6.1,
-and 2.6.3 through 2.6.6. The preference fixtures verify real changes followed by
-production config refresh on 2.3.0. Native owns every tab/preference write.
+and 2.6.3 through 2.6.6. On 2.6.7, the probe also verifies that attachment
+selects the remaining saved root through the running service without updating
+the owner's published binding, and returns no default after the last tab closes.
+The preference fixtures verify real changes followed by production config refresh
+on 2.3.0. Native owns every tab/preference write.
 Messages and source/host preservation are independently checked:
 
 ```sh

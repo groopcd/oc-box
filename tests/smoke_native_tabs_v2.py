@@ -37,7 +37,7 @@ from smoke_session_sync_v2 import (
     seed,
 )
 
-from oc_box import native_tabs, opencode_compat
+from oc_box import native_tabs, opencode_compat, workspace_service
 from oc_box import oc_box as box
 from oc_box import opencode_v2_io as bridge
 
@@ -279,6 +279,7 @@ def exercise(binary, root, *, probe=False):
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "XDG_RUNTIME_DIR": str(root),
         }
     )
     config = home / ".config/opencode"
@@ -317,11 +318,12 @@ def exercise(binary, root, *, probe=False):
             == ["/usr/bin/python3", "-I", "-S", "-B", "-c"],
             "Native tab fixture lost its production client environment bridge.",
         )
+        if "input" not in settings:
+            settings["stdin"] = subprocess.DEVNULL
         return original_run(
             command[marker + 1 :],
             cwd=project,
             env=command.environment,
-            stdin=subprocess.DEVNULL,
             **settings,
         )
 
@@ -383,6 +385,16 @@ def exercise(binary, root, *, probe=False):
                 snapshot(), inventory(), closed, directory=str(project)
             )
             require(selected == keep, "Closed newest root remained a default.")
+            if release == "2.6.7":
+                owner = workspace_service.Owner(box, root / "fixture.json", data)
+                owner.connection = connection
+                owner.publish(closed)
+                with patch.object(box, "run", side_effect=local_exec):
+                    require(
+                        owner.default_session(admission=True) == keep
+                        and owner.session == closed,
+                        "2.6.7 did not verify the saved replacement for attachment.",
+                    )
             with client(selected, [keep]):
                 pass
             print(
@@ -396,6 +408,17 @@ def exercise(binary, root, *, probe=False):
                 process.x_close(0)
                 process.wait(lambda: snapshot().tabs == (), "last X close")
             state = snapshot()
+            if release == "2.6.7":
+                with patch.object(box, "run", side_effect=local_exec):
+                    require(
+                        owner.default_session(admission=True) is None,
+                        "2.6.7 offered an attachment after all tabs were closed.",
+                    )
+                print(
+                    "PASS: 2.6.7 attachment verifies the saved replacement and "
+                    "returns no default after the final tab closes.",
+                    flush=True,
+                )
             require(
                 state.status == "valid"
                 and native_tabs.choose(

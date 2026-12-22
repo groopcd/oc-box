@@ -664,10 +664,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   loopback URL stable across launches. Never enumerate remote tab stores or
   create a native service registration to influence the storage key.
   Refusals retain the existing unavailable/index behavior and native Home
-  option. Keep the exact automatic startup and saved-default allowlist. On other
+  option. Keep the exact automatic startup allowlist. On other
   stable V2 releases, attached clients may select an open root from a fresh
   report with tabs enabled from the exact owner TUI, verified through the same
   private service. That report does not replace the owner's saved binding.
+  The separately qualified 2.6.7 attachment fallback can replace an ineligible
+  published default with the first saved-tab root verified by the same service.
+  It cannot replace native Home, supersede a usable live report, or update the
+  owner's published binding.
   Keep history, recovery, sharing, and authentication guards independent. Public
   SDK and private layout compatibility are not established for all 2.x. Browser
   attachments remain explicitly enabled, trusted File-only, and manually sent.
