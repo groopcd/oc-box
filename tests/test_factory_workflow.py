@@ -75,7 +75,8 @@ class WorkflowTests(unittest.TestCase):
             return factory_client.read_record(client, factory_client.REPLY_LIMIT)
 
     def test_receipt_survives_lost_reply_and_restart_with_original_inputs(self):
-        payload = self.request_payload()
+        models = dict.fromkeys(MODELS, "example-c/per-run#high")
+        payload = {**self.request_payload(), **models}
         generation = self.book.generation
         for invalid, expected, alive, error in (
             (payload, None, True, "unavailable"),
@@ -93,11 +94,12 @@ class WorkflowTests(unittest.TestCase):
                 )
         self.assertEqual(self.book.request("snapshot", {})["runs"], [])
         self.wire_start(payload, generation, lose_reply=True)
-        native = Native()
+        native = Native(models=models)
         self.drive(native)
         self.book.request("configure_review", {**MODELS, "coder": "example-c/another"})
         runs = self.book.request("snapshot", {})["runs"]
         self.assertEqual((len(runs), runs[0]["base"], runs[0]["head"]), (1, BASE, HEAD))
+        self.assertEqual(list(native.sessions.values()), list(models.values()))
         self.assertNotIn(payload["request_key"], json.dumps(runs))
         expected = {"run_id": runs[0]["id"]}
         before = self.state.read_bytes()
@@ -105,6 +107,7 @@ class WorkflowTests(unittest.TestCase):
         for changed in (
             {"base": BASE},
             {"coder": "example-c/another"},
+            {"reviewer": "example-c/per-run"},
             {"source": "textual"},
         ):
             self.assertEqual(

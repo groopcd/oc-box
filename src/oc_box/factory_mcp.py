@@ -72,7 +72,7 @@ def _tools():
         ),
         (
             "start_preset",
-            "Start the host-approved two-model diff review once. The diff may be sent to the model providers selected on the host.",
+            "Start the host-approved diff review once. The diff may be sent to the model providers selected on the host.",
             {"preset": {"type": "string", "enum": [PRESET]}},
         ),
         (
@@ -122,7 +122,6 @@ def _review_models(view):
                     isinstance(value, str) and factory_client.MODEL.fullmatch(value)
                     for value in models.values()
                 )
-                and len({model.partition("#")[0] for model in models.values()}) == 2
             ):
                 return models.copy()
     return None
@@ -189,7 +188,7 @@ class MCP:
                 "presets": [
                     {
                         "id": PRESET,
-                        "label": "Two-model diff review",
+                        "label": "Two-role diff review",
                         "start_allowed": self.preset is not None
                         and not self.used
                         and "start_review" in view["capabilities"],
@@ -474,7 +473,7 @@ def bridge(box, path, data, session, *, base=None, head=None):
             models = _review_models(view)
             if models is None or "start_review" not in view["capabilities"]:
                 raise BridgeError(
-                    "Configure the two Factory review models on the host before approving a bridge review."
+                    "Set the Factory review model for each role on the host before approving a bridge review."
                 )
             preset = {"base": base, "head": head, **models, "source": "terminal"}
 

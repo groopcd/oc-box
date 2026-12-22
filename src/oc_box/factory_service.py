@@ -38,7 +38,7 @@ _ACTIONS = (
     "finding_target",
 )
 _ROLES = {"coder": "Implementation reviewer", "reviewer": "Independent reviewer"}
-_WORKFLOW_LABEL = "Two-model diff review"
+_WORKFLOW_LABEL = "Two-role diff review"
 _PIN_DIFF = "pin-diff"
 _COLLECT_FINDINGS = "collect-findings"
 _REVIEW_STAGES = (
@@ -153,12 +153,11 @@ def _fits(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def _valid_models(models):
+def _valid_models(models, roles=_ROLES):
     return (
         type(models) is dict
-        and models.keys() == _ROLES.keys()
+        and models.keys() == set(roles)
         and all(_fits(factory_client.MODEL, value) for value in models.values())
-        and len({model.partition("#")[0] for model in models.values()}) == 2
     )
 
 
@@ -172,12 +171,6 @@ def _implementation_v1(run):
         and type(run.get("workflow_version")) is int
         and run["workflow_version"] == factory_client.IMPLEMENTATION_WORKFLOW_VERSION
     )
-
-
-def _implementation_models(models):
-    return all(_fits(factory_client.MODEL, model) for model in models) and len(
-        {model.partition("#")[0] for model in models}
-    ) == len(_IMPLEMENTATION_MODELS)
 
 
 def _review_v1(run):
@@ -309,9 +302,7 @@ def _valid_implementation(run, models):
     state, digest, test = run["state"], run["digest"], run["test_result"]
     if (
         models["plan"] != models["implement"]
-        or not _implementation_models(
-            [models["implement"], *(models[role] for role in _IMPLEMENTATION_REVIEWS)]
-        )
+        or not _valid_models(models, _IMPLEMENTATION_ROLES)
         or run["reconcile"]
         or state == "complete"
         or not _fits(_OBJECT_ID, run["base"])
@@ -748,7 +739,7 @@ class _RunBook:
             "generation": self.generation,
             "ready": True,
             "paused": self.data["paused"],
-            "capabilities": list(_ACTIONS),
+            "capabilities": [*_ACTIONS, "model_catalog"],
             "runs": runs,
             "workflows": [
                 {
@@ -776,7 +767,7 @@ class _RunBook:
             ],
         }
 
-    def _queue(self, payload):
+    def _queue(self, payload, *, legacy_defaults):
         if set(payload) - {"base", "head", "coder", "reviewer", "source"}:
             raise FactoryError("invalid")
         if not all(_fits(_REVISION, payload.get(field)) for field in ("base", "head")):
@@ -784,24 +775,19 @@ class _RunBook:
         source = payload.get("source", "cli")
         if not isinstance(source, str) or source not in _SOURCES:
             raise FactoryError("invalid")
-        approved = {role: payload[role] for role in _ROLES if role in payload}
+        if source == "terminal" and (
+            not all(_fits(_OBJECT_ID, payload[field]) for field in ("base", "head"))
+            or len(payload["base"]) != len(payload["head"])
+        ):
+            raise FactoryError("invalid")
+        models = {role: payload[role] for role in _ROLES if role in payload}
         configured = self.data["models"] or {}
-        if source == "terminal":
-            if not all(
-                _fits(_OBJECT_ID, payload[field]) for field in ("base", "head")
-            ) or len(payload["base"]) != len(payload["head"]):
-                raise FactoryError("invalid")
-            models = approved
-        elif source in {"studio", "textual"}:
-            if not _valid_models(approved):
-                raise FactoryError("models-required")
-            if approved != configured:
-                raise FactoryError("models-changed")
-            models = approved
-        else:
-            models = {**configured, **approved}
+        if legacy_defaults and source == "cli":
+            models = {**configured, **models}
         if not _valid_models(models):
             raise FactoryError("models-required")
+        if legacy_defaults and source in {"studio", "textual"} and models != configured:
+            raise FactoryError("models-changed")
         run = self._enqueue(source, payload["base"], payload["head"], models)
         run.update(
             workflow=factory_client.REVIEW_WORKFLOW,
@@ -834,8 +820,9 @@ class _RunBook:
                 or payload["source"] not in _SOURCES
             ):
                 raise FactoryError("invalid")
-            if not _implementation_models(
-                [payload[role] for role in _IMPLEMENTATION_MODELS]
+            if not all(
+                _fits(factory_client.MODEL, payload[role])
+                for role in _IMPLEMENTATION_MODELS
             ):
                 raise FactoryError("implementation-models-required")
         elif (
@@ -867,12 +854,10 @@ class _RunBook:
         if implementation:
             run = self._queue_implementation(payload)
         else:
-            if not _valid_models({role: payload[role] for role in _ROLES}):
-                raise FactoryError("models-required")
             inputs = {
                 field: payload[field] for field in ("base", "head", "source", *_ROLES)
             }
-            run = self._find(self._queue(inputs)["run_id"])
+            run = self._find(self._queue(inputs, legacy_defaults=False)["run_id"])
             receipt.update(base=inputs["base"], head=inputs["head"])
         run["start_receipt"] = receipt
         self._start_keys.add(key)
@@ -1088,7 +1073,7 @@ class _RunBook:
                     raise FactoryError("models-required")
                 self.data["models"] = dict(payload)
             elif action == "start_review":
-                result = self._queue(payload)
+                result = self._queue(payload, legacy_defaults=True)
             elif action == "start_workflow":
                 return self._start_workflow(payload)
             elif action == "start_edit":

@@ -41,9 +41,10 @@ ARCHIVE = b"synthetic verified candidate archive"
 
 
 class WorkflowNative:
-    def __init__(self, book, run_id):
+    def __init__(self, book, run_id, *, models=MODELS):
         self.book = book
         self.run_id = run_id
+        self.models = list(models.values())
         self.steps = {step["session_id"]: step for step in book._find(run_id)["steps"]}
         self.opened = []
         self.submitted = {}
@@ -62,7 +63,7 @@ class WorkflowNative:
             raise factory_native.NativeError("owner")
 
     def check_models(self, models):
-        assert models == list(MODELS.values())
+        assert models == self.models
 
     def capture_file(self, base, path):
         assert (base, path) == (BASE, FILE)
@@ -160,8 +161,9 @@ class ImplementationWorkflowTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, code)
 
     def test_exact_candidate_is_verified_in_parallel_and_approved_only_manually(self):
-        run_id = self.start()
-        native = WorkflowNative(self.book, run_id)
+        models = dict.fromkeys(MODELS, "example-a/shared")
+        run_id = self.start(**models)
+        native = WorkflowNative(self.book, run_id, models=models)
         runner_started = threading.Event()
         both_reviews = threading.Event()
 
@@ -201,7 +203,7 @@ class ImplementationWorkflowTests(unittest.TestCase):
             target = self.book.request(
                 "finding_target", {"run_id": run_id, "role": role}
             )
-            self.assertEqual(target["model"], MODELS[role])
+            self.assertEqual(target["model"], models[role])
         self.assertEqual(
             self.stages()["approve"]["depends_on"],
             ["reviewer", "independent_reviewer", "test"],
@@ -400,14 +402,17 @@ class ImplementationWorkflowTests(unittest.TestCase):
         self.assert_approval_refused(run_id)
 
     def test_restart_revokes_unapproved_artifact_and_keeps_start_receipt(self):
-        run_id = self.start()
-        self.assertEqual(self.start(), run_id)
+        models = dict.fromkeys(MODELS, "example-a/shared")
+        run_id = self.start(**models)
+        self.assertEqual(self.start(**models), run_id)
         with self.assertRaisesRegex(factory_client.FactoryError, "different inputs"):
-            self.start(image="sha256:" + "a" * 64)
-        self.drive(WorkflowNative(self.book, run_id), lambda *_: True)
+            self.start(image="sha256:" + "a" * 64, **models)
+        self.drive(WorkflowNative(self.book, run_id, models=models), lambda *_: True)
         self.assertEqual(self.row()["state"], "awaiting_approval")
         self.book = factory_service._RunBook(self.book.directory, WORKSPACE)
-        self.assertEqual(self.start(), run_id)
+        self.assertEqual(self.start(**models), run_id)
+        with self.assertRaisesRegex(factory_client.FactoryError, "different inputs"):
+            self.start(**{**models, "independent_reviewer": "example-a/shared#high"})
         self.assertEqual(
             (self.row()["state"], self.row()["reason"]), ("failed", "artifact")
         )
@@ -415,7 +420,7 @@ class ImplementationWorkflowTests(unittest.TestCase):
         self.assertFalse(self.row()["patch_available"])
         self.assert_approval_refused(run_id)
 
-    def test_admission_rejects_mutable_inputs_and_self_review(self):
+    def test_admission_rejects_mutable_inputs_and_invalid_model_refs(self):
         for overrides in (
             {"base": "HEAD"},
             {"path": "../other.py"},
@@ -423,8 +428,8 @@ class ImplementationWorkflowTests(unittest.TestCase):
             {"goal": ""},
             {"workflow_version": True},
             {"steps": []},
-            {"independent_reviewer": MODELS["implementer"] + "#variant"},
-            {"independent_reviewer": MODELS["reviewer"]},
+            {"independent_reviewer": "no-provider"},
+            {"independent_reviewer": None},
         ):
             with (
                 self.subTest(overrides=overrides),

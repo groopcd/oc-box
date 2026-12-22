@@ -23,7 +23,8 @@ class NativeError(Exception):
 
 
 class Native:
-    def __init__(self):
+    def __init__(self, *, models=MODELS):
+        self.models = list(models.values())
         self.sessions = {}
         self.submitted = {}
         self.inspected = []
@@ -33,7 +34,7 @@ class Native:
         yield self
 
     def check_models(self, models):
-        if set(models) != set(MODELS.values()):
+        if models != self.models:
             raise AssertionError(models)
 
     def capture(self, base, head):
@@ -93,14 +94,18 @@ class FactoryTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-    def test_ui_starts_require_the_displayed_model_pair_at_admission(self):
+    def test_legacy_ui_starts_require_the_displayed_model_pair_at_admission(self):
         with tempfile.TemporaryDirectory() as root:
             fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
             try:
                 book = factory_service._RunBook(fd, WORKSPACE)
                 book.request("configure_review", MODELS)
-                changed = {**MODELS, "reviewer": "example-c/another"}
+                changed = dict.fromkeys(MODELS, "example-c/another")
                 book.request("configure_review", changed)
+                book = factory_service._RunBook(fd, WORKSPACE)
+                self.assertEqual(
+                    book.request("snapshot", {})["workflows"][0]["models"], changed
+                )
                 for source in ("studio", "textual"):
                     common = {"base": "main", "head": "HEAD", "source": source}
                     with self.assertRaises(factory_client.FactoryError) as missing:
@@ -237,6 +242,17 @@ class FactoryTests(unittest.TestCase):
                 with patch.object(book, "settle", side_effect=settle):
                     listener.start()
                     self.assertTrue(ready.wait(3))
+                    initial = factory_client.snapshot(WORKSPACE, state_root=root)
+                    self.assertIn("model_catalog", initial["capabilities"])
+                    with self.assertRaises(factory_client.FactoryError) as error:
+                        factory_client.call(
+                            WORKSPACE,
+                            "model_catalog",
+                            state_root=root,
+                            expected_generation=initial["generation"],
+                        )
+                    self.assertEqual(error.exception.code, "invalid")
+                    self.assertEqual(native.sessions, {})
                     factory_client.call(
                         WORKSPACE, "configure_review", MODELS, state_root=root
                     )
@@ -496,25 +512,25 @@ class FactoryTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-    def test_scoped_run_uses_two_models_and_persists_only_metadata(self):
+    def test_scoped_run_keeps_role_variants_and_persists_only_metadata(self):
         with tempfile.TemporaryDirectory() as root:
             fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
             try:
                 book = factory_service._RunBook(fd, WORKSPACE)
-                with self.assertRaisesRegex(
-                    factory_client.FactoryError, "two different"
-                ):
+                with self.assertRaises(factory_client.FactoryError) as error:
                     book.request(
-                        "configure_review", {"coder": "p/a", "reviewer": "p/a#high"}
+                        "configure_review", {"coder": "p/a", "reviewer": "not a model"}
                     )
-                book.request("configure_review", MODELS)
+                self.assertEqual(error.exception.code, "models-required")
+                models = {"coder": "p/a", "reviewer": "p/a#high"}
+                book.request("configure_review", models)
                 queued = book.request(
                     "start_review",
-                    {"base": BASE, "head": HEAD, "source": "terminal", **MODELS},
+                    {"base": BASE, "head": HEAD, "source": "terminal", **models},
                 )
                 stop = threading.Event()
                 job = book.claim(stop)
-                native = Native()
+                native = Native(models=models)
                 factory_service._drive_run(
                     book, job, stop, native.connection, NativeError
                 )
@@ -525,7 +541,7 @@ class FactoryTests(unittest.TestCase):
                     (run["id"], run["base"], run["head"], run["state"]),
                     (queued["run_id"], BASE, HEAD, "complete"),
                 )
-                self.assertEqual(set(native.sessions.values()), set(MODELS.values()))
+                self.assertEqual(list(native.sessions.values()), list(models.values()))
                 self.assertEqual(
                     [step["state"] for step in run["steps"]], ["complete", "complete"]
                 )

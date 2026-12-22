@@ -29,8 +29,14 @@ class NativeError(Exception):
 
 class Native:
     def __init__(
-        self, *, replacement=REPLACEMENT, decision="approve", wrong_digest=False
+        self,
+        *,
+        replacement=REPLACEMENT,
+        decision="approve",
+        wrong_digest=False,
+        models=MODELS,
     ):
+        self.models = list(models.values())
         self.calls = []
         self.draft = json.dumps({"replacement": replacement})
         self.decision = decision
@@ -41,7 +47,7 @@ class Native:
         yield self
 
     def check_models(self, models):
-        assert models == list(MODELS.values())
+        assert models == self.models
 
     def capture_file(self, base, path):
         assert (base, path) == (BASE, FILE)
@@ -84,8 +90,8 @@ def run_book():
             os.close(fd)
 
 
-def drive(book, native):
-    queued = book.request("start_edit", START)
+def drive(book, native, **models):
+    queued = book.request("start_edit", {**START, **models})
     stop = threading.Event()
     factory_service._drive_edit(
         book, book.claim(stop), stop, native.connection, NativeError
@@ -165,14 +171,15 @@ class FactoryProposalTests(unittest.TestCase):
 
     def test_writer_and_independent_review_precede_an_exact_manual_approval(self):
         with run_book() as (book, directory):
-            native = Native()
-            run_id = drive(book, native)
+            models = dict.fromkeys(MODELS, "example-c/shared")
+            native = Native(models=models)
+            run_id = drive(book, native, **models)
             self.assertEqual(
                 [call[0] for call in native.calls], ["open", "submit", "result"] * 2
             )
             self.assertNotEqual(native.calls[0][1], native.calls[3][1])
             self.assertEqual(
-                [native.calls[i][2] for i in (0, 3)], list(MODELS.values())
+                [native.calls[i][2] for i in (0, 3)], list(models.values())
             )
             row = book.request("snapshot", {})["runs"][0]
             self.assertEqual(
@@ -292,7 +299,7 @@ class FactoryProposalTests(unittest.TestCase):
                 recovered.request("retire_edit", {"run_id": run_id})["state"], "retired"
             )
 
-    def test_second_model_can_request_changes_but_cannot_approve_for_the_user(self):
+    def test_review_role_can_request_changes_but_cannot_approve_for_the_user(self):
         with run_book() as (book, _):
             run_id = drive(book, Native(decision="changes-requested"))
             inspected = book.request("inspect_edit", {"run_id": run_id})

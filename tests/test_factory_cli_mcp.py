@@ -39,7 +39,7 @@ def view(*runs):
         "workflows": [
             {
                 "id": "diff-review",
-                "label": "Two-model diff review",
+                "label": "Two-role diff review",
                 "models": {"coder": "fixture/one", "reviewer": "fixture/two#deep"},
             }
         ],
@@ -719,6 +719,27 @@ class FactoryMcpTests(unittest.TestCase):
                     factory_mcp.DENIED,
                 )
         self.start.assert_not_called()
+
+    def test_preset_freezes_the_same_model_for_both_roles(self):
+        current = view()
+        models = current["workflows"][0]["models"]
+        models["reviewer"] = models["coder"]
+        captured = factory_mcp._review_models(current)
+        self.assertEqual(captured, models)
+        self.approved.update(captured)
+        self.snapshot.return_value = current
+        mcp = self.protocol()
+
+        models["coder"] = "fixture/changed"
+        self.assertNotEqual(captured, models)
+        self.assertEqual(
+            self.call(mcp, "list_presets", {})["presets"][0]["label"],
+            "Two-role diff review",
+        )
+        self.assertEqual(
+            self.call(mcp, "start_preset", {"preset": "diff-review"}), {"run_id": RUN}
+        )
+        self.start.assert_called_once_with({**self.approved, **captured})
 
     def test_missing_approval_expiry_and_uncertainty_never_retry(self):
         mcp = self.protocol(approve=False)
