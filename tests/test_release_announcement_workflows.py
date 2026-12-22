@@ -904,7 +904,9 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
         before = source.index("name: Validate tag and approval before selecting source")
         checkout = source.index("uses: actions/checkout@")
         verify = source.index("name: Verify selected devel tool approval fence")
-        dependencies = source.index("name: Install isolated card renderer")
+        dependencies = source.index(
+            "name: Audit isolated card renderer and run rendering tests"
+        )
         secret = source.index("BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}")
         execution = source.index('args=("$ACTION")')
         self.assertLess(before, checkout)
