@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 
@@ -1072,8 +1073,75 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
             '"$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock"',
             announcement,
         )
-        self.assertEqual(announcement.count("pip --isolated install"), 1)
-        self.assertIn("--require-hashes --only-binary=:all: --no-deps", announcement)
+        install = announcement.split(
+            "      - name: Install hash-locked card renderer\n", 1
+        )[1].split("      - name: ", 1)[0]
+        self.assertEqual(
+            textwrap.dedent(install.split("run: |\n", 1)[1]).strip(),
+            'lock="$RUNNER_TEMP/release-artwork-requirements.lock"\n'
+            'git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock"'
+            ' > "$lock"\n'
+            'python -I -m venv "$RUNNER_TEMP/linkedin-tools"\n'
+            '"$RUNNER_TEMP/linkedin-tools/bin/python" -I -m pip --isolated install \\\n'
+            '  --require-hashes --only-binary=:all: --no-deps -r "$lock"',
+        )
+        self.assertEqual(announcement.count("-m pip"), 1)
+        self.assertNotIn("pip install", announcement)
+        self.assertNotIn("continue-on-error", workflow)
+
+    def test_artwork_audit_must_be_from_the_current_run_attempt(self):
+        workflow = (APP / ".github/workflows/linkedin.yml").read_text()
+        self.assertIn(
+            "attempt: ${{ steps.audit.outputs.attempt }}",
+            _job_block(workflow, "artwork"),
+        )
+        self.assertIn(
+            'echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"',
+            _job_block(workflow, "artwork"),
+        )
+        first = _job_block(workflow, "announcement").split("      - ", 2)[1]
+        self.assertIn("AUDITED_ATTEMPT: ${{ needs.artwork.outputs.attempt }}", first)
+        script = first.split("        run: ", 1)[1].strip()
+        for audited, expected in (("2", 0), ("1", 1), ("", 1)):
+            with self.subTest(audited=audited):
+                result = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    env={"AUDITED_ATTEMPT": audited, "GITHUB_RUN_ATTEMPT": "2"},
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, expected)
+
+    def test_artwork_refuses_an_imagemath_renderer_before_installing(self):
+        for source, refused in (("from PIL import ImageMath\n", True), ("", False)):
+            with self.subTest(refused=refused), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                for name in ("tools/release_card.py", "tests/test_release_card.py"):
+                    (root / name).parent.mkdir(exist_ok=True)
+                    (root / name).write_text(source)
+                marker = root / "python-started"
+                for name, body in (
+                    ("git", "printf '%040d\\n' 0\n"),
+                    ("python3", f": > '{marker}'\nexit 9\n"),
+                ):
+                    fake = root / "bin" / name
+                    fake.parent.mkdir(exist_ok=True)
+                    fake.write_text("#!/bin/sh\n" + body)
+                    fake.chmod(0o700)
+                result = subprocess.run(
+                    [
+                        "bash",
+                        str(APP / "tools/check_release_artwork.sh"),
+                        str(root / "renderer"),
+                    ],
+                    cwd=root,
+                    env={"PATH": f"{root / 'bin'}:{os.defpath}"},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual("advisory acceptance" in result.stderr, refused)
+                self.assertEqual(marker.exists(), not refused)
         helper = (APP / "tools/check_release_artwork.sh").read_text()
         self.assertIn("--require-hashes --only-binary=:all: --no-deps", helper)
         callers = [

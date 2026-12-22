@@ -382,19 +382,21 @@ class CheckerCLITests(unittest.TestCase):
             "aliases": ["GHSA-rr9w-vmjp-9cg9"],
             "fix_versions": [],
         }
-        for advisory in (
-            known,
-            {"id": "PYSEC-2026-1", "aliases": known["aliases"], "fix_versions": []},
-        ):
-            with self.subTest(accepted=advisory["id"]):
-                code, summary = status(advisory)
-                self.assertEqual(code, 0)
-                self.assertIn("Accepted until 2027-01-15", summary)
+        code, summary = status(known)
+        self.assertEqual(code, 0)
+        self.assertIn("Accepted until 2027-01-15", summary)
+        merged = {
+            "id": "PYSEC-2026-1",
+            "aliases": [known["id"], *known["aliases"]],
+            "fix_versions": [],
+        }
         other = {"id": "CVE-2026-12345", "aliases": [], "fix_versions": []}
         refusals = {
             "other-package": status(known, name="other"),
             "other-version": status(known, version="13.0.1"),
             "other-advisory": status(other),
+            "merged-record": status(merged),
+            "extra-alias": status({**known, "aliases": ["GHSA-2222-3333-4444"]}),
             "additional-advisory": status(known, other),
             "fix-listed": status({**known, "fix_versions": ["13.1.0"]}),
             "fix-unknown": status({"id": known["id"]}),
