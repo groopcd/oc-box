@@ -156,6 +156,7 @@ _OPTION_GROUPS = {
         ),
     ),
     "vault": ("Credential delivery", ("no_vault",)),
+    "factory-start": ("Factory orchestration", ("factory",)),
     "history": (
         "History synchronization",
         ("live_history_sync", "live_history_sync_sidebar"),
@@ -227,7 +228,7 @@ _COMMAND_SCOPES = {
         "logging",
         "preparation",
     ),
-    "start": (*_LAUNCH_GROUPS, "runtime-guard"),
+    "start": (*_LAUNCH_GROUPS, "runtime-guard", "factory-start"),
     "reset": (
         "workspace",
         "reset-options",

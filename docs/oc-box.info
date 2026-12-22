@@ -50,7 +50,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
 **********
 
      oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
-     oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+     oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [--factory] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
      oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box sync --repair-interrupted [--project PATH | --workspace ID]
@@ -2246,11 +2246,19 @@ the patch, modify the working tree, push, or run tests.
 
      oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 
-For an ordinary OpenCode terminal session, authorize a temporary Client
-MCP bridge from the host.  A bridge without commits is read-only.
-Passing both full commit IDs approves at most one start of the selected
-review, using the model choices captured when the bridge opened.  Git
-must resolve both inputs to the exact approved commit IDs:
+For the owning OpenCode V2 terminal, use ‘oc-box start --factory’ on the
+host.  In an ordinary workspace conversation, use ‘/factory’ or **Open
+Factory** in the command palette.  The host menu lists runs, shows
+progress and findings, and can start a review after you confirm the
+exact commits and model pair.  The owning launch starts Factory if
+necessary and closes the coordinator it starts before workspace
+teardown.  This option is scoped to the current launch.
+
+For model-assisted requests from an ordinary OpenCode session, authorize
+a temporary Client MCP bridge from the host.  A bridge without commits
+is read-only.  Passing both full commit IDs approves at most one start
+of the selected review, using the model choices captured when the bridge
+opened.  Git must resolve both inputs to the exact approved commit IDs:
 
      oc-box factory bridge --workspace WORKSPACE_ID --session ses_example \
        --base BASE_COMMIT --head HEAD_COMMIT
@@ -6962,22 +6970,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description6870
-Node: Commands12850
-Node: Options209735
-Node: Lifecycle and persistence308291
-Node: Distribution images310710
-Node: Sessions and recovery316366
-Node: Devices and host permissions323052
-Node: Resource reports325409
-Node: Configuration and environment327749
-Node: Files339130
-Node: Exit status350040
-Node: Examples351448
-Node: Troubleshooting353616
-Node: Installation and manuals366283
-Node: Authors and license376867
-Node: See also377474
+Node: Description6882
+Node: Commands12862
+Node: Options210243
+Node: Lifecycle and persistence308799
+Node: Distribution images311218
+Node: Sessions and recovery316874
+Node: Devices and host permissions323560
+Node: Resource reports325917
+Node: Configuration and environment328257
+Node: Files339638
+Node: Exit status350548
+Node: Examples351956
+Node: Troubleshooting354124
+Node: Installation and manuals366791
+Node: Authors and license377375
+Node: See also377982
 
 End Tag Table
 

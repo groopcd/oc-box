@@ -310,6 +310,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   rechecks the target before displaying the bounded assistant text. A failed
   read does not change run state and neither the registry nor status caches findings.
   Browsing or an idle Factory coordinator does not hold a native workspace lease.
+- **Factory terminal menu:** An explicit owning V2 launch can start a
+  coordinator scoped to that owner. The native palette and slash action send
+  only an advisory session ID through the terminal relay. The host revalidates
+  the private owner and ordinary session, captures a fresh host confirmation
+  for the exact commits and models, then submits one generation-bound request.
+  Guest output and host confirmation input are separated during the prompt.
+  Stop only a coordinator started by this launch before native teardown.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,

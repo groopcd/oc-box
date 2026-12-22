@@ -8,7 +8,7 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 
 ```text
 oc-box create [--project PATH] [--standalone] [--opencode-version VERSION] [--verify-runtime] [--seed-config] [--no-start] [CREATE-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
-oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [--factory] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box sync --repair-interrupted [--project PATH | --workspace ID]
@@ -2032,7 +2032,14 @@ modify the working tree, push, or run tests.
 oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 ```
 
-For an ordinary OpenCode terminal session, authorize a temporary Client MCP
+For the owning OpenCode V2 terminal, use `oc-box start --factory` on the host.
+In an ordinary workspace conversation, use `/factory` or **Open Factory** in the
+command palette. The host menu lists runs, shows progress and findings, and can
+start a review after you confirm the exact commits and model pair. The owning
+launch starts Factory if necessary and closes the coordinator it starts before
+workspace teardown. This option is scoped to the current launch.
+
+For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
 commit IDs approves at most one start of the selected review, using the model
 choices captured when the bridge opened. Git must resolve both inputs to the
