@@ -197,6 +197,94 @@ class JournalOracleTests(LocalCase):
         self.assertGreater(records, 1)
         self.assertEqual(runner.validate_journal(directory), records)
 
+    def preparation(self, name):
+        directory = self.journal(name)
+        for event, fields in (
+            ("preparation.started", {}),
+            ("preparation.finished", {"outcome": "success", "exit_code": 0}),
+        ):
+            self.assertTrue(
+                activity_log.record_event(
+                    event,
+                    command="start",
+                    workspace="a" * 32,
+                    stage="container-image",
+                    level="debug",
+                    root=directory.parent,
+                    **fields,
+                )
+            )
+        return directory
+
+    def test_real_writer_preparation_ring_is_accepted(self):
+        directory = self.preparation("preparation")
+        self.assertEqual(
+            {path.name for path in (directory / "preparation").iterdir()},
+            {"activity.jsonl", "activity.lock"},
+        )
+        self.assertEqual(runner.validate_journal(directory), 3)
+
+    def test_preparation_ring_stays_strict_and_separate(self):
+        def rewrite(path, **changes):
+            record = json.loads(path.read_text().splitlines()[0])
+            record.update(changes)
+            with path.open("a") as stream:
+                stream.write(json.dumps(record) + "\n")
+
+        def linked(directory):
+            ring = directory / "preparation"
+            target = self.parent / "preparation-target"
+            ring.rename(target)
+            ring.symlink_to(target, target_is_directory=True)
+
+        cases = {
+            "foreign": lambda d: (d / "preparation/foreign").write_text(PRIVATE),
+            "details": lambda d: (d / "preparation-details").mkdir(mode=0o700),
+            "mode": lambda d: (d / "preparation").chmod(0o755),
+            "symlink": linked,
+            "file-mode": lambda d: (d / "preparation/activity.jsonl").chmod(0o640),
+            "empty": lambda d: (d / "preparation/activity.jsonl").write_bytes(b""),
+            "content": lambda d: (d / "preparation/activity.jsonl").write_bytes(
+                b"synthetic-live\n"
+            ),
+            "private-field": lambda d: rewrite(
+                d / "preparation/activity.jsonl", stderr=PRIVATE
+            ),
+            "system-event": lambda d: rewrite(
+                d / "preparation/activity.jsonl", event="command.started"
+            ),
+            "system-stage": lambda d: rewrite(
+                d / "preparation/activity.jsonl", stage="backend"
+            ),
+            "system-command": lambda d: rewrite(
+                d / "preparation/activity.jsonl", command="stop"
+            ),
+            "mixed": lambda d: rewrite(
+                d / "activity.jsonl", event="preparation.started"
+            ),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                directory = self.preparation("preparation-" + name)
+                mutate(directory)
+                self.reject(directory)
+
+    def test_oracle_allowlists_track_the_production_journal_contract(self):
+        self.assertEqual(
+            runner.JOURNAL_EVENTS,
+            activity_log.EVENTS - activity_log.PREPARATION_EVENTS,
+        )
+        for oracle, production in (
+            (runner.JOURNAL_PREPARATION_EVENTS, activity_log.PREPARATION_EVENTS),
+            (runner.JOURNAL_PREPARATION_STAGES, activity_log.PREPARATION_TASKS),
+            (runner.JOURNAL_PREPARATION_COMMANDS, activity_log.PREPARATION_COMMANDS),
+            (runner.JOURNAL_COMMANDS, activity_log.COMMANDS),
+            (runner.JOURNAL_STAGES, activity_log.STAGES),
+            (runner.JOURNAL_REASONS, activity_log.REASONS),
+            (runner.JOURNAL_METRICS, activity_log.METRICS),
+        ):
+            self.assertEqual(oracle, set(production))
+
     def test_empty_directory_and_empty_journals_are_not_evidence(self):
         empty = self.parent / "empty"
         empty.mkdir(mode=0o700)
