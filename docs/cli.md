@@ -1933,7 +1933,10 @@ Run the workspace normally, then start `oc-box factory serve` in another host
 terminal. Open a third terminal to configure and queue work, or use the Factory
 tab in the workspace interfaces. The tab remains visible when Factory is
 offline; it clears run information and disables actions. Inspection never
-starts Factory, starts a workspace, or unlocks the vault.
+starts Factory, starts a workspace, or unlocks the vault. Studio and Textual do
+not start the coordinator. The Studio tab appears only in full local Studio with
+a session open, not with `--read-only`, `--send-only`, `--workspace-only`, or
+`--ssh-host`.
 
 ```sh
 oc-box factory serve --workspace WORKSPACE_ID
@@ -2054,12 +2057,45 @@ an independent attestation of arbitrary project code. Use `inspect-edit` and
 `approve-edit` on the host. A review result is available through `findings` with
 `--role reviewer` or `--role independent_reviewer`.
 
+Approval does not apply the patch. The patch is held only in coordinator memory,
+so save it before the coordinator stops, then apply it yourself:
+
+```sh
+oc-box factory inspect-edit RUN_ID > factory.patch
+oc-box factory approve-edit RUN_ID --digest SHA256
+git apply factory.patch
+```
+
+The implementation workflow is deliberately small. It changes one existing
+committed Python file of at most 12,288 bytes, with a patch of at most 16 KiB,
+and cannot add files or tests. The tested snapshot holds at most 1,024 committed
+files and 8 MiB, so larger repositories are refused, as are symlinks,
+submodules, and file names containing non-ASCII characters or spaces. Tests run
+with `unittest` discovery under `tests/`, on one CPU with 256 MiB of memory and a
+60-second limit. Each model must reply with the requested JSON object and nothing
+else; a reply wrapped in a Markdown code fence is refused. Diff reviews are
+limited to a 128 KiB diff.
+
+A test image needs `/usr/bin/python3`, so images that install Python only under
+`/usr/local` do not work. One way to build a suitable image:
+
+```sh
+mkdir factory-image
+printf '%s\n' 'FROM docker.io/library/debian:stable-slim' \
+  'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
+  > factory-image/Containerfile
+podman build -t localhost/factory-python-tests:local factory-image
+```
+
 For the owning OpenCode V2 terminal, use `oc-box start --factory` on the host.
 In an ordinary workspace conversation, use `/factory` or **Open Factory** in the
-command palette. The host menu lists runs, shows progress and findings, and can
-start a review or a Python implementation after you confirm its inputs. The owning
-launch starts Factory if necessary and closes the coordinator it starts before
-workspace teardown. This option is scoped to the current launch.
+command palette. The host menu lists runs, shows progress and findings, cancels a
+run, pauses or resumes the queue, and can start a review or a Python
+implementation after you confirm its inputs. Choose a run by its list number or
+ID. The menu closes after ten minutes. The owning launch starts Factory if
+necessary and closes the coordinator it starts when OpenCode exits: unfinished
+runs are then interrupted and unapproved patches are discarded. This option is
+scoped to the current launch.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
@@ -4792,8 +4828,9 @@ oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
 Enable the Factory menu for an owning, foreground `oc-box start` launch with
 stock OpenCode V2. Use `/factory` or **Open Factory** in the terminal command
-palette. A running owner is required, and starting a review requires a host
-confirmation of the exact inputs. The option applies to this launch only.
+palette. It works only on the launch that starts the workspace; stop a running
+workspace first. Starting a run requires a host confirmation of the exact inputs.
+The option applies to this launch only.
 The menu uses the native TUI command capability. If the installed native client
 does not provide it, use the Factory tab or the host `oc-box factory` commands.
 

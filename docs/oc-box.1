@@ -633,7 +633,7 @@ The Logs tab defaults to \fBlog/\:activity.jsonl\fR under the configured state r
 .PP
 Factory is an opt\-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read\-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
 .PP
-Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault.
+Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault. Studio and Textual do not start the coordinator. The Studio tab appears only in full local Studio with a session open, not with \fB\-\-read\-only\fR, \fB\-\-send\-only\fR, \fB\-\-workspace\-only\fR, or \fB\-\-ssh\-host\fR\&.
 .PP
 .nf
 .fam C
@@ -696,7 +696,31 @@ oc\-box factory implement \-\-base BASE_COMMIT \-\-path src/example.py \-\-image
 .PP
 Factory plans and proposes a replacement in separate tool\-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Optionally select different models with \fB\-\-implementer\fR, \fB\-\-reviewer\fR, or \fB\-\-independent\-reviewer\fR\&. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use \fBinspect\-edit\fR and \fBapprove\-edit\fR on the host. A review result is available through \fBfindings\fR with \fB\-\-role reviewer\fR or \fB\-\-role independent_reviewer\fR\&.
 .PP
-For the owning OpenCode V2 terminal, use \fBoc\-box start \-\-factory\fR on the host. In an ordinary workspace conversation, use \fB/\:factory\fR or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, and can start a review or a Python implementation after you confirm its inputs. The owning launch starts Factory if necessary and closes the coordinator it starts before workspace teardown. This option is scoped to the current launch.
+Approval does not apply the patch. The patch is held only in coordinator memory, so save it before the coordinator stops, then apply it yourself:
+.PP
+.nf
+.fam C
+oc\-box factory inspect\-edit RUN_ID > factory.patch
+oc\-box factory approve\-edit RUN_ID \-\-digest SHA256
+git apply factory.patch
+.fam T
+.fi
+.PP
+The implementation workflow is deliberately small. It changes one existing committed Python file of at most 12,288 bytes, with a patch of at most 16 KiB, and cannot add files or tests. The tested snapshot holds at most 1,024 committed files and 8 MiB, so larger repositories are refused, as are symlinks, submodules, and file names containing non\-ASCII characters or spaces. Tests run with \fBunittest\fR discovery under \fBtests/\:\fR, on one CPU with 256 MiB of memory and a 60\-second limit. Each model must reply with the requested JSON object and nothing else; a reply wrapped in a Markdown code fence is refused. Diff reviews are limited to a 128 KiB diff.
+.PP
+A test image needs \fB/\:usr/\:bin/\:python3\fR, so images that install Python only under \fB/\:usr/\:local\fR do not work. One way to build a suitable image:
+.PP
+.nf
+.fam C
+mkdir factory\-image
+printf '%s\en' 'FROM docker.io/library/debian:stable\-slim' \e
+  'RUN apt\-get update && apt\-get install \-y \-\-no\-install\-recommends python3' \e
+  > factory\-image/Containerfile
+podman build \-t localhost/factory\-python\-tests:local factory\-image
+.fam T
+.fi
+.PP
+For the owning OpenCode V2 terminal, use \fBoc\-box start \-\-factory\fR on the host. In an ordinary workspace conversation, use \fB/\:factory\fR or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, cancels a run, pauses or resumes the queue, and can start a review or a Python implementation after you confirm its inputs. Choose a run by its list number or ID. The menu closes after ten minutes. The owning launch starts Factory if necessary and closes the coordinator it starts when OpenCode exits: unfinished runs are then interrupted and unapproved patches are discarded. This option is scoped to the current launch.
 .PP
 For model\-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP bridge from the host. A bridge without commits is read\-only. Passing both full commit IDs approves at most one start of the selected review, using the model choices captured when the bridge opened. Git must resolve both inputs to the exact approved commit IDs:
 .PP
@@ -1774,7 +1798,7 @@ oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
 .fi
 .SS \-\-factory
 .PP
-Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. A running owner is required, and starting a review requires a host confirmation of the exact inputs. The option applies to this launch only. The menu uses the native TUI command capability. If the installed native client does not provide it, use the Factory tab or the host \fBoc\-box factory\fR commands.
+Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. It works only on the launch that starts the workspace; stop a running workspace first. Starting a run requires a host confirmation of the exact inputs. The option applies to this launch only. The menu uses the native TUI command capability. If the installed native client does not provide it, use the Factory tab or the host \fBoc\-box factory\fR commands.
 .SS \-\-features\-sidebar
 .PP
 V2\-only, for an **owning** \fBstart\fR (the default command) or \fBreset\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar \fBoc\-box\fR features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves \fBfeatures_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future native V2 TUI clients. Enabled **by default**.

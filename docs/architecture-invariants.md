@@ -318,7 +318,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   the private owner and ordinary session, captures a fresh host confirmation
   for the exact commits and models, then submits one generation-bound request.
   Guest output and host confirmation input are separated during the prompt.
-  Stop only a coordinator started by this launch before native teardown.
+  The relay tracks the input and display modes the guest enabled, turns input
+  reporting off for the host menu, restores the same modes, and forces a repaint.
+  Escape sequences in an answer still reject it; do not relax that to hide a
+  mode that was left on. Stop only a coordinator started by this launch, and do
+  so before waiting for workspace clients, since its workers hold owner leases.
+- **Factory state files:** Write `runs-v2.json`; only read the released
+  `runs.json`, so a rollback keeps a file the earlier release accepts. A new
+  incompatible record shape needs a new file name, not an edit in place.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,
