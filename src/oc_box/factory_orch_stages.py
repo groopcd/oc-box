@@ -368,9 +368,10 @@ def _read_review(reply, head):
 def run_recover(ctx):
     """Finish an unfinished apply in the checkout. Only on the user's request.
 
-    Needs no run data. ``ready``: the originals are back (or nothing was left to
-    do). ``applied``: the apply had completed. ``("ready", "checkout")``: not
-    finished; it can be asked for again.
+    The unfinished apply may be another run's; only ``ctx.head`` is compared.
+    ``applied``: this run's apply was found completed. ``ready``: nothing more to
+    do, and the run is not known to be applied. ``("ready", "checkout")``: not
+    finished; it can be asked again.
     """
     ctx.progress("apply", "Recovering the unfinished apply")
     try:
@@ -379,7 +380,10 @@ def run_recover(ctx):
         reply = {}
     state = reply.get("state")
     if state == "applied":
-        return Outcome("applied")
+        if ctx.head is not None and reply.get("head") == ctx.head:
+            return Outcome("applied")
+        ctx.progress("apply", "Tidied up after another run's completed apply")
+        return Outcome("ready")
     if state not in ("clean", "restored"):
         ctx.progress("apply", "Recovery did not finish; it can be tried again")
         return Outcome("ready", "checkout")

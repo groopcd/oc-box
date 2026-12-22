@@ -107,7 +107,9 @@ class FlagTests(unittest.TestCase):
             ".devcontainer.json x.code-workspace .forgejo/workflows/ci.yml "
             ".travis.yml gradle/wrapper/gradle-wrapper.properties "
             "Directory.Build.targets pytest.ini .vimrc .nvim.lua "
-            ".helix/languages.toml turbo.json .OpenCode/plugins/x.js go.sum .env.local"
+            ".helix/languages.toml turbo.json .OpenCode/plugins/x.js go.sum .env.local "
+            "rust-toolchain.toml gulpfile.js Gruntfile.js SConstruct deno.json "
+            "Package.swift mix.exs build.sbt tasks.py .yarn/releases/y.cjs"
         ).split()
         for path in paths:
             with self.subTest(path=path):

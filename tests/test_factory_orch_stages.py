@@ -617,6 +617,57 @@ class VerifyTests(SeamFixture):
         for path in hidden:
             self.assertNotIn(path, listed)
 
+    def test_new_files_hidden_by_uncommitted_rules_are_flagged(self):
+        # What `python -m venv` and uv write, a local edit, and a linked folder.
+        (self.project / ".venv/lib").mkdir(parents=True)
+        (self.project / ".venv/.gitignore").write_text("*\n")
+        (self.project / ".gitignore").write_text("*.cache\n")
+        os.symlink("elsewhere", self.project / "linked")
+
+        def work(clone):
+            return (
+                f"cd {clone} && mkdir -p .venv/lib/site linked && "
+                "echo x >.venv/lib/site/shim.py && echo x >new.cache && "
+                "echo x >linked/file && echo x >:shown && "
+                "git add -f -A && git commit -qm work"
+            )
+
+        ctx = self.context(work)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        flags = {(f["path"], f["category"]) for f in ctx.result["flags"]}
+        hidden = {".venv/lib/site/shim.py", "new.cache"}
+        self.assertLessEqual({(path, "tooling") for path in hidden}, flags)
+        self.assertNotIn((":shown", "tooling"), flags)
+        # Unreadable through a link: flagged rather than assumed visible.
+        self.assertIn(("linked/file", "tooling"), flags)
+        self.assertEqual(ctx.diff.count("git status will not show"), 3)
+
+    def test_plugins_and_hooks_are_never_crowded_out_of_the_flags(self):
+        for padding in (".agents/{}.md", ".agents/{}/SKILL.md"):
+            with self.subTest(padding=padding):
+                self.setUp()
+                files = {padding.format(f"{n:03}"): "#\n" for n in range(110)}
+                files[".opencode/plugins/x.js"] = "run\n"
+                files[".husky/pre-commit"] = "run\n"
+                ctx = self.context(files)
+                self.assertEqual(self.run_stages(ctx).state, "ready")
+                flags = ctx.result["flags"]
+                self.assertEqual(
+                    [f["path"] for f in flags[:2]],
+                    [".opencode/plugins/x.js", ".husky/pre-commit"],
+                )
+                self.assertLessEqual(len(flags), 100)
+        # One bulk folder is summed up instead of being cut.
+        self.setUp()
+        files = {f".agents/{n:03}.md": "#\n" for n in range(110)}
+        ctx = self.context(files)
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        self.assertEqual(
+            ctx.result["flags"],
+            [{"path": ".agents/ (110 files)", "category": "opencode"}],
+        )
+        self.assertEqual(ctx.result["flags_total"], 110)
+
     def test_a_hidden_repository_layout_fails_the_run(self):
         ctx = self.context(
             {
@@ -758,6 +809,7 @@ class ApplyOutcomeTests(SeamFixture):
             json.dumps(
                 {
                     "state": "applying",
+                    "head": None,
                     "filemode": True,
                     "ops": [],
                     "make": [],
@@ -773,7 +825,9 @@ class ApplyOutcomeTests(SeamFixture):
 
     def test_recovery_outcomes(self):
         for reply, expected in (
-            ({"state": "applied"}, ("applied", None, None)),
+            ({"state": "applied", "head": self.ctx.head}, ("applied", None, None)),
+            ({"state": "applied", "head": "0" * 40}, ("ready", None, None)),
+            ({"state": "applied", "head": None}, ("ready", None, None)),
             ({"state": "restored", "kept": ["a"]}, ("ready", None, None)),
             ({"state": "incomplete"}, ("ready", "checkout", None)),
             ({"error": "engine"}, ("ready", "checkout", None)),
@@ -781,6 +835,26 @@ class ApplyOutcomeTests(SeamFixture):
             with self.subTest(reply=reply):
                 self.ctx.engine = lambda op, args, timeout, reply=reply: reply
                 self.assertEqual(stages.run_recover(self.ctx), expected)
+
+    def test_another_runs_finished_apply_does_not_mark_this_one(self):
+        stage = self.project / ".git/oc-box-apply"
+        for head, expected in (("0" * 40, "ready"), (self.ctx.head, "applied")):
+            with self.subTest(expected=expected):
+                stage.mkdir()
+                (stage / "journal").write_text(
+                    json.dumps(
+                        {
+                            "state": "committed",
+                            "head": head,
+                            "filemode": True,
+                            "ops": [],
+                            "make": [],
+                            "remove": [],
+                        }
+                    )
+                )
+                self.assertEqual(stages.run_recover(self.ctx).state, expected)
+                self.assert_checkout_untouched()
 
     def test_only_what_was_shown_is_written(self):
         path = Path(self.box.run_dir, "combined.json")
