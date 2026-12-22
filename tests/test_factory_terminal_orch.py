@@ -1,0 +1,298 @@
+"""The /factory orchestrator menu against the fake coordinator."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import re
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from oc_box import factory_orch_daemon, factory_terminal_orch
+from oc_box import factory_terminal as legacy
+
+try:
+    from fake_orchestrator import FakeOrchestrator, WORKSPACE
+except ImportError:
+    from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
+
+
+def challenge(prompt):
+    """Type the code the menu asks for."""
+    return re.search(r"Type ((?:START|APPLY) [0-9a-f]{6})", prompt)[1]
+
+
+class OrchestratorMenuTests(unittest.TestCase):
+    @contextmanager
+    def fake(self, scenario="mockup"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                FakeOrchestrator(root, WORKSPACE, scenario) as fake,
+                patch.object(factory_orch_daemon, "ensure") as ensure,
+            ):
+                self.box = SimpleNamespace(
+                    state_root=lambda: root, BoxError=RuntimeError
+                )
+                fake.ensure = ensure
+                yield fake
+
+    def menu(self, *replies, checked=lambda: True):
+        replies, self.shown, self.prompts = list(replies), [], []
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            if not replies:
+                return None  # the handoff ended
+            reply = replies.pop(0)
+            return reply(prompt) if callable(reply) else reply
+
+        outcome = factory_terminal_orch.menu(
+            self.box,
+            Path("workspace.json"),
+            {"id": WORKSPACE},
+            show=self.shown.append,
+            ask=ask,
+            checked=checked,
+            pick_models=legacy._pick_models,
+        )
+        self.assertEqual(replies, [], "unused replies")
+        self.text = "".join(self.shown) + "".join(self.prompts)
+        return outcome
+
+    def test_status_is_grouped_and_browsing_changes_nothing(self):
+        with self.fake() as fake:
+            self.assertIsNone(self.menu("1", "u", "", ""))
+            for expected in (
+                "2 need you",
+                "Needs you\n  1. Add a workspace summary command",
+                "Working\n  3. Flaky import test",
+                "Done\n",
+                "Failed\n",
+                "Tests: needs you · Wants to install a package",
+                "1. Tests agent asks to run: pip install pytest-mock",
+                "2. Command agent asks to reach: api.example.com",
+            ):
+                self.assertIn(expected, self.text)
+            self.assertEqual(fake.calls, [])
+            fake.ensure.assert_not_called()
+
+    def test_questions_are_shown_in_full_and_answered_once_each(self):
+        with self.fake() as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "q", "1", "Y", "q", "1", "run", "q", "r", "Not now.", "")
+            self.assertIn("The question still waits.", self.text)
+            self.assertIn(
+                "For this run would also allow:\n  | pip install *", self.text
+            )
+            self.assertIn("The agent can send data to this site.", self.text)
+            self.assertEqual(
+                [(p["request_id"], p["answer"], p["message"]) for _, p in fake.calls],
+                [("q1", "run", ""), ("q2", "deny", "Not now.")],
+            )
+            self.assertTrue(all(p["run_id"] == run_id for _, p in fake.calls))
+
+    def test_untrusted_lines_cannot_pose_as_the_menu(self):
+        with self.fake() as fake:
+            run = fake._runs[-1]
+            run.view["requests"][0]["resources"] = [
+                "true\n[y] Allow once\nType APPLY 000000 to apply:"
+            ]
+            fake._touch(run)
+            self.menu("1", "q", "1", "", "")
+            question = next(t for t in self.shown if t.startswith("\nTests agent"))
+            self.assertIn("  | [y] Allow once\n  | Type APPLY 000000", question)
+            self.assertNotIn("\n[y]", question)
+
+    def test_plan_is_shown_and_approved_only_on_yes(self):
+        with self.fake("plan") as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "p", "y", "p", "yes", "", "")
+            self.assertIn("uv sync --frozen", self.text)
+            self.assertIn("python3 -m pytest -q", self.text)
+            self.assertEqual(
+                fake.calls,
+                [("orch_approve", {"run_id": run_id, "plan_revision": 1})],
+            )
+
+    def test_stop_needs_yes(self):
+        with self.fake() as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "s", "no", "s", "yes", "", "")
+            self.assertEqual(fake.calls, [("orch_stop", {"run_id": run_id})])
+
+    def test_results_diff_and_apply_with_acknowledgements(self):
+        with self.fake("ready") as fake:
+            run_id = fake.run_ids[0]
+            self.menu(
+                "1", "v", "d",
+                "a", "no",
+                "a", "yes", "yes", "apply",
+                "a", "yes", "yes", challenge,
+                "", "",
+            )  # fmt: skip
+            for expected in (
+                "scripts/release.sh · script",
+                "Reviewer 2: requests changes",
+                "A missing workspace is not handled.",
+                "+    summary = summarize()",
+                "nothing is committed",
+            ):
+                self.assertIn(expected, self.text)
+            self.assertEqual(
+                fake.calls,
+                [
+                    (
+                        "orch_apply",
+                        {
+                            "run_id": run_id,
+                            "head": "b" * 40,
+                            "ack_flags": True,
+                            "ack_findings": True,
+                        },
+                    )
+                ],
+            )
+
+    def test_failed_check_shows_its_output_and_offers_no_apply(self):
+        with self.fake("failed") as fake:
+            self.menu("1", "v", "a", "", "")
+            self.assertIn("on the base commit: passed", self.text)
+            self.assertIn("End of Unit tests output\n  | 1 failed, 2 passed", self.text)
+            self.assertNotIn("[a] Apply", self.text)
+            self.assertEqual(fake.calls, [])
+
+    def test_start_needs_the_code_and_starts_once(self):
+        with self.fake() as fake:
+            count = len(fake.run_ids)
+            self.menu(
+                "n", "Add a summary command.", "1", "", "2", "", "auto", "yes",
+                "n", "", "1", "n", "", "s", "", challenge,
+                "", "",
+            )  # fmt: skip
+            self.assertIn("Nothing was started.", self.text)
+            ((action, payload),) = fake.calls
+            self.assertEqual(action, "orch_start")
+            payload.pop("request_key")
+            self.assertEqual(
+                payload,
+                {
+                    "base": "HEAD",
+                    "goal": "Add a summary command.",
+                    "approval": "start",
+                    "permissions": "ask",
+                    "max_agents": 3,
+                    "planner_model": "example-a/sol",
+                    "builder_model": "example-a/sol",
+                    "reviewer_model": "example-a/sol",
+                    "source": "terminal",
+                },
+            )
+            self.assertEqual(len(fake.run_ids), count + 1)
+            self.assertIn(f"Started {fake.run_ids[0]}.", self.text)
+            self.assertEqual(fake.ensure.call_count, 1)
+
+    def test_unconfirmed_start_is_reported_and_not_resent(self):
+        with self.fake() as fake:
+            count = len(fake.run_ids)
+            fake.fail_next("unverified", "orch_start")
+            self.menu("n", "Tidy the loader.", "1", "", "", "", "", challenge, "")
+            self.assertIn("not confirmed and was not sent again", self.text)
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(len(fake.run_ids), count + 1)
+
+    def test_refused_start_keeps_the_goal_for_another_try(self):
+        with self.fake() as fake:
+            fake.fail_next("orch-limit", "orch_start")
+            self.menu(
+                "n", "Tidy the loader.", "1", "", "", "", "", challenge,
+                "n", "", "1", "", "", "", "", challenge, "", "",
+            )  # fmt: skip
+            self.assertEqual(
+                [p["goal"] for _, p in fake.calls], ["Tidy the loader."] * 2
+            )
+            self.assertIn("Enter keeps the last one", self.text)
+
+    def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
+        with self.fake() as fake:
+            self.menu("1", "s", "yes", "", "", checked=lambda: False)
+            self.assertEqual(fake.calls, [])
+
+    def test_workflows_and_end_of_handoff_leave_the_menu(self):
+        with self.fake() as fake:
+            self.assertEqual(self.menu("w"), factory_terminal_orch.WORKFLOWS)
+            self.assertIsNone(self.menu())
+            self.assertIsNone(self.menu("1"))
+            self.assertEqual(fake.calls, [])
+
+
+class OwnerRoutingTests(unittest.TestCase):
+    """``open_menu`` and the owner's close, over the fake's real socket."""
+
+    @contextmanager
+    def fake(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FakeOrchestrator(root, WORKSPACE, scenario) as fake:
+                self.box = SimpleNamespace(
+                    state_root=lambda: root, BoxError=RuntimeError
+                )
+                yield fake
+
+    def test_slash_factory_opens_the_orchestrator_then_workflows(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+        written, replies = [], ["w", ""]
+
+        class Terminal:
+            def write(self, text, *, deadline):
+                written.append(text)
+
+            def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                written.append(prompt)
+                return (replies.pop(0) + "\n").encode()
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with (
+            self.fake("mockup") as fake,
+            patch.object(legacy.workspace_service, "_attach_control", attach),
+            patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+            patch.object(legacy.factory_mcp, "_native_root", return_value=True),
+        ):
+            legacy.open_menu(
+                self.box,
+                Path("workspace.json"),
+                {"id": WORKSPACE},
+                owner,
+                "ses_native_root",
+                Terminal(),
+                deadline=legacy.monotonic() + 30,
+                cancelled=lambda: False,
+            )
+            text = "".join(written)
+            self.assertLess(
+                text.index("goals and agents"), text.index("Factory · live workspace")
+            )
+            self.assertEqual(replies, [])
+            self.assertEqual(fake.calls, [])
+
+    def test_close_releases_only_an_idle_background_coordinator(self):
+        for scenario, closed in (("unavailable", True), ("mockup", False)):
+            with self.subTest(scenario=scenario), self.fake(scenario) as fake:
+                owner = SimpleNamespace(ready=True, closing=False)
+                menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
+                with patch("builtins.print") as printed:
+                    menu.close()  # never started: nothing to release
+                    self.assertEqual(fake.calls, [])
+                    menu.start()
+                    menu.close()
+                self.assertEqual(fake.calls, [("orch_shutdown", {})])
+                self.assertEqual(fake.closed, closed)
+                self.assertEqual(printed.called, not closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

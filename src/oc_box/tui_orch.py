@@ -1,1 +1,2589 @@
-"""Textual Factory orchestrator view. Not built yet: it shows nothing."""
+"""Textual view of the Factory orchestrator: goals, agents, questions and results.
+
+Every string from the coordinator is untrusted model, agent or project text. It is
+shown only through ``Content``, ``Text`` or ``markup=False`` widgets, and typed
+input is kept in this process's memory, never in files or logs.
+"""
+
+from __future__ import annotations
+
+import shlex
+import time
+
+from rich.cells import set_cell_size
+from rich.text import Text
+from textual import constants, work
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DataTable,
+    Input,
+    Label,
+    OptionList,
+    Select,
+    Static,
+    TabbedContent,
+    TextArea,
+)
+from textual.widgets.option_list import Option
+
+if __package__:
+    from . import factory_orch_protocol as protocol
+    from .tui_factory import _WrapRow
+else:
+    import factory_orch_protocol as protocol
+    from tui_factory import _WrapRow
+
+
+def _client():
+    if __package__:
+        from . import factory_client
+    else:
+        import factory_client
+    return factory_client
+
+
+def _daemon():
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
+    return factory_orch_daemon
+
+
+def _error_text(code):
+    errors = _client().ERRORS
+    return errors.get(code, errors["unverified"])
+
+
+def _sandbox_text(code):
+    if __package__:
+        from .factory_sandbox import REASONS
+    else:
+        from factory_sandbox import REASONS
+    return REASONS.get(code, REASONS["setup"])
+
+
+_ARM_SECONDS = 0.8  # before a question that changed by itself can be allowed
+_GROUPS = (
+    ("needs_you", "NEEDS YOU", "$warning"),
+    ("working", "WORKING", "$primary"),
+    ("done", "DONE", "$success"),
+    ("failed", "FAILED", "$error"),
+)
+_COLOURS = {group: colour for group, _, colour in _GROUPS}
+_STAGE_NAMES = {
+    "plan": ("Plan", "Plan"),
+    "build": ("Build in parallel", "Build"),
+    "combine": ("Combine", "Combine"),
+    "verify": ("Verify", "Verify"),
+    "apply": ("Apply", "Apply"),
+}
+_STAGE_MARKS = {
+    "done": (" ✓", "$success"),
+    "active": (" ●", "$primary"),
+    "failed": (" ✗", "$error"),
+    "waiting": ("", "$text-muted"),
+}
+_AGENT_WORDS = {
+    "queued": "Queued",
+    "preparing": "Preparing",
+    "working": "Working",
+    "asking": "Needs you",
+    "finishing": "Finishing",
+    "done": "Done",
+    "failed": "Failed",
+    "stopped": "Stopped",
+}
+_PERMISSION_WORDS = {"ask": "ask each time", "auto": "auto"}
+_DECISIONS = {
+    "pending": ("Pending", "$text-muted"),
+    "approve": ("Approves", "$success"),
+    "changes-requested": ("Requests changes", "$warning"),
+    "invalid": ("Unreadable review", "$error"),
+}
+# Known categories get plainer words; any other category is shown as it is.
+_FLAG_WORDS = {
+    "symlink": "symbolic link",
+    "submodule": "submodule",
+    "opencode": "OpenCode setting",
+    "git-hook": "Git hook",
+    "ci": "CI workflow",
+    "tooling": "developer tooling",
+    "build": "build file",
+    "script": "script",
+    "executable": "executable",
+}
+_NOTE_COLOURS = {
+    "interface": "$warning",
+    "blocker": "$error",
+    "question": "$warning",
+    "message": "$primary",
+    "finding": "$text-muted",
+}
+_KIND_WORDS = {
+    "prompt": "Prompt",
+    "reply": "Agent",
+    "tool": "Tool",
+    "note": "Note",
+    "status": "Status",
+}
+_ANSWERED = {"once": "Allowed once.", "run": "Allowed for this run.", "deny": "Denied."}
+_UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
+_STATUS_LOST = (
+    "Factory status is unavailable. Your input is kept; this action is disabled "
+    "until status returns."
+)
+_WORKSPACE_CHANGED = "Factory window closed because the workspace changed."
+_COORDINATOR_CHANGED = "Factory window closed because the coordinator changed."
+_LOGGING = (
+    "Factory text input is unavailable while Textual developer logging is enabled."
+)
+
+
+def _line(value):
+    return "".join(char if char.isprintable() else " " for char in str(value))
+
+
+def _block(value, prefix="  "):
+    """Indented lines, so untrusted text cannot pose as this screen's own rows."""
+    return "\n".join(prefix + _line(part) for part in str(value).split("\n"))
+
+
+def _count(number, word):
+    return f"{number} {word}{'s' * (number != 1)}"
+
+
+def _finished(agent):
+    return agent["state"] in protocol.FINISHED_AGENT_STATES
+
+
+def _active(run):
+    """Stop and pause apply to runs that are neither finished nor ready."""
+    return run["state"] not in (*protocol.FINISHED_STATES, "ready")
+
+
+def default_run(runs):
+    for group, _, _ in _GROUPS:
+        for row in runs:
+            if row["group"] == group:
+                return row["id"]
+    return None
+
+
+def stage_line(stages, width):
+    """The longest form of the five stages that fits ``width`` cells."""
+    for short, joiner in ((False, " ── "), (False, " · "), (True, " ")):
+        parts = []
+        for stage in stages:
+            mark, colour = _STAGE_MARKS[stage["state"]]
+            if parts:
+                parts.append((joiner, "$text-muted"))
+            parts.append((_STAGE_NAMES[stage["id"]][short] + mark, colour))
+        line = Content.assemble(*parts)
+        if line.cell_length <= width:
+            break
+    return line
+
+
+def status_line(run):
+    state = run["state"]
+    if state == "awaiting_plan":
+        text = "Read the plan, then approve it. Agents have not started."
+    elif state == "ready":
+        text = "Ready to review. Your checkout is unchanged until you apply."
+    elif state == "applied":
+        text = "Applied to your checkout as uncommitted changes."
+    elif state == "discarded":
+        text = "Discarded."
+    elif state in protocol.FINISHED_STATES:
+        text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
+    else:
+        text = "Your checkout is unchanged until you apply."
+    if run["paused"]:
+        text += " Paused: nothing new starts; running turns finish."
+    return text
+
+
+def _names(run):
+    names = {agent["id"]: _line(agent["name"]) for agent in run["agents"]}
+    names.update(you="You", coordinator="coordinator", all="all")
+    return names
+
+
+def request_parts(request, agent):
+    """Heading, wanted target and what an "allow for this run" would cover."""
+    name = _line(agent["name"]) if agent else request["agent_id"]
+    who = f"{name} agent" if agent is None or agent["role"] == "builder" else name
+    if request["kind"] == "network":
+        host = _line(request["host"])
+        grant = (
+            f"Once: {host} for this agent until it finishes. "
+            f"This run: {host} for every builder."
+        )
+        return f"{who} asks to reach:", host, grant
+    action = _line(request["action"])
+    verb = "run" if action in ("bash", "shell") else f"use {action or 'a tool'} on"
+    covered = request["patterns"] or request["resources"]
+    if len(covered) == 1 and "\n" not in covered[0] and len(covered[0]) <= 48:
+        grant = f"For this run: {_line(covered[0])}"
+    else:
+        grant = "For this run:\n" + "\n".join(_block(item) for item in covered)
+    return f"{who} asks to {verb}:", "\n".join(request["resources"]), grant
+
+
+def question_content(request, agent):
+    """Everything a yes or no would cover."""
+    heading, wanted, grant = request_parts(request, agent)
+    parts = [(heading, "bold $warning")]
+    if "\n" not in wanted and len(wanted) < 60:
+        parts.append(f" {_line(wanted)}\n")
+    else:
+        parts.append("\n" + _block(wanted, "  ") + "\n")
+    parts.extend(request_details(request))
+    parts.append((grant, "$text-muted"))
+    return Content.assemble(*parts)
+
+
+def request_details(request):
+    lines = []
+    if request["message"]:
+        lines.append((_block(request["message"], "") + "\n", "$text-muted"))
+    elif request["held"]:
+        lines.append(("The agent waits until you answer.\n", "$text-muted"))
+    if not request["held"]:
+        lines.append(
+            (
+                "No longer waiting: it was refused for now. Allowing lets it retry.\n",
+                "$text-muted",
+            )
+        )
+    if request["kind"] == "network":
+        lines.append((protocol.NETWORK_WARNING + "\n", "$warning"))
+    return lines
+
+
+def plan_content(run):
+    plan = run["plan"]
+    parts = [(f"Plan · revision {plan['revision']}\n", "bold")]
+    if plan["summary"]:
+        parts.append(_block(plan["summary"], "") + "\n")
+    for number, task in enumerate(plan["tasks"], 1):
+        parts.append((f"\n{number}. {_line(task['name'])}\n", "bold"))
+        parts.append(_block(task["goal"], "   ") + "\n")
+        if task["paths"]:
+            paths = ", ".join(map(_line, task["paths"]))
+            parts.append((f"   Paths: {paths}\n", "$text-muted"))
+    parts.append(("\nChecks, run offline on the combined changes\n", "bold"))
+    for check in plan["checks"]:
+        parts.append(f"  {_line(check['name'])}: {_line(shlex.join(check['argv']))}\n")
+    if not plan["checks"]:
+        parts.append(("  None: the result will not be tested.\n", "$warning"))
+    if plan["prepare"]:
+        parts.append(("\nPrepare, reaching package registries only\n", "bold"))
+        for argv in plan["prepare"]:
+            parts.append(f"  {_line(shlex.join(argv))}\n")
+    models = run["models"]
+    parts.append(
+        (
+            f"\nUp to {_count(run['max_agents'], 'agent')} · permissions: "
+            f"{_PERMISSION_WORDS[run['permissions']]}\n"
+            f"Planner {models['planner']} · builders {models['builder']} · "
+            f"reviewers {models['reviewer']}",
+            "$text-muted",
+        )
+    )
+    return Content.assemble(*parts)
+
+
+def _delta(record):
+    if record["added"] is None or record["removed"] is None:
+        return [("  binary", "$text-muted")]
+    return [
+        (f"  +{record['added']}", "$success"),
+        (f" −{record['removed']}", "$error"),
+    ]
+
+
+def result_content(run):
+    result = run["result"]
+    parts = []
+
+    def head(text):
+        parts.append((("\n" if parts else "") + text + "\n", "bold"))
+
+    def more(total, shown):
+        if total > shown:
+            parts.append((f"  … {total - shown} more not shown\n", "$text-muted"))
+
+    head(f"Changes · {_count(result['files_total'], 'file')}")
+    for item in result["files"]:
+        parts.append(f"  {item['status']} {_line(item['path'])}")
+        parts.extend(_delta(item))
+        parts.append("\n")
+    more(result["files_total"], len(result["files"]))
+    if result["flags"]:
+        head("Flagged files · read these before applying")
+        for flag in result["flags"]:
+            category = _line(flag["category"])
+            parts.append(
+                (
+                    f"  ! {_line(flag['path'])} · "
+                    f"{_FLAG_WORDS.get(category, category)}\n",
+                    "$warning",
+                )
+            )
+        more(result["flags_total"], len(result["flags"]))
+    if result["conflicts"]:
+        head("Conflicts")
+        for path in result["conflicts"]:
+            parts.append((f"  {_line(path)}\n", "$error"))
+    head("Checks")
+    if not result["checks"]:
+        parts.append(("  Not tested: there are no checks.\n", "$warning"))
+    for check in result["checks"]:
+        state = check["state"]
+        colour = {"passed": "$success", "failed": "$error", "timeout": "$error"}
+        text = f"  {_line(check['name'])}: {state}"
+        if check["exit"] not in (None, 0):
+            text += f" (exit {check['exit']})"
+        if check["baseline"] != "not-run":
+            text += f" · on the base commit: {check['baseline']}"
+        parts.append((text + "\n", colour.get(state, "$text-muted")))
+        if check["argv"]:
+            parts.append((f"    {_line(shlex.join(check['argv']))}\n", "$text-muted"))
+    head("Reviews")
+    for review in result["reviews"]:
+        word, colour = _DECISIONS[review["decision"]]
+        parts.append(f"  Reviewer {review['agent_id'][1:]}: ")
+        parts.append((word + "\n", colour))
+        if review["notes"]:
+            parts.append((_block(review["notes"], "    ") + "\n", "$text-muted"))
+        for finding in review["findings"]:
+            where = _line(finding["path"])
+            if finding["line"]:
+                where += f":{finding['line']}"
+            parts.append((f"    {where}\n", "$warning"))
+            parts.append(_block(finding["text"], "      ") + "\n")
+    apply = result["apply"]
+    if run["state"] == "ready":
+        head("Apply")
+        for blocker in apply["blockers"]:
+            parts.append((f"  Blocked: {protocol.BLOCKER_TEXT[blocker]}\n", "$error"))
+        for need in apply["needs"]:
+            parts.append((f"  {protocol.NEEDS_TEXT[need]}\n", "$warning"))
+        if not apply["blockers"]:
+            parts.append(
+                (
+                    "  Changes your working tree only; nothing is committed.\n",
+                    "$text-muted",
+                )
+            )
+    return Content.assemble(*parts)
+
+
+def notes_content(run, width):
+    if not run["notes"]:
+        return Content.styled("No notes yet.", "$text-muted")
+    names = _names(run)
+    parts = []
+    for note in run["notes"]:
+        stamp = time.strftime("%H:%M", time.localtime(min(note["time"], 2**32)))
+        route = (
+            f"{names.get(note['from'], note['from'])} → "
+            f"{names.get(note['to'], note['to'])}"
+        )
+        kind = note["kind"]
+        text = _line(note["text"])
+        if note["delivery"] not in ("delivered", "timeline"):
+            text += f" ({note['delivery']})"
+        if parts:
+            parts.append("\n")
+        parts.append((stamp + "  ", "$text-muted"))
+        if width >= 70:
+            parts.append(set_cell_size(route, 24))
+            parts.append((set_cell_size(kind, 11), _NOTE_COLOURS[kind]))
+        else:
+            parts.append(route + " · ")
+            parts.append((kind + "\n  ", _NOTE_COLOURS[kind]))
+        parts.append(text)
+    return Content.assemble(*parts)
+
+
+def _diff_content(text):
+    parts = []
+    for line in text.split("\n"):
+        style = ""
+        if line.startswith(("diff ", "--- ", "+++ ")):
+            style = "bold"
+        elif line.startswith("@@"):
+            style = "$primary"
+        elif line.startswith("+"):
+            style = "$success"
+        elif line.startswith("-"):
+            style = "$error"
+        parts.append((_line(line) + "\n", style))
+    return Content.assemble(*parts)
+
+
+def _key_label(key, label):
+    return Content.assemble((key, "bold $primary"), " ", label)
+
+
+class _Action(Button):
+    """A visible key hint. It acts on the target shown when it was pressed."""
+
+    def __init__(self, action, key, label, **kwargs):
+        super().__init__(_key_label(key, label), compact=True, **kwargs)
+        self.orch_action = action
+        self.target = None
+        # Keys reach every action; Tab moves between the lists and the text.
+        self.can_focus = False
+
+    def post_message(self, message):
+        if isinstance(message, Button.Pressed):
+            message.orch_target = self.target
+        return super().post_message(message)
+
+
+class _OrchModal(ModalScreen):
+    """A window bound to one workspace, coordinator generation and run."""
+
+    DEFAULT_CSS = """
+    _OrchModal { align: center middle; }
+    _OrchModal > Vertical {
+        width: 100; max-width: 96%; height: 90%; max-height: 44;
+        padding: 0 1; border: round $primary; background: $surface;
+    }
+    _OrchModal .orch-modal-title { text-style: bold; height: auto; }
+    _OrchModal .orch-modal-body { height: 1fr; }
+    _OrchModal .orch-modal-status { height: auto; max-height: 3; color: $warning; }
+    _OrchModal .orch-modal-body Static { height: auto; }
+    _OrchModal .orch-modal-buttons { height: auto; }
+    _OrchModal .orch-modal-buttons Button { width: auto; margin-right: 1; }
+    """
+    BINDINGS = [("escape", "close", "Close")]
+    submit_id = None
+
+    def __init__(self, scope, generation, run_id=None):
+        super().__init__()
+        self.scope, self.generation, self.run_id = scope, generation, run_id
+        self.busy = False
+        self.closed = False
+        self.outcome = ""  # about the last write or read
+        self.problem = ""  # why submitting is disabled now
+
+    def status(self, text):
+        self.outcome = text
+        self._show_status()
+
+    def _show_status(self):
+        text = "\n".join(filter(None, (self.outcome, self.problem)))
+        for widget in self.query(".orch-modal-status"):
+            widget.update(Content(text))
+
+    def hold(self, problem):
+        """Disable submitting while ``problem`` holds; typed input stays."""
+        self.problem = problem
+        self._show_status()
+        self.refresh_submit()
+
+    def ready(self):
+        return True
+
+    def refresh_submit(self):
+        if self.submit_id is not None:
+            for button in self.query(f"#{self.submit_id}"):
+                button.disabled = bool(self.problem) or self.busy or not self.ready()
+
+    def sync(self, panel):
+        """Re-check this window against the newest state."""
+        self.hold("" if panel.writable(self.generation) else _STATUS_LOST)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.is_current:
+            self.dismiss()
+
+    def on_screen_resume(self):
+        if self.closed:
+            self.dismiss()
+
+    def action_close(self):
+        self.close()
+
+    def on_mount(self):
+        self.refresh_submit()
+
+    def on_resize(self):
+        # One-row controls where a short terminal has no room for borders.
+        self.set_class(self.app.size.height < 32, "-short")
+
+    def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == "orch-cancel":
+            self.action_close()
+        elif event.button.id == self.submit_id and not event.button.disabled:
+            self.submit()
+
+    def finished(self, code):
+        """The coordinator answered this window's write."""
+        self.busy = False
+        if code is None:
+            self.close()
+        else:
+            self.status(_UNCONFIRMED if code == "unverified" else _error_text(code))
+            self.refresh_submit()
+
+    def write(self, action, payload, success=""):
+        panel = self.panel
+        if panel.write(
+            action, payload, self.generation, done=self.finished, success=success
+        ):
+            self.busy = True
+            self.status("Sending…")
+            self.refresh_submit()
+
+
+class _Confirm(_OrchModal):
+    DEFAULT_CSS = """
+    _Confirm > Vertical { width: 70; height: auto; }
+    _Confirm .orch-modal-body { height: auto; max-height: 8; }
+    """
+    AUTO_FOCUS = "#orch-cancel"
+    submit_id = "orch-confirm"
+
+    def __init__(
+        self, scope, generation, run_id, *, title, text, label, action, payload, check
+    ):
+        super().__init__(scope, generation, run_id)
+        self.title_text, self.text, self.label = title, text, label
+        self.action_name, self.payload, self.check = action, payload, check
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(self.title_text), classes="orch-modal-title")
+            with VerticalScroll(classes="orch-modal-body"):
+                yield Static(Content(self.text), markup=False)
+            yield Static("", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                yield Button(self.label, id="orch-confirm", variant="error")
+                yield Button("Keep", id="orch-cancel")
+
+    def sync(self, panel):
+        problem = ""
+        if not panel.writable(self.generation):
+            problem = _STATUS_LOST
+        elif not self.check(panel.run_view(self.run_id)):
+            problem = "This is no longer possible. Close and look again."
+        self.hold(problem)
+
+    def submit(self):
+        self.write(self.action_name, self.payload, f"{self.label}: requested.")
+
+
+class _PlanReview(_OrchModal):
+    AUTO_FOCUS = "#orch-plan-scroll"
+    submit_id = "orch-approve"
+
+    def __init__(self, scope, generation, run):
+        super().__init__(scope, generation, run["id"])
+        self.run = run
+        self.revision = run["plan"]["revision"]
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(_line(self.run["title"])), classes="orch-modal-title")
+            with VerticalScroll(classes="orch-modal-body", id="orch-plan-scroll"):
+                yield Static(plan_content(self.run), markup=False)
+            yield Static("", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                if self.run["state"] == "awaiting_plan":
+                    yield Button(
+                        "Approve and start agents",
+                        id="orch-approve",
+                        variant="primary",
+                    )
+                yield Button("Close", id="orch-cancel")
+
+    def sync(self, panel):
+        if not self.query("#orch-approve"):
+            return
+        run = panel.run_view(self.run_id)
+        problem = ""
+        if not panel.writable(self.generation):
+            problem = _STATUS_LOST
+        elif (
+            run is None
+            or run["state"] != "awaiting_plan"
+            or run["plan"]["revision"] != self.revision
+        ):
+            problem = "The plan changed or no longer waits. Close and read it again."
+        self.hold(problem)
+
+    def submit(self):
+        self.write(
+            "orch_approve",
+            {"run_id": self.run_id, "plan_revision": self.revision},
+            "Plan approved.",
+        )
+
+
+class _ApplyReview(_OrchModal):
+    DEFAULT_CSS = "_ApplyReview Checkbox { height: auto; width: 1fr; }"
+    AUTO_FOCUS = "#orch-apply-scroll"
+    submit_id = "orch-apply-confirm"
+
+    def __init__(self, scope, generation, run):
+        super().__init__(scope, generation, run["id"])
+        self.run = run
+        self.head = run["result"]["head"]
+        self.needs = run["result"]["apply"]["needs"]
+
+    def compose(self):
+        with Vertical():
+            yield Static(
+                Content(f"Apply to your checkout · {_line(self.run['title'])}"),
+                classes="orch-modal-title",
+            )
+            # The confirmations follow the results, so the flagged files and
+            # objections are passed on the way to them.
+            with VerticalScroll(classes="orch-modal-body", id="orch-apply-scroll"):
+                yield Static(result_content(self.run), markup=False)
+                if "flags" in self.needs:
+                    yield Checkbox("I checked the flagged files", id="orch-ack-flags")
+                if "findings" in self.needs:
+                    yield Checkbox(
+                        "Apply despite the reviewers' objections",
+                        id="orch-ack-findings",
+                    )
+            yield Static("", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                yield Button(
+                    "Apply to my checkout", id="orch-apply-confirm", variant="primary"
+                )
+                yield Button("Close", id="orch-cancel")
+
+    def _ack(self, need):
+        boxes = self.query(f"#orch-ack-{need}")
+        return bool(boxes) and boxes.first().value
+
+    def ready(self):
+        return all(self._ack(need) for need in self.needs)
+
+    def on_checkbox_changed(self):
+        self.status("" if self.ready() else "To apply, scroll to the end and confirm.")
+        self.refresh_submit()
+
+    def sync(self, panel):
+        run = panel.run_view(self.run_id)
+        problem = ""
+        if not panel.writable(self.generation):
+            problem = _STATUS_LOST
+        elif (
+            run is None
+            or run["state"] != "ready"
+            or run["result"] is None
+            or run["result"]["head"] != self.head
+        ):
+            problem = "These results changed. Close and read them again."
+        elif not run["result"]["apply"]["allowed"]:
+            blockers = run["result"]["apply"]["blockers"]
+            problem = " ".join(protocol.BLOCKER_TEXT[item] for item in blockers)
+            problem = problem or _error_text("not-appliable")
+        self.hold(problem)
+        if not problem and not self.busy and not self.ready():
+            self.status("To apply, scroll to the end and confirm.")
+
+    def submit(self):
+        self.write(
+            "orch_apply",
+            {
+                "run_id": self.run_id,
+                "head": self.head,
+                "ack_flags": self._ack("flags"),
+                "ack_findings": self._ack("findings"),
+            },
+            "Apply requested.",
+        )
+
+
+class _AnswerReview(_OrchModal):
+    """The whole question, when it did not fit on screen."""
+
+    AUTO_FOCUS = "#orch-question-scroll"
+    BINDINGS = [
+        ("escape", "close", "Close"),
+        ("y", "answer('once')", "Allow once"),
+        ("Y", "answer('run')", "Allow for this run"),
+        ("d", "answer('deny')", "Deny"),
+    ]
+    ANSWERS = (
+        ("once", "Allow once"),
+        ("run", "Allow for this run"),
+        ("deny", "Deny"),
+    )
+
+    def __init__(self, scope, generation, run_id, request_id, content):
+        super().__init__(scope, generation, run_id)
+        self.request_id, self.content = request_id, content
+
+    def compose(self):
+        with Vertical():
+            yield Static(
+                "Read it all, then answer", classes="orch-modal-title", markup=False
+            )
+            with VerticalScroll(classes="orch-modal-body", id="orch-question-scroll"):
+                yield Static(self.content, markup=False)
+            yield Static("", classes="orch-modal-status", markup=False)
+            with _WrapRow(classes="orch-modal-buttons"):
+                for answer, label in self.ANSWERS:
+                    yield Button(label, id=f"orch-answer-{answer}")
+                yield Button("Close", id="orch-cancel")
+
+    def refresh_submit(self):
+        for answer, _ in self.ANSWERS:
+            for button in self.query(f"#orch-answer-{answer}"):
+                button.disabled = bool(self.problem) or self.busy
+
+    def sync(self, panel):
+        run = panel.run_view(self.run_id)
+        problem = ""
+        if not panel.writable(self.generation):
+            problem = _STATUS_LOST
+        elif run is None or all(
+            item["id"] != self.request_id for item in run["requests"]
+        ):
+            problem = _error_text("request-gone")
+        self.hold(problem)
+
+    def action_answer(self, answer):
+        if not self.problem and not self.busy:
+            self.write(
+                "orch_answer",
+                {
+                    "run_id": self.run_id,
+                    "request_id": self.request_id,
+                    "answer": answer,
+                    "message": "",
+                },
+                _ANSWERED[answer],
+            )
+
+    def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == "orch-cancel":
+            self.action_close()
+        elif not event.button.disabled:
+            self.action_answer(event.button.id.removeprefix("orch-answer-"))
+
+
+class _TextInput(_OrchModal):
+    """A reply to a question, or a message to a builder."""
+
+    DEFAULT_CSS = """
+    _TextInput > Vertical { height: auto; }
+    _TextInput .orch-modal-body { height: auto; max-height: 6; }
+    _TextInput TextArea { height: 6; }
+    """
+    AUTO_FOCUS = "#orch-text"
+    submit_id = "orch-send"
+
+    def __init__(
+        self,
+        scope,
+        generation,
+        run_id,
+        *,
+        title,
+        context,
+        label,
+        limit,
+        build,
+        check,
+        gone,
+    ):
+        super().__init__(scope, generation, run_id)
+        self.title_text, self.context, self.label = title, context, label
+        self.limit, self.build, self.check, self.gone = limit, build, check, gone
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(self.title_text), classes="orch-modal-title")
+            with VerticalScroll(classes="orch-modal-body"):
+                yield Static(Content(self.context), markup=False)
+            yield TextArea(id="orch-text")
+            yield Static("", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                yield Button(self.label, id="orch-send", variant="primary")
+                yield Button("Cancel", id="orch-cancel")
+
+    def _text(self):
+        return protocol.normalize(self.query_one("#orch-text", TextArea).text)
+
+    def ready(self):
+        text = self.query("#orch-text")
+        return bool(text) and protocol.is_text(
+            self._text(), self.limit, lines=True, empty=False
+        )
+
+    def on_text_area_changed(self):
+        over = len(self._text().encode("utf-8", "replace")) > self.limit
+        self.status(f"Too long: {self.limit} bytes at most." if over else self.problem)
+        self.refresh_submit()
+
+    def sync(self, panel):
+        problem = ""
+        if not panel.writable(self.generation):
+            problem = _STATUS_LOST
+        elif not self.check(panel.run_view(self.run_id)):
+            problem = self.gone
+        self.hold(problem)
+
+    def submit(self):
+        action, payload, success = self.build(self._text())
+        self.write(action, payload, success)
+
+
+class _PagedText(_OrchModal):
+    """Read-only pages: the diff, a check's output or an agent's transcript."""
+
+    AUTO_FOCUS = "#orch-pages"
+    BINDINGS = [("escape", "close", "Close"), ("space", "more", "Load more")]
+
+    def __init__(self, scope, generation, run_id, *, title, action, payload, follow):
+        super().__init__(scope, generation, run_id)
+        self.title_text, self.action_name, self.payload = title, action, payload
+        self.follow = follow  # a transcript keeps being read
+        self.head = None  # the diff's commit
+        self.position = 0
+        self.reading = False
+        self.lost = False
+        self.shown = 0
+
+    def compose(self):
+        with Vertical():
+            yield Static(Content(self.title_text), classes="orch-modal-title")
+            yield VerticalScroll(classes="orch-modal-body", id="orch-pages")
+            yield Static("Loading…", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                yield Button("Load more", id="orch-more", disabled=True)
+                yield Button("Close", id="orch-cancel")
+
+    def on_mount(self):
+        self.read()
+        if self.follow:
+            self.set_interval(1, self.read)
+
+    def on_button_pressed(self, event):
+        event.stop()
+        if event.button.id == "orch-cancel":
+            self.action_close()
+        else:
+            self.action_more()
+
+    def action_more(self):
+        if not self.query_one("#orch-more", Button).disabled:
+            self.read(force=True)
+
+    def read(self, force=False):
+        if self.reading or self.closed or self.lost or self.position is None:
+            return
+        if not force and not self.follow and self.shown:
+            return
+        self.reading = True
+        self.query_one("#orch-more", Button).disabled = True
+        self.panel.read_page(self)
+
+    def add(self, data, code):
+        self.reading = False
+        if self.closed or self.lost:
+            return
+        more = self.query_one("#orch-more", Button)
+        if code is not None:
+            self.status(_error_text(code))
+            more.disabled = False
+            return
+        pages = self.query_one("#orch-pages", VerticalScroll)
+        at_end = pages.scroll_y >= pages.max_scroll_y
+        if self.action_name == "orch_transcript":
+            entries = data["entries"]
+            if entries:
+                parts = []
+                for entry in entries:
+                    kind = _KIND_WORDS[entry["kind"]]
+                    parts.append((f"{kind}\n", "bold $primary"))
+                    parts.append(_block(entry["text"]) + "\n")
+                pages.mount(Static(Content.assemble(*parts), markup=False))
+                self.shown += len(entries)
+                self.position = data["next"] or entries[-1]["seq"] + 1
+                if at_end:
+                    self.call_after_refresh(pages.scroll_end, animate=False)
+            more.disabled = data["next"] is None
+            self.status(
+                "Read-only transcript." if self.shown else "Nothing recorded yet."
+            )
+        else:
+            if data["text"]:
+                content = (
+                    _diff_content(data["text"])
+                    if self.action_name == "orch_diff"
+                    else Content(data["text"])
+                )
+                pages.mount(Static(content, markup=False))
+                self.shown += 1
+            self.position = data["next"]
+            more.disabled = self.position is None
+            end = "End." if self.shown else "Empty."
+            self.status(
+                end if self.position is None else "More below: press Load more."
+            )
+        more.display = self.action_name != "orch_transcript" or not more.disabled
+
+    def sync(self, panel):
+        lost = not panel.online(self.generation)
+        if not lost and self.action_name == "orch_diff":
+            run = panel.run_view(self.run_id)
+            lost = run is not None and (
+                run["result"] is None or run["result"]["head"] != self.head
+            )
+        if lost and not self.lost:
+            # Stale text is removed rather than left looking current.
+            self.lost = True
+            self.query_one("#orch-pages", VerticalScroll).remove_children()
+            self.query_one("#orch-more", Button).disabled = True
+            self.status("These are no longer current. Close and open them again.")
+
+
+class _GoalForm(_OrchModal):
+    DEFAULT_CSS = """
+    _GoalForm .orch-modal-body TextArea { height: 5; }
+    _GoalForm Label { margin-top: 1; }
+    _GoalForm #orch-overrides { height: auto; }
+    """
+    AUTO_FOCUS = "#orch-goal"
+    submit_id = "orch-start"
+    ROLES = (("planner", "Planner"), ("builder", "Builders"), ("reviewer", "Reviewers"))
+
+    def __init__(self, scope, generation, *, goal, permissions, receipt, newest):
+        super().__init__(scope, generation)
+        self.goal, self.permissions = goal, permissions
+        self.again = receipt  # an earlier start was not confirmed
+        self.newest = newest
+        self.models = frozenset()
+        self.snapshot = None
+
+    def compose(self):
+        with Vertical():
+            yield Static("New goal", classes="orch-modal-title", markup=False)
+            with VerticalScroll(classes="orch-modal-body"):
+                yield Static(
+                    "Agents work in private copies of your committed files. Your "
+                    "checkout is unchanged until you apply.",
+                    markup=False,
+                )
+                yield Label(f"Goal (up to {protocol.GOAL_BYTES} bytes)")
+                yield TextArea(self.goal, id="orch-goal")
+                yield Label("Model")
+                yield Select(
+                    (),
+                    disabled=True,
+                    prompt="Loading enabled models…",
+                    id="orch-model",
+                )
+                with Vertical(id="orch-overrides"):
+                    for role, name in self.ROLES:
+                        yield Label(f"{name} (optional)")
+                        yield Select(
+                            (),
+                            disabled=True,
+                            prompt="Same as Model",
+                            id=f"orch-model-{role}",
+                        )
+                yield Label("Agents at once")
+                yield Select(
+                    [(f"Up to {number}", number) for number in range(1, 5)],
+                    value=protocol.DEFAULT_AGENTS,
+                    allow_blank=False,
+                    id="orch-agents-limit",
+                )
+                yield Label("Approval")
+                yield Select(
+                    [
+                        ("Approve the plan first", "ask"),
+                        ("Start right away", "start"),
+                    ],
+                    value="ask",
+                    allow_blank=False,
+                    id="orch-approval",
+                )
+                yield Label("Permissions")
+                yield Select(
+                    [("Ask each time", "ask"), ("Auto (network still asks)", "auto")],
+                    value=self.permissions,
+                    allow_blank=False,
+                    id="orch-permissions",
+                )
+                yield Label("Base commit (HEAD or a full commit ID)")
+                yield Input("HEAD", max_length=64, id="orch-base")
+                yield Static(
+                    "OpenCode's permission questions are not a security boundary; "
+                    "the sandbox is. Auto never widens it.",
+                    markup=False,
+                )
+            yield Static("", classes="orch-modal-status", markup=False)
+            with Horizontal(classes="orch-modal-buttons"):
+                yield Button(
+                    "Start again" if self.again else "Start agents",
+                    id="orch-start",
+                    variant="primary",
+                )
+                yield Button("Cancel", id="orch-cancel")
+
+    def on_mount(self):
+        if self.again:
+            self.status(self._unconfirmed())
+        self.refresh_submit()
+        self.panel.read_models(self)
+
+    def _unconfirmed(self):
+        newest = f" Newest run listed: {_line(self.newest)}." if self.newest else ""
+        return (
+            "An earlier start was not confirmed. Check the run list before starting "
+            f"again.{newest}"
+        )
+
+    def show_models(self, data, code):
+        if self.closed:
+            return
+        rows = [
+            (item["label"] or item["model"], item["model"])
+            for item in (data["models"] if data else ())
+            if item["supported"]
+        ]
+        if not rows:
+            self.status(
+                _error_text(code or "orch-models")
+                if code or data["state"] == "failed"
+                else "No enabled model with an API key was found."
+            )
+            return
+        self.models = frozenset(ref for _, ref in rows)
+        options = [
+            (Content(f"{_line(label)} · {ref}" if label != ref else ref), ref)
+            for label, ref in rows
+        ]
+        selects = [self.query_one("#orch-model", Select)] + [
+            self.query_one(f"#orch-model-{role}", Select) for role, _ in self.ROLES
+        ]
+        for select in selects:
+            select.set_options(options)
+            select.disabled = False
+        selects[0].prompt = "Choose a model"
+        hidden = len(data["models"]) - len(rows)
+        if not self.problem and not self.again:
+            self.status(
+                f"{_count(hidden, 'model')} without a usable API key not listed."
+                if hidden
+                else ""
+            )
+        self.refresh_submit()
+
+    def payload(self):
+        """The start inputs, or None with a message while they are incomplete."""
+        goal = protocol.normalize(self.query_one("#orch-goal", TextArea).text).strip()
+        if not protocol.is_text(goal, protocol.GOAL_BYTES, lines=True, empty=False):
+            self.status(f"Describe the goal in up to {protocol.GOAL_BYTES} bytes.")
+            return None
+        base = self.query_one("#orch-base", Input).value.strip() or "HEAD"
+        if base != "HEAD" and not protocol.OBJECT_ID.fullmatch(base):
+            self.status("Base must be HEAD or a full commit ID.")
+            return None
+        default = self.query_one("#orch-model", Select).value
+        models = {}
+        for role, _ in self.ROLES:
+            value = self.query_one(f"#orch-model-{role}", Select).value
+            models[f"{role}_model"] = default if value is Select.NULL else value
+        if not self.models.issuperset(models.values()):
+            self.status("Choose a model.")
+            return None
+        return {
+            "base": base,
+            "goal": goal,
+            "approval": self.query_one("#orch-approval", Select).value,
+            "permissions": self.query_one("#orch-permissions", Select).value,
+            "max_agents": self.query_one("#orch-agents-limit", Select).value,
+            "source": "textual",
+            **models,
+        }
+
+    def ready(self):
+        return bool(self.models)
+
+    def sync(self, panel):
+        snapshot = panel.snapshot
+        problem = ""
+        if snapshot is None:
+            problem = (
+                "Factory status is unavailable. Your input is kept; starting is "
+                "disabled until status returns. Cancel and press n to reconnect."
+            )
+        elif snapshot["unavailable"] is not None:
+            problem = _sandbox_text(snapshot["unavailable"])
+        elif not snapshot["owner"]:
+            problem = _error_text("owner-required")
+        elif self.again and panel.awaiting_refresh:
+            problem = "Reading the run list again…"
+        self.hold(problem)
+
+    def on_text_area_changed(self):
+        self.panel.keep_draft(self.scope, self.query_one("#orch-goal", TextArea).text)
+
+    def submit(self):
+        payload = self.payload()
+        if payload is not None and self.panel.start(self, payload):
+            self.busy = True
+            self.status("Starting…")
+            self.refresh_submit()
+
+    def started(self, code):
+        self.busy = False
+        if code is None:
+            self.close()
+            return
+        if code == "unverified":
+            self.again = True
+            self.query_one("#orch-start", Button).label = "Start again"
+            self.status(
+                "Start was not confirmed and was not resent. Check the run list "
+                "before starting again."
+            )
+        else:
+            self.status(_error_text(code))
+        self.refresh_submit()
+
+
+class OrchPanel(Vertical, can_focus=True):
+    DEFAULT_CSS = """
+    OrchPanel { height: 1fr; min-height: 12; }
+    OrchPanel.-idle { height: auto; min-height: 1; }
+    OrchPanel.-idle > #orch-body, OrchPanel.-idle > #orch-keys { display: none; }
+    OrchPanel Static { height: auto; }
+    OrchPanel _WrapRow { height: auto; }
+    #orch-bar { background: $surface; }
+    #orch-summary { width: auto; margin: 0 1; }
+    #orch-body { height: 1fr; }
+    #orch-runs {
+        width: 30; height: 1fr; padding: 0; border: round $primary 25%;
+        background: $surface; text-wrap: nowrap; text-overflow: ellipsis;
+    }
+    #orch-runs:focus { border: round $accent; }
+    #orch-runs > .option-list--option-highlighted,
+    #orch-runs:focus > .option-list--option-highlighted {
+        background: $primary 22%; color: $text; text-style: none;
+    }
+    #orch-main { width: 1fr; height: 1fr; border: round $primary 45%; }
+    #orch-scroll { height: 1fr; padding: 0 1; scrollbar-gutter: stable; }
+    #orch-head, #orch-plan, #orch-result, #orch-notes { margin-bottom: 1; }
+    #orch-agents { height: auto; max-height: 13; margin-bottom: 1; }
+    #orch-card {
+        height: auto; margin-bottom: 1; padding: 0 1;
+        border: round $warning 60%; background: $warning 8%;
+    }
+    #orch-card-scroll { height: auto; max-height: 9; }
+    OrchPanel.-medium #orch-runs { width: 24; }
+    OrchPanel.-short #orch-runs, OrchPanel.-short #orch-main { border: none; }
+    OrchPanel.-short #orch-main { border-left: solid $primary 25%; }
+    OrchPanel.-short #orch-head { margin-bottom: 0; }
+    OrchPanel.-short #orch-card {
+        dock: bottom; margin: 0; border: none; border-top: solid $warning 60%;
+        background: $surface;
+    }
+    OrchPanel.-short #orch-card-scroll { max-height: 6; }
+    OrchPanel.-narrow #orch-runs { width: 1fr; }
+    OrchPanel.-narrow #orch-main { display: none; border: none; }
+    OrchPanel.-narrow.-detail #orch-main { display: block; }
+    OrchPanel.-narrow.-detail #orch-runs { display: none; }
+    """
+    BINDINGS = [
+        Binding("n", "new_goal", "New goal", show=False),
+        Binding("P", "permissions", "Permissions", show=False),
+        Binding("space", "pause", "Pause", show=False),
+        Binding("X", "stop_run", "Stop run", show=False),
+        Binding("y", "answer('once')", "Allow once", show=False),
+        Binding("Y", "answer('run')", "Allow for this run", show=False),
+        Binding("d", "answer('deny')", "Deny", show=False),
+        Binding("r", "reply", "Reply", show=False),
+        Binding("right_square_bracket", "next_request", "Next question", show=False),
+        Binding("m", "message", "Message", show=False),
+        Binding("x", "stop_agent", "Stop agent", show=False),
+        Binding("t", "transcript", "Transcript", show=False),
+        Binding("p", "plan", "Plan", show=False),
+        Binding("v", "diff", "Diff", show=False),
+        Binding("o", "output", "Check output", show=False),
+        Binding("a", "apply", "Apply", show=False),
+        Binding("D", "discard", "Discard", show=False),
+        Binding("escape", "back", "Runs", show=False),
+    ]
+
+    def __init__(self):
+        super().__init__(classes="-idle")
+        self._scope = None
+        self.snapshot = None  # the last good orch_snapshot; None while offline
+        self._run = None  # the selected run's view
+        self._run_error = None  # (run ID, code) when its last read failed
+        self._selected = None
+        self._offline = "unavailable"
+        self._reading = False
+        self._last_read = 0
+        self._read_revision = 0
+        self.mutating = False
+        self.awaiting_refresh = False
+        self._agent = None
+        self._request = None
+        self._request_picked = None
+        self._armed_at = 0
+        self.arm_seconds = _ARM_SECONDS
+        self._labels = {}
+        self._labels_for = None
+        self._drafts = {}
+        self._receipts = {}  # workspace: (inputs, request key) of an unsure start
+        self.permissions = "ask"
+        self._output = (None, 0)  # the check whose output was last opened
+        self._rows = None
+        self._columns = None
+        self._opening = False
+
+    # ---- layout -------------------------------------------------------------
+    def compose(self):
+        with _WrapRow(id="orch-bar"):
+            yield Static("", id="orch-summary", markup=False)
+            yield _Action("new_goal", "n", "New goal", id="orch-do-new_goal")
+            yield _Action("permissions", "P", "Ask", id="orch-do-permissions")
+            yield _Action("pause", "Space", "Pause", id="orch-do-pause")
+            yield _Action("stop_run", "X", "Stop run", id="orch-do-stop_run")
+        yield Static("", id="orch-notice", markup=False)
+        with Horizontal(id="orch-body"):
+            yield OptionList(id="orch-runs")
+            with Vertical(id="orch-main"):
+                with VerticalScroll(id="orch-scroll"):
+                    yield Static("", id="orch-head", markup=False)
+                    yield Static("", id="orch-plan", markup=False)
+                    yield DataTable(
+                        id="orch-agents", cursor_type="row", zebra_stripes=True
+                    )
+                    with Vertical(id="orch-card"):
+                        with VerticalScroll(id="orch-card-scroll"):
+                            yield Static("", id="orch-question", markup=False)
+                        with _WrapRow(id="orch-answers"):
+                            for action, key, label in (
+                                ("answer('once')", "y", "Allow once"),
+                                ("answer('run')", "Y", "Allow for this run"),
+                                ("answer('deny')", "d", "Deny"),
+                                ("reply", "r", "Reply"),
+                                ("next_request", "]", "Next"),
+                            ):
+                                name = action.partition("(")[0]
+                                if "'" in action:
+                                    name += "-" + action.split("'")[1]
+                                yield _Action(action, key, label, id=f"orch-do-{name}")
+                    yield Static("", id="orch-result", markup=False)
+                    yield Static("", id="orch-notes-title", markup=False)
+                    yield Static("", id="orch-notes", markup=False)
+                    yield Static("", id="orch-agent", markup=False)
+        with _WrapRow(id="orch-keys"):
+            for action, key, label in (
+                ("back", "Esc", "Runs"),
+                ("open", "Enter", "Open run"),
+                ("apply", "a", "Apply"),
+                ("plan", "p", "Plan"),
+                ("transcript", "t", "Transcript"),
+                ("message", "m", "Message"),
+                ("stop_agent", "x", "Stop agent"),
+                ("diff", "v", "Diff"),
+                ("output", "o", "Check output"),
+                ("discard", "D", "Discard"),
+            ):
+                yield _Action(action, key, label, id=f"orch-do-{action}")
+
+    def on_mount(self):
+        self.query_one("#orch-card").display = False
+        self._render_all()
+
+    def on_resize(self, event):
+        width, short = event.size.width, self.app.size.height < 32
+        self.set_class(width < 64, "-narrow")
+        self.set_class(64 <= width < 90, "-medium")
+        if short != self.has_class("-short"):
+            self.set_class(short, "-short")
+        self.call_after_refresh(self._resized)
+
+    def _resized(self):
+        if self.is_attached:
+            self._render_bar()
+        if self.is_attached and self._run is not None:
+            self._render_main()
+            self._render_controls()
+
+    # ---- state --------------------------------------------------------------
+    def activate(self):
+        """The Factory tab was opened: take the keys and read at once."""
+        focused = self.screen.focused
+        if focused is None or not focused.is_on_screen:
+            runs = self.query_one("#orch-runs")
+            (runs if self.snapshot and self.snapshot["runs"] else self).focus()
+        self._last_read = 0
+        self.refresh_snapshot()
+
+    def track_workspace(self, item):
+        scope = None
+        if (
+            self.app.backend.box is not None
+            and not self.app.demo
+            and item is not None
+            and item.get("state") == "running"
+        ):
+            scope = (
+                item["workspace_id"],
+                item.get("container_id"),
+                item.get("started_at"),
+            )
+        # An unreadable container is not a changed one, so windows can wait.
+        unreadable = item is not None and item.get("state") == "unavailable"
+        for screen in self._modals():
+            if (
+                item is None
+                or item["workspace_id"] != screen.scope[0]
+                or not (unreadable or scope == screen.scope)
+            ):
+                self._close(screen, _WORKSPACE_CHANGED)
+        if scope == self._scope:
+            return
+        self._scope = scope
+        self._selected = None
+        self.awaiting_refresh = False
+        self._go_offline("unavailable")
+        self.refresh_snapshot()
+
+    def _modals(self):
+        return [
+            screen
+            for screen in self.app.screen_stack
+            if isinstance(screen, _OrchModal) and not screen.closed
+        ]
+
+    def _close(self, screen, reason):
+        screen.close()
+        self.app._message(reason)
+        self.app.notify(reason, severity="warning", markup=False)
+
+    def _pane_active(self):
+        return self.app.query_one("#content", TabbedContent).active == "factory"
+
+    def _current(self):
+        app = self.app
+        return (
+            self._scope is not None
+            and self._scope[0] == app.selected
+            and not app._clipboard_private()
+            and not app._maintenance_busy
+        )
+
+    def online(self, generation):
+        return (
+            self.snapshot is not None
+            and self.snapshot["generation"] == generation
+            and self._current()
+        )
+
+    def writable(self, generation):
+        return (
+            self.online(generation)
+            and not self.app.read_only
+            and not self.mutating
+            and not self.awaiting_refresh
+        )
+
+    def run_view(self, run_id):
+        """The held view of ``run_id``, or None when it is not the shown run."""
+        if self._run is not None and self._run["id"] == run_id:
+            return self._run
+        return None
+
+    def keep_draft(self, scope, text):
+        self._drafts[scope[0]] = text
+
+    def _go_offline(self, code):
+        """Drop everything read earlier, so nothing stale looks current."""
+        self.snapshot = self._run = self._request = None
+        self._offline = code
+        if not self.is_attached:
+            return
+        if any(self in widget.ancestors for widget in self.screen.selections):
+            self.screen.clear_selection()
+        self._render_all()
+        self._review_modals()
+
+    def refresh_snapshot(self, interval=0):
+        if (
+            self._scope is None
+            or self._reading
+            or self.mutating
+            or time.monotonic() - self._last_read < interval
+        ):
+            return
+        self._reading = True
+        self._last_read = time.monotonic()
+        held = (self._run["id"], self._run["revision"]) if self._run else None
+        self._read(
+            self._scope,
+            self._read_revision,
+            self._selected,
+            held,
+            self._pane_active(),
+            self._labels_for,
+        )
+
+    @work(thread=True, group="factory-orch", exit_on_error=False)
+    def _read(self, scope, revision, selected, held, wanted, labels_for):
+        app = self.app
+        snapshot = run = labels = None
+        code = failed = None
+        try:
+            client = _client()
+            options = {"state_root": app.backend.box.state_root()}
+            snapshot = client.orch(scope[0], "orch_snapshot", **options)
+            options["generation"] = snapshot["generation"]
+            rows = {row["id"]: row for row in snapshot["runs"]}
+            target = selected if selected in rows else default_run(snapshot["runs"])
+            if (
+                wanted
+                and target is not None
+                and held != (target, rows[target]["revision"])
+            ):
+                try:
+                    run = client.orch(
+                        scope[0], "orch_run", {"run_id": target}, **options
+                    )["run"]
+                except client.FactoryError as error:
+                    # One unreadable run must not take the whole list away.
+                    if error.code == "unavailable":
+                        raise
+                    failed = (target, error.code)
+            if wanted and target is not None and labels_for != snapshot["generation"]:
+                try:
+                    data = client.orch(scope[0], "orch_models", **options)
+                except client.FactoryError:
+                    data = {"state": "failed", "models": []}
+                # Asked again only while the catalog is still loading.
+                if data["state"] != "loading":
+                    labels = (
+                        snapshot["generation"],
+                        {item["model"]: item["label"] for item in data["models"]},
+                    )
+        except Exception as error:
+            code = getattr(error, "code", "unavailable")
+            snapshot = None
+        if app.is_running:
+            app.call_from_thread(
+                self._finish_read,
+                scope,
+                revision,
+                snapshot,
+                run,
+                labels,
+                code or failed,
+            )
+
+    def _finish_read(self, scope, revision, snapshot, run, labels, code):
+        self._reading = False
+        if not self.is_attached:
+            return
+        if scope != self._scope or revision != self._read_revision:
+            self._last_read = 0
+            self.refresh_snapshot()
+            return
+        if snapshot is None:
+            self.awaiting_refresh = False
+            self._go_offline(code or "unavailable")
+            return
+        replaced = (
+            self.snapshot is not None
+            and self.snapshot["generation"] != snapshot["generation"]
+        )
+        if replaced:
+            self._run = self._request = None
+            for screen in self._modals():
+                if isinstance(screen, _GoalForm):
+                    screen.generation = snapshot["generation"]
+                else:
+                    self._close(screen, _COORDINATOR_CHANGED)
+        if labels is not None:
+            self._labels_for, self._labels = labels
+        error, self._run_error = self._run_error, code
+        if code is not None:
+            self._run = None
+        unchanged = (
+            snapshot == self.snapshot
+            and run is None
+            and labels is None
+            and error == code
+            and not self.awaiting_refresh
+        )
+        self.snapshot, self._offline = snapshot, None
+        self.awaiting_refresh = False
+        ids = [row["id"] for row in snapshot["runs"]]
+        if self._selected not in ids:
+            self._selected = default_run(snapshot["runs"])
+        if run is not None and run["id"] == self._selected:
+            self._run = run
+        if self._run is not None and self._run["id"] != self._selected:
+            self._run = None
+        if unchanged:
+            return
+        self._render_all()
+        self._review_modals()
+        if (
+            self._run is None
+            and code is None
+            and self._selected is not None
+            and self._pane_active()
+        ):
+            self._last_read = 0
+            self.refresh_snapshot()
+
+    def _review_modals(self):
+        for screen in self._modals():
+            if screen.is_mounted:
+                screen.sync(self)
+
+    # ---- rendering ------------------------------------------------------------
+    def _render_all(self):
+        if not self.is_attached or not self.query("#orch-summary"):
+            return
+        self.set_class(self.snapshot is None, "-idle")
+        self._render_bar()
+        self._render_runs()
+        self._render_main()
+        self._render_controls()
+        self._render_badge()
+
+    def _render_bar(self):
+        snapshot = self.snapshot
+        notice = ""
+        if snapshot is None:
+            if self.app.demo:
+                text = "Factory is not part of the synthetic demo."
+            elif self._scope is None:
+                text = "Factory offline: the workspace is not running."
+            else:
+                text = "Factory offline."
+                if self._offline == "orch-unsupported":
+                    notice = _error_text(self._offline)
+            summary = Content.assemble(("Goals and agents · ", "bold"), text)
+        else:
+            working = sum(row["group"] == "working" for row in snapshot["runs"])
+            slots = snapshot["slots"]
+            summary = Content.assemble(
+                ("Factory  " if self.size.width >= 110 else "", "bold $primary"),
+                (f"{snapshot['attention']} need you  ", "$warning"),
+                (f"{working} working  ", "$primary"),
+                (f"{slots['used']}/{slots['total']} agent slots", "$text-muted"),
+                (" · read only" if self.app.read_only else "", "$text-muted"),
+            )
+            if snapshot["unavailable"] is not None:
+                notice = _sandbox_text(snapshot["unavailable"])
+            elif not snapshot["runs"]:
+                notice = "No runs yet. Press n to describe a goal."
+        self.query_one("#orch-summary", Static).update(summary)
+        widget = self.query_one("#orch-notice", Static)
+        widget.update(Content(notice))
+        widget.display = bool(notice)
+
+    def _render_runs(self):
+        runs = self.query_one("#orch-runs", OptionList)
+        rows = self.snapshot["runs"] if self.snapshot else []
+        keys = [
+            (row["id"], row["group"], row["title"], row["summary"], row["paused"])
+            for row in rows
+        ]
+        if keys != self._rows:
+            self._rows = keys
+            options = []
+            for group, heading, colour in _GROUPS:
+                members = [row for row in rows if row["group"] == group]
+                if not members:
+                    continue
+                options.append(
+                    Option(
+                        Content.styled(
+                            f"{heading} ({len(members)})", "bold $text-muted"
+                        ),
+                        disabled=True,
+                    )
+                )
+                for row in members:
+                    summary = row["summary"] or row["state"].replace("_", " ")
+                    if row["paused"]:
+                        summary = f"paused · {summary}"
+                    options.append(
+                        Option(
+                            Content.assemble(
+                                ("  " + _line(row["title"] or row["id"]), "bold"),
+                                "\n  ",
+                                (_line(summary), colour),
+                            ),
+                            id=row["id"],
+                        )
+                    )
+            with runs.prevent(OptionList.OptionHighlighted):
+                scroll = runs.scroll_y
+                runs.clear_options()
+                runs.add_options(options)
+                runs.scroll_y = scroll
+        if any(row["id"] == self._selected for row in rows):
+            index = runs.get_option_index(self._selected)
+            if runs.highlighted != index:
+                with runs.prevent(OptionList.OptionHighlighted):
+                    runs.highlighted = index
+        if self.screen.focused is self and rows and self._pane_active():
+            runs.focus()
+
+    def _render_main(self):
+        run = self._run
+        head = self.query_one("#orch-head", Static)
+        for selector in (
+            "#orch-plan",
+            "#orch-agents",
+            "#orch-result",
+            "#orch-notes-title",
+            "#orch-notes",
+            "#orch-agent",
+        ):
+            self.query_one(selector).display = run is not None
+        if run is None:
+            self.query_one("#orch-card").display = False
+            self._request = None
+            text = "Loading the run…" if self._selected else "No run selected."
+            if self._run_error and self._run_error[0] == self._selected:
+                text = f"This run could not be read. {_error_text(self._run_error[1])}"
+            head.update(Content(text))
+            return
+        # Room for the scrollbar, which appears once the run is longer than the pane.
+        width = self.query_one("#orch-scroll").content_size.width - 2
+        parts = [
+            Content.styled(_line(run["title"] or run["id"]), "bold"),
+            stage_line(run["stages"], width if width > 0 else 40),
+            Content.styled(
+                f"{status_line(run)} Permissions: "
+                f"{_PERMISSION_WORDS[run['permissions']]}.",
+                "$text-muted",
+            ),
+        ]
+        for warning in run["warnings"]:
+            parts.append(Content.styled(protocol.WARNING_TEXT[warning], "$warning"))
+        if run["truncated"]:
+            parts.append(
+                Content.styled("Too large: some detail is not shown.", "$warning")
+            )
+        head.update(Content("\n").join(parts))
+        self._render_agents()
+        self._render_card()
+        plan = self.query_one("#orch-plan", Static)
+        plan.display = run["state"] == "awaiting_plan" and run["plan"] is not None
+        if plan.display:
+            plan.update(plan_content(run))
+        result = self.query_one("#orch-result", Static)
+        result.display = run["result"] is not None
+        if result.display:
+            result.update(result_content(run))
+        self._render_notes()
+
+    def _agent_rows(self):
+        """Agent table rows; two queued reviewers share one, as they start together."""
+        agents = list(self._run["agents"])
+        queued = [
+            agent
+            for agent in agents
+            if agent["role"] == "reviewer" and agent["state"] == "queued"
+        ]
+        if len(queued) == 2 and queued[0]["model"] == queued[1]["model"]:
+            index = agents.index(queued[0])
+            agents.remove(queued[1])
+            agents[index] = {**queued[0], "name": "2 reviewers"}
+        return agents
+
+    def _model_name(self, ref):
+        return _line(self._labels.get(ref) or ref.partition("/")[2] or ref)
+
+    def _render_agents(self):
+        table = self.query_one("#orch-agents", DataTable)
+        width = self.query_one("#orch-scroll").size.width - 2
+        if width <= 0:
+            width = max(30, self.size.width - 34)
+        wide = width >= 60
+        columns = (
+            (("Agent", 12), ("Model", 18), ("State", 10))
+            if wide
+            else (("Agent", 11), ("State", 9))
+        )
+        used = sum(size for _, size in columns) + 2 * (len(columns) + 1)
+        columns = (*columns, ("Latest", max(12, width - used)))
+        if columns != self._columns:
+            self._columns = columns
+            table.clear(columns=True)
+            for label, size in columns:
+                table.add_column(label, width=size)
+        variables = self.app.get_css_variables()
+        rows = []
+        for agent in self._agent_rows():
+            group = agent["group"]
+            word = _AGENT_WORDS[agent["state"]]
+            colour = "warning" if group == "needs_you" else None
+            if group == "needs_you":
+                word = "Needs you"
+            elif agent["state"] == "done":
+                colour = "success"
+            elif agent["state"] in ("working", "preparing", "finishing"):
+                colour = "primary"
+            elif agent["state"] in ("failed", "stopped"):
+                colour = "error"
+            style = variables.get(colour, "") if colour else "dim"
+            cells = [Text(_line(agent["name"]), no_wrap=True, overflow="ellipsis")]
+            if wide:
+                cells.append(
+                    Text(
+                        self._model_name(agent["model"]),
+                        no_wrap=True,
+                        overflow="ellipsis",
+                    )
+                )
+            cells.append(Text(word, style=style, no_wrap=True))
+            cells.append(
+                Text(_line(agent["latest"]), no_wrap=True, overflow="ellipsis")
+            )
+            rows.append((agent["id"], cells))
+        ids = [key for key, _ in rows]
+        if self._agent not in ids:
+            waiting = [
+                request["agent_id"]
+                for request in self._run["requests"]
+                if request["agent_id"] in ids
+            ]
+            self._agent = waiting[0] if waiting else (ids[0] if ids else None)
+        scroll = table.scroll_offset
+        with table.prevent(DataTable.RowHighlighted):
+            table.clear()
+            for key, cells in rows:
+                table.add_row(*cells, key=key)
+            if self._agent in ids:
+                table.move_cursor(row=ids.index(self._agent), scroll=False)
+        table.scroll_to(y=scroll.y, animate=False, force=True)
+        self._render_agent()
+
+    def _agent_record(self, agent_id=None):
+        agent_id = agent_id or self._agent
+        if self._run is None:
+            return None
+        return next(
+            (agent for agent in self._run["agents"] if agent["id"] == agent_id), None
+        )
+
+    def _render_agent(self):
+        widget = self.query_one("#orch-agent", Static)
+        agent = self._agent_record()
+        if agent is None or not (agent["task"] or agent["changes"]):
+            widget.display = False
+            return
+        widget.display = True
+        parts = []
+        if agent["task"]:
+            parts.append((f"{_line(agent['name'])}: ", "bold"))
+            parts.append((_line(agent["task"]), "$text-muted"))
+        if agent["changes"]:
+            if parts:
+                parts.append("\n")
+            parts.append(f"Changes so far · {_count(agent['changes_total'], 'file')}")
+            for change in agent["changes"]:
+                parts.append(f"\n  {_line(change['path'])}")
+                parts.extend(_delta(change))
+        widget.update(Content.assemble(*parts))
+
+    def _shown_request(self):
+        """The picked question, else the selected agent's, else the oldest."""
+        requests = self._run["requests"] if self._run else []
+        for wanted, value in (("id", self._request_picked), ("agent_id", self._agent)):
+            for request in requests:
+                if request[wanted] == value:
+                    return request
+        return requests[0] if requests else None
+
+    def _render_card(self, *, chosen=False):
+        card = self.query_one("#orch-card")
+        request = self._shown_request()
+        card.display = request is not None
+        if request is None:
+            self._request = None
+            return
+        shown = (self._run["id"], request["id"])
+        if shown != self._request:
+            self._request = shown
+            # A deliberate choice can be answered at once; a change that
+            # arrived by itself must be on screen long enough to be read.
+            self._armed_at = 0 if chosen else time.monotonic() + self.arm_seconds
+            self.query_one("#orch-card-scroll", VerticalScroll).scroll_home(
+                animate=False
+            )
+        total = len(self._run["requests"])
+        self.query_one("#orch-question", Static).update(
+            question_content(request, self._agent_record(request["agent_id"]))
+        )
+        if total > 1:
+            number = self._run["requests"].index(request) + 1
+            self.query_one("#orch-do-next_request", _Action).label = _key_label(
+                "]", f"{number} of {total}"
+            )
+
+    def _render_notes(self):
+        width = self.query_one("#orch-scroll").size.width or 60
+        self.query_one("#orch-notes-title", Static).update(
+            Content.assemble(
+                ("Notes", "bold"),
+                (
+                    "  delivered by the coordinator · reviewers get none",
+                    "$text-muted",
+                ),
+            )
+        )
+        self.query_one("#orch-notes", Static).update(notes_content(self._run, width))
+
+    def _render_badge(self):
+        count = self.snapshot["attention"] if self.snapshot else 0
+        number = [key for _, key in self.app.SECTIONS].index("factory") + 1
+        label = f"{number} Factory"
+        try:
+            button = self.app.screen_stack[0].query_one("#nav-factory", Button)
+        except NoMatches:
+            return
+        wanted = (
+            Content.assemble(label, " ", (f" {count} ", "bold reverse $warning"))
+            if count
+            else Content(label)
+        )
+        if str(button.label) != str(wanted):
+            button.label = wanted
+
+    def _render_controls(self):
+        snapshot, run = self.snapshot, self._run
+        permissions = self.query_one("#orch-do-permissions", _Action)
+        permissions.label = _key_label("P", f"New goals: {self.permissions}")
+        pause = self.query_one("#orch-do-pause", _Action)
+        pause.label = _key_label(
+            "Space", "Resume" if run and run["paused"] else "Pause"
+        )
+        apply = self.query_one("#orch-do-apply", _Action)
+        apply.label = _key_label(
+            "a",
+            "Approve plan" if run and run["state"] == "awaiting_plan" else "Apply",
+        )
+        short = self.has_class("-short") or self.has_class("-medium")
+        for name, key, label, brief in (
+            ("once", "y", "Allow once", "Once"),
+            ("run", "Y", "Allow for this run", "This run"),
+        ):
+            self.query_one(f"#orch-do-answer-{name}", _Action).label = _key_label(
+                key, brief if short else label
+            )
+        busy = self.mutating or self.awaiting_refresh
+        for button in self.query(_Action):
+            action, _, argument = button.orch_action.partition("(")
+            arguments = (argument.strip("')"),) if argument else ()
+            offered = self._offered(action, arguments)
+            button.display = offered
+            button.disabled = busy and action not in (
+                "back",
+                "open",
+                "plan",
+                "transcript",
+                "diff",
+                "output",
+                "next_request",
+                "permissions",
+            )
+            button.target = (
+                self._request
+                if action in ("answer", "reply")
+                else ((run["id"], self._agent) if run else None)
+            )
+        if snapshot is None:
+            self.query_one("#orch-do-new_goal").display = self._offered("new_goal", ())
+        self.refresh_bindings()
+
+    # ---- what can be done ----------------------------------------------------
+    def _offered(self, action, parameters):
+        """Whether an action applies now, apart from a write being in flight."""
+        app = self.app
+        if not self._current():
+            return False
+        writer = not app.read_only
+        if action == "new_goal":
+            # The one action offered offline: it may start the coordinator.
+            return writer and self._offline != "orch-unsupported"
+        if action == "permissions":
+            return writer and self.snapshot is not None
+        listing = self.has_class("-narrow") and not self.has_class("-detail")
+        if action == "back":
+            return self.has_class("-narrow") and self.has_class("-detail")
+        if action == "open":
+            return listing and self._selected is not None
+        if listing and action in ("message", "stop_agent", "transcript"):
+            return False
+        run = self._run
+        if run is None or self.snapshot is None:
+            return False
+        if action == "pause" or action == "stop_run":
+            return writer and _active(run)
+        if action in ("answer", "reply"):
+            return writer and self._request is not None
+        if action == "next_request":
+            return len(run["requests"]) > 1
+        agent = self._agent_record()
+        if action in ("message", "stop_agent"):
+            return (
+                writer
+                and agent is not None
+                and agent["role"] == "builder"
+                and not _finished(agent)
+            )
+        if action == "transcript":
+            return agent is not None
+        if action == "plan":
+            return run["plan"] is not None
+        if action == "diff":
+            return run["result"] is not None and bool(run["result"]["files"])
+        if action == "output":
+            return run["result"] is not None and any(
+                check["state"] in ("passed", "failed", "timeout")
+                for check in run["result"]["checks"]
+            )
+        if action == "apply":
+            if run["state"] == "awaiting_plan":
+                return writer and run["plan"] is not None
+            return writer and run["state"] == "ready" and run["result"] is not None
+        if action == "discard":
+            return (
+                writer
+                and run["state"] != "discarded"
+                and not _active(run)
+                and run["result"] is not None
+            )
+        return False
+
+    def check_action(self, action, parameters):
+        if action in (
+            "open",
+            "new_goal",
+            "permissions",
+            "pause",
+            "stop_run",
+            "answer",
+            "reply",
+            "next_request",
+            "message",
+            "stop_agent",
+            "transcript",
+            "plan",
+            "diff",
+            "output",
+            "apply",
+            "discard",
+            "back",
+        ):
+            # False passes the key on, so e.g. r still refreshes elsewhere.
+            return self.is_attached and self._offered(action, parameters)
+        return True
+
+    def _writing(self):
+        if self.mutating or self.awaiting_refresh:
+            self.app._message("Factory is still reading the last change.")
+            return True
+        return False
+
+    async def on_button_pressed(self, event):
+        button = event.button
+        if not isinstance(button, _Action):
+            return
+        event.stop()
+        target = getattr(event, "orch_target", None)
+        action = button.orch_action.partition("(")[0]
+        current = (
+            self._request
+            if action in ("answer", "reply")
+            else ((self._run["id"], self._agent) if self._run else None)
+        )
+        if action not in ("new_goal", "permissions", "back", "open") and (
+            target != current
+        ):
+            return
+        await self.run_action(button.orch_action)
+
+    # ---- selection -----------------------------------------------------------
+    def on_option_list_option_highlighted(self, event):
+        run_id = event.option.id
+        if run_id is None or run_id == self._selected:
+            return
+        self._selected = run_id
+        self._run = self._request = self._request_picked = self._agent = None
+        self._read_revision += 1
+        self._last_read = 0
+        self.query_one("#orch-scroll", VerticalScroll).scroll_home(animate=False)
+        self._render_main()
+        self._render_controls()
+        self.refresh_snapshot()
+
+    def action_open(self):
+        self.add_class("-detail")
+        if self.has_class("-narrow"):
+            self.call_after_refresh(self.query_one("#orch-agents").focus)
+            self.call_after_refresh(self._resized)
+        else:
+            self.query_one("#orch-agents").focus()
+        self._render_controls()
+
+    def on_option_list_option_selected(self, event):
+        self.action_open()
+
+    def on_data_table_row_highlighted(self, event):
+        if event.data_table.id != "orch-agents" or self._run is None:
+            return
+        key = event.row_key.value if event.row_key is not None else None
+        if key is not None and key != self._agent:
+            self._agent = key
+            self._request_picked = None
+            self._render_agent()
+            self._render_card(chosen=True)
+            self._render_controls()
+
+    def on_data_table_row_selected(self, event):
+        if event.data_table.id == "orch-agents":
+            event.stop()
+            self.action_transcript()
+
+    # ---- actions ---------------------------------------------------------------
+    def action_back(self):
+        self.remove_class("-detail")
+        self.query_one("#orch-runs").focus()
+        self._render_controls()
+
+    def action_permissions(self):
+        self.permissions = "auto" if self.permissions == "ask" else "ask"
+        self.app._message(
+            "New goals run agents without asking; network access still asks."
+            if self.permissions == "auto"
+            else "New goals ask before agents run commands."
+        )
+        self._render_controls()
+
+    def action_next_request(self):
+        requests = self._run["requests"]
+        shown = self._shown_request()
+        index = (requests.index(shown) + 1) % len(requests)
+        self._request_picked = requests[index]["id"]
+        self._render_card(chosen=True)
+        self._render_controls()
+
+    def _seen(self):
+        """Whether the whole question, and what a run grant covers, is on screen."""
+        card = self.query_one("#orch-card")
+        view = self.query_one("#orch-scroll")
+        return (
+            card.display
+            and card.region.area > 0
+            and view.region.contains_region(card.region)
+            and self.query_one("#orch-card-scroll").max_scroll_y == 0
+        )
+
+    def action_answer(self, answer):
+        if self._writing() or self._request is None:
+            return
+        seen = self._seen()
+        if seen and answer != "deny" and time.monotonic() < self._armed_at:
+            self.app._message("The question just changed: read it, then answer.")
+            return
+        run_id, request_id = self._request
+        if not seen:
+            request = self._shown_request()
+            self._push(
+                _AnswerReview(
+                    self._scope,
+                    self.snapshot["generation"],
+                    run_id,
+                    request_id,
+                    question_content(request, self._agent_record(request["agent_id"])),
+                )
+            )
+            return
+        self.write(
+            "orch_answer",
+            {
+                "run_id": run_id,
+                "request_id": request_id,
+                "answer": answer,
+                "message": "",
+            },
+            self.snapshot["generation"],
+            success=_ANSWERED[answer],
+        )
+
+    def _logged(self):
+        if constants.LOG_FILE or constants.DEBUG or self.app.devtools is not None:
+            self.app._message(_LOGGING)
+            return True
+        return False
+
+    def _push(self, screen):
+        screen.panel = self
+        self.app.push_screen(screen)
+        self.call_after_refresh(self._review_modals)
+
+    def action_reply(self):
+        if self._writing() or self._request is None or self._logged():
+            return
+        run_id, request_id = self._request
+        request = self._shown_request()
+        heading, wanted, _ = request_parts(
+            request, self._agent_record(request["agent_id"])
+        )
+
+        def build(text):
+            return (
+                "orch_answer",
+                {
+                    "run_id": run_id,
+                    "request_id": request_id,
+                    "answer": "deny",
+                    "message": text,
+                },
+                "Denied with your reply.",
+            )
+
+        self._push(
+            _TextInput(
+                self._scope,
+                self.snapshot["generation"],
+                run_id,
+                title="Deny and reply",
+                context=f"{heading}\n{_block(wanted)}",
+                label="Deny and send reply",
+                limit=protocol.ANSWER_BYTES,
+                build=build,
+                check=lambda run: (
+                    run is not None
+                    and any(item["id"] == request_id for item in run["requests"])
+                ),
+                gone=_error_text("request-gone"),
+            )
+        )
+
+    def action_message(self):
+        if self._writing() or self._logged():
+            return
+        run_id, agent_id = self._run["id"], self._agent
+
+        def build(text):
+            return (
+                "orch_message",
+                {"run_id": run_id, "agent_id": agent_id, "text": text},
+                "Message sent.",
+            )
+
+        name = _line(self._agent_record()["name"])
+        self._push(
+            _TextInput(
+                self._scope,
+                self.snapshot["generation"],
+                run_id,
+                title=f"Message the {name} agent",
+                context="It is added to the agent's current work.",
+                label="Send",
+                limit=protocol.MESSAGE_BYTES,
+                build=build,
+                check=lambda run: (
+                    run is not None
+                    and any(
+                        agent["id"] == agent_id and not _finished(agent)
+                        for agent in run["agents"]
+                    )
+                ),
+                gone=_error_text("agent-finished"),
+            )
+        )
+
+    def _confirm(self, *, title, text, label, action, payload, check):
+        self._push(
+            _Confirm(
+                self._scope,
+                self.snapshot["generation"],
+                self._run["id"],
+                title=title,
+                text=text,
+                label=label,
+                action=action,
+                payload=payload,
+                check=check,
+            )
+        )
+
+    def action_stop_agent(self):
+        if self._writing():
+            return
+        run_id, agent_id = self._run["id"], self._agent
+        name = _line(self._agent_record()["name"])
+        self._confirm(
+            title=f"Stop the {name} agent?",
+            text="Its task is skipped and its changes are not used.",
+            label="Stop agent",
+            action="orch_stop_agent",
+            payload={"run_id": run_id, "agent_id": agent_id},
+            check=lambda run: (
+                run is not None
+                and any(
+                    agent["id"] == agent_id and not _finished(agent)
+                    for agent in run["agents"]
+                )
+            ),
+        )
+
+    def action_stop_run(self):
+        if self._writing():
+            return
+        self._confirm(
+            title="Stop this run?",
+            text=f"{_line(self._run['title'])}\n\nEvery agent ends and the run's "
+            "results are removed. Your checkout is not changed.",
+            label="Stop run",
+            action="orch_stop",
+            payload={"run_id": self._run["id"]},
+            check=lambda run: run is not None and _active(run),
+        )
+
+    def action_discard(self):
+        if self._writing():
+            return
+        self._confirm(
+            title="Discard this run's results?",
+            text=f"{_line(self._run['title'])}\n\nThe combined changes are removed "
+            "and cannot be applied afterwards. Your checkout is not changed.",
+            label="Discard",
+            action="orch_discard",
+            payload={"run_id": self._run["id"]},
+            check=lambda run: run is not None and run["result"] is not None,
+        )
+
+    def action_pause(self):
+        if self._writing():
+            return
+        action = "orch_resume" if self._run["paused"] else "orch_pause"
+        self.write(
+            action,
+            {"run_id": self._run["id"]},
+            self.snapshot["generation"],
+            success="Resumed." if self._run["paused"] else "Paused.",
+        )
+
+    def action_plan(self):
+        self._push(_PlanReview(self._scope, self.snapshot["generation"], self._run))
+
+    def action_apply(self):
+        if self._writing():
+            return
+        if self._run["state"] == "awaiting_plan":
+            self.action_plan()
+        else:
+            self._push(
+                _ApplyReview(self._scope, self.snapshot["generation"], self._run)
+            )
+
+    def _pages(self, *, title, action, payload, follow=False, head=None):
+        screen = _PagedText(
+            self._scope,
+            self.snapshot["generation"],
+            payload["run_id"],
+            title=title,
+            action=action,
+            payload=payload,
+            follow=follow,
+        )
+        screen.head = head
+        self._push(screen)
+
+    def action_diff(self):
+        self._pages(
+            title=f"Combined diff · {_line(self._run['title'])}",
+            action="orch_diff",
+            payload={"run_id": self._run["id"]},
+            head=self._run["result"]["head"],
+        )
+
+    def action_output(self):
+        checks = [
+            check
+            for check in self._run["result"]["checks"]
+            if check["state"] in ("passed", "failed", "timeout")
+        ]
+        # A failed check is the one worth reading; "o" again shows the next.
+        checks.sort(key=lambda check: check["state"] == "passed")
+        run_id, index = self._output
+        index = (index + 1) % len(checks) if run_id == self._run["id"] else 0
+        self._output = (self._run["id"], index)
+        name = checks[index]["name"]
+        place = f" ({index + 1} of {len(checks)})" if len(checks) > 1 else ""
+        self._pages(
+            title=f"Check output · {_line(name)}{place}",
+            action="orch_output",
+            payload={"run_id": self._run["id"], "check": name},
+        )
+
+    def action_transcript(self):
+        agent = self._agent_record()
+        if agent is None or self.snapshot is None:
+            return
+        self._pages(
+            title=f"{_line(agent['name'])} · transcript · {_line(self._run['title'])}",
+            action="orch_transcript",
+            payload={"run_id": self._run["id"], "agent_id": agent["id"]},
+            follow=True,
+        )
+
+    def action_new_goal(self):
+        if self._opening or self._logged():
+            return
+        if any(isinstance(screen, _GoalForm) for screen in self._modals()):
+            return
+        self._opening = True
+        self._connect(self._scope)
+
+    @work(thread=True, group="factory-orch-connect", exit_on_error=False)
+    def _connect(self, scope):
+        """Start the coordinator if needed: the user asked for a new goal."""
+        app = self.app
+        snapshot, code = None, None
+        try:
+            box = app.backend.box
+            path, data = box.find_workspace(workspace_id=scope[0])
+            if path is None or not data or data.get("id") != scope[0]:
+                raise _client().FactoryError("unavailable")
+            _daemon().ensure(box, path, data)
+            snapshot = _client().orch(
+                scope[0], "orch_snapshot", state_root=box.state_root()
+            )
+        except Exception as error:
+            code = getattr(error, "code", "unavailable")
+        if app.is_running:
+            app.call_from_thread(self._connected, scope, snapshot, code)
+
+    def _connected(self, scope, snapshot, code):
+        self._opening = False
+        if not self.is_attached or scope != self._scope or not self._current():
+            return
+        if snapshot is None:
+            message = _error_text(code)
+            self.app._message(message)
+            self.app.notify(message, severity="warning", markup=False)
+            return
+        if self.app.screen is not self.screen or not self._pane_active():
+            return
+        if self.snapshot is None:
+            self.snapshot, self._offline = snapshot, None
+            self._selected = default_run(snapshot["runs"])
+            self._render_all()
+        receipt = self._receipts.get(scope[0])
+        newest = snapshot["runs"][0] if snapshot["runs"] else None
+        self._push(
+            _GoalForm(
+                scope,
+                snapshot["generation"],
+                goal=self._drafts.get(scope[0], ""),
+                permissions=self.permissions,
+                receipt=receipt is not None,
+                newest=f"{newest['title']} ({newest['summary']})" if newest else "",
+            )
+        )
+        self._last_read = 0
+        self.refresh_snapshot()
+
+    # ---- requests that run off the UI thread ----------------------------------------
+    @work(thread=True, group="factory-orch-models", exit_on_error=False)
+    def read_models(self, form):
+        app = self.app
+        for _ in range(30):
+            data, code = None, None
+            try:
+                data = _client().orch(
+                    form.scope[0],
+                    "orch_models",
+                    state_root=app.backend.box.state_root(),
+                )
+            except Exception as error:
+                code = getattr(error, "code", "unavailable")
+            if form.closed or not app.is_running:
+                return
+            if data is None or data["state"] != "loading":
+                break
+            time.sleep(1)
+        if data is not None and data["state"] == "loading":
+            data, code = None, "orch-models"
+        app.call_from_thread(form.show_models, data, code)
+
+    def read_page(self, screen):
+        self._read_page(screen, screen.position)
+
+    @work(thread=True, group="factory-orch-page", exit_on_error=False)
+    def _read_page(self, screen, offset):
+        app = self.app
+        data, code = None, None
+        try:
+            data = _client().orch(
+                screen.scope[0],
+                screen.action_name,
+                {**screen.payload, "offset": offset},
+                state_root=app.backend.box.state_root(),
+                generation=screen.generation,
+            )
+            if screen.action_name == "orch_diff" and data["head"] != screen.head:
+                data, code = None, "digest-mismatch"
+        except Exception as error:
+            code = getattr(error, "code", "unavailable")
+        if app.is_running:
+            app.call_from_thread(screen.add, data, code)
+
+    def write(self, action, payload, generation, *, done=None, success=""):
+        """Send one change the user just asked for. It is never sent again."""
+        if not self.writable(generation):
+            return False
+        self.mutating = True
+        self._read_revision += 1
+        self._render_controls()
+        self._send(self._scope, action, payload, generation, done, success)
+        return True
+
+    @work(thread=True, group="factory-orch-write", exit_on_error=False)
+    def _send(self, scope, action, payload, generation, done, success):
+        app = self.app
+        code = None
+        try:
+            _client().orch(
+                scope[0],
+                action,
+                payload,
+                state_root=app.backend.box.state_root(),
+                generation=generation,
+            )
+        except Exception as error:
+            code = getattr(error, "code", "unverified")
+        if app.is_running:
+            app.call_from_thread(self._sent, scope, done, success, code)
+
+    def _sent(self, scope, done, success, code):
+        self.mutating = False
+        if not self.is_attached:
+            return
+        if scope == self._scope:
+            self.awaiting_refresh = True
+            message = success
+            if code is not None:
+                message = _UNCONFIRMED if code == "unverified" else _error_text(code)
+                self.app.notify(message, severity="warning", markup=False)
+            self.app._message(message)
+            self._render_controls()
+        if done is not None:
+            done(code)
+        self._last_read = 0
+        self.refresh_snapshot()
+
+    def start(self, form, inputs):
+        if (
+            self.mutating
+            or self.awaiting_refresh
+            or self.app.read_only
+            or not self._current()
+            or form.scope != self._scope
+        ):
+            return False
+        self.mutating = True
+        self._read_revision += 1
+        self._render_controls()
+        self._start(form, self._scope, inputs, self._receipts.get(self._scope[0]))
+        return True
+
+    @work(thread=True, group="factory-orch-write", exit_on_error=False)
+    def _start(self, form, scope, inputs, receipt):
+        app = self.app
+        code = run_id = key = None
+        try:
+            client = _client()
+            box = app.backend.box
+            path, data = box.find_workspace(workspace_id=scope[0])
+            if path is None or not data or data.get("id") != scope[0]:
+                raise client.FactoryError("unavailable")
+            _daemon().ensure(box, path, data)
+            snapshot = client.orch(
+                scope[0], "orch_snapshot", state_root=box.state_root()
+            )
+            generation = snapshot["generation"]
+            # The same inputs keep their key, so a lost reply cannot start twice.
+            if (
+                receipt is not None
+                and receipt[0] == inputs
+                and receipt[1].partition(".")[0] == generation
+            ):
+                key = receipt[1]
+            else:
+                key = client.new_review_request_key(generation)
+            run_id = client.orch(
+                scope[0],
+                "orch_start",
+                {"request_key": key, **inputs},
+                state_root=box.state_root(),
+                generation=generation,
+            )["run_id"]
+        except Exception as error:
+            code = getattr(error, "code", "unverified")
+        if app.is_running:
+            app.call_from_thread(self._started, form, scope, inputs, key, run_id, code)
+
+    def _started(self, form, scope, inputs, key, run_id, code):
+        self.mutating = False
+        if not self.is_attached:
+            return
+        if code == "unverified" and key is not None:
+            self._receipts[scope[0]] = (inputs, key)
+        elif code is None:
+            self._receipts.pop(scope[0], None)
+            self._drafts.pop(scope[0], None)
+        if scope == self._scope:
+            self.awaiting_refresh = True
+            if code is None:
+                self._selected, self._run, self._agent = run_id, None, None
+                self.add_class("-detail")
+                self.app._message(f"Run started: {run_id}")
+            self._render_controls()
+        if not form.closed:
+            form.started(code)
+        elif code is not None:
+            message = (
+                "A Factory start was not confirmed. Check the run list."
+                if code == "unverified"
+                else _error_text(code)
+            )
+            self.app._message(message)
+            self.app.notify(message, severity="warning", markup=False)
+        self._last_read = 0
+        self.refresh_snapshot()

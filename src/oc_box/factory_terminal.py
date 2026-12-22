@@ -12,6 +12,7 @@ if __package__:
         factory_edit,
         factory_mcp,
         factory_native,
+        factory_orch_protocol,
         factory_service,
         workspace_service,
     )
@@ -20,6 +21,7 @@ else:
     import factory_edit
     import factory_mcp
     import factory_native
+    import factory_orch_protocol
     import factory_service
     import workspace_service
 
@@ -42,6 +44,7 @@ class OwnerMenu:
         self._ready = Event()
         self._exited = Event()
         self._thread = None
+        self._joined = False  # another coordinator already served this workspace
 
     def start(self):
         if not self.owner.ready or self.owner.closing:
@@ -53,6 +56,7 @@ class OwnerMenu:
             is not None
         ):
             # An explicitly started coordinator has its own lifecycle.
+            self._joined = True
             return
         self._thread = Thread(target=self._serve, name="oc-box-factory-owner")
         self._thread.start()
@@ -90,9 +94,12 @@ class OwnerMenu:
             view = factory_client.snapshot(
                 self.data["id"], state_root=self.box.state_root()
             )
-            if view is not None and any(
-                isinstance(row, dict) and row.get("state") in _UNFINISHED
-                for row in view["runs"]
+            if view is not None and (
+                any(
+                    isinstance(row, dict) and row.get("state") in _UNFINISHED
+                    for row in view["runs"]
+                )
+                or self._orchestrating(view)
             ):
                 print(
                     "oc-box: Stopping Factory. Unfinished runs are interrupted and "
@@ -103,6 +110,43 @@ class OwnerMenu:
             if self._thread.ident is not None:
                 self._thread.join()
             self._thread = None
+        elif self._joined:
+            self._joined = False
+            self._release_orchestrator()
+
+    def _orchestrator(self, action, *, generation=None):
+        return factory_client.orch(
+            self.data["id"],
+            action,
+            state_root=self.box.state_root(),
+            generation=generation,
+        )
+
+    def _orchestrating(self, view):
+        """Whether agents of this window's own coordinator would be cut off."""
+        if "orchestrate" not in view.get("capabilities", ()):
+            return False
+        try:
+            runs = self._orchestrator("orch_snapshot")["runs"]
+        except factory_client.FactoryError:
+            return False
+        return any(
+            row["state"] not in (*factory_orch_protocol.FINISHED_STATES, "ready")
+            for row in runs
+        )
+
+    def _release_orchestrator(self):
+        """Ask an idle background coordinator to exit; it refuses with open runs."""
+        try:
+            view = self._orchestrator("orch_snapshot")
+            self._orchestrator("orch_shutdown", generation=view["generation"])
+        except factory_client.FactoryError as error:
+            if error.code == "not-stoppable":
+                print(
+                    "oc-box: Factory has unfinished runs and keeps running in the "
+                    "background. Follow them with /factory or oc-box manage.",
+                    flush=True,
+                )
 
 
 def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled):
@@ -175,6 +219,27 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
             view = factory_client.snapshot(workspace_id, state_root=state_root)
             if view is None:
                 raise factory_client.FactoryError("unavailable")
+            if "orchestrate" in view.get("capabilities", ()):
+                if __package__:
+                    from . import factory_terminal_orch
+                else:
+                    import factory_terminal_orch
+                if (
+                    factory_terminal_orch.menu(
+                        box,
+                        path,
+                        data,
+                        show=show,
+                        ask=ask,
+                        checked=lambda: verified(attached),
+                        pick_models=_pick_models,
+                    )
+                    != factory_terminal_orch.WORKFLOWS
+                ):
+                    return
+                view = factory_client.snapshot(workspace_id, state_root=state_root)
+                if view is None:
+                    raise factory_client.FactoryError("unavailable")
             generation = view["generation"]
             paused = view.get("paused") is True
             show(
