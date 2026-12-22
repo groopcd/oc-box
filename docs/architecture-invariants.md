@@ -326,6 +326,25 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Factory state files:** Write `runs-v2.json`; only read the released
   `runs.json`, so a rollback keeps a file the earlier release accepts. A new
   incompatible record shape needs a new file name, not an edit in place.
+- **Factory agent sandbox (`factory_sandbox.py`, `factory_relay.py`,
+  `factory_agent.py`, `factory_result.py`):** An agent runs stock OpenCode in
+  private user, mount, network, IPC and UTS namespaces, with Landlock ABI 9
+  (Linux 7.1) and a seccomp filter. Every step must succeed or nothing runs;
+  never add a weaker fallback. The project, the workspace home (except listed
+  toolchain folders), added volumes and private system files are hidden, and
+  only the agent's folder is writable.
+  - The private copy holds only what is reachable from the pinned commit. Do not
+    use a local clone: it copies staged and stashed content.
+  - The only ways out are coordinator sockets. The relay holds the model key,
+    forwards only allowlisted, re-serialized requests (no provider-side tools or
+    remote URLs) and refuses OAuth sign-ins. Package registries are reachable
+    only during preparation, before the agent first starts.
+  - Never run host Git or any unsandboxed process in an agent's folder, and
+    never read a file there by path. Results leave as a bundle from the
+    sandbox's standard output, checked in a second throwaway sandbox.
+  - Stop every process of a launch before collecting or removing its folder;
+    keep the folder if that cannot be confirmed. Server replies, exports, paths
+    and command output are untrusted. OpenCode prompts are not a boundary.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,

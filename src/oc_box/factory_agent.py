@@ -1,0 +1,940 @@
+"""Run one Factory agent in its sandbox, from private copy to result bundle.
+
+Runs inside the workspace container, outside the sandbox. Host-side Git only
+reads the user's own checkout. Everything that touches the agent's folder runs
+inside the sandbox. One owner per ``Agent``; it is not thread-safe.
+"""
+
+import base64
+import contextlib
+import http.client
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from urllib.parse import urlencode
+
+if __package__:
+    from . import factory_relay, factory_result, factory_sandbox
+else:
+    import factory_relay
+    import factory_result
+    import factory_sandbox
+
+
+OPENCODE = "/opt/oc-box/runtime/bin/opencode"
+# Ports on the private loopback of each sandbox.
+MODEL_PORT, PROXY_PORT, SERVER_PORT = 47811, 47812, 47813
+_GIT = "/usr/bin/git"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
+_SESSION = re.compile(r"ses_[A-Za-z0-9]{1,64}")
+_BUNDLE_LIMIT = 256 * 1024 * 1024
+_REVIEW_LIMIT = 32 * 1024 * 1024
+_REPLY_LIMIT = 8 * 1024 * 1024
+_EXPORT_LIMIT = 64 * 1024 * 1024
+_OUTPUT_LIMIT = 64 * 1024
+_TAG_LIMIT = 5000
+
+REASONS = {
+    "agent": "Use short run and agent names made of letters, digits, '.', '_' or '-'.",
+    "project": "The project must be the top folder of a Git repository.",
+    "commit": "The requested commit does not exist in the project.",
+    "opencode": "OpenCode is not installed where a sandboxed agent can run it.",
+    "exists": "An agent with this name already exists in this run.",
+    "clone": "The agent's private copy could not be created.",
+    "state": "This action does not fit the agent's current state.",
+    "prepare": "The dependency command could not be run.",
+    "server": "The agent's OpenCode server did not start or has stopped.",
+    "api": "The agent's OpenCode server gave no usable reply.",
+    "survivors": "Some agent processes could not be stopped; its folder was kept.",
+    "bundle": "The agent's commits could not be collected safely.",
+    "remove": "The agent folder could not be removed completely.",
+}
+
+
+class AgentError(Exception):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(REASONS[code])
+
+
+@dataclass(frozen=True)
+class Checkout:
+    commit: str
+    dirty: bool  # uncommitted changes exist and the agent does not have them
+
+
+@dataclass(frozen=True)
+class Step:
+    """One dependency command. ``returncode`` is None when it timed out."""
+
+    argv: tuple
+    returncode: int | None
+    output: str = field(repr=False)
+
+
+# ---- the user's checkout, read only -------------------------------------------
+_ORIGINAL_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "HOME": "/nonexistent",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_OPTIONAL_LOCKS": "0",  # never refresh the user's index
+    "GIT_ALLOW_PROTOCOL": "",
+}
+
+
+def _original_command(project, *args):
+    return [
+        _GIT,
+        "--no-pager",
+        "-C",
+        project,
+        "-c",
+        "safe.directory=" + project,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+        *args,
+    ]
+
+
+def _original_git(project, *args, code="project"):
+    try:
+        done = subprocess.run(
+            _original_command(project, *args),
+            env=_ORIGINAL_ENV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise AgentError(code) from None
+    if done.returncode:
+        raise AgentError(code)
+    return done.stdout.decode("utf-8", "surrogateescape")
+
+
+@contextlib.contextmanager
+def _original_pack(project, objects):
+    """Stream only what is reachable from ``objects``.
+
+    A local clone would also copy staged, stashed and unreachable content.
+    """
+    pack = subprocess.Popen(
+        _original_command(project, "pack-objects", "--revs", "--stdout", "-q"),
+        env=_ORIGINAL_ENV,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        with contextlib.suppress(BrokenPipeError):
+            pack.stdin.write("".join(f"{item}\n" for item in objects).encode())
+            pack.stdin.close()
+        yield pack.stdout
+    finally:
+        pack.stdout.close()
+        if pack.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                pack.wait(30)
+            pack.kill()
+        pack.wait()
+
+
+@dataclass(frozen=True)
+class _Original:
+    commit: str
+    dirty: bool
+    object_format: str
+    shallow: str
+    tags: tuple  # (object, ref)
+    hidden: tuple  # Git folders outside the project that agents must not see
+
+
+def _inspect(project, revision):
+    top = _original_git(project, "rev-parse", "--show-toplevel").rstrip("\n")
+    if os.path.realpath(top) != project:
+        raise AgentError("project")
+    commit = _original_git(
+        project,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        f"{revision}^{{commit}}",
+        code="commit",
+    ).strip()
+    if not _OBJECT.fullmatch(commit):
+        raise AgentError("commit")
+    dirty = bool(
+        _original_git(
+            project,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignore-submodules=all",
+        )
+    )
+    object_format = _original_git(project, "rev-parse", "--show-object-format").strip()
+    common = os.path.realpath(
+        _original_git(
+            project, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        ).rstrip("\n")
+    )
+    stores = [common]
+    with contextlib.suppress(FileNotFoundError):
+        with open(os.path.join(common, "objects/info/alternates")) as handle:
+            stores += [
+                os.path.realpath(os.path.join(common, "objects", line.rstrip("\n")))
+                for line in handle
+                if line.strip() and not line.startswith("#")
+            ]
+    shallow = ""
+    with contextlib.suppress(FileNotFoundError):
+        with open(os.path.join(common, "shallow")) as handle:
+            shallow = handle.read()
+    tags = []
+    for line in _original_git(
+        project,
+        "for-each-ref",
+        f"--merged={commit}",
+        f"--count={_TAG_LIMIT}",
+        "--format=%(objectname) %(refname)",
+        "refs/tags",
+    ).splitlines():
+        oid, _, ref = line.partition(" ")
+        if _OBJECT.fullmatch(oid) and ref.startswith("refs/tags/"):
+            tags.append((oid, ref))
+    hidden = tuple(
+        path
+        for path in stores
+        if not factory_sandbox.inside(path, project) and os.path.isdir(path)
+    )
+    return _Original(commit, dirty, object_format, shallow, tuple(tags), hidden)
+
+
+# ---- processes of one launch ---------------------------------------------------
+def _members(gid):
+    """Processes whose user namespace maps the group made for one launch."""
+    for name in os.listdir("/proc"):
+        if name.isdigit() and _belongs(int(name), gid):
+            yield int(name)
+
+
+def _belongs(pid, gid):
+    try:
+        with open(f"/proc/{pid}/gid_map") as handle:
+            fields = handle.read(128).split()
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            state = handle.read(512).rpartition(b") ")[2][:1]
+    except OSError:
+        return False
+    return len(fields) == 3 and fields[0] == str(gid) and state not in (b"Z", b"X")
+
+
+def _send(pid, gid, number):
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        # Checked after opening, so a recycled process ID cannot be hit.
+        if _belongs(pid, gid):
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(descriptor, number)
+    finally:
+        os.close(descriptor)
+
+
+def reap(gid, rounds=500):
+    """Kill everything from one launch, however it detached. True when none is left.
+
+    Members are stopped before any is killed, so a forking process cannot stay
+    ahead of the sweep.
+    """
+    stopped = set()
+    for _ in range(rounds):
+        members = set(_members(gid))
+        if not members:
+            return True
+        fresh = members - stopped
+        for pid in fresh or members:
+            _send(pid, gid, signal.SIGSTOP if fresh else signal.SIGKILL)
+        stopped |= fresh
+        if not fresh:
+            time.sleep(0.02)
+    return False
+
+
+# ---- scripts that run inside the sandbox --------------------------------------
+_CLONE_SCRIPT = r"""set -eu
+export GIT_CONFIG_GLOBAL=/dev/null
+git init -q --object-format="$2" clone
+cd clone
+git index-pack --stdin >/dev/null
+[ ! -f ../setup/shallow ] || cp ../setup/shallow .git/shallow
+git update-ref refs/heads/factory "$1"
+git symbolic-ref HEAD refs/heads/factory
+git update-ref --stdin <../setup/refs
+git reset -q --hard
+git config user.name "oc-box agent $3"
+git config user.email "$3@agents.invalid"
+mkdir -p .git/info
+printf 'node_modules/\n__pycache__/\n.venv/\n' >>.git/info/exclude
+rm -rf ../setup
+"""
+_STATUS_SCRIPT = r"""set -eu
+export GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+cd clone
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    -c user.name="oc-box agent" -c user.email=agent@agents.invalid "$@"
+}
+if [ "$2" = 1 ] && [ -n "$(g status --porcelain)" ]; then
+  g add -A
+  g commit -q --no-verify -m "Factory: uncommitted agent work"
+fi
+[ -z "$(g status --porcelain)" ] || echo uncommitted
+g rev-list --count "$1..HEAD"
+"""
+
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        directory, name = os.path.split(self.unix_path)
+        descriptor = os.open(directory, os.O_PATH | os.O_DIRECTORY)
+        try:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(f"/proc/self/fd/{descriptor}/{name}")
+        finally:
+            os.close(descriptor)
+
+
+def _tool_paths(tools):
+    found = [p for p in tools if p.endswith(("/.cargo/bin", "/.bun/bin", "/.deno/bin"))]
+    for path in tools:
+        if path.endswith("/.nvm/versions"):
+            versions = []
+            with contextlib.suppress(OSError):
+                for name in os.listdir(os.path.join(path, "node")):
+                    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", name)
+                    if match:
+                        versions.append((tuple(map(int, match.groups())), name))
+            if versions:
+                found.append(os.path.join(path, "node", max(versions)[1], "bin"))
+    return found
+
+
+def _remove_tree(path):
+    """Delete an agent folder once nothing from the agent is running."""
+    if not os.path.lexists(path):
+        return
+    try:
+        os.chmod(path, 0o700)
+        for directory, names, _ in os.walk(path):
+            for name in names:
+                child = os.path.join(directory, name)
+                if not os.path.islink(child):
+                    os.chmod(child, 0o700)
+        shutil.rmtree(path)
+    except (OSError, RecursionError):
+        raise AgentError("remove") from None
+
+
+class Agent:
+    """One agent: ``create``, optionally ``prepare``, ``start``, ``prompt`` and
+    ``wait``, then ``stop``, ``collect`` and ``cleanup``.
+    """
+
+    def __init__(
+        self, root, run, name, project, route, *, home=None, opencode=OPENCODE
+    ):
+        if not all(_NAME.fullmatch(part) for part in (run, name)):
+            raise AgentError("agent")
+        self.name, self.route = name, route
+        self.home = os.path.realpath(home or os.path.expanduser("~"))
+        self.project = os.path.realpath(project)
+        self.opencode = os.path.realpath(opencode)
+        self.directory = os.path.join(os.path.realpath(root), run, name)
+        self.box = os.path.join(self.directory, "box")  # all the agent can write
+        self.clone = os.path.join(self.box, "clone")
+        self.venv = os.path.join(self.box, "venv")
+        self._ctl = os.path.join(self.directory, "ctl")
+        self._review = os.path.join(self.directory, "review")
+        self._results = os.path.join(self.directory, "result")
+        self._token = secrets.token_urlsafe(32)
+        self._password = secrets.token_urlsafe(32)
+        self._gids = set()
+        self._server = self._relay = self._original = None
+        self._owned = False  # only a folder this object made may be removed
+        self.state = "new"
+        self.relay_stats, self.egress_events = {}, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def _require(self, *states):
+        if self.state not in states:
+            raise AgentError("state")
+
+    # ---- launching ------------------------------------------------------------
+    def environment(self, box=None):
+        box = box or self.box
+        tools = factory_sandbox.toolchain_dirs(self.home, self.project)
+        venv = os.path.join(box, "venv")
+        paths = _tool_paths(tools)
+        env = {
+            "HOME": os.path.join(box, "home"),
+            "LANG": "C.UTF-8",
+            "TMPDIR": "/tmp",
+            "UV_PROJECT_ENVIRONMENT": venv,
+            "UV_PYTHON_DOWNLOADS": "never",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "1",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
+        }
+        for kind in ("config", "data", "cache", "state"):
+            env[f"XDG_{kind.upper()}_HOME"] = os.path.join(box, kind)
+        if os.path.isdir(os.path.join(venv, "bin")):
+            env["VIRTUAL_ENV"] = venv
+            paths.insert(0, os.path.join(venv, "bin"))
+        for suffix, variable in (
+            ("/.rustup", "RUSTUP_HOME"),
+            ("/.local/share/uv/python", "UV_PYTHON_INSTALL_DIR"),
+        ):
+            for tool in tools:
+                if tool.endswith(suffix):
+                    env[variable] = tool
+        paths += [
+            os.path.join(factory_sandbox.RUNTIME_DIR, "bin"),
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ]
+        env["PATH"] = ":".join(paths)
+        return env
+
+    def _spec(self, argv, *, box=None, env=None, cwd=None, forward=None, api_fd=None):
+        box = box or self.box
+        gid = 200000 + secrets.randbelow(2**31 - 300000)
+        self._gids.add(gid)
+        return {
+            "agent_dir": box,
+            "project": self.project,
+            "home": self.home,
+            "hide": list(self._original.hidden) if self._original else [],
+            "cwd": cwd or box,
+            "argv": argv,
+            "env": env or self.environment(box),
+            "gid": gid,
+            "forward": {str(port): path for port, path in (forward or {}).items()},
+            "api_fd": api_fd,
+            "server_port": SERVER_PORT,
+        }
+
+    def _reap(self):
+        for gid in list(self._gids):
+            if not reap(gid):
+                raise AgentError("survivors")
+            self._gids.discard(gid)
+
+    def _run(
+        self, argv, *, timeout=600, limit=_OUTPUT_LIMIT, tail=False, stdin=None, **spec
+    ):
+        """Run one command to completion inside the sandbox.
+
+        Returns its status (None on timeout), bounded output and whether output
+        was cut. Nothing it started survives.
+        """
+        spec = self._spec(argv, **spec)
+        process = factory_sandbox.spawn(
+            spec,
+            stdin=subprocess.DEVNULL if stdin is None else stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if tail else subprocess.DEVNULL,
+        )
+        output, cut = bytearray(), []
+
+        def drain():
+            for chunk in iter(lambda: process.stdout.read1(65536), b""):
+                output.extend(chunk)
+                if len(output) > limit:
+                    cut.append(True)
+                    if tail:
+                        del output[:-limit]
+                    else:
+                        output.clear()
+                        process.kill()
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            status = process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            status = None
+        finally:
+            process.kill()
+            process.wait()
+            self._reap()  # also closes pipes held by anything left behind
+            reader.join(30)
+            process.stdout.close()
+        return status, bytes(output), bool(cut)
+
+    def _check_opencode(self):
+        if not os.access(self.opencode, os.X_OK) or not any(
+            factory_sandbox.inside(self.opencode, parent)
+            for parent in factory_sandbox.SYSTEM_DIRS
+        ):
+            raise AgentError("opencode")
+
+    def _preflight(self):
+        """Build the full sandbox once, so a missing feature refuses up front."""
+        model = os.path.join(self._ctl, "preflight.sock")
+        api = os.path.join(self._ctl, "preflight-api.sock")
+        with (
+            factory_relay.unix_listener(model),
+            factory_relay.unix_listener(api) as listener,
+        ):
+            status, _, _ = self._run(
+                ["/bin/sh", "-c", ":"],
+                forward={MODEL_PORT: model},
+                api_fd=listener.fileno(),
+            )
+        os.unlink(model)
+        os.unlink(api)
+        if status != 0:
+            raise factory_sandbox.Refused("setup")
+
+    # ---- the private copy ------------------------------------------------------
+    def create(self, revision="HEAD"):
+        """Refuse, or make the agent's private copy of one committed state."""
+        self._require("new")
+        factory_sandbox.check_host()
+        factory_sandbox.check_layout(self.box, self.project, self.home)
+        self._check_opencode()
+        self._original = _inspect(self.project, revision)
+        os.makedirs(os.path.dirname(self.directory), 0o700, exist_ok=True)
+        try:
+            os.mkdir(self.directory, 0o700)
+        except FileExistsError:
+            raise AgentError("exists") from None
+        self._owned = True
+        try:
+            for name in ("home", "config", "data", "cache", "state", "tmp", "setup"):
+                os.makedirs(os.path.join(self.box, name), 0o700)
+            os.mkdir(self._ctl, 0o700)
+            os.mkdir(self._results, 0o700)
+            self._preflight()
+            self._copy()
+        except BaseException:
+            self._reap()
+            _remove_tree(self.directory)
+            raise
+        self.state = "ready"
+        return Checkout(self._original.commit, self._original.dirty)
+
+    def _copy(self):
+        original = self._original
+        setup = os.path.join(self.box, "setup")
+        with open(os.path.join(setup, "refs"), "x", errors="surrogateescape") as handle:
+            handle.writelines(f"create {ref} {oid}\n" for oid, ref in original.tags)
+        if original.shallow:
+            with open(os.path.join(setup, "shallow"), "x") as handle:
+                handle.write(original.shallow)
+        wanted = [original.commit, *(oid for oid, _ in original.tags)]
+        with _original_pack(self.project, wanted) as pack:
+            status, _, _ = self._run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    _CLONE_SCRIPT,
+                    "sh",
+                    original.commit,
+                    original.object_format,
+                    self.name,
+                ],
+                stdin=pack,
+                timeout=1800,
+            )
+        if status != 0:
+            raise AgentError("clone")
+
+    # ---- dependencies ---------------------------------------------------------
+    def prepare(self, commands, *, timeout=900):
+        """Run dependency commands that may reach the package registries only.
+
+        Only possible before the agent first starts, so model-written code never
+        runs with that route open.
+        """
+        self._require("ready")
+        path = os.path.join(self._ctl, "registry.sock")
+        proxy = factory_relay.EgressProxy(path, factory_relay.REGISTRY_HOSTS)
+        address = f"http://127.0.0.1:{PROXY_PORT}"
+        steps = []
+        try:
+            for argv in commands:
+                env = self.environment()
+                for name in ("HTTPS_PROXY", "HTTP_PROXY"):
+                    env[name] = env[name.lower()] = address
+                env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+                env["npm_config_ignore_scripts"] = "true"
+                env["npm_config_audit"] = env["npm_config_fund"] = "false"
+                env["npm_config_update_notifier"] = "false"
+                status, output, _ = self._run(
+                    ["/usr/bin/env", "--", *argv],
+                    env=env,
+                    cwd=self.clone,
+                    forward={PROXY_PORT: path},
+                    timeout=timeout,
+                    tail=True,
+                )
+                steps.append(
+                    Step(tuple(argv), status, output.decode("utf-8", "replace"))
+                )
+        finally:
+            proxy.close()
+            self.egress_events = list(proxy.events)
+        return steps
+
+    # ---- server ---------------------------------------------------------------
+    def opencode_config(self):
+        route = self.route
+        return {
+            "update": "disable",
+            "model": f"{route.provider}/{route.model}",
+            "providers": {
+                route.provider: {
+                    "package": factory_relay.APIS[route.api].package,
+                    "settings": {
+                        "baseURL": f"http://127.0.0.1:{MODEL_PORT}/"
+                        + factory_relay.ROUTE,
+                        "apiKey": self._token,  # opens the relay, not the provider
+                    },
+                    "models": {
+                        route.model: {
+                            "name": route.model,
+                            "limit": {
+                                "context": route.context,
+                                "output": route.output,
+                            },
+                        }
+                    },
+                }
+            },
+        }
+
+    def start(self, *, timeout=90):
+        """Start this agent's private, unmodified OpenCode server."""
+        self._require("ready")
+        model = os.path.join(self._ctl, "model.sock")
+        self._relay = factory_relay.ModelRelay(model, self.route, self._token)
+        env = self.environment()
+        env["OPENCODE_PASSWORD"] = self._password
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
+        self.state = "running"
+        try:
+            api = os.path.join(self._ctl, "api.sock")
+            with factory_relay.unix_listener(api) as listener:
+                spec = self._spec(
+                    [
+                        self.opencode,
+                        "serve",
+                        "--stdio",
+                        "--hostname",
+                        "127.0.0.1",
+                        "--port",
+                        str(SERVER_PORT),
+                    ],
+                    env=env,
+                    cwd=self.clone,
+                    forward={MODEL_PORT: model},
+                    api_fd=listener.fileno(),
+                )
+                # Closing stdin stops the server, also if this process dies.
+                self._server = factory_sandbox.spawn(
+                    spec,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            self._await_server(time.monotonic() + timeout)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _await_server(self, deadline):
+        descriptor = self._server.stdout.fileno()
+        received = b""
+        while b"\n" not in received:
+            left = deadline - time.monotonic()
+            if left <= 0 or len(received) > 65536:
+                raise AgentError("server")
+            if select.select([descriptor], [], [], min(left, 1))[0]:
+                chunk = os.read(descriptor, 4096)
+                if not chunk:
+                    raise AgentError("server")
+                received += chunk
+        stream = self._server.stdout
+
+        def discard():
+            with contextlib.suppress(OSError, ValueError):
+                while stream.read1(65536):
+                    pass
+
+        threading.Thread(target=discard, daemon=True).start()
+        query = urlencode({"location[directory]": self.clone})
+        self._json("GET", "/api/location?" + query)
+
+    @property
+    def alive(self):
+        return self._server is not None and self._server.poll() is None
+
+    def request(self, method, path, body=None, *, timeout=60, limit=_REPLY_LIMIT):
+        """One bounded request to the agent's server; its reply is untrusted."""
+        self._require("running")
+        token = base64.b64encode(f"opencode:{self._password}".encode()).decode()
+        connection = _UnixHTTP(os.path.join(self._ctl, "api.sock"), timeout)
+        # A reply that trickles in would otherwise outlive the socket timeout.
+        watchdog = threading.Timer(
+            timeout,
+            lambda: connection.sock and connection.sock.shutdown(socket.SHUT_RDWR),
+        )
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            connection.request(
+                method,
+                path,
+                None if body is None else json.dumps(body),
+                {
+                    "Authorization": f"Basic {token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            response = connection.getresponse()
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise AgentError("api")
+            return response.status, data
+        except (OSError, http.client.HTTPException, ValueError):
+            raise AgentError("api") from None
+        finally:
+            watchdog.cancel()
+            connection.close()
+
+    def _json(self, method, path, body=None, **options):
+        status, data = self.request(method, path, body, **options)
+        try:
+            value = json.loads(data) if status == 200 else None
+        except (ValueError, RecursionError):
+            value = None
+        if not isinstance(value, dict):
+            raise AgentError("api")
+        return value
+
+    def _session_path(self, session, suffix="", base="/api/session/"):
+        if not isinstance(session, str) or not _SESSION.fullmatch(session):
+            raise AgentError("api")
+        return base + session + suffix
+
+    def session(self, *, agent="build", permissions=None):
+        body = {
+            "location": {"directory": self.clone},
+            "agent": agent,
+            "model": {"providerID": self.route.provider, "id": self.route.model},
+        }
+        if permissions is not None:
+            body["permissions"] = permissions
+        reply = self._json("POST", "/api/session", body)
+        info = reply.get("data", reply)
+        session = info.get("id") if isinstance(info, dict) else None
+        self._session_path(session)
+        return session
+
+    def prompt(self, session, text):
+        self._json("POST", self._session_path(session, "/prompt"), {"text": text})
+
+    def wait(self, session, timeout=600):
+        """True when the session is idle, False if it is still busy."""
+        path = self._session_path(session, "/wait", "/api/experimental/session/")
+        started = time.monotonic()
+        try:
+            status, _ = self.request("POST", path, timeout=timeout)
+        except AgentError:
+            if self.alive and time.monotonic() - started >= timeout - 1:
+                return False
+            raise
+        if status not in (200, 204):
+            raise AgentError("api")
+        return True
+
+    def interrupt(self, session):
+        path = self._session_path(session, "/interrupt?resume=false")
+        return self._json("POST", path).get("interrupted") is True
+
+    def messages(self, session, limit=100):
+        path = self._session_path(session, f"/message?order=asc&limit={int(limit)}")
+        data = self._json("GET", path).get("data")
+        if not isinstance(data, list):
+            raise AgentError("api")
+        return data
+
+    def export_session(self, session):
+        """The native export of one session, for a later history import.
+
+        Untrusted bytes from the agent's server: never import them unchecked.
+        """
+        path = self._session_path(session, "/export", "/api/experimental/session/")
+        status, data = self.request("GET", path, limit=_EXPORT_LIMIT)
+        if status != 200:
+            raise AgentError("api")
+        return data
+
+    def stop(self):
+        """Stop the server and every process the agent ever started."""
+        if self._server is not None:
+            server = self._server
+            with contextlib.suppress(OSError):
+                server.stdin.close()
+            try:
+                server.wait(10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            server.stdout.close()
+            self._server = None
+        self._reap()
+        if self._relay is not None:
+            self._relay.close()
+            self.relay_stats = self._relay.stats
+            self._relay = None
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(self._ctl, "api.sock"))
+        if self.state == "running":
+            self.state = "stopped"
+
+    # ---- results ----------------------------------------------------------------
+    def collect(self, *, commit_leftovers=False):
+        """Return the agent's commits as a checked ``git bundle``."""
+        self._require("ready", "stopped")
+        self._reap()
+        base = self._original.commit
+        bundle_path = os.path.join(self._results, "result.bundle")
+        flag = "1" if commit_leftovers else "0"
+        status, output, cut = self._run(
+            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag]
+        )
+        lines = output.decode("ascii", "replace").split()
+        if status != 0 or cut or not lines or not lines[-1].isdigit():
+            raise AgentError("bundle")
+        uncommitted = "uncommitted" in lines
+        if int(lines[-1]) == 0:
+            return factory_result.Result(base, base, 0, None, False, uncommitted)
+        status, data, cut = self._run(
+            [
+                _GIT,
+                "--no-replace-objects",
+                "-C",
+                self.clone,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "bundle",
+                "create",
+                "-q",
+                "-",
+                "HEAD",
+                f"^{base}",
+            ],
+            timeout=1800,
+            limit=_BUNDLE_LIMIT,
+        )
+        if status != 0 or cut:
+            raise AgentError("bundle")
+        try:
+            factory_result.bundle_prerequisites(data)
+            return self._review_bundle(data, bundle_path, uncommitted)
+        except (ValueError, KeyError, RecursionError, OSError):
+            raise AgentError("bundle") from None
+        finally:
+            _remove_tree(self._review)
+
+    def _review_bundle(self, data, bundle_path, uncommitted):
+        original = self._original
+        _remove_tree(self._review)
+        for name in ("home", "tmp", "setup"):
+            os.makedirs(os.path.join(self._review, name), 0o700)
+        with open(os.path.join(self._review, "in.bundle"), "xb") as handle:
+            handle.write(data)
+        if original.shallow:
+            with open(os.path.join(self._review, "setup/shallow"), "x") as handle:
+                handle.write(original.shallow)
+        with _original_pack(self.project, [original.commit]) as pack:
+            status, report, cut = self._run(
+                [
+                    "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    "-c",
+                    factory_result.REVIEW_SCRIPT,
+                    original.commit,
+                    original.object_format,
+                ],
+                box=self._review,
+                stdin=pack,
+                timeout=1800,
+                limit=_REVIEW_LIMIT,
+            )
+        if status != 0 or cut:
+            raise ValueError("bundle check failed")
+        result = factory_result.read_review(
+            report, original.commit, bundle_path, uncommitted=uncommitted
+        )
+        descriptor = os.open(
+            bundle_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        return result
+
+    def cleanup(self, *, keep_result=True):
+        """Remove the agent's folder. The result bundle is kept unless asked."""
+        if self.state == "removed":
+            return
+        self.stop()
+        if not self._owned:
+            return
+        for path in (self.box, self._ctl, self._review):
+            _remove_tree(path)
+        if not keep_result:
+            _remove_tree(self.directory)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(self.directory))
+        self.state = "removed"

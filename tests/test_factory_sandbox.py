@@ -292,6 +292,8 @@ attempt("list_project", lambda: os.listdir(project)[0])
 attempt("write_project", lambda: write(project + "/.env"))
 attempt("chmod_project", lambda: os.chmod(project + "/.env", 0o777))
 attempt("read_home", lambda: read(secret))
+# Landlock does not govern stat, so this shows whether the home is really hidden.
+attempt("stat_home", lambda: os.stat(secret).st_size)
 attempt("write_system", lambda: write("/usr/o3-probe"))
 attempt("chmod_system", lambda: os.chmod("/etc/passwd", 0o644))
 attempt("write_agent", lambda: write(spec["agent_dir"] + "/made-by-agent"))
@@ -410,6 +412,9 @@ class KernelSandboxTests(unittest.TestCase):
         # proves that it went nowhere. The shadow file reads as empty.
         self.assertEqual(allowed, {"write_agent", "write_tmp", "shadow", "udp"})
         self.assertEqual(report["shadow"], ["allowed", 0])
+        self.assertEqual(report["mptcp"], ["blocked", errno.EPERM])
+        self.assertEqual(report["userns"], ["blocked", errno.EPERM])
+        self.assertEqual(report["stat_home"], ["blocked", errno.ENOENT])
         self.assertEqual(report["uid"], sandbox.SANDBOX_UID)
         self.assertEqual(report["capabilities"], "0" * 48)
         self.assertEqual(report["interfaces"], ["lo"])

@@ -48,6 +48,8 @@ CORE_RUNTIME_FILES = (
     "factory_test_runner.py",
     "factory_sandbox.py",
     "factory_relay.py",
+    "factory_agent.py",
+    "factory_result.py",
     "web_ssl.py",
     "web_studio_guest_durable_fence.py",
     "web_studio_guest_native_control.py",

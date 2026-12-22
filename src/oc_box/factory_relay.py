@@ -416,8 +416,19 @@ class ModelRelay(_Server):
                 refused = self.stats["refused"]
                 refused[code] = refused.get(code, 0) + 1
 
+    def _discard_body(self, handler):
+        """Read what is left, so the refusal arrives instead of a broken pipe."""
+        length = handler.headers.get("Content-Length") or ""
+        left = int(length) if re.fullmatch(r"[0-9]{1,9}", length) else 0
+        left = min(left, _BODY_LIMIT)
+        while left > 0 and (chunk := handler.rfile.read(min(left, 65536))):
+            left -= len(chunk)
+        handler.unread = False
+
     def _fail(self, handler, status, code):
         self._count(code)
+        if handler.unread:
+            self._discard_body(handler)
         body = json.dumps(
             {"error": {"message": f"oc-box relay refused the request: {code}"}}
         ).encode()
@@ -436,7 +447,7 @@ class ModelRelay(_Server):
         return hmac.compare_digest(offered.encode("utf-8", "replace"), self._token)
 
     def forward(self, handler):
-        handler.close_connection = True
+        handler.close_connection, handler.unread = True, True
         if not self._requests.acquire(blocking=False):
             return self._fail(handler, 429, "busy")
         try:
@@ -462,6 +473,7 @@ class ModelRelay(_Server):
         ):
             return self._fail(handler, 413, "size")
         body = handler.rfile.read(int(length))
+        handler.unread = False
         if len(body) != int(length):
             return self._fail(handler, 400, "body")
         try:

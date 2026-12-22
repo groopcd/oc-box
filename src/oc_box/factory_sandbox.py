@@ -184,12 +184,12 @@ def check_host(*, platform=None, machine=None, release=None, abi=None):
 
 
 # ---- policy -----------------------------------------------------------------
-def _inside(path, parent):
+def inside(path, parent):
     return path == parent or path.startswith(parent.rstrip("/") + "/")
 
 
 def _overlaps(first, second):
-    return _inside(first, second) or _inside(second, first)
+    return inside(first, second) or inside(second, first)
 
 
 def check_layout(agent_dir, project, home):
@@ -201,10 +201,10 @@ def check_layout(agent_dir, project, home):
         home == "/"
         or project == "/"
         or agent_dir == home
-        or not _inside(agent_dir, home)
+        or not inside(agent_dir, home)
         or _overlaps(agent_dir, project)
-        or _inside(home, project)
-        or any(_inside(home, path) for path in PRIVATE_DIRS)
+        or inside(home, project)
+        or any(inside(home, path) for path in PRIVATE_DIRS)
         or any(_overlaps(agent_dir, os.path.join(home, name)) for name in TOOLCHAINS)
     ):
         raise Refused("layout")
@@ -253,8 +253,8 @@ def foreign_mounts(points):
         point
         for point in points
         if point not in _CONTAINER_MOUNTS
-        and not _inside(point, RUNTIME_DIR)
-        and any(_inside(point, parent) for parent in SYSTEM_DIRS)
+        and not inside(point, RUNTIME_DIR)
+        and any(inside(point, parent) for parent in SYSTEM_DIRS)
     ]
 
 
@@ -741,8 +741,13 @@ def enter(spec, report_fd):
             points = mount_points(handle.read())
         masked = [(path, os.path.isdir(path)) for path in foreign_mounts(points)]
         masked += [(path, os.path.isdir(path)) for path in private_entries()]
-        if os.path.isdir("/etc/opencode"):  # outranks the agent's own config
-            masked.append(("/etc/opencode", True))
+        # System OpenCode config outranks the agent's own, and the caller may name
+        # further folders, such as a Git folder kept outside the project.
+        masked += [
+            (path, True)
+            for path in ("/etc/opencode", *spec.get("hide", ()))
+            if os.path.isdir(path)
+        ]
         masked.sort(key=lambda item: item[0].count("/"))
     with _step("userns"):
         _new_namespaces(spec["gid"])
