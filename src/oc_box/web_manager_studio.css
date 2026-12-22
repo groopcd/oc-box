@@ -2364,6 +2364,18 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
   border-color: var(--workspace-accent);
 }
 
+#studio-factory .studio-factory-stages {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+#studio-factory .studio-factory-stages > li {
+  border-inline-start: 2px solid var(--workspace-line-strong);
+  padding-inline-start: 8px;
+}
+
 #studio-factory [data-factory-finding] {
   margin-block-start: 10px;
 }

@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    factory_client,
     file_preview,
     history_recovery,
     native_tabs,
@@ -314,6 +315,252 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 action("start_review", base="main", head="topic", **models),
                 {"status": "models-changed"},
             )
+
+    def test_factory_workflow_start_and_verification_bind_the_original_inputs(self):
+        owner = self._make_owner()
+        owner._factory_local = True
+        wid = owner.identity.workspace_id
+        generation, replacement = "b" * 32, "c" * 32
+        key = factory_client.new_review_request_key(generation)
+        run_id = "F-000000000000001a"
+        models = {"coder": "fixture/coder", "reviewer": "fixture/reviewer"}
+        refs = {"base": "a" * 40, "head": "topic"}
+        inputs = {**models, **refs}
+        stages = [
+            {
+                "id": "pin-diff",
+                "label": "Pin committed diff",
+                "depends_on": [],
+                "state": "queued",
+            },
+            {
+                "id": "coder",
+                "label": "Implementation reviewer",
+                "depends_on": ["pin-diff"],
+                "state": "queued",
+            },
+            {
+                "id": "reviewer",
+                "label": "Independent reviewer",
+                "depends_on": ["pin-diff"],
+                "state": "queued",
+            },
+            {
+                "id": "collect-findings",
+                "label": "Collect verified findings",
+                "depends_on": ["coder", "reviewer"],
+                "state": "queued",
+            },
+        ]
+        run = {
+            "id": run_id,
+            "workflow": "diff-review",
+            "workflow_version": 1,
+            "source": "studio",
+            "stages": stages,
+            **refs,
+            "steps": [{"id": role, "model": model} for role, model in models.items()],
+        }
+        workflow = {"id": "diff-review", "version": 1, "models": models}
+        view = {
+            "workspace_id": wid,
+            "generation": generation,
+            "ready": True,
+            "paused": False,
+            "capabilities": ["start_workflow", "start_review"],
+            "workflows": [workflow],
+            "runs": [run],
+        }
+        client = SimpleNamespace(
+            FactoryError=factory_client.FactoryError,
+            snapshot=Mock(return_value=view),
+            start_review_workflow=Mock(return_value={"run_id": run_id}),
+            call=Mock(),
+        )
+        check = Mock()
+
+        def action(name="start_workflow", expected=generation, **changes):
+            return owner.live_factory_action(
+                json.dumps(
+                    {
+                        "action": name,
+                        "generation": expected,
+                        "payload": {
+                            **inputs,
+                            "request_key": key,
+                            "workspace_id": wid,
+                            **changes,
+                        },
+                    }
+                ),
+                check=check,
+            )
+
+        def applied(expected):
+            return {
+                "status": "applied",
+                "run_id": run_id,
+                "workspace_id": wid,
+                "generation": expected,
+                "request_key": key,
+            }
+
+        with patch.object(attach, "_factory_client", return_value=client):
+            owner._factory_local = False
+            self.assertEqual(action(), {"status": "unavailable"})
+            owner._factory_local = True
+            self.assertEqual(action(expected=replacement), {"status": "unavailable"})
+            self.assertEqual(action(workspace_id="0" * 32), {"status": "refused"})
+            self.assertEqual(
+                action(request_key=replacement + key[32:]), {"status": "refused"}
+            )
+            self.assertEqual(
+                action(reviewer="fixture/other"), {"status": "models-changed"}
+            )
+            client.start_review_workflow.assert_not_called()
+            self.assertEqual(action(), applied(generation))
+            client.start_review_workflow.assert_called_once_with(
+                wid,
+                **inputs,
+                source="studio",
+                request_key=key,
+                expected_generation=generation,
+                state_root=box.state_root(),
+            )
+
+            first = attach._factory_snapshot(client, wid, None)["runs"][0]
+            self.assertEqual(first["workflow_version"], 1)
+            self.assertEqual(first["stages"], stages)
+            other_models = {**models, "reviewer": "fixture/other"}
+            pinned_stages = [{**stages[0], "state": "complete"}, *stages[1:]]
+            pinned = {**run, "head": "b" * 40, "stages": pinned_stages}
+            after = {
+                **view,
+                "generation": replacement,
+                "runs": [pinned],
+                "workflows": [{**workflow, "models": other_models}],
+            }
+            client.snapshot.return_value = after
+            self.assertEqual(action(expected=replacement), {"status": "refused"})
+            self.assertEqual(
+                action("verify_workflow_start", replacement), applied(replacement)
+            )
+            client.start_review_workflow.assert_called_with(
+                wid,
+                **inputs,
+                source="studio",
+                request_key=key,
+                expected_generation=replacement,
+                state_root=box.state_root(),
+            )
+            client.call.assert_not_called()
+
+            for wrong in (
+                {**pinned, "id": "F-000000000000001b"},
+                {**pinned, "base": "0" * 40},
+                {**pinned, "head": "not-pinned"},
+                {**pinned, "source": "cli"},
+                {**pinned, "workflow_version": 2},
+                {**pinned, "stages": pinned_stages[:-1]},
+                {**pinned, "steps": [*pinned["steps"], pinned["steps"][0]]},
+                {
+                    **pinned,
+                    "steps": [
+                        {"id": role, "model": model}
+                        for role, model in other_models.items()
+                    ],
+                },
+            ):
+                with self.subTest(wrong=wrong):
+                    client.snapshot.return_value = {**after, "runs": [wrong]}
+                    self.assertEqual(
+                        action("verify_workflow_start", replacement),
+                        {"status": "unconfirmed"},
+                    )
+            client.snapshot.side_effect = [view, after]
+            self.assertEqual(action(), {"status": "unavailable"})
+            client.snapshot.side_effect = None
+            client.snapshot.return_value = after
+            for code in ("request-conflict", "receipt-expired", "unverified"):
+                client.start_review_workflow.side_effect = factory_client.FactoryError(
+                    code
+                )
+                status = "unconfirmed" if code == "unverified" else code
+                self.assertEqual(
+                    action("verify_workflow_start", replacement), {"status": status}
+                )
+            client.start_review_workflow.side_effect = None
+            check.side_effect = [None, None, RuntimeError("Expired owner")]
+            with self.assertRaises(RuntimeError):
+                action("verify_workflow_start", replacement)
+
+    def test_factory_workflow_projection_keeps_legacy_and_filters_bad_dependencies(
+        self,
+    ):
+        wid = "a" * 32
+        stages = [
+            {
+                "id": "pin-diff",
+                "label": "Pin",
+                "depends_on": [],
+                "state": "failed",
+                "private": "ignored",
+            },
+            {
+                "id": "coder",
+                "label": "Coder",
+                "depends_on": ["pin-diff"],
+                "state": "blocked",
+            },
+            {
+                "id": "reviewer",
+                "label": "Reviewer",
+                "depends_on": ["pin-diff"],
+                "state": "blocked",
+            },
+            {
+                "id": "collect-findings",
+                "label": "Collect",
+                "depends_on": ["coder", "reviewer"],
+                "state": "blocked",
+            },
+        ]
+        review = {
+            "id": "F-000000000000001a",
+            "workflow": "diff-review",
+            "steps": [{"id": "coder"}],
+        }
+        client = SimpleNamespace(
+            FactoryError=ValueError,
+            snapshot=Mock(
+                return_value={
+                    "workspace_id": wid,
+                    "generation": "b" * 32,
+                    "ready": True,
+                    "paused": False,
+                    "capabilities": [],
+                    "runs": [
+                        review,
+                        {**review, "workflow_version": 1, "stages": stages},
+                        {
+                            **review,
+                            "workflow_version": 1,
+                            "stages": [
+                                *stages[:-1],
+                                {**stages[-1], "depends_on": ["reviewer"]},
+                            ],
+                        },
+                    ],
+                }
+            ),
+        )
+        legacy, valid, malformed = attach._factory_snapshot(client, wid, None)["runs"]
+        self.assertNotIn("stages", legacy)
+        self.assertEqual(legacy["steps"][0]["id"], "coder")
+        self.assertEqual(valid["stages"][-1]["state"], "blocked")
+        self.assertNotIn("private", valid["stages"][0])
+        self.assertEqual(malformed["stages"], [])
+        self.assertEqual(malformed["steps"], legacy["steps"])
 
     def test_factory_findings_and_native_open_require_the_exact_current_step(self):
         owner = self._make_owner()

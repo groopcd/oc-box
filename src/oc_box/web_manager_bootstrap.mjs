@@ -197,6 +197,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const configure = panel.querySelector("[data-factory-configure]");
   const start = panel.querySelector("[data-factory-start]");
   const feedback = panel.querySelector("[data-factory-feedback]");
+  const startReceipt = panel.querySelector("[data-factory-start-receipt]");
+  const startInputs = startReceipt.querySelector("[data-factory-start-inputs]");
+  const verifyStart = startReceipt.querySelector("button");
   const runsTitle = panel.querySelector("[data-factory-runs-title]");
   const runs = panel.querySelector("[data-factory-runs]");
   const findings = panel.querySelector("[data-factory-finding]");
@@ -212,12 +215,14 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   let reviewModels = {};
   let selected = null, focusSelection = false;
   let finding = null;
+  let pendingStart = null;
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
   const watching = () => online() && !panel.hidden;
   const visible = () => watching() && snapshot !== null;
   const has = action => snapshot?.capabilities.includes(action) === true;
   const mayWrite = action => visible() && !writing && !needsRefresh && has(action);
+  const startAction = () => has("start_workflow") ? "start_workflow" : "start_review";
   const runID = id => typeof id === "string" && /^F-[0-9a-f]{16}$/u.exec(id)?.[0] === id;
   const sameScope = target => target && snapshot?.workspace_id === target.workspace_id &&
     snapshot.generation === target.generation;
@@ -244,11 +249,26 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   };
   const accepted = {
     start_review: "Review queued. The steps show when the worker starts.",
+    start_workflow: "Review queued. The steps show when the worker starts.",
+    verify_workflow_start: "Review start verified.",
     configure_review: "Review models saved.",
     pause_queue: "Queue paused.",
     resume_queue: "Queue resumed.",
     cancel_run: "Cancellation requested. Check the run state for confirmation.",
     reconcile_run: "Outcome check requested. Check the run state for the result.",
+  };
+  const refusedStarts = {
+    busy: "The Factory queue is full.",
+    "models-required": "Choose two different provider/model IDs for the review.",
+    "models-changed": "The Factory models changed. Review the current choices before queuing again.",
+    refused: "Factory refused this action.",
+    "request-conflict": "Factory has a receipt for different inputs. Check the latest runs.",
+    "receipt-expired": "Factory no longer has the start receipt. Check the latest runs.",
+    "receipt-capacity": "Factory cannot retain another start receipt. Check the latest runs.",
+  };
+  const stageStates = {
+    queued: "Queued", creating: "Creating session", submitting: "Submitting", running: "Running",
+    complete: "Complete", failed: "Failed", cancelled: "Cancelled", uncertain: "Uncertain", blocked: "Blocked",
   };
   const modelInputs = [configure.elements.coder, configure.elements.reviewer];
 
@@ -293,12 +313,58 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     findingsOpenStatus.textContent = "";
   }
 
+  function appendRunSteps(card, run) {
+    const graph = run.stages?.length ? run.stages : null;
+    if (run.workflow === "diff-review") {
+      const version = run.workflow_version;
+      const caption = version === undefined ? "Legacy review · workflow stages were not recorded." :
+        graph ? `Workflow v${version} stages` : `Workflow v${version} · stage details unavailable.`;
+      const note = element("p", caption);
+      note.dataset.factoryStageDetail = "";
+      card.append(note);
+    }
+    const steps = element("ol");
+    if (graph) {
+      steps.className = "studio-factory-stages";
+      steps.setAttribute("aria-label", "Workflow stages");
+    }
+    for (const entry of graph ?? run.steps) {
+      const step = graph ? run.steps.find(row => row.id === entry.id) : entry;
+      const item = element("li");
+      if (graph) item.dataset.factoryStage = entry.id;
+      if (!step) item.dataset.factoryStageDetail = "";
+      item.append(element("strong", entry.label || entry.id));
+      const state = graph ? stageStates[entry.state] : entry.state;
+      const activity = entry.state === "blocked" ? "" : step?.activity;
+      item.append(element("p", [step?.model, state, activity].filter(Boolean).join(" · ")));
+      if (entry.depends_on?.length) {
+        const labels = entry.depends_on.map(id => graph.find(row => row.id === id)?.label || id);
+        const dependency = element("p", `Depends on: ${labels.join(", ")}`);
+        dependency.dataset.factoryStageDetail = "";
+        item.append(dependency);
+      }
+      if (step?.session_id) item.append(element("code", step.session_id));
+      if (step && canReadFinding(run, step)) {
+        const button = element("button", `View ${step.label || step.id} findings`);
+        button.type = "button";
+        button.addEventListener("click", event => {
+          if (event.isTrusted) void showFinding(run, step);
+        });
+        item.append(button);
+      }
+      steps.append(item);
+    }
+    if (steps.childElementCount) card.append(steps);
+  }
+
   function syncRunSelection() {
     const id = selectedID();
     for (const button of runs.querySelectorAll("[data-factory-run]")) {
       const active = button.dataset.factoryRun === id;
       button.setAttribute("aria-pressed", String(active));
-      button.closest("article").classList.toggle("studio-factory-selected", active);
+      const card = button.closest("article");
+      card.classList.toggle("studio-factory-selected", active);
+      for (const detail of card.querySelectorAll("[data-factory-stage-detail]")) detail.hidden = !active;
       if (active && focusSelection && watching()) {
         focusSelection = false;
         button.focus();
@@ -375,12 +441,18 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
 
   function updateControls() {
     syncTab();
-    start.hidden = !has("start_review");
+    start.hidden = !has(startAction());
     configure.hidden = !has("configure_review");
     pause.hidden = !has(queueAction());
     pause.disabled = !mayWrite(queueAction());
     pause.textContent = snapshot?.paused ? "Resume queue" : "Pause queue";
-    start.querySelector("button").disabled = !mayWrite("start_review") || !reviewModels.coder || !reviewModels.reviewer;
+    start.querySelector("button").disabled = !!pendingStart || !mayWrite(startAction()) || !reviewModels.coder || !reviewModels.reviewer;
+    const currentStart = visible() && pendingStart?.workspace_id === snapshot.workspace_id ? pendingStart : null;
+    startReceipt.hidden = !currentStart;
+    verifyStart.disabled = !currentStart || !mayWrite("start_workflow");
+    startInputs.textContent = currentStart
+      ? `Original review: ${currentStart.base} → ${currentStart.head} · Implementation reviewer: ${currentStart.coder} · Independent reviewer: ${currentStart.reviewer}`
+      : "";
     configure.querySelector("button").disabled = !mayWrite("configure_review");
     for (const button of runs.querySelectorAll("[data-factory-action]")) {
       button.hidden = !has(button.dataset.factoryAction);
@@ -445,7 +517,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     reviewModels = review?.models ?? {};
     for (const input of modelInputs) input.placeholder = reviewModels[input.name] || "provider/model";
     workflows.replaceChildren(...value.workflows.map(workflow => element(
-      "li", `${workflow.label || workflow.id} · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`,
+      "li", `${workflow.label || workflow.id}${workflow.version ? ` v${workflow.version}` : ""} · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`,
     )));
     const key = JSON.stringify([has("finding_target"), value.runs]);
     if (key !== runsKey) {
@@ -472,23 +544,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         if (run.cancel_requested) card.append(element("p", "Cancellation pending in the worker."));
         if (proposal) appendProposalDetails(card, run);
         else if (Object.hasOwn(reasons, run.reason)) card.append(element("p", reasons[run.reason]));
-        const steps = element("ol");
-        for (const step of run.steps) {
-          const item = element("li");
-          item.append(element("strong", step.label || step.id));
-          item.append(element("p", [step.model, step.state, step.activity].filter(Boolean).join(" · ")));
-          if (step.session_id) item.append(element("code", step.session_id));
-          if (canReadFinding(run, step)) {
-            const button = element("button", `View ${step.label || step.id} findings`);
-            button.type = "button";
-            button.addEventListener("click", event => {
-              if (event.isTrusted) void showFinding(run, step);
-            });
-            item.append(button);
-          }
-          steps.append(item);
-        }
-        if (run.steps.length) card.append(steps);
+        appendRunSteps(card, run);
         for (const [action, label, allowed] of runActions) {
           if (!allowed(run)) continue;
           const button = element("button", label);
@@ -530,15 +586,25 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   }
 
   async function mutate(action, payload) {
-    if (!mayWrite(action)) return;
+    const verify = action === "verify_workflow_start";
+    const durable = verify || action === "start_workflow";
+    if (!mayWrite(verify ? "start_workflow" : action)) return;
     const { generation, workspace_id } = snapshot;
+    if (durable && (pendingStart !== payload || payload.workspace_id !== workspace_id)) return;
     const ticket = ++epoch;
     writing = needsRefresh = true;
     updateControls();
     feedback.textContent = "Submitting Factory action…";
     try {
       const result = await runLive(21, JSON.stringify({ action, payload, generation }));
-      const admitted = action === "start_review" && result?.status === "applied" && runID(result.run_id);
+      if (durable && (!watching() || epoch !== ticket || pendingStart !== payload)) return;
+      const starting = durable || action === "start_review";
+      const admitted = starting && result?.status === "applied" && runID(result.run_id) &&
+        (!durable || (result.workspace_id === workspace_id && result.generation === generation &&
+          result.request_key === payload.request_key));
+      if (durable && (admitted || Object.hasOwn(refusedStarts, result?.status) || (!verify && result === null))) {
+        pendingStart = null;
+      }
       if (admitted) {
         if (selectedID() !== result.run_id) clearFindings();
         selected = { run_id: result.run_id, workspace_id, generation };
@@ -547,19 +613,18 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       }
       if (!online() || epoch !== ticket) return;
       if (result?.status === "unavailable") clearSnapshot();
-      else if (result?.status === "applied" && (action !== "start_review" || admitted)) {
+      else if (result?.status === "applied" && (!starting || admitted)) {
         feedback.textContent = admitted ? `${accepted[action]} Run ${result.run_id}.` : accepted[action];
         if (action === "configure_review") configure.reset();
-        if (action === "start_review") start.reset();
-      } else if (result?.status === "busy") feedback.textContent = "The Factory queue is full.";
-      else if (result?.status === "models-required") feedback.textContent = "Choose two different provider/model IDs for the review.";
-      else if (result?.status === "models-changed") feedback.textContent = "The Factory models changed. Review the current choices before queuing again.";
-      else if (result?.status === "refused") feedback.textContent = "Factory refused this action.";
+        if (starting) start.reset();
+      } else if (Object.hasOwn(refusedStarts, result?.status)) feedback.textContent = refusedStarts[result.status];
       else if (result === null) feedback.textContent = "Studio is busy. No Factory action was sent.";
+      else if (durable) feedback.textContent = "Review start could not be confirmed. Verify the original review start.";
       else feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
     } catch {
       if (online() && epoch === ticket) {
-        feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
+        feedback.textContent = durable ? "Review start could not be confirmed. Verify the original review start." :
+          "Factory action could not be confirmed. Check the latest runs before trying again.";
       }
     } finally {
       writing = false;
@@ -591,12 +656,22 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   }, listenerOptions);
   start.addEventListener("submit", event => {
     event.preventDefault();
-    if (event.isTrusted && reviewModels.coder && reviewModels.reviewer) {
-      void mutate("start_review", {
-        base: start.elements.base.value.trim(), head: start.elements.head.value.trim(),
-        coder: reviewModels.coder, reviewer: reviewModels.reviewer,
-      });
+    const action = startAction();
+    if (!event.isTrusted || pendingStart || !mayWrite(action) || !reviewModels.coder || !reviewModels.reviewer) return;
+    let payload = {
+      base: start.elements.base.value.trim(), head: start.elements.head.value.trim(),
+      coder: reviewModels.coder, reviewer: reviewModels.reviewer,
+    };
+    if (action === "start_workflow") {
+      // Same wire shape as the native client's generation-qualified request key.
+      const nonce = Array.from(win.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+      payload = pendingStart = Object.freeze({ ...payload, workspace_id: snapshot.workspace_id,
+        request_key: `${snapshot.generation}.${nonce}` });
     }
+    void mutate(action, payload);
+  }, listenerOptions);
+  verifyStart.addEventListener("click", event => {
+    if (event.isTrusted && pendingStart && !verifyStart.disabled) void mutate("verify_workflow_start", pendingStart);
   }, listenerOptions);
   configure.addEventListener("submit", event => {
     event.preventDefault();

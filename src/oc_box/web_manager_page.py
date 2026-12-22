@@ -94,6 +94,10 @@ _FACTORY = b"""\
     <button type="submit" disabled>Queue review</button>
   </form>
   <p data-factory-feedback role="status"></p>
+  <div data-factory-start-receipt hidden>
+    <p data-factory-start-inputs></p>
+    <button type="button" disabled>Verify review start</button>
+  </div>
   <h3 data-factory-runs-title hidden>Runs</h3>
   <div data-factory-runs></div>
   <section data-factory-finding aria-labelledby="studio-factory-finding-title" hidden>

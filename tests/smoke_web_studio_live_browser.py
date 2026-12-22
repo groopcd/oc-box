@@ -374,19 +374,37 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     if value is not None:
                         effective[key] = value
 
-            factory = {{"paused": False}}
-            admitted_run = {{"id": "F-0000000000000002", "workflow": "diff-review",
-                             "label": "Admitted review fixture", "state": "queued", "steps": []}}
+            factory = {{"paused": False, "generation": "b" * 32}}
+            models = {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}
+
+            def stages(pin, coder, reviewer, collect):
+                return [
+                    {{"id": "pin-diff", "label": "Pin committed diff", "depends_on": [], "state": pin}},
+                    {{"id": "coder", "label": "Implementation reviewer", "depends_on": ["pin-diff"], "state": coder}},
+                    {{"id": "reviewer", "label": "Independent reviewer", "depends_on": ["pin-diff"], "state": reviewer}},
+                    {{"id": "collect-findings", "label": "Collect verified findings",
+                     "depends_on": ["coder", "reviewer"], "state": collect}},
+                ]
+
+            admitted_run = {{"id": "F-0000000000000002", "workflow": "diff-review", "workflow_version": 1,
+                             "label": "Admitted review fixture", "state": "queued", "source": "studio",
+                             "base": "main", "head": "feature", "stages": stages(*(["queued"] * 4)),
+                             "steps": [{{"id": role, "model": model, "state": "queued"}}
+                                       for role, model in models.items()]}}
 
             def factory_snapshot(workspace_id, *, state_root):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
+                generation = factory["generation"]
+                if factory.pop("replace_after_snapshot", False):
+                    factory["generation"] = "c" * 32
                 return {{
-                    "workspace_id": workspace_id, "generation": "b" * 32, "ready": True, **factory,
-                    "capabilities": ["pause_queue", "resume_queue", "start_review", "reconcile_run", "approve_edit", "test_edit", "finding_target"],
+                    "workspace_id": workspace_id, "generation": generation, "ready": True, "paused": factory["paused"],
+                    "capabilities": ["pause_queue", "resume_queue", "start_workflow", "start_review", "cancel_run",
+                                     "reconcile_run", "approve_edit", "test_edit", "finding_target"],
                     "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
                                    "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}}]
-                                 + ([{{"id": "diff-review", "label": "Two-model diff review",
-                                      "models": {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}}}]
+                                  + ([{{"id": "diff-review", "version": 1, "label": "Two-model diff review",
+                                        "models": models if generation == "b" * 32 else {{**models, "reviewer": "fixture/updated"}}}}]
                                     if factory["paused"] else []),
                     "runs": [{{"id": "F-0000000000000001", "workflow": "diff-review", "label": "Review fixture", "state": "running",
                                 "source": "studio", "base": "main", "head": "feature",
@@ -398,7 +416,12 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                "steps": [{{"id": "coder", "label": "Implementation reviewer",
                                            "state": "complete", "model": "fixture/coder", "session_id": s2}},
                                          {{"id": "reviewer", "label": "Independent reviewer",
-                                           "state": "complete", "model": "fixture/reviewer", "session_id": s1}}]}},
+                                            "state": "complete", "model": "fixture/reviewer", "session_id": s1}}]}},
+                             {{"id": "F-0000000000000007", "workflow": "diff-review", "workflow_version": 1,
+                               "label": "Uncertain workflow fixture", "state": "uncertain", "source": "studio",
+                               "stages": stages("complete", "failed", "uncertain", "blocked"),
+                               "steps": [{{"id": "coder", "model": models["coder"], "state": "failed"}},
+                                         {{"id": "reviewer", "model": models["reviewer"], "state": "uncertain"}}]}},
                              {{"id": "F-0000000000000003", "workflow": "patch-proposal",
                                "label": "Python code proposal", "state": "awaiting_approval",
                                "base": "a" * 40, "path": "pkg/<example>.py", "digest": "ab" * 32,
@@ -414,7 +437,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                "test_result": "unverified" if factory["paused"] else "failed",
                                "test_image": "sha256:" + "ef" * 32,
                                 "digest": "ab" * 32, "patch_available": True}}]
-                            + ([admitted_run] if factory.get("started") else []),
+                             + ([admitted_run] if factory.get("receipt") else []),
                 }}
 
             def factory_findings(_box, path, data, run_id, role, *, expected_generation):
@@ -429,22 +452,35 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 
             def factory_action(workspace_id, action, payload, *, state_root, expected_generation):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
-                assert expected_generation == "b" * 32
-                if action == "start_review":
-                    assert factory["paused"] and payload == {{
-                        "base": "main", "head": "feature", "source": "studio",
-                        "coder": "fixture/coder", "reviewer": "fixture/reviewer",
-                    }}
-                    factory["started"] = True
-                    return {{"run_id": admitted_run["id"]}}
-                assert action == "pause_queue" and not factory["paused"] and payload == {{}}
-                factory["paused"] = True
+                assert expected_generation == factory["generation"]
+                if action == "cancel_run":
+                    assert payload == {{"run_id": admitted_run["id"]}} and factory.get("verified")
+                    admitted_run["cancel_requested"] = True
+                else:
+                    assert action == "pause_queue" and not factory["paused"] and payload == {{}}
+                    factory["paused"] = True
                 return {{}}
+
+            def factory_start(workspace_id, *, base, head, coder, reviewer, source, request_key,
+                              expected_generation, state_root):
+                assert workspace_id == ws_data["id"] and state_root == box.state_root()
+                assert factory["paused"] and expected_generation == factory["generation"]
+                assert (base, head, coder, reviewer, source) == ("main", "feature", models["coder"], models["reviewer"], "studio")
+                if "receipt" in factory:
+                    assert expected_generation == "c" * 32 and request_key == factory["receipt"]
+                    assert not factory.get("verified")
+                    factory["verified"] = True
+                else:
+                    assert expected_generation == "b" * 32 and request_key.startswith(expected_generation + ".")
+                    factory["receipt"] = request_key
+                    factory["replace_after_snapshot"] = True
+                return {{"run_id": admitted_run["id"]}}
 
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach, "_factory_client", return_value=SimpleNamespace( \\
-                     snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
+                      snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
+                      start_review_workflow=factory_start,
                      FactoryError=ValueError)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
                  patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
@@ -830,9 +866,40 @@ def run_browser_smoke(
                         "oc-box factory retire-edit F-0000000000000004", exact=False
                     )
                 ).to_be_visible()
+                workflow = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000007"
+                )
                 expect(
-                    factory_panel.get_by_role("button", name="Check outcome")
-                ).to_have_count(0)
+                    workflow.get_by_text("Pin committed diff", exact=True)
+                ).to_be_hidden()
+                workflow.get_by_role(
+                    "button", name="Select run F-0000000000000007"
+                ).click()
+                expect(
+                    workflow.get_by_text("Workflow v1 stages", exact=True)
+                ).to_be_visible()
+                for stage, label, status in (
+                    ("pin-diff", "Pin committed diff", "Complete"),
+                    ("coder", "Implementation reviewer", "Failed"),
+                    ("reviewer", "Independent reviewer", "Uncertain"),
+                    ("collect-findings", "Collect verified findings", "Blocked"),
+                ):
+                    row = workflow.locator(f'[data-factory-stage="{stage}"]')
+                    expect(row.get_by_text(label, exact=True)).to_be_visible()
+                    expect(row.get_by_text(status, exact=False)).to_be_visible()
+                expect(
+                    workflow.get_by_text("Depends on: Pin committed diff", exact=True)
+                ).to_have_count(2)
+                expect(
+                    workflow.get_by_text(
+                        "Depends on: Implementation reviewer, Independent reviewer"
+                    )
+                ).to_be_visible()
+                expect(
+                    workflow.get_by_role(
+                        "button", name="Check outcome F-0000000000000007"
+                    )
+                ).to_be_enabled()
                 findings = factory_panel.locator("[data-factory-finding]")
                 review = factory_panel.locator("article").filter(
                     has_text="F-0000000000000006"
@@ -844,6 +911,14 @@ def run_browser_smoke(
                     "button", name="View Independent reviewer findings"
                 )
                 coder.click()
+                expect(
+                    review.get_by_text(
+                        "Legacy review · workflow stages were not recorded."
+                    )
+                ).to_be_visible()
+                expect(
+                    workflow.get_by_text("Pin committed diff", exact=True)
+                ).to_be_hidden()
                 expect(findings.locator("pre")).to_have_text(
                     "Coder finding: <b>literal</b> [link](https://example.invalid)"
                 )
@@ -916,9 +991,42 @@ def run_browser_smoke(
                 )
                 start.locator('input[name="base"]').fill("main")
                 start.locator('input[name="head"]').fill("feature")
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 21, count: 0})"
+                )
                 start.get_by_role("button", name="Queue review").click()
+                page.wait_for_function(
+                    "() => window.studioFixtureLostReceipt.count === 1"
+                )
+                page.evaluate("window.studioFixtureLostReceipt.action = 0")
+                verify = factory_panel.get_by_role("button", name="Verify review start")
+                expect(verify).to_be_enabled(timeout=12_000)
                 expect(
-                    factory_panel.get_by_text("Review queued.", exact=False)
+                    start.get_by_role("button", name="Queue review")
+                ).to_be_disabled()
+                admitted = factory_panel.get_by_role(
+                    "button", name="Select run F-0000000000000002"
+                )
+                expect(admitted).to_have_attribute("aria-pressed", "false")
+                chat_tab = page.locator("#studio-factory-tabs").get_by_role(
+                    "button", name="Chat"
+                )
+                chat_tab.click()
+                expect(composer_input).to_have_value("Keep this native-session draft")
+                expect(page.locator("#studio-chat-choice")).to_have_attribute(
+                    "data-session", chat_session
+                )
+                factory_tab.click()
+                expect(verify).to_be_enabled(timeout=12_000)
+                expect(
+                    factory_panel.get_by_text(
+                        "Original review: main → feature", exact=False
+                    )
+                ).to_be_visible()
+                start.locator('input[name="head"]').fill("different-topic")
+                verify.click()
+                expect(
+                    factory_panel.get_by_text("Review start verified.", exact=False)
                 ).to_be_visible(timeout=12_000)
                 expect(
                     factory_panel.get_by_role(
@@ -930,13 +1038,17 @@ def run_browser_smoke(
                         "button", name="Select run F-0000000000000001"
                     )
                 ).to_have_attribute("aria-pressed", "false")
+                expect(verify).to_be_hidden()
+                factory_panel.get_by_role(
+                    "button", name="Cancel run F-0000000000000002"
+                ).click()
+                expect(
+                    factory_panel.get_by_text("Cancellation pending in the worker.")
+                ).to_be_visible()
                 page.evaluate("window.studioFixtureHeldFactory.armed = true")
                 page.wait_for_function(
                     "() => window.studioFixtureHeldFactory.release !== null",
                     timeout=12_000,
-                )
-                chat_tab = page.locator("#studio-factory-tabs").get_by_role(
-                    "button", name="Chat"
                 )
                 chat_tab.click()
                 expect(proposal).to_have_count(0)
@@ -1890,6 +2002,7 @@ def run_browser_smoke(
                     "original_view_absent": True,
                     "factory_offline_selection_and_stale_reply_fence": True,
                     "factory_exact_admission_findings_and_native_open": True,
+                    "factory_versioned_stages_and_lost_start_receipt": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,

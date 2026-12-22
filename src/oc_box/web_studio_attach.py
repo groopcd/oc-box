@@ -125,6 +125,10 @@ _TERMINAL_CHALLENGE_DOMAIN = b"oc-box/studio-manager/terminal-challenge/v1\0"
 _TERMINAL_DOMAIN = b"oc-box/studio-manager/terminal-selection/v1\0"
 _FACTORY_ARGUMENTS = {
     "start_review": ({"base", "head", "coder", "reviewer"}, set()),
+    "start_workflow": (
+        {"base", "head", "coder", "reviewer", "request_key", "workspace_id"},
+        set(),
+    ),
     "configure_review": ({"coder", "reviewer"}, set()),
     "pause_queue": (set(), set()),
     "resume_queue": (set(), set()),
@@ -133,8 +137,29 @@ _FACTORY_ARGUMENTS = {
 }
 _FACTORY_ACTIVE_RUNS = frozenset({"queued", "running"})
 _FACTORY_GENERATION = re.compile(r"[0-9a-f]{32}")
+_FACTORY_REQUEST_KEY = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
 _FACTORY_RUN_ID = re.compile(r"F-[0-9a-f]{16}")
+_FACTORY_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _FACTORY_FINDING_ROLES = ("coder", "reviewer")
+_FACTORY_REVIEW_STAGES = {
+    "pin-diff": (),
+    "coder": ("pin-diff",),
+    "reviewer": ("pin-diff",),
+    "collect-findings": ("coder", "reviewer"),
+}
+_FACTORY_STAGE_STATES = frozenset(
+    {
+        "queued",
+        "creating",
+        "submitting",
+        "running",
+        "complete",
+        "failed",
+        "cancelled",
+        "uncertain",
+        "blocked",
+    }
+)
 _FACTORY_FINDING_MAX = 64 * 1024
 _FACTORY_DIGEST = re.compile(r"[0-9a-f]{64}")
 _FACTORY_TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -234,6 +259,26 @@ def _factory_fields(row, *fields):
     return {key: _factory_text(row.get(key), 256) for key in fields}
 
 
+def _factory_review_stages(value):
+    if type(value) is not list or len(value) != len(_FACTORY_REVIEW_STAGES):
+        return []
+    stages = []
+    for (stage_id, dependencies), row in zip(_FACTORY_REVIEW_STAGES.items(), value):
+        dependencies = list(dependencies)
+        if (
+            type(row) is not dict
+            or row.get("id") != stage_id
+            or row.get("depends_on") != dependencies
+        ):
+            return []
+        stage = _factory_fields(row, "id", "label", "state")
+        if stage["state"] not in _FACTORY_STAGE_STATES:
+            return []
+        stage["depends_on"] = dependencies
+        stages.append(stage)
+    return stages
+
+
 def _factory_snapshot(client, workspace_id, state_root):
     try:
         value = client.snapshot(workspace_id, state_root=state_root)
@@ -252,14 +297,19 @@ def _factory_snapshot(client, workspace_id, state_root):
     workflows = []
     for row in _factory_rows(value.get("workflows"), 8):
         models = row.get("models")
-        workflows.append(
-            {
-                **_factory_fields(row, "id", "label"),
-                "models": _factory_fields(
-                    models if type(models) is dict else {}, "coder", "reviewer"
-                ),
-            }
-        )
+        workflow = {
+            **_factory_fields(row, "id", "label"),
+            "models": _factory_fields(
+                models if type(models) is dict else {}, "coder", "reviewer"
+            ),
+        }
+        if (
+            workflow["id"] == "diff-review"
+            and type(row.get("version")) is int
+            and row["version"] == 1
+        ):
+            workflow["version"] = 1
+        workflows.append(workflow)
     runs = []
     for row in _factory_rows(value.get("runs"), 24):
         reason = _factory_text(row.get("reason"), 32)
@@ -276,6 +326,16 @@ def _factory_snapshot(client, workspace_id, state_root):
                 for step in _factory_rows(row.get("steps"), 4)
             ],
         }
+        version = row.get("workflow_version")
+        if (
+            run["workflow"] == "diff-review"
+            and type(version) is int
+            and 0 < version <= 2**31 - 1
+        ):
+            run["workflow_version"] = version
+            run["stages"] = (
+                _factory_review_stages(row.get("stages")) if version == 1 else []
+            )
         if run["workflow"] == "patch-proposal":
             digest = _factory_text(row.get("digest"), 64)
             image = _factory_text(row.get("test_image"), 71)
@@ -1968,6 +2028,58 @@ class AttachedStudioOwner:
         )
         return {"status": "accepted" if accepted else "unconfirmed"}
 
+    def _checked_factory_start(
+        self, client, state_root, generation, payload, result, check
+    ):
+        if (
+            type(result) is not dict
+            or result.keys() != {"run_id"}
+            or type(run_id := result["run_id"]) is not str
+            or _FACTORY_RUN_ID.fullmatch(run_id) is None
+        ):
+            return {"status": "unconfirmed"}
+        check()
+        workspace_id = self.identity.workspace_id
+        snapshot = _factory_snapshot(client, workspace_id, state_root)
+        check()
+        if snapshot is None or snapshot["generation"] != generation:
+            return {"status": "unavailable"}
+        run = next((row for row in snapshot["runs"] if row["id"] == run_id), None)
+        if (
+            run is None
+            or run["source"] != "studio"
+            or run["workflow"] != "diff-review"
+            or run.get("workflow_version") != 1
+            or not run["stages"]
+            or len(run["steps"]) != len(_FACTORY_FINDING_ROLES)
+            or {step["id"]: step["model"] for step in run["steps"]}
+            != {role: payload[role] for role in _FACTORY_FINDING_ROLES}
+        ):
+            return {"status": "unconfirmed"}
+        pinned = run["stages"][0]["state"] == "complete"
+        if pinned and (
+            len(run["base"]) != len(run["head"])
+            or not all(
+                _FACTORY_OBJECT_ID.fullmatch(run[field]) for field in ("base", "head")
+            )
+        ):
+            return {"status": "unconfirmed"}
+        # A pinned run displays resolved IDs. The coordinator's receipt binds
+        # the original symbolic refs; a submitted full ID must still match.
+        if any(
+            run[field] != payload[field]
+            and (not pinned or _FACTORY_OBJECT_ID.fullmatch(payload[field]))
+            for field in ("base", "head")
+        ):
+            return {"status": "unconfirmed"}
+        return {
+            "status": "applied",
+            "run_id": run_id,
+            "workspace_id": workspace_id,
+            "generation": generation,
+            "request_key": payload["request_key"],
+        }
+
     def live_factory_action(self, text, *, deadline=None, check):
         """Recheck availability and the live capability immediately before a write."""
         try:
@@ -1987,6 +2099,9 @@ class AttachedStudioOwner:
             return self._open_factory_finding_session(
                 payload, generation, deadline=deadline, check=check
             )
+        verify_start = action == "verify_workflow_start"
+        if verify_start:
+            action = "start_workflow"
         if action not in _FACTORY_ARGUMENTS:
             return {"status": "refused"}
         required, optional = _FACTORY_ARGUMENTS[action]
@@ -2004,6 +2119,33 @@ class AttachedStudioOwner:
         if snapshot is None or snapshot["generation"] != generation:
             return {"status": "unavailable"}
         if action not in snapshot["capabilities"]:
+            return {"status": "refused"}
+        if action == "start_workflow":
+            key = payload["request_key"]
+            if (
+                payload["workspace_id"] != workspace_id
+                or _FACTORY_REQUEST_KEY.fullmatch(key) is None
+                or (not verify_start and key.partition(".")[0] != generation)
+            ):
+                return {"status": "refused"}
+            start_workflow = getattr(client, "start_review_workflow", None)
+            if not callable(start_workflow):
+                return {"status": "refused"}
+            if not verify_start:
+                review = next(
+                    (
+                        row
+                        for row in snapshot["workflows"]
+                        if row["id"] == "diff-review"
+                    ),
+                    None,
+                )
+                if review is None or review.get("version") != 1:
+                    return {"status": "refused"}
+                models = {role: payload[role] for role in _FACTORY_FINDING_ROLES}
+                if models != review["models"]:
+                    return {"status": "models-changed"}
+        if action == "start_review" and "start_workflow" in snapshot["capabilities"]:
             return {"status": "refused"}
         if (action == "pause_queue" and snapshot["paused"]) or (
             action == "resume_queue" and not snapshot["paused"]
@@ -2030,6 +2172,21 @@ class AttachedStudioOwner:
             payload = {**payload, "source": "studio"}
         check()
         try:
+            if action == "start_workflow":
+                result = start_workflow(
+                    workspace_id,
+                    base=payload["base"],
+                    head=payload["head"],
+                    coder=payload["coder"],
+                    reviewer=payload["reviewer"],
+                    source="studio",
+                    request_key=key,
+                    expected_generation=generation,
+                    state_root=state_root,
+                )
+                return self._checked_factory_start(
+                    client, state_root, generation, payload, result, check
+                )
             result = client.call(
                 workspace_id,
                 action,
@@ -2040,6 +2197,12 @@ class AttachedStudioOwner:
         except client.FactoryError as error:
             code = getattr(error, "code", None)
             if code in ("unavailable", "models-required", "models-changed", "busy"):
+                return {"status": code}
+            if action == "start_workflow" and code in (
+                "request-conflict",
+                "receipt-expired",
+                "receipt-capacity",
+            ):
                 return {"status": code}
             if code in ("invalid", "not-found", "not-cancellable", "not-reconcilable"):
                 return {"status": "refused"}
