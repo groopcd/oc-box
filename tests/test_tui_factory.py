@@ -30,13 +30,23 @@ WORKSPACE = "a" * 32
 OTHER = "c" * 32
 GENERATION = "d" * 32
 RUN = "F-" + "1" * 16
+NEW_RUN = "F-" + "2" * 16
 SESSION = "ses_" + "a" * 32
+REVIEWER_SESSION = "ses_" + "b" * 32
 
 
 class _Backend(DemoBackend):
     def __init__(self, root):
-        self.box = SimpleNamespace(state_root=lambda: root)
+        self.root = root
+        self.lookups = []
+        self.box = SimpleNamespace(
+            state_root=lambda: root, find_workspace=self.find_workspace
+        )
         self.state = "running"
+
+    def find_workspace(self, *, workspace_id):
+        self.lookups.append((workspace_id, threading.get_ident()))
+        return self.root / "workspace.json", {"id": workspace_id}
 
     def collect(self, *, scan_storage=False):
         report = super().collect(scan_storage=scan_storage)
@@ -60,6 +70,9 @@ class _Factory:
 
     def __init__(self, *capabilities):
         self.calls = []
+        self.findings_calls = []
+        self.findings = {}
+        self.start_reply = {"run_id": RUN}
         self.view = {
             "workspace_id": WORKSPACE,
             "generation": GENERATION,
@@ -76,6 +89,7 @@ class _Factory:
             "runs": [
                 {
                     "id": RUN,
+                    "workflow": "diff-review",
                     "label": "Two-model diff review",
                     "state": "running",
                     "base": "main",
@@ -120,11 +134,38 @@ class _Factory:
                 payload.get(role) != model for role, model in review["models"].items()
             ):
                 raise self.FactoryError("models-changed")
+            return self.start_reply
         if action in ("pause_queue", "resume_queue"):
             self.view["paused"] = action == "pause_queue"
         if action == "cancel_run":
             self.view["runs"][0]["cancel_requested"] = True
         return {}
+
+    def read_findings(self, box, path, data, run_id, role, *, expected_generation):
+        self.findings_calls.append(
+            (box, path, data, run_id, role, expected_generation, threading.get_ident())
+        )
+        if expected_generation != self.view.get("generation"):
+            raise self.FactoryError()
+        return deepcopy(self.findings[role])
+
+    def complete_step(self, role):
+        session, model = (
+            (SESSION, "sample/one")
+            if role == "coder"
+            else (REVIEWER_SESSION, "sample/two#low")
+        )
+        steps = self.view["runs"][0]["steps"]
+        step = next(step for step in steps if step["id"] == role)
+        step.update(state="completed", model=model, session_id=session)
+        self.findings[role] = {
+            "run_id": RUN,
+            "role": role,
+            "session_id": session,
+            "model": model,
+            "text": f"{role} private finding",
+            "truncated": False,
+        }
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
@@ -161,6 +202,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         self.assertEqual(runs.row_count, 0)
         self.assertFalse(runs.display)
         self.assertFalse(app.query_one("#factory-actions").display)
+        self.assertFalse(app.query_one("#factory-findings").display)
         self.assertFalse(app.query_one("#factory-workflows").display)
         self.assertFalse(app.query_one("#factory-run-details").display)
         self.assertNotIn(
@@ -338,6 +380,241 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                     "The Factory models changed. Review the current choices before queuing again."
                 )
             self.assertEqual(api.calls[-1][2]["reviewer"], "sample/two#low")
+
+    async def test_start_selects_the_exact_admitted_run_after_refresh(self):
+        api = _Factory("start_review", "pause_queue")
+        api.start_reply = {"run_id": NEW_RUN}
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            table = panel.query_one(DataTable)
+
+            async def submit_start():
+                await pilot.click("#factory-start_review")
+                app.screen.query_one("#factory-base", Input).value = "main"
+                app.screen.query_one("#factory-head", Input).value = "feature"
+                await pilot.click("#factory-form-submit")
+                await self.settle(app, pilot)
+
+            await submit_start()
+            self.assertEqual(panel._current_run()["id"], RUN)
+            # The newly started run is neither the first row nor the only new row.
+            unrelated = "F-" + "3" * 16
+            api.view["runs"] = [
+                {"id": unrelated, "workflow": "diff-review"},
+                *api.view["runs"],
+                {"id": NEW_RUN, "workflow": "diff-review"},
+            ]
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertEqual(panel._current_run()["id"], NEW_RUN)
+
+            table.move_cursor(row=1)
+            api.start_reply = {"run_id": NEW_RUN.lower()}
+            await submit_start()
+            self.assertEqual(panel._current_run()["id"], RUN)
+
+            # Another action's reply cannot change the highlighted run.
+            with patch.object(api, "call", return_value={"run_id": NEW_RUN}):
+                await pilot.click("#factory-pause_queue")
+                await self.settle(app, pilot)
+            self.assertEqual(panel._current_run()["id"], RUN)
+
+    async def test_completed_roles_open_literal_scrollable_findings_off_loop(self):
+        api = _Factory("finding_target")
+        api.complete_step("coder")
+        api.findings["coder"].update(
+            text="[bold]literal[/bold]\x1b[31m\n" + "line of evidence\n" * 30,
+            truncated=True,
+        )
+        async with self.dashboard(api, read_only=True, size=(80, 24)) as (
+            app,
+            pilot,
+            root,
+        ):
+            draft = app.query_one("#session-search", Input)
+            draft.value = "unfinished session filter"
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            table = panel.query_one(DataTable)
+            coder = panel.query_one("#factory-findings-coder", Button)
+            reviewer = panel.query_one("#factory-findings-reviewer", Button)
+            self.assertTrue(coder.display)
+            self.assertFalse(reviewer.display)
+            self.assertFalse(api.findings_calls)
+
+            table.focus()
+            await pilot.press("tab", "enter")
+            await self.settle(app, pilot)
+            body = app.screen.query_one("#factory-findings-text", Static)
+            content = str(body.content)
+            self.assertIn("[bold]literal[/bold]", content)
+            self.assertIn(f"Native session: {SESSION}", content)
+            self.assertIn("Preview truncated.", content)
+            self.assertNotIn("\x1b", content)
+            scroll = app.screen.query_one("#factory-findings-scroll")
+            self.assertTrue(scroll.has_focus)
+            await pilot.press("end")
+            self.assertGreater(scroll.scroll_target_y, 0)
+            self.assertEqual(
+                api.findings_calls[-1][:-1],
+                (
+                    app.backend.box,
+                    root / "workspace.json",
+                    {"id": WORKSPACE},
+                    RUN,
+                    "coder",
+                    GENERATION,
+                ),
+            )
+            self.assertNotEqual(api.findings_calls[-1][-1], threading.get_ident())
+            self.assertEqual(app.backend.lookups[0][0], WORKSPACE)
+            self.assertNotEqual(app.backend.lookups[0][1], threading.get_ident())
+
+            await pilot.press("escape")
+            self.assertEqual(str(body.content), "")
+            self.assertEqual(panel._current_run()["id"], RUN)
+            self.assertEqual(draft.value, "unfinished session filter")
+
+            api.complete_step("reviewer")
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            reviewer.focus()
+            await pilot.press("enter")
+            await self.settle(app, pilot)
+            body = app.screen.query_one("#factory-findings-text", Static)
+            self.assertIn("reviewer private finding", str(body.content))
+            self.assertIn(f"Native session: {REVIEWER_SESSION}", str(body.content))
+            self.assertNotIn("line of evidence", str(body.content))
+            self.assertEqual(api.findings_calls[-1][3:6], (RUN, "reviewer", GENERATION))
+
+            # Replacing the socket owner expires a displayed result, including
+            # when a help screen covers the findings.
+            app.action_clipboard_help()
+            api.view["generation"] = "e" * 32
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertEqual(str(body.content), "")
+            app.action_clipboard_help()
+            await pilot.pause()
+            self.assertFalse(app.screen.query("#factory-findings-text"))
+            self.assertEqual(list(root.iterdir()), [])
+
+    async def test_findings_refuse_foreign_reply_or_registry_and_ineligible_run(self):
+        api = _Factory("finding_target")
+        api.complete_step("coder")
+        async with self.dashboard(api) as (app, pilot, root):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            button = panel.query_one("#factory-findings-coder", Button)
+
+            async def check_unavailable():
+                button.focus()
+                await pilot.press("enter")
+                await self.settle(app, pilot)
+                body = app.screen.query_one("#factory-findings-text", Static)
+                self.assertEqual(
+                    str(body.content),
+                    "Verified findings are unavailable for this step.",
+                )
+                await pilot.press("escape")
+
+            for key, value in (
+                ("run_id", NEW_RUN),
+                ("role", "reviewer"),
+                ("session_id", REVIEWER_SESSION),
+                ("model", "sample/foreign"),
+            ):
+                with (
+                    self.subTest(key=key),
+                    patch.dict(api.findings["coder"], {key: value}),
+                ):
+                    await check_unavailable()
+
+            # The socket may have been replaced before the next snapshot.
+            with patch.dict(api.view, {"generation": "e" * 32}):
+                await check_unavailable()
+            self.assertEqual(api.findings_calls[-1][5], GENERATION)
+
+            count = len(api.findings_calls)
+            with patch.object(
+                app.backend.box,
+                "find_workspace",
+                return_value=(root / "foreign.json", {"id": OTHER}),
+            ):
+                await check_unavailable()
+            self.assertEqual(len(api.findings_calls), count)
+
+            run = api.view["runs"][0]
+            run["workflow"] = "patch-proposal"
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertFalse(button.display)
+            run["workflow"] = "diff-review"
+            api.view["capabilities"].clear()
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertFalse(button.display)
+
+    async def test_delayed_findings_cannot_repopulate_after_selection_or_service_changes(
+        self,
+    ):
+        for change in ("run", "workspace", "offline", "generation"):
+            with self.subTest(change=change):
+                api = _Factory("finding_target")
+                api.complete_step("coder")
+                api.view["runs"].append({"id": NEW_RUN, "workflow": "diff-review"})
+                loop = asyncio.get_running_loop()
+                started = asyncio.Event()
+                release = threading.Event()
+                read_findings = api.read_findings
+
+                def delayed_read(*args, **kwargs):
+                    finding = read_findings(*args, **kwargs)
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(timeout=10):
+                        raise TimeoutError
+                    return finding
+
+                async with self.dashboard(api) as (app, pilot, _):
+                    await pilot.press("8")
+                    panel = app.query_one(tui_factory.FactoryPanel)
+                    with patch.object(api, "read_findings", side_effect=delayed_read):
+                        try:
+                            panel.query_one("#factory-findings-coder", Button).focus()
+                            await pilot.press("enter")
+                            await asyncio.wait_for(started.wait(), timeout=5)
+                            screen = app.screen
+                            body = screen.query_one("#factory-findings-text", Static)
+                            expired = asyncio.Event()
+                            expire = screen.expire
+
+                            def track_expiration():
+                                expire()
+                                expired.set()
+
+                            with patch.object(
+                                screen, "expire", side_effect=track_expiration
+                            ):
+                                if change == "run":
+                                    panel.query_one(DataTable).move_cursor(row=1)
+                                elif change == "workspace":
+                                    app.query_one(
+                                        "#workspace-picker", Select
+                                    ).value = OTHER
+                                else:
+                                    if change == "offline":
+                                        api.view = None
+                                    else:
+                                        api.view["generation"] = "e" * 32
+                                    panel.refresh_snapshot()
+                                await asyncio.wait_for(expired.wait(), timeout=5)
+                        finally:
+                            release.set()
+                        await self.settle(app, pilot)
+                    self.assertIsNot(app.screen, screen)
+                    self.assertEqual(str(body.content), "")
+                    self.assertEqual(app.query_one(TabbedContent).active, "factory")
 
     async def test_patch_proposal_watch_and_diff_review_use_separate_models(self):
         api = _Factory("start_review", "cancel_run", "reconcile_run", "approve_edit")
