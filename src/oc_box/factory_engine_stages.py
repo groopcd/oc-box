@@ -1,4 +1,8 @@
-"""Factory steps inside the workspace container.
+"""Factory combine, verify and apply steps inside the workspace container.
+
+Git touches agent data only inside agent sandboxes. The handlers at the end are
+what the engine calls for ``factory_orch_stages``; model-written code runs only
+through ``Agent.prepare`` and ``Agent.run_step``.
 
 Apply is the one step that writes the user's checkout, outside any sandbox. Git
 only reads there: this module writes the files itself, so no attribute, filter or
@@ -10,15 +14,25 @@ and ``recover`` does the same after the process was killed.
 
 import base64
 import contextlib
+import difflib
 import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import stat
 import subprocess
+import tempfile
 import unicodedata
+
+if __package__:
+    from . import factory_agent, factory_result, factory_sandbox
+else:
+    import factory_agent
+    import factory_result
+    import factory_sandbox
 
 
 MAX_ENTRIES = 5000
@@ -794,3 +808,696 @@ def recover(project):
         else:
             _discard(git_fd)
     return {"state": state}
+
+
+# ---- Git on agent data: only ever inside an agent sandbox --------------------------
+_BUNDLE_LIMIT = 256 * 1024 * 1024  # all bundles of one step together
+_REPORT_LIMIT = 192 * 1024 * 1024
+_DIFF_LIMIT = 8 * 1024 * 1024
+_INLINE_DIFF = 128 * 1024  # larger diffs reach a reviewer as a file
+_FILE_SHOWN = 1024 * 1024
+_PAGE = 64 * 1024  # characters; below the 1 MiB protocol line however escaped
+_TAIL = 64 * 1024
+_STEP_TIMEOUT = 1800
+_WORK_TIMEOUT = 900  # each preparation or check
+_COMBINED, _SHOWN, _STATE = "combined.bundle", "combined.diff", "combined.json"
+
+# Shared start of the scripts below, run with python3 -I. argv: clone, arguments.
+# Bundles arrive on standard input.
+_PRELUDE = r"""
+import base64, json, os, re, subprocess, sys
+
+clone, args = sys.argv[1], sys.argv[2:]
+env = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "HOME": "/nonexistent",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
+for role in ("AUTHOR", "COMMITTER"):
+    env["GIT_%s_NAME" % role] = "oc-box Factory"
+    env["GIT_%s_EMAIL" % role] = "factory@agents.invalid"
+    env["GIT_%s_DATE" % role] = "@0 +0000"
+command = ["git", "-C", clone, "-c", "core.hooksPath=/dev/null",
+           "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
+           # No background upkeep: the copy is removed right after the step.
+           "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+
+
+def run(*a, **options):
+    return subprocess.run(command + list(a), env=env, stdout=subprocess.PIPE, **options)
+
+
+def git(*a, **options):
+    return run(*a, check=True, **options).stdout
+
+
+def text(*a):
+    return git(*a).decode("ascii").strip()
+
+
+def name(token):
+    return token.decode("utf-8", "surrogateescape")
+
+
+def done(report):
+    json.dump(report, sys.stdout)
+    sys.exit(0)
+
+
+def frames():
+    sizes = json.loads(sys.stdin.buffer.readline())
+    return [sys.stdin.buffer.read(size) for size in sizes]
+
+
+def fetch(data, ref):
+    path = os.path.join(clone, ".git", "factory-in.bundle")
+    with open(path, "wb") as handle:
+        handle.write(data)
+    # The check rejects ".git", ".." and other hostile names in the trees.
+    fetched = run("-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true",
+                  "fetch", "-q", "--no-tags", path, "+HEAD:" + ref)
+    os.unlink(path)
+    if fetched.returncode:
+        done({"error": "artifact"})
+    return text("rev-parse", "--verify", ref + "^{commit}")
+
+
+def tree(commit):
+    return text("rev-parse", "--verify", commit + "^{tree}")
+
+
+def commit_on(parent, tree_id, message="Factory: combined agent work"):
+    return text("commit-tree", tree_id, "-p", parent, "-m", message)
+
+
+def descends(base, head):
+    return run("merge-base", "--is-ancestor", base, head).returncode == 0
+"""
+
+_MERGE_SCRIPT = (
+    _PRELUDE
+    + r"""
+base = args[0]
+# No attributes at all: a committed "merge=union" must not hide a collision.
+env["GIT_ATTR_SOURCE"] = text("hash-object", "-t", "tree", "-w", "/dev/null")
+heads = []
+for number, data in enumerate(frames()):
+    head = fetch(data, "refs/factory/r%d" % number)
+    if not descends(base, head):
+        done({"error": "artifact"})
+    heads.append(head)
+current, found, labels = tree(base), {}, []
+for head in heads:
+    # Commits with the base as only parent make it the merge base.
+    theirs = commit_on(base, tree(head), "theirs")
+    ours = commit_on(base, current, "ours")
+    merged = run("merge-tree", "--write-tree", "--name-only", "-z", ours, theirs)
+    if merged.returncode not in (0, 1):
+        done({"error": "engine"})
+    tokens = merged.stdout.split(b"\0")
+    current = tokens[0].decode("ascii")
+    if merged.returncode == 0:
+        continue
+    labels.append(ours.encode())
+    end = tokens.index(b"", 1)
+    kinds, index = {}, end + 1
+    while index < len(tokens) - 1:
+        size = int(tokens[index])
+        kind = name(tokens[index + 1 + size])
+        if kind.startswith("CONFLICT"):
+            for token in tokens[index + 1 : index + 1 + size]:
+                word = kind.partition("(")[2].rstrip(")")
+                kinds.setdefault(name(token), set()).add(word)
+        index += size + 3
+    paths = [name(token) for token in tokens[1:end]] or sorted(kinds)
+    if not paths:
+        done({"error": "engine"})
+    for path in paths:
+        found.setdefault(path, set()).update(kinds.get(path, {"unknown"}))
+
+
+def marked(path):
+    # Git calls a link conflict "contents" too, but keeps one side unmarked.
+    listed = git("--literal-pathspecs", "ls-tree", "-z", current, "--", path)
+    if not listed.startswith((b"100644 blob ", b"100755 blob ")):
+        return False
+    lines = git("cat-file", "blob", listed.split()[2].decode()).split(b"\n")
+    return any(line.startswith(b"<<<<<<< " + label) for line in lines for label in labels)
+
+
+if not found and current == tree(base):
+    done({"empty": True})
+resolvable = all(kinds == {"contents"} and marked(path) for path, kinds in found.items())
+commit = commit_on(base, current)
+git("update-ref", "HEAD", commit)
+done({
+    "head": commit,
+    "conflicts": sorted([path, sorted(kinds)] for path, kinds in found.items()),
+    "resolvable": resolvable,
+})
+"""
+)
+
+_RESOLVE_SCRIPT = (
+    _PRELUDE
+    + r"""
+base, conflicted = args[0], set(json.loads(args[1]))
+marker_data, resolved_data = frames()
+marker = fetch(marker_data, "refs/factory/marker")
+resolved = fetch(resolved_data, "refs/factory/resolved")
+if not descends(base, resolved):
+    done({"error": "artifact"})
+changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
+              tree(marker), tree(resolved)).split(b"\0")
+# The resolver may only touch what collided, so it cannot drop other work.
+if not {name(path) for path in changed if path} <= conflicted:
+    done({"error": "conflicts"})
+
+
+def markers(commit, path):
+    shown = run("cat-file", "blob", commit + ":" + path, stderr=subprocess.DEVNULL)
+    if shown.returncode:
+        return 0
+    pattern = rb"(?m)^(?:(?:<{7}|>{7}|\|{7})(?: [^\n]*)?|={7})\r?$"
+    return len(re.findall(pattern, shown.stdout))
+
+
+if any(markers(resolved, path) > markers(base, path) for path in conflicted):
+    done({"error": "conflicts"})
+if tree(resolved) == tree(base):
+    done({"empty": True})
+commit = commit_on(base, tree(resolved))
+git("update-ref", "HEAD", commit)
+done({"head": commit})
+"""
+)
+
+_DERIVE_SCRIPT = (
+    _PRELUDE
+    + r"""
+base, limit = args[0], int(args[1])
+(data,) = frames()
+head = fetch(data, "refs/factory/combined")
+if text("rev-list", "--parents", "-n", "1", head).split() != [head, base]:
+    done({"error": "artifact"})
+tokens = git("diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
+             tree(base), tree(head)).split(b"\0")
+entries = []
+for index in range(0, len(tokens) - 1, 2):
+    fields = tokens[index].decode("ascii").lstrip(":").split()
+    entries.append([name(tokens[index + 1])] + fields[:4])
+
+
+def blob_ids(side):
+    return [e[3 + side] for e in entries if e[1 + side] not in ("000000", "160000")]
+
+
+for side in (0, 1):
+    asked = "".join(oid + "\n" for oid in blob_ids(side)).encode()
+    sizes = git("cat-file", "--batch-check=%(objectsize)", input=asked).split()
+    if sum(map(int, sizes)) > limit:
+        done({"error": "artifact"})
+contents = {}
+for oid in set(blob_ids(0) + blob_ids(1)):
+    contents[oid] = base64.b64encode(git("cat-file", "blob", oid)).decode("ascii")
+for entry in entries:
+    entry.extend([contents.get(entry[3]), contents.get(entry[4])])
+done({"head": head, "entries": entries})
+"""
+)
+
+_LOAD_SCRIPT = (
+    _PRELUDE
+    + r"""
+trusted = args[0]  # the base commit for a reviewer's copy, else empty
+data, diff = frames()
+head = fetch(data, "refs/factory/combined")
+git("update-ref", "HEAD", head)
+git("reset", "-q", "--hard")
+
+
+def steers(path):
+    parts = path.lower().split("/")
+    return bool({".opencode", ".claude", ".agents"} & set(parts)) or parts[-1] in (
+        "opencode.json", "opencode.jsonc", ".mcp.json",
+        "agents.md", "claude.md", "context.md")
+
+
+if trusted:
+    # A reviewer's OpenCode must not take setup, plugins or instructions from
+    # the change it is judging: that code could answer in the model's place.
+    changed = git("diff-tree", "-r", "-z", "--no-renames", "--name-only",
+                  tree(trusted), tree(head)).split(b"\0")
+    paths = [path for path in (name(token) for token in changed if token)
+             if steers(path)]
+    for path in paths:
+        target = os.path.join(clone, path)
+        if os.path.islink(target) or os.path.isfile(target):
+            os.unlink(target)
+    for path in paths:
+        if run("cat-file", "-e", trusted + ":" + path,
+               stderr=subprocess.DEVNULL).returncode == 0:
+            git("--literal-pathspecs", "checkout", "-q", trusted, "--", path)
+if diff:
+    with open(os.path.join(clone, ".git", "factory-review.diff"), "wb") as handle:
+        handle.write(diff)
+done({"head": head})
+"""
+)
+
+
+class StageError(Exception):
+    """A step cannot go on; ``reason`` is one of the run's failure reasons."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+@contextlib.contextmanager
+def _copy(engine, purpose, base):
+    """A fresh private copy at ``base``, removed afterwards."""
+    agent = engine.new_agent(f"{purpose}-{secrets.token_hex(4)}")
+    try:
+        agent.create(base)
+        yield agent
+    finally:
+        agent.cleanup(keep_result=False)
+
+
+def _scripted(engine, agent, script, args, blobs):
+    with tempfile.TemporaryFile(dir=engine.run_dir) as frames:
+        frames.write(json.dumps([len(blob) for blob in blobs]).encode() + b"\n")
+        for blob in blobs:
+            frames.write(blob)
+        frames.seek(0)
+        status, output, cut = agent.run_step(
+            ["/usr/bin/python3", "-I", "-B", "-c", script, agent.clone, *args],
+            stdin=frames,
+            timeout=_STEP_TIMEOUT,
+            limit=_REPORT_LIMIT,
+            system=True,  # nothing from the agent's environment
+        )
+    if cut:
+        raise StageError("artifact")
+    try:
+        report = json.loads(output) if status == 0 else None
+    except (ValueError, RecursionError):
+        report = None
+    if type(report) is not dict:
+        raise StageError("engine")
+    if "error" in report:
+        raise StageError(report["error"])
+    return report
+
+
+def _save(engine, name, data):
+    path = os.path.join(engine.run_dir, name)
+    with tempfile.NamedTemporaryFile(dir=engine.run_dir, delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(handle.name, path)
+
+
+def _load(engine, name):
+    try:
+        with open(os.path.join(engine.run_dir, name), "rb") as handle:
+            data = handle.read(_BUNDLE_LIMIT + 1)
+    except OSError:
+        raise StageError("artifact") from None
+    if len(data) > _BUNDLE_LIMIT:
+        raise StageError("artifact")
+    return data
+
+
+def _state(engine):
+    try:
+        return json.loads(_load(engine, _STATE))
+    except ValueError:
+        raise StageError("artifact") from None
+
+
+def _bundle(result):
+    """The bytes of an agent's result, still the one that was checked."""
+    try:
+        with open(result.bundle, "rb") as handle:
+            data = handle.read(_BUNDLE_LIMIT + 1)
+        factory_result.bundle_prerequisites(data)
+        header = data[: data.find(b"\n\n") + 2]
+        if (
+            len(data) > _BUNDLE_LIMIT
+            or f"\n{result.head} HEAD\n\n".encode() not in header
+        ):
+            raise ValueError
+    except (OSError, TypeError, ValueError):
+        raise StageError("artifact") from None
+    return data
+
+
+def _keep(engine, agent, head):
+    """Store the copy's HEAD as the combined bundle, checked like any result."""
+    collected = agent.collect()
+    if collected.head != head or not collected.bundle:
+        raise StageError("artifact")
+    with open(collected.bundle, "rb") as handle:
+        _save(engine, _COMBINED, handle.read())
+
+
+# ---- what the user sees ---------------------------------------------------------------
+def _visible(text):
+    """Escape control and direction characters that could disguise content."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text.replace("\t", "    ")
+    )
+
+
+def _lines(data):
+    parts = data.decode("utf-8").split("\n")
+    lines = [_visible(part) + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(_visible(parts[-1]) + "\n\\ No newline at end of file\n")
+    return lines
+
+
+def _section(path, old, new):
+    """``(diff text, lines added, lines removed, content left out)``."""
+    label = _visible(path)
+    header = f"diff --git a/{label} b/{label}\n"
+    if old is None:
+        header += f"new file mode {new[0]}\n"
+    elif new is None:
+        header += f"deleted file mode {old[0]}\n"
+    elif old[0] != new[0]:
+        header += f"old mode {old[0]}\nnew mode {new[0]}\n"
+    before, after = old[2] if old else b"", new[2] if new else b""
+    if before == after:
+        return header, 0, 0, False
+    if max(len(before), len(after)) <= _FILE_SHOWN and b"\0" not in before + after:
+        with contextlib.suppress(UnicodeError):
+            body = list(
+                difflib.unified_diff(
+                    _lines(before),
+                    _lines(after),
+                    "/dev/null" if old is None else f"a/{label}",
+                    "/dev/null" if new is None else f"b/{label}",
+                )
+            )
+            added = sum(line.startswith("+") for line in body[2:])
+            removed = sum(line.startswith("-") for line in body[2:])
+            return header + "".join(body), added, removed, False
+    note = (
+        f"Content not shown (binary or large): {len(before)} -> {len(after)} bytes, "
+        f"new sha256 {hashlib.sha256(after).hexdigest()}\n"
+    )
+    return header + note, None, None, True
+
+
+def _changes(entries, base):
+    """``(path, old, new)`` with each side ``(mode, object, content)`` or None."""
+    algorithm = "sha1" if len(base) == 40 else "sha256"
+    if not 0 < len(entries) <= MAX_ENTRIES:
+        raise StageError("artifact")
+    changes = []
+    for path, old_mode, new_mode, old_oid, new_oid, *encoded in entries:
+        sides = []
+        for mode, oid, content in zip(
+            (old_mode, new_mode), (old_oid, new_oid), encoded
+        ):
+            data = base64.b64decode(content or "", validate=True)
+            if content is not None:
+                blob = hashlib.new(algorithm, b"blob %d\0" % len(data) + data)
+                if blob.hexdigest() != oid:
+                    raise StageError("artifact")
+            sides.append(None if mode == "000000" else (mode, oid, data))
+        changes.append((path, *sides))
+    return changes
+
+
+def _derive(engine, base):
+    """Read the stored combined bundle again, in a fresh sandbox."""
+    state = _state(engine)
+    if state["base"] != base:
+        raise StageError("artifact")
+    with _copy(engine, "derive", base) as agent:
+        report = _scripted(
+            engine,
+            agent,
+            _DERIVE_SCRIPT,
+            [base, str(MAX_CONTENT)],
+            [_load(engine, _COMBINED)],
+        )
+    if report["head"] != state["head"]:
+        raise StageError("artifact")
+    return state, _changes(report["entries"], base)
+
+
+def _payload(base, changes):
+    return {
+        "version": 1,
+        "base": base,
+        "entries": [
+            {
+                "path": path,
+                "old": old and list(old[:2]),
+                "new": new and [new[0], base64.b64encode(new[2]).decode("ascii")],
+            }
+            for path, old, new in changes
+        ],
+    }
+
+
+# ---- the engine's handlers ---------------------------------------------------------------
+def _combine(engine, args):
+    base, blobs, total = args["base"], [], 0
+    for agent_id in args["agents"]:
+        result = engine.result(agent_id)
+        if result.base != base or result.rewritten:
+            raise StageError("artifact")
+        if result.commits:
+            blobs.append(_bundle(result))
+            total += len(blobs[-1])
+    if total > _BUNDLE_LIMIT:
+        raise StageError("artifact")
+    if not blobs:
+        return {"empty": True}
+    with _copy(engine, "combine", base) as agent:
+        report = _scripted(engine, agent, _MERGE_SCRIPT, [base], blobs)
+        if report.get("empty"):
+            return {"empty": True}
+        _keep(engine, agent, report["head"])
+    state = {
+        "base": base,
+        "head": report["head"],
+        "conflicts": [path for path, _ in report["conflicts"]],
+    }
+    _save(engine, _STATE, json.dumps(state).encode())
+    return {
+        "head": report["head"],
+        "conflicts": report["conflicts"][:200],
+        "resolvable": report["resolvable"],
+    }
+
+
+def _resolved(engine, args):
+    state = _state(engine)
+    base = state["base"]
+    result = engine.result(args["resolver"])
+    if not result.commits:
+        raise StageError("conflicts")
+    if result.base != base or result.rewritten:
+        raise StageError("artifact")
+    blobs = [_load(engine, _COMBINED), _bundle(result)]
+    with _copy(engine, "resolve", base) as agent:
+        report = _scripted(
+            engine,
+            agent,
+            _RESOLVE_SCRIPT,
+            [base, json.dumps(state["conflicts"])],
+            blobs,
+        )
+        if report.get("empty"):
+            return {"empty": True}
+        _keep(engine, agent, report["head"])
+    _save(engine, _STATE, json.dumps({**state, "head": report["head"]}).encode())
+    return {"head": report["head"]}
+
+
+def _describe(engine, args):
+    state, changes = _derive(engine, args["base"])
+    files, flags, blocked, sections, size = [], set(), [], [], 0
+    for path, old, new in changes:
+        section, added, removed, hidden = _section(path, old, new)
+        size += len(section.encode("utf-8"))
+        if size > _DIFF_LIMIT:
+            raise StageError("artifact")
+        sections.append(section)
+        shown = _visible(path)[:200]
+        status = "A" if old is None else "D" if new is None else "M"
+        if status == "M" and (old[0] == "120000") != (new[0] == "120000"):
+            status = "T"
+        files.append(
+            {"path": shown, "status": status, "added": added, "removed": removed}
+        )
+        for category in factory_result.categories((new or old)[0], path):
+            flags.add((shown, category))
+        if path.split("/")[-1] == ".gitignore":
+            flags.add((shown, "ignore-rules"))  # can hide new files from status
+        if hidden:
+            flags.add((shown, "not-shown"))
+        reason = blocked_reason(
+            path, old and old[0], new and new[0], new[2] if new else b""
+        )
+        if reason:
+            blocked.append([shown, reason])
+    _save(engine, _SHOWN, "".join(sections).encode("utf-8"))
+    _save(engine, _STATE, json.dumps({**state, "described": True}).encode())
+    return {
+        "head": state["head"],
+        "files": files[:200],
+        "files_total": len(files),
+        "flags": [{"path": p, "category": c} for p, c in sorted(flags)[:100]],
+        "flags_total": len(flags),
+        "blocked": blocked[:20],
+    }
+
+
+def _diff_page(engine, args):
+    text = _load(engine, _SHOWN).decode("utf-8")
+    start = args["offset"]
+    end = start + _PAGE
+    return {"text": text[start:end], "next": end if end < len(text) else None}
+
+
+def _checkout(engine, agent, *, review):
+    state, trusted, shown = _state(engine), "", b""
+    if review and state.get("described"):
+        trusted, shown = state["base"], _load(engine, _SHOWN)
+        if len(shown) <= _INLINE_DIFF:
+            shown = b""  # it is in the prompt
+    _scripted(engine, agent, _LOAD_SCRIPT, [trusted], [_load(engine, _COMBINED), shown])
+
+
+def load_bundle(engine, agent, name):
+    """Check the combined result out in a freshly created agent copy.
+
+    A resolver, before the result is described, gets the commit with conflict
+    markers as it is. A reviewer gets OpenCode setup and instruction files as
+    they were at base, and a diff too large for its prompt in
+    ``.git/factory-review.diff``.
+    """
+    if name != "combined":
+        raise StageError("artifact")
+    _checkout(engine, agent, review=True)
+
+
+_CHECK_COPIES = {}
+
+
+def _checks_close(engine, args):
+    agent = _CHECK_COPIES.pop((engine.run_dir, args["side"]), None)
+    if agent is not None:
+        agent.cleanup(keep_result=False)
+    return {}
+
+
+def _checks_open(engine, args):
+    """A copy at base, prepared there, then moved to the combined commit.
+
+    Model-written code is checked out only after the registry route is gone.
+    """
+    side = args["side"]
+    if side not in ("head", "base"):
+        raise StageError("engine")
+    _checks_close(engine, args)
+    agent = engine.new_agent(f"check-{side}-{secrets.token_hex(4)}")
+    try:
+        agent.create(args["base"])
+        steps = []
+        if args["prepare"]:
+            steps = agent.prepare(args["prepare"], timeout=_WORK_TIMEOUT)
+        if side == "head":
+            _checkout(engine, agent, review=False)
+    except BaseException:
+        agent.cleanup(keep_result=False)
+        raise
+    _CHECK_COPIES[engine.run_dir, side] = agent
+    return {"prepared": all(step.returncode == 0 for step in steps)}
+
+
+def _check(engine, args):
+    agent = _CHECK_COPIES.get((engine.run_dir, args["side"]))
+    if agent is None:
+        raise StageError("engine")
+    try:
+        status, output, _ = agent.run_step(
+            args["argv"], timeout=_WORK_TIMEOUT, limit=_TAIL, tail=True
+        )
+    except factory_agent.AgentError as error:
+        if error.code != "step":
+            raise
+        return {"state": "failed", "exit": None, "output": str(error)}
+    tail = output.decode("utf-8", "replace")
+    return {
+        "state": "timeout" if status is None else "failed" if status else "passed",
+        "exit": status,
+        "output": "\n".join(_visible(line) for line in tail.split("\n")),
+    }
+
+
+def _apply_stored(engine, args):
+    """Write the approved commit's changes into the user's checkout."""
+    base = args["base"]
+    state, changes = _derive(engine, base)
+    if state["head"] != args["head"]:
+        raise StageError("artifact")
+    payload = _payload(base, changes)
+    try:
+        apply(os.path.realpath(engine.project), payload, digest(payload))
+    except ApplyError as error:
+        doubtful = error.code in ("incomplete", "interrupted")
+        return {
+            "state": "uncertain" if doubtful else "refused",
+            "code": error.code,
+            "paths": [_visible(path)[:200] for path in error.paths[:20]],
+        }
+    return {"state": "applied"}
+
+
+def _recover_apply(engine, args):
+    try:
+        return recover(os.path.realpath(engine.project))
+    except ApplyError as error:
+        return {"state": "uncertain", "code": error.code}
+
+
+def _handler(function):
+    def handle(engine, args):
+        try:
+            return function(engine, args)
+        except StageError as error:
+            return {"error": error.reason}
+        except factory_sandbox.Refused:
+            return {"error": "sandbox"}
+        except factory_agent.AgentError as error:
+            return {"error": "artifact" if error.code == "bundle" else "engine"}
+
+    return handle
+
+
+HANDLERS = {
+    "stage-combine": _handler(_combine),
+    "stage-resolved": _handler(_resolved),
+    "stage-describe": _handler(_describe),
+    "stage-diff": _handler(_diff_page),
+    "stage-checks-open": _handler(_checks_open),
+    "stage-check": _handler(_check),
+    "stage-checks-close": _handler(_checks_close),
+    "stage-apply": _handler(_apply_stored),
+    "stage-recover": _handler(_recover_apply),
+}
