@@ -631,21 +631,23 @@ The Terminals tab embeds the existing native persistent\-session terminal client
 The Logs tab defaults to \fBlog/\:activity.jsonl\fR under the configured state root, with rotations \fB\&.1\fR through \fB\&.3\fR: four files capped at 256 KiB each, private files 0600/log directory 0700. An existing owned, non\-group/world\-writable state root can retain its legacy permissions; it is not automatically chmodded. Readers do not create files. The dashboard shares validated severity and message formatting with \fBoc\-box logs\fR, but displays all retained levels, including \fBdebug\fR\&. Generated entries include only fixed categories and allowlisted metadata. The ordinary log buffer retains up to 2,000 entries, with up to 1,000 private\-journal entries read per refresh. **Load mirror** explicitly reads a separate snapshot of up to 1,000 current\-user system\-journal entries; the mirror does not participate in ordinary follow or the ordinary buffer's cap. There is no native OpenCode logfile reader. Podman logs are a separate explicit opt\-in for a selected verified owned container: tail 500 lines, 1 MiB byte cap, 10\-second timeout, memory only. Common credential redaction is best\-effort, not proof that arbitrary secrets are absent. Source filters/follow controls do not disable search. See \fBdocs/\:tui.md\fR for design, installation and safety boundaries. Demo/headless/native offline checks are not host acceptance.
 .SS factory
 .PP
-Factory is an opt\-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read\-only reviews of the same committed Git diff. The two roles use different OpenCode model IDs; they do not edit the checkout or run tests. Select models already configured in the workspace. The diff is sent to the selected providers, and review replies stay in the native sessions.
+Factory is an opt\-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read\-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
 .PP
 Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault.
 .PP
 .nf
 .fam C
 oc\-box factory serve \-\-workspace WORKSPACE_ID
+oc\-box factory models \-\-workspace WORKSPACE_ID
 oc\-box factory configure \-\-workspace WORKSPACE_ID \e
   \-\-coder provider\-a/coding\-model \-\-reviewer provider\-b/review\-model
-oc\-box factory start\-review \-\-workspace WORKSPACE_ID \-\-base main \-\-head HEAD
+oc\-box factory start\-review \-\-workspace WORKSPACE_ID \-\-base main \-\-head HEAD \e
+  \-\-model provider\-a/coding\-model
 oc\-box factory status \-\-workspace WORKSPACE_ID \-\-json
 .fam T
 .fi
 .PP
-Each action accepts \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR after the action name, and otherwise selects the registered current directory. \fBstart\-review\fR can override either role with \fB\-\-coder\fR or \fB\-\-reviewer\fR for that run only. A model may include \fB#variant\fR\&. \fBpause\fR and \fBresume\fR control queue admission. Reviews started from either Factory tab use the model pair shown in that tab. If the saved pair changed before admission, the run is refused so you can review the current choices. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, \fBoc\-box factory findings RUN_ID \-\-role reviewer\fR reads the same result; use \fB\-\-role coder\fR for the implementation review. A failed read leaves the recorded review outcome intact. \fBcancel RUN_ID\fR requests cancellation of that run. \fBreconcile RUN_ID\fR checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
+Each action accepts \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR after the action name, and otherwise selects the registered current directory. The Factory tabs and terminal menu load the enabled chat models from the active workspace. Pick one default model for the run, with optional overrides per role. At the host CLI, \fB\-\-model\fR sets the default for all roles; \fB\-\-coder\fR and \fB\-\-reviewer\fR can override it for one run. A model may include \fB#variant\fR\&. If you omit the choices for a review, Factory can use its saved defaults. \fBpause\fR and \fBresume\fR control queue admission. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, \fBoc\-box factory findings RUN_ID \-\-role reviewer\fR reads the same result; use \fB\-\-role coder\fR for the implementation review. A failed read leaves the recorded review outcome intact. \fBcancel RUN_ID\fR requests cancellation of that run. \fBreconcile RUN_ID\fR checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
 .PP
 From a host terminal, \fBpropose\-edit\fR requests a patch for one Python file in a full pinned Git commit. Provide the file's repository\-relative path. Supply a nonempty, printable goal on stdin, up to 1024 UTF\-8 bytes. At a terminal, enter one line with input hidden; a pipe can supply multiple lines and ends at EOF. The goal is not a command\-line argument. Use the configured model pair or override either role with \fB\-\-coder\fR or \fB\-\-reviewer\fR\&.
 .PP
@@ -683,17 +685,16 @@ oc\-box factory approve\-edit RUN_ID \-\-digest SHA256 \-\-workspace WORKSPACE_I
 .fam T
 .fi
 .PP
-To run planning, implementation, and verification together, use the built\-in Python implementation workflow. Choose one pinned Python file, a trusted already\-local image, and three distinct model IDs. The goal uses the same masked terminal input or bounded stdin as \fBpropose\-edit\fR:
+To run planning, implementation, and verification together, use the built\-in Python implementation workflow. Choose one pinned Python file, a trusted already\-local image, and a model to use for all roles. The goal uses the same masked terminal input or bounded stdin as \fBpropose\-edit\fR:
 .PP
 .nf
 .fam C
 oc\-box factory implement \-\-base BASE_COMMIT \-\-path src/example.py \-\-image sha256:IMAGE_ID \e
-  \-\-implementer provider\-a/coding\-model \-\-reviewer provider\-b/review\-model \e
-  \-\-independent\-reviewer provider\-c/regression\-model
+  \-\-model provider\-a/coding\-model
 .fam T
 .fi
 .PP
-Factory plans and proposes a replacement in separate tool\-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use \fBinspect\-edit\fR and \fBapprove\-edit\fR on the host. A review result is available through \fBfindings\fR with \fB\-\-role reviewer\fR or \fB\-\-role independent_reviewer\fR\&.
+Factory plans and proposes a replacement in separate tool\-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Optionally select different models with \fB\-\-implementer\fR, \fB\-\-reviewer\fR, or \fB\-\-independent\-reviewer\fR\&. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use \fBinspect\-edit\fR and \fBapprove\-edit\fR on the host. A review result is available through \fBfindings\fR with \fB\-\-role reviewer\fR or \fB\-\-role independent_reviewer\fR\&.
 .PP
 For the owning OpenCode V2 terminal, use \fBoc\-box start \-\-factory\fR on the host. In an ordinary workspace conversation, use \fB/\:factory\fR or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, and can start a review or a Python implementation after you confirm its inputs. The owning launch starts Factory if necessary and closes the coordinator it starts before workspace teardown. This option is scoped to the current launch.
 .PP

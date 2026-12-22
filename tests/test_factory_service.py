@@ -402,6 +402,55 @@ class FactoryTests(unittest.TestCase):
             )
         self.assertEqual(error.exception.code, "findings-unavailable")
 
+    def test_models_do_not_cross_factory_generations_or_trigger_the_coordinator(self):
+        box = SimpleNamespace(state_root=lambda: "synthetic")
+        data = {"id": WORKSPACE}
+        generation = "1" * 32
+        view = {"generation": generation, "capabilities": ["model_catalog"]}
+        models = [
+            {"model": "fixture/models", "label": "Synthetic model", "variants": []}
+        ]
+        read = Mock(return_value=models)
+
+        @contextmanager
+        def open_native(*_):
+            yield SimpleNamespace(models=read)
+
+        with patch.object(factory_native, "NativeReview", open_native):
+            with patch.object(factory_client, "snapshot", return_value=view):
+                result = factory_client.read_models(
+                    box, None, data, expected_generation=generation
+                )
+                self.assertEqual(
+                    result,
+                    {
+                        "workspace_id": WORKSPACE,
+                        "generation": generation,
+                        "models": models,
+                    },
+                )
+            with (
+                patch.object(
+                    factory_client,
+                    "snapshot",
+                    side_effect=[view, {**view, "generation": "2" * 32}],
+                ),
+                self.assertRaises(factory_client.FactoryError) as changed,
+            ):
+                factory_client.read_models(
+                    box, None, data, expected_generation=generation
+                )
+            self.assertEqual(changed.exception.code, "unavailable")
+            with (
+                patch.object(factory_client, "snapshot", return_value=None),
+                self.assertRaises(factory_client.FactoryError) as offline,
+            ):
+                factory_client.read_models(
+                    box, None, data, expected_generation=generation
+                )
+            self.assertEqual(offline.exception.code, "unavailable")
+        self.assertEqual(read.call_count, 2)
+
     def test_owner_socket_replacement_does_not_keep_factory_admitted(self):
         with tempfile.TemporaryDirectory() as root:
             address = Path(root) / "owner.sock"

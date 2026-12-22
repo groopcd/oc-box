@@ -668,19 +668,21 @@ The Logs tab defaults to @code{log/activity.jsonl} under the configured state ro
 
 @section factory
 
-Factory is an opt-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read-only reviews of the same committed Git diff. The two roles use different OpenCode model IDs; they do not edit the checkout or run tests. Select models already configured in the workspace. The diff is sent to the selected providers, and review replies stay in the native sessions.
+Factory is an opt-in foreground coordinator for an existing private OpenCode 2.x workspace. The first workflow runs two independent, read-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
 
 Run the workspace normally, then start @code{oc-box factory serve} in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault.
 
 @example
 oc-box factory serve --workspace WORKSPACE_ID
+oc-box factory models --workspace WORKSPACE_ID
 oc-box factory configure --workspace WORKSPACE_ID \
   --coder provider-a/coding-model --reviewer provider-b/review-model
-oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD
+oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
+  --model provider-a/coding-model
 oc-box factory status --workspace WORKSPACE_ID --json
 @end example
 
-Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. @code{start-review} can override either role with @code{--coder} or @code{--reviewer} for that run only. A model may include @code{#variant}. @code{pause} and @code{resume} control queue admission. Reviews started from either Factory tab use the model pair shown in that tab. If the saved pair changed before admission, the run is refused so you can review the current choices. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, @code{oc-box factory findings RUN_ID --role reviewer} reads the same result; use @code{--role coder} for the implementation review. A failed read leaves the recorded review outcome intact. @code{cancel RUN_ID} requests cancellation of that run. @code{reconcile RUN_ID} checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
+Each action accepts @code{--project PATH} or @code{--workspace ID} after the action name, and otherwise selects the registered current directory. The Factory tabs and terminal menu load the enabled chat models from the active workspace. Pick one default model for the run, with optional overrides per role. At the host CLI, @code{--model} sets the default for all roles; @code{--coder} and @code{--reviewer} can override it for one run. A model may include @code{#variant}. If you omit the choices for a review, Factory can use its saved defaults. @code{pause} and @code{resume} control queue admission. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, @code{oc-box factory findings RUN_ID --role reviewer} reads the same result; use @code{--role coder} for the implementation review. A failed read leaves the recorded review outcome intact. @code{cancel RUN_ID} requests cancellation of that run. @code{reconcile RUN_ID} checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
 
 From a host terminal, @code{propose-edit} requests a patch for one Python file in a full pinned Git commit. Provide the file's repository-relative path. Supply a nonempty, printable goal on stdin, up to 1024 UTF-8 bytes. At a terminal, enter one line with input hidden; a pipe can supply multiple lines and ends at EOF. The goal is not a command-line argument. Use the configured model pair or override either role with @code{--coder} or @code{--reviewer}.
 
@@ -712,15 +714,14 @@ After a verified pass, read the patch and explicitly approve its exact digest. A
 oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 @end example
 
-To run planning, implementation, and verification together, use the built-in Python implementation workflow. Choose one pinned Python file, a trusted already-local image, and three distinct model IDs. The goal uses the same masked terminal input or bounded stdin as @code{propose-edit}:
+To run planning, implementation, and verification together, use the built-in Python implementation workflow. Choose one pinned Python file, a trusted already-local image, and a model to use for all roles. The goal uses the same masked terminal input or bounded stdin as @code{propose-edit}:
 
 @example
 oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-  --implementer provider-a/coding-model --reviewer provider-b/review-model \
-  --independent-reviewer provider-c/regression-model
+  --model provider-a/coding-model
 @end example
 
-Factory plans and proposes a replacement in separate tool-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use @code{inspect-edit} and @code{approve-edit} on the host. A review result is available through @code{findings} with @code{--role reviewer} or @code{--role independent_reviewer}.
+Factory plans and proposes a replacement in separate tool-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Optionally select different models with @code{--implementer}, @code{--reviewer}, or @code{--independent-reviewer}. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use @code{inspect-edit} and @code{approve-edit} on the host. A review result is available through @code{findings} with @code{--role reviewer} or @code{--role independent_reviewer}.
 
 For the owning OpenCode V2 terminal, use @code{oc-box start --factory} on the host. In an ordinary workspace conversation, use @code{/factory} or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, and can start a review or a Python implementation after you confirm its inputs. The owning launch starts Factory if necessary and closes the coordinator it starts before workspace teardown. This option is scoped to the current launch.
 

@@ -85,12 +85,10 @@ class FactoryCliTests(unittest.TestCase):
                         "file.py",
                         "--image",
                         image,
-                        "--implementer",
+                        "--model",
                         "fixture/one",
                         "--reviewer",
                         "fixture/two",
-                        "--independent-reviewer",
-                        "fixture/three",
                     ]
                 ),
                 0,
@@ -100,7 +98,38 @@ class FactoryCliTests(unittest.TestCase):
         self.assertEqual(start.call_args.kwargs["image"], image)
         self.assertEqual(start.call_args.kwargs["goal"], "Synthetic goal.\n")
         self.assertEqual(start.call_args.kwargs["expected_generation"], generation)
+        self.assertEqual(start.call_args.kwargs["implementer"], "fixture/one")
+        self.assertEqual(start.call_args.kwargs["reviewer"], "fixture/two")
+        self.assertEqual(start.call_args.kwargs["independent_reviewer"], "fixture/one")
         self.assertEqual(output.getvalue(), f"Factory implementation queued: {RUN}\n")
+
+    def test_models_use_the_selected_workspace_catalog(self):
+        path, data = Path("workspace.json"), {"id": WORKSPACE}
+        generation = "c" * 32
+        catalog = {
+            "workspace_id": WORKSPACE,
+            "generation": generation,
+            "models": [
+                {
+                    "model": "fixture/one",
+                    "label": "Synthetic model",
+                    "variants": ["fast"],
+                },
+            ],
+        }
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
+            patch.object(box, "find_workspace", return_value=(path, data)),
+            patch.object(
+                factory_client, "snapshot", return_value={"generation": generation}
+            ),
+            patch.object(factory_client, "read_models", return_value=catalog) as read,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(box.main(["factory", "models", "--json"]), 0)
+        read.assert_called_once_with(box, path, data, expected_generation=generation)
+        self.assertEqual(json.loads(output.getvalue()), catalog)
 
     def test_status_is_passive_and_unavailable_has_fixed_json_shape(self):
         output = io.StringIO()

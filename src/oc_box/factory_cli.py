@@ -80,13 +80,14 @@ def parser():
         )
         return sub
 
-    def model_options(sub, *, required=False):
-        for role in ("coder", "reviewer"):
+    def model_options(sub, roles=("coder", "reviewer")):
+        sub.add_argument("--model", metavar="MODEL", help="default model for all roles")
+        for role in roles:
             sub.add_argument(
-                "--" + role,
-                required=required,
+                "--" + role.replace("_", "-"),
                 metavar="MODEL",
-                help=role + " model as provider/model or provider/model#variant",
+                help=role.replace("_", " ")
+                + " override as provider/model or provider/model#variant",
             )
 
     def run_command(name, description):
@@ -104,10 +105,14 @@ def parser():
     status.add_argument(
         "--json", action="store_true", help="emit one bounded status object"
     )
-    model_options(
-        command("configure", "Save the two review model choices."), required=True
+    catalog = command("models", "List the active workspace's enabled chat models.")
+    catalog.add_argument(
+        "--json", action="store_true", help="emit the bounded model catalog"
     )
-    start = command("start-review", "Queue one two-model diff review.")
+    model_options(command("configure", "Save the default review model assignments."))
+    start = command(
+        "start-review", "Queue a diff review with two independent sessions."
+    )
     start.add_argument(
         "--base", metavar="REVISION", required=True, help="base Git revision"
     )
@@ -126,10 +131,7 @@ def parser():
     implementation.add_argument("--base", metavar="FULL_COMMIT", required=True)
     implementation.add_argument("--path", metavar="FILE", required=True)
     implementation.add_argument("--image", metavar="sha256:IMAGE_ID", required=True)
-    for role in _IMPLEMENTATION_ROLES:
-        implementation.add_argument(
-            "--" + role.replace("_", "-"), metavar="MODEL", required=True
-        )
+    model_options(implementation, _IMPLEMENTATION_ROLES)
     propose = command(
         "propose-edit",
         "Queue a proposal for one pinned Python file. Read the goal from stdin (up to 1024 UTF-8 bytes).",
@@ -326,11 +328,15 @@ def cli(box, arguments):
     else:
         import factory_client
 
-    models = {
-        role: getattr(args, role)
-        for role in ("coder", "reviewer")
-        if getattr(args, role, None) is not None
-    }
+    default_model = getattr(args, "model", None)
+    roles = _IMPLEMENTATION_ROLES if action == "implement" else ("coder", "reviewer")
+    models = {}
+    for role in roles:
+        value = getattr(args, role, None)
+        if value is None:
+            value = default_model
+        if value is not None:
+            models[role] = value
     if any(not factory_client.MODEL.fullmatch(value) for value in models.values()):
         raise box.BoxError(
             "Choose a model as provider/model or provider/model#variant."
@@ -356,19 +362,9 @@ def cli(box, arguments):
                 "A Factory edit proposal requires --path as a repository-relative Python file."
             )
     if action == "implement":
-        implementation_models = {
-            role: getattr(args, role) for role in _IMPLEMENTATION_ROLES
-        }
-        if not all(
-            factory_client.MODEL.fullmatch(value)
-            for value in implementation_models.values()
-        ):
-            raise box.BoxError("Choose all three Factory models as provider/model IDs.")
-        if len(
-            {value.partition("#")[0] for value in implementation_models.values()}
-        ) != len(_IMPLEMENTATION_ROLES):
+        if models.keys() != set(_IMPLEMENTATION_ROLES):
             raise box.BoxError(
-                "Choose three distinct model IDs for implementation and both reviews."
+                "Use --model for all roles or choose a model for each role."
             )
         if not _IMAGE_ID.fullmatch(args.image):
             raise box.BoxError(
@@ -396,6 +392,20 @@ def cli(box, arguments):
             _show_status(
                 factory_client, workspace_id, box.state_root(), as_json=args.json
             )
+        elif action == "models":
+            view = factory_client.snapshot(workspace_id, state_root=box.state_root())
+            if view is None:
+                raise factory_client.FactoryError("unavailable")
+            catalog = factory_client.read_models(
+                box, path, data, expected_generation=view["generation"]
+            )
+            if args.json:
+                print(json.dumps(catalog, ensure_ascii=True, separators=(",", ":")))
+            else:
+                for item in catalog["models"]:
+                    print(f"{item['model']}  {item['label']}")
+                if not catalog["models"]:
+                    print("No enabled chat models in this workspace.")
         elif action == "implement":
             state_root = box.state_root()
             view = factory_client.snapshot(workspace_id, state_root=state_root)
@@ -415,7 +425,7 @@ def cli(box, arguments):
                 image=args.image,
                 source="cli",
                 goal=_read_goal(box),
-                **implementation_models,
+                **models,
                 request_key=factory_client.new_review_request_key(generation),
                 expected_generation=generation,
                 state_root=state_root,

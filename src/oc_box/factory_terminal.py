@@ -207,14 +207,24 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     )
                 ask("Press Enter to return to OpenCode. ")
             elif choice == "r":
-                models = factory_mcp._review_models(view)
-                if models is None:
-                    raise factory_client.FactoryError("models-required")
                 base_ref = ask("Base Git revision: ")
                 if not base_ref:
                     return
                 head_ref = ask("Head Git revision [HEAD]: ")
                 if head_ref is None or not verified(attached):
+                    return
+                catalog = factory_client.read_models(
+                    box, path, data, expected_generation=generation
+                )["models"]
+                saved = factory_mcp._review_models(view) or {}
+                models = _pick_models(
+                    ask,
+                    show,
+                    catalog,
+                    ("coder", "reviewer"),
+                    default=saved.get("coder", ""),
+                )
+                if models is None or not verified(attached):
                     return
                 with factory_native.NativeReview(box, path, data) as native:
                     base, head, _ = native.capture(base_ref, head_ref or "HEAD")
@@ -230,8 +240,6 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                 latest = factory_client.snapshot(workspace_id, state_root=state_root)
                 if latest is None or latest["generation"] != generation:
                     raise factory_client.FactoryError("unavailable")
-                if factory_mcp._review_models(latest) != models:
-                    raise factory_client.FactoryError("models-changed")
                 if ended():
                     return
                 started = factory_client.start_review_workflow(
@@ -255,11 +263,22 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                 inputs = _implementation_inputs(ask)
                 if inputs is None or not verified(attached):
                     return
+                catalog = factory_client.read_models(
+                    box, path, data, expected_generation=generation
+                )["models"]
+                models = _pick_models(
+                    ask,
+                    show,
+                    catalog,
+                    ("implementer", "reviewer", "independent_reviewer"),
+                )
+                if models is None or not verified(attached):
+                    return
                 challenge = "START " + secrets.token_hex(3)
                 receipt = ask(
                     f"\nCaller: {session}\nBase: {inputs['base']}\nFile: {inputs['path']}\n"
-                    f"Image: {inputs['image']}\nImplementer: {inputs['implementer']}\n"
-                    f"Reviewers: {inputs['reviewer']}, {inputs['independent_reviewer']}\n"
+                    f"Image: {inputs['image']}\nImplementer: {models['implementer']}\n"
+                    f"Reviewers: {models['reviewer']}, {models['independent_reviewer']}\n"
                     "Factory will send source and change details to the selected providers and run offline tests.\n"
                     f"Type {challenge} to queue exactly one implementation: "
                 )
@@ -268,6 +287,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                 started = factory_client.start_implementation_workflow(
                     workspace_id,
                     **inputs,
+                    **models,
                     source="terminal",
                     request_key=factory_client.new_review_request_key(generation),
                     state_root=state_root,
@@ -299,22 +319,68 @@ def _implementation_inputs(ask):
     image = ask("Trusted local image ID (sha256:…): ")
     if not factory_native._fits(factory_client.TEST_IMAGE, image):
         return None
-    models = {}
-    for role, name in (
-        ("implementer", "Implementer"),
-        ("reviewer", "Correctness reviewer"),
-        ("independent_reviewer", "Independent reviewer"),
-    ):
-        model = ask(f"{name} model (provider/model): ")
-        if not factory_native._fits(factory_client.MODEL, model):
-            return None
-        models[role] = model
-    if len({model.partition("#")[0] for model in models.values()}) != len(models):
-        raise factory_client.FactoryError("models-required")
     goal = ask("Goal (input hidden): ")
     if not factory_edit.valid_goal(goal):
         return None
-    return {"base": base, "path": path, "image": image, "goal": goal, **models}
+    return {"base": base, "path": path, "image": image, "goal": goal}
+
+
+def _pick_models(ask, show, catalog, roles, *, default=""):
+    if not catalog:
+        raise factory_client.FactoryError("models-unavailable")
+    default = _choose_model(ask, show, catalog, "Default model for all roles", default)
+    if default is None:
+        return None
+    models = dict.fromkeys(roles, default)
+    overrides = ask("Override individual roles? [y/N]: ")
+    if overrides is None or overrides.lower() not in ("", "n", "no", "y", "yes"):
+        return None
+    if overrides.lower() in ("y", "yes"):
+        for role in roles:
+            value = _choose_model(
+                ask, show, catalog, role.replace("_", " ").capitalize(), default
+            )
+            if value is None:
+                return None
+            models[role] = value
+    return models
+
+
+def _choose_model(ask, show, catalog, label, default):
+    ids = {item["model"] for item in catalog}
+    variants = {
+        f"{item['model']}#{variant}" for item in catalog for variant in item["variants"]
+    }
+    default = default if default in ids or default in variants else ""
+    hint = f" · Enter keeps {default}" if default else " · Enter cancels"
+    filtered = catalog
+    while True:
+        visible = filtered[:20]
+        if visible:
+            show(
+                "\n"
+                + "".join(
+                    f"  {index}. {item['label']} — {item['model']}\n"
+                    for index, item in enumerate(visible, 1)
+                )
+            )
+        else:
+            show("\nNo matching chat models.\n")
+        choice = ask(f"{label} [number or search{hint}]: ")
+        if not choice:
+            return default if choice == "" and default else None
+        if choice in ids or choice in variants:
+            return choice
+        if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
+            number = int(choice)
+            if 1 <= number <= len(visible):
+                return visible[number - 1]["model"]
+        query = choice.casefold()
+        filtered = [
+            item
+            for item in catalog
+            if query in item["model"].casefold() or query in item["label"].casefold()
+        ]
 
 
 def _show_run(view, run_id, show):

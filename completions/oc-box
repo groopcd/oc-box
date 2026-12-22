@@ -169,13 +169,13 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge' ;;
-                status) options+=" $selectors --json" ;;
-                configure) options+=" $selectors --coder --reviewer" ;;
-                start-review) options+=" $selectors --base --head --coder --reviewer" ;;
+                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge' ;;
+                status|models) options+=" $selectors --json" ;;
+                configure) options+=" $selectors --model --coder --reviewer" ;;
+                start-review) options+=" $selectors --base --head --model --coder --reviewer" ;;
                 findings) options+=" $selectors --role" ;;
-                implement) options+=" $selectors --base --path --image --implementer --reviewer --independent-reviewer" ;;
-                propose-edit) options+=" $selectors --base --path --coder --reviewer" ;;
+                implement) options+=" $selectors --base --path --image --model --implementer --reviewer --independent-reviewer" ;;
+                propose-edit) options+=" $selectors --base --path --model --coder --reviewer" ;;
                 test-edit) options+=" $selectors --digest --image" ;;
                 approve-edit) options+=" $selectors --digest" ;;
                 bridge) options+=" $selectors --session --base --head" ;;

@@ -31,6 +31,9 @@ _PROMPT_LIMIT = _DIFF_LIMIT + 4096
 _RESULT_LIMIT = 64 * 1024
 _FINDINGS_LIMIT = 16 * 1024
 _HTTP_LIMIT = 2 * 1024 * 1024
+_CATALOG_LIMIT = 512
+_MODEL_LABEL_LIMIT = 128
+_VARIANT_LIMIT = 24
 _TIMEOUT = 12
 _AGENT = "plan"
 _TITLE = "Factory review"
@@ -248,8 +251,11 @@ def main():
             catalog = json.loads(body)
             models = [{key: item[key] for key in ("providerID", "id", "enabled", "variants")}
                       for item in catalog["data"]]
-            for item in models:
+            for item, original in zip(models, catalog["data"]):
                 item["variants"] = [entry["id"] for entry in item["variants"]]
+                name = original.get("name")
+                if isinstance(name, str) and len(name) <= 256:
+                    item["label"] = name
             body = json.dumps({"data": models, "location": catalog["location"]}).encode("utf-8")
         sys.stdout.buffer.write(b"200\n" + body)
     finally:
@@ -551,14 +557,68 @@ class NativeReview:
             raise NativeError("capture-tree") from None
         return bundle
 
-    def check_models(self, models):
-        refs = [_model(value) for value in models]
-        reply = self._http("/api/model?" + self._location_query, "models")
+    def _model_catalog(self):
+        reply = self._http(
+            "/api/model?" + self._location_query + "&types=chat", "models"
+        )
         if reply is None or reply.get("location") != {"directory": self._project}:
             raise NativeError("models")
         catalog = reply.get("data")
         if type(catalog) is not list:
             raise NativeError("models")
+        return catalog
+
+    def models(self):
+        """List enabled built-in/native chat choices, without provider settings."""
+        catalog = {}
+        for item in self._model_catalog():
+            if type(item) is not dict or item.get("enabled") is not True:
+                continue
+            provider, ident = item.get("providerID"), item.get("id")
+            variants = item.get("variants")
+            if (
+                type(provider) is not str
+                or "/" in provider
+                or type(ident) is not str
+                or "#" in ident
+                or type(variants) is not list
+            ):
+                continue
+            model = f"{provider}/{ident}"
+            if not _fits(factory_client.MODEL, model):
+                continue
+            if model in catalog or len(catalog) >= _CATALOG_LIMIT:
+                raise NativeError("models")
+            label = item.get("label")
+            if (
+                type(label) is not str
+                or not label.strip()
+                or not all(char.isprintable() for char in label)
+            ):
+                label = model
+            label = (
+                label.strip()
+                .encode("utf-8")[:_MODEL_LABEL_LIMIT]
+                .decode("utf-8", "ignore")
+            )
+            catalog[model] = {
+                "model": model,
+                "label": label,
+                "variants": sorted(
+                    {
+                        variant
+                        for variant in variants
+                        if type(variant) is str
+                        and "#" not in variant
+                        and _fits(factory_client.MODEL, model + "#" + variant)
+                    }
+                )[:_VARIANT_LIMIT],
+            }
+        return [catalog[model] for model in sorted(catalog)]
+
+    def check_models(self, models):
+        refs = [_model(value) for value in models]
+        catalog = self._model_catalog()
         for ref in refs:
             matches = [
                 item

@@ -2141,11 +2141,10 @@ acceptance.
 
 Factory is an opt-in foreground coordinator for an existing private
 OpenCode 2.x workspace.  The first workflow runs two independent,
-read-only reviews of the same committed Git diff.  The two roles use
-different OpenCode model IDs; they do not edit the checkout or run
-tests.  Select models already configured in the workspace.  The diff is
-sent to the selected providers, and review replies stay in the native
-sessions.
+read-only review sessions against the same committed Git diff.  The
+sessions can use one shared model or different models.  They do not edit
+the checkout or run tests.  The diff is sent to the selected providers,
+and review replies stay in the native sessions.
 
 Run the workspace normally, then start ‘oc-box factory serve’ in another
 host terminal.  Open a third terminal to configure and queue work, or
@@ -2155,26 +2154,30 @@ actions.  Inspection never starts Factory, starts a workspace, or
 unlocks the vault.
 
      oc-box factory serve --workspace WORKSPACE_ID
+     oc-box factory models --workspace WORKSPACE_ID
      oc-box factory configure --workspace WORKSPACE_ID \
        --coder provider-a/coding-model --reviewer provider-b/review-model
-     oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD
+     oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
+       --model provider-a/coding-model
      oc-box factory status --workspace WORKSPACE_ID --json
 
 Each action accepts ‘--project PATH’ or ‘--workspace ID’ after the
 action name, and otherwise selects the registered current directory.
-‘start-review’ can override either role with ‘--coder’ or ‘--reviewer’
-for that run only.  A model may include ‘#variant’.  ‘pause’ and
-‘resume’ control queue admission.  Reviews started from either Factory
-tab use the model pair shown in that tab.  If the saved pair changed
-before admission, the run is refused so you can review the current
-choices.  Select a completed review role in the Factory tab to read its
-findings.  The view shows bounded text from that role's verified native
-reply.  On the host, ‘oc-box factory findings RUN_ID --role reviewer’
-reads the same result; use ‘--role coder’ for the implementation review.
-A failed read leaves the recorded review outcome intact.  ‘cancel
-RUN_ID’ requests cancellation of that run.  ‘reconcile RUN_ID’ checks an
-unconfirmed native outcome without resending the prompt.  After an
-uncertain submission, check the run list before starting another review.
+The Factory tabs and terminal menu load the enabled chat models from the
+active workspace.  Pick one default model for the run, with optional
+overrides per role.  At the host CLI, ‘--model’ sets the default for all
+roles; ‘--coder’ and ‘--reviewer’ can override it for one run.  A model
+may include ‘#variant’.  If you omit the choices for a review, Factory
+can use its saved defaults.  ‘pause’ and ‘resume’ control queue
+admission.  Select a completed review role in the Factory tab to read
+its findings.  The view shows bounded text from that role's verified
+native reply.  On the host, ‘oc-box factory findings RUN_ID --role
+reviewer’ reads the same result; use ‘--role coder’ for the
+implementation review.  A failed read leaves the recorded review outcome
+intact.  ‘cancel RUN_ID’ requests cancellation of that run.  ‘reconcile
+RUN_ID’ checks an unconfirmed native outcome without resending the
+prompt.  After an uncertain submission, check the run list before
+starting another review.
 
 From a host terminal, ‘propose-edit’ requests a patch for one Python
 file in a full pinned Git commit.  Provide the file's
@@ -2248,22 +2251,24 @@ the patch, modify the working tree, push, or run tests.
 
 To run planning, implementation, and verification together, use the
 built-in Python implementation workflow.  Choose one pinned Python file,
-a trusted already-local image, and three distinct model IDs.  The goal
-uses the same masked terminal input or bounded stdin as ‘propose-edit’:
+a trusted already-local image, and a model to use for all roles.  The
+goal uses the same masked terminal input or bounded stdin as
+‘propose-edit’:
 
      oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-       --implementer provider-a/coding-model --reviewer provider-b/review-model \
-       --independent-reviewer provider-c/regression-model
+       --model provider-a/coding-model
 
 Factory plans and proposes a replacement in separate tool-free native
 sessions.  It then runs the offline suite and two reviews of the exact
-candidate in parallel.  Both reviews must accept the same digest, and
-the runner must report success and verify cleanup, before the retained
-patch can be approved.  The test receipt records the suite's reported
-outcome for the selected image; it is not an independent attestation of
-arbitrary project code.  Use ‘inspect-edit’ and ‘approve-edit’ on the
-host.  A review result is available through ‘findings’ with ‘--role
-reviewer’ or ‘--role independent_reviewer’.
+candidate in parallel.  Optionally select different models with
+‘--implementer’, ‘--reviewer’, or ‘--independent-reviewer’.  Both
+reviews must accept the same digest, and the runner must report success
+and verify cleanup, before the retained patch can be approved.  The test
+receipt records the suite's reported outcome for the selected image; it
+is not an independent attestation of arbitrary project code.  Use
+‘inspect-edit’ and ‘approve-edit’ on the host.  A review result is
+available through ‘findings’ with ‘--role reviewer’ or ‘--role
+independent_reviewer’.
 
 For the owning OpenCode V2 terminal, use ‘oc-box start --factory’ on the
 host.  In an ordinary workspace conversation, use ‘/factory’ or **Open
@@ -7000,20 +7005,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options211402
-Node: Lifecycle and persistence310306
-Node: Distribution images312725
-Node: Sessions and recovery318381
-Node: Devices and host permissions325067
-Node: Resource reports327424
-Node: Configuration and environment329764
-Node: Files341145
-Node: Exit status352055
-Node: Examples353463
-Node: Troubleshooting355631
-Node: Installation and manuals368298
-Node: Authors and license378882
-Node: See also379489
+Node: Options211566
+Node: Lifecycle and persistence310470
+Node: Distribution images312889
+Node: Sessions and recovery318545
+Node: Devices and host permissions325231
+Node: Resource reports327588
+Node: Configuration and environment329928
+Node: Files341309
+Node: Exit status352219
+Node: Examples353627
+Node: Troubleshooting355795
+Node: Installation and manuals368462
+Node: Authors and license379046
+Node: See also379653
 
 End Tag Table
 

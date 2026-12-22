@@ -1924,11 +1924,10 @@ are not host acceptance.
 ### factory
 
 Factory is an opt-in foreground coordinator for an existing private OpenCode 2.x
-workspace. The first workflow runs two independent, read-only reviews of the
-same committed Git diff. The two roles use different OpenCode model IDs; they
-do not edit the checkout or run tests. Select models already configured in the
-workspace. The diff is sent to the selected providers, and review replies stay
-in the native sessions.
+workspace. The first workflow runs two independent, read-only review sessions
+against the same committed Git diff. The sessions can use one shared model or
+different models. They do not edit the checkout or run tests. The diff is sent
+to the selected providers, and review replies stay in the native sessions.
 
 Run the workspace normally, then start `oc-box factory serve` in another host
 terminal. Open a third terminal to configure and queue work, or use the Factory
@@ -1938,19 +1937,22 @@ starts Factory, starts a workspace, or unlocks the vault.
 
 ```sh
 oc-box factory serve --workspace WORKSPACE_ID
+oc-box factory models --workspace WORKSPACE_ID
 oc-box factory configure --workspace WORKSPACE_ID \
   --coder provider-a/coding-model --reviewer provider-b/review-model
-oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD
+oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
+  --model provider-a/coding-model
 oc-box factory status --workspace WORKSPACE_ID --json
 ```
 
 Each action accepts `--project PATH` or `--workspace ID` after the action name,
-and otherwise selects the registered current directory. `start-review` can
-override either role with `--coder` or `--reviewer` for that run only. A model
-may include `#variant`. `pause` and `resume` control queue admission.
-Reviews started from either Factory tab use the model pair shown in that tab.
-If the saved pair changed before admission, the run is refused so you can
-review the current choices.
+and otherwise selects the registered current directory. The Factory tabs and
+terminal menu load the enabled chat models from the active workspace. Pick one
+default model for the run, with optional overrides per role. At the host CLI,
+`--model` sets the default for all roles; `--coder` and `--reviewer` can override
+it for one run. A model may include `#variant`. If you omit the choices for a
+review, Factory can use its saved defaults. `pause` and `resume` control queue
+admission.
 Select a completed review role in the Factory tab to read its findings. The
 view shows bounded text from that role's verified native reply. On the host,
 `oc-box factory findings RUN_ID --role reviewer` reads the same result; use
@@ -2034,18 +2036,18 @@ oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 
 To run planning, implementation, and verification together, use the built-in
 Python implementation workflow. Choose one pinned Python file, a trusted
-already-local image, and three distinct model IDs. The goal uses the same masked
+already-local image, and a model to use for all roles. The goal uses the same masked
 terminal input or bounded stdin as `propose-edit`:
 
 ```sh
 oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
-  --implementer provider-a/coding-model --reviewer provider-b/review-model \
-  --independent-reviewer provider-c/regression-model
+  --model provider-a/coding-model
 ```
 
 Factory plans and proposes a replacement in separate tool-free native sessions.
 It then runs the offline suite and two reviews of the exact candidate in
-parallel. Both reviews must accept the same digest, and the runner must report
+parallel. Optionally select different models with `--implementer`, `--reviewer`,
+or `--independent-reviewer`. Both reviews must accept the same digest, and the runner must report
 success and verify cleanup, before the retained patch can be approved. The test
 receipt records the suite's reported outcome for the selected image; it is not
 an independent attestation of arbitrary project code. Use `inspect-edit` and

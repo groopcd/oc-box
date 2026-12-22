@@ -77,6 +77,7 @@ fi
         self.assertEqual(self.complete("factory", "test"), ["test-edit"])
         self.assertEqual(self.complete("factory", "app"), ["approve-edit"])
         self.assertEqual(self.complete("factory", "status", "--j"), ["--json"])
+        self.assertEqual(self.complete("factory", "models", "--j"), ["--json"])
         self.assertEqual(self.complete("factory", "bridge", "--s"), ["--session"])
         self.assertEqual(self.complete("factory", "start-review", "--base", ""), [])
         self.assertNotIn("--session", self.complete("factory", "configure", "--"))
@@ -88,6 +89,7 @@ fi
                 "--project",
                 "--base",
                 "--path",
+                "--model",
                 "--coder",
                 "--reviewer",
             },
@@ -102,6 +104,9 @@ fi
         )
         self.assertEqual(self.complete("factory", "test-edit", "--image", ""), [])
         self.assertEqual(self.complete("factory", "test-edit", "--image=sha256:"), [])
+        self.assertIn(
+            "--independent-reviewer", self.complete("factory", "implement", "--")
+        )
         self.assertEqual(
             set(self.complete("factory", "approve-edit", "--")),
             {"--help", "--workspace", "--project", "--digest"},

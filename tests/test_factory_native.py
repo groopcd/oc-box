@@ -270,6 +270,54 @@ class NativeWorkerTests(unittest.TestCase):
             with self.subTest(model=model), self.assertRaises(native.NativeError):
                 self.worker.check_models([model])
 
+    def test_workspace_catalog_projects_only_enabled_models_and_supported_variants(
+        self,
+    ):
+        self.worker._http.side_effect = None
+        self.worker._http.return_value = {
+            "location": {"directory": PROJECT},
+            "data": [
+                {
+                    "providerID": "fixture",
+                    "id": "off",
+                    "enabled": False,
+                    "variants": [],
+                },
+                {
+                    "providerID": "bad/provider",
+                    "id": "ambiguous",
+                    "enabled": True,
+                    "variants": [],
+                },
+                {
+                    "providerID": "fixture",
+                    "id": "b",
+                    "label": "Model β",
+                    "enabled": True,
+                    "variants": ["fast", "fast", "unsafe#suffix"],
+                    "headers": {"private": "ignored"},
+                },
+                {
+                    "providerID": "fixture",
+                    "id": "a",
+                    "label": "bad\u001b label",
+                    "enabled": True,
+                    "variants": [],
+                },
+            ],
+        }
+        self.assertEqual(
+            self.worker.models(),
+            [
+                {"model": "fixture/a", "label": "fixture/a", "variants": []},
+                {"model": "fixture/b", "label": "Model β", "variants": ["fast"]},
+            ],
+        )
+        self.assertTrue(self.worker._http.call_args.args[0].endswith("&types=chat"))
+        self.worker._http.return_value["location"]["directory"] = "/different/project"
+        with self.assertRaises(native.NativeError):
+            self.worker.models()
+
 
 class OwnerAndCaptureTests(unittest.TestCase):
     def test_device_worker_pins_container_without_inventing_a_guard_binding(self):

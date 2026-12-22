@@ -291,8 +291,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **Factory coordination (`factory_client.py`, `factory_service.py`):** An explicit
   per-workspace coordinator serves one versioned protocol on a private,
   same-user Unix socket. Browsing never prepares a workspace or starts the
-  coordinator. The initial workflow reviews a pinned Git diff with two distinct
-  models in independent native sessions; these roles cannot edit the checkout.
+  coordinator. The review workflow uses independent native sessions for a pinned
+  Git diff. Roles may share a model or use per-run overrides; they cannot edit
+  the checkout. The enabled chat catalog is read from the verified private owner
+  and scoped to the current coordinator generation, without provider settings.
   The coordinator retains run and native admission identifiers, model references,
   commit references, and closed-set state in the private workspace registry.
   The versioned review workflow pins the diff before admitting either native
@@ -343,9 +345,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   retried automatically or count towards approval. Only a verified
   pass of the exact candidate can unlock the digest-bound host approval.
 - **Factory Python implementation workflow:** Plan and implementation turns are
-  tool-free and scoped to one pinned Python file. Reviewer model IDs are
-  distinct from each other and the implementer. Both receive the same sealed
-  candidate while the pinned offline runner tests its separate archive.
+  tool-free and scoped to one pinned Python file. Separate review roles receive
+  the same sealed candidate while the pinned offline runner tests its separate
+  archive. Every admitted turn is bound to the exact model chosen for its role.
   Native attachment loss and scheduler or persistence failures cancel the runner
   without racing verified cleanup or discarding settled sibling evidence.
   No lost in-memory candidate can be rebuilt or approved. Starting the workflow

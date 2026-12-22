@@ -17,6 +17,10 @@ RUN = "F-" + "5" * 16
 CALLER = "ses_native_root"
 CONNECTION = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
 MODELS = {"coder": "synthetic/coder", "reviewer": "synthetic/reviewer"}
+CATALOG = [
+    {"model": "synthetic/new", "label": "New model", "variants": ["high"]},
+    {"model": MODELS["reviewer"], "label": "Reviewer model", "variants": []},
+]
 
 
 class FactoryTerminalTests(unittest.TestCase):
@@ -31,7 +35,7 @@ class FactoryTerminalTests(unittest.TestCase):
         )
         self.snapshot = {
             "generation": GENERATION,
-            "capabilities": ["start_workflow"],
+            "capabilities": ["start_workflow", "model_catalog"],
             "runs": [{"id": RUN, "state": "complete"}],
             "workflows": [{"id": "diff-review", "models": MODELS}],
         }
@@ -96,6 +100,9 @@ class FactoryTerminalTests(unittest.TestCase):
                 "read_findings",
                 return_value={"text": "Synthetic finding.", "truncated": False},
             ) as findings,
+            patch.object(
+                menu.factory_client, "read_models", return_value={"models": CATALOG}
+            ),
             patch.object(menu.secrets, "token_hex", return_value="1b2c3d"),
         ):
             menu.open_menu(
@@ -117,7 +124,7 @@ class FactoryTerminalTests(unittest.TestCase):
         return start, findings, written
 
     def test_only_exact_host_confirmation_admits_a_workflow(self):
-        choices = [b"r\n", b"base\n", b"\n"]
+        choices = [b"r\n", b"base\n", b"\n", b"1\n", b"\n"]
         denied = (
             (b"\n", os.getpid(), None),
             (b"START 1b2c3d\n", os.getpid() + 1, None),
@@ -144,7 +151,8 @@ class FactoryTerminalTests(unittest.TestCase):
                 "base": BASE,
                 "head": HEAD,
                 "source": "terminal",
-                **MODELS,
+                "coder": "synthetic/new",
+                "reviewer": "synthetic/new",
                 "state_root": "/synthetic/state",
                 "expected_generation": GENERATION,
             },
@@ -163,15 +171,12 @@ class FactoryTerminalTests(unittest.TestCase):
         )
         self.assertIn("Synthetic finding.", shown)
 
-    def test_implementation_inputs_require_three_distinct_models_and_exact_source(self):
+    def test_implementation_inputs_require_the_exact_source_and_image(self):
         image = "sha256:" + "6" * 64
         values = [
             BASE,
             "file.py",
             image,
-            "fixture/one",
-            "fixture/two",
-            "fixture/three",
             "Synthetic goal.",
         ]
         self.assertEqual(
@@ -181,12 +186,18 @@ class FactoryTerminalTests(unittest.TestCase):
                 "path": "file.py",
                 "image": image,
                 "goal": "Synthetic goal.",
-                "implementer": "fixture/one",
-                "reviewer": "fixture/two",
-                "independent_reviewer": "fixture/three",
             },
         )
         self.assertIsNone(menu._implementation_inputs(Mock(return_value="HEAD")))
-        repeated = [*values[:5], "fixture/one#high", values[-1]]
-        with self.assertRaises(menu.factory_client.FactoryError):
-            menu._implementation_inputs(Mock(side_effect=repeated))
+
+    def test_implementation_picker_accepts_mixed_and_shared_model_assignments(self):
+        ask = Mock(side_effect=["new model", "1", "y", "", "2", "synthetic/new#high"])
+        roles = ("implementer", "reviewer", "independent_reviewer")
+        self.assertEqual(
+            menu._pick_models(ask, Mock(), CATALOG, roles),
+            {
+                "implementer": "synthetic/new",
+                "reviewer": "synthetic/reviewer",
+                "independent_reviewer": "synthetic/new#high",
+            },
+        )

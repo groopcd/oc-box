@@ -50,12 +50,13 @@ ERRORS = {
     "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
     "busy": "The Factory queue is full.",
     "not-found": "No matching Factory run was found in this workspace.",
-    "models-required": "Choose two different provider/model IDs in the Factory workflow first.",
-    "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
+    "models-required": "Choose a provider/model for each Factory role first.",
+    "implementation-models-required": "Choose a provider/model for implementation and each review role.",
     "models-changed": "The displayed Factory review models changed. Review the current models before queuing again.",
     "not-cancellable": "This Factory run is no longer cancellable.",
     "not-reconcilable": "This Factory run does not have a pending outcome to verify.",
     "findings-unavailable": "Factory could not read verified findings for this review step.",
+    "models-unavailable": "Factory could not read the active workspace's enabled chat models.",
     "patch-unavailable": "The patch is not available in this Factory coordinator. Check the native sessions for the original results.",
     "not-approvable": "Approval requires a successful independent review and a verified isolated test pass for this patch.",
     "not-testable": "This proposal is not available for testing. Inspect a reviewed proposal and use its exact digest.",
@@ -206,6 +207,44 @@ def snapshot(workspace_id, *, state_root=None):
     ):
         return None
     return view
+
+
+def read_models(box, path, data, *, expected_generation):
+    """Read the opted-in live workspace catalog without changing configured models."""
+    if __package__:
+        from . import factory_native as native
+    else:
+        import factory_native as native
+
+    if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
+        expected_generation
+    ):
+        raise FactoryError("invalid")
+    workspace_id = data["id"]
+    state_root = box.state_root()
+
+    def current():
+        view = snapshot(workspace_id, state_root=state_root)
+        return (
+            view is not None
+            and view["generation"] == expected_generation
+            and "model_catalog" in view["capabilities"]
+        )
+
+    if not current():
+        raise FactoryError("unavailable")
+    try:
+        with native.NativeReview(box, path, data) as review:
+            models = review.models()
+            if not current():
+                raise FactoryError("unavailable")
+    except native.NativeError:
+        raise FactoryError("models-unavailable") from None
+    return {
+        "workspace_id": workspace_id,
+        "generation": expected_generation,
+        "models": models,
+    }
 
 
 def new_review_request_key(generation):
