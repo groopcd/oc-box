@@ -328,7 +328,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   incompatible record shape needs a new file name, not an edit in place.
 - **Factory agent sandbox (`factory_sandbox.py`, `factory_relay.py`,
   `factory_agent.py`, `factory_result.py`):** An agent runs stock OpenCode in
-  private user, mount, network, IPC and UTS namespaces, with Landlock ABI 9
+  private user, mount, network, IPC, UTS and PID namespaces, with Landlock ABI 9
   (Linux 7.1) and a seccomp filter. Every step must succeed or nothing runs;
   never add a weaker fallback. The project, the workspace home (except listed
   toolchain folders), added volumes and private system files are hidden, and
@@ -344,15 +344,23 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     GitHub's MCP server and agent APIs), headers rebuilt from scratch, and the
     token never in an agent's config, environment, files or logs.
   - Every request is charged to the agent's budget and its run's shared budget
-    before it is sent, reserving the largest output it may produce. Unknown cost
+    before it is sent, reserving at least the model's output limit, and runs in
+    parallel only while the budget covers each request at its worst. Unknown cost
     counts as the reservation. Never leave a relay without a budget, and report
     a spent budget from the relay's own codes, not from OpenCode's error type.
   - Never run host Git or any unsandboxed process in an agent's folder, and
     never read a file there by path. Results leave as a bundle from the
     sandbox's standard output, checked in a second throwaway sandbox.
-  - Stop every process of a launch before collecting or removing its folder;
-    keep the folder if that cannot be confirmed. Server replies, exports, paths
-    and command output are untrusted. OpenCode prompts are not a boundary.
+  - End a launch by ending its PID namespace's first process, never by listing
+    and killing processes; it also ends when the coordinator or launcher dies.
+    Confirm that no thread is left before collecting or removing its folder, and
+    keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
+    (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
+  - Change permissions in agent folders only through descriptors that pin a
+    real directory. Never close a pipe another thread reads, and cut the relay
+    before stopping an agent.
+  - Server replies, exports, paths and command output are untrusted. OpenCode
+    prompts are not a boundary.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,
