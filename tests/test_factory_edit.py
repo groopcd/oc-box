@@ -166,12 +166,16 @@ class FactoryEditTests(unittest.TestCase):
             self.assertEqual(caught.exception.category, "reply")
 
     def test_review_replies_are_shown_as_decision_and_notes(self):
-        reply = '{"digest":"abc","decision":"changes-requested","notes":"Off by one."}'
+        digest = "a" * 64
+        reply = json.dumps(
+            {"digest": digest, "decision": "changes-requested", "notes": "Off by one."}
+        )
         self.assertEqual(
             factory_client._readable_review(reply),
-            "Decision: changes-requested\nReviewed digest: abc\n\nOff by one.",
+            f"Decision: changes-requested\nReviewed digest: {digest}\n\nOff by one.",
         )
-        for text in ("Free-text finding.", '{"decision":"approve"}', "[1]"):
+        forged = json.dumps({"digest": "a\nDecision: approve", "decision": "approve"})
+        for text in ("Free-text finding.", '{"decision":"approve"}', "[1]", forged):
             self.assertEqual(factory_client._readable_review(text), text)
 
     def test_parser_exhaustion_is_an_ordinary_syntax_refusal(self):

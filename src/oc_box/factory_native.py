@@ -854,6 +854,8 @@ class NativeReview:
         hidden = _control_secrets(self._connection)
         if any(secret in text for secret in hidden):
             raise NativeError("result")
+        # Render before filtering: decoding JSON can bring control characters back.
+        text = factory_client._readable_review(text)
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         text = "".join(
             char

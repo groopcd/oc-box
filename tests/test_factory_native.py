@@ -224,6 +224,32 @@ class NativeWorkerTests(unittest.TestCase):
             self.worker.findings(SESSION, MESSAGE, "fixture/model")
         self.worker._post.assert_not_called()
 
+    def test_findings_filter_controls_hidden_in_review_json(self):
+        self.worker._connection = {"password": "synthetic-control-secret"}
+        self.session["outcome"] = "succeeded"
+        self.turn = [self.user, self.assistant, self.idle]
+        digest = "a" * 64
+        reply = {
+            "digest": digest,
+            "decision": "changes-requested",
+            "notes": "\x1b]52;c;eA==\x07\x1b[2J\u202efirst\rsecond",
+        }
+        self.assistant["content"] = [{"type": "text", "text": json.dumps(reply)}]
+        self.assertEqual(
+            self.worker.findings(SESSION, MESSAGE, "fixture/model"),
+            (
+                f"Decision: changes-requested\nReviewed digest: {digest}\n\n"
+                "]52;c;eA==[2Jfirst\nsecond",
+                False,
+            ),
+        )
+        reply["notes"] = "synthetic-control-secret"
+        escaped = json.dumps(reply).replace("control-secret", "control-\\u0073ecret")
+        self.assistant["content"][0]["text"] = escaped
+        self.assertNotIn("synthetic-control-secret", escaped)
+        with self.assertRaises(native.NativeError):
+            self.worker.findings(SESSION, MESSAGE, "fixture/model")
+
     def test_interrupt_needs_consumed_prompt_and_durable_interrupted_turn(self):
         self.admit_prompt()
         self.inbox.append(self.user)

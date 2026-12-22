@@ -363,6 +363,7 @@ def _readable_review(text):
         or not review.keys() <= {"digest", "decision", "notes"}
         or review["decision"] not in ("approve", "changes-requested")
         or type(review["digest"]) is not str
+        or not re.fullmatch(r"[0-9a-f]{64}", review["digest"])
         or type(review.get("notes", "")) is not str
     ):
         return text
@@ -415,6 +416,6 @@ def read_findings(box, path, data, run_id, role, *, expected_generation):
         **payload,
         "session_id": target["session_id"],
         "model": target["model"],
-        "text": _readable_review(text),
+        "text": text,
         "truncated": truncated,
     }
