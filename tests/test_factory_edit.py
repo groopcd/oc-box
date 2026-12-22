@@ -11,6 +11,7 @@ from dataclasses import FrozenInstanceError
 from io import StringIO
 from pathlib import Path
 
+from oc_box import factory_client
 from oc_box.factory_edit import (
     EditError,
     build_candidate,
@@ -163,6 +164,15 @@ class FactoryEditTests(unittest.TestCase):
             with self.assertRaises(EditError) as caught:
                 build_candidate(BASE, PATH, SOURCE, reply)
             self.assertEqual(caught.exception.category, "reply")
+
+    def test_review_replies_are_shown_as_decision_and_notes(self):
+        reply = '{"digest":"abc","decision":"changes-requested","notes":"Off by one."}'
+        self.assertEqual(
+            factory_client._readable_review(reply),
+            "Decision: changes-requested\nReviewed digest: abc\n\nOff by one.",
+        )
+        for text in ("Free-text finding.", '{"decision":"approve"}', "[1]"):
+            self.assertEqual(factory_client._readable_review(text), text)
 
     def test_parser_exhaustion_is_an_ordinary_syntax_refusal(self):
         reply = replacement_reply("value = " + "-" * 12000 + "1\n")

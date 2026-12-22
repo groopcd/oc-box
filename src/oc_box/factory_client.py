@@ -11,8 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import workspace_service
+    from . import factory_edit, workspace_service
 else:
+    import factory_edit
     import workspace_service
 
 WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
@@ -353,6 +354,25 @@ def _start_workflow(workspace_id, inputs, request_key, expected_generation, stat
     return result
 
 
+def _readable_review(text):
+    """Show an implementation review as its decision and notes, not its JSON."""
+    review = factory_edit._reply_object(text)
+    if (
+        review is None
+        or not {"digest", "decision"} <= review.keys()
+        or not review.keys() <= {"digest", "decision", "notes"}
+        or review["decision"] not in ("approve", "changes-requested")
+        or type(review["digest"]) is not str
+        or type(review.get("notes", "")) is not str
+    ):
+        return text
+    notes = review.get("notes", "").strip()
+    return (
+        f"Decision: {review['decision']}\nReviewed digest: {review['digest']}"
+        + (f"\n\n{notes}" if notes else "")
+    )
+
+
 def read_findings(box, path, data, run_id, role, *, expected_generation):
     """Resolve one completed step and read its native turn without holding the queue."""
     if __package__:
@@ -395,6 +415,6 @@ def read_findings(box, path, data, run_id, role, *, expected_generation):
         **payload,
         "session_id": target["session_id"],
         "model": target["model"],
-        "text": text,
+        "text": _readable_review(text),
         "truncated": truncated,
     }
