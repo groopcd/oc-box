@@ -1336,9 +1336,16 @@ class OrchPanel(Vertical, can_focus=True):
     def activate(self):
         """The Factory tab was opened: take the keys and read at once."""
         focused = self.screen.focused
-        if focused is None or not focused.is_on_screen:
+        if (
+            focused is None
+            or not focused.is_on_screen
+            or focused.has_class("nav-choice")
+            or focused.id == "section-picker"
+        ):
             runs = self.query_one("#orch-runs")
-            (runs if self.snapshot and self.snapshot["runs"] else self).focus()
+            target = runs if self.snapshot and self.snapshot["runs"] else self
+            # The picker takes its focus back after a choice; go after it.
+            self.call_after_refresh(target.focus)
         self._last_read = 0
         self.refresh_snapshot()
 

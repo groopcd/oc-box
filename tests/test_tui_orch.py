@@ -119,6 +119,23 @@ class OrchestratorViewTests(FastAsyncioTestCase):
             self.assertIn("2", str(app.query_one("#nav-factory", Button).label))
             self.assertTrue(app.query_one("#factory-legacy", Collapsible).collapsed)
 
+    async def test_keys_work_after_opening_the_tab_from_navigation(self):
+        for size in ((120, 40), (80, 24)):
+            with self.subTest(size=size):
+                async with self.dashboard(size=size) as (app, pilot, fake, panel):
+                    await self.press(app, pilot, "7")
+                    if size[0] == 120:
+                        await pilot.click("#nav-factory")
+                    else:
+                        # Choose it in the compact section picker by keyboard.
+                        picker = app.query_one("#section-picker", Select)
+                        picker.focus()
+                        await self.press(app, pilot, "enter", "down", "enter")
+                    await self.settle(app, pilot)
+                    self.assertEqual(app.query_one("#content").active, "factory")
+                    await self.press(app, pilot, "n")
+                    self.assertIsInstance(app.screen, tui_orch._GoalForm)
+
     async def test_answers_are_bound_to_the_shown_question(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             run_id = fake.run_ids[0]
