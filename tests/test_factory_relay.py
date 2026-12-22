@@ -7,6 +7,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -601,7 +602,184 @@ class CopilotRelayTests(UpstreamTests):
                 self.assertIn(code.encode(), data)
         self.assertEqual(self.post(body, "/model/responses", "wrong")[0].status, 401)
         self.assertEqual(self.received, [])
-        self.assertEqual(served.stats["forwarded"], 0)
+        self.assertEqual(served.budgets[0].used_requests, 0)
+
+
+def events(*values, done=False):
+    chunks = [f"data: {json.dumps(value)}\n\n".encode() for value in values]
+    if done:
+        chunks.append(b"data: [DONE]\n\n")
+    return (200, {"Content-Type": "text/event-stream"}, chunks)
+
+
+CHAT_REPLY = events(
+    {"choices": [{"delta": {"content": "x"}}], "usage": None},
+    {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+    done=True,
+)
+
+
+class BudgetTests(UpstreamTests):
+    def served(self, budgets, api="openai-chat", output=1000, name="model.sock"):
+        model_route = route(api, self.base, output=output)
+        return self.serve(model_route, name, budgets=budgets)
+
+    def test_requests_stop_at_the_budget(self):
+        budget = relay.Budget(requests=2, tokens=10**6)
+        served = self.served([budget])
+        self.reply = CHAT_REPLY
+        for expected in (200, 200, 403, 403):
+            response, data = self.post()
+            self.assertEqual(response.status, expected)
+        self.assertIn(b"spending limit is used up (budget-requests)", data)
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(budget.exhausted, "requests")
+        self.assertEqual(served.stats["refused"], {"budget-requests": 2})
+
+    def test_reported_tokens_are_charged_for_every_format(self):
+        anthropic = events(
+            {
+                "type": "message_start",
+                "message": {
+                    "usage": {
+                        "input_tokens": 7,
+                        "cache_read_input_tokens": 90,
+                        "cache_creation_input_tokens": 3,
+                        "output_tokens": 1,
+                    }
+                },
+            },
+            {"type": "message_delta", "usage": {"output_tokens": 25}},
+            {"type": "message_stop"},
+        )
+        responses = events(
+            {"type": "response.output_text.delta", "delta": "x"},
+            {
+                "type": "response.completed",
+                "response": {
+                    "usage": {
+                        "input_tokens": 50,
+                        "output_tokens": 5,
+                        "total_tokens": 55,
+                    }
+                },
+            },
+        )
+        whole = (
+            200,
+            {"Content-Type": "application/json"},
+            [json.dumps({"usage": {"total_tokens": 9}}).encode()],
+        )
+        messages = {"model": "fixture-model", "max_tokens": 5, "messages": []}
+        for number, (api, path, body, reply, expected) in enumerate(
+            (
+                ("openai-chat", "chat/completions", chat(), CHAT_REPLY, 120),
+                ("anthropic", "messages", messages, anthropic, 125),
+                (
+                    "openai-responses",
+                    "responses",
+                    {"model": "fixture-model", "input": "x"},
+                    responses,
+                    55,
+                ),
+                ("openai-chat", "chat/completions", chat(stream=False), whole, 9),
+            )
+        ):
+            with self.subTest(api=api, expected=expected):
+                budget = relay.Budget()
+                self.served([budget], api, name=f"{number}.sock")
+                self.reply = reply
+                self.assertEqual(self.post(body, f"/model/{path}")[0].status, 200)
+                self.settled(budget)
+                self.assertEqual(budget.used_tokens, expected)
+
+    def settled(self, budget):
+        for _ in range(200):
+            if not budget.reserved:
+                return
+            time.sleep(0.01)
+        self.fail("the reservation was never settled")
+
+    def test_cut_or_unreported_replies_cost_the_whole_reservation(self):
+        partial = events(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 4}}}
+        )
+        silent = events({"choices": []}, done=True)
+        messages = {"model": "fixture-model", "max_tokens": 700, "messages": []}
+        for number, (api, path, body, reply, least) in enumerate(
+            (
+                ("anthropic", "messages", messages, partial, 700),
+                ("openai-chat", "chat/completions", chat(), silent, 1000),
+                ("openai-chat", "chat/completions", chat(max_tokens=40), silent, 40),
+            )
+        ):
+            with self.subTest(number=number):
+                budget = relay.Budget()
+                self.served([budget], api, name=f"{number}.sock")
+                self.reply = reply
+                self.post(body, f"/model/{path}")
+                self.settled(budget)
+                self.assertTrue(least <= budget.used_tokens < least + 100, budget)
+
+    def test_a_request_that_may_not_fit_is_never_sent(self):
+        budget = relay.Budget(requests=10, tokens=999)
+        self.served([budget])  # the route may answer with up to 1000 tokens
+        for body in (chat(), chat(max_tokens=1, max_completion_tokens=5000)):
+            response, data = self.post(body)
+            self.assertEqual(response.status, 403)
+            self.assertIn(b"budget-tokens", data)
+        self.assertEqual((self.received, budget.used_tokens), ([], 0))
+        self.assertEqual(budget.exhausted, "tokens")
+
+    def test_provider_errors_cost_no_tokens(self):
+        budget = relay.Budget()
+        self.served([budget])
+        for status in (429, 500, 401):
+            self.reply = (status, {}, [b"no"])
+            self.assertEqual(self.post()[0].status, status)
+        self.settled(budget)
+        self.assertEqual((budget.used_requests, budget.used_tokens), (3, 0))
+
+    def test_agents_of_one_run_share_a_budget(self):
+        shared = relay.Budget(requests=100, tokens=1300)
+        first, second = relay.Budget(), relay.Budget()
+        self.served([first, shared], name="first.sock")
+        self.served([second, shared], name="second.sock")
+        self.reply = CHAT_REPLY
+        one = os.path.join(self.directory, "first.sock")
+        two = os.path.join(self.directory, "second.sock")
+        for path in (one, two, one):
+            self.assertEqual(self.post(socket_path=path)[0].status, 200)
+            self.settled(shared)
+        response, data = self.post(socket_path=two)
+        self.assertIn(b"run-budget-tokens", data)
+        self.assertEqual(shared.used_tokens, 360)
+        self.assertEqual((first.used_requests, second.used_requests), (2, 1))
+        self.assertEqual((shared.exhausted, second.exhausted), ("tokens", None))
+
+    def test_runs_get_one_default_budget_each_and_relays_are_never_unlimited(self):
+        self.assertIs(relay.run_budget("run-a"), relay.run_budget("run-a"))
+        self.assertIsNot(relay.run_budget("run-a"), relay.run_budget("run-b"))
+        self.assertEqual(
+            (relay.run_budget("run-a").requests, relay.run_budget("run-a").tokens),
+            (relay.RUN_REQUESTS, relay.RUN_TOKENS),
+        )
+        own = self.serve(route(base=self.base)).budgets
+        self.assertEqual(
+            [(b.requests, b.tokens) for b in own],
+            [(relay.AGENT_REQUESTS, relay.AGENT_TOKENS)],
+        )
+        with self.assertRaises(ValueError):
+            relay.Budget(requests=-1)
+
+    def test_one_completion_at_the_standard_price_is_all_that_is_bought(self):
+        for extra in ({"n": 5}, {"service_tier": "priority"}, {"speed": "fast"}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(relay.Refusal):
+                    relay.check_request(route(), json.dumps(chat(**extra)).encode())
+        body = json.dumps({"model": "fixture-model", "messages": [], "stream": True})
+        sent = json.loads(relay.check_request(route(), body.encode()))
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
 
 
 def client_hello(server_name):

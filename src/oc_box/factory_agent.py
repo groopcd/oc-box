@@ -381,7 +381,17 @@ class Agent:
     """
 
     def __init__(
-        self, root, run, name, project, route, *, home=None, opencode=OPENCODE
+        self,
+        root,
+        run,
+        name,
+        project,
+        route,
+        *,
+        home=None,
+        opencode=OPENCODE,
+        budget=None,
+        run_budget=None,
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -403,6 +413,11 @@ class Agent:
         self._owned = False  # only a folder this object made may be removed
         self.state = "new"
         self.relay_stats, self.egress_events = {}, []
+        # Spending ceilings; agents of one run share the second one.
+        self.budget = budget or factory_relay.Budget()
+        self.run_budget = run_budget or factory_relay.run_budget(
+            os.path.dirname(self.directory)
+        )
 
     def __enter__(self):
         return self
@@ -716,7 +731,12 @@ class Agent:
         """Start this agent's private, unmodified OpenCode server."""
         self._require("ready")
         model = os.path.join(self._ctl, "model.sock")
-        self._relay = factory_relay.ModelRelay(model, self.route, self._token)
+        self._relay = factory_relay.ModelRelay(
+            model,
+            self.route,
+            self._token,
+            budgets=(self.budget, self.run_budget),
+        )
         env = self.environment()
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
@@ -773,6 +793,10 @@ class Agent:
         threading.Thread(target=discard, daemon=True).start()
         query = urlencode({"location[directory]": self.clone})
         self._json("GET", "/api/location?" + query)
+
+    def spend(self):
+        """What this agent and its run have used of their budgets."""
+        return {"agent": self.budget.snapshot(), "run": self.run_budget.snapshot()}
 
     @property
     def alive(self):

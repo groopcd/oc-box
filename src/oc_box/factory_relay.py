@@ -4,8 +4,8 @@ An agent has no network. The only ways out are Unix sockets served here, outside
 the sandbox:
 
 * ``ModelRelay``: one model of one provider. It holds the API key or Copilot
-  sign-in token, rebuilds every request and refuses provider features that would
-  reach other hosts.
+  sign-in token, rebuilds every request, refuses provider features that would
+  reach other hosts and enforces the spending budgets.
 * ``EgressProxy``: HTTPS CONNECT to an explicit host list, used for the package
   registries while dependencies are prepared. Hosts can be approved later.
 
@@ -66,7 +66,14 @@ _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}")
 _KEY = re.compile(r"[!-~]{1,4096}")
 _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 
+# Spending ceilings per agent and per run. Providers bill by use, so they are
+# deliberately low; the coordinator can set others.
+AGENT_REQUESTS, AGENT_TOKENS = 100, 3_000_000
+RUN_REQUESTS, RUN_TOKENS = 300, 8_000_000
+_OUTPUT_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
 _BODY_LIMIT = 32 * 1024 * 1024
+_METER_LIMIT = 4 * 1024 * 1024
 _REPLY_LIMIT = 64 * 1024 * 1024
 _REQUESTS_AT_ONCE = 8
 _TUNNELS_AT_ONCE = 64
@@ -584,11 +591,25 @@ def check_request(route, body):
         _require(isinstance(request, dict), "body")
         _require(request.keys() <= api.fields, "field")
         _require(request.get("model") == route.model, "model")
+        # One paid completion per request, at the standard price tier.
+        _require(request.get("n") in (None, 1), "field")
+        _require(
+            request.get("service_tier") in (None, "auto", "default", "standard_only"),
+            "field",
+        )
+        _require(request.get("speed") in (None, "standard"), "field")
         tools = request.get("tools")
         if tools is not None:
             for tool in _objects(tools):
                 _require(tool.get("type") in api.tool_types, "tool")
         _CHECKS[route.api](request)
+        if route.api == "openai-chat" and request.get("stream"):
+            # Without this a chat stream reports no token usage.
+            options = request.get("stream_options")
+            request["stream_options"] = {
+                **(options if isinstance(options, dict) else {}),
+                "include_usage": True,
+            }
         return json.dumps(request, separators=(",", ":")).encode()
     except Refusal:
         raise
@@ -613,6 +634,158 @@ class _Scrubber:
                 break
         self.held = data[len(data) - keep :]
         return data[: len(data) - keep]
+
+
+# ---- spending -----------------------------------------------------------------
+_SPENDING = threading.Lock()
+_RUN_BUDGETS = {}
+
+
+class Budget:
+    """Model requests and tokens that one agent, or all agents of a run, may use.
+
+    ``exhausted`` becomes "requests" or "tokens" after the first refusal.
+    """
+
+    def __init__(self, requests=AGENT_REQUESTS, tokens=AGENT_TOKENS):
+        if not all(type(value) is int and value >= 0 for value in (requests, tokens)):
+            raise ValueError("A budget needs whole numbers of requests and tokens.")
+        self.requests, self.tokens = requests, tokens
+        self.used_requests = self.used_tokens = self.reserved = 0
+        self.exhausted = None
+
+    def snapshot(self):
+        with _SPENDING:
+            return {
+                "requests": self.requests,
+                "used_requests": self.used_requests,
+                "tokens": self.tokens,
+                "used_tokens": self.used_tokens,
+                "exhausted": self.exhausted,
+            }
+
+
+def run_budget(run):
+    """The default budget shared by every agent of ``run`` in this process."""
+    with _SPENDING:
+        if run not in _RUN_BUDGETS:
+            _RUN_BUDGETS[run] = Budget(RUN_REQUESTS, RUN_TOKENS)
+        return _RUN_BUDGETS[run]
+
+
+def _admit(budgets, reservation):
+    """Count one request against the agent's and the run's budget, or neither.
+
+    Returns the function that replaces the reservation with the real cost.
+    """
+    with _SPENDING:
+        for scope, budget in zip(("", "run-"), budgets):
+            if budget.used_requests >= budget.requests:
+                kind = "requests"
+            elif budget.used_tokens + budget.reserved + reservation > budget.tokens:
+                kind = "tokens"
+            else:
+                continue
+            budget.exhausted = kind
+            raise Refusal(f"{scope}budget-{kind}")
+        for budget in budgets:
+            budget.used_requests += 1
+            budget.reserved += reservation
+
+    def settle(tokens):
+        with _SPENDING:
+            for budget in budgets:
+                budget.reserved -= reservation
+                budget.used_tokens += tokens
+
+    return settle
+
+
+def _reservation(route, path, body):
+    """The most a request is expected to cost, before the provider says."""
+    if path.endswith("/count_tokens"):
+        return 0
+    request = json.loads(body)
+    # The largest limit named: a provider may honour any one of them.
+    asked = [
+        request[name]
+        for name in _OUTPUT_FIELDS
+        if type(request.get(name)) is int and request[name] > 0
+    ]
+    return len(body) // 4 + max(asked, default=route.output)
+
+
+class _Meter:
+    """Read the token counts a provider reports in a stream or one JSON reply.
+
+    ``ended`` is set only by the reply's own end marker, so a truncated stream
+    cannot pass off early counts as the total.
+    """
+
+    _ENDS = ("message_stop", "response.completed", "response.incomplete")
+
+    def __init__(self, stream):
+        self.stream, self.pending = stream, bytearray()
+        self.counts, self.ended = {}, False
+
+    def feed(self, chunk):
+        self.pending += chunk
+        if self.stream and b"\n" in chunk:
+            *lines, rest = bytes(self.pending).split(b"\n")
+            self.pending = bytearray(rest)
+            for line in lines:
+                if line.startswith(b"data:"):
+                    self._read(line[5:].strip())
+        if len(self.pending) > _METER_LIMIT:
+            self.pending.clear()
+
+    def close(self):
+        """The reply arrived in full as far as HTTP can tell."""
+        if not self.stream and self._read(bytes(self.pending)):
+            self.ended = True
+
+    def _read(self, data):
+        if data == b"[DONE]":
+            self.ended = True
+            return False
+        if self.stream and not any(
+            marker in data for marker in (b'"usage"', b"message_stop", b'"response.')
+        ):
+            return False
+        try:
+            value = json.loads(data)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(value, dict):
+            return False
+        # Chat and JSON replies, Anthropic message_start, Responses events.
+        for holder in (value, value.get("message"), value.get("response")):
+            usage = holder.get("usage") if isinstance(holder, dict) else None
+            if not isinstance(usage, dict):
+                continue
+            for name, count in usage.items():
+                if type(count) is int and 0 < count < 10**9:
+                    # Repeated reports are cumulative, so keep the largest.
+                    self.counts[name] = max(count, self.counts.get(name, 0))
+        if value.get("type") in self._ENDS:
+            self.ended = True
+        return True
+
+    def tokens(self):
+        """All tokens reported for this reply, or None if none were."""
+        count = self.counts.get
+        parts = sum(
+            count(name, 0)
+            for name in (
+                "prompt_tokens",
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "completion_tokens",
+                "output_tokens",
+            )
+        )
+        return max(parts, count("total_tokens", 0)) or None
 
 
 # ---- servers ------------------------------------------------------------------
@@ -692,8 +865,10 @@ class _ModelHandler(BaseHTTPRequestHandler):
 class ModelRelay(_Server):
     """Serve one ``ModelRoute`` to one agent, identified by its own token."""
 
-    def __init__(self, path, route, token, *, connect=None):
+    def __init__(self, path, route, token, *, budgets=None, connect=None):
         self.route, self._token, self._connect = route, token.encode(), connect
+        # The agent's own budget, then the one its run shares.
+        self.budgets = tuple(budgets) if budgets else (Budget(),)
         # "cut" counts replies ended early, for example by an interrupted session.
         self.stats = {"forwarded": 0, "cut": 0, "refused": {}}
         super().__init__(path, _REQUESTS_AT_ONCE * 2)
@@ -724,8 +899,15 @@ class ModelRelay(_Server):
         self._count(code)
         if handler.unread:
             self._discard_body(handler)
+        message = f"oc-box relay refused the request: {code}"
+        if "budget-" in code:
+            message = f"The Factory spending limit is used up ({code})."
+        # Both shapes, so either kind of client shows the message.
         body = json.dumps(
-            {"error": {"message": f"oc-box relay refused the request: {code}"}}
+            {
+                "type": "error",
+                "error": {"type": "permission_error", "message": message},
+            }
         ).encode()
         handler.send_response_only(status)
         handler.send_header("Content-Type", "application/json")
@@ -774,20 +956,32 @@ class ModelRelay(_Server):
             return self._fail(handler, 400, "body")
         try:
             body = route.check(body)
+            reservation = _reservation(route, suffix, body)
+            settle = _admit(self.budgets, reservation)
         except Refusal as refusal:
             return self._fail(handler, 403, str(refusal))
+        self._relay_reply(handler, target, body, reservation, settle)
 
-        send = route.headers(headers, body)
+    def _relay_reply(self, handler, target, body, reservation, settle):
+        route = self.route
+        send = route.headers(handler.headers, body)
         upstream = (self._connect or _connect)(urlsplit(route.base_url))
-        started = False
+        # What the request costs unless the provider reports a complete count.
+        cost, meter, started = 0, None, False
         try:
+            upstream.connect()
+            cost = reservation
             upstream.request("POST", target, body, send)
             reply = upstream.getresponse()
+            if not 200 <= reply.status < 300:
+                cost = 0
             if 300 <= reply.status < 400:
                 return self._fail(handler, 502, "redirect")
             if reply.status in (401, 403):
                 # Providers may quote part of the key in authentication errors.
                 return self._fail(handler, reply.status, "upstream-auth")
+            stream = "event-stream" in (reply.getheader("Content-Type") or "")
+            meter = _Meter(stream)
             handler.send_response_only(reply.status)
             for name, value in reply.getheaders():
                 lower = name.lower()
@@ -802,10 +996,12 @@ class ModelRelay(_Server):
             self._count()
             scrubber, total = _Scrubber(route.key.encode()), 0
             while chunk := reply.read1(65536):
+                meter.feed(chunk)  # first, so a reply cut here is still counted
                 total += len(chunk)
                 if total > _REPLY_LIMIT:
                     return self._count("reply-size")
                 handler.wfile.write(scrubber.feed(chunk))
+            meter.close()
             handler.wfile.write(scrubber.held)
         except Refusal as refusal:
             self._count(str(refusal))
@@ -816,6 +1012,13 @@ class ModelRelay(_Server):
             else:
                 self._fail(handler, 502, "upstream")
         finally:
+            if cost and meter:
+                reported = meter.tokens()
+                if meter.ended and reported is not None:
+                    cost = reported
+                else:  # cut short or unreported: never charge less than reserved
+                    cost = max(cost, reported or 0)
+            settle(cost)
             upstream.close()
 
 

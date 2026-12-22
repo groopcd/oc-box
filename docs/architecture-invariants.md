@@ -343,6 +343,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     exact Copilot API host and its one inference path (the host also serves
     GitHub's MCP server and agent APIs), headers rebuilt from scratch, and the
     token never in an agent's config, environment, files or logs.
+  - Every request is charged to the agent's budget and its run's shared budget
+    before it is sent, reserving the largest output it may produce. Unknown cost
+    counts as the reservation. Never leave a relay without a budget, and report
+    a spent budget from the relay's own codes, not from OpenCode's error type.
   - Never run host Git or any unsandboxed process in an agent's folder, and
     never read a file there by path. Results leave as a bundle from the
     sandbox's standard output, checked in a second throwaway sandbox.

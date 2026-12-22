@@ -434,6 +434,25 @@ class AgentLifecycleTests(AgentFixture):
                 if path.is_file():
                     self.assertNotIn(b"gho_SYNTHETIC", path.read_bytes(), path)
 
+    def test_agents_of_a_run_share_a_spending_limit_unless_one_is_given(self):
+        self.checkout()
+        first, second = self.agent("one"), self.agent("two")
+        self.assertIs(first.run_budget, second.run_budget)
+        self.assertIsNot(first.budget, second.budget)
+        spend = first.spend()
+        self.assertEqual(
+            (spend["agent"]["requests"], spend["agent"]["tokens"]),
+            (factory_relay.AGENT_REQUESTS, factory_relay.AGENT_TOKENS),
+        )
+        self.assertEqual(
+            (spend["run"]["requests"], spend["run"]["tokens"]),
+            (factory_relay.RUN_REQUESTS, factory_relay.RUN_TOKENS),
+        )
+        own, shared = factory_relay.Budget(3, 10), factory_relay.Budget(9, 90)
+        third = self.agent("three", budget=own, run_budget=shared)
+        self.assertIs(third.budget, own)
+        self.assertIs(third.run_budget, shared)
+
     def test_a_missing_requirement_refuses_before_any_copy_is_made(self):
         self.checkout()
         before = manifest(self.project)
