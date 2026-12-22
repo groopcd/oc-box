@@ -6,9 +6,10 @@ import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from oc_box import factory_client, factory_service
+from oc_box import factory_client, factory_native, factory_service
 
 
 WORKSPACE = "1" * 32
@@ -252,6 +253,56 @@ class FactoryTests(unittest.TestCase):
                     self.assertIsNone(
                         factory_client.snapshot("2" * 32, state_root=root)
                     )
+                    payload = {"run_id": job["run_id"], "role": "reviewer"}
+                    for missing_or_stale in (None, "0" * 32):
+                        with self.assertRaises(factory_client.FactoryError) as error:
+                            factory_client.call(
+                                WORKSPACE,
+                                "finding_target",
+                                payload,
+                                state_root=root,
+                                expected_generation=missing_or_stale,
+                            )
+                        self.assertEqual(error.exception.code, "unavailable")
+                    registration = Path(root) / "workspace.json"
+                    box = SimpleNamespace(state_root=lambda: root)
+                    data = {"id": WORKSPACE}
+                    session = view["runs"][0]["steps"][1]["session_id"]
+                    verified = Mock(return_value=("synthetic private finding", False))
+
+                    @contextmanager
+                    def open_native(*args):
+                        self.assertEqual(args, (box, registration, data))
+                        yield SimpleNamespace(findings=verified)
+
+                    with patch.object(factory_native, "NativeReview", open_native):
+                        result = factory_client.read_findings(
+                            box,
+                            registration,
+                            data,
+                            **payload,
+                            expected_generation=view["generation"],
+                        )
+                        self.assertEqual(
+                            result,
+                            {
+                                **payload,
+                                "session_id": session,
+                                "model": MODELS["reviewer"],
+                                "text": "synthetic private finding",
+                                "truncated": False,
+                            },
+                        )
+                        verified.assert_called_once_with(
+                            session, native.submitted[session][0], MODELS["reviewer"]
+                        )
+                        self.assertNotIn(
+                            "text", book.request("snapshot", {})["runs"][0]
+                        )
+                        self.assertNotIn(
+                            "synthetic private finding",
+                            (Path(root) / "runs.json").read_text(),
+                        )
             finally:
                 retired.set()
                 listener.join(3)
@@ -259,6 +310,78 @@ class FactoryTests(unittest.TestCase):
             self.assertFalse(listener.is_alive())
             self.assertIsNone(factory_client.snapshot(WORKSPACE, state_root=root))
             self.assertFalse(endpoint.exists())
+
+    def test_findings_expose_only_completed_review_steps_even_after_sibling_failure(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as root:
+            fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                book = factory_service._RunBook(fd, WORKSPACE)
+                book.request("configure_review", MODELS)
+                run_id = book.request("start_review", {"base": BASE, "head": HEAD})[
+                    "run_id"
+                ]
+                payload = {"run_id": run_id, "role": "coder"}
+                with self.assertRaises(factory_client.FactoryError) as pending:
+                    book.request("finding_target", payload)
+                self.assertEqual(pending.exception.code, "findings-unavailable")
+                book.update(run_id, role="coder", state="complete")
+                book.settle(run_id, "failed", "outcome")
+                before = (Path(root) / "runs.json").read_bytes()
+                self.assertEqual(
+                    book.request("finding_target", payload)["model"], MODELS["coder"]
+                )
+                self.assertEqual((Path(root) / "runs.json").read_bytes(), before)
+                for bad, code in (
+                    ({"role": "reviewer"}, "findings-unavailable"),
+                    ({"run_id": "F-" + "0" * 16}, "not-found"),
+                    ({"role": []}, "invalid"),
+                ):
+                    with (
+                        self.subTest(bad=bad),
+                        self.assertRaises(factory_client.FactoryError) as error,
+                    ):
+                        book.request("finding_target", {**payload, **bad})
+                    self.assertEqual(error.exception.code, code)
+            finally:
+                os.close(fd)
+
+    def test_findings_are_discarded_if_target_changes_during_native_read(self):
+        box = SimpleNamespace(state_root=lambda: "synthetic")
+        run_id = "F-" + "1" * 16
+        target = {
+            "run_id": run_id,
+            "role": "coder",
+            "session_id": "ses_" + "1" * 32,
+            "message_id": "msg_" + "1" * 32,
+            "model": MODELS["coder"],
+        }
+
+        @contextmanager
+        def open_native(*_):
+            yield SimpleNamespace(
+                findings=lambda *_: ("synthetic private finding", False)
+            )
+
+        with (
+            patch.object(
+                factory_client,
+                "call",
+                side_effect=[target, {**target, "model": MODELS["reviewer"]}],
+            ),
+            patch.object(factory_native, "NativeReview", open_native),
+            self.assertRaises(factory_client.FactoryError) as error,
+        ):
+            factory_client.read_findings(
+                box,
+                None,
+                {"id": WORKSPACE},
+                run_id,
+                "coder",
+                expected_generation="1" * 32,
+            )
+        self.assertEqual(error.exception.code, "findings-unavailable")
 
     def test_owner_socket_replacement_does_not_keep_factory_admitted(self):
         with tempfile.TemporaryDirectory() as root:

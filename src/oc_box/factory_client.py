@@ -36,6 +36,7 @@ ERRORS = {
     "models-changed": "The displayed Factory review models changed. Review the current models before queuing again.",
     "not-cancellable": "This Factory run is no longer cancellable.",
     "not-reconcilable": "This Factory run does not have a pending outcome to verify.",
+    "findings-unavailable": "Factory could not read verified findings for this review step.",
     "patch-unavailable": "The patch is not available in this Factory coordinator. Check the native sessions for the original results.",
     "not-approvable": "Approval requires a successful independent review and a verified isolated test pass for this patch.",
     "not-testable": "This proposal is not available for testing. Inspect a reviewed proposal and use its exact digest.",
@@ -172,3 +173,50 @@ def snapshot(workspace_id, *, state_root=None):
     ):
         return None
     return view
+
+
+def read_findings(box, path, data, run_id, role, *, expected_generation):
+    """Resolve one completed step and read its native turn without holding the queue."""
+    if __package__:
+        from . import factory_native as native
+    else:
+        import factory_native as native
+
+    if not isinstance(expected_generation, str) or not GENERATION.fullmatch(
+        expected_generation
+    ):
+        raise FactoryError("invalid")
+    workspace_id = data["id"]
+    payload = {"run_id": run_id, "role": role}
+    options = {
+        "state_root": box.state_root(),
+        "expected_generation": expected_generation,
+    }
+    target = call(workspace_id, "finding_target", payload, **options)
+    if (
+        target.keys() != {"run_id", "role", "session_id", "message_id", "model"}
+        or target["run_id"] != run_id
+        or target["role"] != role
+        or not native._fits(native._SESSION, target["session_id"])
+        or not native._fits(native._MESSAGE, target["message_id"])
+        or not native._fits(MODEL, target["model"])
+    ):
+        raise FactoryError("findings-unavailable")
+    try:
+        with native.NativeReview(box, path, data) as review:
+            text, truncated = review.findings(
+                target["session_id"], target["message_id"], target["model"]
+            )
+            # The row could have been retired, evicted, or replaced while we
+            # read it. Only release the result for the same owner and target.
+            if call(workspace_id, "finding_target", payload, **options) != target:
+                raise FactoryError("findings-unavailable")
+    except native.NativeError:
+        raise FactoryError("findings-unavailable") from None
+    return {
+        **payload,
+        "session_id": target["session_id"],
+        "model": target["model"],
+        "text": text,
+        "truncated": truncated,
+    }

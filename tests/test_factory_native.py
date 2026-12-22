@@ -203,6 +203,27 @@ class NativeWorkerTests(unittest.TestCase):
             self.worker.result(SESSION, MESSAGE, "fixture/model")
         self.worker._post.assert_not_called()
 
+    def test_findings_show_only_bounded_plain_assistant_text(self):
+        self.worker._connection = {"password": "synthetic-control-secret"}
+        self.session["outcome"] = "succeeded"
+        self.turn = [self.user, self.assistant, self.idle]
+        self.assistant["content"] = [
+            {"type": "reasoning", "text": "private reasoning"},
+            {"type": "text", "text": "finding\r\nnext\u0007\u202e line"},
+        ]
+        self.assertEqual(
+            self.worker.findings(SESSION, MESSAGE, "fixture/model"),
+            ("finding\nnext line", False),
+        )
+        self.assistant["content"][1]["text"] = "a" + "é" * native._FINDINGS_LIMIT
+        text, truncated = self.worker.findings(SESSION, MESSAGE, "fixture/model")
+        self.assertTrue(truncated)
+        self.assertEqual(len(text.encode()), native._FINDINGS_LIMIT - 1)
+        self.assistant["content"][1]["text"] = "synthetic-control-\u0007secret"
+        with self.assertRaises(native.NativeError):
+            self.worker.findings(SESSION, MESSAGE, "fixture/model")
+        self.worker._post.assert_not_called()
+
     def test_interrupt_needs_consumed_prompt_and_durable_interrupted_turn(self):
         self.admit_prompt()
         self.inbox.append(self.user)

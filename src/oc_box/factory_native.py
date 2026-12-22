@@ -1,9 +1,11 @@
 """Read-only Factory review workers on an existing private OpenCode owner."""
 
+import base64
 import json
 import re
 import select
 import subprocess
+import unicodedata
 from contextlib import ExitStack
 from urllib.parse import urlencode, urlsplit
 
@@ -27,6 +29,7 @@ _FILE_PATH_LIMIT = 200
 _DIFF_LIMIT = 128 * 1024
 _PROMPT_LIMIT = _DIFF_LIMIT + 4096
 _RESULT_LIMIT = 64 * 1024
+_FINDINGS_LIMIT = 16 * 1024
 _HTTP_LIMIT = 2 * 1024 * 1024
 _TIMEOUT = 12
 _AGENT = "plan"
@@ -772,6 +775,31 @@ class NativeReview:
         except UnicodeError:
             pass
         raise NativeError("result")
+
+    def findings(self, session_id, message_id, model_string):
+        text = self.result(session_id, message_id, model_string)
+        if text is None:
+            raise NativeError("result")
+        password = self._connection["password"]
+        authorization = base64.b64encode(f"opencode:{password}".encode()).decode(
+            "ascii"
+        )
+        hidden = (password, authorization)
+        if any(secret in text for secret in hidden):
+            raise NativeError("result")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = "".join(
+            char
+            for char in text
+            if char in "\t\n"
+            or unicodedata.category(char) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        )
+        if not text.strip() or any(secret in text for secret in hidden):
+            raise NativeError("result")
+        encoded = text.encode("utf-8")
+        return encoded[:_FINDINGS_LIMIT].decode("utf-8", "ignore"), len(
+            encoded
+        ) > _FINDINGS_LIMIT
 
     def interrupt(self, session_id):
         message_id = self._submitted.get(session_id)

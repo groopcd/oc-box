@@ -33,6 +33,7 @@ _ACTIONS = (
     "test_edit",
     "approve_edit",
     "retire_edit",
+    "finding_target",
 )
 _ROLES = {"coder": "Implementation reviewer", "reviewer": "Independent reviewer"}
 _WORKFLOW_LABEL = "Two-model diff review"
@@ -549,6 +550,19 @@ class _RunBook:
             raise FactoryError("patch-unavailable")
         return self._patch_record(run, candidate)
 
+    def _finding_target(self, run_id, role):
+        if type(role) is not str or role not in _ROLES:
+            raise FactoryError("invalid")
+        run = self._find(run_id)
+        step = next(step for step in run["steps"] if step["id"] == role)
+        if _is_edit(run) or step["state"] != "complete":
+            raise FactoryError("findings-unavailable")
+        return {
+            "run_id": run["id"],
+            "role": role,
+            **{key: step[key] for key in ("session_id", "message_id", "model")},
+        }
+
     def _approve_edit(self, run_id, digest):
         run = self._find(run_id)
         if not _fits(_DIGEST, digest):
@@ -604,6 +618,8 @@ class _RunBook:
                 result = self._queue_edit(payload)
             elif action == "inspect_edit" and payload.keys() == {"run_id"}:
                 return self._inspect_edit(payload["run_id"])
+            elif action == "finding_target" and payload.keys() == {"run_id", "role"}:
+                return self._finding_target(payload["run_id"], payload["role"])
             elif action == "test_edit" and payload.keys() == {
                 "run_id",
                 "digest",
@@ -1083,8 +1099,10 @@ def _answer(stream, book, workspace_id, owner_is_current):
             or type(request["payload"]) is not dict
         ):
             raise FactoryError("invalid")
+        generation = request.get("generation", book.generation)
         if (
-            request.get("generation", book.generation) != book.generation
+            generation != book.generation
+            or (request["action"] == "finding_target" and "generation" not in request)
             or not owner_is_current()
         ):
             raise FactoryError("unavailable")
