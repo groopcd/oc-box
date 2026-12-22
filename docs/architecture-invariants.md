@@ -342,6 +342,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   test admission before execution. An unverified or interrupted run cannot be
   retried automatically or count towards approval. Only a verified
   pass of the exact candidate can unlock the digest-bound host approval.
+- **Factory Python implementation workflow:** Plan and implementation turns are
+  tool-free and scoped to one pinned Python file. Reviewer model IDs are
+  distinct from each other and the implementer. Both receive the same sealed
+  candidate while the pinned offline runner tests its separate archive.
+  Native attachment loss and scheduler or persistence failures cancel the runner
+  without racing verified cleanup or discarding settled sibling evidence.
+  No lost in-memory candidate can be rebuilt or approved. Starting the workflow
+  authorizes its bounded stages, while exact digest approval remains explicit.
 - **`history_recovery.py` / `history_reader.py` / `workspace_control.py`**: One
   bounded persisted-history snapshot after audited live timeouts: shell-only on
   native 2.2.6/2.2.7; shell/subagent on canonical stable 2.3.x. Never a live

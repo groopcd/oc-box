@@ -2032,10 +2032,30 @@ modify the working tree, push, or run tests.
 oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 ```
 
+To run planning, implementation, and verification together, use the built-in
+Python implementation workflow. Choose one pinned Python file, a trusted
+already-local image, and three distinct model IDs. The goal uses the same masked
+terminal input or bounded stdin as `propose-edit`:
+
+```sh
+oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
+  --implementer provider-a/coding-model --reviewer provider-b/review-model \
+  --independent-reviewer provider-c/regression-model
+```
+
+Factory plans and proposes a replacement in separate tool-free native sessions.
+It then runs the offline suite and two reviews of the exact candidate in
+parallel. Both reviews must accept the same digest, and the runner must report
+success and verify cleanup, before the retained patch can be approved. The test
+receipt records the suite's reported outcome for the selected image; it is not
+an independent attestation of arbitrary project code. Use `inspect-edit` and
+`approve-edit` on the host. A review result is available through `findings` with
+`--role reviewer` or `--role independent_reviewer`.
+
 For the owning OpenCode V2 terminal, use `oc-box start --factory` on the host.
 In an ordinary workspace conversation, use `/factory` or **Open Factory** in the
 command palette. The host menu lists runs, shows progress and findings, and can
-start a review after you confirm the exact commits and model pair. The owning
+start a review or a Python implementation after you confirm its inputs. The owning
 launch starts Factory if necessary and closes the coordinator it starts before
 workspace teardown. This option is scoped to the current launch.
 

@@ -2246,11 +2246,30 @@ the patch, modify the working tree, push, or run tests.
 
      oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 
+To run planning, implementation, and verification together, use the
+built-in Python implementation workflow.  Choose one pinned Python file,
+a trusted already-local image, and three distinct model IDs.  The goal
+uses the same masked terminal input or bounded stdin as ‘propose-edit’:
+
+     oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
+       --implementer provider-a/coding-model --reviewer provider-b/review-model \
+       --independent-reviewer provider-c/regression-model
+
+Factory plans and proposes a replacement in separate tool-free native
+sessions.  It then runs the offline suite and two reviews of the exact
+candidate in parallel.  Both reviews must accept the same digest, and
+the runner must report success and verify cleanup, before the retained
+patch can be approved.  The test receipt records the suite's reported
+outcome for the selected image; it is not an independent attestation of
+arbitrary project code.  Use ‘inspect-edit’ and ‘approve-edit’ on the
+host.  A review result is available through ‘findings’ with ‘--role
+reviewer’ or ‘--role independent_reviewer’.
+
 For the owning OpenCode V2 terminal, use ‘oc-box start --factory’ on the
 host.  In an ordinary workspace conversation, use ‘/factory’ or **Open
 Factory** in the command palette.  The host menu lists runs, shows
-progress and findings, and can start a review after you confirm the
-exact commits and model pair.  The owning launch starts Factory if
+progress and findings, and can start a review or a Python implementation
+after you confirm its inputs.  The owning launch starts Factory if
 necessary and closes the coordinator it starts before workspace
 teardown.  This option is scoped to the current launch.
 
@@ -6981,20 +7000,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options210243
-Node: Lifecycle and persistence309147
-Node: Distribution images311566
-Node: Sessions and recovery317222
-Node: Devices and host permissions323908
-Node: Resource reports326265
-Node: Configuration and environment328605
-Node: Files339986
-Node: Exit status350896
-Node: Examples352304
-Node: Troubleshooting354472
-Node: Installation and manuals367139
-Node: Authors and license377723
-Node: See also378330
+Node: Options211402
+Node: Lifecycle and persistence310306
+Node: Distribution images312725
+Node: Sessions and recovery318381
+Node: Devices and host permissions325067
+Node: Resource reports327424
+Node: Configuration and environment329764
+Node: Files341145
+Node: Exit status352055
+Node: Examples353463
+Node: Troubleshooting355631
+Node: Installation and manuals368298
+Node: Authors and license378882
+Node: See also379489
 
 End Tag Table
 

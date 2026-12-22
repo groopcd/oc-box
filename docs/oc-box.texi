@@ -712,7 +712,17 @@ After a verified pass, read the patch and explicitly approve its exact digest. A
 oc-box factory approve-edit RUN_ID --digest SHA256 --workspace WORKSPACE_ID
 @end example
 
-For the owning OpenCode V2 terminal, use @code{oc-box start --factory} on the host. In an ordinary workspace conversation, use @code{/factory} or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, and can start a review after you confirm the exact commits and model pair. The owning launch starts Factory if necessary and closes the coordinator it starts before workspace teardown. This option is scoped to the current launch.
+To run planning, implementation, and verification together, use the built-in Python implementation workflow. Choose one pinned Python file, a trusted already-local image, and three distinct model IDs. The goal uses the same masked terminal input or bounded stdin as @code{propose-edit}:
+
+@example
+oc-box factory implement --base BASE_COMMIT --path src/example.py --image sha256:IMAGE_ID \
+  --implementer provider-a/coding-model --reviewer provider-b/review-model \
+  --independent-reviewer provider-c/regression-model
+@end example
+
+Factory plans and proposes a replacement in separate tool-free native sessions. It then runs the offline suite and two reviews of the exact candidate in parallel. Both reviews must accept the same digest, and the runner must report success and verify cleanup, before the retained patch can be approved. The test receipt records the suite's reported outcome for the selected image; it is not an independent attestation of arbitrary project code. Use @code{inspect-edit} and @code{approve-edit} on the host. A review result is available through @code{findings} with @code{--role reviewer} or @code{--role independent_reviewer}.
+
+For the owning OpenCode V2 terminal, use @code{oc-box start --factory} on the host. In an ordinary workspace conversation, use @code{/factory} or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, and can start a review or a Python implementation after you confirm its inputs. The owning launch starts Factory if necessary and closes the coordinator it starts before workspace teardown. This option is scoped to the current launch.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP bridge from the host. A bridge without commits is read-only. Passing both full commit IDs approves at most one start of the selected review, using the model choices captured when the bridge opened. Git must resolve both inputs to the exact approved commit IDs:
 
