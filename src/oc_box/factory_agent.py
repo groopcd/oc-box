@@ -463,6 +463,8 @@ class Agent:
         config_extra=None,
         env_extra=None,
         forward_extra=None,
+        budget=None,
+        run_budget=None,
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -487,6 +489,11 @@ class Agent:
         self._owned = False  # only a folder this object made may be removed
         self.state = "new"
         self.relay_stats, self.egress_events = {}, []
+        # Spending ceilings; agents of one run share the second one.
+        self.budget = budget or factory_relay.Budget()
+        self.run_budget = run_budget or factory_relay.run_budget(
+            os.path.dirname(self.directory)
+        )
 
     def __enter__(self):
         return self
@@ -807,37 +814,72 @@ class Agent:
 
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
+        """The same shape for every route, so there is one place to extend it."""
         route = self.route
+        name = f"{route.provider}/{route.ident}"
+        if isinstance(route, factory_relay.CopilotRoute):
+            provider = self._copilot_provider(route)
+        else:
+            provider = self._api_provider(route)
         return {
             **self._config_extra,
             "update": "disable",
-            "model": f"{route.provider}/{route.model}",
-            "providers": {
-                route.provider: {
-                    "package": factory_relay.APIS[route.api].package,
-                    "settings": {
-                        "baseURL": f"http://127.0.0.1:{MODEL_PORT}/"
-                        + factory_relay.ROUTE,
-                        "apiKey": self._token,  # opens the relay, not the provider
-                    },
-                    "models": {
-                        route.model: {
-                            "name": route.model,
-                            "limit": {
-                                "context": route.context,
-                                "output": route.output,
-                            },
-                        }
-                    },
+            "model": name,
+            # Titles would otherwise ask for a cheaper catalog model.
+            "agents": {"title": {"model": name}},
+            "providers": {route.provider: provider},
+        }
+
+    def _relay_url(self):
+        return f"http://127.0.0.1:{MODEL_PORT}/{factory_relay.ROUTE}"
+
+    def _api_provider(self, route):
+        return {
+            "package": factory_relay.APIS[route.api].package,
+            "settings": {
+                "baseURL": self._relay_url(),
+                "apiKey": self._token,  # opens the relay, not the provider
+            },
+            "models": {
+                route.model: {
+                    "name": route.model,
+                    "limit": {"context": route.context, "output": route.output},
                 }
             },
         }
+
+    def _copilot_provider(self, route):
+        """No sign-in inside the sandbox: only this model, pointed at the relay."""
+        settings = {
+            # Messages wants /v1 in its base URL, as in OpenCode's Copilot plugin.
+            "baseURL": self._relay_url() + ("/v1" if route.api == "anthropic" else ""),
+            "apiKey": self._token,
+        }
+        limit = {"context": route.context, "output": route.output}
+        if route.input:
+            limit["input"] = route.input
+        model = {
+            "name": route.ident,
+            "modelID": route.model,
+            "package": route.package,
+            "settings": settings,
+            "limit": limit,
+            "variants": list(route.variants),
+        }
+        if route.capabilities:
+            model["capabilities"] = route.capabilities
+        return {"settings": {"apiKey": self._token}, "models": {route.ident: model}}
 
     def start(self, *, timeout=90):
         """Start this agent's private, unmodified OpenCode server."""
         self._require("ready")
         model = os.path.join(self._ctl, "model.sock")
-        self._relay = factory_relay.ModelRelay(model, self.route, self._token)
+        self._relay = factory_relay.ModelRelay(
+            model,
+            self.route,
+            self._token,
+            budgets=(self.budget, self.run_budget),
+        )
         env = {**self.environment(), **self._env_extra}
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
@@ -895,6 +937,10 @@ class Agent:
         query = urlencode({"location[directory]": self.clone})
         self._json("GET", "/api/location?" + query)
 
+    def spend(self):
+        """What this agent and its run have used of their budgets."""
+        return {"agent": self.budget.snapshot(), "run": self.run_budget.snapshot()}
+
     @property
     def alive(self):
         return self._server is not None and self._server.poll() is None
@@ -950,12 +996,14 @@ class Agent:
             raise AgentError("api")
         return base + session + suffix
 
-    def session(self, *, agent="build", permissions=None):
+    def session(self, *, agent="build", permissions=None, variant=None):
         body = {
             "location": {"directory": self.clone},
             "agent": agent,
-            "model": {"providerID": self.route.provider, "id": self.route.model},
+            "model": {"providerID": self.route.provider, "id": self.route.ident},
         }
+        if variant is not None:
+            body["model"]["variant"] = variant
         if permissions is not None:
             body["permissions"] = permissions
         reply = self._json("POST", "/api/session", body)
