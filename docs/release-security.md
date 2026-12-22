@@ -120,3 +120,16 @@ bash tools/audit_release_python.sh "$work/build" "$(git rev-parse HEAD)"
 
 Add `--gate` to enforce the release policy. Use a clean checkout for an
 exact-commit result; this command does not start any container or publish.
+
+## Reviewed advisory acceptances
+
+An acceptance is a maintainer decision recorded in
+`tools/check_security_scan.py`. It names one package version and one advisory,
+has an end date, and applies only to a caller that selects it with
+`--accept-profile`. It stops applying as soon as the scanner lists a fixed
+release. The gate output names every accepted advisory. The package release gate
+never selects a profile.
+
+| Profile | Accepted | Reason | Through |
+| --- | --- | --- | --- |
+| `release-artwork` | `pillow` 13.0.0, `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`) | The crash needs `ImageMath` division or modulo on a crafted image. Card rendering draws new images and never loads `ImageMath`; the artwork job refuses a selected release whose renderer mentions it. No fixed release is available yet. | 2027-01-15 |

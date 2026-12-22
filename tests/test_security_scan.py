@@ -1,6 +1,7 @@
 """Offline fixtures for the scanner report and release-gate contracts."""
 
 from contextlib import redirect_stdout
+from datetime import date
 from io import StringIO
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import check_security_scan as scan
 
@@ -358,6 +360,63 @@ class CheckerCLITests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 2)
                 self.assertEqual(completed.stdout, "")
                 self.assertNotIn(PRIVATE, completed.stderr)
+
+    def test_artwork_acceptance_is_exact_and_expires(self):
+        def status(*advisories, name="pillow", version="13.0.0", on=date(2027, 1, 15)):
+            report = pip_audit(*advisories)
+            report["dependencies"][0].update(name=name, version=version)
+            path = self.write_report("audit.json", report)
+            with patch.object(scan, "_today", return_value=on):
+                return self.run_checker(
+                    "python",
+                    path,
+                    "--scanner-exit",
+                    "1",
+                    "--gate",
+                    "--accept-profile",
+                    "release-artwork",
+                )
+
+        known = {
+            "id": "CVE-2026-137940",
+            "aliases": ["GHSA-rr9w-vmjp-9cg9"],
+            "fix_versions": [],
+        }
+        for advisory in (
+            known,
+            {"id": "PYSEC-2026-1", "aliases": known["aliases"], "fix_versions": []},
+        ):
+            with self.subTest(accepted=advisory["id"]):
+                code, summary = status(advisory)
+                self.assertEqual(code, 0)
+                self.assertIn("Accepted until 2027-01-15", summary)
+        other = {"id": "CVE-2026-12345", "aliases": [], "fix_versions": []}
+        refusals = {
+            "other-package": status(known, name="other"),
+            "other-version": status(known, version="13.0.1"),
+            "other-advisory": status(other),
+            "additional-advisory": status(known, other),
+            "fix-listed": status({**known, "fix_versions": ["13.1.0"]}),
+            "fix-unknown": status({"id": known["id"]}),
+            "bad-aliases": status({**known, "aliases": [{}]}),
+            "expired": status(known, on=date(2027, 1, 16)),
+        }
+        for name, (code, summary) in refusals.items():
+            with self.subTest(refused=name):
+                self.assertEqual(code, 1)
+                self.assertIn("Blocked by policy", summary)
+
+    def test_acceptance_is_opt_in_and_python_only(self):
+        report = pip_audit({"id": "CVE-2026-137940", "fix_versions": []})
+        report["dependencies"][0].update(name="pillow", version="13.0.0")
+        path = self.write_report("audit.json", report)
+        status, _ = self.run_checker("python", path, "--scanner-exit", "1", "--gate")
+        self.assertEqual(status, 1)
+        status, summary = self.run_checker(
+            "codeql", path, "--accept-profile", "release-artwork"
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("Invalid scanner evidence", summary)
 
 
 if __name__ == "__main__":
