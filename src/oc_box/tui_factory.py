@@ -671,7 +671,7 @@ class FactoryPanel(Vertical, can_focus=True):
         ):
             return None
         steps = [step for step in _records(run, "steps") if step.get("id") == role]
-        if len(steps) != 1 or steps[0].get("state") != "completed":
+        if len(steps) != 1 or steps[0].get("state") != "complete":
             return None
         session_id, model = steps[0].get("session_id"), steps[0].get("model")
         if (

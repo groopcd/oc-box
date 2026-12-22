@@ -157,7 +157,7 @@ class _Factory:
         )
         steps = self.view["runs"][0]["steps"]
         step = next(step for step in steps if step["id"] == role)
-        step.update(state="completed", model=model, session_id=session)
+        step.update(state="complete", model=model, session_id=session)
         self.findings[role] = {
             "run_id": RUN,
             "role": role,
