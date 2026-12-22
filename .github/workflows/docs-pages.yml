@@ -8,6 +8,9 @@ on:
       - 'SECURITY.md'
       - 'CONTRIBUTING.md'
       - 'docs/**'
+      # LinkedIn-only docs still appear at the next deploy, but never trigger one.
+      - '!docs/release-announcements.md'
+      - '!docs/linkedin-editorial.md'
       - 'website/**'
       - 'src/oc_box/oc-box-mark.svg'
       - 'src/oc_box/oc-box-mark.png'

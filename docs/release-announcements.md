@@ -5,11 +5,12 @@ The release publisher can send public release copy and a locally rendered
 integration supports stable final releases and experimental devel `.dev0`
 prereleases, without merging devel product code into stable.
 
-**Devel publication only generates a preview, never a post**, even when posting
-is globally enabled. Publish software first, show the complete preview text and
-card to the release owner, and obtain explicit approval before dispatching a
-devel announcement with the reviewed content hashes. Stable auto-announcements
-retain their existing opt-in behavior.
+**Publishing a release runs no LinkedIn step by default.** It runs only when the
+release owner selects `run_linkedin` for that publication. Stable publication then
+posts, but only if posting is also enabled. **Devel publication only generates a
+preview, never a post**, even then. Publish software first, show the complete
+preview text and card to the release owner, and obtain explicit approval before
+dispatching a devel announcement with the reviewed content hashes.
 
 **Disabled by default.** Storing a key alone does not enable posting. This is
 release-owner automation, not an installed oc-box feature, and needs no provider
@@ -37,7 +38,7 @@ service plans and limits can change.
    | Repository variable | Value |
    | --- | --- |
    | `BUFFER_LINKEDIN_CHANNEL_ID` | The exact profile `id` from step 4, not a LinkedIn URL or Buffer organization ID |
-   | `LINKEDIN_ANNOUNCEMENTS` | `true` enables stable automatic posting and approved manual posting; devel publication still only previews |
+   | `LINKEDIN_ANNOUNCEMENTS` | Keep `false`. Set to `true` only while making a requested post, then set it back; devel publication still only previews |
 
    Check the display name and that the profile is connected, unlocked and its
    queue unpaused. A different profile or Page is never selected automatically.
@@ -172,16 +173,18 @@ published PyPI version; it is not acceptance or permission to publish software.
 ## Publication hook and verification
 
 The `linkedin` job runs only after the actual PyPI `publish` job succeeds
-**and** the build's existing `publish_validated` output is true. Both release
-events and manual `publish=true` dispatches pass action **preview** for validated
+**and** the build's existing `publish_validated` output is true, **and** the
+publication was dispatched with `run_linkedin` selected. That input is off by
+default. A `release` event has no inputs, so publishing a release from the GitHub
+website never runs the job. A selected job passes action **preview** for validated
 `.dev0` tags. This needs no Buffer key and works even when the posting enable
-variable is false. Stable releases still pass **announce** only when
+variable is false. Stable releases pass **announce**, and only when
 `LINKEDIN_ANNOUNCEMENTS` is exactly `true`. Build-only dispatches, push/PR checks
 and failed/skipped publication do not post. Both paths use the validated
 immutable release tag, not moving branch HEAD.
 
-To skip the entire LinkedIn job for one release (including its devel preview),
-put the exact standalone line `<!-- linkedin:skip -->` in the release body
+To force the LinkedIn job off for one release (including its devel preview) even
+when `run_linkedin` is selected, put the exact standalone line `<!-- linkedin:skip -->` in the release body
 **before publishing**. The earlier stable marker `<!-- oc-box: skip-linkedin -->`
 is also honored. Both `release` events and manual existing-release `publish=true`
 `workflow_dispatch` runs honor these release-body markers; manual dispatches
@@ -189,12 +192,12 @@ also accept the explicit **skip_linkedin** input (default `false`). Neither
 opt-out changes PyPI publication or the separate manual announcement approval
 requirements. Do not repeat a PyPI upload to change announcement behavior.
 
-The reusable workflow's `workflow_call` interface accepts `action` (default
-`announce` for older stable callers) and `release_tag`. It does not interpret
-a blank action as permission to announce. For **every devel announce dispatch**,
+The reusable workflow's `workflow_call` interface requires `action`, which has no
+default, and `release_tag`. It does not interpret a blank action as permission to
+announce. For **every devel announce dispatch**,
 the workflow requires both lowercase 64-hex approval digests **before checkout**,
-not merely when the selected tool eventually runs. Stable automatic calls
-without hashes retain their existing behavior.
+not merely when the selected tool eventually runs. Stable publication calls do
+not need hashes.
 
 Before exposing the Buffer key or executing selected devel release code, an
 isolated inline Python preflight checks the exact tag commit and its
@@ -222,8 +225,9 @@ rewrite those tags or delete their claims to work around that boundary.
    published release tag. Show the **entire text and actual PNG** to the owner.
    Also verify the intended personal profile separately using **channels** and
    the configured `BUFFER_LINKEDIN_CHANNEL_ID`; preview never contacts Buffer.
-3. After explicit approval, dispatch **announce** with the same tag and both
-   digests from the reviewed `linkedin-approval.json`:
+3. After explicit approval, set `LINKEDIN_ANNOUNCEMENTS` to `true`, dispatch
+   **announce** with the same tag and both digests from the reviewed
+   `linkedin-approval.json`, and set the variable back to `false` when done:
 
    ```sh
    gh workflow run linkedin.yml --repo groopcd/oc-box --ref devel \
