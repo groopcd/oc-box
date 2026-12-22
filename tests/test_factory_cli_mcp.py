@@ -582,6 +582,99 @@ sys.exit(box.main(sys.argv[1:]))
             snapshot.assert_called_once_with(WORKSPACE, state_root=self.state)
         self.call.assert_not_called()
 
+    def test_status_shows_implementation_test_result_and_failure_reason(self):
+        implementation = {
+            "id": RUN,
+            "workflow": "python-implementation",
+            "label": "Python implementation",
+            "state": "failed",
+            "reason": "test",
+            "test_result": "failed",
+            "steps": [{"label": "Implementer", "model": "p/a", "state": "complete"}],
+        }
+        review = {
+            "id": OTHER_RUN,
+            "workflow": "diff-review",
+            "label": "Two-role diff review",
+            "state": "failed",
+            "reason": "deadline",
+            "steps": [],
+        }
+        status = view(implementation, review)
+        status["workflows"].append(
+            {
+                "id": "python-implementation",
+                "label": "Python implementation",
+                "models": {},
+            }
+        )
+
+        def show():
+            with (
+                patch.object(factory_client, "snapshot", return_value=status),
+                self.streams() as (output, _),
+            ):
+                self.assertEqual(box.main(["factory", "status"]), 0)
+                return output.getvalue().decode()
+
+        text = show()
+        self.assertIn("Python implementation: models chosen per run\n", text)
+        self.assertIn(
+            "  Run isolated Python tests: failed\n"
+            "  Reason: Isolated tests did not pass\n",
+            text,
+        )
+        self.assertIn("  Reason: Review exceeded its deadline\n", text)
+        self.assertNotIn("self-reported", text)
+
+        implementation.update(
+            state="awaiting_approval", reason=None, test_result="passed"
+        )
+        text = show()
+        self.assertIn("  Run isolated Python tests: passed\n", text)
+        self.assertIn(
+            "self-reported, so read the patch before approving: "
+            f"oc-box factory inspect-edit {RUN}\n",
+            text,
+        )
+        self.call.assert_not_called()
+
+    def test_help_explains_the_coordinator_goal_input_and_self_reported_test(self):
+        for arguments, expected in (
+            (
+                ["factory", "--help"],
+                ("Python implementation", "oc-box factory serve"),
+            ),
+            (
+                ["factory", "implement", "--help"],
+                (
+                    "Read the goal from stdin",
+                    "full base Git commit ID",
+                    "committed .py file",
+                    "/usr/bin/python3",
+                ),
+            ),
+            (["factory", "approve-edit", "--help"], ("self-reported",)),
+            (["start", "--help"], ("only on the launch that starts the workspace",)),
+        ):
+            with self.subTest(arguments=arguments):
+                output = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"COLUMNS": "100"}),
+                    contextlib.redirect_stdout(output),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    box.main(arguments)
+                self.assertEqual(result.exception.code, 0)
+                shown = " ".join(output.getvalue().split())
+                for phrase in expected:
+                    self.assertIn(phrase, shown)
+        with self.assertRaisesRegex(
+            box.BoxError, "only on the launch that starts the workspace"
+        ):
+            box.main(["reset", "--factory"])
+        self.find_workspace.assert_not_called()
+
     def test_invalid_controls_are_rejected_before_selecting_a_workspace(self):
         for command, error in (
             (("propose-edit", "--base", "HEAD", "--path", self.path), "full commit ID"),

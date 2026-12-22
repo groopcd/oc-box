@@ -51,12 +51,31 @@ _EDIT_STATES = (
     "approved",
 )
 _GOAL_LIMIT = 1024
+_RUN_REASONS = {
+    "admission": "Review could not be submitted",
+    "capture": "Diff could not be captured",
+    "interrupted": "Review work was interrupted",
+    "outcome": "Review result could not be verified",
+    "deadline": "Review exceeded its deadline",
+}
+_IMPLEMENTATION_REASONS = {
+    "admission": "Implementation stage could not be submitted",
+    "capture": "Pinned source could not be read",
+    "interrupted": "Implementation was interrupted",
+    "outcome": "Implementation result could not be verified",
+    "deadline": "Implementation exceeded its deadline",
+    "candidate": "Candidate could not be validated",
+    "artifact": "Sealed candidate is unavailable",
+    "test": "Isolated tests did not pass",
+}
+# The tested code writes its own report, so a pass is not independent proof.
+_SELF_REPORTED = "The test result is self-reported, so read the patch before approving"
 
 
 def parser():
     result = argparse.ArgumentParser(
         prog="oc-box factory",
-        description="Manage opt-in Factory reviews and edit proposals for a registered workspace.",
+        description="Manage opt-in Factory reviews, Python implementation runs and edit proposals for a registered workspace. Queued work needs a running coordinator, from 'oc-box factory serve' or from 'oc-box start --factory' (only on the launch that starts the workspace).",
         allow_abbrev=False,
     )
     commands = result.add_subparsers(dest="action", required=True, metavar="ACTION")
@@ -126,11 +145,23 @@ def parser():
     )
     implementation = command(
         "implement",
-        "Run the bounded Python plan, implementation, review and test workflow.",
+        "Run the bounded Python plan, implementation, review and test workflow. Read the goal from stdin (up to 1024 UTF-8 bytes).",
     )
-    implementation.add_argument("--base", metavar="FULL_COMMIT", required=True)
-    implementation.add_argument("--path", metavar="FILE", required=True)
-    implementation.add_argument("--image", metavar="sha256:IMAGE_ID", required=True)
+    implementation.add_argument(
+        "--base", metavar="FULL_COMMIT", required=True, help="full base Git commit ID"
+    )
+    implementation.add_argument(
+        "--path",
+        metavar="FILE",
+        required=True,
+        help="committed .py file to change (repository-relative, up to 12288 bytes)",
+    )
+    implementation.add_argument(
+        "--image",
+        metavar="sha256:IMAGE_ID",
+        required=True,
+        help="trusted local Podman image content ID; the image needs /usr/bin/python3",
+    )
     model_options(implementation, _IMPLEMENTATION_ROLES)
     propose = command(
         "propose-edit",
@@ -153,7 +184,9 @@ def parser():
     )
     approve = run_command(
         "approve-edit",
-        "Approve a proposal by its exact digest after it passes testing. Leave the patch unapplied.",
+        "Approve a proposal by its exact digest after it passes testing. Leave the patch unapplied. "
+        + _SELF_REPORTED
+        + ".",
     )
     for sub in (test, approve):
         sub.add_argument(
@@ -286,6 +319,9 @@ def _show_status(client, workspace_id, state_root, *, as_json):
     else:
         print("Factory queue: " + ("paused" if view["paused"] else "ready"))
         for workflow in view["workflows"]:
+            if workflow.get("id") == client.IMPLEMENTATION_WORKFLOW:
+                print(f"{workflow['label']}: models chosen per run")
+                continue
             models = workflow["models"]
             print(
                 workflow["label"]
@@ -304,6 +340,15 @@ def _show_status(client, workspace_id, state_root, *, as_json):
             for step in run["steps"]:
                 native = "  " + step["session_id"] if step.get("session_id") else ""
                 print(f"  {step['label']} ({step['model']}): {step['state']}{native}")
+            if result := run.get("test_result"):
+                print(f"  Run isolated Python tests: {result}")
+            reasons = _RUN_REASONS
+            if run.get("workflow") == client.IMPLEMENTATION_WORKFLOW:
+                reasons = _IMPLEMENTATION_REASONS
+            if reason := reasons.get(run.get("reason")):
+                print(f"  Reason: {reason}")
+            if run["state"] == "awaiting_approval":
+                print(f"  {_SELF_REPORTED}: oc-box factory inspect-edit {run['id']}")
 
 
 def cli(box, arguments):

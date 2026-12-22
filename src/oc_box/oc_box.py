@@ -7257,7 +7257,8 @@ def native_tab_selection(data, last, connection):
 
 
 _FACTORY_OWNER_REQUIRED = (
-    "--factory requires an owning 'oc-box start' in a foreground host terminal."
+    "--factory works only on the launch that starts the workspace: "
+    "use an owning 'oc-box start' in a foreground host terminal."
 )
 _FACTORY_VERSION_REQUIRED = "--factory requires a stable native OpenCode 2.x TUI."
 
@@ -8300,7 +8301,7 @@ def parser():
     result.add_argument(
         "--factory",
         action="store_true",
-        help="open the Factory menu for this owning host OpenCode 2.x TUI launch",
+        help="open the Factory menu; works only on the launch that starts the workspace (host terminal, OpenCode 2.x)",
     )
     image_preview_choice = result.add_mutually_exclusive_group()
     image_preview_choice.add_argument(
@@ -10861,7 +10862,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             recheck_route()
             if getattr(args, "factory", False):
                 raise BoxError(
-                    "--factory requires the owning TUI. Exit the current owner before using 'oc-box start --factory'."
+                    "--factory works only on the launch that starts the workspace, and this workspace is already running. Exit the current owner or run 'oc-box stop', then 'oc-box start --factory'."
                 )
             if any(
                 (

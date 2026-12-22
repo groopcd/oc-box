@@ -53,6 +53,7 @@ class _Backend(DemoBackend):
             state_root=lambda: root, find_workspace=self.find_workspace
         )
         self.state = "running"
+        self.started_at = None
 
     def find_workspace(self, *, workspace_id):
         self.lookups.append((workspace_id, threading.get_ident()))
@@ -62,6 +63,8 @@ class _Backend(DemoBackend):
         report = super().collect(scan_storage=scan_storage)
         first = report["workspaces"][0]
         first["state"] = self.state
+        if self.started_at is not None:
+            first["started_at"] = self.started_at
         report["workspaces"].append(
             dict(
                 first,
@@ -245,12 +248,28 @@ def _implementation_coordinator():
         {
             "id": "python-implementation",
             "version": 1,
-            "label": "Verified Python implementation",
+            "label": "Python implementation",
             "models": {},
             "model_roles": ["implementer", "reviewer", "independent_reviewer"],
         }
     )
     return api
+
+
+def _add_catalog(api, *models):
+    """Advertise a synthetic live catalog; entries are refs or (ref, variants)."""
+    rows = [
+        {"model": model, "label": model, "variants": []}
+        if isinstance(model, str)
+        else {"model": model[0], "label": model[0], "variants": list(model[1])}
+        for model in models or ("local/one",)
+    ]
+    api.view["capabilities"].append("model_catalog")
+    api.read_models = lambda box, path, data, *, expected_generation: {
+        "workspace_id": WORKSPACE,
+        "generation": expected_generation,
+        "models": deepcopy(rows),
+    }
 
 
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
@@ -261,6 +280,13 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         # A report or action can enqueue a Factory snapshot while finishing.
         await app.workers.wait_for_complete()
         await pilot.pause()
+
+    async def wait_until(self, pilot, done):
+        # Poll for the effect of a timer or dismissal callback, within a bound.
+        for _ in range(200):
+            if done():
+                return
+            await pilot.pause(0.05)
 
     async def approve_review(self, app, pilot):
         await pilot.click("#factory-start_review")
@@ -684,12 +710,12 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                 reviewer = app.screen.query_one(
                     "#factory-implementation-reviewer", Input
                 )
-                reviewer.value = IMPLEMENTATION["implementer"] + "#variant"
+                reviewer.value = "not a model"
                 await pilot.pause(submit.active_effect_duration)
                 await pilot.press("enter")
-                self.assertIn("three different", str(status.content))
+                self.assertIn("valid model", str(status.content))
                 self.assertEqual(submitted, [])
-                reviewer.value = IMPLEMENTATION["reviewer"]
+                reviewer.value = IMPLEMENTATION["implementer"] + "#variant"
 
                 await pilot.pause(submit.active_effect_duration)
                 await pilot.press("enter")
@@ -705,6 +731,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                 approved,
                 {
                     **IMPLEMENTATION,
+                    "reviewer": "sample/write#variant",
                     "goal": GOAL,
                     "source": "textual",
                     "state_root": root,
@@ -819,7 +846,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             "workflow": "python-implementation",
             "workflow_version": 1,
             "state": "awaiting_approval",
-            "label": "Verified Python implementation",
+            "label": "Python implementation",
             "base": IMPLEMENTATION["base"],
             "path": IMPLEMENTATION["path"],
             "test_image": IMPLEMENTATION["image"],
@@ -859,6 +886,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                 "Depends on: Correctness reviewer, Independent regression reviewer, Run isolated Python tests",
                 f"oc-box factory inspect-edit {RUN}",
                 f"oc-box factory approve-edit {RUN} --digest {digest}",
+                "The test result is self-reported, so read the patch before approving.",
             ):
                 self.assertIn(line, str(details.content))
             self.assertNotIn("oc-box factory test-edit", str(details.content))
@@ -1690,3 +1718,424 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                 await self.settle(app, pilot)
             self.assert_factory_offline(app)
             self.assertEqual(api.calls, [])
+
+    async def test_every_action_and_findings_button_fits_inside_the_pane(self):
+        for size in ((120, 40), (80, 24), (60, 20)):
+            with self.subTest(size=size):
+                api = _implementation_coordinator()
+                api.view["capabilities"].extend(
+                    ("configure_review", "pause_queue", "cancel_run")
+                )
+                for role in ("coder", "reviewer"):
+                    api.complete_step(role)
+                async with self.dashboard(api, size=size) as (app, pilot, _):
+                    await pilot.press("8")
+                    panel = app.query_one(tui_factory.FactoryPanel)
+                    # An unconfirmed start adds Verify start: the widest case.
+                    panel._pending_reviews[WORKSPACE] = tui_factory._ReviewStart(
+                        f"{GENERATION}.{'0' * 32}", "main", "feature", "a/b", "c/d"
+                    )
+                    panel._render_controls(panel._current_run())
+                    await pilot.pause()
+                    for row, count in (
+                        ("#factory-actions", 7),
+                        ("#factory-findings", 2),
+                    ):
+                        container = panel.query_one(row)
+                        buttons = [b for b in container.query(Button) if b.display]
+                        self.assertEqual(len(buttons), count)
+                        for index, button in enumerate(buttons):
+                            label = str(button.label)
+                            self.assertTrue(
+                                container.region.contains_region(button.region), label
+                            )
+                            self.assertGreater(button.region.width, len(label))
+                            for other in buttons[index + 1 :]:
+                                self.assertFalse(button.region.overlaps(other.region))
+                            button.scroll_visible(
+                                animate=False, force=True, immediate=True
+                            )
+                            await pilot.pause()
+                            shown = app.screen.get_widget_at(
+                                button.region.x + 1, button.region.y + 1
+                            )[0]
+                            self.assertIs(shown, button, label)
+
+    async def test_forms_open_with_the_first_field_and_its_label_in_view(self):
+        for size in ((120, 40), (80, 24), (60, 20)):
+            for catalog in (False, True):
+                api = _implementation_coordinator()
+                api.view["capabilities"].append("configure_review")
+                if catalog:
+                    _add_catalog(api)
+                async with self.dashboard(api, size=size) as (app, pilot, _):
+                    await pilot.press("8")
+                    for action in (
+                        "start_review",
+                        "start_implementation",
+                        "configure_review",
+                    ):
+                        with self.subTest(size=size, catalog=catalog, action=action):
+                            app.query_one(f"#factory-{action}", Button).focus()
+                            await pilot.press("enter")
+                            await self.settle(app, pilot)
+                            await pilot.wait_for_scheduled_animations()
+                            form = app.screen
+                            self.assertNotEqual(form.id, "_default")
+                            try:
+                                field = form.query(Input).first()
+                                self.assertIs(form.focused, field)
+                                siblings = list(field.parent.children)
+                                label = siblings[siblings.index(field) - 1]
+                                shown = form.get_widget_at(
+                                    label.region.x, label.region.y
+                                )[0]
+                                self.assertIs(shown, label)
+                            finally:
+                                await pilot.press("escape")
+                                await self.settle(app, pilot)
+
+    async def test_failed_status_read_keeps_start_input_until_status_returns(self):
+        for catalog in (False, True):
+            for action in ("start_review", "start_implementation"):
+                with self.subTest(catalog=catalog, action=action):
+                    api = _implementation_coordinator()
+                    if catalog:
+                        _add_catalog(api)
+                    implementation = action == "start_implementation"
+                    values = {"base": "main", "head": "feature"}
+                    prefix = "#factory-"
+                    if implementation:
+                        prefix = "#factory-implementation-"
+                        values = {
+                            key: value
+                            for key, value in IMPLEMENTATION.items()
+                            if not catalog or key in ("base", "path", "image")
+                        }
+                    sent = []
+
+                    def start(workspace, **payload):
+                        sent.append(payload)
+                        return {"run_id": NEW_RUN}
+
+                    async with self.dashboard(api, size=(80, 24)) as (app, pilot, _):
+                        with patch.object(
+                            api,
+                            "start_implementation_workflow",
+                            side_effect=start,
+                            create=True,
+                        ):
+                            await pilot.press("8")
+                            panel = app.query_one(tui_factory.FactoryPanel)
+                            # A click keeps focus in this pane for after dismissal.
+                            await pilot.click(f"#factory-{action}")
+                            await self.settle(app, pilot)
+                            form = app.screen
+                            for key, value in values.items():
+                                form.query_one(prefix + key, Input).value = value
+                            if catalog:
+                                default = form.query_one(
+                                    "#factory-model-default", Select
+                                )
+                                default.value = "local/one"
+                            if implementation:
+                                goal = form.query_one(TextArea)
+                                goal.load_text(GOAL)
+                            await pilot.pause()
+                            submit = form.query_one("#factory-form-submit", Button)
+                            status = form.query_one("#factory-form-status", Static)
+                            self.assertFalse(submit.disabled)
+
+                            live, api.view = api.view, None
+                            panel.refresh_snapshot()
+                            await self.settle(app, pilot)
+                            self.assertIs(app.screen, form)
+                            self.assertTrue(submit.disabled)
+                            self.assertIn("status is unavailable", str(status.content))
+                            submit.press()
+                            await self.settle(app, pilot)
+                            self.assertIs(app.screen, form)
+                            self.assertEqual(api.keys, [])
+
+                            api.view = live
+                            panel.refresh_snapshot()
+                            await self.settle(app, pilot)
+                            self.assertIs(app.screen, form)
+                            self.assertFalse(submit.disabled)
+                            self.assertEqual(str(status.content), "")
+                            for key, value in values.items():
+                                field = form.query_one(prefix + key, Input)
+                                self.assertEqual(field.value, value)
+                            if implementation:
+                                self.assertEqual(goal.text, GOAL)
+                            submit.press()
+                            await self.wait_until(pilot, lambda: api.keys)
+                            await self.settle(app, pilot)
+                        self.assertEqual(len(api.keys), 1)
+                        if implementation:
+                            self.assertEqual([item["goal"] for item in sent], [GOAL])
+                        else:
+                            self.assertEqual(len(api.starts), 1)
+
+    async def test_catalog_lost_during_an_outage_loads_when_status_returns(self):
+        api = _implementation_coordinator()
+        _add_catalog(api)
+        read = api.read_models
+        reads = []
+
+        def lost_once(box, path, data, *, expected_generation):
+            reads.append(expected_generation)
+            if len(reads) == 1:
+                raise api.FactoryError("unavailable")
+            return read(box, path, data, expected_generation=expected_generation)
+
+        api.read_models = lost_once
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            await pilot.click("#factory-start_review")
+            await self.settle(app, pilot)
+            form = app.screen
+            live, api.view = api.view, None
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            api.view = live
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertIs(app.screen, form)
+            self.assertEqual(reads, [GENERATION, GENERATION])
+            default = form.query_one("#factory-model-default", Select)
+            self.assertFalse(default.disabled)
+
+    async def test_changed_workspace_or_coordinator_closes_a_start_form_with_notice(
+        self,
+    ):
+        def replaced(app, api):
+            api.view["generation"] = "e" * 32
+            app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+
+        def restarted(app, api):
+            app.backend.started_at = "2026-12-22T00:00:00Z"
+            app.action_refresh()
+
+        def stopped(app, api):
+            app.backend.state = "stopped"
+            app.action_refresh()
+
+        for name, change, outage in (
+            ("coordinator replaced", replaced, False),
+            ("coordinator replaced during an outage", replaced, True),
+            ("workspace restarted", restarted, False),
+            ("workspace stopped", stopped, False),
+        ):
+            with self.subTest(name):
+                api = _implementation_coordinator()
+                async with self.dashboard(api) as (app, pilot, _):
+                    await pilot.press("8")
+                    goal = await self.open_implementation(app, pilot)
+                    goal.load_text(GOAL)
+                    form = app.screen
+                    if outage:
+                        live, api.view = api.view, None
+                        app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+                        await self.settle(app, pilot)
+                        api.view = live
+                    with patch.object(app, "notify") as notify:
+                        change(app, api)
+                        await self.settle(app, pilot)
+                    self.assertIsNot(app.screen, form)
+                    self.assertEqual(goal.text, "")
+                    notify.assert_called_once()
+                    self.assertIn("Nothing was sent", notify.call_args.args[0])
+                    self.assertEqual(api.keys, [])
+
+    async def test_unreadable_workspace_report_keeps_a_start_form(self):
+        api = _implementation_coordinator()
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            goal = await self.open_implementation(app, pilot)
+            goal.load_text(GOAL)
+            form = app.screen
+            submit = form.query_one("#factory-form-submit", Button)
+
+            async def report(state):
+                app.backend.state = state
+                app.action_refresh()
+                await self.settle(app, pilot)
+
+            await report("unavailable")
+            self.assertIs(app.screen, form)
+            self.assertTrue(submit.disabled)
+            await report("running")
+            self.assertIs(app.screen, form)
+            self.assertFalse(submit.disabled)
+            self.assertEqual(goal.text, GOAL)
+            await report("unavailable")
+            await report("stopped")
+            self.assertIsNot(app.screen, form)
+            self.assertEqual(goal.text, "")
+
+    async def test_waiting_form_reads_status_again_with_auto_refresh_off(self):
+        api = _implementation_coordinator()
+        async with self.dashboard(api) as (app, pilot, _):
+            app._monitoring_settings.update(auto_refresh=False, interval=0.05)
+            await pilot.press("8")
+            await self.open_implementation(app, pilot)
+            submit = app.screen.query_one("#factory-form-submit", Button)
+            live, api.view = api.view, None
+            app.query_one(tui_factory.FactoryPanel).refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertTrue(submit.disabled)
+            api.view = live
+            await self.wait_until(pilot, lambda: not submit.disabled)
+            self.assertFalse(submit.disabled)
+
+    async def test_catalog_review_preselects_only_listed_saved_models(self):
+        catalog = ("local/one", ("local/two", ("low",)), "local/other")
+        # Saved pair; then the default, coder and reviewer choices on opening.
+        for name, saved, chosen in (
+            ("both listed", ("local/one", "local/two#low"), (0, None, 1)),
+            ("one shared", ("local/one", "local/one"), (0, None, None)),
+            ("reviewer not listed", ("local/one", "gone/model"), (None, 0, None)),
+            ("variant not listed", ("local/two#high", "local/one"), (None, None, 1)),
+            ("nothing saved", (), (None, None, None)),
+        ):
+            with self.subTest(name):
+                api = _implementation_coordinator()
+                _add_catalog(api, *catalog)
+                api.view["workflows"][0]["models"] = dict(
+                    zip(("coder", "reviewer"), saved)
+                )
+                async with self.dashboard(api) as (app, pilot, _):
+                    await pilot.press("8")
+                    await pilot.click("#factory-start_review")
+                    await self.settle(app, pilot)
+                    form = app.screen
+                    selects = [
+                        form.query_one(f"#factory-model-{key}", Select)
+                        for key in ("default", "coder", "reviewer")
+                    ]
+                    self.assertEqual(
+                        [select.value for select in selects],
+                        [Select.NULL if i is None else saved[i] for i in chosen],
+                    )
+                    missing = str(
+                        form.query_one("#factory-catalog-status", Static).content
+                    )
+                    self.assertEqual(
+                        "not in the live list" in missing,
+                        name in ("reviewer not listed", "variant not listed"),
+                    )
+                    form.query_one("#factory-base", Input).value = "main"
+                    form.query_one("#factory-head", Input).value = "feature"
+                    submit = form.query_one("#factory-form-submit", Button)
+                    self.assertEqual(submit.disabled, chosen[0] is None)
+                    if submit.disabled:
+                        selects[0].value = "local/other"
+                        await pilot.pause()
+                    submit.press()
+                    await self.wait_until(pilot, lambda: api.starts)
+                    await self.settle(app, pilot)
+                    expected = {
+                        "both listed": saved,
+                        "one shared": saved,
+                        "reviewer not listed": ("local/one", "local/other"),
+                        "variant not listed": ("local/other", "local/one"),
+                        "nothing saved": ("local/other", "local/other"),
+                    }[name]
+                    approved = api.starts[0][3]
+                    self.assertEqual(
+                        (approved["coder"], approved["reviewer"]), expected
+                    )
+
+    async def test_role_names_and_labels_match_the_stage_lists(self):
+        api = _implementation_coordinator()
+        api.view["capabilities"].append("configure_review")
+        for role in ("coder", "reviewer"):
+            api.complete_step(role)
+
+        def labels(screen):
+            return [str(label.content) for label in screen.query("Label")]
+
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            self.assertEqual(
+                [
+                    str(button.label)
+                    for button in panel.query("#factory-findings Button")
+                    if button.display
+                ],
+                ["Implementation reviewer findings", "Independent reviewer findings"],
+            )
+            summary = str(panel.query_one("#factory-workflows", Static).content)
+            self.assertIn(
+                "Implementation reviewer: sample/one · Independent reviewer: sample/two#low",
+                summary,
+            )
+            self.assertIn("Python implementation · Models chosen per run", summary)
+            await pilot.click("#factory-configure_review")
+            self.assertEqual(
+                labels(app.screen),
+                [
+                    "Implementation reviewer (provider/model#variant)",
+                    "Independent reviewer (provider/model#variant)",
+                ],
+            )
+            await pilot.press("escape")
+            await pilot.click("#factory-start_review")
+            self.assertEqual(
+                str(app.screen.query_one("#factory-approved-models", Static).content),
+                "Implementation reviewer: sample/one\nIndependent reviewer: sample/two#low",
+            )
+            await pilot.press("escape")
+
+        _add_catalog(api)
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            for action, roles in (
+                ("start_review", ("Implementation reviewer", "Independent reviewer")),
+                (
+                    "start_implementation",
+                    (
+                        "Implementer",
+                        "Correctness reviewer",
+                        "Independent regression reviewer",
+                    ),
+                ),
+            ):
+                await pilot.click(f"#factory-{action}")
+                await self.settle(app, pilot)
+                self.assertEqual(
+                    [text for text in labels(app.screen) if "override" in text],
+                    [f"{role} override (optional)" for role in roles],
+                )
+                await pilot.press("escape")
+                await self.settle(app, pilot)
+
+    async def test_proposal_approval_guidance_says_the_test_is_self_reported(self):
+        api = _Factory("approve_edit")
+        api.view["runs"] = [
+            {
+                "id": RUN,
+                "workflow": "patch-proposal",
+                "state": "awaiting_approval",
+                "path": "pkg/example.py",
+                "digest": "ab" * 32,
+                "patch_available": True,
+                "test_image": "sha256:" + "cd" * 32,
+                "test_result": "passed",
+            }
+        ]
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            details = str(app.query_one("#factory-run-details", Static).content)
+            self.assertIn("oc-box factory approve-edit", details)
+            self.assertIn("self-reported, so read the patch", details)
+
+    def test_model_requirement_messages_match_the_client_wording(self):
+        for code in ("models-required", "implementation-models-required"):
+            with self.subTest(code):
+                self.assertEqual(
+                    tui_factory._ACTION_MESSAGES[code], factory_client.ERRORS[code]
+                )

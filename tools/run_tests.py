@@ -39,6 +39,7 @@ _KNOWN_MODULE_WEIGHTS = {
     "test_tui_settings": 92.0,
     "test_tui_app_controls": 84.0,
     "test_tui_app": 75.0,
+    "test_tui_factory": 90.0,
     "test_packaging": 71.0,
     "test_tui_loading": 70.0,
     "test_tui_card_layout": 68.0,
