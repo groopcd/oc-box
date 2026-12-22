@@ -607,8 +607,8 @@ class VerifyTests(SeamFixture):
             "vendor/extra.js",
         }
         flags = {(f["path"], f["category"]) for f in ctx.result["flags"]}
-        self.assertLessEqual({(path, "tooling") for path in hidden}, flags)
-        self.assertNotIn(("shown", "tooling"), flags)
+        self.assertLessEqual({(path, "ignored") for path in hidden}, flags)
+        self.assertNotIn(("shown", "ignored"), flags)
         self.assertIn(("githooks/pre-commit", "git-hook"), flags)
         self.assertEqual(ctx.diff.count("git status will not show"), len(hidden))
         self.assertEqual(stages.run_apply(ctx).state, "applied")

@@ -232,7 +232,7 @@ class ProtocolTests(unittest.TestCase):
             for category in factory_result.categories(mode, path)
         }
         # The describe step adds these two itself.
-        flagged |= {"ignore-rules", "not-shown"}
+        flagged |= {"ignore-rules", "not-shown", "ignored"}
         self.assertEqual(flagged, set(protocol.FLAG_CATEGORIES))
         for code in (
             "orch-unsupported orch-limit orch-models plan-changed request-gone "

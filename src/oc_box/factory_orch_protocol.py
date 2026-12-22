@@ -201,6 +201,7 @@ FLAG_CATEGORIES = (
     "executable",
     "ignore-rules",
     "not-shown",
+    "ignored",
 )
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
@@ -484,6 +485,8 @@ _ROW = {
     "attention": _int(),
     "revision": _int(),
     "created_at": _int(),
+    # Offer "Recover the unfinished apply" (orch_recover) for this run.
+    "recoverable": _bool,
 }
 
 
