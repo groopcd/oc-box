@@ -292,6 +292,7 @@ class Run:
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
         self.verify_after = 0.0
+        self.leftover = False  # an interrupted run's folder to remove
 
 
 class Orchestrator:
@@ -497,6 +498,7 @@ class Orchestrator:
         elif run.state in _ACTIVE:
             run.failed_stage = _STAGE_OF[run.state]
             run.state, run.reason = "failed", "interrupted"
+            run.leftover = True
         for agent in run.agents.values():
             if agent.state not in protocol.FINISHED_AGENT_STATES:
                 agent.state = "stopped"
@@ -2069,17 +2071,25 @@ class Orchestrator:
     def _verify_next(self):
         with self.lock:
             now = time.monotonic()
-            run = next(
-                (
-                    r
-                    for r in self.runs.values()
-                    if r.verify and r.state == "ready" and r.verify_after <= now
-                ),
-                None,
-            )
-            if run is None or not self.owner or self.closing:
+            if not self.owner or self.closing:
                 return None
-        thread = threading.Thread(target=self._verify_stored, args=(run,), daemon=True)
+            run = next((r for r in self.runs.values() if r.leftover), None)
+            if run is not None:
+                run.leftover = False  # tried once; what stays is private
+                work = self._remove_results
+            else:
+                run = next(
+                    (
+                        r
+                        for r in self.runs.values()
+                        if r.verify and r.state == "ready" and r.verify_after <= now
+                    ),
+                    None,
+                )
+                work = self._verify_stored
+            if run is None:
+                return None
+        thread = threading.Thread(target=work, args=(run,), daemon=True)
         thread.start()
         return thread
 

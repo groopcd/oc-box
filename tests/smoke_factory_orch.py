@@ -893,6 +893,10 @@ def drive_stop(box, config, project):
         (run["state"], run["reason"]) == ("failed", "interrupted"),
         (run["state"], run["reason"]),
     )
+    check(
+        "and removes its folder",
+        until(lambda: not run_folder(config, run_id).exists()),
+    )
     check("the original is unchanged", snapshot_of(project) == before)
     status, output = cli(box, "shutdown")
     check("shutdown stops the idle coordinator", status == 0, (status, output))

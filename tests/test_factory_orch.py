@@ -894,6 +894,8 @@ class RestartTests(OrchestratorCase):
         self.start_coordinator()
         run = self.view(busy)
         self.assertEqual((run["state"], run["reason"]), ("failed", "interrupted"))
+        # A normal shutdown had the engine remove its folder already.
+        self.assertIn(("end", {"keep": False}), self.engines.ops)
         self.assertEqual(run["title"], busy)
         self.assertEqual(run["notes"], [])
         run = self.until(lambda: (r := self.view(ready))["result"] and r)
