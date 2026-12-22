@@ -318,7 +318,7 @@ class FactoryTests(unittest.TestCase):
                         )
                         self.assertNotIn(
                             "synthetic private finding",
-                            (Path(root) / "runs.json").read_text(),
+                            (Path(root) / "runs-v2.json").read_text(),
                         )
             finally:
                 retired.set()
@@ -347,11 +347,11 @@ class FactoryTests(unittest.TestCase):
                 book.update(run_id, pin_state="complete")
                 book.update(run_id, role="coder", state="complete")
                 book.settle(run_id, "failed", "outcome")
-                before = (Path(root) / "runs.json").read_bytes()
+                before = (Path(root) / "runs-v2.json").read_bytes()
                 self.assertEqual(
                     book.request("finding_target", payload)["model"], MODELS["coder"]
                 )
-                self.assertEqual((Path(root) / "runs.json").read_bytes(), before)
+                self.assertEqual((Path(root) / "runs-v2.json").read_bytes(), before)
                 for bad, code in (
                     ({"role": "reviewer"}, "findings-unavailable"),
                     ({"run_id": "F-" + "0" * 16}, "not-found"),
@@ -594,12 +594,12 @@ class FactoryTests(unittest.TestCase):
                 self.assertEqual(
                     [step["state"] for step in run["steps"]], ["complete", "complete"]
                 )
-                saved = (Path(root) / "runs.json").read_text()
+                saved = (Path(root) / "runs-v2.json").read_text()
                 self.assertNotIn("fixture diff", saved)
                 self.assertNotIn("native response", saved)
                 self.assertTrue(all("message_id" not in step for step in run["steps"]))
                 self.assertEqual(
-                    (Path(root) / "runs.json").stat().st_mode & 0o777, 0o600
+                    (Path(root) / "runs-v2.json").stat().st_mode & 0o777, 0o600
                 )
             finally:
                 os.close(fd)
@@ -699,7 +699,7 @@ class FactoryTests(unittest.TestCase):
                 book = factory_service._RunBook(fd, WORKSPACE)
                 book.request("configure_review", MODELS)
                 book.request("start_review", {"base": "main", "head": "HEAD"})
-                state = Path(root) / "runs.json"
+                state = Path(root) / "runs-v2.json"
                 original = state.read_text()
                 value = json.loads(original)
                 value["runs"][0]["steps"][0]["session_id"] = "ses_foreign"
@@ -710,5 +710,61 @@ class FactoryTests(unittest.TestCase):
                 ):
                     factory_service._RunBook(fd, WORKSPACE)
                 self.assertEqual(state.read_text(), changed)
+            finally:
+                os.close(fd)
+
+    def test_released_state_is_imported_and_left_unchanged_for_rollback(self):
+        steps = [
+            {
+                "id": role,
+                "model": MODELS[role],
+                "state": state,
+                "session_id": "ses_" + digit * 32,
+                "message_id": "msg_" + digit * 32,
+            }
+            for role, state, digit in (
+                ("coder", "running", "2"),
+                ("reviewer", "queued", "3"),
+            )
+        ]
+        released = json.dumps(
+            {
+                "version": 1,
+                "workspace_id": WORKSPACE,
+                "models": MODELS,
+                "paused": False,
+                "runs": [
+                    {
+                        "id": "F-" + "4" * 16,
+                        "state": "running",
+                        "source": "cli",
+                        "base": "main",
+                        "head": "HEAD",
+                        "cancel": False,
+                        "reason": None,
+                        "reconcile": False,
+                        "steps": steps,
+                    }
+                ],
+            }
+        )
+        shared = dict.fromkeys(MODELS, "example-a/shared")
+        with tempfile.TemporaryDirectory() as root:
+            old = Path(root) / "runs.json"
+            old.write_text(released)
+            old.chmod(0o600)
+            fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                book = factory_service._RunBook(fd, WORKSPACE)
+                run = book.request("snapshot", {})["runs"][0]
+                self.assertEqual(run["state"], "uncertain")
+                self.assertEqual(
+                    [step["state"] for step in run["steps"]],
+                    ["uncertain", "cancelled"],
+                )
+                book.request("configure_review", shared)
+                restored = factory_service._RunBook(fd, WORKSPACE)
+                self.assertEqual(restored.data["models"], shared)
+                self.assertEqual(old.read_text(), released)
             finally:
                 os.close(fd)

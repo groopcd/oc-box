@@ -138,6 +138,10 @@ _MAX_QUEUED = 4
 _MAX_START_REQUESTS = 1024
 _START_RECEIPT_SECONDS = 24 * 60 * 60
 _STATE_LIMIT = 128 * 1024
+_STATE_FILE = "runs-v2.json"
+# Releases before versioned workflows reject the newer fields. Their file is only
+# read, so `oc-box upgrade --rollback` finds it intact.
+_RELEASED_STATE_FILE = "runs.json"
 _WORK_LIMIT = 900
 _REVISION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,127}")
 _OBJECT_ID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
@@ -568,9 +572,13 @@ class _RunBook:
             self.save()
 
     def _load(self):
-        try:
-            fd = os.open("runs.json", _READ_FLAGS, dir_fd=self.directory)
-        except FileNotFoundError:
+        for name in (_STATE_FILE, _RELEASED_STATE_FILE):
+            try:
+                fd = os.open(name, _READ_FLAGS, dir_fd=self.directory)
+                break
+            except FileNotFoundError:
+                pass
+        else:
             return {
                 "version": 1,
                 "workspace_id": self.workspace_id,
@@ -636,7 +644,7 @@ class _RunBook:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(
-                name, "runs.json", src_dir_fd=self.directory, dst_dir_fd=self.directory
+                name, _STATE_FILE, src_dir_fd=self.directory, dst_dir_fd=self.directory
             )
             os.fsync(self.directory)
         except (OSError, ValueError):
@@ -1529,6 +1537,7 @@ def _execute_review(book, run, stop, native, native_error):
     # Native queue admission does not wait on inference. The two independent
     # sessions can run at once; no result is polled until both admission attempts.
     pending = {}
+    refused = False
     for step in run["steps"]:
         if cancelled() or time.monotonic() >= deadline:
             break
@@ -1536,6 +1545,8 @@ def _execute_review(book, run, stop, native, native_error):
             book, run_id, step, diff, stop, deadline, native, native_error
         ):
             pending[step["id"]] = step
+        else:
+            refused = True
 
     while pending and not cancelled():
         for role, step in tuple(pending.items()):
@@ -1563,7 +1574,9 @@ def _execute_review(book, run, stop, native, native_error):
                 state = "cancelled"
             book.update(run_id, role=role, state=state)
         return "cancelled", None
-    return "failed", "deadline" if time.monotonic() >= deadline else "outcome"
+    if time.monotonic() >= deadline:
+        return "failed", "deadline"
+    return "failed", "admission" if refused else "outcome"
 
 
 def _drive_run(book, run, stop, native_review, native_error):

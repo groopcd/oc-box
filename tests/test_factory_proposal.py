@@ -228,7 +228,7 @@ class FactoryProposalTests(unittest.TestCase):
                 )["state"],
                 "approved",
             )
-            saved = (directory / "runs.json").read_text()
+            saved = (directory / "runs-v2.json").read_text()
             snapshot = json.dumps(book.request("snapshot", {}))
             for content in (GOAL, "return 40", "return 42", "Synthetic review prose"):
                 self.assertNotIn(content, saved)

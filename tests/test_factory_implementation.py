@@ -111,7 +111,7 @@ class ImplementationWorkflowTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.book, directory = stack.enter_context(run_book())
-        self.state_path = directory / "runs.json"
+        self.state_path = directory / "runs-v2.json"
         self.stop = threading.Event()
         self.payload = {
             "workflow": factory_client.IMPLEMENTATION_WORKFLOW,
@@ -447,7 +447,7 @@ class ImplementationWorkflowTests(unittest.TestCase):
 
         def runner(*_):
             with run_book() as (backup, directory):
-                copied_state = directory / "runs.json"
+                copied_state = directory / "runs-v2.json"
                 copied_state.write_bytes(self.state_path.read_bytes())
                 copied_state.chmod(0o600)
                 reopened = factory_service._RunBook(backup.directory, WORKSPACE)

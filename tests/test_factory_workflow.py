@@ -16,7 +16,7 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        self.state = Path(root.name) / "runs.json"
+        self.state = Path(root.name) / "runs-v2.json"
         self.fd = os.open(root.name, os.O_DIRECTORY | os.O_RDONLY)
         self.addCleanup(os.close, self.fd)
         self.book = factory_service._RunBook(self.fd, WORKSPACE)
@@ -257,6 +257,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.stages()["coder"][0], "uncertain")
         self.assertEqual(self.stages()["reviewer"][0], "complete")
         self.assertEqual(self.stages()["collect-findings"][0], "blocked")
+        self.assertEqual(
+            self.book.request("snapshot", {})["runs"][0]["reason"], "admission"
+        )
         self.book = factory_service._RunBook(self.fd, WORKSPACE)
         target = self.book.request("finding_target", {**queued, "role": "reviewer"})
         self.assertEqual(target["model"], MODELS["reviewer"])

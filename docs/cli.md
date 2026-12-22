@@ -2078,6 +2078,12 @@ inactivity, or ten minutes total. It does not change installed OpenCode
 configuration. Ordinary subagents remain available for ad hoc work that does
 not need a tracked Factory run.
 
+Factory keeps its private run history in `runs-v2.json`. History saved by an
+earlier release is imported from `runs.json`, which is then left unchanged so
+that `oc-box upgrade --rollback` still has a file the earlier release accepts.
+The two are not merged: a rolled-back release does not see newer runs or model
+choices, and runs made while rolled back do not appear after upgrading again.
+
 ### terminal
 
 On V2, the default uses an eligible open workspace session. If automatic

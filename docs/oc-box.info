@@ -2293,6 +2293,13 @@ seconds of inactivity, or ten minutes total.  It does not change
 installed OpenCode configuration.  Ordinary subagents remain available
 for ad hoc work that does not need a tracked Factory run.
 
+Factory keeps its private run history in ‘runs-v2.json’.  History saved
+by an earlier release is imported from ‘runs.json’, which is then left
+unchanged so that ‘oc-box upgrade --rollback’ still has a file the
+earlier release accepts.  The two are not merged: a rolled-back release
+does not see newer runs or model choices, and runs made while rolled
+back do not appear after upgrading again.
+
 4.16 terminal
 =============
 
@@ -7007,20 +7014,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options211566
-Node: Lifecycle and persistence310636
-Node: Distribution images313055
-Node: Sessions and recovery318711
-Node: Devices and host permissions325397
-Node: Resource reports327754
-Node: Configuration and environment330094
-Node: Files341475
-Node: Exit status352385
-Node: Examples353793
-Node: Troubleshooting355961
-Node: Installation and manuals368628
-Node: Authors and license379212
-Node: See also379819
+Node: Options211972
+Node: Lifecycle and persistence311042
+Node: Distribution images313461
+Node: Sessions and recovery319117
+Node: Devices and host permissions325803
+Node: Resource reports328160
+Node: Configuration and environment330500
+Node: Files341881
+Node: Exit status352791
+Node: Examples354199
+Node: Troubleshooting356367
+Node: Installation and manuals369034
+Node: Authors and license379618
+Node: See also380225
 
 End Tag Table
 
