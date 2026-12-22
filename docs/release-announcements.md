@@ -133,6 +133,8 @@ No generative AI service is involved. Rendering uses the separate
 environment. Both preview and announcement require the artwork dependency audit
 and rendering tests to pass. Package publication has its own independent build
 environment and audit.
+The artwork audit applies the expiring
+[`release-artwork` advisory acceptance](release-security.md#reviewed-advisory-acceptances).
 
 To use the existing README TUI screenshot **unchanged** instead of the generic
 card, add this exact standalone line to the release body:
