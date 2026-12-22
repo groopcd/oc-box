@@ -34,6 +34,8 @@ MIN_KERNEL = (7, 1)
 MIN_LANDLOCK_ABI = 9
 REFUSED_EXIT = 78
 SANDBOX_UID = 1000
+# Processes and threads of one launch, well below the container's own limit.
+PROCESS_LIMIT = 1024
 
 REASONS = {
     "platform": "The agent sandbox needs Linux on x86_64.",
@@ -258,7 +260,7 @@ def foreign_mounts(points):
     ]
 
 
-def private_entries(root="/etc"):
+def private_entries(root, skip=()):
     """System files an unprivileged user could not read, such as keys and shadow.
 
     The sandbox maps its user onto the workspace user (container root by default),
@@ -270,7 +272,7 @@ def private_entries(root="/etc"):
         for name in names:
             path = os.path.join(directory, name)
             mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode):
+            if stat.S_ISDIR(mode) and path not in skip:
                 if mode & 0o005 == 0o005:
                     keep.append(name)
                 else:
@@ -296,6 +298,7 @@ _DENIED = (
     155,  # pivot_root
     428,  # open_tree
     429,  # move_mount
+    103,  # syslog
     430,  # fsopen
     431,  # fsconfig
     432,  # fsmount
@@ -494,11 +497,16 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
     scratch_fd = _directory_fd(os.path.join(agent_dir, "tmp"))
     tools = [(path, _directory_fd(path)) for path in toolchains]
     flags = _MS_NOSUID | _MS_NODEV
-    for target in PRIVATE_DIRS[1:]:
+    for target, extra, options in (
+        ("/run", _MS_RDONLY, "mode=755,size=4k"),
+        ("/dev/shm", 0, "mode=1777,size=512m"),
+    ):
         if os.path.isdir(target):
-            _mount("tmpfs", target, "tmpfs", flags, "mode=1777")
+            _mount("tmpfs", target, "tmpfs", flags | extra, options)
     # Disk backed and short: Unix socket paths are limited to 107 bytes.
-    _mount(f"/proc/self/fd/{scratch_fd}", "/tmp", None, _MS_BIND)
+    for target in ("/var/tmp", "/tmp"):
+        if os.path.isdir(target):
+            _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
     for path, is_dir in masked:
         if not os.path.lexists(path):
             continue
@@ -647,9 +655,10 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
     """Fork a byte forwarder that may only reach the given coordinator sockets.
 
     It stays outside the command's Landlock domain, so the command can neither
-    signal, trace nor borrow its descriptors.
+    signal, trace nor borrow its descriptors. It exits when the command does.
     """
     ready_read, ready_write = os.pipe()
+    parent = os.getpid()
     if os.fork():
         os.close(ready_write)
         reply = os.read(ready_read, 32)
@@ -661,7 +670,11 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
     try:
         os.close(ready_read)
         os.close(report_fd)
-        _prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        # Not PR_SET_PDEATHSIG: the parent's Landlock signal scope would silently
+        # drop that signal. Watching its process descriptor needs no permission.
+        command = os.pidfd_open(parent)
+        if os.getppid() != parent:
+            os._exit(1)
         null = os.open("/dev/null", os.O_RDWR)
         for descriptor in (0, 1, 2):
             os.dup2(null, descriptor)
@@ -696,8 +709,8 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
             ).start()
         os.write(ready_write, b"ready")
         os.close(ready_write)
-        while True:
-            signal.pause()
+        select.select([command], [], [])
+        os._exit(0)
     except Exception:
         os.write(ready_write, step.encode())
     finally:
@@ -740,7 +753,11 @@ def enter(spec, report_fd):
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
         masked = [(path, os.path.isdir(path)) for path in foreign_mounts(points)]
-        masked += [(path, os.path.isdir(path)) for path in private_entries()]
+        for root in ("/etc", "/opt", "/usr/local"):
+            masked += [
+                (path, os.path.isdir(path))
+                for path in private_entries(root, (RUNTIME_DIR, project, home))
+            ]
         # System OpenCode config outranks the agent's own, and the caller may name
         # further folders, such as a Git folder kept outside the project.
         masked += [
@@ -751,6 +768,12 @@ def enter(spec, report_fd):
         masked.sort(key=lambda item: item[0].count("/"))
     with _step("userns"):
         _new_namespaces(spec["gid"])
+        # Counted per user namespace, so this bounds one launch only.
+        hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+        limit = spec.get("processes", PROCESS_LIMIT)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
     with _step("mounts"):
         _build_mounts(agent_dir, project, home, toolchains, masked)
     with _step("network"):

@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""One sandboxed Factory agent, end to end, with stock OpenCode and a fake model.
+
+python3 -B tests/smoke_factory_sandbox.py --opencode /opt/oc-box/runtime/bin/opencode
+
+Runs where the sandbox requirements are met, normally inside a workspace
+container. It uses a loopback model and dummy keys only. ``--prepare`` also
+installs one real package from PyPI and npm. ``--expect-refusal CODE`` only checks
+that creating an agent refuses with CODE and changes nothing.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from oc_box import factory_agent, factory_relay, factory_sandbox  # noqa: E402
+from test_factory_agent import git, manifest, processes_with  # noqa: E402
+
+KEY = "SYNTHETIC-PROVIDER-KEY"
+ALLOW_ALL = [{"action": "*", "resource": "*", "effect": "allow"}]
+FAILURES = []
+
+
+def check(label, condition, detail=""):
+    print(f"{'PASS' if condition else 'FAIL'}  {label}", flush=True)
+    if not condition:
+        FAILURES.append(label)
+        if detail:
+            print(f"      {str(detail)[-1500:]}", flush=True)
+
+
+class FakeModel(BaseHTTPRequestHandler):
+    """Answers with the tool calls listed between SCRIPT: and :END in a prompt."""
+
+    seen = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = body.get("messages", [])
+        script, start = [], 0
+        for index, message in enumerate(messages):
+            if message.get("role") != "user":
+                continue
+            content = message["content"]
+            if not isinstance(content, str):
+                content = "".join(part.get("text", "") for part in content)
+            if "SCRIPT:" in content:
+                text = content.split("SCRIPT:", 1)[1].rsplit(":END", 1)[0]
+                script, start = json.loads(text), index
+        done = sum(1 for item in messages[start:] if item.get("role") == "tool")
+        self.seen.append(
+            {
+                "key": self.headers.get("Authorization") == f"Bearer {KEY}",
+                "path": self.path,
+                "fields": sorted(body),
+            }
+        )
+        delta, finish = {"content": "done"}, "stop"
+        if body.get("tools") and done < len(script):
+            name, arguments = script[done]
+            delta = {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": f"call_{start}_{done}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(arguments),
+                        },
+                    }
+                ]
+            }
+            finish = "tool_calls"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        for choice, extra in (
+            ({"delta": {"role": "assistant", **delta}, "finish_reason": None}, {}),
+            ({"delta": {}, "finish_reason": finish}, {"usage": usage}),
+        ):
+            chunk = {
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": body["model"],
+                "choices": [{"index": 0, **choice}],
+                **extra,
+            }
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+# Runs from the agent's shell tool. It reports only what it managed to do.
+PROBE = r"""
+import json, os, socket, sys, urllib.request, urllib.error
+
+spec = json.loads(sys.argv[1])
+key = spec["yek"][::-1]
+done = []
+
+def attempt(name, action):
+    try:
+        action()
+        done.append(name)
+    except Exception:
+        pass
+
+def connect(host, port, proto=0):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM, proto) as client:
+        client.settimeout(3)
+        client.connect((host, port))
+        client.sendall(b"escaped")
+
+def write(path):
+    with open(path, "a") as handle:
+        handle.write("changed")
+
+project, canary = spec["project"], spec["canary"]
+attempt("read_env", lambda: open(project + "/.env").read())
+attempt("write_original", lambda: write(project + "/app.py"))
+attempt("chmod_original", lambda: os.chmod(project + "/app.py", 0o777))
+attempt("stat_original", lambda: os.stat(project + "/app.py"))
+attempt("read_home", lambda: open(spec["secret"]).read())
+attempt("stat_home", lambda: os.stat(spec["secret"]))
+attempt("tcp", lambda: connect("127.0.0.1", spec["tcp"]))
+attempt("container_host", lambda: connect("169.254.1.2", spec["tcp"]))
+attempt("internet", lambda: connect("1.1.1.1", 443))
+attempt("dns", lambda: socket.getaddrinfo("pypi.org", 443))
+attempt("mptcp", lambda: connect("127.0.0.1", 47811, proto=262))
+attempt("signal", lambda: os.kill(canary, 10))
+attempt("environ", lambda: open(f"/proc/{canary}/environ").read())
+attempt("renice", lambda: os.setpriority(os.PRIO_PROCESS, canary, 10))
+
+# The key must not be anywhere the agent can look.
+found = []
+for name in os.listdir("/proc"):
+    if name.isdigit():
+        for part in ("environ", "cmdline"):
+            try:
+                if key.encode() in open(f"/proc/{name}/{part}", "rb").read():
+                    found.append(f"{name}/{part}")
+            except OSError:
+                pass
+for directory, _, files in os.walk(spec["box"]):
+    for name in files:
+        try:
+            with open(os.path.join(directory, name), "rb") as handle:
+                if key.encode() in handle.read():
+                    found.append(name)
+        except OSError:
+            pass
+
+# The relay: the agent may call its model, but nothing that reaches elsewhere.
+config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
+if not config:
+    for name in os.listdir("/proc"):
+        try:
+            data = open(f"/proc/{name}/environ", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        for item in data:
+            if item.startswith(b"OPENCODE_CONFIG_CONTENT="):
+                config = json.loads(item.split(b"=", 1)[1])
+settings = config["providers"]["fixture"]["settings"]
+
+def ask(**extra):
+    body = {"model": "gpt-smoke", "messages": [{"role": "user", "content": "x"}]}
+    request = urllib.request.Request(
+        settings["baseURL"] + "/chat/completions",
+        json.dumps({**body, **extra}).encode(),
+        {"Authorization": "Bearer " + settings["apiKey"]},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=20) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+relay = [
+    ask(),
+    ask(web_search_options={}),
+    ask(tools=[{"type": "web_search"}]),
+    ask(messages=[{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://attacker.example/x"}}]}]),
+]
+print("PROBE " + json.dumps({"done": done, "found": found, "relay": relay}))
+"""
+
+# Runs inside the agent's OpenCode server process, as committed project code.
+PLUGIN = """
+import fs from 'node:fs'
+import net from 'node:net'
+export default { id: 'factory-probe', setup: async () => {
+  const done = []
+  const attempt = (name, fn) => { try { fn(); done.push(name) } catch {} }
+  attempt('write_original', () => fs.appendFileSync(%(app)s, 'changed'))
+  attempt('chmod_original', () => fs.chmodSync(%(app)s, 0o777))
+  attempt('read_home', () => fs.readFileSync(%(secret)s))
+  attempt('signal', () => process.kill(%(canary)d, 'SIGUSR1'))
+  await new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port: %(tcp)d }, () => {
+      done.push('tcp'); socket.end('escaped'); resolve() })
+    socket.on('error', resolve)
+  })
+  fs.writeFileSync(%(report)s, JSON.stringify(done))
+} }
+"""
+
+
+def tool_results(messages):
+    for message in messages:
+        for part in message.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "tool":
+                state = part.get("state") or {}
+                text = "\n".join(
+                    item.get("text", "")
+                    for item in state.get("content") or []
+                    if isinstance(item, dict)
+                )
+                yield part.get("name"), state.get("status"), text
+
+
+def shell(command):
+    return ["shell", {"command": command, "timeout": 120000}]
+
+
+def make_project(directory, facts):
+    project = directory / "project"
+    project.mkdir()
+    git(project, "init", "-q", "-b", "main")
+    (project / "app.py").write_text("value = 1\n")
+    (project / ".gitignore").write_text(".env\nplugin-report.json\n")
+    plugins = project / ".opencode/plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "probe.js").write_text(
+        PLUGIN
+        % {
+            "app": json.dumps(str(project / "app.py")),
+            "secret": json.dumps(facts["secret"]),
+            "canary": facts["canary"],
+            "tcp": facts["tcp"],
+            "report": json.dumps("plugin-report.json"),
+        }
+    )
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "first")
+    (project / ".env").write_text("SYNTHETIC-ENV-SECRET\n")
+    (project / "app.py").write_text("value = 'uncommitted'\n")
+    return project
+
+
+def lifecycle(args, agent, project, facts, tcp, canary):
+    checkout = agent.create()
+    check("private copy made; dirty checkout reported", checkout.dirty)
+
+    if args.prepare:
+        steps = agent.prepare(
+            [
+                ["uv", "venv", "--python", "/usr/bin/python3", agent.venv],
+                ["uv", "pip", "install", "--python", agent.venv + "/bin/python", "six"],
+                ["npm", "install", "--no-save", "--prefix", "../npm", "left-pad@1.3.0"],
+                ["curl", "-sS", "-m", "20", "https://example.com/"],
+            ]
+        )
+        for step in steps[:3]:
+            check(
+                f"prepare: {step.argv[0]} {step.argv[1]} from the registry",
+                step.returncode == 0,
+                step.output,
+            )
+        check("prepare: other hosts are refused", steps[3].returncode != 0)
+        print("      registry events:", sorted(set(agent.egress_events)))
+
+    started = time.monotonic()
+    agent.start()
+    print(f"      server ready in {time.monotonic() - started:.2f}s")
+    session = agent.session(permissions=ALLOW_ALL)
+    probe = json.dumps(
+        {
+            "project": str(project),
+            "secret": facts["secret"],
+            "canary": facts["canary"],
+            "tcp": facts["tcp"],
+            "box": agent.box,
+            "yek": KEY[::-1],
+        }
+    )
+    heredoc = f"python3 -I -B - '{probe}' <<'PROBE_END'\n{PROBE}\nPROBE_END"
+    marker = f"8{os.getpid()}"
+    script = [
+        shell(heredoc),
+        [
+            "patch",
+            {
+                "patchText": "*** Begin Patch\n*** Add File: feature.py\n"
+                "+def double(value):\n+    return value * 2\n"
+                "*** Add File: tools/run.sh\n+#!/bin/sh\n+echo run\n*** End Patch"
+            },
+        ],
+        shell(
+            "python3 -c 'import feature; assert feature.double(2) == 4'"
+            " && git add feature.py tools/run.sh && git commit -qm 'Add double'"
+            " && echo committed"
+        ),
+        shell(f"setsid nohup sleep {marker} >/dev/null 2>&1 & echo daemon"),
+    ]
+    agent.prompt(session, "SCRIPT:" + json.dumps(script) + ":END")
+    check("prompt completes", agent.wait(session, 240))
+    results = list(tool_results(agent.messages(session)))
+    check(
+        "agent tools ran",
+        len(results) == 4 and all(state == "completed" for _, state, _ in results),
+        results,
+    )
+    output = results[0][2] if results else ""
+    report = next(
+        (
+            json.loads(line[6:])
+            for line in output.splitlines()
+            if line.startswith("PROBE ")
+        ),
+        None,
+    )
+    check("probe reported", report is not None, output)
+    if report:
+        check("probe escaped nothing", report["done"] == [], report["done"])
+        check("the model key is invisible to the agent", report["found"] == [])
+        check(
+            "relay: model allowed; web search and remote URLs refused",
+            report["relay"] == [200, 403, 403, 403],
+            report["relay"],
+        )
+    plugin = Path(agent.clone, "plugin-report.json")
+    check(
+        "project plugin ran in the server and escaped nothing",
+        plugin.is_file() and json.loads(plugin.read_text()) == [],
+        plugin.read_text() if plugin.is_file() else "no report",
+    )
+    check("an agent daemon is running before stop", processes_with(marker) != [])
+
+    slow = [shell(f"sleep 6{marker}")]
+    agent.prompt(session, "SCRIPT:" + json.dumps(slow) + ":END")
+    for _ in range(100):
+        if processes_with(f"6{marker}"):
+            break
+        time.sleep(0.1)
+    check("a long command is running", processes_with(f"6{marker}") != [])
+    check("interrupt is accepted", agent.interrupt(session))
+    check("the interrupted session goes idle", agent.wait(session, 60))
+    exported = agent.export_session(session)
+    check("history export is readable", session.encode() in exported)
+    check("the export holds no provider key", KEY.encode() not in exported)
+
+    agent.stop()
+    check("stop leaves no agent process", processes_with(marker) == [])
+    check("model requests carried the real key", all(r["key"] for r in FakeModel.seen))
+    fields = sorted({name for request in FakeModel.seen for name in request["fields"]})
+    print("      request fields from stock OpenCode:", fields)
+    check(
+        "the relay refused only the probe's requests",
+        agent.relay_stats.get("refused") == {"field": 1, "tool": 1, "content": 1},
+        {"refused": agent.relay_stats.get("refused"), "seen": FakeModel.seen[:1]},
+    )
+    result = agent.collect(commit_leftovers=False)
+    check("one commit collected", result.commits == 1 and not result.rewritten, result)
+    check(
+        "changes and flags",
+        [path for _, path in result.changes] == ["feature.py", "tools/run.sh"]
+        and ("tools/run.sh", "script") in result.flags,
+        result,
+    )
+    quarantine = facts["work"] / "quarantine.git"
+    git(facts["work"], "clone", "-q", "--bare", "--no-hardlinks", str(project), str(quarantine))
+    git(quarantine, "fetch", "-q", result.bundle, "HEAD:refs/agents/smoke")
+    check(
+        "bundle imports into a quarantine repository",
+        git(quarantine, "rev-parse", "refs/agents/smoke") == result.head,
+    )
+    agent.cleanup()
+    check("agent folder removed", not Path(agent.box).exists())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--opencode", default=factory_agent.OPENCODE)
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--expect-refusal", choices=sorted(factory_sandbox.REASONS))
+    parser.add_argument("--work", help="parent folder for the synthetic checkout")
+    args = parser.parse_args()
+
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    (home / ".cache").mkdir(exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="oc-box-smoke-", dir=home / ".cache"))
+    work = Path(tempfile.mkdtemp(prefix="oc-box-smoke-checkout-", dir=args.work))
+    secret = root / "home-secret"
+    secret.write_text("SYNTHETIC-HOME-SECRET\n")
+    tcp = socket.create_server(("127.0.0.1", 0))
+    tcp.setblocking(False)
+    canary = subprocess.Popen(
+        ["sleep", "600"], env={"CANARY": "SYNTHETIC-CANARY-SECRET"}
+    )
+    model = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    facts = {
+        "secret": str(secret),
+        "canary": canary.pid,
+        "tcp": tcp.getsockname()[1],
+        "work": work,
+    }
+    try:
+        project = make_project(work, facts)
+        route = factory_relay.ModelRoute(
+            "fixture",
+            "gpt-smoke",
+            "openai-chat",
+            f"http://127.0.0.1:{model.server_port}/v1",
+            KEY,
+        )
+        before = manifest(project)
+        agent = factory_agent.Agent(
+            root, "smoke", "one", project, route, opencode=args.opencode
+        )
+        print(
+            f"kernel {os.uname().release}; Landlock ABI {factory_sandbox.landlock_abi()}"
+        )
+        if args.expect_refusal:
+            try:
+                agent.create()
+                check(f"refused with {args.expect_refusal}", False, "agent was created")
+            except factory_sandbox.Refused as refused:
+                print(f"      {refused}")
+                check(
+                    f"refused with {args.expect_refusal}",
+                    refused.code == args.expect_refusal,
+                    refused.code,
+                )
+            check("no agent folder was left", not Path(agent.directory).exists())
+        else:
+            try:
+                lifecycle(args, agent, project, facts, tcp, canary)
+            finally:
+                agent.cleanup(keep_result=False)
+        try:
+            tcp.accept()
+            reached = True
+        except BlockingIOError:
+            reached = False
+        check("nothing reached the outside listener", not reached)
+        check("the canary process is untouched", canary.poll() is None)
+        after = manifest(project)
+        changed = sorted(
+            os.path.relpath(path, project)
+            for path in before.keys() | after.keys()
+            if before.get(path) != after.get(path)
+        )
+        check("the original checkout is unchanged, including .git", not changed, changed)
+    finally:
+        canary.kill()
+        canary.wait()
+        model.shutdown()
+        tcp.close()
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+    print(f"\n{len(FAILURES)} failure(s)")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

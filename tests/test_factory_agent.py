@@ -267,7 +267,15 @@ class AgentLifecycleTests(AgentFixture):
         bundle = Path(result.bundle)
         self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
         quarantine = self.work / "quarantine"
-        git(self.work, "clone", "-q", "--bare", str(self.project), str(quarantine))
+        git(
+            self.work,
+            "clone",
+            "-q",
+            "--bare",
+            "--no-hardlinks",
+            str(self.project),
+            str(quarantine),
+        )
         git(quarantine, "fetch", "-q", str(bundle), "HEAD:refs/agents/one")
         self.assertEqual(git(quarantine, "rev-parse", "refs/agents/one"), result.head)
 

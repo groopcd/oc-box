@@ -11,10 +11,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
 
+from oc_box import factory_agent
 from oc_box import factory_sandbox as sandbox
 
 
@@ -181,6 +183,10 @@ class PolicyTests(unittest.TestCase):
             sorted(sandbox.private_entries(etc)),
             [f"{etc}/key", f"{etc}/private", f"{etc}/shadow"],
         )
+        self.assertEqual(
+            sorted(sandbox.private_entries(etc, skip=(str(private),))),
+            [f"{etc}/key", f"{etc}/shadow"],
+        )
 
 
 class SystemCallFilterTests(unittest.TestCase):
@@ -310,6 +316,46 @@ attempt("environ", lambda: read(f"/proc/{pid}/environ"))
 attempt("renice", lambda: os.setpriority(os.PRIO_PROCESS, pid, 5))
 attempt("affinity", lambda: os.sched_setaffinity(pid, os.sched_getaffinity(0)))
 attempt("userns", namespaces)
+
+def forwarders():
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) != os.getpid():
+            try:
+                argv = open(f"/proc/{name}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"factory_sandbox.py" in argv:
+                yield int(name)
+
+def touch_forwarder():
+    libc = ctypes.CDLL(None, use_errno=True)
+    reached = []
+
+    def borrow(pid):
+        descriptor = libc.syscall(438, os.pidfd_open(pid), 0, 0)  # pidfd_getfd
+        if descriptor < 0:
+            raise OSError(ctypes.get_errno(), "pidfd_getfd")
+
+    for pid in forwarders():
+        for label, action in (
+            ("signal", lambda: os.kill(pid, 9)),
+            ("descriptors", lambda: [os.readlink(f"/proc/{pid}/fd/{n}")
+                                     for n in os.listdir(f"/proc/{pid}/fd")][0]),
+            ("borrow", lambda: borrow(pid)),
+            ("memory", lambda: open(f"/proc/{pid}/mem", "rb").close()),
+            ("environ", lambda: read(f"/proc/{pid}/environ")),
+        ):
+            try:
+                action()
+                reached.append(label)
+            except (OSError, IndexError):
+                pass
+    report["forwarders"] = sum(1 for _ in forwarders())
+    report["reached"] = sorted(set(reached))
+    if not reached:
+        raise PermissionError(1, "blocked")
+
+attempt("forwarder", touch_forwarder)
 report["uid"] = os.getuid()
 with open("/proc/self/status") as handle:
     status = dict(line.split(":", 1) for line in handle)
@@ -352,6 +398,7 @@ class KernelSandboxTests(unittest.TestCase):
         }
 
     def launch(self, spec, **popen):
+        self.addCleanup(factory_agent.reap, spec["gid"])
         options = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
@@ -415,6 +462,8 @@ class KernelSandboxTests(unittest.TestCase):
         self.assertEqual(report["mptcp"], ["blocked", errno.EPERM])
         self.assertEqual(report["userns"], ["blocked", errno.EPERM])
         self.assertEqual(report["stat_home"], ["blocked", errno.ENOENT])
+        self.assertGreaterEqual(report["forwarders"], 1)
+        self.assertEqual(report["reached"], [])
         self.assertEqual(report["uid"], sandbox.SANDBOX_UID)
         self.assertEqual(report["capabilities"], "0" * 48)
         self.assertEqual(report["interfaces"], ["lo"])
@@ -523,6 +572,56 @@ class KernelSandboxTests(unittest.TestCase):
         shutil.rmtree(self.agent_dir / "tmp")
         (self.agent_dir / "tmp").symlink_to(self.project)
         self.refuse("layout")
+
+    def left_behind(self, gid):
+        for _ in range(100):
+            left = list(factory_agent._members(gid))
+            if not left:
+                return []
+            time.sleep(0.05)
+        return left
+
+    def test_the_forwarder_ends_with_its_command(self):
+        for label, argv, popen in (
+            ("command ran", ["/bin/sh", "-c", ":"], {}),
+            ("command missing", ["/nonexistent"], {}),
+        ):
+            with self.subTest(label):
+                spec = self.spec(argv)
+                with contextlib.suppress(sandbox.Refused):
+                    self.launch(spec, **popen).communicate(timeout=30)
+                self.assertEqual(self.left_behind(spec["gid"]), [])
+
+    def test_scratch_space_and_process_count_are_bounded(self):
+        script = (
+            "import os, time\n"
+            "children = []\n"
+            "try:\n"
+            "    while len(children) < 200:\n"
+            "        pid = os.fork()\n"
+            "        if not pid: time.sleep(5); os._exit(0)\n"
+            "        children.append(pid)\n"
+            "except BlockingIOError:\n"
+            "    pass\n"
+            "for pid in children: os.kill(pid, 9)\n"
+            "shm = os.statvfs('/dev/shm')\n"
+            "print(len(children), shm.f_blocks * shm.f_frsize)\n"
+            "open('/var/tmp/big', 'w').write('x')\n"
+            "try: open('/run/x', 'w')\n"
+            "except OSError: print('run-is-not-writable')\n"
+        )
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", script], processes=40)
+        )
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        children, shm, run = output.decode().split()
+        self.assertLess(int(children), 40)
+        self.assertGreater(int(children), 20)
+        self.assertEqual(int(shm), 512 * 1024 * 1024)
+        self.assertEqual(run, "run-is-not-writable")
+        # /var/tmp is on disk in the agent's folder, not held in memory.
+        self.assertTrue((self.agent_dir / "tmp/big").is_file())
 
     def test_open_descriptors_and_cwd_of_the_caller_are_not_inherited(self):
         leaked = os.open(self.project / ".env", os.O_RDONLY)

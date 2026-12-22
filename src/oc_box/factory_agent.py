@@ -354,11 +354,14 @@ def _remove_tree(path):
         return
     try:
         os.chmod(path, 0o700)
+        # Make folders the agent locked removable. Very deep paths are left to
+        # rmtree, which walks by descriptor.
         for directory, names, _ in os.walk(path):
             for name in names:
                 child = os.path.join(directory, name)
-                if not os.path.islink(child):
-                    os.chmod(child, 0o700)
+                with contextlib.suppress(OSError):
+                    if not os.path.islink(child):
+                        os.chmod(child, 0o700)
         shutil.rmtree(path)
     except (OSError, RecursionError):
         raise AgentError("remove") from None
@@ -433,8 +436,11 @@ class Agent:
                     env[variable] = tool
         paths += [
             os.path.join(factory_sandbox.RUNTIME_DIR, "bin"),
+            "/usr/local/sbin",
             "/usr/local/bin",
+            "/usr/sbin",
             "/usr/bin",
+            "/sbin",
             "/bin",
         ]
         env["PATH"] = ":".join(paths)
@@ -718,6 +724,9 @@ class Agent:
     def request(self, method, path, body=None, *, timeout=60, limit=_REPLY_LIMIT):
         """One bounded request to the agent's server; its reply is untrusted."""
         self._require("running")
+        # The agent could kill its server and listen in its place.
+        if not self.alive:
+            raise AgentError("server")
         token = base64.b64encode(f"opencode:{self._password}".encode()).decode()
         connection = _UnixHTTP(os.path.join(self._ctl, "api.sock"), timeout)
         # A reply that trickles in would otherwise outlive the socket timeout.

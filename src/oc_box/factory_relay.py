@@ -400,7 +400,8 @@ class ModelRelay(_Server):
 
     def __init__(self, path, route, token):
         self.route, self._token = route, token.encode()
-        self.stats = {"forwarded": 0, "refused": {}}
+        # "cut" counts replies ended early, for example by an interrupted session.
+        self.stats = {"forwarded": 0, "cut": 0, "refused": {}}
         super().__init__(path, _REQUESTS_AT_ONCE * 2)
         self._requests = threading.BoundedSemaphore(_REQUESTS_AT_ONCE)
 
@@ -534,7 +535,8 @@ class ModelRelay(_Server):
             self._count(str(refusal))
         except (OSError, http.client.HTTPException, ValueError):
             if started:
-                self._count("interrupted")
+                with self._lock:
+                    self.stats["cut"] += 1
             else:
                 self._fail(handler, 502, "upstream")
         finally:
