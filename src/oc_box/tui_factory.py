@@ -76,6 +76,8 @@ _FORMS = {
 
 
 _RUN_ACTIONS = ("cancel_run", "reconcile_run")
+_START_ACTIONS = ("start_review", "start_workflow")
+_REVIEW_STAGE_IDS = ("pin-diff", "coder", "reviewer", "collect-findings")
 _FINDINGS_ROLES = {"coder": "Coder", "reviewer": "Reviewer"}
 _OFFLINE = "Factory is offline for the selected workspace."
 _RUN_REASONS = {
@@ -95,6 +97,9 @@ _ACTION_MESSAGES = {
     "not-reconcilable": "This Factory run has no pending outcome to verify.",
     "not-found": "This Factory run is no longer available.",
     "unavailable": "Factory is no longer available for this action.",
+    "request-conflict": "The start receipt did not match the approved review. Check the run list.",
+    "receipt-expired": "The start receipt is no longer available. Check the run list before starting another review.",
+    "receipt-capacity": "Factory has reached its start receipt limit. Check the run list.",
 }
 
 
@@ -185,6 +190,28 @@ class _FactoryAction(Button):
 
 
 @dataclass(frozen=True)
+class _ReviewStart:
+    request_key: str
+    base: str
+    head: str
+    coder: str
+    reviewer: str
+
+    def send(self, client, workspace, *, generation, state_root):
+        return client.start_review_workflow(
+            workspace,
+            base=self.base,
+            head=self.head,
+            coder=self.coder,
+            reviewer=self.reviewer,
+            source="textual",
+            request_key=self.request_key,
+            expected_generation=generation,
+            state_root=state_root,
+        )
+
+
+@dataclass(frozen=True)
 class _FindingRequest:
     ready: object
     run_id: str
@@ -245,7 +272,9 @@ class _FactoryFindings(ModalScreen):
             note = "\n\nPreview truncated." if finding["truncated"] else ""
             message = (
                 f"Model: {plain(self.request.model, 256)}\n"
-                f"Native session: {self.request.session_id}{note}\n\n{text}"
+                f"Native session: {self.request.session_id}\n"
+                "From this workspace's project directory:\n"
+                f"oc-box web --read-only --session {self.request.session_id}{note}\n\n{text}"
             )
         self.query_one("#factory-findings-text", Static).update(message)
 
@@ -279,6 +308,8 @@ class FactoryPanel(Vertical, can_focus=True):
     FactoryPanel Static { height: auto; }
     #factory-summary { color: $text-muted; }
     #factory-workflows, #factory-run-details { padding: 0 1; }
+    #factory-details-scroll { height: auto; max-height: 45vh; }
+    #factory-details-scroll:focus { background: $surface; }
     #factory-runs { height: 9; margin: 0 0 1 0; }
     #factory-actions, #factory-findings { height: 3; overflow-x: auto; }
     #factory-actions Button, #factory-findings Button { width: auto; margin-right: 1; }
@@ -296,6 +327,10 @@ class FactoryPanel(Vertical, can_focus=True):
         self._mutating = False
         self._awaiting_refresh = False
         self._started_run = None
+        self._details_target = None
+        # A receipt is specific to one registration. Keep it through service
+        # replacement or navigation in this dashboard, never in user files.
+        self._pending_reviews = {}
 
     def compose(self):
         yield Static(_OFFLINE, id="factory-summary", markup=False)
@@ -303,6 +338,7 @@ class FactoryPanel(Vertical, can_focus=True):
         with Horizontal(id="factory-actions"):
             for action, label in (
                 ("start_review", "Start review"),
+                ("verify_review", "Verify start"),
                 ("configure_review", "Review models"),
                 ("pause_queue", "Pause queue"),
                 ("resume_queue", "Resume queue"),
@@ -312,19 +348,23 @@ class FactoryPanel(Vertical, can_focus=True):
                 button = _FactoryAction(label, id=f"factory-{action}", disabled=True)
                 button.display = False
                 yield button
+        yield Static("", id="factory-start-status", markup=False)
         yield DataTable(id="factory-runs", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="factory-findings"):
             for role, label in _FINDINGS_ROLES.items():
                 yield _FactoryAction(f"{label} findings", id=f"factory-findings-{role}")
-        yield Static("", id="factory-run-details", markup=False)
+        with VerticalScroll(id="factory-details-scroll"):
+            yield Static("", id="factory-run-details", markup=False)
 
     def on_mount(self):
         self.query_one(DataTable).add_columns("Run", "State", "Workflow")
         for selector in (
             "#factory-workflows",
             "#factory-actions",
+            "#factory-start-status",
             "#factory-runs",
             "#factory-findings",
+            "#factory-details-scroll",
             "#factory-run-details",
         ):
             self.query_one(selector).display = False
@@ -457,6 +497,7 @@ class FactoryPanel(Vertical, can_focus=True):
                 )
         self.app._update_text("#factory-workflows", "\n".join(workflows))
         self.query_one("#factory-workflows").display = bool(workflows)
+        self.query_one("#factory-details-scroll").display = snapshot is not None
         self.query_one("#factory-run-details").display = snapshot is not None
         self._render_run()
 
@@ -499,19 +540,78 @@ class FactoryPanel(Vertical, can_focus=True):
                 lines.extend(self._proposal_details(run))
             elif reason := _RUN_REASONS.get(_field(run, "reason", "")):
                 lines.append(reason)
-            for step in _records(run, "steps"):
-                lines.append(
-                    f"{_field(step, 'label', _field(step, 'id', 'Stage'))} · "
-                    f"{_field(step, 'model')} · {_field(step, 'state')}"
-                )
-                if activity := _field(step, "activity", ""):
-                    lines.append(f"  {activity}")
-                session = step.get("session_id")
-                if _session_id(session) and len(session) <= 203:
-                    lines.append(f"  Session: {session}")
+            steps = _records(run, "steps")
+            stages = None
+            if run.get("workflow") == "diff-review" and "workflow_version" in run:
+                stages = self._review_stage_details(run, steps)
+                if stages is None:
+                    lines.append("Versioned review stages unavailable.")
+            if stages is not None:
+                lines.extend(stages)
+            else:
+                for step in steps:
+                    lines.append(
+                        f"{_field(step, 'label', _field(step, 'id', 'Stage'))} · "
+                        f"{_field(step, 'model')} · {_field(step, 'state')}"
+                    )
+                    lines.extend(self._step_context(step))
         self.app._update_text("#factory-run-details", "\n".join(lines))
+        target = (self._ready, run["id"]) if run is not None else None
+        if target != self._details_target:
+            self._details_target = target
+            self.query_one("#factory-details-scroll", VerticalScroll).scroll_home(
+                animate=False, immediate=True
+            )
         self._render_controls(run)
         self._render_findings(run)
+
+    @staticmethod
+    def _step_context(step):
+        lines = []
+        if activity := _field(step, "activity", ""):
+            lines.append(f"  {activity}")
+        session = step.get("session_id")
+        if _session_id(session) and len(session) <= 203:
+            lines.append(f"  Session: {session}")
+        return lines
+
+    def _review_stage_details(self, run, steps):
+        version = run.get("workflow_version")
+        stages = _records(run, "stages")
+        if (
+            type(version) is not int
+            or version != 1
+            or tuple(stage.get("id") for stage in stages) != _REVIEW_STAGE_IDS
+        ):
+            return None
+        labels = {stage["id"]: _field(stage, "label", stage["id"]) for stage in stages}
+        roles = {
+            step["id"]: step
+            for step in steps
+            if isinstance(step.get("id"), str) and step["id"] in _FINDINGS_ROLES
+        }
+        lines = [f"Review stages · workflow v{version}"]
+        for stage in stages:
+            stage_id = stage["id"]
+            line = (
+                f"{labels[stage_id]} · {_field(stage, 'state', 'Unknown').capitalize()}"
+            )
+            step = roles.get(stage_id)
+            if step is not None:
+                line += f" · {_field(step, 'model')}"
+            lines.append(line)
+            dependencies = stage.get("depends_on")
+            if not isinstance(dependencies, list) or not all(
+                isinstance(key, str) and key in labels for key in dependencies
+            ):
+                lines.append("  Dependencies unavailable")
+            elif dependencies:
+                lines.append(
+                    "  Depends on: " + ", ".join(labels[key] for key in dependencies)
+                )
+            if step is not None:
+                lines.extend(self._step_context(step))
+        return lines
 
     @staticmethod
     def _proposal_details(run):
@@ -569,13 +669,24 @@ class FactoryPanel(Vertical, can_focus=True):
         return isinstance(capabilities, list) and action in capabilities
 
     def _supports(self, action):
-        if self.app.read_only or not self._has_capability(action):
+        if self.app.read_only:
+            return False
+        if action == "verify_review":
+            return self._pending_review() is not None and self._has_capability(
+                "start_workflow"
+            )
+        if action == "start_review" and self._has_capability("start_workflow"):
+            return False
+        if not self._has_capability(action):
             return False
         if action == "pause_queue":
             return self._snapshot.get("paused") is False
         if action == "resume_queue":
             return self._snapshot.get("paused") is True
         return True
+
+    def _pending_review(self):
+        return self._pending_reviews.get(self._scope[0]) if self._scope else None
 
     def _review_models(self):
         flows = _records(self._snapshot or {}, "workflows")
@@ -608,22 +719,28 @@ class FactoryPanel(Vertical, can_focus=True):
 
     def _render_controls(self, run):
         actions = self.query_one("#factory-actions")
+        pending = self._pending_review()
         visible = False
         for button in actions.query(_FactoryAction):
             action = button.id.removeprefix("factory-")
+            if action == "start_review" and self._has_capability("start_workflow"):
+                action = "start_workflow"
             offered = self._supports(action) and not (
                 action == "reconcile_run"
                 and run is not None
                 and run.get("workflow") == "patch-proposal"
             )
-            run_id = run["id"] if action in _RUN_ACTIONS and run else None
-            button.request = (self._ready, action, run_id)
+            target = run["id"] if action in _RUN_ACTIONS and run else None
+            if action == "verify_review":
+                target = pending
+            button.request = (self._ready, action, target) if offered else None
             disabled = (
                 not offered
                 or self._mutating
                 or self._awaiting_refresh
                 or (
-                    action == "start_review" and not all(self._review_models().values())
+                    action in _START_ACTIONS
+                    and (pending is not None or not all(self._review_models().values()))
                 )
                 or not self._run_supports(action, run)
             )
@@ -636,9 +753,36 @@ class FactoryPanel(Vertical, can_focus=True):
             button.display = offered
             visible |= offered
         actions.display = visible
+        status = ""
+        if pending is not None and self._snapshot is not None:
+            if self._supports("verify_review"):
+                if pending.request_key.partition(".")[0] == _generation(self._snapshot):
+                    status = (
+                        "Review start unconfirmed. Verify start checks the receipt "
+                        "or finishes the original submission if it did not arrive."
+                    )
+                else:
+                    status = (
+                        "Review start unconfirmed. The coordinator changed; "
+                        "Verify start can only look up the retained receipt."
+                    )
+            else:
+                status = (
+                    "Review start unconfirmed. Receipt verification is unavailable."
+                )
+        self.app._update_text("#factory-start-status", status)
+        self.query_one("#factory-start-status").display = bool(status)
 
     def _pane_active(self):
         return self.app.query_one("#content", TabbedContent).active == "factory"
+
+    def _workspace_current(self):
+        app = self.app
+        return (
+            self._scope is not None
+            and self._scope[0] == app.selected
+            and app.query_one("#workspace-picker", Select).value == app.selected
+        )
 
     def _view_current(self, ready):
         app = self.app
@@ -648,19 +792,29 @@ class FactoryPanel(Vertical, can_focus=True):
             and not app._maintenance_busy
             and self._pane_active()
             and ready is self._ready
-            and self._scope is not None
-            and self._scope[0] == app.selected
-            and app.query_one("#workspace-picker", Select).value == app.selected
+            and self._workspace_current()
         )
 
     def _can_dispatch(self, request):
-        ready, action, run_id = request
-        return (
+        ready, action, target = request
+        if not (
             self._view_current(ready)
             and self.app.screen is self.screen
             and self._supports(action)
-            and self._run_supports(action, self._runs.get(run_id))
-        )
+        ):
+            return False
+        if action in _START_ACTIONS:
+            return self._pending_review() is None
+        if action == "verify_review":
+            return target is self._pending_review()
+        if action in _RUN_ACTIONS:
+            run = self._current_run()
+            return (
+                run is not None
+                and run["id"] == target
+                and self._run_supports(action, run)
+            )
+        return True
 
     def _finding_request(self, run, role):
         if (
@@ -732,21 +886,22 @@ class FactoryPanel(Vertical, can_focus=True):
             return
         if request is None or not self._can_submit(request):
             return
-        _, action, run_id = request
-        if action in _FORMS:
+        _, action, target = request
+        form = "start_review" if action in _START_ACTIONS else action
+        if form in _FORMS:
             models = self._review_models()
-            if action == "start_review" and not all(models.values()):
+            if form == "start_review" and not all(models.values()):
                 return
             self.app.push_screen(
                 _FactoryForm(
-                    action,
-                    models if action == "configure_review" else {},
-                    review_models=models if action == "start_review" else None,
+                    form,
+                    models if form == "configure_review" else {},
+                    review_models=models if form == "start_review" else None,
                 ),
                 lambda payload: self._submit(request, payload),
             )
         else:
-            self._submit(request, {"run_id": run_id} if action in _RUN_ACTIONS else {})
+            self._submit(request, {"run_id": target} if action in _RUN_ACTIONS else {})
 
     @work(thread=True, group="factory-findings", exit_on_error=False)
     def _read_findings(self, screen, scope, generation):
@@ -804,23 +959,41 @@ class FactoryPanel(Vertical, can_focus=True):
     @work(thread=True, group="factory-action", exit_on_error=False)
     def _call_action(self, scope, request, payload, generation):
         app = self.app
+        ready, action, target = request
         outcome = "unavailable"
         run_id = None
+        approval = target if action == "verify_review" else None
         try:
             client = _client()
             state_root = app.backend.box.state_root()
             if app.is_running and app.call_from_thread(self._can_dispatch, request):
-                outcome = "unverified"
                 try:
-                    reply = client.call(
-                        scope[0],
-                        request[1],
-                        payload,
-                        state_root=state_root,
-                        expected_generation=generation,
-                    )
+                    if action == "start_workflow":
+                        approval = _ReviewStart(
+                            client.new_review_request_key(generation),
+                            payload["base"],
+                            payload["head"],
+                            payload["coder"],
+                            payload["reviewer"],
+                        )
+                    outcome = "unverified"
+                    if approval is not None:
+                        reply = approval.send(
+                            client,
+                            scope[0],
+                            generation=generation,
+                            state_root=state_root,
+                        )
+                    else:
+                        reply = client.call(
+                            scope[0],
+                            action,
+                            payload,
+                            state_root=state_root,
+                            expected_generation=generation,
+                        )
                     if isinstance(reply, dict):
-                        if request[1] == "start_review":
+                        if action in _START_ACTIONS or action == "verify_review":
                             candidate = reply.get("run_id")
                             if _valid_run_id(candidate):
                                 run_id = candidate
@@ -833,20 +1006,34 @@ class FactoryPanel(Vertical, can_focus=True):
             pass
         if app.is_running:
             app.call_from_thread(
-                self._finish_action, scope, request[0], outcome, run_id
+                self._finish_action, scope, ready, action, approval, outcome, run_id
             )
 
-    def _finish_action(self, scope, ready, outcome, run_id):
+    def _finish_action(self, scope, ready, action, approval, outcome, run_id):
         self._mutating = False
         if not self.is_attached:
             return
-        if scope is self._scope and ready is self._ready:
-            self._started_run = run_id
+        same_view = scope is self._scope and ready is self._ready
+        current = same_view and self._workspace_current()
+        if approval is not None:
+            if outcome in ("unverified", "storage") or (
+                not current and outcome == "confirmed"
+            ):
+                self._pending_reviews[scope[0]] = approval
+            elif action == "verify_review" and outcome != "unavailable":
+                self._pending_reviews.pop(scope[0], None)
+        if same_view:
             self._awaiting_refresh = True
-            self.app._message(
-                _ACTION_MESSAGES.get(
+        if current:
+            self._started_run = run_id
+            if run_id is not None:
+                message = f"Review start confirmed: {run_id}."
+            elif approval is not None and self._pending_review() is approval:
+                message = "Review start unconfirmed; its approved request is retained."
+            else:
+                message = _ACTION_MESSAGES.get(
                     outcome,
                     "Factory action could not be confirmed. Check the queue before trying again.",
                 )
-            )
+            self.app._message(message)
         self.refresh_snapshot()

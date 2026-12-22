@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import factory_client
+
 try:
     from tui_test_support import FastAsyncioTestCase
 except ImportError:
@@ -168,6 +170,53 @@ class _Factory:
         }
 
 
+class _WorkflowFactory(_Factory):
+    def __init__(self):
+        super().__init__("start_review", "start_workflow")
+        self.keys = []
+        self.starts = []
+        self.receipts = {}
+        self.lose_before_admission = False
+        self.lose_after_admission = False
+
+    def new_review_request_key(self, generation):
+        key = factory_client.new_review_request_key(generation)
+        self.keys.append(key)
+        return key
+
+    def start_review_workflow(
+        self, workspace, *, expected_generation, state_root, **approved
+    ):
+        self.starts.append(
+            (
+                workspace,
+                expected_generation,
+                state_root,
+                approved,
+                threading.get_ident(),
+            )
+        )
+        if workspace != WORKSPACE or expected_generation != self.view["generation"]:
+            raise self.FactoryError("unavailable")
+        key = approved["request_key"]
+        receipt = self.receipts.get(key)
+        if receipt is not None:
+            original, run_id = receipt
+            if approved != original:
+                raise self.FactoryError("request-conflict")
+            return {"run_id": run_id}
+        if key.partition(".")[0] != expected_generation:
+            raise self.FactoryError("receipt-expired")
+        if self.lose_before_admission:
+            raise self.FactoryError("unverified")
+        run_id = NEW_RUN if not self.receipts else f"F-{len(self.receipts):016x}"
+        self.receipts[key] = (approved, run_id)
+        self.view["runs"].append({"id": run_id, "workflow": "diff-review"})
+        if self.lose_after_admission:
+            raise self.FactoryError("unverified")
+        return {"run_id": run_id}
+
+
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
 class DashboardFactoryTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
@@ -176,6 +225,13 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         # A report or action can enqueue a Factory snapshot while finishing.
         await app.workers.wait_for_complete()
         await pilot.pause()
+
+    async def approve_review(self, app, pilot):
+        await pilot.click("#factory-start_review")
+        app.screen.query_one("#factory-base", Input).value = "main"
+        app.screen.query_one("#factory-head", Input).value = "feature"
+        await pilot.click("#factory-form-submit")
+        await self.settle(app, pilot)
 
     @asynccontextmanager
     async def dashboard(self, api, *, read_only=False, size=(120, 40)):
@@ -204,6 +260,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         self.assertFalse(app.query_one("#factory-actions").display)
         self.assertFalse(app.query_one("#factory-findings").display)
         self.assertFalse(app.query_one("#factory-workflows").display)
+        self.assertFalse(app.query_one("#factory-details-scroll").display)
         self.assertFalse(app.query_one("#factory-run-details").display)
         self.assertNotIn(
             SESSION, str(app.query_one("#factory-run-details", Static).content)
@@ -420,6 +477,230 @@ class DashboardFactoryTests(FastAsyncioTestCase):
                 await self.settle(app, pilot)
             self.assertEqual(panel._current_run()["id"], RUN)
 
+    async def test_versioned_stages_show_dependencies_and_keep_the_complete_sibling(
+        self,
+    ):
+        api = _Factory("finding_target", "cancel_run", "reconcile_run")
+        api.complete_step("coder")
+        run = api.view["runs"][0]
+        legacy = deepcopy(run)
+        legacy.update(id=NEW_RUN, label="Legacy review")
+        api.view["runs"].append(legacy)
+        run["steps"][1].update(
+            state="uncertain", model="sample/two#low", session_id=REVIEWER_SESSION
+        )
+        run.update(
+            state="uncertain",
+            workflow_version=1,
+            stages=[
+                {"id": stage, "label": label, "state": state, "depends_on": deps}
+                for stage, label, state, deps in (
+                    ("pin-diff", "Pin committed diff", "complete", []),
+                    ("coder", "Implementation reviewer", "complete", ["pin-diff"]),
+                    ("reviewer", "Independent reviewer", "uncertain", ["pin-diff"]),
+                    (
+                        "collect-findings",
+                        "Collect verified findings",
+                        "blocked",
+                        ["coder", "reviewer"],
+                    ),
+                )
+            ],
+        )
+        async with self.dashboard(api, size=(80, 24)) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            details = panel.query_one("#factory-run-details", Static)
+            scroll = panel.query_one("#factory-details-scroll")
+            table = panel.query_one(DataTable)
+            displayed = str(details.content)
+            for line in (
+                "Review stages · workflow v1",
+                "Pin committed diff · Complete",
+                "Implementation reviewer · Complete · sample/one",
+                "Independent reviewer · Uncertain · sample/two#low",
+                "Collect verified findings · Blocked",
+                "Depends on: Implementation reviewer, Independent reviewer",
+            ):
+                self.assertIn(line, displayed)
+            self.assertEqual(displayed.count("Depends on: Pin committed diff"), 2)
+            start_reconcile = panel.query_one("#factory-reconcile_run", Button).request
+            self.assertTrue(panel._can_dispatch(start_reconcile))
+            self.assertTrue(panel.query_one("#factory-cancel_run", Button).disabled)
+            self.assertFalse(
+                panel.query_one("#factory-findings-reviewer", Button).display
+            )
+
+            panel.query_one("#factory-findings-coder", Button).focus()
+            await pilot.press("tab", "end")
+            self.assertTrue(scroll.has_focus)
+            self.assertGreater(scroll.scroll_target_y, 0)
+            await pilot.press("shift+tab", "enter")
+            await self.settle(app, pilot)
+            body = app.screen.query_one("#factory-findings-text", Static)
+            self.assertIn("coder private finding", str(body.content))
+            self.assertEqual(api.findings_calls[-1][3:6], (RUN, "coder", GENERATION))
+            await pilot.press("escape")
+            self.assertEqual(panel._current_run()["id"], RUN)
+
+            table.move_cursor(row=1)
+            self.assertFalse(panel._can_dispatch(start_reconcile))
+            await pilot.pause()
+            self.assertEqual(scroll.scroll_target_y, 0)
+            self.assertIn("Legacy review", str(details.content))
+            self.assertIn(
+                "Implementation reviewer · sample/one · complete", str(details.content)
+            )
+            self.assertNotIn("Review stages", str(details.content))
+            self.assertNotIn("Collect verified findings", str(details.content))
+
+    async def test_advertised_workflow_mints_one_key_per_explicit_approval(self):
+        api = _WorkflowFactory()
+        # A coordinator does not need to advertise the legacy action as well.
+        api.view["capabilities"].remove("start_review")
+        async with self.dashboard(api) as (app, pilot, root):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            await pilot.click("#factory-start_review")
+            await pilot.press("escape")
+            self.assertFalse(api.keys)
+            self.assertFalse(api.starts)
+
+            await self.approve_review(app, pilot)
+            self.assertEqual(len(api.keys), 1)
+            self.assertTrue(api.keys[0].startswith(GENERATION + "."))
+            self.assertEqual(len(api.starts), 1)
+            self.assertEqual(
+                api.starts[0][:4],
+                (
+                    WORKSPACE,
+                    GENERATION,
+                    root,
+                    {
+                        "base": "main",
+                        "head": "feature",
+                        "coder": "sample/one",
+                        "reviewer": "sample/two#low",
+                        "source": "textual",
+                        "request_key": api.keys[0],
+                    },
+                ),
+            )
+            self.assertNotEqual(api.starts[0][4], threading.get_ident())
+            self.assertEqual(panel._current_run()["id"], NEW_RUN)
+            self.assertFalse(panel.query_one("#factory-verify_review", Button).display)
+
+            await self.approve_review(app, pilot)
+            self.assertEqual(len(api.keys), 2)
+            self.assertNotEqual(*api.keys)
+            self.assertEqual(len(api.starts), 2)
+            self.assertEqual(panel._current_run()["id"], api.receipts[api.keys[-1]][1])
+            self.assertEqual(api.calls, [])
+
+    async def test_lost_start_can_recover_exact_receipt_after_replacement(self):
+        api = _WorkflowFactory()
+        api.lose_after_admission = True
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            start = panel.query_one("#factory-start_review", Button)
+            verify = panel.query_one("#factory-verify_review", Button)
+            status = panel.query_one("#factory-start-status", Static)
+            await self.approve_review(app, pilot)
+            stale = verify.request
+            self.assertTrue(verify.display)
+            self.assertTrue(start.disabled)
+            self.assertIn("finishes the original submission", str(status.content))
+            self.assertNotIn(api.keys[0], str(status.content))
+            self.assertEqual(panel._current_run()["id"], RUN)
+            self.assertEqual(len(api.starts), 1)
+
+            # A coordinator without the workflow capability cannot verify or
+            # silently submit a legacy review in place of the pending request.
+            api.view["capabilities"].remove("start_workflow")
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertFalse(verify.display)
+            self.assertTrue(start.disabled)
+            self.assertFalse(panel._can_dispatch(stale))
+
+            view = api.view
+            api.view = None
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assert_factory_offline(app)
+            self.assertFalse(status.display)
+            picker = app.query_one("#workspace-picker", Select)
+            picker.value = OTHER
+            await self.settle(app, pilot)
+            self.assertEqual(app.selected, OTHER)
+            self.assertFalse(panel._can_dispatch(stale))
+            self.assertEqual(len(api.starts), 1)
+
+            replacement = "e" * 32
+            api.view = view
+            view["generation"] = replacement
+            view["capabilities"].append("start_workflow")
+            view["workflows"][0]["models"]["reviewer"] = "sample/replacement"
+            view["runs"].append({"id": "F-" + "7" * 16, "workflow": "diff-review"})
+            picker.value = WORKSPACE
+            await self.settle(app, pilot)
+            self.assertTrue(verify.display)
+            self.assertIn("only look up the retained receipt", str(status.content))
+            self.assertFalse(panel._can_dispatch(stale))
+            self.assertEqual(len(api.starts), 1)
+
+            await pilot.click("#factory-verify_review")
+            await self.settle(app, pilot)
+            self.assertEqual(
+                [start[1] for start in api.starts], [GENERATION, replacement]
+            )
+            self.assertEqual([start[0] for start in api.starts], [WORKSPACE, WORKSPACE])
+            self.assertEqual(api.starts[0][3], api.starts[1][3])
+            self.assertEqual(len(api.keys), 1)
+            self.assertEqual(len(api.receipts), 1)
+            self.assertEqual(panel._current_run()["id"], NEW_RUN)
+            self.assertFalse(verify.display)
+            self.assertFalse(start.disabled)
+            self.assertEqual(api.calls, [])
+
+    async def test_verify_missing_receipt_cannot_start_work_after_owner_change(self):
+        for owner_changed in (False, True):
+            with self.subTest(owner_changed=owner_changed):
+                api = _WorkflowFactory()
+                api.lose_before_admission = True
+                async with self.dashboard(api) as (app, pilot, _):
+                    await pilot.press("8")
+                    panel = app.query_one(tui_factory.FactoryPanel)
+                    verify = panel.query_one("#factory-verify_review", Button)
+                    await self.approve_review(app, pilot)
+                    self.assertTrue(verify.display)
+                    self.assertFalse(api.receipts)
+                    api.lose_before_admission = False
+                    if owner_changed:
+                        api.view["generation"] = "e" * 32
+                        panel.refresh_snapshot()
+                        await self.settle(app, pilot)
+                    self.assertEqual(len(api.starts), 1)
+
+                    with patch.object(app, "_message") as message:
+                        await pilot.click("#factory-verify_review")
+                        await self.settle(app, pilot)
+                    self.assertEqual(len(api.starts), 2)
+                    self.assertEqual(api.starts[0][3], api.starts[1][3])
+                    self.assertEqual(len(api.keys), 1)
+                    self.assertFalse(verify.display)
+                    if owner_changed:
+                        self.assertFalse(api.receipts)
+                        self.assertEqual(panel._current_run()["id"], RUN)
+                        self.assertIn(
+                            "receipt is no longer available", message.call_args.args[0]
+                        )
+                    else:
+                        self.assertEqual(len(api.receipts), 1)
+                        self.assertEqual(panel._current_run()["id"], NEW_RUN)
+                    self.assertEqual(api.calls, [])
+
     async def test_completed_roles_open_literal_scrollable_findings_off_loop(self):
         api = _Factory("finding_target")
         api.complete_step("coder")
@@ -450,6 +731,7 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             content = str(body.content)
             self.assertIn("[bold]literal[/bold]", content)
             self.assertIn(f"Native session: {SESSION}", content)
+            self.assertIn(f"oc-box web --read-only --session {SESSION}\n", content)
             self.assertIn("Preview truncated.", content)
             self.assertNotIn("\x1b", content)
             scroll = app.screen.query_one("#factory-findings-scroll")
@@ -485,6 +767,11 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             body = app.screen.query_one("#factory-findings-text", Static)
             self.assertIn("reviewer private finding", str(body.content))
             self.assertIn(f"Native session: {REVIEWER_SESSION}", str(body.content))
+            self.assertIn(
+                f"oc-box web --read-only --session {REVIEWER_SESSION}\n",
+                str(body.content),
+            )
+            self.assertNotIn(f"--session {SESSION}", str(body.content))
             self.assertNotIn("line of evidence", str(body.content))
             self.assertEqual(api.findings_calls[-1][3:6], (RUN, "reviewer", GENERATION))
 
