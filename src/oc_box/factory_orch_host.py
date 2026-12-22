@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import queue
+import select
 import socket
 import subprocess
 import threading
@@ -262,8 +263,7 @@ class WorkspaceHost:
             return False
 
     @contextlib.contextmanager
-    def attach(self):
-        """A counted lease on the owner; yields its private connection."""
+    def _attached(self):
         try:
             context = workspace_service._attach_control(
                 self.box, self.path, self.data, create_runtime=False
@@ -272,9 +272,23 @@ class WorkspaceHost:
         except Exception:
             raise FactoryError("owner-required") from None
         try:
-            yield attached.connection
+            yield attached
         finally:
             context.__exit__(None, None, None)
+
+    @contextlib.contextmanager
+    def attach(self):
+        """A counted lease on the owner; yields its private connection."""
+        with self._attached() as attached:
+            yield attached.connection
+
+    @contextlib.contextmanager
+    def lease(self):
+        """Keep the owner waiting; yields whether that owner is still there."""
+        with self._attached() as attached:
+            poll = select.poll()
+            poll.register(attached.stream, select.POLLIN | select.POLLRDHUP)
+            yield lambda: not poll.poll(0)
 
     def identity(self):
         """The running container; FactoryError ``workspace-stopped`` if none."""
@@ -295,11 +309,15 @@ class WorkspaceHost:
             raise FactoryError("workspace-stopped") from None
 
     def stop_baseline(self):
-        return workspace_control.observe(self.path)
+        """The stop request a run must outlive, initialized like a launch does."""
+        try:
+            return workspace_control.capture(self.path)
+        except (workspace_control.ControlError, OSError):
+            raise FactoryError("workspace-stopped") from None
 
     def stop_unchanged(self, baseline):
         try:
-            return workspace_control.observe(self.path) == baseline
+            return workspace_control.unchanged(self.path, baseline)
         except (workspace_control.ControlError, OSError):
             return False
 
@@ -315,5 +333,9 @@ class WorkspaceHost:
             self.box, {**self.data, "container": container}, connection, script
         )
 
+    @contextlib.contextmanager
     def admission(self, timeout):
-        return workspace_control.admission(self.path, timeout)
+        """The lock that stop, reset and recovery also take."""
+        workspace_control.capture(self.path)  # admission never creates it
+        with workspace_control.admission(self.path, timeout):
+            yield

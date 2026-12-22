@@ -20,13 +20,16 @@ import time
 import uuid
 
 if __package__:
-    from . import factory_orch_host, factory_orch_stages
+    from . import factory_orch_host, factory_orch_stages, factory_relay
+    from . import factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
     import factory_orch_host
     import factory_orch_protocol as protocol
     import factory_orch_stages
+    import factory_relay
+    import factory_sandbox
     from factory_client import FactoryError
 
 
@@ -804,6 +807,7 @@ class Orchestrator:
         except _Fail as failure:
             self._fail(run, failure.reason)
         except protocol.EngineError as error:
+            self._explain(run, error)
             self._fail(run, _reason(error))
         except FactoryError as error:
             self._fail(
@@ -813,6 +817,22 @@ class Orchestrator:
             self._fail(run, "engine")
         finally:
             self._close_link(run, keep=run.state == "ready")
+
+    def _explain(self, run, error):
+        """Show the engine's fixed refusal text with the stage that failed."""
+        detail, text = getattr(error, "detail", ""), None
+        with self.lock:
+            if run.cancelled or self.closing or run.state not in _STAGE_OF:
+                return
+            if error.code == "model":
+                text = factory_relay.REASONS.get(detail)
+            elif error.code == "sandbox":
+                text = factory_sandbox.REASONS.get(detail)
+                if detail in protocol.UNAVAILABLE:
+                    self.available, self.unavailable = False, detail
+            if text:
+                stage = protocol.STAGES[_STAGE_OF[run.state]]
+                run.details[stage] = protocol.clip(text, protocol.DETAIL_BYTES)
 
     def _fail(self, run, reason):
         with self.lock:
@@ -988,6 +1008,7 @@ class Orchestrator:
         except _Fail as failure:
             self._builder_failed(run, agent, failure.reason)
         except protocol.EngineError as error:
+            self._explain(run, error)
             self._builder_failed(run, agent, _reason(error))
         except Exception:
             self._builder_failed(run, agent, "engine")
@@ -1669,7 +1690,8 @@ class Orchestrator:
                 return {"run_id": run_id}
             if key.partition(".")[0] != self.generation:
                 raise FactoryError("receipt-expired")
-            if self.unavailable is not None:
+            # The host itself cannot sandbox; other refusals may pass next time.
+            if self.unavailable in ("platform", "kernel", "landlock"):
                 raise FactoryError("unavailable")
         if not self._host.owner_ready():
             raise FactoryError("owner-required")
@@ -2113,16 +2135,17 @@ class Orchestrator:
         link.post("changes", {"agent": agent.id}, done)
 
     def _hold_lease(self):
+        if self._lease is not None and not self._lease[1]():
+            self._release()  # that owner is gone; a new one gets a new lease
         if self._lease is None and self.owner:
-            context = self._host.attach()
-            context.__enter__()
-            self._lease = context
+            context = self._host.lease()
+            self._lease = context, context.__enter__()
 
     def _release(self):
         lease, self._lease = self._lease, None
         if lease is not None:
             with contextlib.suppress(Exception):
-                lease.__exit__(None, None, None)
+                lease[0].__exit__(None, None, None)
 
     def _watch_container(self, elapsed, count):
         """Runs cannot outlive the container or a requested stop."""
@@ -2202,6 +2225,8 @@ def _agent_name(agent_id):
 
 
 def _reason(error):
+    if getattr(error, "detail", "") in ("project", "commit"):
+        return "project"
     return (
         error.code
         if error.code in ("model", "sandbox", "server", "artifact")

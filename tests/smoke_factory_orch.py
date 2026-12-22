@@ -243,6 +243,10 @@ class Host:
     def attach(self):
         yield {"port": self.config["port"], "password": PASSWORD}
 
+    @contextlib.contextmanager
+    def lease(self):
+        yield lambda: True
+
     def identity(self):
         return ("c" * 64, "2026-01-01T00:00:00Z", 1)
 

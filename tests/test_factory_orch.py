@@ -15,6 +15,7 @@ from unittest.mock import patch
 from oc_box import factory_client, factory_native, factory_orch, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
+from oc_box import workspace_control, workspace_service
 
 WORKSPACE = "3" * 32
 BASE, HEAD = "a" * 40, "b" * 40
@@ -221,6 +222,14 @@ class Host:
         self.leases += 1
         try:
             yield {}
+        finally:
+            self.leases -= 1
+
+    @contextlib.contextmanager
+    def lease(self):
+        self.leases += 1
+        try:
+            yield lambda: self.owner
         finally:
             self.leases -= 1
 
@@ -655,6 +664,33 @@ class RunTests(OrchestratorCase):
             run_id = self.start()
             self.assertEqual(self.in_state(run_id, "failed")["reason"], "deadline")
 
+    def test_engine_refusals_are_explained(self):
+        def refuse(code, detail):
+            def operation(link, args):
+                raise factory_orch_host.EngineFailure(code, False, detail)
+
+            return operation
+
+        self.engines.override["open"] = refuse("engine", "project")
+        run = self.in_state(self.start(), "failed")
+        self.assertEqual(run["reason"], "project")
+        del self.engines.override["open"]
+        self.engines.override["resolve"] = refuse("model", "credential")
+        run = self.in_state(self.start(), "failed")
+        self.assertEqual(run["reason"], "model")
+        self.assertEqual(
+            run["stages"][0]["detail"],
+            "Factory agents need an API key for the chosen model.",
+        )
+
+    def test_a_lost_owner_is_replaced_by_the_next_one(self):
+        self.building()
+        self.until(lambda: self.host.leases == 1)
+        self.host.owner = False
+        self.until(lambda: self.host.leases == 0)
+        self.host.owner = True
+        self.until(lambda: self.host.leases == 1)
+
     def test_a_blocked_builder_fails_the_run(self):
         run_id = self.building()
         self.engines.override["finish"] = lambda link, args: {
@@ -782,9 +818,7 @@ class ApplyTests(OrchestratorCase):
         }
         with patch.object(factory_orch.factory_orch_stages, "run_apply", refused):
             self.apply_run(run_id)
-            run = self.until(
-                lambda: (r := self.view(run_id))["recoverable"] and r
-            )
+            run = self.until(lambda: (r := self.view(run_id))["recoverable"] and r)
         self.assertEqual(run["state"], "ready")
         self.assertEqual(
             run["stages"][4]["detail"], "Recover the unfinished apply first"
@@ -797,9 +831,11 @@ class ApplyTests(OrchestratorCase):
         }
         self.call("orch_recover", run_id=run_id)
         run = self.until(
-            lambda: not (r := self.view(run_id))["recoverable"]
-            and r["state"] == "ready"
-            and r
+            lambda: (
+                not (r := self.view(run_id))["recoverable"]
+                and r["state"] == "ready"
+                and r
+            )
         )
         # Another run's apply was finished; this one is still to be applied.
         self.assertEqual(run["result"]["apply"]["blockers"], [])
@@ -907,6 +943,52 @@ class ServiceTests(OrchestratorCase):
             "unavailable",  # a write without the generation
         )
         self.refused("not-found", "orch_run", run_id="F-" + "0" * 16)
+
+
+class HostTests(unittest.TestCase):
+    """The real ``WorkspaceHost`` where no container or Podman is needed."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(os.path.realpath(temporary.name))
+        self.path = root / WORKSPACE / "workspace.json"
+        self.path.parent.mkdir(mode=0o700)
+        self.path.write_text("{}")
+        patcher = patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.box = SimpleNamespace(state_root=lambda: root / "s", BoxError=ValueError)
+        self.host = factory_orch_host.WorkspaceHost(
+            self.box, self.path, {"id": WORKSPACE}
+        )
+
+    def test_a_stop_request_changes_the_baseline_and_admission_needs_no_setup(self):
+        with self.host.admission(1):  # no control state existed yet
+            pass
+        baseline = self.host.stop_baseline()
+        self.assertTrue(self.host.stop_unchanged(baseline))
+        workspace_control.request_stop(self.path)
+        self.assertFalse(self.host.stop_unchanged(baseline))
+
+    def test_an_owner_is_ready_when_its_control_socket_answers(self):
+        self.assertFalse(self.host.owner_ready())
+        address = workspace_service.socket_path(self.box, {"id": WORKSPACE})
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(address))
+        server.listen(1)
+        self.addCleanup(server.close)
+
+        def answer():
+            stream, _ = server.accept()
+            with stream:
+                stream.recv(512)
+                stream.sendall(b'{"ready": false}\n')  # busy, but there
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        self.assertTrue(self.host.owner_ready())
+        thread.join(5)
 
 
 if __name__ == "__main__":

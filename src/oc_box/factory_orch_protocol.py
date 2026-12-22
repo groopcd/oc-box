@@ -165,6 +165,7 @@ REASONS = (
     "engine",
     "uncertain",
     "budget",
+    "project",
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
@@ -229,6 +230,7 @@ REASON_TEXT = {
     "engine": "The run engine stopped unexpectedly.",
     "uncertain": "The outcome could not be confirmed. Check your checkout.",
     "budget": "The model spending limit of an agent or of the run was reached.",
+    "project": "Factory needs the project to be a Git repository with that commit.",
 }
 WARNING_TEXT = {
     "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
