@@ -1063,6 +1063,14 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
                 )
         helper = (APP / "tools/check_release_artwork.sh").read_text()
         self.assertIn("--require-hashes --only-binary=:all: --no-deps", helper)
+        callers = [
+            path.name
+            for pattern in (".github/workflows/*.yml", "tools/*.sh")
+            for path in APP.glob(pattern)
+            if "--accept-profile" in path.read_text()
+        ]
+        self.assertEqual(callers, ["check_release_artwork.sh"])
+        self.assertLess(helper.index("grep -q ImageMath"), helper.index("-m venv"))
         audit = helper.index('audit_release_python.sh "$target" "$candidate" --gate')
         self.assertLess(audit, helper.index("from PIL import"))
         self.assertLess(audit, helper.index("-p test_release_card.py"))

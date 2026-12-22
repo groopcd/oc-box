@@ -5,6 +5,12 @@ set -euo pipefail
 target=$1
 [[ "$target" = /* && ! -e "$target" && ! -L "$target" ]]
 test -f tests/test_release_card.py
+test -f tools/release_card.py
+# The reviewed Pillow acceptance below assumes rendering never uses ImageMath.
+if grep -q ImageMath tools/release_card.py tests/test_release_card.py; then
+    printf '%s\n' 'Release artwork uses ImageMath; review the advisory acceptance.' >&2
+    exit 1
+fi
 policy=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 candidate=$(git rev-parse --verify HEAD)
 
@@ -14,7 +20,8 @@ python3 -m venv "$target"
     -r "$policy/tools/release-artwork-requirements.lock"
 (
     cd -- "$policy"
-    bash tools/audit_release_python.sh "$target" "$candidate" --gate
+    bash tools/audit_release_python.sh "$target" "$candidate" --gate \
+        --accept-profile release-artwork
 )
 
 # Import only after auditing the exact environment. A missing renderer must
