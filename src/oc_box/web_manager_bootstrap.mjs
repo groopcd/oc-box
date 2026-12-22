@@ -219,6 +219,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   let finding = null;
   let pendingStart = null;
   let unconfirmedImplementation = null;
+  // Typed input survives hiding and outages; another workspace or teardown clears it.
+  let formsWorkspace = null;
+  let outcome = null;
   const catalog = mountFactoryModelCatalog(panel, runLive, updateControls, listenerOptions);
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
@@ -241,7 +244,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     reviewRole(run, step.id) && step.state === "complete" && step.model &&
     /^ses[A-Za-z0-9_-]{1,125}$/u.exec(step.session_id)?.[0] === step.session_id;
   const queueAction = () => snapshot?.paused ? "resume_queue" : "pause_queue";
-  const canCancel = run => run.id && !run.cancel_requested && ["queued", "running"].includes(run.state);
+  const canCancel = run => run.id && !run.cancel_requested && (["queued", "running"].includes(run.state) ||
+    (run.workflow === implementationWorkflow && run.state === "awaiting_approval"));
   const canReconcile = run => !["patch-proposal", implementationWorkflow].includes(run.workflow) && run.id &&
     !run.cancel_requested && run.state === "uncertain" &&
     run.steps.some(step => ["submitting", "running", "uncertain"].includes(step.state));
@@ -256,6 +260,16 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     outcome: "The native session did not confirm the review outcome.",
     deadline: "The worker reached its review deadline.",
   };
+  const implementationReasons = {
+    admission: "Implementation stage could not be submitted.",
+    capture: "Pinned source could not be read.",
+    interrupted: "Implementation was interrupted.",
+    outcome: "Implementation result could not be verified.",
+    deadline: "Implementation exceeded its deadline.",
+    candidate: "Candidate could not be validated.",
+    artifact: "Sealed candidate is unavailable.",
+    test: "Isolated tests did not pass.",
+  };
   const accepted = {
     start_review: "Review queued. The steps show when the worker starts.",
     start_workflow: "Review queued. The steps show when the worker starts.",
@@ -269,9 +283,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   };
   const refusedStarts = {
     busy: "The Factory queue is full.",
-    "models-required": "Choose two different provider/model IDs for the review.",
+    "models-required": "Choose a provider/model for each Factory role first.",
     "models-changed": "The Factory models changed. Review the current choices before queuing again.",
-    "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
+    "implementation-models-required": "Choose a provider/model for implementation and each review role.",
     "model-catalog-unavailable": "Factory could not verify the current model catalog.",
     "model-unavailable": "A selected model is no longer available. Review your model choices.",
     "implementation-invalid": "Provide a full commit ID, a relative Python file path, a bounded goal, and a trusted local image ID.",
@@ -324,6 +338,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         card.append(element("p", `From the project directory on the host: oc-box factory test-edit ${run.id} --digest ${digest} --image sha256:IMAGE_ID`));
       }
       if (digest && run.state === "awaiting_approval" && result === "passed") {
+        card.append(element("p", "The test result is self-reported by the test suite. Read the patch before approving."));
         card.append(element("p", `After review: oc-box factory approve-edit ${run.id} --digest ${digest}`));
       }
     }
@@ -421,7 +436,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     findingsTitle.focus();
     const { run_id, role, generation } = target;
     try {
-      const result = await runLive(22, JSON.stringify({ run_id, role, generation }), { wait: true });
+      // A slower read for an earlier choice keeps this one loading instead of failing it.
+      const result = await runLive(22, JSON.stringify({ run_id, role, generation }),
+        { wanted: () => currentFinding(target) });
       if (!currentFinding(target)) return;
       const value = result?.finding;
       if (result?.workspace_id !== target.workspace_id || result.generation !== generation ||
@@ -512,10 +529,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     reviewModels = {};
     const offline = "Factory is offline for this workspace. Start it separately to see runs and use queue controls.";
     if (queue.textContent !== offline) queue.textContent = offline;
-    configure.reset();
     for (const input of modelInputs) input.placeholder = "";
-    catalog.resetForm(start);
-    catalog.resetForm(implementationForm);
     catalog.sync(null);
     workflows.replaceChildren();
     runsTitle.hidden = true;
@@ -523,6 +537,10 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     feedback.textContent = "";
     updateControls();
     if (restoreFocus) factoryTab.focus({ preventScroll: true });
+  }
+
+  function resetForms() {
+    for (const form of [configure, start, implementationForm]) form.reset();
   }
 
   function accept(value) {
@@ -536,6 +554,10 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       clearSnapshot();
     }
     snapshot = value;
+    if (formsWorkspace && formsWorkspace !== value.workspace_id) resetForms();
+    formsWorkspace = value.workspace_id;
+    if (outcome?.workspace_id === value.workspace_id) feedback.textContent = outcome.text;
+    outcome = null;
     catalog.sync(snapshot);
     if (!sameScope(selected)) {
       selected = null;
@@ -581,6 +603,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         if (run.cancel_requested) card.append(element("p", "Cancellation pending in the worker."));
         if (proposal || implementation) appendProposalDetails(card, run);
         else if (Object.hasOwn(reasons, run.reason)) card.append(element("p", reasons[run.reason]));
+        if (implementation && Object.hasOwn(implementationReasons, run.reason)) {
+          card.append(element("p", implementationReasons[run.reason]));
+        }
         appendRunSteps(card, run);
         for (const [action, label, allowed] of runActions) {
           if (!allowed(run)) continue;
@@ -631,6 +656,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     if (durable && (pendingStart !== payload || payload.workspace_id !== workspace_id)) return;
     const ticket = ++epoch;
     writing = needsRefresh = true;
+    outcome = null;
     if (implementation) unconfirmedImplementation = workspace_id;
     updateControls();
     feedback.textContent = "Submitting Factory action…";
@@ -638,7 +664,6 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       const text = JSON.stringify({ action, payload, generation });
       if (implementation) delete payload.goal;
       const result = await runLive(21, text);
-      if ((durable || implementation) && (!watching() || epoch !== ticket)) return;
       if (durable && pendingStart !== payload) return;
       const starting = durable || implementation || action === "start_review";
       const admitted = starting && result?.status === "applied" && runID(result.run_id) &&
@@ -655,16 +680,21 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         selected = { run_id: result.run_id, workspace_id, generation };
         focusSelection = watching() && epoch === ticket;
         syncRunSelection();
+        catalog.resetForm(implementation ? implementationForm : start);
       }
-      if (!online() || epoch !== ticket) return;
+      const message = admitted ? `${accepted[action]} Run ${result.run_id}.` :
+        Object.hasOwn(refusedStarts, result?.status) ? refusedStarts[result.status] :
+        result === null ? "Studio is busy. No Factory action was sent." : "";
+      if (!online() || epoch !== ticket) {
+        // The view moved on, but a definitive answer about a start still counts.
+        if (starting && message) outcome = { workspace_id, text: message };
+        return;
+      }
       if (result?.status === "unavailable") clearSnapshot();
-      else if (result?.status === "applied" && (!starting || admitted)) {
-        feedback.textContent = admitted ? `${accepted[action]} Run ${result.run_id}.` : accepted[action];
+      else if (result?.status === "applied" && !starting) {
+        feedback.textContent = accepted[action];
         if (action === "configure_review") configure.reset();
-        if (implementation) catalog.resetForm(implementationForm);
-        else if (starting) catalog.resetForm(start);
-      } else if (Object.hasOwn(refusedStarts, result?.status)) feedback.textContent = refusedStarts[result.status];
-      else if (result === null) feedback.textContent = "Studio is busy. No Factory action was sent.";
+      } else if (message) feedback.textContent = message;
       else if (implementation) feedback.textContent = "";
       else if (durable) feedback.textContent = "Review start could not be confirmed. Verify the original review start.";
       else feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
@@ -737,7 +767,6 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     for (const name of ["base", "path", "image"]) {
       payload[name] = fields[name].value.trim();
     }
-    fields.goal.value = "";
     void mutate("start_implementation", { ...payload, ...models });
   }, listenerOptions);
   configure.addEventListener("submit", event => {
@@ -759,7 +788,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   for (const event of ["popstate", "hashchange"]) {
     win.addEventListener(event, () => { suspend(); schedule(0); }, listenerOptions);
   }
-  listenerOptions.signal.addEventListener("abort", suspend, { once: true });
+  listenerOptions.signal.addEventListener("abort", () => { suspend(); resetForms(); }, { once: true });
   clearSnapshot();
   nav.hidden = false;
   return { showSessions, visible, syncTab };
@@ -1669,10 +1698,13 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
   let syncRailManagerNav = () => {};
   let handleLivePanel = null;
 
-  async function runLive(kind, text = "", { wait = false, priority = false } = {}) {
+  async function runLive(kind, text = "", { wait = false, priority = false, wanted = null } = {}) {
     if (!alive()) return null;
     if (independentRead(kind)) {
       const generation = readGeneration;
+      // The endpoint admits one read per kind, and aborting here would not free it.
+      while (wanted?.() && reads.has(kind)) await waitForRead(kind);
+      if (wanted && !wanted()) return null;
       if (wait) await waitForRead(kind);
       if (!readReady(kind) || reads.has(kind) ||
           (sessionReadKinds.has(kind) && generation !== readGeneration)) return null;

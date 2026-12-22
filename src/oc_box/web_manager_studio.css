@@ -2350,6 +2350,7 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
   width: 100%;
 }
 
+#studio-factory [data-factory-start] h3,
 #studio-factory [data-factory-implementation] h3,
 #studio-factory [data-factory-implementation] label:has(textarea) {
   flex-basis: 100%;

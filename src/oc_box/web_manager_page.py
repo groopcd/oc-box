@@ -38,7 +38,7 @@ TERMINAL_PATHS = tuple(
     b"/oc-box/studio/" + name.encode("ascii") for name in TERMINAL_ASSETS
 )
 _LIMIT = 32 * 1024
-_READ_PANELS_LIMIT = 96 * 1024
+_READ_PANELS_LIMIT = 128 * 1024
 _ORIGIN = re.compile(
     rb"(https?)://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )
@@ -89,7 +89,8 @@ _FACTORY = b"""\
     <label>Reviewer model <input name="reviewer" maxlength="256" autocomplete="off"></label>
     <button type="submit" disabled>Save review models</button>
   </form>
-  <form data-factory-start hidden>
+  <form data-factory-start aria-labelledby="studio-factory-review-title" hidden>
+    <h3 id="studio-factory-review-title">Diff review</h3>
     <label>Base ref <input name="base" required maxlength="256" autocomplete="off"></label>
     <label>Head ref <input name="head" required maxlength="256" autocomplete="off"></label>
     <fieldset data-factory-model-picks hidden disabled>

@@ -195,7 +195,16 @@ _FACTORY_TEST_RESULTS = frozenset(
 )
 _FACTORY_UNSETTLED_STEPS = frozenset({"submitting", "running", "uncertain"})
 _FACTORY_REASONS = frozenset(
-    {"admission", "capture", "interrupted", "outcome", "deadline"}
+    {
+        "admission",
+        "capture",
+        "interrupted",
+        "outcome",
+        "deadline",
+        "candidate",
+        "artifact",
+        "test",
+    }
 )
 _DESKTOP_ENV_KEYS = (
     "DISPLAY",
@@ -2407,7 +2416,13 @@ class AttachedStudioOwner:
             )
             if run is None or run["cancel_requested"]:
                 return {"status": "refused"}
-            if action == "cancel_run" and run["state"] not in _FACTORY_ACTIVE_RUNS:
+            if action == "cancel_run" and not (
+                run["state"] in _FACTORY_ACTIVE_RUNS
+                or (
+                    run["workflow"] == _FACTORY_IMPLEMENTATION
+                    and run["state"] == "awaiting_approval"
+                )
+            ):
                 return {"status": "refused"}
             if action == "reconcile_run" and (
                 run["workflow"] in ("patch-proposal", _FACTORY_IMPLEMENTATION)

@@ -271,6 +271,16 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                     "state": "test_queued",
                 },
                 {"id": "F-testing", "workflow": "patch-proposal", "state": "testing"},
+                {
+                    "id": "F-proposal-approval",
+                    "workflow": "patch-proposal",
+                    "state": "awaiting_approval",
+                },
+                {
+                    "id": "F-implementation-approval",
+                    "workflow": "python-implementation",
+                    "state": "awaiting_approval",
+                },
             ],
             "private_field": "never projected",
         }
@@ -361,11 +371,23 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 ),
                 {"status": "refused"},
             )
-            for run_id in ("F-test-queued", "F-testing"):
+            for run_id in ("F-test-queued", "F-testing", "F-proposal-approval"):
                 self.assertEqual(
                     action("cancel_run", run_id=run_id), {"status": "refused"}
                 )
             client.call.assert_not_called()
+            self.assertEqual(
+                action("cancel_run", run_id="F-implementation-approval"),
+                {"status": "applied"},
+            )
+            client.call.assert_called_once_with(
+                wid,
+                "cancel_run",
+                {"run_id": "F-implementation-approval"},
+                state_root=box.state_root(),
+                expected_generation=generation,
+            )
+            client.call.reset_mock()
 
             check.side_effect = [None, RuntimeError("Expired owner")]
             with self.assertRaises(RuntimeError):
@@ -1002,6 +1024,20 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                     "stages"
                 ][3],
             )
+            for reason, projected_reason in (
+                *((name, name) for name in ("candidate", "artifact", "test")),
+                (inputs["goal"], ""),
+            ):
+                client.snapshot.return_value = {
+                    **view,
+                    "runs": [{**run, "state": "failed", "reason": reason}],
+                }
+                self.assertEqual(
+                    owner.live_factory_snapshot(check=check)["factory"]["runs"][0][
+                        "reason"
+                    ],
+                    projected_reason,
+                )
             client.snapshot.return_value = view
             for role in ("coder", "plan", "implement", "other"):
                 self.assertEqual(read(role), {"finding": None})

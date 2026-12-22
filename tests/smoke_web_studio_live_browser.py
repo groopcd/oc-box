@@ -409,7 +409,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
                                     "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}},
                                    {{"id": "python-implementation", "version": 1,
-                                     "label": "Verified Python implementation", "model_roles": list(implementation_models)}}]
+                                     "label": "Python implementation", "model_roles": list(implementation_models)}}]
                                   + ([{{"id": "diff-review", "version": 1, "label": "Two-model diff review",
                                          "models": {{}}}}]
                                     if factory["paused"] else []),
@@ -444,7 +444,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                "test_result": "unverified" if factory["paused"] else "failed",
                                "test_image": "sha256:" + "ef" * 32,
                                 "digest": "ab" * 32, "patch_available": True}}]
-                              + ([admitted_run] if factory.get("receipt") else []) + implementations,
+                              + ([admitted_run] if factory.get("receipt") else []) + implementations
+                              + [{{"id": "F-000000000000000" + suffix, "workflow": "python-implementation",
+                                  "label": "Python implementation", "state": "failed", "reason": reason}}
+                                 for suffix, reason in (("a", "candidate"), ("b", "artifact"), ("c", "test"))],
                 }}
 
             def factory_findings(_box, path, data, run_id, role, *, expected_generation):
@@ -466,7 +469,9 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             def factory_action(workspace_id, action, payload, *, state_root, expected_generation):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
                 assert expected_generation == factory["generation"]
-                if action == "cancel_run":
+                if action == "cancel_run" and payload == {{"run_id": "F-0000000000000008"}}:
+                    implementations[0]["cancel_requested"] = True
+                elif action == "cancel_run":
                     assert payload == {{"run_id": admitted_run["id"]}} and factory.get("verified")
                     admitted_run["cancel_requested"] = True
                 else:
@@ -505,6 +510,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                        independent_reviewer, source, request_key, expected_generation, state_root):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
                 assert expected_generation == factory["generation"] == "c" * 32
+                if goal == "REFUSE_MODELS":
+                    refusal = ValueError()
+                    refusal.code = "implementation-models-required"
+                    raise refusal
                 assert source == "studio" and request_key.startswith(expected_generation + ".")
                 assert request_key not in implementation_keys and len(implementations) < 2
                 implementation_keys.add(request_key)
@@ -517,7 +526,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 decision = "accepted" if accepted else "changes_requested"
                 implementations.append({{
                     "id": run_id, "workflow": "python-implementation", "workflow_version": 1, "source": "studio",
-                    "label": "Verified Python implementation", "state": "awaiting_approval" if accepted else "changes_requested",
+                    "label": "Python implementation", "state": "awaiting_approval" if accepted else "changes_requested",
                     "base": base, "path": path, "test_image": image, "test_result": "passed", "digest": "df" * 32,
                     "goal": goal, "patch": "PRIVATE_IMPLEMENTATION_PATCH", "patch_available": True,
                     "steps": [{{"id": role, "label": label, "model": model, "state": "complete", "session_id": session}}
@@ -604,7 +613,12 @@ def run_browser_smoke(
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-    env = {k: v for k, v in os.environ.items() if k != "OC_BOX_CONTAINER"}
+    # The fixture server and its clients must never reach this session's OpenCode state.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "OC_BOX_CONTAINER" and not k.startswith("OPENCODE")
+    }
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -748,6 +762,7 @@ def run_browser_smoke(
                   const factory = window.studioFixtureHeldFactory = { armed: false, release: null };
                   const finding = window.studioFixtureHeldFinding = { armed: false, release: null };
                   const models = window.studioFixtureHeldModels = { armed: false, release: null };
+                  const action = window.studioFixtureHeldAction = { armed: false, release: null };
                   const transcript = window.studioFixtureHeldTranscript = {
                     armed: true, release: null, statusStampBeforeReply: null,
                   };
@@ -770,6 +785,7 @@ def run_browser_smoke(
                     const holdFactory = opcode === 20 && factory.armed;
                     const holdFinding = opcode === 22 && finding.armed;
                     const holdModels = opcode === 23 && models.armed;
+                    const holdAction = opcode === 21 && action.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
@@ -808,6 +824,11 @@ def run_browser_smoke(
                       models.armed = false;
                       await new Promise(resolve => { models.release = resolve; });
                       models.release = null;
+                    }
+                    if (holdAction && response.ok && action.armed) {
+                      action.armed = false;
+                      await new Promise(resolve => { action.release = resolve; });
+                      action.release = null;
                     }
                     if (sendDuringHold && response.ok && status.release !== null) {
                       status.queued = (await response.clone().json()).status === "queued";
@@ -906,6 +927,7 @@ def run_browser_smoke(
                     "Isolated test: passed",
                     "Test image: sha256:" + "cd" * 32,
                     "oc-box factory inspect-edit F-0000000000000003",
+                    "The test result is self-reported by the test suite. Read the patch before approving.",
                     f"oc-box factory approve-edit F-0000000000000003 --digest {digest}",
                     "Independent reviewer",
                 ):
@@ -916,6 +938,15 @@ def run_browser_smoke(
                 expect(proposal.locator("example")).to_have_count(0)
                 expect(proposal.get_by_role("button")).to_have_count(0)
                 expect(proposal.get_by_text("test-edit", exact=False)).to_have_count(0)
+                for suffix, reason in (
+                    ("a", "Candidate could not be validated."),
+                    ("b", "Sealed candidate is unavailable."),
+                    ("c", "Isolated tests did not pass."),
+                ):
+                    failed_impl = factory_panel.locator("article").filter(
+                        has_text="F-000000000000000" + suffix
+                    )
+                    expect(failed_impl.get_by_text(reason, exact=True)).to_be_visible()
                 retry_proposal = factory_panel.locator("article").filter(
                     has_text="F-0000000000000005"
                 )
@@ -1023,6 +1054,20 @@ def run_browser_smoke(
                 expect(findings.locator("pre")).to_have_text(
                     "Reviewer finding: literal independent output"
                 )
+                page.evaluate("window.studioFixtureHeldFinding.armed = true")
+                coder.click()
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldFinding.release !== null"
+                )
+                reviewer.click()
+                page.wait_for_timeout(3_500)
+                expect(
+                    findings.get_by_text("Loading verified findings…")
+                ).to_be_visible()
+                page.evaluate("window.studioFixtureHeldFinding.release()")
+                expect(findings.locator("pre")).to_have_text(
+                    "Reviewer finding: literal independent output"
+                )
                 context.set_offline(True)
                 expect(findings).to_be_hidden()
                 expect(findings.locator("pre")).to_be_empty()
@@ -1093,6 +1138,18 @@ def run_browser_smoke(
                 expect(review_model).to_have_value("fixture/shared")
                 start.locator('input[name="base"]').fill("main")
                 start.locator('input[name="head"]').fill("feature")
+                expect(start.get_by_role("heading", name="Diff review")).to_be_visible()
+                chat_tab = page.locator("#studio-factory-tabs").get_by_role(
+                    "button", name="Chat"
+                )
+                chat_tab.click()
+                factory_tab.click()
+                expect(start.locator('input[name="base"]')).to_have_value("main")
+                context.set_offline(True)
+                expect(start).to_be_hidden()
+                context.set_offline(False)
+                expect(queue_review).to_be_enabled(timeout=12_000)
+                expect(start.locator('input[name="head"]')).to_have_value("feature")
                 page.evaluate(
                     "Object.assign(window.studioFixtureLostReceipt, {action: 21, count: 0})"
                 )
@@ -1110,9 +1167,6 @@ def run_browser_smoke(
                     "button", name="Select run F-0000000000000002"
                 )
                 expect(admitted).to_have_attribute("aria-pressed", "false")
-                chat_tab = page.locator("#studio-factory-tabs").get_by_role(
-                    "button", name="Chat"
-                )
                 chat_tab.click()
                 expect(composer_input).to_have_value("Keep this native-session draft")
                 expect(page.locator("#studio-chat-choice")).to_have_attribute(
@@ -1180,8 +1234,40 @@ def run_browser_smoke(
                 ).click()
                 correctness.select_option("fixture/checker")
                 expect(implementation_start).to_be_enabled()
-                fill_implementation("PRIVATE_FIRST_IMPLEMENTATION_GOAL")
+                fill_implementation("REFUSE_MODELS")
                 implementation_start.click()
+                expect(
+                    factory_panel.get_by_text(
+                        "Choose a provider/model for implementation and each review role."
+                    )
+                ).to_be_visible()
+                expect(goal).to_have_value("REFUSE_MODELS")
+                chat_tab.click()
+                factory_tab.click()
+                expect(goal).to_have_value("REFUSE_MODELS")
+                context.set_offline(True)
+                expect(implementation).to_be_hidden()
+                context.set_offline(False)
+                expect(implementation_start).to_be_enabled(timeout=12_000)
+                expect(goal).to_have_value("REFUSE_MODELS")
+                fill_implementation("PRIVATE_FIRST_IMPLEMENTATION_GOAL")
+                page.evaluate("window.studioFixtureHeldAction.armed = true")
+                implementation_start.click()
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldAction.release !== null"
+                )
+                chat_tab.click()
+                page.evaluate("window.studioFixtureHeldAction.release()")
+                expect(factory_tab).to_be_enabled()
+                factory_tab.click()
+                expect(
+                    factory_panel.get_by_text(
+                        "Python implementation queued. Run F-0000000000000008."
+                    )
+                ).to_be_visible(timeout=12_000)
+                expect(
+                    factory_panel.get_by_text("could not be confirmed", exact=False)
+                ).to_have_count(0)
                 expect(goal).to_be_empty()
                 verified_impl = factory_panel.locator("article").filter(
                     has_text="F-0000000000000008"
@@ -1232,24 +1318,43 @@ def run_browser_smoke(
                     verified_impl.get_by_role("button", name="View Planner findings")
                 ).to_have_count(0)
                 expect(
+                    verified_impl.get_by_text(
+                        "self-reported by the test suite", exact=False
+                    )
+                ).to_be_visible()
+                verified_impl.get_by_role(
+                    "button", name="Cancel run F-0000000000000008"
+                ).click()
+                expect(
+                    verified_impl.get_by_text("Cancellation pending in the worker.")
+                ).to_be_visible(timeout=12_000)
+                expect(
                     correctness.locator("option[value='fixture/checker']")
                 ).to_be_disabled()
                 expect(correctness).to_have_value("fixture/checker")
                 expect(implementation_start).to_be_disabled()
+                model_status = factory_panel.locator("[data-factory-model-status]")
+                expect(model_status).to_contain_text(
+                    "fixture/checker (Implementation models · Correctness reviewer model)"
+                )
                 correctness.select_option("fixture/regression")
                 expect(implementation_start).to_be_enabled()
+                expect(model_status).not_to_contain_text("fixture/checker")
 
                 fill_implementation("PRIVATE_LOST_IMPLEMENTATION_GOAL")
                 page.evaluate(
                     "Object.assign(window.studioFixtureLostReceipt, {action: 21, count: 0})"
                 )
                 implementation_start.click()
-                expect(goal).to_be_empty()
                 expect(
                     factory_panel.get_by_text(
                         "Check the run list before starting again.", exact=False
                     )
                 ).to_be_visible()
+                expect(goal).to_have_value("PRIVATE_LOST_IMPLEMENTATION_GOAL")
+                assert "IMPLEMENTATION_GOAL" not in page.evaluate(
+                    "() => JSON.stringify([{...localStorage}, {...sessionStorage}])"
+                )
                 other_impl = factory_panel.locator("article").filter(
                     has_text="F-0000000000000009"
                 )
@@ -2238,6 +2343,7 @@ def run_browser_smoke(
                     "factory_versioned_stages_and_lost_start_receipt": True,
                     "factory_automatic_models_single_mixed_and_expiry": True,
                     "factory_python_implementation_findings_and_host_approval": True,
+                    "factory_typed_input_reasons_cancel_and_definitive_starts": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,

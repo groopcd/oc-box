@@ -40,6 +40,7 @@ export function mountFactoryModelCatalog(panel, runRead, onChange, listenerOptio
   const lifetime = 10000;
   let scope = null, reading = null, timer = null, expires = 0;
   let models = new Map(), signature = null;
+  let notice = "";
 
   function option(value, label) {
     const node = document.createElement("option");
@@ -48,9 +49,20 @@ export function mountFactoryModelCatalog(panel, runRead, onChange, listenerOptio
     return node;
   }
 
+  function report() {
+    // A vanished choice stays selected and is named; never substitute another model.
+    const missing = !models.size ? [] : Array.from(groups.values(), ({ fieldset, selects }) => selects
+      .filter(select => select.value && !models.has(select.value))
+      .map(select => `${select.value} (${fieldset.querySelector("legend").textContent} · ${
+        select.parentElement.firstChild.textContent.trim()})`)).flat();
+    const message = !scope ? "" :
+      notice || (missing.length ? `Unavailable model: ${missing.join(", ")}. Choose another model.` : "");
+    status.hidden = !message;
+    status.textContent = message;
+  }
+
   function display(message) {
-    status.hidden = !scope || !message;
-    status.textContent = scope ? message : "";
+    notice = message;
     for (const label of legacy) {
       label.hidden = !!scope;
       label.querySelector("input").disabled = !!scope;
@@ -72,6 +84,7 @@ export function mountFactoryModelCatalog(panel, runRead, onChange, listenerOptio
         select.value = selected;
       }
     }
+    report();
   }
 
   function clear(message) {
@@ -119,7 +132,9 @@ export function mountFactoryModelCatalog(panel, runRead, onChange, listenerOptio
     }
   }
 
-  for (const { fieldset } of groups.values()) fieldset.addEventListener("change", onChange, listenerOptions);
+  for (const { fieldset } of groups.values()) {
+    fieldset.addEventListener("change", () => { report(); onChange(); }, listenerOptions);
+  }
   return {
     sync(snapshot) {
       if (!snapshot?.capabilities.includes("model_catalog")) {
