@@ -530,7 +530,10 @@ class InterruptionTests(CheckoutFixture):
         self.assertEqual(done.returncode, -signal.SIGKILL)
         self.write("app.py", b"edited after the crash\n")
         reply = stages.recover(str(self.project))
-        self.assertEqual(reply, {"state": "restored", "kept": ["app.py"], "saved": []})
+        self.assertEqual(
+            reply,
+            {"state": "restored", "head": None, "kept": ["app.py"], "saved": []},
+        )
         self.assertEqual(
             (self.project / "app.py").read_bytes(), b"edited after the crash\n"
         )
@@ -687,6 +690,67 @@ class HardeningTests(CheckoutFixture):
         (self.project / "private").mkdir()
         os.setxattr(self.project / "private", "system.posix_acl_default", rules)
         self.assert_refused("attributes", self.payload(("private/new", b"x\n")))
+
+    def test_an_unfinished_apply_keeps_the_name_of_its_result(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        with unittest.mock.patch.object(stages, "_discard", lambda descriptor: None):
+            stages.apply(
+                str(self.project), payload, stages.digest(payload), head="a" * 40
+            )
+        reply = stages.recover(str(self.project))
+        self.assertEqual((reply["state"], reply["head"]), ("applied", "a" * 40))
+
+    def unnameable(self, group):
+        return unittest.mock.patch.object(stages, "_overflow_group", return_value=group)
+
+    def test_a_group_that_cannot_be_named_is_lost_only_if_it_granted_nothing(self):
+        target = self.project / "app.py"
+        payload = self.payload(("app.py", b"value = 2\n"))
+        for mode in (0o664, 0o604, 0o640):
+            with self.subTest(mode=oct(mode)), self.unnameable(target.stat().st_gid):
+                os.chmod(target, mode)
+                self.assert_refused("attributes", payload)
+        os.chmod(target, 0o644)
+        with self.unnameable(target.stat().st_gid):
+            self.apply(payload)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+    def test_a_new_file_gets_no_group_rights_the_shared_group_cannot_receive(self):
+        shared = self.project / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o2775)
+        before = os.umask(0o002)
+        self.addCleanup(os.umask, before)
+        with self.unnameable(shared.stat().st_gid):
+            self.apply(self.payload(("shared/new", b"x\n")))
+        self.assertEqual((shared / "new").stat().st_mode & 0o777, 0o644)
+
+    def test_a_file_of_an_unmapped_group_applies_in_a_user_namespace(self):
+        namespace = ["unshare", "-U", "--map-root-user"]
+        try:
+            subprocess.run([*namespace, "true"], check=True, capture_output=True)
+            os.chown(self.project / "app.py", -1, 12345)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("needs a user namespace and a second group")
+        git(self.project, "update-index", "-q", "--refresh")
+        payload = self.payload(("app.py", b"value = 2\n"))
+        script = (
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {SOURCE!r})\n"
+            "from oc_box import factory_engine_stages as stages\n"
+            f"path = {str(self.project / 'app.py')!r}\n"
+            "assert os.stat(path).st_gid == stages._overflow_group()\n"
+            "payload = json.load(sys.stdin)\n"
+            f"project = {str(self.project)!r}\n"
+            "print(stages.apply(project, payload, stages.digest(payload))['state'])\n"
+        )
+        done = subprocess.run(
+            [*namespace, sys.executable, "-I", "-B", "-c", script],
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(done.stdout, b"applied\n", done.stderr)
 
     def test_a_clean_crlf_checkout_is_applied_with_its_line_endings(self):
         self.write("app.py", b"one\ntwo\n")

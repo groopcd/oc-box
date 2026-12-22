@@ -33,8 +33,19 @@ _BUILD_NAMES = _names(
     # What gets installed and run is decided by these as much as by the manifest.
     "uv.lock poetry.lock pdm.lock pipfile pipfile.lock package-lock.json "
     "npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb cargo.lock "
-    "go.mod go.sum gemfile.lock composer.lock flake.lock"
+    "go.mod go.sum gemfile.lock composer.lock flake.lock "
+    # Other ecosystems' build files, task runners and toolchain selection.
+    "rust-toolchain rust-toolchain.toml go.work go.work.sum sconstruct sconscript "
+    "wscript deno.json deno.jsonc deno.lock package.swift package.resolved mix.exs "
+    "mix.lock rebar.config dune dune-project stack.yaml setup.hs shard.yml "
+    "pubspec.yaml pubspec.lock cpanfile makefile.pl build.pl build.xml cakefile "
+    "jakefile guardfile capfile fastfile podfile podfile.lock dangerfile berksfile "
+    "magefile.go earthfile tiltfile skaffold.yaml module.bazel .bazelrc "
+    ".bazelversion nuget.config vcpkg.json conanfile.py conanfile.txt "
+    "hatch_build.py fabfile.py build.boot project.clj deps.edn"
 )
+# Ordinary names further down; task files at the top of a project.
+_TOP_BUILD_NAMES = _names("tasks.py global.json")
 _BUILD_PATTERNS = (
     "*.mk",
     "*.cmake",
@@ -55,6 +66,13 @@ _BUILD_PATTERNS = (
     "*.config.mjs",
     "*.config.ts",
     "*.config.mts",
+    "gulpfile.*",
+    "gruntfile.*",
+    "*.sbt",
+    "*.cabal",
+    "*.opam",
+    "*.podspec",
+    "*.rockspec",
 )
 # What an agent is told or allowed to run.
 _AGENT_FOLDERS = frozenset({".opencode", ".claude", ".agents"})
@@ -62,7 +80,8 @@ _AGENT_NAMES = _names(
     "opencode.json opencode.jsonc .mcp.json agents.md claude.md context.md skill.md"
 )
 _TOOL_FOLDERS = frozenset(
-    ".vscode .idea .zed .devcontainer .cargo .helix .cursor .vim .nvim .config".split()
+    ".vscode .idea .zed .devcontainer .cargo .helix .cursor .vim .nvim .config "
+    ".yarn .mvn .bundle .swiftpm".split()
 )
 _TOOL_NAMES = _names(
     ".envrc .npmrc .yarnrc .yarnrc.yml .pnpmfile.cjs .pnp.cjs .pylintrc pylintrc "
@@ -132,7 +151,11 @@ def categories(mode, path):
         found.append("ci")
     if folders & _TOOL_FOLDERS or name in _TOOL_NAMES or matches(_TOOL_PATTERNS):
         found.append("tooling")
-    if name in _BUILD_NAMES or matches(_BUILD_PATTERNS):
+    if (
+        name in _BUILD_NAMES
+        or matches(_BUILD_PATTERNS)
+        or (name in _TOP_BUILD_NAMES and not folders)
+    ):
         found.append("build")
     if (
         name.endswith(_SCRIPT_SUFFIXES)

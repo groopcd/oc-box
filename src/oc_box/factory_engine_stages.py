@@ -16,8 +16,10 @@ request: ``factory_orch_stages.run_recover(ctx)``, which calls ``stage-recover``
 with ``{}``. It needs no run data, so any engine of the workspace will do. Offer
 it when apply reports an unfinished apply (``code`` ``interrupted``), ends
 uncertain, or a run was left ``applying``. Reply: ``{"state": "clean" |
-"restored" | "applied", "kept": [path], "saved": [[path, place]]}`` or
-``{"state": "incomplete", "code", "paths"}``; calling again is safe. ``kept``
+"restored" | "applied", "head", "kept": [path], "saved": [[path, place]]}`` or
+``{"state": "incomplete", "code", "paths"}``; calling again is safe. ``head`` is
+the result that was being applied: ``applied`` concerns a run only if it is that
+run's head. ``kept``
 paths hold content the user changed, which was left alone. ``saved`` originals
 could not go back and are at ``place`` below the Git folder.
 """
@@ -213,7 +215,7 @@ def digest(payload):
 
 
 # ---- the checkout ---------------------------------------------------------------
-def _run_git(project, args, env, allowed):
+def _run_git(project, args, env, allowed, data=None):
     try:
         done = subprocess.run(
             [
@@ -228,7 +230,7 @@ def _run_git(project, args, env, allowed):
                 *args,
             ],
             env=env,
-            stdin=subprocess.DEVNULL,
+            input=data or b"",
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=120,
@@ -240,9 +242,9 @@ def _run_git(project, args, env, allowed):
     return done.stdout.decode("utf-8", "surrogateescape")
 
 
-def _git(project, *args, allowed=(0,)):
+def _git(project, *args, allowed=(0,), data=None):
     settings = ("-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null")
-    return _run_git(project, (*settings, *args), _GIT_ENV, allowed)
+    return _run_git(project, (*settings, *args), _GIT_ENV, allowed, data)
 
 
 def _config(project, key, kind=None):
@@ -460,14 +462,40 @@ def _attributes(descriptor):
     return {name: os.getxattr(descriptor, name) for name in names}
 
 
+def _overflow_group():
+    """The ID shown for every group this user namespace cannot name."""
+    try:
+        with open("/proc/sys/kernel/overflowgid") as handle:
+            return int(handle.read())
+    except (OSError, ValueError):
+        return 65534
+
+
+def _set_group(descriptor, group):
+    """True once the file verifiably has ``group``."""
+    if group == _overflow_group():
+        return False  # any of several groups shows as this one
+    if os.fstat(descriptor).st_gid != group:
+        try:
+            os.fchown(descriptor, -1, group)
+        except OSError:
+            return False
+    return True
+
+
 def _keep_attributes(source, target):
     """Give a replacement the original's group, ACL and attributes, or refuse."""
     try:
         before = os.fstat(source)
-        if os.fstat(target).st_gid != before.st_gid:
-            os.fchown(target, -1, before.st_gid)
+        mode = stat.S_IMODE(before.st_mode)
         wanted, present = _attributes(source), _attributes(target)
         if "security.capability" in wanted:  # not to be granted to new content
+            raise ApplyError("attributes")
+        # Shared groups often cannot be named here. Losing one changes nobody's
+        # access only if the group had exactly what everyone else has.
+        if not _set_group(target, before.st_gid) and (
+            (mode >> 3) & 7 != mode & 7 or "system.posix_acl_access" in wanted
+        ):
             raise ApplyError("attributes")
         for name in present.keys() - wanted.keys():
             if not name.startswith("security."):  # labels the kernel assigns
@@ -700,6 +728,7 @@ def _read_journal(git_fd):
         if (
             journal["state"] not in ("applying", "committed")
             or type(journal["filemode"]) is not bool
+            or not (journal["head"] is None or _OBJECT.fullmatch(journal["head"]))
             or any(unsafe_path(path) for path in paths)
         ):
             raise ValueError
@@ -907,8 +936,16 @@ def _stage(root_fd, git_fd, entries, plan, ops):
                         else:
                             permissions &= ~0o111
                         os.fchmod(handle.fileno(), permissions)
-                    elif path in plan.groups:
-                        os.fchown(handle.fileno(), -1, plan.groups[path])
+                    elif path in plan.groups and not _set_group(
+                        handle.fileno(), plan.groups[path]
+                    ):
+                        # The shared group cannot be given: grant the other
+                        # group no more than everyone gets.
+                        current = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+                        os.fchmod(
+                            handle.fileno(),
+                            current & ~0o070 | current & (current & 7) << 3,
+                        )
                     os.fsync(handle.fileno())
             os.fsync(new_fd)
         _require_hard_links(stage_fd)
@@ -997,13 +1034,13 @@ def _write(project, root_fd, git_fd, base, journal):
         nothing_changed()
 
 
-def apply(project, payload, approved):
+def apply(project, payload, approved, head=None):
     """Write the approved changes into the checkout's working tree.
 
-    ``approved`` is the digest of the result the user was shown. Raises
-    ApplyError with the checkout as it was, except: ``kept`` when files changed
-    while applying were left as they are, and ``incomplete`` when ``recover`` is
-    needed.
+    ``approved`` is the digest of the result the user was shown; ``head`` names
+    that result for a later ``recover``. Raises ApplyError with the checkout as
+    it was, except: ``kept`` when files changed while applying were left as they
+    are, and ``incomplete`` when ``recover`` is needed.
     """
     base, entries = _parse(payload)
     if approved != digest(payload):
@@ -1031,6 +1068,7 @@ def apply(project, payload, approved):
         plan = _plan(project, root_fd, git_fd, forbidden, base, entries, filemode)
         journal = {
             "state": "applying",
+            "head": head,
             "filemode": filemode,
             "ops": [
                 {
@@ -1082,13 +1120,15 @@ def recover(project):
     """Finish an apply that did not: restore the originals, or tidy up.
 
     Only on explicit request, never as part of another call. Returns ``state``
-    (``clean``, ``restored`` or ``applied``), the ``kept`` paths whose current
+    (``clean``, ``restored`` or ``applied``), the ``head`` of the apply that was
+    unfinished, which need not be the caller's, the ``kept`` paths whose current
     content was left alone, and ``saved`` (path, place) pairs of originals set
     aside in the Git folder. Raises ApplyError; calling again is safe.
     """
     with _locked(project) as (root_fd, git_fd, _):
         journal = _read_journal(git_fd)
-        result = {"state": "clean", "kept": [], "saved": []}
+        head = journal and journal["head"]
+        result = {"state": "clean", "head": head, "kept": [], "saved": []}
         if journal is None or journal["state"] == "committed":
             result["state"] = "clean" if journal is None else "applied"
             _discard(git_fd)
@@ -1097,6 +1137,7 @@ def recover(project):
                 undone = _undo(root_fd, git_fd, journal)
             result = {
                 "state": "restored",
+                "head": head,
                 "kept": sorted(set(undone.replaced + undone.edited)),
                 "saved": undone.saved,
             }
@@ -1561,7 +1602,7 @@ def _visible(text):
     )
 
 
-# Highest first: only the first hundred are listed.
+# Most severe first: the order of the listed flags.
 _SEVERITY = (
     "opencode",
     "git-hook",
@@ -1578,10 +1619,76 @@ _SEVERITY = (
 )
 
 
-def _severity(flag):
-    path, category = flag
-    rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
-    return rank, path
+_FLAG_LIMIT = 100
+
+
+def _runs_by_itself(path, category):
+    """Plugins, hooks and the settings that start them."""
+    parts = path.lower().split("/")
+    if category == "git-hook":
+        return True
+    return category == "opencode" and (
+        (
+            ".opencode" in parts
+            and not {"plugin", "plugins", "tool", "tools"}.isdisjoint(parts[:-1])
+        )
+        or (".claude" in parts and "hooks" in parts)
+        or parts[-1]
+        in (
+            "opencode.json",
+            "opencode.jsonc",
+            ".mcp.json",
+            "settings.json",
+            "settings.local.json",
+        )
+    )
+
+
+def _summed_up(entries, folder_of):
+    """Fold bulk folders into one entry each until the list fits."""
+    groups = {}
+    for entry in entries:
+        _, category, _, urgent = entry
+        groups.setdefault((urgent, category, folder_of(entry)), []).append(entry)
+    spare, result = len(entries) - _FLAG_LIMIT, []
+    # Not what runs by itself first, then the largest.
+    for key, members in sorted(
+        groups.items(), key=lambda item: (item[0][0], -len(item[1]), item[0])
+    ):
+        urgent, category, folder = key
+        if spare > 0 and len(members) > 1 and folder:
+            spare -= len(members) - 1
+            count = sum(member[2] for member in members)
+            result.append((folder, category, count, urgent))
+        else:
+            result.extend(members)
+    return result
+
+
+def _top_folder(entry):
+    path, _, count, _ = entry
+    return path.split("/")[0] if "/" in path or count > 1 else ""
+
+
+def _listed(flags):
+    """At most a hundred ``(path, category)``, most pressing first.
+
+    Nothing is dropped while folders can still be summed up, and what runs by
+    itself keeps its own line as long as anything else can give way.
+    """
+
+    def order(entry):
+        path, category, _, urgent = entry
+        rank = _SEVERITY.index(category) if category in _SEVERITY else len(_SEVERITY)
+        return not urgent, rank, path
+
+    entries = [(p, c, 1, _runs_by_itself(p, c)) for p, c in flags]
+    entries = _summed_up(entries, lambda entry: os.path.dirname(entry[0]))
+    entries = _summed_up(entries, _top_folder)
+    return [
+        (path if count == 1 else f"{path}/ ({count} files)", category)
+        for path, category, count, _ in sorted(entries, key=order)[:_FLAG_LIMIT]
+    ]
 
 
 def _section(path, old, new, hunks, note=""):
@@ -1656,7 +1763,42 @@ def _local_rules(project):
     hooks = _config(project, "core.hooksPath", "path")
     if hooks:
         hooks = os.path.relpath(os.path.join(project, hooks), project)
-    return rules, hooks
+    return rules, hooks, os.path.join(project, os.path.expanduser(named))
+
+
+def _ignored_here(project, paths, excludes):
+    """Paths the checkout's rules hide now, including its uncommitted ones.
+
+    A virtual environment ignores itself with a file that is in no commit, so
+    the combined tree alone does not show that new files there are invisible.
+    """
+
+    def ask(batch):
+        # "./" keeps a leading ":" from being read as pathspec magic.
+        asked = b"".join(b"./" + os.fsencode(path) + b"\0" for path in batch)
+        try:
+            found = _git(
+                project,
+                "-c",
+                f"core.excludesFile={excludes}",
+                "check-ignore",
+                "--no-index",
+                "-z",
+                "--stdin",
+                allowed=(0, 1),
+                data=asked,
+            )
+        except ApplyError:
+            return None
+        return {path[2:] for path in found.split("\0") if path}
+
+    found = ask(paths) if paths else set()
+    if found is None:  # one leads through a link or into another repository
+        found = set()
+        for path in paths:
+            answer = ask([path])
+            found |= {path} if answer is None else answer
+    return found
 
 
 def _derive(engine, base, excludes=b""):
@@ -1751,9 +1893,13 @@ def _resolved(engine, args):
 
 def _describe(engine, args):
     base = args["base"]
-    excludes, hooks = _local_rules(os.path.realpath(engine.project))
+    project = os.path.realpath(engine.project)
+    excludes, hooks, excludes_file = _local_rules(project)
     state, changes, report = _derive(engine, base, excludes)
-    ignored, layouts = set(report["ignored"]), set(report["bare"])
+    added = [p for p, old, _, _ in changes if old is None and not unsafe_path(p)]
+    # Hidden by the rules as they will be, or by those in the checkout now.
+    ignored = set(report["ignored"]) | _ignored_here(project, added, excludes_file)
+    layouts = set(report["bare"])
     files, flags, blocked, sections, size = [], set(), [], [], 0
     for path, old, new, hunks in changes:
         note = ""
@@ -1798,8 +1944,7 @@ def _describe(engine, args):
         "files": files[:200],
         "files_total": len(files),
         "flags": [
-            {"path": path, "category": category}
-            for path, category in sorted(flags, key=_severity)[:100]
+            {"path": path, "category": category} for path, category in _listed(flags)
         ],
         "flags_total": len(flags),
         "blocked": blocked[:20],
@@ -1910,6 +2055,7 @@ def _apply_stored(engine, args):
             os.path.realpath(engine.project),
             _payload(base, changes),
             state.get("digest"),  # recorded when the diff was made
+            head=state["head"],
         )
     except ApplyError as error:
         doubtful = error.code in ("incomplete", "kept")
@@ -1933,6 +2079,7 @@ def _recover_apply(engine, args):
         }
     return {
         "state": result["state"],
+        "head": result["head"],
         "kept": [_visible(path)[:200] for path in result["kept"][:20]],
         "saved": [
             [_visible(path)[:200], place] for path, place in result["saved"][:20]
