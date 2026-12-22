@@ -1837,6 +1837,7 @@ for (const [name, payload] of cases) {{
     const t0 = performance.now();
     renderMarkdown(doc, payload);
     elapsed = Math.min(elapsed, performance.now() - t0);
+    if (elapsed >= 3000) break; // Far over budget is no stall; fail while the case is named.
   }}
   assert.ok(elapsed < 1000, `${{name}} exceeded 1000ms budget: ${{elapsed.toFixed(2)}}ms`);
 }}
@@ -1949,6 +1950,7 @@ for (const [name, payload] of blockCases) {{
     const t0 = performance.now();
     renderMarkdown(doc, payload);
     elapsed = Math.min(elapsed, performance.now() - t0);
+    if (elapsed >= 3000) break; // Far over budget is no stall; fail while the case is named.
   }}
   assert.ok(elapsed < 1000, `${{name}} exceeded 1000ms budget: ${{elapsed.toFixed(2)}}ms`);
 }}
