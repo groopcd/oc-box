@@ -1981,13 +1981,16 @@ class Orchestrator:
         return {"ok": True}
 
     def _recover(self, run, before):
-        """``before`` is "uncertain" (this run's apply) or "ready" (blocked)."""
+        """``before`` is "uncertain" (this run's apply) or "ready" (blocked).
+
+        ``run_recover`` reports ``applied`` only for this run's own head.
+        """
         outcome, link = None, None
         try:
             with self._host.admission(30):
                 link, _ = self._engine(run.id, "tool")
                 outcome = factory_orch_stages.run_recover(_Stages(self, run, link))
-                if outcome.state == "applied" and before == "uncertain":
+                if outcome.state == "applied":
                     with contextlib.suppress(protocol.EngineError):
                         link.call("remove", {}, 300)
         except Exception:
@@ -2002,7 +2005,7 @@ class Orchestrator:
             unfinished = outcome.reason == "checkout"
             if before == "uncertain" and unfinished:
                 run.state, run.reason, run.failed_stage = "uncertain", "uncertain", 4
-            elif before == "uncertain" and outcome.state == "applied":
+            elif outcome.state == "applied":  # only ever for this run's head
                 run.state, run.reason = "applied", None
                 run.result, run.diff, run.outputs = None, "", {}
             else:  # originals are back; applying again checks the files first

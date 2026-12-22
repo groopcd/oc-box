@@ -635,10 +635,10 @@ class VerifyTests(SeamFixture):
         self.assertEqual(self.run_stages(ctx).state, "ready")
         flags = {(f["path"], f["category"]) for f in ctx.result["flags"]}
         hidden = {".venv/lib/site/shim.py", "new.cache"}
-        self.assertLessEqual({(path, "tooling") for path in hidden}, flags)
-        self.assertNotIn((":shown", "tooling"), flags)
+        self.assertLessEqual({(path, "ignored") for path in hidden}, flags)
+        self.assertNotIn((":shown", "ignored"), flags)
         # Unreadable through a link: flagged rather than assumed visible.
-        self.assertIn(("linked/file", "tooling"), flags)
+        self.assertIn(("linked/file", "ignored"), flags)
         self.assertEqual(ctx.diff.count("git status will not show"), 3)
 
     def test_plugins_and_hooks_are_never_crowded_out_of_the_flags(self):

@@ -826,6 +826,7 @@ class ApplyTests(OrchestratorCase):
         self.assertTrue(self.call("orch_snapshot")["runs"][0]["recoverable"])
         self.engines.override["stage-recover"] = lambda link, args: {
             "state": "applied",
+            "head": "d" * 40,  # another run's apply
             "kept": [],
             "saved": [],
         }
@@ -839,6 +840,21 @@ class ApplyTests(OrchestratorCase):
         )
         # Another run's apply was finished; this one is still to be applied.
         self.assertEqual(run["result"]["apply"]["blockers"], [])
+
+    def test_recovery_marks_applied_only_for_this_runs_head(self):
+        run_id = self.ready()
+        self.outcomes = [("uncertain", "uncertain")]
+        self.apply_run(run_id)
+        self.in_state(run_id, "uncertain")
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "applied",
+            "head": HEAD,
+            "kept": [],
+            "saved": [],
+        }
+        self.call("orch_recover", run_id=run_id)
+        self.in_state(run_id, "applied")
+        self.until(lambda: self.engines.called("remove"))
 
     def test_an_unclear_apply_is_recovered_on_request(self):
         run_id = self.ready()
