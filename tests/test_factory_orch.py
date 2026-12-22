@@ -15,7 +15,7 @@ from unittest.mock import patch
 from oc_box import factory_client, factory_native, factory_orch, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
-from oc_box import workspace_control, workspace_service
+from oc_box import oc_box, workspace_control, workspace_service
 
 WORKSPACE = "3" * 32
 BASE, HEAD = "a" * 40, "b" * 40
@@ -970,6 +970,25 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.host.stop_unchanged(baseline))
         workspace_control.request_stop(self.path)
         self.assertFalse(self.host.stop_unchanged(baseline))
+
+    def test_the_engine_command_is_the_private_workspace_exec(self):
+        secret = "synthetic-password-" + "x" * 20
+        data = {"id": WORKSPACE, "container": "oc-box-example", "project": "/p"}
+        host = factory_orch_host.WorkspaceHost(oc_box, self.path, data)
+        connection = {
+            "url": "http://127.0.0.1:4096",
+            "password": secret,
+        }
+        identity = ("c" * 64, "start", 1)
+        with patch.object(host, "identity", lambda: identity):
+            command = host.engine_command(connection, "print()")
+        self.assertEqual(list(command[:3]), ["podman", "exec", "-i"])
+        self.assertIn("c" * 64, command)  # pinned, not looked up by name
+        self.assertEqual(list(command[-2:]), ["-c", "print()"])
+        self.assertNotIn(secret, " ".join(command))
+        self.assertNotIn(secret, str(command.environment))
+        self.assertEqual(host.server(connection), (4096, secret))
+        self.assertEqual(host.project(), "/p")
 
     def test_an_owner_is_ready_when_its_control_socket_answers(self):
         self.assertFalse(self.host.owner_ready())
