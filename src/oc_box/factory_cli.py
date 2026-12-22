@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import termios
+import time
 
 if __package__:
     from . import factory_edit
@@ -37,6 +38,28 @@ _RUN_ACTIONS = {
     "retire-edit",
 }
 _DIGEST_ACTIONS = {"test-edit", "approve-edit"}
+# Orchestrator commands: their run and agent arguments are checked together.
+_ORCH_ACTIONS = {
+    "goal",
+    "agent-models",
+    "runs",
+    "show",
+    "approve-plan",
+    "answer",
+    "message",
+    "stop-run",
+    "stop-agent",
+    "pause-run",
+    "resume-run",
+    "diff",
+    "output",
+    "transcript",
+    "apply",
+    "recover",
+    "discard",
+    "shutdown",
+}
+_APPLY_WAIT = 600
 _IMPLEMENTATION_ROLES = ("implementer", "reviewer", "independent_reviewer")
 _FULL_COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -114,9 +137,14 @@ def parser():
         sub.add_argument("run_id", metavar="RUN_ID", help="Factory run ID")
         return sub
 
-    command(
+    serve = command(
         "serve",
         "Run Factory in the foreground for an already-running private V2 workspace.",
+    )
+    serve.add_argument(
+        "--detached",
+        action="store_true",
+        help="run without a terminal, as orchestrator commands start it",
     )
     status = command(
         "status", "Show current Factory status without launching anything."
@@ -212,6 +240,7 @@ def parser():
     )
     command("pause", "Pause the Factory queue.")
     command("resume", "Resume the Factory queue.")
+    _orchestrator_commands(command, run_command)
     bridge = command(
         "bridge",
         "Temporarily expose Factory tools to one existing native V2 root session.",
@@ -233,6 +262,407 @@ def parser():
         help="head full commit ID (with --base, authorize one review)",
     )
     return result
+
+
+def _orchestrator_commands(command, run_command):
+    goal = command(
+        "goal",
+        "Start a run toward a goal read from stdin (up to 4000 UTF-8 bytes): a planner splits it into tasks, agents build them in sandboxed copies, and the combined changes are checked and reviewed. Nothing reaches your checkout until you apply it.",
+    )
+    goal.add_argument(
+        "--base", metavar="COMMIT", default="HEAD", help="HEAD or a full commit ID"
+    )
+    goal.add_argument("--model", metavar="MODEL", help="default model for all roles")
+    for role in ("planner", "builder", "reviewer"):
+        goal.add_argument(
+            "--" + role,
+            metavar="MODEL",
+            help=f"{role} override as provider/model or provider/model#variant",
+        )
+    goal.add_argument(
+        "--approval",
+        choices=("ask", "start"),
+        default="ask",
+        help="approve the plan first (default) or start right away",
+    )
+    goal.add_argument(
+        "--permissions",
+        choices=("ask", "auto"),
+        default="ask",
+        help="ask before agent commands (default) or allow them in the sandbox",
+    )
+    goal.add_argument(
+        "--agents",
+        type=int,
+        choices=range(1, 5),
+        default=3,
+        help="agents at once (default: 3)",
+    )
+    models = command("agent-models", "List the models Factory agents can use.")
+    models.add_argument("--json", action="store_true", help="emit the model list")
+    runs = command("runs", "List the orchestrator runs.")
+    runs.add_argument("--json", action="store_true", help="emit one JSON object")
+    show = run_command("show", "Show a run's plan, agents, questions and results.")
+    show.add_argument("--json", action="store_true", help="emit one JSON object")
+    run_command("approve-plan", "Start the agents on the shown plan.")
+    answer = run_command("answer", "Answer an agent's question.")
+    answer.add_argument("request_id", metavar="REQUEST_ID", help="shown by 'show'")
+    answer.add_argument(
+        "answer",
+        choices=("once", "run", "deny"),
+        help="allow once, allow for this run, or deny",
+    )
+    answer.add_argument(
+        "--reply", action="store_true", help="also send a message read from stdin"
+    )
+    message = run_command("message", "Send a builder a message read from stdin.")
+    message.add_argument("agent_id", metavar="AGENT_ID")
+    run_command("stop-run", "Stop a run and discard its results.")
+    stop_agent = run_command("stop-agent", "Stop one builder and skip its task.")
+    stop_agent.add_argument("agent_id", metavar="AGENT_ID")
+    run_command("pause-run", "Start nothing new in a run; running turns finish.")
+    run_command("resume-run", "Continue a paused run.")
+    run_command("diff", "Print the combined changes.")
+    output = run_command("output", "Print the output of one check.")
+    output.add_argument("check", metavar="CHECK", help="check name shown by 'show'")
+    transcript = run_command("transcript", "Print one agent's activity.")
+    transcript.add_argument("agent_id", metavar="AGENT_ID")
+    apply = run_command(
+        "apply",
+        "Write a ready run's changes into your checkout, uncommitted. Refuses when the checkout changed in a way that does not fit.",
+    )
+    apply.add_argument(
+        "--head", metavar="COMMIT", required=True, help="the head shown by 'show'"
+    )
+    apply.add_argument(
+        "--ack-flags", action="store_true", help="confirm the flagged files"
+    )
+    apply.add_argument(
+        "--ack-findings", action="store_true", help="confirm the reviewers' objections"
+    )
+    run_command(
+        "recover",
+        "Finish an apply that was interrupted: put the original files back.",
+    )
+    run_command("discard", "Remove a ready or finished run's results.")
+    command("shutdown", "Stop the Factory coordinator when no run is unfinished.")
+
+
+def _read_text(box, limit, label):
+    """Multi-line text from stdin; never from argv."""
+    try:
+        if sys.stdin.isatty():
+            print(f"Enter the {label}; finish with Ctrl-D:", file=sys.stderr)
+        raw = sys.stdin.buffer.read(limit + 1)
+        value = raw.decode("utf-8") if len(raw) <= limit else ""
+    except (OSError, UnicodeError):
+        value = ""
+    if __package__:
+        from . import factory_orch_protocol as protocol
+    else:
+        import factory_orch_protocol as protocol
+    value = protocol.normalize(value).strip("\n")
+    if not protocol.is_text(value, limit, lines=True, empty=False):
+        raise box.BoxError(
+            f"Supply a non-empty, printable {label} of up to {limit} UTF-8 bytes on stdin."
+        )
+    return value
+
+
+def _indent(text, prefix="      "):
+    return text.replace("\n", "\n" + prefix)
+
+
+def _print_run(protocol, run):
+    print(f"{run['id']}  {run['title']}")
+    reason = f" ({run['reason']})" if run["reason"] else ""
+    paused = ", paused" if run["paused"] else ""
+    print(f"State: {run['state']}{reason}{paused} - {run['summary']}")
+    print(
+        f"Base: {run['base']}  Plan: {run['approval']}  Permissions: "
+        f"{run['permissions']}  Agents at once: {run['max_agents']}"
+    )
+    print(
+        "Stages: "
+        + ", ".join(
+            f"{stage['id']} {stage['state']}"
+            + (f" ({stage['detail']})" if stage["detail"] else "")
+            for stage in run["stages"]
+        )
+    )
+    for warning in run["warnings"]:
+        print("Warning: " + protocol.WARNING_TEXT[warning])
+    if run["reason"]:
+        print("Reason: " + protocol.REASON_TEXT[run["reason"]])
+    if plan := run["plan"]:
+        print(f"Plan (revision {plan['revision']}): {_indent(plan['summary'])}")
+        for task in plan["tasks"]:
+            paths = f"  [{', '.join(task['paths'])}]" if task["paths"] else ""
+            print(f"  {task['id']} {task['name']}: {_indent(task['goal'])}{paths}")
+        for check in plan["checks"]:
+            print(f"  Check {check['name']}: {' '.join(check['argv'])}")
+        for argv in plan["prepare"]:
+            print(f"  Prepare: {' '.join(argv)}")
+    if run["agents"]:
+        print("Agents:")
+    for agent in run["agents"]:
+        files = f" ({agent['changes_total']} files)" if agent["changes_total"] else ""
+        print(
+            f"  {agent['id']}  {agent['name']}  {agent['state']}{files}"
+            f"  {agent['latest']}"
+        )
+    for request in run["requests"]:
+        if request["kind"] == "network":
+            print(
+                f"Question {request['id']} from {request['agent_id']}: reach "
+                f"{request['host']}. {protocol.NETWORK_WARNING}"
+                + ("" if request["held"] else " (the connection already gave up)")
+            )
+        else:
+            asked = _indent("; ".join(request["resources"]))
+            print(
+                f"Question {request['id']} from {request['agent_id']}: "
+                f"{request['action']}: {asked}"
+            )
+            if request["patterns"]:
+                print("  'run' also allows: " + "; ".join(request["patterns"]))
+        print(f"  oc-box factory answer {run['id']} {request['id']} once|run|deny")
+    if run["notes"]:
+        print("Notes:")
+    for note in run["notes"]:
+        print(
+            f"  {note['from']} -> {note['to']} ({note['kind']}, {note['delivery']}): "
+            f"{_indent(note['text'])}"
+        )
+    if result := run["result"]:
+        _print_result(protocol, run, result)
+    if run["state"] == "awaiting_plan":
+        print(f"Start the agents: oc-box factory approve-plan {run['id']}")
+    if run["state"] == "uncertain":
+        print(f"Recover an interrupted apply: oc-box factory recover {run['id']}")
+
+
+def _print_result(protocol, run, result):
+    print(f"Result head: {result['head']} ({result['files_total']} files)")
+    for file in result["files"]:
+        counts = (
+            "binary"
+            if file["added"] is None
+            else f"+{file['added']} -{file['removed']}"
+        )
+        print(f"  {file['status']} {file['path']}  {counts}")
+    for flag in result["flags"]:
+        print(f"  Flagged: {flag['path']} ({flag['category']})")
+    for path in result["conflicts"]:
+        print(f"  Conflict resolved: {path}")
+    for check in result["checks"]:
+        base = (
+            "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
+        )
+        print(f"  Check {check['name']}: {check['state']}{base}")
+    if not result["checks"]:
+        print("  Checks: not tested")
+    for review in result["reviews"]:
+        print(f"  Review {review['agent_id']}: {review['decision']}")
+        for finding in review["findings"]:
+            print(
+                f"    {finding['path']}:{finding['line'] or ''} "
+                f"{_indent(finding['text'])}"
+            )
+    apply = result["apply"]
+    for blocker in apply["blockers"]:
+        if blocker != "state":
+            print("  " + protocol.BLOCKER_TEXT[blocker])
+    if run["state"] == "ready" and apply["allowed"]:
+        flags = "".join(f" --ack-{need}" for need in apply["needs"])
+        for need in apply["needs"]:
+            print("  " + protocol.NEEDS_TEXT[need])
+        print(f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}")
+
+
+def _orchestrate(box, client, path, data, args):
+    """The orchestrator's host commands."""
+    if __package__:
+        from . import factory_orch_daemon
+        from . import factory_orch_protocol as protocol
+    else:
+        import factory_orch_daemon
+        import factory_orch_protocol as protocol
+
+    action, workspace_id = args.action, data["id"]
+    state_root = box.state_root()
+
+    def ask(name, payload=None, generation=None):
+        return client.orch(
+            workspace_id,
+            name,
+            payload,
+            state_root=state_root,
+            generation=generation,
+        )
+
+    def write(name, payload, view):
+        return ask(name, payload, view["generation"])
+
+    def pages(name, payload):
+        offset, chunks = 0, []
+        while offset is not None:
+            reply = ask(name, {**payload, "offset": offset})
+            chunks.append(reply.get("text", reply.get("entries")))
+            offset = reply["next"]
+        return chunks
+
+    text = None
+    if action == "goal":
+        models = {
+            role: getattr(args, role) or args.model
+            for role in ("planner", "builder", "reviewer")
+        }
+        if not all(m and client.MODEL.fullmatch(m) for m in models.values()):
+            raise box.BoxError(
+                "Choose a model with --model, or for each of --planner, --builder "
+                "and --reviewer, as provider/model or provider/model#variant."
+            )
+        if args.base != "HEAD" and not _FULL_COMMIT.fullmatch(args.base):
+            raise box.BoxError("Pass --base as HEAD or a full commit ID.")
+        text = _read_text(box, protocol.GOAL_BYTES, "goal")
+    elif action == "message":
+        text = _read_text(box, protocol.MESSAGE_BYTES, "message")
+    elif action == "answer":
+        text = (
+            _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
+        )
+
+    if action in ("runs", "shutdown"):
+        if client.snapshot(workspace_id, state_root=state_root) is None:
+            print("No Factory coordinator is running for this workspace.")
+            return
+    else:
+        factory_orch_daemon.ensure(box, path, data)
+    view = ask("orch_snapshot")
+    run = {"run_id": getattr(args, "run_id", None)}
+
+    if action == "runs":
+        if args.json:
+            print(json.dumps(view, ensure_ascii=True, separators=(",", ":")))
+            return
+        for row in view["runs"]:
+            print(f"{row['id']}  {row['state']}  {row['title']}  ({row['summary']})")
+        if not view["runs"]:
+            print("No orchestrator runs.")
+    elif action == "goal":
+        payload = {
+            "request_key": client.new_review_request_key(view["generation"]),
+            "base": args.base,
+            "goal": text,
+            "approval": args.approval,
+            "permissions": args.permissions,
+            "max_agents": args.agents,
+            "source": "cli",
+            **{role + "_model": model for role, model in models.items()},
+        }
+        run_id = write("orch_start", payload, view)["run_id"]
+        print(f"Factory run started: {run_id}")
+        print(f"Follow it with: oc-box factory show {run_id}")
+    elif action == "agent-models":
+        deadline = time.monotonic() + 90
+        while (listing := ask("orch_models"))["state"] == "loading":
+            if time.monotonic() > deadline:
+                break
+            time.sleep(1)
+        if args.json:
+            print(json.dumps(listing, ensure_ascii=True, separators=(",", ":")))
+            return
+        if listing["state"] != "ready":
+            raise client.FactoryError("models-unavailable")
+        for item in listing["models"]:
+            note = "" if item["supported"] else "  (not usable by Factory agents)"
+            print(f"{item['model']}  {item['label']}{note}")
+    elif action == "show":
+        shown = ask("orch_run", run)
+        if args.json:
+            print(json.dumps(shown, ensure_ascii=True, separators=(",", ":")))
+        else:
+            _print_run(protocol, shown["run"])
+    elif action == "approve-plan":
+        plan = ask("orch_run", run)["run"]["plan"]
+        if plan is None:
+            raise client.FactoryError("plan-changed")
+        write("orch_approve", {**run, "plan_revision": plan["revision"]}, view)
+        print("Plan approved.")
+    elif action == "answer":
+        payload = {
+            **run,
+            "request_id": args.request_id,
+            "answer": args.answer,
+            "message": text,
+        }
+        write("orch_answer", payload, view)
+        print("Answer sent.")
+    elif action == "message":
+        write("orch_message", {**run, "agent_id": args.agent_id, "text": text}, view)
+        print("Message sent; 'show' reports its delivery.")
+    elif action == "stop-agent":
+        write("orch_stop_agent", {**run, "agent_id": args.agent_id}, view)
+        print("Agent stopped; its task is skipped.")
+    elif action in ("stop-run", "pause-run", "resume-run", "discard"):
+        name = {
+            "stop-run": "orch_stop",
+            "pause-run": "orch_pause",
+            "resume-run": "orch_resume",
+            "discard": "orch_discard",
+        }[action]
+        write(name, run, view)
+        print(
+            {
+                "stop-run": "Run stopped.",
+                "pause-run": "Run paused; running turns finish.",
+                "resume-run": "Run resumed.",
+                "discard": "Results discarded.",
+            }[action]
+        )
+    elif action == "diff":
+        for chunk in pages("orch_diff", run):
+            sys.stdout.write(chunk)
+    elif action == "output":
+        for chunk in pages("orch_output", {**run, "check": args.check}):
+            sys.stdout.write(chunk)
+    elif action == "transcript":
+        payload = {**run, "agent_id": args.agent_id}
+        for entries in pages("orch_transcript", payload):
+            for entry in entries:
+                print(f"{entry['kind']}: {_indent(entry['text'], '  ')}")
+    elif action in ("apply", "recover"):
+        if action == "apply":
+            payload = {
+                **run,
+                "head": args.head,
+                "ack_flags": args.ack_flags,
+                "ack_findings": args.ack_findings,
+            }
+            write("orch_apply", payload, view)
+        else:
+            write("orch_recover", run, view)
+        deadline = time.monotonic() + _APPLY_WAIT
+        shown = ask("orch_run", run)["run"]
+        while shown["state"] == "applying" and time.monotonic() < deadline:
+            time.sleep(0.5)
+            shown = ask("orch_run", run)["run"]
+        detail = next(s["detail"] for s in shown["stages"] if s["id"] == "apply")
+        if shown["state"] == "applied":
+            print("Applied: the changes are in your checkout, uncommitted.")
+        else:
+            print(f"Run state: {shown['state']} - {shown['summary']}")
+            if detail:
+                print(detail)
+            result = shown["result"]
+            if result and "checkout" in result["apply"]["blockers"]:
+                raise box.BoxError(protocol.BLOCKER_TEXT["checkout"])
+            if action == "apply":
+                raise box.BoxError("The changes were not applied.")
+    elif action == "shutdown":
+        write("orch_shutdown", {}, view)
+        print("Factory coordinator stopped.")
 
 
 def _read_goal(box):
@@ -386,7 +816,11 @@ def cli(box, arguments):
         raise box.BoxError(
             "Choose a model as provider/model or provider/model#variant."
         )
-    if action in _RUN_ACTIONS and not factory_client.RUN_ID.fullmatch(args.run_id):
+    if (
+        action in _RUN_ACTIONS | _ORCH_ACTIONS
+        and hasattr(args, "run_id")
+        and not factory_client.RUN_ID.fullmatch(args.run_id)
+    ):
         raise box.BoxError("Invalid Factory run ID.")
     if action in _DIGEST_ACTIONS and not _SHA256.fullmatch(args.digest):
         raise box.BoxError(
@@ -433,7 +867,9 @@ def cli(box, arguments):
         ) or not factory_client.WORKSPACE_ID.fullmatch(workspace_id):
             raise box.BoxError("Invalid Factory workspace registration.")
 
-        if action == "status":
+        if action in _ORCH_ACTIONS:
+            _orchestrate(box, factory_client, path, data, args)
+        elif action == "status":
             _show_status(
                 factory_client, workspace_id, box.state_root(), as_json=args.json
             )
@@ -494,6 +930,12 @@ def cli(box, arguments):
                     f"Factory findings clipped; see native session {result['session_id']} for the full review.",
                     file=sys.stderr,
                 )
+        elif action == "serve" and args.detached:
+            if __package__:
+                from . import factory_service
+            else:
+                import factory_service
+            factory_service.serve(box, path, data, detached=True)
         elif action == "serve":
             if __package__:
                 from . import factory_service
