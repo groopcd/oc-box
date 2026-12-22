@@ -24,6 +24,7 @@ else:
 _ACTIONS = (
     "configure_review",
     "start_review",
+    "start_workflow",
     "pause_queue",
     "resume_queue",
     "cancel_run",
@@ -37,6 +38,14 @@ _ACTIONS = (
 )
 _ROLES = {"coder": "Implementation reviewer", "reviewer": "Independent reviewer"}
 _WORKFLOW_LABEL = "Two-model diff review"
+_PIN_DIFF = "pin-diff"
+_COLLECT_FINDINGS = "collect-findings"
+_REVIEW_STAGES = (
+    (_PIN_DIFF, "Pin committed diff", ()),
+    *((role, label, (_PIN_DIFF,)) for role, label in _ROLES.items()),
+    (_COLLECT_FINDINGS, "Collect verified findings", tuple(_ROLES)),
+)
+_MAX_PARALLEL_TURNS = len(_ROLES)
 _EDIT_WORKFLOW = "patch-proposal"
 _EDIT_LABEL = "Python code proposal"
 _RUN_STATES = {"queued", "running", "complete", "failed", "cancelled", "uncertain"}
@@ -67,6 +76,8 @@ _RUN_FIELDS = {
 }
 _EDIT_FIELDS = _RUN_FIELDS | {"workflow", "path", "digest"}
 _TEST_FIELDS = _EDIT_FIELDS | {"test_image", "test_result"}
+_REVIEW_FIELDS = _RUN_FIELDS | {"workflow", "workflow_version", "pin_state"}
+_PIN_STATES = {"queued", "running", "complete", "failed", "cancelled"}
 _STEP_STATES = {
     "queued",
     "creating",
@@ -100,6 +111,8 @@ _REASONS = {
 }
 _MAX_RUNS = 24
 _MAX_QUEUED = 4
+_MAX_START_REQUESTS = 1024
+_START_RECEIPT_SECONDS = 24 * 60 * 60
 _STATE_LIMIT = 128 * 1024
 _WORK_LIMIT = 900
 _REVISION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,127}")
@@ -127,6 +140,14 @@ def _valid_models(models):
 
 def _is_edit(run):
     return run.get("workflow") == _EDIT_WORKFLOW
+
+
+def _review_v1(run):
+    return (
+        run.get("workflow") == factory_client.REVIEW_WORKFLOW
+        and type(run.get("workflow_version")) is int
+        and run["workflow_version"] == factory_client.REVIEW_WORKFLOW_VERSION
+    )
 
 
 def _owned(info, kind):
@@ -179,8 +200,14 @@ def _valid_saved_run(run):
     if type(run) is not dict:
         return False
     edit = _is_edit(run)
+    review = _review_v1(run)
+    fields = (_RUN_FIELDS,)
+    if edit:
+        fields = (_EDIT_FIELDS, _TEST_FIELDS)
+    elif review:
+        fields = (_REVIEW_FIELDS, _REVIEW_FIELDS | {"start_receipt"})
     if (
-        run.keys() not in ((_EDIT_FIELDS, _TEST_FIELDS) if edit else (_RUN_FIELDS,))
+        run.keys() not in fields
         or not _fits(factory_client.RUN_ID, run["id"])
         or run["state"]
         not in (_RUN_STATES | _PATCH_STATES | {"retired"} if edit else _RUN_STATES)
@@ -218,7 +245,58 @@ def _valid_saved_run(run):
         ):
             return False
         models[role] = step["model"]
-    return _valid_models(models)
+    return _valid_models(models) and (not review or _valid_review(run))
+
+
+def _valid_review(run):
+    pin = run["pin_state"]
+    states = {step["state"] for step in run["steps"]}
+    if pin not in _PIN_STATES:
+        return False
+    if pin == "complete" or run["source"] == "terminal":
+        if not (
+            all(_fits(_OBJECT_ID, run[field]) for field in ("base", "head"))
+            and len(run["base"]) == len(run["head"])
+        ):
+            return False
+    if pin != "complete" and not states <= {"queued", "cancelled"}:
+        return False
+    state = run["state"]
+    if (
+        (state == "queued" and (pin != "queued" or states != {"queued"}))
+        or (state == "running" and pin in {"failed", "cancelled"})
+        or (state == "complete" and states != {"complete"})
+        or (state == "uncertain" and "uncertain" not in states)
+        or (state in _SETTLED and "uncertain" in states)
+        or (run["reconcile"] and state not in {"running", "uncertain"})
+    ):
+        return False
+    if state not in {"queued", "running"} and states & {
+        "queued",
+        "creating",
+        "submitting",
+        "running",
+    }:
+        return False
+    if "start_receipt" not in run:
+        return True
+    receipt = run["start_receipt"]
+    if not (
+        type(receipt) is dict
+        and receipt.keys() == {"key", "base", "head", "issued_at"}
+        and _fits(factory_client.REVIEW_REQUEST_KEY, receipt["key"])
+        and all(_fits(_REVISION, receipt[field]) for field in ("base", "head"))
+        and type(receipt["issued_at"]) is int
+        and 0 < receipt["issued_at"] < 2**63
+    ):
+        return False
+    if pin != "complete" or run["source"] == "terminal":
+        return (receipt["base"], receipt["head"]) == (run["base"], run["head"])
+    return True
+
+
+def _receipt_current(receipt, now):
+    return 0 <= now - receipt["issued_at"] < _START_RECEIPT_SECONDS
 
 
 def _valid_test(run):
@@ -247,6 +325,30 @@ def _valid_test(run):
     return state not in expected or result == expected[state]
 
 
+def _review_stages(run=None):
+    stages = [
+        {"id": stage, "label": label, "depends_on": list(dependencies)}
+        for stage, label, dependencies in _REVIEW_STAGES
+    ]
+    if run is None:
+        return stages
+
+    pin = run["pin_state"]
+    states = {step["id"]: step["state"] for step in run["steps"]}
+    if pin == "failed":
+        states = dict.fromkeys(_ROLES, "blocked")
+    if set(states.values()) == {"complete"}:
+        join = "complete" if run["state"] == "complete" else "running"
+    elif set(states.values()) & {"blocked", "failed", "cancelled", "uncertain"}:
+        join = "blocked"
+    else:
+        join = "queued"
+    states.update({_PIN_DIFF: pin, _COLLECT_FINDINGS: join})
+    for stage in stages:
+        stage["state"] = states[stage["id"]]
+    return stages
+
+
 class _RunBook:
     def __init__(self, directory, workspace_id):
         self.directory = directory
@@ -256,8 +358,11 @@ class _RunBook:
         self.broken = False
         self._goals = {}
         self._patches = {}
+        # A receipt lives with its run. Remember current-generation keys even
+        # after eviction so expiry cannot turn a retry into a new start.
+        self._start_keys = set()
         self.data = self._load()
-        changed = False
+        changed = self._prune_start_receipts()
         for run in self.data["runs"]:
             if run["state"] == "testing":
                 # The engine may have started a runner. Keep its outcome
@@ -281,16 +386,21 @@ class _RunBook:
                 self._settle(run, "cancelled", "interrupted")
                 changed = True
             elif run["state"] == "running" or run["reconcile"]:
-                states = {step["state"] for step in run["steps"]}
-                if states == {"complete"}:
-                    if _is_edit(run):
+                if _is_edit(run):
+                    states = {step["state"] for step in run["steps"]}
+                    if states == {"complete"}:
                         self._settle(run, "failed", "artifact")
+                    elif states & _PENDING_STEPS:
+                        self._settle(run, "uncertain", "interrupted")
                     else:
-                        self._settle(run, "complete")
-                elif states & _PENDING_STEPS:
-                    self._settle(run, "uncertain", "interrupted")
+                        self._settle(run, "cancelled", "interrupted")
                 else:
-                    self._settle(run, "cancelled", "interrupted")
+                    state, reason = (
+                        ("failed", "outcome")
+                        if run["reconcile"]
+                        else ("cancelled", "interrupted")
+                    )
+                    self._settle_review(run, state, reason)
                 changed = True
         if changed:
             self.save()
@@ -333,10 +443,15 @@ class _RunBook:
             ):
                 raise FactoryError("storage")
             steps = [step for run in value["runs"] for step in run["steps"]]
+            receipt_keys = [
+                run["start_receipt"]["key"]
+                for run in value["runs"]
+                if "start_receipt" in run
+            ]
             if any(
                 len({step[key] for step in steps}) != len(steps)
                 for key in ("session_id", "message_id")
-            ):
+            ) or len(set(receipt_keys)) != len(receipt_keys):
                 raise FactoryError("storage")
         except (OSError, ValueError, UnicodeError, TypeError, RecursionError):
             raise FactoryError("storage") from None
@@ -345,6 +460,7 @@ class _RunBook:
     def save(self):
         if self.broken:
             raise FactoryError("storage")
+        self._prune_start_receipts()
         name = ".runs-" + uuid.uuid4().hex
         try:
             fd = os.open(
@@ -367,6 +483,16 @@ class _RunBook:
                 os.unlink(name, dir_fd=self.directory)
             raise FactoryError("storage") from None
 
+    def _prune_start_receipts(self):
+        now = int(time.time())
+        changed = False
+        for run in self.data["runs"]:
+            receipt = run.get("start_receipt")
+            if receipt is not None and not _receipt_current(receipt, now):
+                del run["start_receipt"]
+                changed = True
+        return changed
+
     def _find(self, run_id):
         if not _fits(factory_client.RUN_ID, run_id):
             raise FactoryError("invalid")
@@ -384,10 +510,14 @@ class _RunBook:
                 for key in ("id", "state", "source", "base", "head", "reason")
             }
             row.update(
-                workflow="diff-review",
+                workflow=factory_client.REVIEW_WORKFLOW,
                 label=_WORKFLOW_LABEL,
                 cancel_requested=run["cancel"],
             )
+            if _review_v1(run):
+                row.update(
+                    workflow_version=run["workflow_version"], stages=_review_stages(run)
+                )
             if edit:
                 row.update(
                     workflow=_EDIT_WORKFLOW,
@@ -433,9 +563,12 @@ class _RunBook:
             "runs": runs,
             "workflows": [
                 {
-                    "id": "diff-review",
+                    "id": factory_client.REVIEW_WORKFLOW,
+                    "version": factory_client.REVIEW_WORKFLOW_VERSION,
                     "label": _WORKFLOW_LABEL,
                     "models": dict(self.data["models"] or {}),
+                    "max_parallel_turns": _MAX_PARALLEL_TURNS,
+                    "stages": _review_stages(),
                 },
                 {
                     "id": _EDIT_WORKFLOW,
@@ -470,7 +603,66 @@ class _RunBook:
         else:
             models = {**configured, **approved}
         run = self._enqueue(source, payload["base"], payload["head"], models)
+        run.update(
+            workflow=factory_client.REVIEW_WORKFLOW,
+            workflow_version=factory_client.REVIEW_WORKFLOW_VERSION,
+            pin_state="queued",
+        )
         return {"run_id": run["id"]}
+
+    def _start_workflow(self, payload):
+        if (
+            payload.keys()
+            != {
+                "workflow",
+                "workflow_version",
+                "request_key",
+                "base",
+                "head",
+                "source",
+                *_ROLES,
+            }
+            or not _review_v1(payload)
+            or not _fits(factory_client.REVIEW_REQUEST_KEY, payload["request_key"])
+            or not all(_fits(_REVISION, payload[field]) for field in ("base", "head"))
+        ):
+            raise FactoryError("invalid")
+        key = payload["request_key"]
+        for run in self.data["runs"]:
+            receipt = run.get("start_receipt")
+            if receipt is None or receipt["key"] != key:
+                continue
+            if not _receipt_current(receipt, int(time.time())):
+                del run["start_receipt"]
+                self.save()
+                raise FactoryError("receipt-expired")
+            if (
+                any(receipt[field] != payload[field] for field in ("base", "head"))
+                or run["source"] != payload["source"]
+                or any(step["model"] != payload[step["id"]] for step in run["steps"])
+            ):
+                raise FactoryError("request-conflict")
+            return {"run_id": run["id"]}
+        if key.partition(".")[0] != self.generation or key in self._start_keys:
+            raise FactoryError("receipt-expired")
+        if len(self._start_keys) >= _MAX_START_REQUESTS:
+            raise FactoryError("receipt-capacity")
+        if not _valid_models({role: payload[role] for role in _ROLES}):
+            raise FactoryError("models-required")
+        inputs = {
+            field: payload[field] for field in ("base", "head", "source", *_ROLES)
+        }
+        result = self._queue(inputs)
+        self._find(result["run_id"])["start_receipt"] = {
+            "key": key,
+            "base": inputs["base"],
+            "head": inputs["head"],
+            "issued_at": int(time.time()),
+        }
+        self._start_keys.add(key)
+        self.save()
+        self.condition.notify()
+        return result
 
     def _queue_edit(self, payload):
         if (
@@ -614,6 +806,8 @@ class _RunBook:
                 self.data["models"] = dict(payload)
             elif action == "start_review":
                 result = self._queue(payload)
+            elif action == "start_workflow":
+                return self._start_workflow(payload)
             elif action == "start_edit":
                 result = self._queue_edit(payload)
             elif action == "inspect_edit" and payload.keys() == {"run_id"}:
@@ -677,8 +871,11 @@ class _RunBook:
             self.condition.notify()
             return result or self._snapshot()
 
-    @staticmethod
-    def _settle(run, state, reason=None):
+    @classmethod
+    def _settle(cls, run, state, reason=None):
+        if not _is_edit(run):
+            cls._settle_review(run, state, reason)
+            return
         run.update(state=state, reason=reason, cancel=False, reconcile=False)
         for step in run["steps"]:
             if step["state"] in {
@@ -690,12 +887,34 @@ class _RunBook:
             }:
                 if (
                     state == "uncertain" and step["state"] in {"queued", "creating"}
-                ) or (
-                    _is_edit(run) and state == "failed" and step["state"] == "queued"
-                ):
+                ) or (state == "failed" and step["state"] == "queued"):
                     step["state"] = "cancelled"
                 else:
                     step["state"] = state
+
+    @staticmethod
+    def _settle_review(run, fallback, reason=None):
+        # A join has no external side effects. Derive it from durable evidence
+        # on both the live path and restart, including after the last result.
+        states = {step["state"] for step in run["steps"]}
+        if states == {"complete"}:
+            state, reason = "complete", None
+        elif states & _PENDING_STEPS:
+            state, reason = "uncertain", reason or "outcome"
+        elif "failed" in states:
+            state = "failed"
+            if reason in (None, "interrupted"):
+                reason = "outcome"
+        else:
+            state = fallback
+        for step in run["steps"]:
+            if step["state"] in _PENDING_STEPS:
+                step["state"] = "uncertain"
+            elif step["state"] in {"queued", "creating"}:
+                step["state"] = "cancelled"
+        if run.get("pin_state") in {"queued", "running"}:
+            run["pin_state"] = "failed" if reason == "capture" else "cancelled"
+        run.update(state=state, reason=reason, cancel=False, reconcile=False)
 
     def settle(self, run_id, state, reason=None):
         with self.condition:
@@ -812,6 +1031,29 @@ class _RunBook:
             self.save()
             return True
 
+    def begin_review_step(self, run_id, role, stop):
+        with self.condition:
+            run = self._find(run_id)
+            if stop.is_set() or run["cancel"]:
+                return False
+            step = next(step for step in run["steps"] if step["id"] == role)
+            if (
+                not _review_v1(run)
+                or run["state"] != "running"
+                or run["reconcile"]
+                or run["pin_state"] != "complete"
+                or step["state"] != "queued"
+                or sum(
+                    item["state"] in (_PENDING_STEPS | {"creating"})
+                    for item in run["steps"]
+                )
+                >= _MAX_PARALLEL_TURNS
+            ):
+                raise FactoryError("storage")
+            step["state"] = "creating"
+            self.save()
+            return True
+
 
 def _review_prompt(role, diff):
     assignment = {
@@ -829,11 +1071,12 @@ def _observe_step(book, run_id, step, native, native_error):
     try:
         result = native.result(step["session_id"], step["message_id"], step["model"])
     except native_error as exc:
-        if getattr(exc, "category", None) != "native-failure" or getattr(
-            exc, "uncertain", False
-        ):
-            raise
-        state = "failed"
+        state = (
+            "failed"
+            if getattr(exc, "category", None) == "native-failure"
+            and not getattr(exc, "uncertain", False)
+            else "uncertain"
+        )
     else:
         if result is None:
             return None
@@ -842,93 +1085,113 @@ def _observe_step(book, run_id, step, native, native_error):
     return state
 
 
-def _drive_run(book, run, stop, native_review, native_error):
+def _dispatch_review_step(
+    book, run_id, step, diff, stop, deadline, native, native_error
+):
+    role, session_id = step["id"], step["session_id"]
+    if not book.begin_review_step(run_id, role, stop):
+        return False
+    try:
+        native.ensure_session(session_id, step["model"])
+    except native_error:
+        # A session may exist, but no prompt was attempted for this role.
+        book.update(run_id, role=role, state="failed")
+        return False
+    if time.monotonic() >= deadline or not book.admit(run_id, role, stop):
+        return False
+    try:
+        native.submit(session_id, step["message_id"], _review_prompt(role, diff))
+    except native_error as exc:
+        state = "uncertain" if getattr(exc, "uncertain", False) else "failed"
+        book.update(run_id, role=role, state=state)
+        return False
+    book.update(run_id, role=role, state="running")
+    return True
+
+
+def _execute_review(book, run, stop, native, native_error):
     run_id = run["id"]
-    pending = {}
-    reason = "admission"
     deadline = time.monotonic() + _WORK_LIMIT
+
+    def cancelled():
+        return stop.is_set() or book.cancelled(run_id)
+
+    if cancelled():
+        return "cancelled", "interrupted"
+    book.update(run_id, pin_state="running")
+    try:
+        base, head, diff = native.capture(run["base"], run["head"])
+    except native_error:
+        return "failed", "capture"
+    if (
+        not all(_fits(_OBJECT_ID, revision) for revision in (base, head))
+        or len(base) != len(head)
+        or not isinstance(diff, str)
+        or (run["source"] == "terminal" and (base, head) != (run["base"], run["head"]))
+    ):
+        return "failed", "capture"
+    book.update(run_id, base=base, head=head, pin_state="complete")
+    if cancelled():
+        return "cancelled", "interrupted"
+    native.check_models([step["model"] for step in run["steps"]])
+
+    # Native queue admission does not wait on inference. The two independent
+    # sessions can run at once; no result is polled until both admission attempts.
+    pending = {}
+    for step in run["steps"]:
+        if cancelled() or time.monotonic() >= deadline:
+            break
+        if _dispatch_review_step(
+            book, run_id, step, diff, stop, deadline, native, native_error
+        ):
+            pending[step["id"]] = step
+
+    while pending and not cancelled():
+        for role, step in tuple(pending.items()):
+            if cancelled():
+                break
+            if time.monotonic() >= deadline:
+                return "failed", "deadline"
+            if _observe_step(book, run_id, step, native, native_error) is not None:
+                del pending[role]
+        if pending and not cancelled():
+            stop.wait(1)
+
+    if stop.is_set():
+        # Owner loss or shutdown revokes new native mutations, even interrupts.
+        return "cancelled", "interrupted"
+    if book.cancelled(run_id):
+        for role, step in pending.items():
+            if stop.is_set():
+                break
+            try:
+                native.interrupt(step["session_id"])
+            except native_error:
+                state = "uncertain"
+            else:
+                state = "cancelled"
+            book.update(run_id, role=role, state=state)
+        return "cancelled", None
+    return "failed", "deadline" if time.monotonic() >= deadline else "outcome"
+
+
+def _drive_run(book, run, stop, native_review, native_error):
     try:
         with native_review() as native:
             if run["reconcile"]:
-                states = {
-                    _observe_step(book, run_id, step, native, native_error)
-                    if step["state"] in _PENDING_STEPS
-                    else step["state"]
-                    for step in run["steps"]
-                }
-                if None in states:
-                    book.settle(run_id, "uncertain", "outcome")
-                elif states == {"complete"}:
-                    book.settle(run_id, "complete")
-                else:
-                    book.settle(run_id, "failed", "outcome")
-                return
-            if stop.is_set() or book.cancelled(run_id):
-                book.settle(run_id, "cancelled")
-                return
-            native.check_models([step["model"] for step in run["steps"]])
-            reason = "capture"
-            base, head, diff = native.capture(run["base"], run["head"])
-            if not all(
-                _fits(_OBJECT_ID, revision) for revision in (base, head)
-            ) or not isinstance(diff, str):
-                book.settle(run_id, "failed", reason)
-                return
-            if run["source"] == "terminal" and (base, head) != (
-                run["base"],
-                run["head"],
-            ):
-                book.settle(run_id, "failed", reason)
-                return
-            book.update(run_id, base=base, head=head)
-            reason = "admission"
-            for step in run["steps"]:
-                if stop.is_set() or book.cancelled(run_id):
-                    break
-                role = step["id"]
-                book.update(run_id, role=role, state="creating")
-                native.ensure_session(step["session_id"], step["model"])
-                if time.monotonic() >= deadline:
-                    book.settle(
-                        run_id, "uncertain" if pending else "failed", "deadline"
-                    )
-                    return
-                if not book.admit(run_id, role, stop):
-                    break
-                native.submit(
-                    step["session_id"], step["message_id"], _review_prompt(role, diff)
-                )
-                pending[role] = step
-                book.update(run_id, role=role, state="running")
-            all_submitted = len(pending) == len(run["steps"])
-            failed = False
-            while pending and not stop.is_set() and not book.cancelled(run_id):
-                if time.monotonic() >= deadline:
-                    book.settle(run_id, "uncertain", "deadline")
-                    return
-                reason = "outcome"
-                for role, step in tuple(pending.items()):
-                    state = _observe_step(book, run_id, step, native, native_error)
-                    if state is not None:
-                        failed |= state == "failed"
-                        del pending[role]
-                if pending:
-                    stop.wait(1)
-            if all_submitted and not pending:
-                book.settle(
-                    run_id,
-                    "failed" if failed else "complete",
-                    "outcome" if failed else None,
-                )
+                for step in run["steps"]:
+                    if stop.is_set():
+                        break
+                    if step["state"] in _PENDING_STEPS:
+                        _observe_step(book, run["id"], step, native, native_error)
+                fallback, reason = "failed", "outcome"
             else:
-                for step in pending.values():
-                    native.interrupt(step["session_id"])
-                book.settle(run_id, "cancelled")
-    except native_error as exc:
-        if pending or getattr(exc, "uncertain", False) or run["reconcile"]:
-            book.settle(run_id, "uncertain", reason)
-        else:
-            book.settle(run_id, "failed", reason)
+                fallback, reason = _execute_review(
+                    book, run, stop, native, native_error
+                )
+    except native_error:
+        fallback, reason = "failed", "outcome" if run["reconcile"] else "admission"
+    book.settle(run["id"], fallback, reason)
 
 
 class _ProposalEnd(Exception):
@@ -1102,7 +1365,10 @@ def _answer(stream, book, workspace_id, owner_is_current):
         generation = request.get("generation", book.generation)
         if (
             generation != book.generation
-            or (request["action"] == "finding_target" and "generation" not in request)
+            or (
+                request["action"] in {"finding_target", "start_workflow"}
+                and "generation" not in request
+            )
             or not owner_is_current()
         ):
             raise FactoryError("unavailable")

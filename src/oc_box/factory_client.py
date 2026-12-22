@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,9 @@ else:
 
 WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
 GENERATION = re.compile(r"[0-9a-f]{32}")
+REVIEW_REQUEST_KEY = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
+REVIEW_WORKFLOW = "diff-review"
+REVIEW_WORKFLOW_VERSION = 1
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")
 MODEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
@@ -30,6 +34,9 @@ ERRORS = {
     "invalid": "Invalid Factory request.",
     "invalid-edit": "Choose a full commit ID, a relative Python file path, and a bounded edit goal.",
     "unverified": "Factory could not verify the request outcome. Check the run list before retrying.",
+    "request-conflict": "This Factory start request key already belongs to different inputs.",
+    "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
+    "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
     "busy": "The Factory queue is full.",
     "not-found": "No matching Factory run was found in this workspace.",
     "models-required": "Choose two different provider/model IDs in the Factory workflow first.",
@@ -173,6 +180,63 @@ def snapshot(workspace_id, *, state_root=None):
     ):
         return None
     return view
+
+
+def new_review_request_key(generation):
+    """Make a key for one user-approved start against the displayed generation."""
+    if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
+        raise FactoryError("invalid")
+    return generation + "." + uuid.uuid4().hex
+
+
+def start_review_workflow(
+    workspace_id,
+    *,
+    base,
+    head,
+    coder,
+    reviewer,
+    source,
+    request_key,
+    expected_generation,
+    state_root=None,
+):
+    """Admit once; repeat the exact key and inputs to resolve a lost reply.
+
+    The envelope generation must always be current. A key from an earlier
+    generation can only look up a retained receipt, never admit work. A
+    receipt expires after 24 hours or when its run is evicted.
+    """
+    if (
+        not isinstance(request_key, str)
+        or not REVIEW_REQUEST_KEY.fullmatch(request_key)
+        or not isinstance(expected_generation, str)
+        or not GENERATION.fullmatch(expected_generation)
+    ):
+        raise FactoryError("invalid")
+    result = call(
+        workspace_id,
+        "start_workflow",
+        {
+            "workflow": REVIEW_WORKFLOW,
+            "workflow_version": REVIEW_WORKFLOW_VERSION,
+            "request_key": request_key,
+            "base": base,
+            "head": head,
+            "coder": coder,
+            "reviewer": reviewer,
+            "source": source,
+        },
+        state_root=state_root,
+        expected_generation=expected_generation,
+    )
+    if (
+        result.keys() != {"run_id"}
+        or not isinstance(result["run_id"], str)
+        or not RUN_ID.fullmatch(result["run_id"])
+    ):
+        raise FactoryError("unverified")
+    return result
 
 
 def read_findings(box, path, data, run_id, role, *, expected_generation):

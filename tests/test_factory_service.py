@@ -161,6 +161,7 @@ class FactoryTests(unittest.TestCase):
 
                     native = FailingReviewer()
                     if reconcile:
+                        book.update(run_id, base=BASE, head=HEAD, pin_state="complete")
                         for step in job["steps"]:
                             book.update(run_id, role=step["id"], state="running")
                             native.submitted[step["session_id"]] = (
@@ -326,6 +327,8 @@ class FactoryTests(unittest.TestCase):
                 with self.assertRaises(factory_client.FactoryError) as pending:
                     book.request("finding_target", payload)
                 self.assertEqual(pending.exception.code, "findings-unavailable")
+                book.claim(threading.Event())
+                book.update(run_id, pin_state="complete")
                 book.update(run_id, role="coder", state="complete")
                 book.settle(run_id, "failed", "outcome")
                 before = (Path(root) / "runs.json").read_bytes()
@@ -422,6 +425,7 @@ class FactoryTests(unittest.TestCase):
                 book = factory_service._RunBook(fd, WORKSPACE)
                 second = book.request("start_review", params)["run_id"]
                 active = book.claim(threading.Event())
+                book.update(second, base=BASE, head=HEAD, pin_state="complete")
                 for step in active["steps"]:
                     book.update(second, role=step["id"], state="complete")
                 restored = factory_service._RunBook(fd, WORKSPACE).request(
@@ -546,6 +550,7 @@ class FactoryTests(unittest.TestCase):
                 ]
                 job = book.claim(threading.Event())
                 coder, reviewer = job["steps"]
+                book.update(run_id, base=BASE, head=HEAD, pin_state="complete")
                 book.update(run_id, role=coder["id"], state="running")
                 book.update(run_id, role=reviewer["id"], state="submitting")
                 book = factory_service._RunBook(fd, WORKSPACE)
