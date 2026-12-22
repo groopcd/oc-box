@@ -102,10 +102,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         if ended():
             return None
         try:
-            terminal.discard_typeahead()
-            if not show(text):
-                return None
-            reply = terminal.line(deadline=deadline, cancelled=ended)
+            reply = terminal.line(deadline=deadline, cancelled=ended, prompt=text)
         except (OSError, EOFError):
             return None
         if reply is None or ended():

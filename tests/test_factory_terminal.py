@@ -109,6 +109,9 @@ class FactoryTerminalTests(unittest.TestCase):
                 cancelled=lambda: False,
             )
         written = "".join(call.args[0] for call in terminal.write.call_args_list)
+        written += "".join(
+            call.kwargs["prompt"] for call in terminal.line.call_args_list
+        )
         self.assertNotIn(CONNECTION["password"], written)
         self.assertNotIn("private synthetic diff", written)
         return start, findings, written
