@@ -22,7 +22,15 @@ from oc_box.tui import DemoBackend
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
-    from textual.widgets import Button, DataTable, Input, Select, Static, TabbedContent
+    from textual.widgets import (
+        Button,
+        DataTable,
+        Input,
+        Select,
+        Static,
+        TabbedContent,
+        TextArea,
+    )
 
     from oc_box import tui_factory
     from oc_box.tui_app import DashboardApp
@@ -217,6 +225,34 @@ class _WorkflowFactory(_Factory):
         return {"run_id": run_id}
 
 
+IMPLEMENTATION = {
+    "base": "a" * 40,
+    "path": "pkg/example.py",
+    "image": "sha256:" + "b" * 64,
+    "implementer": "sample/write",
+    "reviewer": "sample/correctness",
+    "independent_reviewer": "sample/regression#low",
+}
+GOAL = "Synthetic private implementation goal.\nKeep the public API stable."
+
+
+def _implementation_coordinator():
+    api = _WorkflowFactory()
+    api.view["capabilities"].extend(
+        ("finding_target", "inspect_edit", "approve_edit", "reconcile_run")
+    )
+    api.view["workflows"].append(
+        {
+            "id": "python-implementation",
+            "version": 1,
+            "label": "Verified Python implementation",
+            "models": {},
+            "model_roles": ["implementer", "reviewer", "independent_reviewer"],
+        }
+    )
+    return api
+
+
 @unittest.skipUnless(AVAILABLE, "optional Textual/pyte dependencies are not installed")
 class DashboardFactoryTests(FastAsyncioTestCase):
     async def settle(self, app, pilot):
@@ -232,6 +268,12 @@ class DashboardFactoryTests(FastAsyncioTestCase):
         app.screen.query_one("#factory-head", Input).value = "feature"
         await pilot.click("#factory-form-submit")
         await self.settle(app, pilot)
+
+    async def open_implementation(self, app, pilot):
+        await pilot.click("#factory-start_implementation")
+        for key, value in IMPLEMENTATION.items():
+            app.screen.query_one(f"#factory-implementation-{key}", Input).value = value
+        return app.screen.query_one("#factory-implementation-goal", TextArea)
 
     @asynccontextmanager
     async def dashboard(self, api, *, read_only=False, size=(120, 40)):
@@ -595,6 +637,263 @@ class DashboardFactoryTests(FastAsyncioTestCase):
             self.assertNotEqual(*api.keys)
             self.assertEqual(len(api.starts), 2)
             self.assertEqual(panel._current_run()["id"], api.receipts[api.keys[-1]][1])
+            self.assertEqual(api.calls, [])
+
+    async def test_implementation_start_is_explicit_bounded_and_off_loop(self):
+        api = _implementation_coordinator()
+        submitted = []
+
+        def start(workspace, **payload):
+            submitted.append((workspace, payload, threading.get_ident()))
+            api.view["runs"].append(
+                {"id": NEW_RUN, "workflow": "python-implementation"}
+            )
+            return {"run_id": NEW_RUN}
+
+        async with self.dashboard(api, size=(80, 24)) as (app, pilot, root):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            with patch.object(
+                api, "start_implementation_workflow", side_effect=start, create=True
+            ):
+                goal = await self.open_implementation(app, pilot)
+                goal.text = "é" * 513
+                await pilot.click("#factory-form-submit")
+                status = app.screen.query_one("#factory-form-status", Static)
+                submit = app.screen.query_one("#factory-form-submit", Button)
+                self.assertIn("1024 UTF-8 bytes", str(status.content))
+                self.assertEqual(api.keys, [])
+                self.assertEqual(submitted, [])
+
+                goal.load_text("")
+                goal.focus()
+                await pilot.press("a", "enter", "b")
+                self.assertEqual(goal.text, "a\nb")
+                goal.load_text(GOAL)
+                self.assertIsNone(goal._replace_via_keyboard("é" * 513, (0, 0), (0, 0)))
+                self.assertEqual(goal.text, GOAL)
+                image = app.screen.query_one("#factory-implementation-image", Input)
+                image.value = "example/python:latest"
+                submit.focus()
+                # Textual ignores a new press while its previous press animation is active.
+                await pilot.pause(submit.active_effect_duration)
+                await pilot.press("enter")
+                self.assertIn("local image content ID", str(status.content))
+                self.assertEqual(submitted, [])
+                image.value = IMPLEMENTATION["image"]
+                reviewer = app.screen.query_one(
+                    "#factory-implementation-reviewer", Input
+                )
+                reviewer.value = IMPLEMENTATION["implementer"] + "#variant"
+                await pilot.pause(submit.active_effect_duration)
+                await pilot.press("enter")
+                self.assertIn("three different", str(status.content))
+                self.assertEqual(submitted, [])
+                reviewer.value = IMPLEMENTATION["reviewer"]
+
+                await pilot.pause(submit.active_effect_duration)
+                await pilot.press("enter")
+                await self.settle(app, pilot)
+            self.assertEqual(goal.text, "")
+            self.assertEqual(len(api.keys), 1)
+            self.assertTrue(api.keys[0].startswith(GENERATION + "."))
+            self.assertEqual(len(submitted), 1)
+            workspace, approved, worker = submitted[0]
+            self.assertEqual(workspace, WORKSPACE)
+            self.assertNotEqual(worker, threading.get_ident())
+            self.assertEqual(
+                approved,
+                {
+                    **IMPLEMENTATION,
+                    "goal": GOAL,
+                    "source": "textual",
+                    "state_root": root,
+                    "request_key": api.keys[0],
+                    "expected_generation": GENERATION,
+                },
+            )
+            self.assertEqual(panel._current_run()["id"], NEW_RUN)
+            self.assertEqual(api.calls, [])
+            self.assertFalse(panel.query_one("#factory-verify_review", Button).display)
+            self.assertNotIn(GOAL, str(app.query_one("#notice", Static).content))
+
+    async def test_unconfirmed_implementation_does_not_store_or_retry_the_goal(self):
+        api = _implementation_coordinator()
+        async with self.dashboard(api) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            sent = []
+
+            def lost(workspace, **payload):
+                sent.append((workspace, payload["request_key"]))
+                raise api.FactoryError("unverified")
+
+            with patch.object(
+                api, "start_implementation_workflow", side_effect=lost, create=True
+            ):
+                goal = await self.open_implementation(app, pilot)
+                goal.text = GOAL
+                api.view["generation"] = "e" * 32
+                panel.refresh_snapshot()
+                await self.settle(app, pilot)
+                self.assertEqual(goal.text, "")
+                self.assertEqual(sent, [])
+                self.assertEqual(api.keys, [])
+
+                goal = await self.open_implementation(app, pilot)
+                goal.text = GOAL
+                await pilot.click("#factory-form-submit")
+                await self.settle(app, pilot)
+                self.assertEqual(goal.text, "")
+                self.assertEqual(sent, [(WORKSPACE, api.keys[0])])
+                self.assertTrue(api.keys[0].startswith("e" * 32 + "."))
+                self.assertEqual(panel._pending_reviews, {})
+                self.assertFalse(
+                    panel.query_one("#factory-verify_review", Button).display
+                )
+                notice = str(app.query_one("#notice", Static).content)
+                self.assertIn("Check the run list before starting again", notice)
+                self.assertNotIn(GOAL, notice)
+                self.assertEqual(panel._current_run()["id"], RUN)
+                panel.refresh_snapshot()
+                await self.settle(app, pilot)
+                self.assertEqual(sent, [(WORKSPACE, api.keys[0])])
+                self.assertEqual(len(api.keys), 1)
+
+                api.view["workflows"][-1]["version"] = 2
+                panel.refresh_snapshot()
+                await self.settle(app, pilot)
+                self.assertFalse(
+                    panel.query_one("#factory-start_implementation", Button).display
+                )
+                self.assertTrue(
+                    panel.query_one("#factory-start_review", Button).display
+                )
+
+    async def test_implementation_shows_only_reviewer_findings_and_verified_host_approval(
+        self,
+    ):
+        api = _implementation_coordinator()
+        digest = "c" * 64
+        stage_data = (
+            ("plan", "Plan the one-file change", []),
+            ("implement", "Seal the replacement", ["plan"]),
+            ("reviewer", "Correctness reviewer", ["implement"]),
+            ("independent_reviewer", "Independent regression reviewer", ["implement"]),
+            ("test", "Run isolated Python tests", ["implement"]),
+            (
+                "approve",
+                "Approve the exact candidate",
+                ["reviewer", "independent_reviewer", "test"],
+            ),
+        )
+        steps = [
+            {
+                "id": role,
+                "label": label,
+                "state": "complete",
+                "model": model,
+                "session_id": session,
+            }
+            for (role, label, _), model, session in zip(
+                stage_data,
+                (
+                    IMPLEMENTATION["implementer"],
+                    IMPLEMENTATION["implementer"],
+                    IMPLEMENTATION["reviewer"],
+                    IMPLEMENTATION["independent_reviewer"],
+                ),
+                ("ses_plan", "ses_implement", SESSION, REVIEWER_SESSION),
+            )
+        ]
+        stages = [
+            {"id": role, "label": label, "state": "complete", "depends_on": deps}
+            for role, label, deps in stage_data
+        ]
+        stages[2].update(outcome="accepted")
+        stages[3].update(outcome="accepted")
+        stages[4].update(outcome="passed")
+        stages[5].update(state="awaiting_approval")
+        run = {
+            "id": RUN,
+            "workflow": "python-implementation",
+            "workflow_version": 1,
+            "state": "awaiting_approval",
+            "label": "Verified Python implementation",
+            "base": IMPLEMENTATION["base"],
+            "path": IMPLEMENTATION["path"],
+            "test_image": IMPLEMENTATION["image"],
+            "test_result": "passed",
+            "digest": digest,
+            "patch_available": True,
+            "stages": stages,
+            "steps": steps,
+            "goal": GOAL,
+            "patch": "private patch fixture",
+        }
+        api.view["runs"] = [run]
+        for step in steps[2:]:
+            role = step["id"]
+            api.findings[role] = {
+                "run_id": RUN,
+                "role": role,
+                "session_id": step["session_id"],
+                "model": step["model"],
+                "text": f"Verified {role} finding",
+                "truncated": False,
+            }
+        async with self.dashboard(api, read_only=True) as (app, pilot, _):
+            await pilot.press("8")
+            panel = app.query_one(tui_factory.FactoryPanel)
+            details = panel.query_one("#factory-run-details", Static)
+            self.assertFalse(
+                panel.query_one("#factory-start_implementation", Button).display
+            )
+            self.assertFalse(panel.query_one("#factory-findings-coder", Button).display)
+            self.assertFalse(panel.query("#factory-findings-implement"))
+            for line in (
+                "Implementation stages · workflow v1",
+                "Plan the one-file change · Complete",
+                "Correctness reviewer · Complete · sample/correctness · Accepted",
+                "Run isolated Python tests · Complete · Passed",
+                "Depends on: Correctness reviewer, Independent regression reviewer, Run isolated Python tests",
+                f"oc-box factory inspect-edit {RUN}",
+                f"oc-box factory approve-edit {RUN} --digest {digest}",
+            ):
+                self.assertIn(line, str(details.content))
+            self.assertNotIn("oc-box factory test-edit", str(details.content))
+            self.assertNotIn(GOAL, str(details.content))
+            self.assertNotIn("private patch fixture", str(details.content))
+
+            for role, session in (
+                ("reviewer", SESSION),
+                ("independent_reviewer", REVIEWER_SESSION),
+            ):
+                panel.query_one(f"#factory-findings-{role}", Button).focus()
+                await pilot.press("enter")
+                await self.settle(app, pilot)
+                body = app.screen.query_one("#factory-findings-text", Static)
+                self.assertIn(f"Verified {role} finding", str(body.content))
+                self.assertIn(f"--session {session}", str(body.content))
+                self.assertEqual(api.findings_calls[-1][3:6], (RUN, role, GENERATION))
+                await pilot.press("escape")
+
+            stages[3].update(state="uncertain", outcome=None)
+            steps[3].update(state="uncertain")
+            stages[5].update(state="blocked")
+            run.update(state="uncertain", patch_available=False)
+            panel.refresh_snapshot()
+            await self.settle(app, pilot)
+            self.assertTrue(
+                panel.query_one("#factory-findings-reviewer", Button).display
+            )
+            self.assertFalse(
+                panel.query_one(
+                    "#factory-findings-independent_reviewer", Button
+                ).display
+            )
+            self.assertFalse(panel.query_one("#factory-reconcile_run", Button).display)
+            self.assertNotIn("approve-edit", str(details.content))
             self.assertEqual(api.calls, [])
 
     async def test_lost_start_can_recover_exact_receipt_after_replacement(self):

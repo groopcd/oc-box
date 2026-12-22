@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import re
 import time
 
-from textual import work
+from textual import constants, work
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -17,6 +17,7 @@ from textual.widgets import (
     Select,
     Static,
     TabbedContent,
+    TextArea,
 )
 
 if __package__:
@@ -60,6 +61,7 @@ def _valid_run_id(value):
     return isinstance(value, str) and re.fullmatch(r"F-[0-9a-f]{16}", value)
 
 
+_IMPLEMENTATION_START = "start_implementation"
 _FORMS = {
     "start_review": (
         "Start review",
@@ -72,13 +74,41 @@ _FORMS = {
             ("reviewer", "Reviewer (provider/model#variant)"),
         ),
     ),
+    _IMPLEMENTATION_START: ("Start Python implementation", ()),
 }
 
 
 _RUN_ACTIONS = ("cancel_run", "reconcile_run")
 _START_ACTIONS = ("start_review", "start_workflow")
-_REVIEW_STAGE_IDS = ("pin-diff", "coder", "reviewer", "collect-findings")
-_FINDINGS_ROLES = {"coder": "Coder", "reviewer": "Reviewer"}
+_IMPLEMENTATION = "python-implementation"
+_IMPLEMENTATION_MODELS = ("implementer", "reviewer", "independent_reviewer")
+_STAGE_IDS = {
+    "diff-review": ("pin-diff", "coder", "reviewer", "collect-findings"),
+    _IMPLEMENTATION: (
+        "plan",
+        "implement",
+        "reviewer",
+        "independent_reviewer",
+        "test",
+        "approve",
+    ),
+}
+_FINDINGS_ROLES = {
+    "diff-review": {"coder": "Coder", "reviewer": "Reviewer"},
+    _IMPLEMENTATION: {
+        "reviewer": "Correctness reviewer",
+        "independent_reviewer": "Regression reviewer",
+    },
+}
+_IMPLEMENTATION_FIELDS = (
+    ("base", "Full Git commit ID", 64),
+    ("path", "Repository-relative Python file (.py)", 200),
+    ("image", "Trusted local image content ID (sha256:…)", 71),
+    ("implementer", "Implementer (provider/model#variant)", 255),
+    ("reviewer", "Correctness reviewer (provider/model#variant)", 255),
+    ("independent_reviewer", "Regression reviewer (provider/model#variant)", 255),
+)
+_GOAL_LIMIT = 1024
 _OFFLINE = "Factory is offline for the selected workspace."
 _RUN_REASONS = {
     "admission": "Review could not be submitted",
@@ -87,11 +117,22 @@ _RUN_REASONS = {
     "outcome": "Review result could not be verified",
     "deadline": "Review exceeded its deadline",
 }
+_IMPLEMENTATION_REASONS = {
+    "admission": "Implementation stage could not be submitted",
+    "capture": "Pinned source could not be read",
+    "interrupted": "Implementation was interrupted",
+    "outcome": "Implementation result could not be verified",
+    "deadline": "Implementation exceeded its deadline",
+    "candidate": "Candidate could not be validated",
+    "artifact": "Sealed candidate is unavailable",
+    "test": "Isolated tests did not pass",
+}
 _ACTION_MESSAGES = {
     "confirmed": "Factory action acknowledged.",
     "busy": "The Factory queue is full.",
     "invalid": "Factory rejected the requested values.",
     "models-required": "Choose two different provider/model IDs in Review models first.",
+    "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
     "models-changed": "The Factory models changed. Review the current choices before queuing again.",
     "not-cancellable": "This Factory run is no longer cancellable.",
     "not-reconcilable": "This Factory run has no pending outcome to verify.",
@@ -165,18 +206,116 @@ class _FactoryForm(ModalScreen):
         if event.button.id == "factory-form-cancel":
             self.action_cancel()
         elif event.button.id == "factory-form-submit":
-            values = {
-                key: self.query_one(f"#factory-{key}", Input).value.strip()
-                for key, _ in self.fields
-            }
-            if all(value and value.isprintable() for value in values.values()):
-                if self.review_models is not None:
-                    values.update(self.review_models, source="textual")
-                self.dismiss(values)
-            else:
-                self.query_one("#factory-form-status", Static).update(
-                    "Enter both values."
+            self.submit()
+
+    def submit(self):
+        values = {
+            key: self.query_one(f"#factory-{key}", Input).value.strip()
+            for key, _ in self.fields
+        }
+        if all(value and value.isprintable() for value in values.values()):
+            if self.review_models is not None:
+                values.update(self.review_models, source="textual")
+            self.dismiss(values)
+        else:
+            self.query_one("#factory-form-status", Static).update("Enter both values.")
+
+
+def _implementation_form_error(values, goal):
+    if __package__:
+        from . import factory_client, factory_edit
+    else:
+        import factory_client
+        import factory_edit
+
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", values["base"]):
+        return "Enter a full lowercase Git commit ID (40 or 64 hex characters)."
+    if not factory_edit.valid_path(values["path"]):
+        return (
+            "Enter a normalized repository-relative Python path (up to 200 characters)."
+        )
+    if not factory_client.TEST_IMAGE.fullmatch(values["image"]):
+        return "Enter the trusted local image content ID: sha256: and 64 lowercase hex characters."
+    models = [values[role] for role in _IMPLEMENTATION_MODELS]
+    if not all(factory_client.MODEL.fullmatch(model) for model in models) or len(
+        {model.partition("#")[0] for model in models}
+    ) != len(models):
+        return _ACTION_MESSAGES["implementation-models-required"]
+    if not factory_edit.valid_goal(goal):
+        return "Enter a printable implementation goal of up to 1024 UTF-8 bytes."
+    return ""
+
+
+class _ImplementationGoal(TextArea):
+    PRIVATE_INPUT = True
+
+    def _replace_via_keyboard(self, insert, start, end):
+        if len(insert) > _GOAL_LIMIT:
+            return None
+        try:
+            selected = self.document.get_text_range(*sorted((start, end)))
+            size = (
+                len(self.text.encode("utf-8"))
+                - len(selected.encode("utf-8"))
+                + len(insert.encode("utf-8"))
+            )
+        except UnicodeError:
+            return None
+        if size <= _GOAL_LIMIT:
+            return super()._replace_via_keyboard(insert, start, end)
+        return None
+
+
+class _ImplementationForm(_FactoryForm):
+    DEFAULT_CSS = """
+    #factory-implementation-fields { height: 55vh; }
+    #factory-implementation-goal { height: 4; }
+    """
+
+    def __init__(self):
+        super().__init__(_IMPLEMENTATION_START, {})
+
+    def compose(self):
+        with Vertical():
+            yield Label(self.title)
+            with VerticalScroll(id="factory-implementation-fields"):
+                for key, label, limit in _IMPLEMENTATION_FIELDS:
+                    yield Label(label)
+                    yield Input(max_length=limit, id=f"factory-implementation-{key}")
+                yield Label("Implementation goal (up to 1024 UTF-8 bytes)")
+                yield _ImplementationGoal(id="factory-implementation-goal")
+            yield Static("", id="factory-form-status", markup=False)
+            with Horizontal():
+                yield Button(
+                    "Start implementation", id="factory-form-submit", variant="primary"
                 )
+                yield Button("Cancel", id="factory-form-cancel")
+
+    def _clear_goal(self):
+        for goal in self.query(_ImplementationGoal):
+            goal.load_text("")
+        self.clear_selection()
+
+    def action_cancel(self):
+        self._clear_goal()
+        super().action_cancel()
+
+    def expire(self):
+        self._clear_goal()
+        super().expire()
+
+    def submit(self):
+        values = {
+            key: self.query_one(f"#factory-implementation-{key}", Input).value.strip()
+            for key, _, _ in _IMPLEMENTATION_FIELDS
+        }
+        goal = self.query_one(_ImplementationGoal).text
+        error = _implementation_form_error(values, goal)
+        if error:
+            self.query_one("#factory-form-status", Static).update(error)
+            return
+        self._clear_goal()
+        self.dismiss({**values, "goal": goal})
 
 
 class _FactoryAction(Button):
@@ -216,6 +355,7 @@ class _FindingRequest:
     ready: object
     run_id: str
     role: str
+    label: str
     session_id: str
     model: str
 
@@ -251,9 +391,7 @@ class _FactoryFindings(ModalScreen):
 
     def compose(self):
         with Vertical():
-            yield Label(
-                f"{_FINDINGS_ROLES[self.request.role]} findings · {self.request.run_id}"
-            )
+            yield Label(f"{self.request.label} findings · {self.request.run_id}")
             with VerticalScroll(id="factory-findings-scroll"):
                 yield Static(
                     "Loading verified findings…",
@@ -339,6 +477,7 @@ class FactoryPanel(Vertical, can_focus=True):
             for action, label in (
                 ("start_review", "Start review"),
                 ("verify_review", "Verify start"),
+                (_IMPLEMENTATION_START, _FORMS[_IMPLEMENTATION_START][0]),
                 ("configure_review", "Review models"),
                 ("pause_queue", "Pause queue"),
                 ("resume_queue", "Resume queue"),
@@ -351,8 +490,8 @@ class FactoryPanel(Vertical, can_focus=True):
         yield Static("", id="factory-start-status", markup=False)
         yield DataTable(id="factory-runs", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="factory-findings"):
-            for role, label in _FINDINGS_ROLES.items():
-                yield _FactoryAction(f"{label} findings", id=f"factory-findings-{role}")
+            for role in ("coder", "reviewer", "independent_reviewer"):
+                yield _FactoryAction("Findings", id=f"factory-findings-{role}")
         with VerticalScroll(id="factory-details-scroll"):
             yield Static("", id="factory-run-details", markup=False)
 
@@ -433,13 +572,15 @@ class FactoryPanel(Vertical, can_focus=True):
             self._render_controls(self._current_run())
         else:
             self._apply_snapshot(snapshot)
-        started = self._runs.get(self._started_run)
-        if started is not None:
-            self._started_run = None
-            if started.get("workflow") == "diff-review":
-                table = self.query_one(DataTable)
-                table.move_cursor(row=table.get_row_index(started["id"]))
-                self._render_run()
+        if self._started_run is not None:
+            run_id, workflow = self._started_run
+            started = self._runs.get(run_id)
+            if started is not None:
+                self._started_run = None
+                if started.get("workflow") == workflow:
+                    table = self.query_one(DataTable)
+                    table.move_cursor(row=table.get_row_index(run_id))
+                    self._render_run()
 
     def _apply_snapshot(self, snapshot):
         if snapshot == self._snapshot:
@@ -489,6 +630,12 @@ class FactoryPanel(Vertical, can_focus=True):
         self.app._update_text("#factory-summary", summary)
         workflows = []
         for flow in _records(view, "workflows"):
+            if flow.get("id") == _IMPLEMENTATION:
+                if self._v1(flow.get("version")):
+                    workflows.append(
+                        "Verified Python implementation · Models chosen per run"
+                    )
+                continue
             models = flow.get("models")
             if isinstance(models, dict):
                 workflows.append(
@@ -528,24 +675,34 @@ class FactoryPanel(Vertical, can_focus=True):
         lines = ["No Factory runs."]
         if run is not None:
             heading = f"{_field(run, 'label', run['id'])} · {_field(run, 'state')}"
-            proposal = run.get("workflow") == "patch-proposal"
-            if proposal and run.get("base"):
+            workflow = run.get("workflow")
+            proposal = workflow == "patch-proposal"
+            implementation = workflow == _IMPLEMENTATION
+            if (proposal or implementation) and run.get("base"):
                 heading += f" · Base: {_field(run, 'base')}"
             elif run.get("base") and run.get("head"):
                 heading += f" · {_field(run, 'base')} → {_field(run, 'head')}"
             lines = [heading]
             if run.get("cancel_requested") is True:
                 lines.append("Cancellation requested.")
-            if proposal:
-                lines.extend(self._proposal_details(run))
+            if proposal or implementation:
+                lines.extend(self._proposal_details(run, implementation=implementation))
+                if implementation and (
+                    reason := _IMPLEMENTATION_REASONS.get(_field(run, "reason", ""))
+                ):
+                    lines.append(reason)
             elif reason := _RUN_REASONS.get(_field(run, "reason", "")):
                 lines.append(reason)
             steps = _records(run, "steps")
             stages = None
-            if run.get("workflow") == "diff-review" and "workflow_version" in run:
-                stages = self._review_stage_details(run, steps)
+            if (
+                isinstance(workflow, str)
+                and workflow in _STAGE_IDS
+                and "workflow_version" in run
+            ):
+                stages = self._stage_details(run, steps, workflow)
                 if stages is None:
-                    lines.append("Versioned review stages unavailable.")
+                    lines.append("Versioned workflow stages unavailable.")
             if stages is not None:
                 lines.extend(stages)
             else:
@@ -575,30 +732,48 @@ class FactoryPanel(Vertical, can_focus=True):
             lines.append(f"  Session: {session}")
         return lines
 
-    def _review_stage_details(self, run, steps):
+    @staticmethod
+    def _v1(version):
+        return type(version) is int and version == 1
+
+    def _workflow_stages(self, run, workflow):
         version = run.get("workflow_version")
         stages = _records(run, "stages")
         if (
-            type(version) is not int
-            or version != 1
-            or tuple(stage.get("id") for stage in stages) != _REVIEW_STAGE_IDS
+            not self._v1(version)
+            or tuple(stage.get("id") for stage in stages) != _STAGE_IDS[workflow]
         ):
+            return None
+        return stages
+
+    def _stage_details(self, run, steps, workflow):
+        stages = self._workflow_stages(run, workflow)
+        if stages is None:
             return None
         labels = {stage["id"]: _field(stage, "label", stage["id"]) for stage in stages}
         roles = {
             step["id"]: step
             for step in steps
-            if isinstance(step.get("id"), str) and step["id"] in _FINDINGS_ROLES
+            if isinstance(step.get("id"), str) and step["id"] in labels
         }
-        lines = [f"Review stages · workflow v{version}"]
+        name = "Implementation" if workflow == _IMPLEMENTATION else "Review"
+        lines = [f"{name} stages · workflow v{run['workflow_version']}"]
         for stage in stages:
             stage_id = stage["id"]
-            line = (
-                f"{labels[stage_id]} · {_field(stage, 'state', 'Unknown').capitalize()}"
-            )
+            line = f"{labels[stage_id]} · {_field(stage, 'state', 'Unknown').replace('_', ' ').capitalize()}"
             step = roles.get(stage_id)
             if step is not None:
                 line += f" · {_field(step, 'model')}"
+            outcome = stage.get("outcome")
+            if outcome in (
+                "accepted",
+                "changes_requested",
+                "passed",
+                "failed",
+                "unverified",
+                "cancelled",
+            ):
+                line += f" · {outcome.replace('_', ' ').capitalize()}"
             lines.append(line)
             dependencies = stage.get("depends_on")
             if not isinstance(dependencies, list) or not all(
@@ -613,8 +788,7 @@ class FactoryPanel(Vertical, can_focus=True):
                 lines.extend(self._step_context(step))
         return lines
 
-    @staticmethod
-    def _proposal_details(run):
+    def _proposal_details(self, run, *, implementation=False):
         digest = run.get("digest")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             digest = ""
@@ -647,6 +821,15 @@ class FactoryPanel(Vertical, can_focus=True):
             lines.append(
                 f"To retire the record from the host: oc-box factory retire-edit {run_id}"
             )
+        if implementation:
+            if (
+                digest
+                and image
+                and result == "passed"
+                and run.get("patch_available") is True
+            ):
+                lines.extend(self._implementation_host_actions(run, digest))
+            return lines
         if run.get("patch_available") is True:
             lines.append(
                 f"From the project directory on the host: oc-box factory inspect-edit {run_id}"
@@ -662,6 +845,39 @@ class FactoryPanel(Vertical, can_focus=True):
                 )
         return lines
 
+    def _implementation_host_actions(self, run, digest):
+        stages = self._workflow_stages(run, _IMPLEMENTATION)
+        state = run.get("state")
+        if (
+            stages is None
+            or state not in ("awaiting_approval", "approved")
+            or not all(stage.get("state") == "complete" for stage in stages[:-1])
+        ):
+            return []
+        outcomes = {stage["id"]: stage.get("outcome") for stage in stages}
+        if (
+            outcomes["reviewer"] != "accepted"
+            or outcomes["independent_reviewer"] != "accepted"
+            or outcomes["test"] != "passed"
+        ):
+            return []
+        run_id = run["id"]
+        lines = [
+            "From the project directory on the host:",
+            f"  oc-box factory inspect-edit {run_id}",
+        ]
+        if (
+            state == "awaiting_approval"
+            and stages[-1].get("state") == "awaiting_approval"
+        ):
+            lines.extend(
+                [
+                    "After inspecting and matching the displayed digest:",
+                    f"  oc-box factory approve-edit {run_id} --digest {digest}",
+                ]
+            )
+        return lines
+
     def _has_capability(self, action):
         if self._ready is None or self.app.demo or _generation(self._snapshot) is None:
             return False
@@ -671,6 +887,11 @@ class FactoryPanel(Vertical, can_focus=True):
     def _supports(self, action):
         if self.app.read_only:
             return False
+        if action == _IMPLEMENTATION_START:
+            return self._has_capability("start_workflow") and any(
+                flow.get("id") == _IMPLEMENTATION and self._v1(flow.get("version"))
+                for flow in _records(self._snapshot or {}, "workflows")
+            )
         if action == "verify_review":
             return self._pending_review() is not None and self._has_capability(
                 "start_workflow"
@@ -706,10 +927,13 @@ class FactoryPanel(Vertical, can_focus=True):
         if action == "cancel_run":
             return (
                 run.get("state") in ("queued", "running")
-                and run.get("cancel_requested") is not True
-            )
+                or (
+                    run.get("workflow") == _IMPLEMENTATION
+                    and run.get("state") == "awaiting_approval"
+                )
+            ) and run.get("cancel_requested") is not True
         return (
-            run.get("workflow") != "patch-proposal"
+            run.get("workflow") not in ("patch-proposal", _IMPLEMENTATION)
             and run.get("state") == "uncertain"
             and any(
                 step.get("state") in ("submitting", "running", "uncertain")
@@ -728,7 +952,7 @@ class FactoryPanel(Vertical, can_focus=True):
             offered = self._supports(action) and not (
                 action == "reconcile_run"
                 and run is not None
-                and run.get("workflow") == "patch-proposal"
+                and run.get("workflow") in ("patch-proposal", _IMPLEMENTATION)
             )
             target = run["id"] if action in _RUN_ACTIONS and run else None
             if action == "verify_review":
@@ -820,9 +1044,15 @@ class FactoryPanel(Vertical, can_focus=True):
         if (
             not self._has_capability("finding_target")
             or run is None
-            or run.get("workflow") != "diff-review"
             or not _valid_run_id(run.get("id"))
         ):
+            return None
+        workflow = run.get("workflow")
+        if not isinstance(workflow, str) or role not in _FINDINGS_ROLES.get(
+            workflow, {}
+        ):
+            return None
+        if workflow == _IMPLEMENTATION and not self._v1(run.get("workflow_version")):
             return None
         steps = [step for step in _records(run, "steps") if step.get("id") == role]
         if len(steps) != 1 or steps[0].get("state") != "complete":
@@ -834,14 +1064,23 @@ class FactoryPanel(Vertical, can_focus=True):
             and isinstance(model, str)
             and model
         ):
-            return _FindingRequest(self._ready, run["id"], role, session_id, model)
+            return _FindingRequest(
+                self._ready,
+                run["id"],
+                role,
+                _FINDINGS_ROLES[workflow][role],
+                session_id,
+                model,
+            )
         return None
 
     def _render_findings(self, run):
         actions = self.query_one("#factory-findings")
-        requests = {role: self._finding_request(run, role) for role in _FINDINGS_ROLES}
-        for role, request in requests.items():
-            button = actions.query_one(f"#factory-findings-{role}", _FactoryAction)
+        requests = {}
+        for button in actions.query(_FactoryAction):
+            role = button.id.removeprefix("factory-findings-")
+            request = self._finding_request(run, role)
+            requests[role] = request
             if (
                 request is None
                 and self.screen.focused is button
@@ -851,6 +1090,8 @@ class FactoryPanel(Vertical, can_focus=True):
                 self.screen.set_focus(table if table.display else self)
             button.request = request
             button.display = request is not None
+            if request is not None:
+                button.label = f"{request.label} findings"
         actions.display = any(requests.values())
         for screen in self.app.screen_stack:
             if isinstance(screen, _FactoryFindings) and (
@@ -888,7 +1129,17 @@ class FactoryPanel(Vertical, can_focus=True):
             return
         _, action, target = request
         form = "start_review" if action in _START_ACTIONS else action
-        if form in _FORMS:
+        if action == _IMPLEMENTATION_START:
+            # Framework input events are visible to Textual developer logging.
+            if constants.LOG_FILE or constants.DEBUG or self.app.devtools is not None:
+                self.app._message(
+                    "Python implementation input is unavailable while Textual developer logging is enabled."
+                )
+                return
+            self.app.push_screen(
+                _ImplementationForm(), lambda payload: self._submit(request, payload)
+            )
+        elif form in _FORMS:
             models = self._review_models()
             if form == "start_review" and not all(models.values()):
                 return
@@ -947,7 +1198,10 @@ class FactoryPanel(Vertical, can_focus=True):
         )
 
     def _submit(self, request, payload):
-        if payload is None or not self._can_submit(request):
+        if payload is None:
+            return
+        if not self._can_submit(request):
+            payload.pop("goal", None)
             return
         generation = _generation(self._snapshot)
         self._started_run = None
@@ -956,7 +1210,12 @@ class FactoryPanel(Vertical, can_focus=True):
         self._render_controls(self._current_run())
         self._call_action(self._scope, request, payload, generation)
 
-    @work(thread=True, group="factory-action", exit_on_error=False)
+    @work(
+        thread=True,
+        group="factory-action",
+        exit_on_error=False,
+        description="Factory action",
+    )
     def _call_action(self, scope, request, payload, generation):
         app = self.app
         ready, action, target = request
@@ -984,6 +1243,15 @@ class FactoryPanel(Vertical, can_focus=True):
                             generation=generation,
                             state_root=state_root,
                         )
+                    elif action == _IMPLEMENTATION_START:
+                        reply = client.start_implementation_workflow(
+                            scope[0],
+                            **payload,
+                            source="textual",
+                            request_key=client.new_review_request_key(generation),
+                            expected_generation=generation,
+                            state_root=state_root,
+                        )
                     else:
                         reply = client.call(
                             scope[0],
@@ -993,7 +1261,10 @@ class FactoryPanel(Vertical, can_focus=True):
                             expected_generation=generation,
                         )
                     if isinstance(reply, dict):
-                        if action in _START_ACTIONS or action == "verify_review":
+                        if action in _START_ACTIONS or action in (
+                            "verify_review",
+                            _IMPLEMENTATION_START,
+                        ):
                             candidate = reply.get("run_id")
                             if _valid_run_id(candidate):
                                 run_id = candidate
@@ -1004,6 +1275,9 @@ class FactoryPanel(Vertical, can_focus=True):
                     outcome = getattr(error, "code", "unverified")
         except Exception:
             pass
+        finally:
+            if action == _IMPLEMENTATION_START:
+                payload.pop("goal", None)
         if app.is_running:
             app.call_from_thread(
                 self._finish_action, scope, ready, action, approval, outcome, run_id
@@ -1025,9 +1299,14 @@ class FactoryPanel(Vertical, can_focus=True):
         if same_view:
             self._awaiting_refresh = True
         if current:
-            self._started_run = run_id
+            implementation = action == _IMPLEMENTATION_START
+            workflow = _IMPLEMENTATION if implementation else "diff-review"
+            self._started_run = (run_id, workflow) if run_id is not None else None
             if run_id is not None:
-                message = f"Review start confirmed: {run_id}."
+                name = "Implementation" if implementation else "Review"
+                message = f"{name} start confirmed: {run_id}."
+            elif implementation and outcome in ("unverified", "storage"):
+                message = "Implementation start unconfirmed. Check the run list before starting again."
             elif approval is not None and self._pending_review() is approval:
                 message = "Review start unconfirmed; its approved request is retained."
             else:
