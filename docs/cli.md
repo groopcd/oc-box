@@ -4760,6 +4760,13 @@ oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
 oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 ```
 
+### --factory
+
+Enable the Factory menu for an owning, foreground `oc-box start` launch with
+stock OpenCode V2. Use `/factory` or **Open Factory** in the terminal command
+palette. A running owner is required, and starting a review requires a host
+confirmation of the exact inputs. The option applies to this launch only.
+
 ### --features-sidebar
 
 V2-only, for an **owning** `start` (the default command) or `reset` launch, or

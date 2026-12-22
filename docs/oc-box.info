@@ -5226,7 +5226,16 @@ preferences --live-history-sync-sidebar off’.
      oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
      oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 
-5.88 -features-sidebar
+5.88 -factory
+=============
+
+Enable the Factory menu for an owning, foreground ‘oc-box start’ launch
+with stock OpenCode V2.  Use ‘/factory’ or **Open Factory** in the
+terminal command palette.  A running owner is required, and starting a
+review requires a host confirmation of the exact inputs.  The option
+applies to this launch only.
+
+5.89 -features-sidebar
 ======================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5245,7 +5254,7 @@ startup flags.
      oc-box preferences --project ~/devel/demo --features-sidebar on
      oc-box start --project ~/devel/demo --features-sidebar
 
-5.89 -no-features-sidebar
+5.90 -no-features-sidebar
 =========================
 
 V2-only, for an **owning** ‘start’ (the default command) or ‘reset’
@@ -5259,7 +5268,7 @@ launching a workspace, use ‘oc-box preferences --features-sidebar off’.
      oc-box start --project ~/devel/demo --no-features-sidebar
      oc-box reset --project ~/devel/demo --no-features-sidebar
 
-5.90 -env-secret NAME
+5.91 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -5272,7 +5281,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.91 -vault-secret NAME
+5.92 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -5284,7 +5293,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.92 -clear-credentials
+5.93 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -5296,7 +5305,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.93 -output FILE
+5.94 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -5306,7 +5315,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.94 -portable
+5.95 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -5317,7 +5326,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.95 -recipient AGE_KEY
+5.96 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -5328,7 +5337,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.96 -host
+5.97 -host
 ==========
 
 For ‘backup’, include the [host migration
@@ -5339,14 +5348,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.97 -opencode-auth-export FILE
+5.98 -opencode-auth-export FILE
 ===============================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.98 -include-opencode
+5.99 -include-opencode
 ======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -5354,8 +5363,8 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.99 -identity FILE
-===================
+5.100 -identity FILE
+====================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
 identity file owned by the host user with private permissions, no
@@ -5365,7 +5374,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.100 -persisted
+5.101 -persisted
 ================
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -5375,7 +5384,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.101 -repair-interrupted
+5.102 -repair-interrupted
 =========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
@@ -5391,7 +5400,7 @@ PATH’ or ‘--workspace ID’ may accompany the option; it cannot be
 combined with ‘--persisted’ or other sync options.  See [Guided repair
 of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.102 -plan
+5.103 -plan
 ===========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -5399,7 +5408,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.103 -recreate
+5.104 -recreate
 ===============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -5408,7 +5417,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.104 -cpus NUMBER
+5.105 -cpus NUMBER
 ==================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -5420,7 +5429,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.105 -memory SIZE
+5.106 -memory SIZE
 ==================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -5434,7 +5443,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.106 -pids-limit NUMBER
+5.107 -pids-limit NUMBER
 ========================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -5444,7 +5453,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.107 -swap SIZE
+5.108 -swap SIZE
 ================
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -5453,7 +5462,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.108 -auto-pids-max N|off
+5.109 -auto-pids-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -5462,21 +5471,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.109 -auto-cpus-max N|off
+5.110 -auto-cpus-max N|off
 ==========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.110 -auto-memory-max SIZE|off
+5.111 -auto-memory-max SIZE|off
 ===============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.111 -auto-swap-max SIZE|off
+5.112 -auto-swap-max SIZE|off
 =============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -5484,7 +5493,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.112 -device MAPPING
+5.113 -device MAPPING
 =====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -5498,7 +5507,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.113 -podman-arg=-OPTION[=VALUE]
+5.114 -podman-arg=-OPTION[=VALUE]
 =================================
 
 Append one literal long-option token to the Podman create command before
@@ -5525,7 +5534,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.114 -clear-devices
+5.115 -clear-devices
 ====================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -5536,7 +5545,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.115 -clear-podman-args
+5.116 -clear-podman-args
 ========================
 
 Clear saved additional Podman options before appending replacements.
@@ -5546,7 +5555,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.116 -delete-sessions
+5.117 -delete-sessions
 ======================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -5555,7 +5564,7 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Example: ‘oc-box purge
 --workspace WORKSPACE_ID --delete-sessions’.
 
-5.117 -all
+5.118 -all
 ==========
 
 Purge-only.  Remove environment resources, recorded host session
@@ -5563,14 +5572,14 @@ archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
 Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.118 -y, -yes
+5.119 -y, -yes
 ==============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.119 -discard-guarded
+5.120 -discard-guarded
 ======================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -5581,7 +5590,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.120 -cleanup
+5.121 -cleanup
 ==============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -6973,19 +6982,19 @@ Node: Synopsis930
 Node: Description6882
 Node: Commands12862
 Node: Options210243
-Node: Lifecycle and persistence308799
-Node: Distribution images311218
-Node: Sessions and recovery316874
-Node: Devices and host permissions323560
-Node: Resource reports325917
-Node: Configuration and environment328257
-Node: Files339638
-Node: Exit status350548
-Node: Examples351956
-Node: Troubleshooting354124
-Node: Installation and manuals366791
-Node: Authors and license377375
-Node: See also377982
+Node: Lifecycle and persistence309147
+Node: Distribution images311566
+Node: Sessions and recovery317222
+Node: Devices and host permissions323908
+Node: Resource reports326265
+Node: Configuration and environment328605
+Node: Files339986
+Node: Exit status350896
+Node: Examples352304
+Node: Troubleshooting354472
+Node: Installation and manuals367139
+Node: Authors and license377723
+Node: See also378330
 
 End Tag Table
 

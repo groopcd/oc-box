@@ -1787,6 +1787,10 @@ oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
 oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 @end example
 
+@section --factory
+
+Enable the Factory menu for an owning, foreground @code{oc-box start} launch with stock OpenCode V2. Use @code{/factory} or **Open Factory** in the terminal command palette. A running owner is required, and starting a review requires a host confirmation of the exact inputs. The option applies to this launch only.
+
 @section --features-sidebar
 
 V2-only, for an **owning** @code{start} (the default command) or @code{reset} launch, or with @code{on|off} under @code{preferences}. Enables the right-sidebar @code{oc-box} features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves @code{features_sidebar: true} in host-only @code{ui-preferences.json} for future native V2 TUI clients. Enabled **by default**.
