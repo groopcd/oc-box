@@ -2780,7 +2780,7 @@ class Owner:
         return session
 
     def _select_default_session(self, *, admission):
-        """Return the default and whether live owner tabs authorized selection."""
+        """Return the default and whether tab evidence authorizes a replacement."""
         if __package__:
             from . import history_recovery, native_tabs, ui_state
         else:
@@ -2821,7 +2821,6 @@ class Owner:
                         return None, False
                 if live:
                     snapshot = native_tabs.Snapshot("valid", report.tabs)
-                    may_reselect = True
                 else:
                     snapshot = native_tabs.inspect(
                         self.box,
@@ -2831,6 +2830,12 @@ class Owner:
                     )
                 if snapshot.status == "invalid":
                     return None, False
+                replacement_verified = live or (
+                    admission
+                    and release in native_tabs.ATTACH_SAVED_TAB_RELEASES
+                    and snapshot.status == "valid"
+                )
+                may_reselect = may_reselect or replacement_verified
                 members = snapshot.tabs
                 if not may_reselect:
                     # A missing scope permits only a verified legacy binding.
@@ -2845,7 +2850,7 @@ class Owner:
                 ):
                     members = (previous,)
                 if not members:
-                    return None, live
+                    return None, replacement_verified
                 inventory = tab_inventory(
                     self.box, self.data, self.connection, members, **engine_options
                 )
@@ -2857,7 +2862,7 @@ class Owner:
                 )
                 return (
                     selected if may_reselect or selected == previous else None
-                ), live
+                ), replacement_verified
         except (
             self.box.BoxError,
             native_tabs.TabError,
@@ -2925,7 +2930,9 @@ class Owner:
                     # metadata I/O. Only attach retains it after the reply.
                     self.clients += 1
                     held = True
-                selected, live = self._select_default_session(admission=True)
+                selected, replacement_verified = self._select_default_session(
+                    admission=True
+                )
                 with self.condition:
                     if self.closing or self.child.poll() is not None:
                         stream.sendall(
@@ -2937,8 +2944,8 @@ class Owner:
                         in native_tabs.AUTO_RESUME_RELEASES
                     ):
                         self.session = selected
-                    elif not live and selected != self.session:
-                        # Without live proof keep only the original binding.
+                    elif not replacement_verified and selected != self.session:
+                        # Without qualified tab evidence retain only the binding.
                         selected = None
                     connection = dict(self.connection)
                 stream.sendall(

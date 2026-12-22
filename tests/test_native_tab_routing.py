@@ -336,28 +336,40 @@ class NativeTabRoutingTests(unittest.TestCase):
         inspect.assert_not_called()
         catalog.assert_not_called()
 
-    def test_live_owner_tabs_authorize_unaudited_attach_without_caching_a_binding(self):
-        data = {**self.data, "opencode_version": "2.7.42"}
+    def test_verified_tabs_authorize_attach_without_caching_a_binding(self):
+        for release, live in (("2.7.42", True), ("2.6.7", True), ("2.6.7", False)):
+            with self.subTest(release=release, live=live):
+                self._check_verified_attachment(release, live)
+
+    def _check_verified_attachment(self, release, live):
+        data = {**self.data, "opencode_version": release}
         owner = service.Owner(box, self.path, data)
         owner.connection = self.connection
         owner.child = Mock(**{"poll.return_value": None})
         owner.publish("ses_c")
         cases = (
-            (("ses_archived", "ses_child", "ses_b"), "ses_b"),
+            (("ses_archived", "ses_child", "ses_b", "ses_a"), "ses_b"),
+            (("ses_archived", "ses_child"), None),
             ((), None),
             (("ses_a", "ses_c"), "ses_c"),
         )
         for members, expected in cases:
             for action in ("info", "attach"):
                 with self.subTest(members=members, action=action):
-                    report = ui_state.Snapshot(
-                        "valid", tabs=members, source="owner-tui"
+                    report = (
+                        ui_state.Snapshot("valid", tabs=members, source="owner-tui")
+                        if live
+                        else ui_state.Snapshot("missing", reason="unavailable")
                     )
                     with (
                         patch.object(
                             ui_state, "read_snapshot", return_value=report
                         ) as read,
-                        patch.object(native_tabs, "inspect") as saved,
+                        patch.object(
+                            native_tabs,
+                            "inspect",
+                            return_value=native_tabs.Snapshot("valid", members),
+                        ) as saved,
                         patch.object(
                             service, "tab_inventory", return_value=self.inventory
                         ),
@@ -377,7 +389,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                     read.assert_called_once_with(
                         box, data, self.connection, timeout=2, owner_tabs=True
                     )
-                    saved.assert_not_called()
+                    self.assertEqual(saved.call_count, 0 if live else 1)
                     self.assertEqual(owner.session, "ses_c")
                     self.assertEqual(owner.clients, 0)
 
@@ -422,7 +434,7 @@ class NativeTabRoutingTests(unittest.TestCase):
                 None,
             ),
         }
-        data = {**self.data, "opencode_version": "2.6.7"}
+        data = {**self.data, "opencode_version": "2.7.42"}
         for action in ("info", "attach"):
             for name, (snapshot, native_reply, published, expected) in cases.items():
                 with self.subTest(action=action, case=name):
