@@ -196,6 +196,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const workflows = panel.querySelector("[data-factory-workflows]");
   const configure = panel.querySelector("[data-factory-configure]");
   const start = panel.querySelector("[data-factory-start]");
+  const implementationForm = panel.querySelector("[data-factory-implementation]");
+  const implementationStatus = panel.querySelector("[data-factory-implementation-status]");
   const feedback = panel.querySelector("[data-factory-feedback]");
   const startReceipt = panel.querySelector("[data-factory-start-receipt]");
   const startInputs = startReceipt.querySelector("[data-factory-start-inputs]");
@@ -216,6 +218,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   let selected = null, focusSelection = false;
   let finding = null;
   let pendingStart = null;
+  let unconfirmedImplementation = null;
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
   const watching = () => online() && !panel.hidden;
@@ -227,13 +230,16 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const sameScope = target => target && snapshot?.workspace_id === target.workspace_id &&
     snapshot.generation === target.generation;
   const selectedID = () => sameScope(selected) ? selected.run_id : null;
+  const implementationWorkflow = "python-implementation";
+  const implementationReviews = ["reviewer", "independent_reviewer"];
+  const reviewRole = (run, role) => run.workflow === "diff-review" ? ["coder", "reviewer"].includes(role) :
+    run.workflow === implementationWorkflow && run.workflow_version === 1 && implementationReviews.includes(role);
   const canReadFinding = (run, step) => has("finding_target") && runID(run.id) &&
-    run.workflow === "diff-review" && step.state === "complete" &&
-    ["coder", "reviewer"].includes(step.id) && step.model &&
+    reviewRole(run, step.id) && step.state === "complete" && step.model &&
     /^ses[A-Za-z0-9_-]{1,125}$/u.exec(step.session_id)?.[0] === step.session_id;
   const queueAction = () => snapshot?.paused ? "resume_queue" : "pause_queue";
   const canCancel = run => run.id && !run.cancel_requested && ["queued", "running"].includes(run.state);
-  const canReconcile = run => run.workflow !== "patch-proposal" && run.id &&
+  const canReconcile = run => !["patch-proposal", implementationWorkflow].includes(run.workflow) && run.id &&
     !run.cancel_requested && run.state === "uncertain" &&
     run.steps.some(step => ["submitting", "running", "uncertain"].includes(step.state));
   const runActions = [
@@ -251,6 +257,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     start_review: "Review queued. The steps show when the worker starts.",
     start_workflow: "Review queued. The steps show when the worker starts.",
     verify_workflow_start: "Review start verified.",
+    start_implementation: "Python implementation queued.",
     configure_review: "Review models saved.",
     pause_queue: "Queue paused.",
     resume_queue: "Queue resumed.",
@@ -261,6 +268,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     busy: "The Factory queue is full.",
     "models-required": "Choose two different provider/model IDs for the review.",
     "models-changed": "The Factory models changed. Review the current choices before queuing again.",
+    "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
+    "implementation-invalid": "Provide a full commit ID, a relative Python file path, a bounded goal, and a trusted local image ID.",
     refused: "Factory refused this action.",
     "request-conflict": "Factory has a receipt for different inputs. Check the latest runs.",
     "receipt-expired": "Factory no longer has the start receipt. Check the latest runs.",
@@ -269,7 +278,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const stageStates = {
     queued: "Queued", creating: "Creating session", submitting: "Submitting", running: "Running",
     complete: "Complete", failed: "Failed", cancelled: "Cancelled", uncertain: "Uncertain", blocked: "Blocked",
+    awaiting_approval: "Awaiting host approval",
   };
+  const stageOutcomes = { accepted: "Accepted", changes_requested: "Changes requested", passed: "Passed" };
   const modelInputs = [configure.elements.coder, configure.elements.reviewer];
 
   function element(tag, text) {
@@ -291,12 +302,20 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     card.append(element("p", `Isolated test: ${result || "Not available"}`));
     card.append(element("p", `Test image: ${image || "Not available"}`));
     if (!runID(run.id)) return;
-    if (run.state === "uncertain") {
+    const implementation = run.workflow === implementationWorkflow;
+    if (implementation) {
+      const stages = new Map(run.stages?.map(stage => [stage.id, stage]));
+      const verified = ["plan", "implement", ...implementationReviews, "test"].every(id => stages.get(id)?.state === "complete") &&
+        implementationReviews.every(role => stages.get(role)?.outcome === "accepted") && stages.get("test")?.outcome === "passed";
+      if (!digest || !image || !verified || result !== "passed" ||
+          !["awaiting_approval", "approved"].includes(run.state) ||
+          stages.get("approve")?.state !== (run.state === "approved" ? "complete" : "awaiting_approval")) return;
+    } else if (run.state === "uncertain") {
       card.append(element("p", `To retire the record from the host: oc-box factory retire-edit ${run.id}`));
     }
     if (run.patch_available === true) {
       card.append(element("p", `From the project directory on the host: oc-box factory inspect-edit ${run.id}`));
-      if (digest && ["awaiting_test", "test_failed"].includes(run.state)) {
+      if (!implementation && digest && ["awaiting_test", "test_failed"].includes(run.state)) {
         card.append(element("p", `From the project directory on the host: oc-box factory test-edit ${run.id} --digest ${digest} --image sha256:IMAGE_ID`));
       }
       if (digest && run.state === "awaiting_approval" && result === "passed") {
@@ -315,7 +334,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
 
   function appendRunSteps(card, run) {
     const graph = run.stages?.length ? run.stages : null;
-    if (run.workflow === "diff-review") {
+    if (run.workflow === "diff-review" || run.workflow === implementationWorkflow) {
       const version = run.workflow_version;
       const caption = version === undefined ? "Legacy review · workflow stages were not recorded." :
         graph ? `Workflow v${version} stages` : `Workflow v${version} · stage details unavailable.`;
@@ -336,7 +355,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       item.append(element("strong", entry.label || entry.id));
       const state = graph ? stageStates[entry.state] : entry.state;
       const activity = entry.state === "blocked" ? "" : step?.activity;
-      item.append(element("p", [step?.model, state, activity].filter(Boolean).join(" · ")));
+      item.append(element("p", [step?.model, state, stageOutcomes[entry.outcome], activity].filter(Boolean).join(" · ")));
       if (entry.depends_on?.length) {
         const labels = entry.depends_on.map(id => graph.find(row => row.id === id)?.label || id);
         const dependency = element("p", `Depends on: ${labels.join(", ")}`);
@@ -442,6 +461,11 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   function updateControls() {
     syncTab();
     start.hidden = !has(startAction());
+    implementationForm.hidden = !has("start_implementation");
+    implementationForm.querySelector("button").disabled = !mayWrite("start_implementation");
+    implementationStatus.textContent = !writing && unconfirmedImplementation &&
+      (!snapshot || snapshot.workspace_id === unconfirmedImplementation)
+      ? "Python implementation start could not be confirmed. Check the run list before starting again." : "";
     configure.hidden = !has("configure_review");
     pause.hidden = !has(queueAction());
     pause.disabled = !mayWrite(queueAction());
@@ -485,6 +509,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     configure.reset();
     for (const input of modelInputs) input.placeholder = "";
     start.reset();
+    implementationForm.reset();
     workflows.replaceChildren();
     runsTitle.hidden = true;
     runs.replaceChildren();
@@ -516,9 +541,12 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     const review = value.workflows.find(workflow => workflow.id === "diff-review");
     reviewModels = review?.models ?? {};
     for (const input of modelInputs) input.placeholder = reviewModels[input.name] || "provider/model";
-    workflows.replaceChildren(...value.workflows.map(workflow => element(
-      "li", `${workflow.label || workflow.id}${workflow.version ? ` v${workflow.version}` : ""} · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`,
-    )));
+    workflows.replaceChildren(...value.workflows.map(workflow => {
+      const label = `${workflow.label || workflow.id}${workflow.version ? ` v${workflow.version}` : ""}`;
+      const models = workflow.id === implementationWorkflow ? " · Choose models for each run" :
+        ` · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`;
+      return element("li", label + models);
+    }));
     const key = JSON.stringify([has("finding_target"), value.runs]);
     if (key !== runsKey) {
       runsKey = key;
@@ -528,10 +556,11 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
         const card = element("article");
         card.append(element("h4", run.label || run.workflow || run.id));
         const proposal = run.workflow === "patch-proposal";
-        const refs = proposal && run.base ? `Base: ${run.base}` :
+        const implementation = run.workflow === implementationWorkflow;
+        const refs = (proposal || implementation) && run.base ? `Base: ${run.base}` :
           run.base && run.head ? `${run.base} → ${run.head}` : run.head || run.base;
         card.append(element("p", [run.id, run.state, run.source, refs].filter(Boolean).join(" · ")));
-        if (run.workflow === "diff-review" && runID(run.id)) {
+        if ((run.workflow === "diff-review" || implementation) && runID(run.id)) {
           const button = element("button", "Select run");
           button.type = "button";
           button.dataset.factoryRun = run.id;
@@ -542,7 +571,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
           card.append(button);
         }
         if (run.cancel_requested) card.append(element("p", "Cancellation pending in the worker."));
-        if (proposal) appendProposalDetails(card, run);
+        if (proposal || implementation) appendProposalDetails(card, run);
         else if (Object.hasOwn(reasons, run.reason)) card.append(element("p", reasons[run.reason]));
         appendRunSteps(card, run);
         for (const [action, label, allowed] of runActions) {
@@ -588,22 +617,30 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   async function mutate(action, payload) {
     const verify = action === "verify_workflow_start";
     const durable = verify || action === "start_workflow";
+    const implementation = action === "start_implementation";
     if (!mayWrite(verify ? "start_workflow" : action)) return;
     const { generation, workspace_id } = snapshot;
     if (durable && (pendingStart !== payload || payload.workspace_id !== workspace_id)) return;
     const ticket = ++epoch;
     writing = needsRefresh = true;
+    if (implementation) unconfirmedImplementation = workspace_id;
     updateControls();
     feedback.textContent = "Submitting Factory action…";
     try {
-      const result = await runLive(21, JSON.stringify({ action, payload, generation }));
-      if (durable && (!watching() || epoch !== ticket || pendingStart !== payload)) return;
-      const starting = durable || action === "start_review";
+      const text = JSON.stringify({ action, payload, generation });
+      if (implementation) delete payload.goal;
+      const result = await runLive(21, text);
+      if ((durable || implementation) && (!watching() || epoch !== ticket)) return;
+      if (durable && pendingStart !== payload) return;
+      const starting = durable || implementation || action === "start_review";
       const admitted = starting && result?.status === "applied" && runID(result.run_id) &&
-        (!durable || (result.workspace_id === workspace_id && result.generation === generation &&
-          result.request_key === payload.request_key));
+        (!(durable || implementation) || (result.workspace_id === workspace_id && result.generation === generation)) &&
+        (!durable || result.request_key === payload.request_key);
       if (durable && (admitted || Object.hasOwn(refusedStarts, result?.status) || (!verify && result === null))) {
         pendingStart = null;
+      }
+      if (implementation && (admitted || Object.hasOwn(refusedStarts, result?.status) || result === null)) {
+        unconfirmedImplementation = null;
       }
       if (admitted) {
         if (selectedID() !== result.run_id) clearFindings();
@@ -616,18 +653,21 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       else if (result?.status === "applied" && (!starting || admitted)) {
         feedback.textContent = admitted ? `${accepted[action]} Run ${result.run_id}.` : accepted[action];
         if (action === "configure_review") configure.reset();
-        if (starting) start.reset();
+        if (implementation) implementationForm.reset();
+        else if (starting) start.reset();
       } else if (Object.hasOwn(refusedStarts, result?.status)) feedback.textContent = refusedStarts[result.status];
       else if (result === null) feedback.textContent = "Studio is busy. No Factory action was sent.";
+      else if (implementation) feedback.textContent = "";
       else if (durable) feedback.textContent = "Review start could not be confirmed. Verify the original review start.";
       else feedback.textContent = "Factory action could not be confirmed. Check the latest runs before trying again.";
     } catch {
       if (online() && epoch === ticket) {
-        feedback.textContent = durable ? "Review start could not be confirmed. Verify the original review start." :
+        feedback.textContent = implementation ? "" : durable ? "Review start could not be confirmed. Verify the original review start." :
           "Factory action could not be confirmed. Check the latest runs before trying again.";
       }
     } finally {
       writing = false;
+      if (implementation) updateControls();
       schedule(0);
     }
   }
@@ -672,6 +712,21 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   }, listenerOptions);
   verifyStart.addEventListener("click", event => {
     if (event.isTrusted && pendingStart && !verifyStart.disabled) void mutate("verify_workflow_start", pendingStart);
+  }, listenerOptions);
+  implementationForm.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!event.isTrusted || !mayWrite("start_implementation")) return;
+    const fields = implementationForm.elements;
+    const payload = { workspace_id: snapshot.workspace_id, goal: fields.goal.value };
+    if (new TextEncoder().encode(payload.goal).byteLength > 1024 || !payload.goal.trim()) {
+      feedback.textContent = "Enter a goal of at most 1,024 UTF-8 bytes.";
+      return;
+    }
+    for (const name of ["base", "path", "image", "implementer", "reviewer", "independent_reviewer"]) {
+      payload[name] = fields[name].value.trim();
+    }
+    fields.goal.value = "";
+    void mutate("start_implementation", payload);
   }, listenerOptions);
   configure.addEventListener("submit", event => {
     event.preventDefault();

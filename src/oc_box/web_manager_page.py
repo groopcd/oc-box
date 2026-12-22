@@ -93,6 +93,18 @@ _FACTORY = b"""\
     <label>Head ref <input name="head" required maxlength="256" autocomplete="off"></label>
     <button type="submit" disabled>Queue review</button>
   </form>
+  <form data-factory-implementation aria-labelledby="studio-factory-implementation-title" method="post" autocomplete="off" hidden>
+    <h3 id="studio-factory-implementation-title">Python implementation</h3>
+    <label>Full commit ID <input name="base" required maxlength="64" pattern="[0-9a-f]{40}|[0-9a-f]{64}"></label>
+    <label>Relative Python path <input name="path" required maxlength="200" placeholder="src/example.py"></label>
+    <label>Trusted local image ID <input name="image" required maxlength="71" pattern="sha256:[0-9a-f]{64}" placeholder="sha256:..."></label>
+    <label>Implementer model <input name="implementer" required maxlength="256" placeholder="provider/model"></label>
+    <label>Correctness reviewer model <input name="reviewer" required maxlength="256" placeholder="provider/model"></label>
+    <label>Independent regression reviewer model <input name="independent_reviewer" required maxlength="256" placeholder="provider/model"></label>
+    <label>Goal (up to 1,024 UTF-8 bytes) <textarea name="goal" required maxlength="1024" rows="3" spellcheck="false"></textarea></label>
+    <button type="submit" disabled>Start Python implementation</button>
+  </form>
+  <p data-factory-implementation-status role="status"></p>
   <p data-factory-feedback role="status"></p>
   <div data-factory-start-receipt hidden>
     <p data-factory-start-inputs></p>

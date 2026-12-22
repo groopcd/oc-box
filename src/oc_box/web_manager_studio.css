@@ -2335,11 +2335,18 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
   flex: 1 1 10rem;
 }
 
-#studio-factory form input {
+#studio-factory form input,
+#studio-factory form textarea {
   min-width: 0;
 }
 
+#studio-factory [data-factory-implementation] h3,
+#studio-factory [data-factory-implementation] label:has(textarea) {
+  flex-basis: 100%;
+}
+
 #studio-factory [data-factory-feedback]:empty,
+#studio-factory [data-factory-implementation-status]:empty,
 #studio-factory [data-factory-workflows]:empty,
 #studio-factory [data-factory-finding-status]:empty,
 #studio-factory [data-factory-finding-open-status]:empty {

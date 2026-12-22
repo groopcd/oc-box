@@ -65,7 +65,7 @@ import oc_box.web_studio_attach as attach
 import oc_box.web_named_protocol as wnp
 import oc_box.web_guest_duplex_exec as duplex_exec
 import oc_box.web_guest_duplex_worker as duplex_worker
-from oc_box import ui_state
+from oc_box import factory_client, ui_state
 from smoke_web_studio_live_v2 import start_native_server, native_api, seed_studio_history
 
 LONG_MD = (
@@ -261,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
             # Keep the synthetic queued prompts pending until the browser acts on them.
-            deadline = time.monotonic() + 40
+            deadline = time.monotonic() + 65
             while time.monotonic() < deadline:
                 if not native_api(url, pw, "GET", f"/api/session/{{s1}}/inbox")["data"]:
                     break
@@ -376,6 +376,10 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
 
             factory = {{"paused": False, "generation": "b" * 32}}
             models = {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}
+            implementation_models = {{"implementer": "fixture/writer", "reviewer": "fixture/checker",
+                                     "independent_reviewer": "fixture/regression"}}
+            implementations = []
+            implementation_keys = set()
 
             def stages(pin, coder, reviewer, collect):
                 return [
@@ -402,7 +406,9 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     "capabilities": ["pause_queue", "resume_queue", "start_workflow", "start_review", "cancel_run",
                                      "reconcile_run", "approve_edit", "test_edit", "finding_target"],
                     "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
-                                   "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}}]
+                                    "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}},
+                                   {{"id": "python-implementation", "version": 1,
+                                     "label": "Verified Python implementation", "model_roles": list(implementation_models)}}]
                                   + ([{{"id": "diff-review", "version": 1, "label": "Two-model diff review",
                                         "models": models if generation == "b" * 32 else {{**models, "reviewer": "fixture/updated"}}}}]
                                     if factory["paused"] else []),
@@ -437,11 +443,17 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                                "test_result": "unverified" if factory["paused"] else "failed",
                                "test_image": "sha256:" + "ef" * 32,
                                 "digest": "ab" * 32, "patch_available": True}}]
-                             + ([admitted_run] if factory.get("receipt") else []),
+                              + ([admitted_run] if factory.get("receipt") else []) + implementations,
                 }}
 
             def factory_findings(_box, path, data, run_id, role, *, expected_generation):
                 assert _box is box and path == ws_path and data["id"] == ws_data["id"]
+                if run_id == "F-0000000000000008":
+                    assert expected_generation == "c" * 32 and role in ("reviewer", "independent_reviewer")
+                    session = s1 if role == "reviewer" else s2
+                    return {{"run_id": run_id, "role": role, "session_id": session,
+                             "model": implementation_models[role], "text": "Implementation " + role + " finding: <em>literal</em>",
+                             "truncated": False}}
                 assert expected_generation == "b" * 32 and run_id == "F-0000000000000006"
                 text, session = {{
                     "coder": ("Coder finding: <b>literal</b> [link](https://example.invalid)", s2),
@@ -476,12 +488,50 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     factory["replace_after_snapshot"] = True
                 return {{"run_id": admitted_run["id"]}}
 
+            def factory_implementation(workspace_id, *, base, path, goal, image, implementer, reviewer,
+                                       independent_reviewer, source, request_key, expected_generation, state_root):
+                assert workspace_id == ws_data["id"] and state_root == box.state_root()
+                assert expected_generation == factory["generation"] == "c" * 32
+                assert source == "studio" and request_key.startswith(expected_generation + ".")
+                assert request_key not in implementation_keys and len(implementations) < 2
+                implementation_keys.add(request_key)
+                assert base == "a" * 40 and path == "pkg/example.py" and image == "sha256:" + "b" * 64
+                assert (implementer, reviewer, independent_reviewer) == tuple(implementation_models.values())
+                accepted = not implementations
+                run_id = "F-0000000000000008" if accepted else "F-0000000000000009"
+                assert goal == ("PRIVATE_FIRST_IMPLEMENTATION_GOAL" if accepted else "PRIVATE_LOST_IMPLEMENTATION_GOAL")
+                decision = "accepted" if accepted else "changes_requested"
+                implementations.append({{
+                    "id": run_id, "workflow": "python-implementation", "workflow_version": 1, "source": "studio",
+                    "label": "Verified Python implementation", "state": "awaiting_approval" if accepted else "changes_requested",
+                    "base": base, "path": path, "test_image": image, "test_result": "passed", "digest": "df" * 32,
+                    "goal": goal, "patch": "PRIVATE_IMPLEMENTATION_PATCH", "patch_available": True,
+                    "steps": [{{"id": role, "label": label, "model": model, "state": "complete", "session_id": session}}
+                              for role, label, model, session in (
+                                  ("plan", "Planner", implementer, s1), ("implement", "Implementer", implementer, s2),
+                                  ("reviewer", "Correctness reviewer", reviewer, s1),
+                                  ("independent_reviewer", "Independent regression reviewer", independent_reviewer, s2),
+                              )],
+                    "stages": [
+                        {{"id": "plan", "label": "Plan the one-file change", "depends_on": [], "state": "complete"}},
+                        {{"id": "implement", "label": "Seal the replacement", "depends_on": ["plan"], "state": "complete"}},
+                        {{"id": "reviewer", "label": "Correctness reviewer", "depends_on": ["implement"], "state": "complete", "outcome": "accepted"}},
+                        {{"id": "independent_reviewer", "label": "Independent regression reviewer", "depends_on": ["implement"],
+                          "state": "complete", "outcome": decision}},
+                        {{"id": "test", "label": "Run isolated Python tests", "depends_on": ["implement"], "state": "complete", "outcome": "passed"}},
+                        {{"id": "approve", "label": "Approve the exact candidate", "depends_on": ["reviewer", "independent_reviewer", "test"],
+                          "state": "awaiting_approval" if accepted else "blocked"}},
+                    ],
+                }})
+                return {{"run_id": run_id}}
+
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach, "_factory_client", return_value=SimpleNamespace( \\
-                      snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
-                      start_review_workflow=factory_start,
-                     FactoryError=ValueError)), \\
+                       snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
+                       start_review_workflow=factory_start,
+                       start_implementation_workflow=factory_implementation, MODEL=factory_client.MODEL,
+                       new_review_request_key=factory_client.new_review_request_key, FactoryError=ValueError)), \\
                  patch.object(attach.AttachedStudioOwner, "live_session_sidebar", fake_sidebar), \\
                  patch.object(attach.AttachedStudioOwner, "_collect_workspace_report", fake_workspace_report), \\
                  patch.object(limit_apply, "apply", fake_apply), \\
@@ -1045,6 +1095,118 @@ def run_browser_smoke(
                 expect(
                     factory_panel.get_by_text("Cancellation pending in the worker.")
                 ).to_be_visible()
+
+                implementation = factory_panel.locator("[data-factory-implementation]")
+                implementation_start = implementation.get_by_role(
+                    "button", name="Start Python implementation"
+                )
+                goal = implementation.locator("textarea")
+
+                def fill_implementation(goal_text):
+                    fields = {
+                        "base": "a" * 40,
+                        "path": "pkg/example.py",
+                        "image": "sha256:" + "b" * 64,
+                        "implementer": "fixture/writer",
+                        "reviewer": "fixture/checker",
+                        "independent_reviewer": "fixture/regression",
+                    }
+                    for field, value in fields.items():
+                        implementation.locator(f'input[name="{field}"]').fill(value)
+                    goal.fill(goal_text)
+
+                expect(implementation_start).to_be_enabled()
+                fill_implementation("PRIVATE_FIRST_IMPLEMENTATION_GOAL")
+                implementation_start.click()
+                expect(goal).to_be_empty()
+                verified_impl = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000008"
+                )
+                expect(
+                    verified_impl.get_by_role(
+                        "button", name="Select run F-0000000000000008"
+                    )
+                ).to_have_attribute("aria-pressed", "true")
+                expect(
+                    verified_impl.get_by_text("Plan the one-file change", exact=True)
+                ).to_be_visible()
+                expect(
+                    verified_impl.get_by_text(
+                        "Depends on: Correctness reviewer, Independent regression reviewer, Run isolated Python tests"
+                    )
+                ).to_be_visible()
+                expect(
+                    verified_impl.get_by_text("Awaiting host approval", exact=True)
+                ).to_be_visible()
+                expect(
+                    verified_impl.get_by_text(
+                        "oc-box factory inspect-edit F-0000000000000008", exact=False
+                    )
+                ).to_be_visible()
+                expect(
+                    verified_impl.get_by_text(
+                        "oc-box factory approve-edit F-0000000000000008 --digest "
+                        + "df" * 32,
+                        exact=False,
+                    )
+                ).to_be_visible()
+                for role, label in (
+                    ("reviewer", "Correctness reviewer"),
+                    ("independent_reviewer", "Independent regression reviewer"),
+                ):
+                    verified_impl.get_by_role(
+                        "button", name=f"View {label} findings"
+                    ).click()
+                    expect(findings.locator("pre")).to_have_text(
+                        f"Implementation {role} finding: <em>literal</em>"
+                    )
+                    expect(findings.locator("pre em")).to_have_count(0)
+                    expect(
+                        findings.locator("[data-factory-finding-open]")
+                    ).to_be_hidden()
+                expect(
+                    verified_impl.get_by_role("button", name="View Planner findings")
+                ).to_have_count(0)
+
+                fill_implementation("PRIVATE_LOST_IMPLEMENTATION_GOAL")
+                page.evaluate(
+                    "Object.assign(window.studioFixtureLostReceipt, {action: 21, count: 0})"
+                )
+                implementation_start.click()
+                expect(goal).to_be_empty()
+                expect(
+                    factory_panel.get_by_text(
+                        "Check the run list before starting again.", exact=False
+                    )
+                ).to_be_visible()
+                other_impl = factory_panel.locator("article").filter(
+                    has_text="F-0000000000000009"
+                )
+                expect(
+                    other_impl.get_by_role(
+                        "button", name="Select run F-0000000000000009"
+                    )
+                ).to_have_attribute("aria-pressed", "false")
+                expect(
+                    verified_impl.get_by_role(
+                        "button", name="Select run F-0000000000000008"
+                    )
+                ).to_have_attribute("aria-pressed", "true")
+                expect(
+                    other_impl.get_by_text("approve-edit", exact=False)
+                ).to_have_count(0)
+                expect(verify).to_be_hidden()
+                for private in (
+                    "PRIVATE_FIRST_IMPLEMENTATION_GOAL",
+                    "PRIVATE_LOST_IMPLEMENTATION_GOAL",
+                    "PRIVATE_IMPLEMENTATION_PATCH",
+                ):
+                    expect(
+                        factory_panel.get_by_text(private, exact=False)
+                    ).to_have_count(0)
+                assert page.evaluate("window.studioFixtureLostReceipt.count") == 1
+                page.evaluate("window.studioFixtureLostReceipt.action = 0")
+
                 page.evaluate("window.studioFixtureHeldFactory.armed = true")
                 page.wait_for_function(
                     "() => window.studioFixtureHeldFactory.release !== null",
@@ -2003,6 +2165,7 @@ def run_browser_smoke(
                     "factory_offline_selection_and_stale_reply_fence": True,
                     "factory_exact_admission_findings_and_native_open": True,
                     "factory_versioned_stages_and_lost_start_receipt": True,
+                    "factory_python_implementation_findings_and_host_approval": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
                     "status_refresh_while_transcript_held": True,

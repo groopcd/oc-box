@@ -41,6 +41,96 @@ from oc_box.web_manager_operations import Operation, State
 from oc_box.web_manager_stock_session import selected_session
 
 
+def _implementation_fixture(workspace_id):
+    models = {
+        "implementer": "fixture/writer",
+        "reviewer": "fixture/checker",
+        "independent_reviewer": "fixture/regression",
+    }
+    goal = "PRIVATE_SYNTHETIC_GOAL\nPreserve the original request."
+    inputs = {
+        "workspace_id": workspace_id,
+        "base": "a" * 40,
+        "path": "pkg/example.py",
+        "goal": goal,
+        "image": "sha256:" + "b" * 64,
+        **models,
+    }
+    run = {
+        "id": "F-0000000000000008",
+        "workflow": "python-implementation",
+        "workflow_version": 1,
+        "source": "studio",
+        "state": "awaiting_approval",
+        "base": inputs["base"],
+        "path": inputs["path"],
+        "test_image": inputs["image"],
+        "test_result": "passed",
+        "digest": "d" * 64,
+        "patch_available": True,
+        "goal": goal,
+        "patch": "PRIVATE_SYNTHETIC_PATCH",
+        "steps": [
+            {
+                "id": role,
+                "model": model,
+                "state": "complete",
+                "session_id": "ses_" + role,
+            }
+            for role, model in {
+                "plan": models["implementer"],
+                "implement": models["implementer"],
+                "reviewer": models["reviewer"],
+                "independent_reviewer": models["independent_reviewer"],
+            }.items()
+        ],
+        "stages": [
+            {"id": "plan", "depends_on": [], "state": "complete"},
+            {"id": "implement", "depends_on": ["plan"], "state": "complete"},
+            {
+                "id": "reviewer",
+                "depends_on": ["implement"],
+                "state": "complete",
+                "outcome": "accepted",
+            },
+            {
+                "id": "independent_reviewer",
+                "depends_on": ["implement"],
+                "state": "complete",
+                "outcome": "accepted",
+            },
+            {
+                "id": "test",
+                "depends_on": ["implement"],
+                "state": "complete",
+                "outcome": "passed",
+            },
+            {
+                "id": "approve",
+                "depends_on": ["reviewer", "independent_reviewer", "test"],
+                "state": "awaiting_approval",
+            },
+        ],
+    }
+    view = {
+        "workspace_id": workspace_id,
+        "generation": "b" * 32,
+        "ready": True,
+        "paused": False,
+        "capabilities": [
+            "start_workflow",
+            "finding_target",
+            "inspect_edit",
+            "approve_edit",
+        ],
+        "workflows": [
+            {"id": "python-implementation", "version": 1, "model_roles": list(models)}
+        ],
+        "runs": [run],
+    }
+    return inputs, view, run
+
+
 def _fake_terminal(answers=()):
     queue = list(answers)
     written = []
@@ -561,6 +651,245 @@ class AttachedStudioOwnerTests(unittest.TestCase):
         self.assertNotIn("private", valid["stages"][0])
         self.assertEqual(malformed["stages"], [])
         self.assertEqual(malformed["steps"], legacy["steps"])
+
+    def test_factory_implementation_start_checks_inputs_and_keeps_goal_out_of_receipts(
+        self,
+    ):
+        owner = self._make_owner()
+        wid = owner.identity.workspace_id
+        inputs, view, run = _implementation_fixture(wid)
+        generation = view["generation"]
+        key = generation + "." + "c" * 32
+        client = SimpleNamespace(
+            FactoryError=factory_client.FactoryError,
+            MODEL=factory_client.MODEL,
+            new_review_request_key=Mock(return_value=key),
+            snapshot=Mock(return_value=view),
+            start_implementation_workflow=Mock(return_value={"run_id": run["id"]}),
+        )
+        check = Mock()
+
+        def action(name="start_implementation", expected=generation, **changes):
+            return owner.live_factory_action(
+                json.dumps(
+                    {
+                        "action": name,
+                        "generation": expected,
+                        "payload": {**inputs, **changes},
+                    }
+                ),
+                check=check,
+            )
+
+        with patch.object(attach, "_factory_client", return_value=client):
+            self.assertEqual(action(), {"status": "unavailable"})
+            owner._factory_local = True
+            self.assertEqual(action(expected="c" * 32), {"status": "unavailable"})
+            for changes in (
+                {"base": "main"},
+                {"path": "../example.py"},
+                {"goal": "é" * 513},
+                {"goal": "bad\0goal"},
+                {"image": "python:latest"},
+                {"workspace_id": "0" * 32},
+            ):
+                with self.subTest(changes=changes):
+                    self.assertEqual(
+                        action(**changes), {"status": "implementation-invalid"}
+                    )
+            self.assertEqual(
+                action(reviewer=inputs["implementer"] + "#variant"),
+                {"status": "implementation-models-required"},
+            )
+            self.assertEqual(action("verify_workflow_start"), {"status": "refused"})
+            self.assertEqual(action(request_key=key), {"status": "refused"})
+            for spec in (
+                [],
+                [{**view["workflows"][0], "version": 2}],
+                [{**view["workflows"][0], "model_roles": ["implementer", "reviewer"]}],
+            ):
+                client.snapshot.return_value = {**view, "workflows": spec}
+                self.assertEqual(action(), {"status": "refused"})
+            client.start_implementation_workflow.assert_not_called()
+            client.new_review_request_key.assert_not_called()
+
+            client.snapshot.return_value = view
+            self.assertEqual(
+                action(),
+                {
+                    "status": "applied",
+                    "run_id": run["id"],
+                    "workspace_id": wid,
+                    "generation": generation,
+                },
+            )
+            client.start_implementation_workflow.assert_called_once_with(
+                wid,
+                **{
+                    name: value
+                    for name, value in inputs.items()
+                    if name != "workspace_id"
+                },
+                source="studio",
+                request_key=key,
+                expected_generation=generation,
+                state_root=box.state_root(),
+            )
+            client.new_review_request_key.assert_called_once_with(generation)
+            client.snapshot.side_effect = [view, {**view, "generation": "c" * 32}]
+            self.assertEqual(action(), {"status": "unavailable"})
+            client.snapshot.side_effect = None
+            for other_run in (
+                {**run, "base": "0" * 40},
+                {**run, "path": "pkg/other.py"},
+                {**run, "test_image": "sha256:" + "0" * 64},
+                {
+                    **run,
+                    "steps": [
+                        {**step, "model": "fixture/other"} for step in run["steps"]
+                    ],
+                },
+            ):
+                client.snapshot.return_value = {**view, "runs": [other_run]}
+                self.assertEqual(action(), {"status": "unconfirmed"})
+            client.snapshot.return_value = view
+            client.start_implementation_workflow.reset_mock()
+            client.start_implementation_workflow.side_effect = (
+                factory_client.FactoryError("unverified")
+            )
+            self.assertEqual(action(), {"status": "unconfirmed"})
+            client.start_implementation_workflow.assert_called_once()
+
+    def test_factory_implementation_projects_metadata_and_completed_reviewer_findings_only(
+        self,
+    ):
+        owner = self._make_owner()
+        owner._factory_local = True
+        wid = owner.identity.workspace_id
+        inputs, view, run = _implementation_fixture(wid)
+        generation = view["generation"]
+        client = SimpleNamespace(
+            FactoryError=factory_client.FactoryError,
+            snapshot=Mock(return_value=view),
+            read_findings=Mock(),
+        )
+        check = Mock()
+        deadline = monotonic() + 10
+
+        def read(role, expected=generation):
+            return owner.live_factory_findings(
+                json.dumps(
+                    {
+                        "run_id": run["id"],
+                        "role": role,
+                        "generation": expected,
+                    }
+                ),
+                deadline=deadline,
+                check=check,
+            )
+
+        with (
+            patch.object(attach, "_factory_client", return_value=client),
+            patch.object(owner, "api_request") as native,
+        ):
+            snapshot = owner.live_factory_snapshot(check=check)["factory"]
+            projected = snapshot["runs"][0]
+            self.assertEqual(
+                snapshot["capabilities"],
+                ["start_workflow", "finding_target", "start_implementation"],
+            )
+            self.assertTrue(projected["patch_available"])
+            self.assertEqual(projected["stages"][3]["outcome"], "accepted")
+            self.assertEqual(projected["stages"][-1]["state"], "awaiting_approval")
+            self.assertNotIn("goal", projected)
+            self.assertNotIn("patch", projected)
+            for name, payload in (
+                ("inspect_edit", {"run_id": run["id"]}),
+                ("approve_edit", {"run_id": run["id"], "digest": run["digest"]}),
+            ):
+                self.assertEqual(
+                    owner.live_factory_action(
+                        json.dumps(
+                            {
+                                "action": name,
+                                "generation": generation,
+                                "payload": payload,
+                            }
+                        ),
+                        deadline=deadline,
+                        check=check,
+                    ),
+                    {"status": "refused"},
+                )
+            unsafe = {**run["stages"][3], "outcome": inputs["goal"]}
+            stages = [*run["stages"][:3], unsafe, *run["stages"][4:]]
+            client.snapshot.return_value = {**view, "runs": [{**run, "stages": stages}]}
+            self.assertNotIn(
+                "outcome",
+                owner.live_factory_snapshot(check=check)["factory"]["runs"][0][
+                    "stages"
+                ][3],
+            )
+            client.snapshot.return_value = view
+            for role in ("coder", "plan", "implement", "other"):
+                self.assertEqual(read(role), {"finding": None})
+            self.assertEqual(read("reviewer", "c" * 32), {"finding": None})
+            client.read_findings.assert_not_called()
+            for role in ("reviewer", "independent_reviewer"):
+                finding = {
+                    "run_id": run["id"],
+                    "role": role,
+                    "session_id": "ses_" + role,
+                    "model": inputs[role],
+                    "text": "Verified reviewer notes <literal>",
+                    "truncated": False,
+                }
+                client.read_findings.return_value = finding
+                self.assertEqual(
+                    read(role),
+                    {
+                        "workspace_id": wid,
+                        "generation": generation,
+                        "finding": finding,
+                        "can_open": False,
+                    },
+                )
+                client.read_findings.assert_called_with(
+                    box,
+                    self.path,
+                    owner.data,
+                    run["id"],
+                    role,
+                    expected_generation=generation,
+                )
+                self.assertEqual(
+                    owner.live_factory_action(
+                        json.dumps(
+                            {
+                                "action": "open_finding_session",
+                                "generation": generation,
+                                "payload": {
+                                    "run_id": run["id"],
+                                    "role": role,
+                                    "session_id": finding["session_id"],
+                                },
+                            }
+                        ),
+                        deadline=deadline,
+                        check=check,
+                    ),
+                    {"status": "unavailable"},
+                )
+            native.assert_not_called()
+            client.read_findings.reset_mock()
+            steps = [
+                {**step, "state": "running"} if step["id"] == "reviewer" else step
+                for step in run["steps"]
+            ]
+            client.snapshot.return_value = {**view, "runs": [{**run, "steps": steps}]}
+            self.assertEqual(read("reviewer"), {"finding": None})
+            client.read_findings.assert_not_called()
 
     def test_factory_findings_and_native_open_require_the_exact_current_step(self):
         owner = self._make_owner()

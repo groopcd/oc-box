@@ -123,10 +123,24 @@ _POLL_GONE = (
 )
 _TERMINAL_CHALLENGE_DOMAIN = b"oc-box/studio-manager/terminal-challenge/v1\0"
 _TERMINAL_DOMAIN = b"oc-box/studio-manager/terminal-selection/v1\0"
+_FACTORY_IMPLEMENTATION = "python-implementation"
+_FACTORY_IMPLEMENTATION_REVIEWS = ("reviewer", "independent_reviewer")
+_FACTORY_IMPLEMENTATION_MODELS = ("implementer", *_FACTORY_IMPLEMENTATION_REVIEWS)
 _FACTORY_ARGUMENTS = {
     "start_review": ({"base", "head", "coder", "reviewer"}, set()),
     "start_workflow": (
         {"base", "head", "coder", "reviewer", "request_key", "workspace_id"},
+        set(),
+    ),
+    "start_implementation": (
+        {
+            "workspace_id",
+            "base",
+            "path",
+            "goal",
+            "image",
+            *_FACTORY_IMPLEMENTATION_MODELS,
+        },
         set(),
     ),
     "configure_review": ({"coder", "reviewer"}, set()),
@@ -147,6 +161,18 @@ _FACTORY_REVIEW_STAGES = {
     "reviewer": ("pin-diff",),
     "collect-findings": ("coder", "reviewer"),
 }
+_FACTORY_IMPLEMENTATION_STAGES = {
+    "plan": (),
+    "implement": ("plan",),
+    "reviewer": ("implement",),
+    "independent_reviewer": ("implement",),
+    "test": ("implement",),
+    "approve": (*_FACTORY_IMPLEMENTATION_REVIEWS, "test"),
+}
+_FACTORY_STAGE_GRAPHS = {
+    "diff-review": _FACTORY_REVIEW_STAGES,
+    _FACTORY_IMPLEMENTATION: _FACTORY_IMPLEMENTATION_STAGES,
+}
 _FACTORY_STAGE_STATES = frozenset(
     {
         "queued",
@@ -158,6 +184,7 @@ _FACTORY_STAGE_STATES = frozenset(
         "cancelled",
         "uncertain",
         "blocked",
+        "awaiting_approval",
     }
 )
 _FACTORY_FINDING_MAX = 64 * 1024
@@ -259,11 +286,11 @@ def _factory_fields(row, *fields):
     return {key: _factory_text(row.get(key), 256) for key in fields}
 
 
-def _factory_review_stages(value):
-    if type(value) is not list or len(value) != len(_FACTORY_REVIEW_STAGES):
+def _factory_stages(value, graph):
+    if type(value) is not list or len(value) != len(graph):
         return []
     stages = []
-    for (stage_id, dependencies), row in zip(_FACTORY_REVIEW_STAGES.items(), value):
+    for (stage_id, dependencies), row in zip(graph.items(), value):
         dependencies = list(dependencies)
         if (
             type(row) is not dict
@@ -272,9 +299,18 @@ def _factory_review_stages(value):
         ):
             return []
         stage = _factory_fields(row, "id", "label", "state")
-        if stage["state"] not in _FACTORY_STAGE_STATES:
+        if stage["state"] not in _FACTORY_STAGE_STATES or (
+            stage["state"] == "awaiting_approval" and stage_id != "approve"
+        ):
             return []
         stage["depends_on"] = dependencies
+        if graph is _FACTORY_IMPLEMENTATION_STAGES:
+            outcome = _factory_text(row.get("outcome"), 24)
+            if (
+                stage_id in _FACTORY_IMPLEMENTATION_REVIEWS
+                and outcome in ("accepted", "changes_requested")
+            ) or (stage_id == "test" and outcome in _FACTORY_TEST_RESULTS):
+                stage["outcome"] = outcome
         stages.append(stage)
     return stages
 
@@ -303,12 +339,12 @@ def _factory_snapshot(client, workspace_id, state_root):
                 models if type(models) is dict else {}, "coder", "reviewer"
             ),
         }
-        if (
-            workflow["id"] == "diff-review"
-            and type(row.get("version")) is int
-            and row["version"] == 1
-        ):
-            workflow["version"] = 1
+        if type(row.get("version")) is int and row["version"] == 1:
+            if workflow["id"] == "diff-review" or (
+                workflow["id"] == _FACTORY_IMPLEMENTATION
+                and row.get("model_roles") == list(_FACTORY_IMPLEMENTATION_MODELS)
+            ):
+                workflow["version"] = 1
         workflows.append(workflow)
     runs = []
     for row in _factory_rows(value.get("runs"), 24):
@@ -327,16 +363,13 @@ def _factory_snapshot(client, workspace_id, state_root):
             ],
         }
         version = row.get("workflow_version")
-        if (
-            run["workflow"] == "diff-review"
-            and type(version) is int
-            and 0 < version <= 2**31 - 1
-        ):
+        graph = _FACTORY_STAGE_GRAPHS.get(run["workflow"])
+        if graph is not None and type(version) is int and 0 < version <= 2**31 - 1:
             run["workflow_version"] = version
             run["stages"] = (
-                _factory_review_stages(row.get("stages")) if version == 1 else []
+                _factory_stages(row.get("stages"), graph) if version == 1 else []
             )
-        if run["workflow"] == "patch-proposal":
+        if run["workflow"] in ("patch-proposal", _FACTORY_IMPLEMENTATION):
             digest = _factory_text(row.get("digest"), 64)
             image = _factory_text(row.get("test_image"), 71)
             result = _factory_text(row.get("test_result"), 10)
@@ -348,16 +381,22 @@ def _factory_snapshot(client, workspace_id, state_root):
                 test_result=result if result in _FACTORY_TEST_RESULTS else "",
             )
         runs.append(run)
+    advertised = [
+        name
+        for name in (*_FACTORY_ARGUMENTS, "finding_target")
+        if name != "start_implementation" and name in capabilities
+    ]
+    if "start_workflow" in advertised and any(
+        row["id"] == _FACTORY_IMPLEMENTATION and row.get("version") == 1
+        for row in workflows
+    ):
+        advertised.append("start_implementation")
     return {
         "workspace_id": workspace_id,
         "generation": generation,
         "ready": True,
         "paused": value["paused"],
-        "capabilities": [
-            name
-            for name in (*_FACTORY_ARGUMENTS, "finding_target")
-            if name in capabilities
-        ],
+        "capabilities": advertised,
         "workflows": workflows,
         "runs": runs,
     }
@@ -1904,7 +1943,7 @@ class AttachedStudioOwner:
             not self._factory_local
             or type(run_id) is not str
             or _FACTORY_RUN_ID.fullmatch(run_id) is None
-            or role not in _FACTORY_FINDING_ROLES
+            or role not in (*_FACTORY_FINDING_ROLES, *_FACTORY_IMPLEMENTATION_REVIEWS)
             or type(generation) is not str
             or _FACTORY_GENERATION.fullmatch(generation) is None
         ):
@@ -1924,15 +1963,27 @@ class AttachedStudioOwner:
         ):
             return None, None
         for run in snapshot["runs"]:
-            if run["id"] == run_id and run["workflow"] == "diff-review":
-                for step in run["steps"]:
-                    if (
-                        step["id"] == role
-                        and step["state"] == "complete"
-                        and step["model"]
-                        and valid_session(step["session_id"])
-                    ):
-                        return client, step
+            if run["id"] != run_id:
+                continue
+            workflow = run["workflow"]
+            if not (
+                (workflow == "diff-review" and role in _FACTORY_FINDING_ROLES)
+                or (
+                    workflow == _FACTORY_IMPLEMENTATION
+                    and run.get("workflow_version") == 1
+                    and role in _FACTORY_IMPLEMENTATION_REVIEWS
+                )
+            ):
+                break
+            for step in run["steps"]:
+                if (
+                    step["id"] == role
+                    and step["state"] == "complete"
+                    and step["model"]
+                    and valid_session(step["session_id"])
+                ):
+                    return client, {**step, "workflow": workflow}
+            break
         return None, None
 
     def _factory_finding_root(self, session_id, request):
@@ -1993,7 +2044,8 @@ class AttachedStudioOwner:
             return unavailable
         check()
         can_open = (
-            self._factory_finding_root(
+            step["workflow"] == "diff-review"
+            and self._factory_finding_root(
                 step["session_id"], self._live_read_api(deadline, check)
             )
             is not None
@@ -2014,7 +2066,11 @@ class AttachedStudioOwner:
             payload[key] for key in ("run_id", "role", "session_id")
         )
         _, step = self._factory_finding_context(run_id, role, generation, check)
-        if step is None or step["session_id"] != session_id:
+        if (
+            step is None
+            or step["workflow"] != "diff-review"
+            or step["session_id"] != session_id
+        ):
             return {"status": "unavailable"}
         request = self._live_read_api(deadline, check)
         metadata = self._factory_finding_root(session_id, request)
@@ -2029,7 +2085,15 @@ class AttachedStudioOwner:
         return {"status": "accepted" if accepted else "unconfirmed"}
 
     def _checked_factory_start(
-        self, client, state_root, generation, payload, result, check
+        self,
+        client,
+        state_root,
+        generation,
+        payload,
+        result,
+        check,
+        *,
+        workflow="diff-review",
     ):
         if (
             type(result) is not dict
@@ -2045,17 +2109,38 @@ class AttachedStudioOwner:
         if snapshot is None or snapshot["generation"] != generation:
             return {"status": "unavailable"}
         run = next((row for row in snapshot["runs"] if row["id"] == run_id), None)
+        implementation = workflow == _FACTORY_IMPLEMENTATION
+        if implementation:
+            models = {
+                "plan": payload["implementer"],
+                "implement": payload["implementer"],
+                **{role: payload[role] for role in _FACTORY_IMPLEMENTATION_REVIEWS},
+            }
+        else:
+            models = {role: payload[role] for role in _FACTORY_FINDING_ROLES}
         if (
             run is None
             or run["source"] != "studio"
-            or run["workflow"] != "diff-review"
+            or run["workflow"] != workflow
             or run.get("workflow_version") != 1
             or not run["stages"]
-            or len(run["steps"]) != len(_FACTORY_FINDING_ROLES)
-            or {step["id"]: step["model"] for step in run["steps"]}
-            != {role: payload[role] for role in _FACTORY_FINDING_ROLES}
+            or len(run["steps"]) != len(models)
+            or {step["id"]: step["model"] for step in run["steps"]} != models
         ):
             return {"status": "unconfirmed"}
+        if implementation:
+            if (
+                run["base"] != payload["base"]
+                or run["path"] != payload["path"]
+                or run["test_image"] != payload["image"]
+            ):
+                return {"status": "unconfirmed"}
+            return {
+                "status": "applied",
+                "run_id": run_id,
+                "workspace_id": workspace_id,
+                "generation": generation,
+            }
         pinned = run["stages"][0]["state"] == "complete"
         if pinned and (
             len(run["base"]) != len(run["head"])
@@ -2079,6 +2164,66 @@ class AttachedStudioOwner:
             "generation": generation,
             "request_key": payload["request_key"],
         }
+
+    def _start_factory_implementation(
+        self, client, state_root, generation, payload, check
+    ):
+        if __package__:
+            from . import factory_edit
+        else:
+            import factory_edit
+
+        workspace_id = self.identity.workspace_id
+        goal = payload.pop("goal")
+        if (
+            payload["workspace_id"] != workspace_id
+            or _FACTORY_OBJECT_ID.fullmatch(payload["base"]) is None
+            or not factory_edit.valid_path(payload["path"])
+            or not factory_edit.valid_goal(goal)
+            or _FACTORY_TEST_IMAGE.fullmatch(payload["image"]) is None
+        ):
+            return {"status": "implementation-invalid"}
+        start = getattr(client, "start_implementation_workflow", None)
+        new_key = getattr(client, "new_review_request_key", None)
+        if not (callable(start) and callable(new_key)):
+            return {"status": "refused"}
+        models = {role: payload[role] for role in _FACTORY_IMPLEMENTATION_MODELS}
+        if not all(client.MODEL.fullmatch(model) for model in models.values()) or len(
+            {model.partition("#")[0] for model in models.values()}
+        ) != len(models):
+            return {"status": "implementation-models-required"}
+        check()
+        try:
+            result = start(
+                workspace_id,
+                base=payload["base"],
+                path=payload["path"],
+                goal=goal,
+                image=payload["image"],
+                **models,
+                source="studio",
+                request_key=new_key(generation),
+                expected_generation=generation,
+                state_root=state_root,
+            )
+        except client.FactoryError as error:
+            code = getattr(error, "code", None)
+            if code == "invalid":
+                return {"status": "implementation-invalid"}
+            if code in ("busy", "implementation-models-required", "receipt-capacity"):
+                return {"status": code}
+            return {"status": "unconfirmed"}
+        finally:
+            del goal
+        return self._checked_factory_start(
+            client,
+            state_root,
+            generation,
+            payload,
+            result,
+            check,
+            workflow=_FACTORY_IMPLEMENTATION,
+        )
 
     def live_factory_action(self, text, *, deadline=None, check):
         """Recheck availability and the live capability immediately before a write."""
@@ -2106,7 +2251,9 @@ class AttachedStudioOwner:
             return {"status": "refused"}
         required, optional = _FACTORY_ARGUMENTS[action]
         if not required <= payload.keys() <= required | optional or any(
-            not _factory_text(value, 256).strip() for value in payload.values()
+            not _factory_text(value, 256).strip()
+            for name, value in payload.items()
+            if name != "goal"
         ):
             return {"status": "refused"}
         check()
@@ -2120,6 +2267,10 @@ class AttachedStudioOwner:
             return {"status": "unavailable"}
         if action not in snapshot["capabilities"]:
             return {"status": "refused"}
+        if action == "start_implementation":
+            return self._start_factory_implementation(
+                client, state_root, generation, payload, check
+            )
         if action == "start_workflow":
             key = payload["request_key"]
             if (
@@ -2161,7 +2312,7 @@ class AttachedStudioOwner:
             if action == "cancel_run" and run["state"] not in _FACTORY_ACTIVE_RUNS:
                 return {"status": "refused"}
             if action == "reconcile_run" and (
-                run["workflow"] == "patch-proposal"
+                run["workflow"] in ("patch-proposal", _FACTORY_IMPLEMENTATION)
                 or run["state"] != "uncertain"
                 or not any(
                     step["state"] in _FACTORY_UNSETTLED_STEPS for step in run["steps"]
