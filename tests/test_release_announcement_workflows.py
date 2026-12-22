@@ -144,17 +144,36 @@ class AnnouncementWorkflowTests(unittest.TestCase):
 
     def test_publication_runs_no_social_step_unless_requested(self):
         block = self.publisher.split("      run_linkedin:\n", 1)[1]
-        self.assertIn("default: false\n", block.split("      skip_linkedin:\n", 1)[0])
+        block = block.split("      skip_linkedin:\n", 1)[0]
+        # A string input would make "false" truthy in the job condition.
+        self.assertIn("type: boolean\n", block)
+        self.assertIn("default: false\n", block)
         # A release event has no inputs, so it can never request the step.
         for source in ("github.event.release.tag_name", "inputs.release_tag"):
             for tag in ("v1.6.99", "v1.7.250.dev0"):
                 context = self.context(**{source: tag})
                 with self.subTest(source=source, tag=tag):
                     self.assertFalse(evaluate(condition(self.hook), context))
-        called = self.linkedin.split("  workflow_call:\n", 1)[1]
-        called = called.split("  workflow_dispatch:\n", 1)[0]
-        self.assertIn("default: preview\n", called)
-        self.assertNotIn("default: announce", self.linkedin)
+        called = self.linkedin.split("      action:\n", 1)[1]
+        called = called.split("      release_tag:\n", 1)[0]
+        self.assertIn("required: true\n", called)
+        self.assertNotIn("default:", called)
+
+    def test_publication_is_the_only_automatic_route_to_linkedin(self):
+        workflows = (APP / ".github/workflows").glob("*.yml")
+        callers = [
+            path.name
+            for path in workflows
+            for _ in range(
+                path.read_text().count("uses: ./.github/workflows/linkedin.yml")
+            )
+        ]
+        self.assertEqual(callers, ["publish.yml"])
+        triggers = self.linkedin.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertEqual(
+            re.findall(r"^  (\w+):$", triggers, re.M),
+            ["workflow_call", "workflow_dispatch"],
+        )
 
     def test_requested_devel_publication_only_previews_without_key(self):
         for enabled in ("true", "false", ""):
@@ -520,17 +539,12 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                     **{
                         "needs.candidate.outputs.route": route,
                         "inputs.release_tag": tag,
+                        "inputs.run_linkedin": True,
                     }
                 )
                 self.assertFalse(evaluate(condition(self.hook), context))
 
-    def test_reusable_default_is_explicit_and_blank_or_preview_never_selects_posting(
-        self,
-    ):
-        call = self.linkedin.split("  workflow_call:\n", 1)[1].split(
-            "  workflow_dispatch:", 1
-        )[0]
-        self.assertRegex(call, r"action:\n(?:[^\n]*\n)*?        default: preview")
+    def test_blank_or_preview_action_never_selects_posting(self):
         for mode in ("", "preview", "channels", "announce", "reconcile", "invalid"):
             for enabled in ("true", "false"):
                 for ref in ("refs/heads/master", "refs/heads/devel"):
