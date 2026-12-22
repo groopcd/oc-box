@@ -64,6 +64,20 @@ class FactoryTerminalTests(unittest.TestCase):
                 self.assertEqual(worker.call_count, int(existing is None))
                 self.assertEqual(stopped.is_set(), existing is None)
 
+    def test_owner_reports_a_fixed_startup_refusal_and_reaps_the_worker(self):
+        owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
+        with (
+            patch.object(menu.factory_client, "snapshot", return_value=None),
+            patch.object(
+                menu.factory_service, "serve", side_effect=TypeError("private detail")
+            ),
+            self.assertRaisesRegex(
+                self.box.BoxError, "Factory could not start for this workspace owner"
+            ),
+        ):
+            owner_menu.start()
+        self.assertIsNone(owner_menu._thread)
+
     def use_menu(self, replies, *, owner_pid=os.getpid(), before_admit=None):
         terminal = Mock()
         terminal.line.side_effect = replies

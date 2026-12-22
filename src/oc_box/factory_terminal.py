@@ -64,8 +64,9 @@ class OwnerMenu:
             factory_service.serve(
                 self.box, self.path, self.data, stop=self._stop, ready=self._ready
             )
-        except (self.box.BoxError, ValueError, OSError):
-            # A startup refusal produces a fixed foreground message.
+        except Exception:
+            # A startup refusal produces a fixed foreground message. An
+            # unexpected worker exception must not print private diagnostics.
             pass
         finally:
             self._exited.set()

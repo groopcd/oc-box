@@ -5257,7 +5257,9 @@ Enable the Factory menu for an owning, foreground ‘oc-box start’ launch
 with stock OpenCode V2.  Use ‘/factory’ or **Open Factory** in the
 terminal command palette.  A running owner is required, and starting a
 review requires a host confirmation of the exact inputs.  The option
-applies to this launch only.
+applies to this launch only.  The menu uses the native TUI command
+capability.  If the installed native client does not provide it, use the
+Factory tab or the host ‘oc-box factory’ commands.
 
 5.89 -features-sidebar
 ======================
@@ -7006,19 +7008,19 @@ Node: Synopsis930
 Node: Description6882
 Node: Commands12862
 Node: Options211566
-Node: Lifecycle and persistence310470
-Node: Distribution images312889
-Node: Sessions and recovery318545
-Node: Devices and host permissions325231
-Node: Resource reports327588
-Node: Configuration and environment329928
-Node: Files341309
-Node: Exit status352219
-Node: Examples353627
-Node: Troubleshooting355795
-Node: Installation and manuals368462
-Node: Authors and license379046
-Node: See also379653
+Node: Lifecycle and persistence310636
+Node: Distribution images313055
+Node: Sessions and recovery318711
+Node: Devices and host permissions325397
+Node: Resource reports327754
+Node: Configuration and environment330094
+Node: Files341475
+Node: Exit status352385
+Node: Examples353793
+Node: Troubleshooting355961
+Node: Installation and manuals368628
+Node: Authors and license379212
+Node: See also379819
 
 End Tag Table
 

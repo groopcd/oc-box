@@ -1772,7 +1772,7 @@ oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
 .fi
 .SS \-\-factory
 .PP
-Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. A running owner is required, and starting a review requires a host confirmation of the exact inputs. The option applies to this launch only.
+Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. A running owner is required, and starting a review requires a host confirmation of the exact inputs. The option applies to this launch only. The menu uses the native TUI command capability. If the installed native client does not provide it, use the Factory tab or the host \fBoc\-box factory\fR commands.
 .SS \-\-features\-sidebar
 .PP
 V2\-only, for an **owning** \fBstart\fR (the default command) or \fBreset\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar \fBoc\-box\fR features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves \fBfeatures_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future native V2 TUI clients. Enabled **by default**.
