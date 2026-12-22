@@ -307,7 +307,9 @@ def _accepted_advisories(report, profile):
                 if (
                     dependency["name"].lower() == entry["package"]
                     and dependency["version"] == entry["version"]
-                    and names & entry["ids"]
+                    # pip-audit merges records sharing an ID and keeps one fix
+                    # list, so any unknown ID on the row must refuse.
+                    and names <= entry["ids"]
                     and today <= entry["until"]
                 ):
                     accepted.append((entry, advisory["id"]))
