@@ -25,6 +25,11 @@ boundaries are satisfied. (Automatic pushes of reviewed commits on an active
 working branch to an explicitly configured upstream remain authorized per
 `AGENTS.md`.)
 
+**Social media is off by default:** Publishing a release does not include social
+media. Leave `run_linkedin` unselected in `publish.yml` and keep
+`LINKEDIN_ANNOUNCEMENTS` and `LINKEDIN_EDITORIAL_ENABLED` set to `false` unless
+the user explicitly asks for a post.
+
 Use this skill when pushing maintainer releases, tagging `devel` or `master`,
 running `.github/workflows/publish.yml` or `tools/studio_release.py`, or
 verifying published GitHub/PyPI artifacts. Read

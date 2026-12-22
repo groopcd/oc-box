@@ -131,6 +131,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             "github.event.release.tag_name": "",
             "github.event.release.body": "",
             "inputs.release_tag": "",
+            "inputs.run_linkedin": False,
             "inputs.skip_linkedin": False,
             "vars.LINKEDIN_ANNOUNCEMENTS": "true",
             "needs.candidate.outputs.route": "legacy",
@@ -141,88 +142,78 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             **changes,
         }
 
-    def test_release_event_and_manual_publication_devel_only_preview_without_key(self):
+    def test_publication_runs_no_social_step_unless_requested(self):
+        block = self.publisher.split("      run_linkedin:\n", 1)[1]
+        block = block.split("      skip_linkedin:\n", 1)[0]
+        # A string input would make "false" truthy in the job condition.
+        self.assertIn("type: boolean\n", block)
+        self.assertIn("default: false\n", block)
+        # A release event has no inputs, so it can never request the step.
         for source in ("github.event.release.tag_name", "inputs.release_tag"):
-            for enabled in ("true", "false", ""):
-                context = self.context(
-                    **{
-                        source: "v1.7.250.dev0",
-                        "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
-                    }
-                )
-                with self.subTest(source=source, enabled=enabled):
-                    self.assertTrue(evaluate(condition(self.hook), context))
-                    self.assertEqual(
-                        evaluate(expression(self.hook, "action"), context), "preview"
-                    )
-                    self.assertEqual(
-                        evaluate(expression(self.hook, "BUFFER_API_KEY"), context), ""
-                    )
-                    self.assertEqual(
-                        evaluate(expression(self.hook, "release_tag"), context),
-                        "v1.7.250.dev0",
-                    )
+            for tag in ("v1.6.99", "v1.7.250.dev0"):
+                context = self.context(**{source: tag})
+                with self.subTest(source=source, tag=tag):
+                    self.assertFalse(evaluate(condition(self.hook), context))
+        called = self.linkedin.split("      action:\n", 1)[1]
+        called = called.split("      release_tag:\n", 1)[0]
+        self.assertIn("required: true\n", called)
+        self.assertNotIn("default:", called)
 
-    def test_per_publication_skip_matrix_preserves_default_channel_routing(self):
+    def test_publication_is_the_only_automatic_route_to_linkedin(self):
+        workflows = (APP / ".github/workflows").glob("*.yml")
+        callers = [
+            path.name
+            for path in workflows
+            for _ in range(
+                path.read_text().count("uses: ./.github/workflows/linkedin.yml")
+            )
+        ]
+        self.assertEqual(callers, ["publish.yml"])
+        triggers = self.linkedin.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertEqual(
+            re.findall(r"^  (\w+):$", triggers, re.M),
+            ["workflow_call", "workflow_dispatch"],
+        )
+
+    def test_requested_devel_publication_only_previews_without_key(self):
+        for enabled in ("true", "false", ""):
+            context = self.context(
+                **{
+                    "inputs.release_tag": "v1.7.250.dev0",
+                    "inputs.run_linkedin": True,
+                    "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
+                }
+            )
+            with self.subTest(enabled=enabled):
+                self.assertTrue(evaluate(condition(self.hook), context))
+                self.assertEqual(
+                    evaluate(expression(self.hook, "action"), context), "preview"
+                )
+                self.assertEqual(
+                    evaluate(expression(self.hook, "BUFFER_API_KEY"), context), ""
+                )
+                self.assertEqual(
+                    evaluate(expression(self.hook, "release_tag"), context),
+                    "v1.7.250.dev0",
+                )
+
+    def test_requested_publication_still_honours_skips_and_channel_routing(self):
         routes = (
-            (
-                "release-default",
-                "github.event.release.tag_name",
-                None,
-                "",
-                "false",
-                True,
-            ),
-            (
-                "release-body",
-                "github.event.release.tag_name",
-                "## Highlights",
-                "",
-                "false",
-                True,
-            ),
-            (
-                "release-skip",
-                "github.event.release.tag_name",
-                "## Highlights\n\n<!-- linkedin:skip -->\n",
-                "",
-                "true",
-                False,
-            ),
-            (
-                "release-legacy-stable-skip",
-                "github.event.release.tag_name",
-                "## Highlights\n\n<!-- oc-box: skip-linkedin -->\n",
-                "",
-                "true",
-                False,
-            ),
-            (
-                "release-unrelated-marker",
-                "github.event.release.tag_name",
-                "<!-- linkedin-image:readme-tui -->",
-                "",
-                "false",
-                True,
-            ),
-            ("dispatch-default", "inputs.release_tag", None, False, "false", True),
-            ("dispatch-skip", "inputs.release_tag", None, True, "false", False),
-            (
-                "dispatch-release-body-skip",
-                "inputs.release_tag",
-                None,
-                False,
-                "true",
-                False,
-            ),
+            ("requested", "", False, "false", True),
+            ("skip-input", "", True, "false", False),
+            ("release-body-skip", "", False, "true", False),
+            ("unrelated-marker", "<!-- linkedin-image:readme-tui -->", False, "false", True),
+            ("linkedin-skip", "<!-- linkedin:skip -->", False, "false", False),
+            ("oc-box-skip", "<!-- oc-box: skip-linkedin -->", False, "false", False),
         )
         for tag in ("v1.6.99", "v1.7.250.dev0"):
             for enabled in ("true", "false", ""):
-                for route, source, body, skip, release_skip, allowed in routes:
+                for route, body, skip, release_skip, allowed in routes:
                     context = self.context(
                         **{
-                            source: tag,
+                            "inputs.release_tag": tag,
                             "github.event.release.body": body,
+                            "inputs.run_linkedin": True,
                             "inputs.skip_linkedin": skip,
                             "needs.candidate.outputs.release_skip_linkedin": release_skip,
                             "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
@@ -501,31 +492,32 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                     self.assertFalse(meta_path.exists())
 
-    def test_stable_auto_posting_retains_enable_and_publish_success_gates(self):
-        for source in ("github.event.release.tag_name", "inputs.release_tag"):
-            for enabled in ("true", "false", ""):
-                context = self.context(
-                    **{
-                        source: "v1.6.99",
-                        "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
-                    }
+    def test_requested_stable_posting_retains_enable_and_publish_success_gates(self):
+        for enabled in ("true", "false", ""):
+            context = self.context(
+                **{
+                    "inputs.release_tag": "v1.6.99",
+                    "inputs.run_linkedin": True,
+                    "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
+                }
+            )
+            with self.subTest(enabled=enabled):
+                self.assertEqual(
+                    bool(evaluate(condition(self.hook), context)), enabled == "true"
                 )
-                with self.subTest(source=source, enabled=enabled):
-                    self.assertEqual(
-                        bool(evaluate(condition(self.hook), context)), enabled == "true"
-                    )
-                    self.assertEqual(
-                        evaluate(expression(self.hook, "action"), context), "announce"
-                    )
-                    self.assertEqual(
-                        evaluate(expression(self.hook, "BUFFER_API_KEY"), context),
-                        "synthetic-only",
-                    )
+                self.assertEqual(
+                    evaluate(expression(self.hook, "action"), context), "announce"
+                )
+                self.assertEqual(
+                    evaluate(expression(self.hook, "BUFFER_API_KEY"), context),
+                    "synthetic-only",
+                )
         for tag in ("v1.6.99", "v1.7.250.dev0"):
             for state in ("failure", "skipped", "cancelled"):
                 context = self.context(
                     **{
                         "inputs.release_tag": tag,
+                        "inputs.run_linkedin": True,
                         "needs.publish.result": state,
                     }
                 )
@@ -534,6 +526,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 context = self.context(
                     **{
                         "inputs.release_tag": tag,
+                        "inputs.run_linkedin": True,
                         "needs.build.outputs.publish_validated": validated,
                     }
                 )
@@ -546,17 +539,12 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                     **{
                         "needs.candidate.outputs.route": route,
                         "inputs.release_tag": tag,
+                        "inputs.run_linkedin": True,
                     }
                 )
                 self.assertFalse(evaluate(condition(self.hook), context))
 
-    def test_reusable_default_is_explicit_and_blank_or_preview_never_selects_posting(
-        self,
-    ):
-        call = self.linkedin.split("  workflow_call:\n", 1)[1].split(
-            "  workflow_dispatch:", 1
-        )[0]
-        self.assertRegex(call, r"action:\n(?:[^\n]*\n)*?        default: announce")
+    def test_blank_or_preview_action_never_selects_posting(self):
         for mode in ("", "preview", "channels", "announce", "reconcile", "invalid"):
             for enabled in ("true", "false"):
                 for ref in ("refs/heads/master", "refs/heads/devel"):
