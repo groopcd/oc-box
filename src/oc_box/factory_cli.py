@@ -30,6 +30,7 @@ _ACTIONS = {
 _RUN_ACTIONS = {
     "cancel",
     "reconcile",
+    "findings",
     "inspect-edit",
     "test-edit",
     "approve-edit",
@@ -113,6 +114,8 @@ def parser():
         "--head", metavar="REVISION", required=True, help="head Git revision"
     )
     model_options(start)
+    findings = run_command("findings", "Read one completed Factory review's findings.")
+    findings.add_argument("--role", required=True, choices=("coder", "reviewer"))
     propose = command(
         "propose-edit",
         "Queue a proposal for one pinned Python file. Read the goal from stdin (up to 1024 UTF-8 bytes).",
@@ -360,6 +363,24 @@ def cli(box, arguments):
             _show_status(
                 factory_client, workspace_id, box.state_root(), as_json=args.json
             )
+        elif action == "findings":
+            view = factory_client.snapshot(workspace_id, state_root=box.state_root())
+            if view is None:
+                raise factory_client.FactoryError("unavailable")
+            result = factory_client.read_findings(
+                box,
+                path,
+                data,
+                args.run_id,
+                args.role,
+                expected_generation=view["generation"],
+            )
+            print(result["text"])
+            if result["truncated"]:
+                print(
+                    f"Factory findings clipped; see native session {result['session_id']} for the full review.",
+                    file=sys.stderr,
+                )
         elif action == "serve":
             if __package__:
                 from . import factory_service

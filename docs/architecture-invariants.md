@@ -299,6 +299,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   Reserve identifiers and persist admission intent before sending. A coordinator
   restart never replays input. Reconciliation may verify an exact outstanding
   native reply against its saved model but must never resubmit a prompt.
+  Findings reads name a completed review step and coordinator generation.
+  The coordinator resolves its native identity without fetching text under
+  the queue lock. The private reader verifies the admitted turn and model and
+  rechecks the target before displaying the bounded assistant text. A failed
+  read does not change run state and neither the registry nor status caches findings.
   Browsing or an idle Factory coordinator does not hold a native workspace lease.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit

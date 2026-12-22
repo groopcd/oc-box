@@ -81,6 +81,32 @@ class FactoryCliTests(unittest.TestCase):
             },
         )
 
+    def test_findings_use_the_selected_workspace_and_current_factory_generation(self):
+        path, data = Path("workspace.json"), {"id": WORKSPACE}
+        generation = "c" * 32
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
+            patch.object(box, "find_workspace", return_value=(path, data)),
+            patch.object(
+                factory_client, "snapshot", return_value={"generation": generation}
+            ),
+            patch.object(
+                factory_client,
+                "read_findings",
+                return_value={"text": "Synthetic finding.", "truncated": False},
+            ) as findings,
+            patch.object(factory_service, "serve", side_effect=AssertionError("serve")),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(
+                box.main(["factory", "findings", RUN, "--role", "reviewer"]), 0
+            )
+        findings.assert_called_once_with(
+            box, path, data, RUN, "reviewer", expected_generation=generation
+        )
+        self.assertEqual(output.getvalue(), "Synthetic finding.\n")
+
     def test_cli_writes_use_one_exact_coordinator_request(self):
         project, state = Path("example/project"), Path("example/state")
         cases = (

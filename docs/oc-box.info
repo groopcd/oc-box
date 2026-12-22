@@ -2167,10 +2167,14 @@ for that run only.  A model may include ‘#variant’.  ‘pause’ and
 ‘resume’ control queue admission.  Reviews started from either Factory
 tab use the model pair shown in that tab.  If the saved pair changed
 before admission, the run is refused so you can review the current
-choices.  ‘cancel RUN_ID’ requests cancellation of that run.  ‘reconcile
-RUN_ID’ checks an unconfirmed native outcome without resending the
-prompt.  After an uncertain submission, check the run list before
-starting another review.
+choices.  Select a completed review role in the Factory tab to read its
+findings.  The view shows bounded text from that role's verified native
+reply.  On the host, ‘oc-box factory findings RUN_ID --role reviewer’
+reads the same result; use ‘--role coder’ for the implementation review.
+A failed read leaves the recorded review outcome intact.  ‘cancel
+RUN_ID’ requests cancellation of that run.  ‘reconcile RUN_ID’ checks an
+unconfirmed native outcome without resending the prompt.  After an
+uncertain submission, check the run list before starting another review.
 
 From a host terminal, ‘propose-edit’ requests a patch for one Python
 file in a full pinned Git commit.  Provide the file's
@@ -6960,20 +6964,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6870
 Node: Commands12850
-Node: Options209392
-Node: Lifecycle and persistence307948
-Node: Distribution images310367
-Node: Sessions and recovery316023
-Node: Devices and host permissions322709
-Node: Resource reports325066
-Node: Configuration and environment327406
-Node: Files338787
-Node: Exit status349697
-Node: Examples351105
-Node: Troubleshooting353273
-Node: Installation and manuals365940
-Node: Authors and license376524
-Node: See also377131
+Node: Options209735
+Node: Lifecycle and persistence308291
+Node: Distribution images310710
+Node: Sessions and recovery316366
+Node: Devices and host permissions323052
+Node: Resource reports325409
+Node: Configuration and environment327749
+Node: Files339130
+Node: Exit status350040
+Node: Examples351448
+Node: Troubleshooting353616
+Node: Installation and manuals366283
+Node: Authors and license376867
+Node: See also377474
 
 End Tag Table
 

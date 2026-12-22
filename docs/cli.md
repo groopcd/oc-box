@@ -1951,6 +1951,11 @@ may include `#variant`. `pause` and `resume` control queue admission.
 Reviews started from either Factory tab use the model pair shown in that tab.
 If the saved pair changed before admission, the run is refused so you can
 review the current choices.
+Select a completed review role in the Factory tab to read its findings. The
+view shows bounded text from that role's verified native reply. On the host,
+`oc-box factory findings RUN_ID --role reviewer` reads the same result; use
+`--role coder` for the implementation review. A failed read leaves the recorded
+review outcome intact.
 `cancel RUN_ID` requests cancellation of that run. `reconcile RUN_ID` checks an
 unconfirmed native outcome without resending the prompt. After an uncertain
 submission, check the run list before starting another review.
