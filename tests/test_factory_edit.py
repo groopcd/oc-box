@@ -164,6 +164,12 @@ class FactoryEditTests(unittest.TestCase):
                 build_candidate(BASE, PATH, SOURCE, reply)
             self.assertEqual(caught.exception.category, "reply")
 
+    def test_parser_exhaustion_is_an_ordinary_syntax_refusal(self):
+        reply = replacement_reply("value = " + "-" * 12000 + "1\n")
+        with self.assertRaises(EditError) as caught:
+            build_candidate(BASE, PATH, SOURCE, reply)
+        self.assertEqual(caught.exception.category, "syntax")
+
     def test_source_and_replacement_must_be_safe_exact_utf8_lines(self):
         unsafe_text = (
             "value = 2",

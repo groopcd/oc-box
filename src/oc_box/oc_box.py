@@ -7561,12 +7561,10 @@ def launch_client(path, data, args, version, exported, owner=None):
     finally:
         if live_sync is not None:
             live_sync._stop_event.set()
+        earlier_failure = sys.exc_info()[0] is not None
         try:
-            if owner:
-                owner.wait_clients()
-        finally:
-            earlier_failure = sys.exc_info()[0] is not None
             try:
+                # A running workflow holds an owner lease, so stop it first.
                 if factory_menu is not None:
                     factory_menu.close()
             except (BoxError, OSError, ValueError, RuntimeError):
@@ -7575,8 +7573,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     raise BoxError(message) from None
                 startup_output.line(f"oc-box: {message}", file=sys.stderr, flush=True)
             finally:
-                if live_sync is not None:
-                    live_sync_stop = live_sync.stop(timeout=35.0)
+                if owner:
+                    owner.wait_clients()
+        finally:
+            if live_sync is not None:
+                live_sync_stop = live_sync.stop(timeout=35.0)
     if owner:
         owner._client_exit_code = code
     handoff = history_sync_policy.collect_live_sync_handoff(

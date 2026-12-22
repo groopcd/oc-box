@@ -49,7 +49,7 @@ _REVIEW_STAGES = (
 _MAX_PARALLEL_TURNS = len(_ROLES)
 _EDIT_WORKFLOW = "patch-proposal"
 _EDIT_LABEL = "Python code proposal"
-_IMPLEMENTATION_LABEL = "Verified Python implementation"
+_IMPLEMENTATION_LABEL = "Python implementation"
 _IMPLEMENTATION_REVIEWS = {
     "reviewer": "Check correctness against the requested change.\n",
     "independent_reviewer": "Check regressions and missing coverage.\n",

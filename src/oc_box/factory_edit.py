@@ -206,7 +206,8 @@ def build_candidate(base: str, path: str, source: str | bytes, reply: str) -> Ca
                 "error", module=re.escape(_COMPILE_FILENAME) + r"\Z"
             )
             compile(new.encode("utf-8"), _COMPILE_FILENAME, "exec", dont_inherit=True)
-    except (SyntaxError, ValueError, RecursionError, Warning):
+    except (SyntaxError, ValueError, RecursionError, MemoryError, Warning):
+        # The parser reports some deeply nested input as MemoryError.
         raise EditError("syntax") from None
 
     before, after = f"a/{path}", f"b/{path}"

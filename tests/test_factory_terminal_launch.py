@@ -262,9 +262,9 @@ class FactoryTerminalLaunchTests(unittest.TestCase):
 
         expected = {
             "ordinary": ["publish", "relay", "wait", "history"],
-            "success": ["publish", "start", "relay", "wait", "close", "history"],
-            "start-error": ["publish", "start", "wait", "close"],
-            "wait-error": ["publish", "start", "relay", "wait", "close"],
+            "success": ["publish", "start", "relay", "close", "wait", "history"],
+            "start-error": ["publish", "start", "close", "wait"],
+            "wait-error": ["publish", "start", "relay", "close", "wait"],
             "v1": [],
             "unbound": ["publish", "wait"],
         }

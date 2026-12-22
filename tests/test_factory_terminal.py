@@ -64,6 +64,26 @@ class FactoryTerminalTests(unittest.TestCase):
                 self.assertEqual(worker.call_count, int(existing is None))
                 self.assertEqual(stopped.is_set(), existing is None)
 
+    def test_owner_says_when_closing_interrupts_unfinished_runs(self):
+        def serve(box, path, data, *, stop, ready):
+            ready.set()
+            stop.wait(3)
+
+        for state, announced in (("running", True), ("complete", False)):
+            running = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
+            with (
+                self.subTest(state=state),
+                patch.object(
+                    menu.factory_client, "snapshot", side_effect=[None, running]
+                ),
+                patch.object(menu.factory_service, "serve", side_effect=serve),
+                patch("builtins.print") as printed,
+            ):
+                owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
+                owner_menu.start()
+                owner_menu.close()
+                self.assertEqual(printed.called, announced)
+
     def test_owner_reports_a_fixed_startup_refusal_and_reaps_the_worker(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (

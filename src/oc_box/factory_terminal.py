@@ -30,6 +30,7 @@ _RUN_STATES = factory_mcp.RUN_STATES | {
     "changes_requested",
     "test_failed",
 }
+_UNFINISHED = frozenset(("queued", "running", "awaiting_approval"))
 
 
 class OwnerMenu:
@@ -86,6 +87,18 @@ class OwnerMenu:
 
     def close(self):
         if self._thread is not None:
+            view = factory_client.snapshot(
+                self.data["id"], state_root=self.box.state_root()
+            )
+            if view is not None and any(
+                isinstance(row, dict) and row.get("state") in _UNFINISHED
+                for row in view["runs"]
+            ):
+                print(
+                    "oc-box: Stopping Factory. Unfinished runs are interrupted and "
+                    "unapproved patches are discarded.",
+                    flush=True,
+                )
             self._stop.set()
             if self._thread.ident is not None:
                 self._thread.join()
