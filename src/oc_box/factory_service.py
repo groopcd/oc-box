@@ -10,6 +10,7 @@ import stat
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 
 if __package__:
@@ -48,6 +49,28 @@ _REVIEW_STAGES = (
 _MAX_PARALLEL_TURNS = len(_ROLES)
 _EDIT_WORKFLOW = "patch-proposal"
 _EDIT_LABEL = "Python code proposal"
+_IMPLEMENTATION_LABEL = "Verified Python implementation"
+_IMPLEMENTATION_REVIEWS = {
+    "reviewer": "Check correctness against the requested change.\n",
+    "independent_reviewer": "Check regressions and missing coverage.\n",
+}
+_IMPLEMENTATION_ROLES = {
+    "plan": "Planner",
+    "implement": "Implementer",
+    "reviewer": "Correctness reviewer",
+    "independent_reviewer": "Independent regression reviewer",
+}
+_IMPLEMENTATION_MODELS = ("implementer", *_IMPLEMENTATION_REVIEWS)
+_IMPLEMENTATION_STAGES = (
+    ("plan", "Plan the one-file change", ()),
+    ("implement", "Seal the replacement", ("plan",)),
+    *(
+        (role, _IMPLEMENTATION_ROLES[role], ("implement",))
+        for role in _IMPLEMENTATION_REVIEWS
+    ),
+    ("test", "Run isolated Python tests", ("implement",)),
+    ("approve", "Approve the exact candidate", (*_IMPLEMENTATION_REVIEWS, "test")),
+)
 _RUN_STATES = {"queued", "running", "complete", "failed", "cancelled", "uncertain"}
 _EDIT_STATES = {"awaiting_approval", "changes_requested", "approved"}
 _TEST_RUN_STATES = {"awaiting_test", "test_queued", "testing", "test_failed"}
@@ -77,6 +100,7 @@ _RUN_FIELDS = {
 _EDIT_FIELDS = _RUN_FIELDS | {"workflow", "path", "digest"}
 _TEST_FIELDS = _EDIT_FIELDS | {"test_image", "test_result"}
 _REVIEW_FIELDS = _RUN_FIELDS | {"workflow", "workflow_version", "pin_state"}
+_IMPLEMENTATION_FIELDS = _TEST_FIELDS | {"workflow_version", "review_results"}
 _PIN_STATES = {"queued", "running", "complete", "failed", "cancelled"}
 _STEP_STATES = {
     "queued",
@@ -142,6 +166,20 @@ def _is_edit(run):
     return run.get("workflow") == _EDIT_WORKFLOW
 
 
+def _implementation_v1(run):
+    return (
+        run.get("workflow") == factory_client.IMPLEMENTATION_WORKFLOW
+        and type(run.get("workflow_version")) is int
+        and run["workflow_version"] == factory_client.IMPLEMENTATION_WORKFLOW_VERSION
+    )
+
+
+def _implementation_models(models):
+    return all(_fits(factory_client.MODEL, model) for model in models) and len(
+        {model.partition("#")[0] for model in models}
+    ) == len(_IMPLEMENTATION_MODELS)
+
+
 def _review_v1(run):
     return (
         run.get("workflow") == factory_client.REVIEW_WORKFLOW
@@ -201,22 +239,28 @@ def _valid_saved_run(run):
         return False
     edit = _is_edit(run)
     review = _review_v1(run)
+    implementation = _implementation_v1(run)
+    roles = _IMPLEMENTATION_ROLES if implementation else _ROLES
+    states = set(_RUN_STATES)
     fields = (_RUN_FIELDS,)
     if edit:
         fields = (_EDIT_FIELDS, _TEST_FIELDS)
+        states |= _PATCH_STATES | {"retired"}
     elif review:
         fields = (_REVIEW_FIELDS, _REVIEW_FIELDS | {"start_receipt"})
+    elif implementation:
+        fields = (_IMPLEMENTATION_FIELDS, _IMPLEMENTATION_FIELDS | {"start_receipt"})
+        states |= _EDIT_STATES | {"test_failed", "retired"}
     if (
         run.keys() not in fields
         or not _fits(factory_client.RUN_ID, run["id"])
-        or run["state"]
-        not in (_RUN_STATES | _PATCH_STATES | {"retired"} if edit else _RUN_STATES)
+        or run["state"] not in states
         or run["source"] not in _SOURCES
         or not all(_fits(_REVISION, run[key]) for key in ("base", "head"))
         or not all(type(run[key]) is bool for key in ("cancel", "reconcile"))
         or (run["reason"] is not None and run["reason"] not in _REASONS)
         or not isinstance(run["steps"], list)
-        or len(run["steps"]) != len(_ROLES)
+        or len(run["steps"]) != len(roles)
     ):
         return False
     if edit and (
@@ -233,7 +277,7 @@ def _valid_saved_run(run):
     if edit and not _valid_test(run):
         return False
     models = {}
-    for role, step in zip(_ROLES, run["steps"]):
+    for role, step in zip(roles, run["steps"]):
         if (
             type(step) is not dict
             or set(step) != {"id", "model", "state", "session_id", "message_id"}
@@ -245,7 +289,94 @@ def _valid_saved_run(run):
         ):
             return False
         models[role] = step["model"]
+    if implementation:
+        return _valid_implementation(run, models)
     return _valid_models(models) and (not review or _valid_review(run))
+
+
+def _implementation_verified(run):
+    return (
+        run["digest"] is not None
+        and run["test_result"] == "passed"
+        and all(step["state"] == "complete" for step in run["steps"])
+        and all(result == "accepted" for result in run["review_results"].values())
+    )
+
+
+def _valid_implementation(run, models):
+    steps = dict((step["id"], step["state"]) for step in run["steps"])
+    reviews = run["review_results"]
+    state, digest, test = run["state"], run["digest"], run["test_result"]
+    if (
+        models["plan"] != models["implement"]
+        or not _implementation_models(
+            [models["implement"], *(models[role] for role in _IMPLEMENTATION_REVIEWS)]
+        )
+        or run["reconcile"]
+        or state == "complete"
+        or not _fits(_OBJECT_ID, run["base"])
+        or run["head"] != run["base"]
+        or not factory_edit.valid_path(run["path"])
+        or not _fits(factory_client.TEST_IMAGE, run["test_image"])
+        or (digest is not None and not _fits(_DIGEST, digest))
+        or test not in _TEST_RESULTS
+        or type(reviews) is not dict
+        or reviews.keys() != _IMPLEMENTATION_REVIEWS.keys()
+        or any(
+            result not in ("accepted", "changes_requested", None)
+            or (steps[role] == "complete") != (result is not None)
+            for role, result in reviews.items()
+        )
+    ):
+        return False
+    if digest is None:
+        if (
+            steps["implement"] == "complete"
+            or test not in {"queued", "cancelled"}
+            or any(steps[role] not in {"queued", "cancelled"} for role in reviews)
+        ):
+            return False
+    elif steps["plan"] != "complete" or steps["implement"] != "complete":
+        return False
+    if steps["plan"] != "complete" and steps["implement"] not in {
+        "queued",
+        "cancelled",
+    }:
+        return False
+    if state == "queued" and (set(steps.values()) != {"queued"} or test != "queued"):
+        return False
+    if state not in {"queued", "running"} and (
+        set(steps.values()) & {"queued", "creating", "submitting", "running"}
+        or test in {"queued", "running"}
+    ):
+        return False
+    if state in {"awaiting_approval", "approved"} and not _implementation_verified(run):
+        return False
+    if state in {"test_failed", "changes_requested"} and (
+        digest is None
+        or (state == "test_failed" and test != "failed")
+        or (
+            state == "changes_requested" and "changes_requested" not in reviews.values()
+        )
+    ):
+        return False
+    uncertain = "uncertain" in steps.values() or test == "unverified"
+    if state != "running" and uncertain != (state in {"uncertain", "retired"}):
+        return False
+    receipt = run.get("start_receipt")
+    return "start_receipt" not in run or (
+        type(receipt) is dict
+        and receipt.keys() == {"key", "issued_at"}
+        and _valid_receipt_identity(receipt)
+    )
+
+
+def _valid_receipt_identity(receipt):
+    return (
+        _fits(factory_client.REVIEW_REQUEST_KEY, receipt["key"])
+        and type(receipt["issued_at"]) is int
+        and 0 < receipt["issued_at"] < 2**63
+    )
 
 
 def _valid_review(run):
@@ -284,10 +415,8 @@ def _valid_review(run):
     if not (
         type(receipt) is dict
         and receipt.keys() == {"key", "base", "head", "issued_at"}
-        and _fits(factory_client.REVIEW_REQUEST_KEY, receipt["key"])
+        and _valid_receipt_identity(receipt)
         and all(_fits(_REVISION, receipt[field]) for field in ("base", "head"))
-        and type(receipt["issued_at"]) is int
-        and 0 < receipt["issued_at"] < 2**63
     ):
         return False
     if pin != "complete" or run["source"] == "terminal":
@@ -349,6 +478,36 @@ def _review_stages(run=None):
     return stages
 
 
+def _implementation_stages(run=None):
+    stages = [
+        {"id": stage, "label": label, "depends_on": list(dependencies)}
+        for stage, label, dependencies in _IMPLEMENTATION_STAGES
+    ]
+    if run is None:
+        return stages
+    states = {step["id"]: step["state"] for step in run["steps"]}
+    test = run["test_result"]
+    states["test"] = {"passed": "complete", "unverified": "uncertain"}.get(test, test)
+    states["approve"] = {
+        "approved": "complete",
+        "awaiting_approval": "awaiting_approval",
+        "queued": "queued",
+        "running": "queued",
+    }.get(run["state"], "blocked")
+    outcomes = {**run["review_results"], "test": test}
+    for stage in stages:
+        stage_id = stage["id"]
+        state = states[stage_id]
+        if state == "cancelled" and any(
+            states[dependency] != "complete" for dependency in stage["depends_on"]
+        ):
+            state = "blocked"
+        stage["state"] = state
+        if stage_id in outcomes:
+            stage["outcome"] = outcomes[stage_id]
+    return stages
+
+
 class _RunBook:
     def __init__(self, directory, workspace_id):
         self.directory = directory
@@ -364,7 +523,19 @@ class _RunBook:
         self.data = self._load()
         changed = self._prune_start_receipts()
         for run in self.data["runs"]:
-            if run["state"] == "testing":
+            if _implementation_v1(run):
+                if run["state"] in {"queued", "running", "awaiting_approval"}:
+                    artifact_lost = run["digest"] is not None
+                    stage_failed = any(
+                        step["state"] == "failed" for step in run["steps"]
+                    )
+                    self._settle_implementation(
+                        run,
+                        "failed" if artifact_lost or stage_failed else "cancelled",
+                        "artifact" if artifact_lost else "interrupted",
+                    )
+                    changed = True
+            elif run["state"] == "testing":
                 # The engine may have started a runner. Keep its outcome
                 # unverified and never launch a replacement on restart.
                 run["test_result"] = "unverified"
@@ -505,6 +676,8 @@ class _RunBook:
         runs = []
         for run in reversed(self.data["runs"]):
             edit = _is_edit(run)
+            implementation = _implementation_v1(run)
+            roles = _IMPLEMENTATION_ROLES if implementation else _ROLES
             row = {
                 key: run[key]
                 for key in ("id", "state", "source", "base", "head", "reason")
@@ -518,10 +691,17 @@ class _RunBook:
                 row.update(
                     workflow_version=run["workflow_version"], stages=_review_stages(run)
                 )
-            if edit:
+            if implementation:
                 row.update(
-                    workflow=_EDIT_WORKFLOW,
-                    label=_EDIT_LABEL,
+                    workflow=run["workflow"],
+                    workflow_version=run["workflow_version"],
+                    label=_IMPLEMENTATION_LABEL,
+                    stages=_implementation_stages(run),
+                )
+            elif edit:
+                row.update(workflow=_EDIT_WORKFLOW, label=_EDIT_LABEL)
+            if edit or implementation:
+                row.update(
                     head="",
                     path=run["path"],
                     digest=run["digest"] or "",
@@ -534,7 +714,7 @@ class _RunBook:
             row["steps"] = [
                 {
                     "id": step["id"],
-                    "label": _ROLES[step["id"]],
+                    "label": roles[step["id"]],
                     "model": step["model"],
                     "state": step["state"],
                     "activity": _ACTIVITY[step["state"]],
@@ -553,6 +733,15 @@ class _RunBook:
                             if step["id"] == "coder"
                             else "Reviewing the sealed patch"
                         )
+            elif implementation:
+                for step in row["steps"]:
+                    if step["state"] == "submitting":
+                        step["activity"] = "Admitting this workflow stage"
+                    elif step["state"] == "running":
+                        step["activity"] = {
+                            "plan": "Planning the one-file change",
+                            "implement": "Proposing a replacement for the pinned file",
+                        }.get(step["id"], "Reviewing the sealed patch")
             runs.append(row)
         return {
             "workspace_id": self.workspace_id,
@@ -574,6 +763,15 @@ class _RunBook:
                     "id": _EDIT_WORKFLOW,
                     "label": _EDIT_LABEL,
                     "models": dict(self.data["models"] or {}),
+                },
+                {
+                    "id": factory_client.IMPLEMENTATION_WORKFLOW,
+                    "version": factory_client.IMPLEMENTATION_WORKFLOW_VERSION,
+                    "label": _IMPLEMENTATION_LABEL,
+                    "models": {},
+                    "model_roles": list(_IMPLEMENTATION_MODELS),
+                    "max_parallel_turns": len(_IMPLEMENTATION_REVIEWS),
+                    "stages": _implementation_stages(),
                 },
             ],
         }
@@ -602,6 +800,8 @@ class _RunBook:
             models = approved
         else:
             models = {**configured, **approved}
+        if not _valid_models(models):
+            raise FactoryError("models-required")
         run = self._enqueue(source, payload["base"], payload["head"], models)
         run.update(
             workflow=factory_client.REVIEW_WORKFLOW,
@@ -611,7 +811,34 @@ class _RunBook:
         return {"run_id": run["id"]}
 
     def _start_workflow(self, payload):
-        if (
+        implementation = _implementation_v1(payload)
+        if implementation:
+            if (
+                payload.keys()
+                != {
+                    "workflow",
+                    "workflow_version",
+                    "request_key",
+                    "base",
+                    "path",
+                    "goal",
+                    "image",
+                    "source",
+                    *_IMPLEMENTATION_MODELS,
+                }
+                or not _fits(_OBJECT_ID, payload["base"])
+                or not factory_edit.valid_path(payload["path"])
+                or not factory_edit.valid_goal(payload["goal"])
+                or not _fits(factory_client.TEST_IMAGE, payload["image"])
+                or not isinstance(payload["source"], str)
+                or payload["source"] not in _SOURCES
+            ):
+                raise FactoryError("invalid")
+            if not _implementation_models(
+                [payload[role] for role in _IMPLEMENTATION_MODELS]
+            ):
+                raise FactoryError("implementation-models-required")
+        elif (
             payload.keys()
             != {
                 "workflow",
@@ -623,11 +850,37 @@ class _RunBook:
                 *_ROLES,
             }
             or not _review_v1(payload)
-            or not _fits(factory_client.REVIEW_REQUEST_KEY, payload["request_key"])
             or not all(_fits(_REVISION, payload[field]) for field in ("base", "head"))
         ):
             raise FactoryError("invalid")
         key = payload["request_key"]
+        if not _fits(factory_client.REVIEW_REQUEST_KEY, key):
+            raise FactoryError("invalid")
+        receipt_run = self._lookup_start(payload, key, implementation)
+        if receipt_run is not None:
+            return {"run_id": receipt_run}
+        if key.partition(".")[0] != self.generation or key in self._start_keys:
+            raise FactoryError("receipt-expired")
+        if len(self._start_keys) >= _MAX_START_REQUESTS:
+            raise FactoryError("receipt-capacity")
+        receipt = {"key": key, "issued_at": int(time.time())}
+        if implementation:
+            run = self._queue_implementation(payload)
+        else:
+            if not _valid_models({role: payload[role] for role in _ROLES}):
+                raise FactoryError("models-required")
+            inputs = {
+                field: payload[field] for field in ("base", "head", "source", *_ROLES)
+            }
+            run = self._find(self._queue(inputs)["run_id"])
+            receipt.update(base=inputs["base"], head=inputs["head"])
+        run["start_receipt"] = receipt
+        self._start_keys.add(key)
+        self.save()
+        self.condition.notify()
+        return {"run_id": run["id"]}
+
+    def _lookup_start(self, payload, key, implementation):
         for run in self.data["runs"]:
             receipt = run.get("start_receipt")
             if receipt is None or receipt["key"] != key:
@@ -637,32 +890,55 @@ class _RunBook:
                 self.save()
                 raise FactoryError("receipt-expired")
             if (
-                any(receipt[field] != payload[field] for field in ("base", "head"))
+                run["workflow"] != payload["workflow"]
                 or run["source"] != payload["source"]
-                or any(step["model"] != payload[step["id"]] for step in run["steps"])
             ):
                 raise FactoryError("request-conflict")
-            return {"run_id": run["id"]}
-        if key.partition(".")[0] != self.generation or key in self._start_keys:
-            raise FactoryError("receipt-expired")
-        if len(self._start_keys) >= _MAX_START_REQUESTS:
-            raise FactoryError("receipt-capacity")
-        if not _valid_models({role: payload[role] for role in _ROLES}):
-            raise FactoryError("models-required")
-        inputs = {
-            field: payload[field] for field in ("base", "head", "source", *_ROLES)
+            if implementation:
+                models = {step["id"]: step["model"] for step in run["steps"]}
+                matches = (
+                    run["base"] == payload["base"]
+                    and run["path"] == payload["path"]
+                    and run["test_image"] == payload["image"]
+                    and models["implement"] == payload["implementer"]
+                    and all(
+                        models[role] == payload[role]
+                        for role in _IMPLEMENTATION_REVIEWS
+                    )
+                )
+            else:
+                matches = all(
+                    receipt[field] == payload[field] for field in ("base", "head")
+                ) and all(step["model"] == payload[step["id"]] for step in run["steps"])
+            if not matches:
+                raise FactoryError("request-conflict")
+            return run["id"]
+        return None
+
+    def _queue_implementation(self, payload):
+        models = {
+            "plan": payload["implementer"],
+            "implement": payload["implementer"],
+            **{role: payload[role] for role in _IMPLEMENTATION_REVIEWS},
         }
-        result = self._queue(inputs)
-        self._find(result["run_id"])["start_receipt"] = {
-            "key": key,
-            "base": inputs["base"],
-            "head": inputs["head"],
-            "issued_at": int(time.time()),
-        }
-        self._start_keys.add(key)
-        self.save()
-        self.condition.notify()
-        return result
+        run = self._enqueue(
+            payload["source"],
+            payload["base"],
+            payload["base"],
+            models,
+            roles=_IMPLEMENTATION_ROLES,
+        )
+        run.update(
+            workflow=factory_client.IMPLEMENTATION_WORKFLOW,
+            workflow_version=factory_client.IMPLEMENTATION_WORKFLOW_VERSION,
+            path=payload["path"],
+            digest=None,
+            test_image=payload["image"],
+            test_result="queued",
+            review_results=dict.fromkeys(_IMPLEMENTATION_REVIEWS),
+        )
+        self._goals[run["id"]] = payload["goal"]
+        return run
 
     def _queue_edit(self, payload):
         if (
@@ -674,6 +950,8 @@ class _RunBook:
             raise FactoryError("invalid-edit")
         models = dict(self.data["models"] or {})
         models.update({role: payload[role] for role in _ROLES if role in payload})
+        if not _valid_models(models):
+            raise FactoryError("models-required")
         run = self._enqueue("cli", payload["base"], payload["base"], models)
         run.update(
             workflow=_EDIT_WORKFLOW,
@@ -685,9 +963,7 @@ class _RunBook:
         self._goals[run["id"]] = payload["goal"]
         return {"run_id": run["id"]}
 
-    def _enqueue(self, source, base, head, models):
-        if not _valid_models(models):
-            raise FactoryError("models-required")
+    def _enqueue(self, source, base, head, models, *, roles=_ROLES):
         if (
             sum(run["state"] in _QUEUED_STATES for run in self.data["runs"])
             >= _MAX_QUEUED
@@ -718,7 +994,7 @@ class _RunBook:
                     "session_id": "ses_" + uuid.uuid4().hex,
                     "message_id": "msg_" + uuid.uuid4().hex,
                 }
-                for role in _ROLES
+                for role in roles
             ],
         }
         self.data["runs"].append(run)
@@ -743,11 +1019,13 @@ class _RunBook:
         return self._patch_record(run, candidate)
 
     def _finding_target(self, run_id, role):
-        if type(role) is not str or role not in _ROLES:
+        if type(role) is not str or role not in (
+            _ROLES.keys() | _IMPLEMENTATION_REVIEWS.keys()
+        ):
             raise FactoryError("invalid")
         run = self._find(run_id)
-        step = next(step for step in run["steps"] if step["id"] == role)
-        if _is_edit(run) or step["state"] != "complete":
+        step = next((step for step in run["steps"] if step["id"] == role), None)
+        if _is_edit(run) or step is None or step["state"] != "complete":
             raise FactoryError("findings-unavailable")
         return {
             "run_id": run["id"],
@@ -762,12 +1040,17 @@ class _RunBook:
         if (
             run["state"] not in {"awaiting_approval", "approved"}
             or run.get("test_result") != "passed"
+            or (_implementation_v1(run) and not _implementation_verified(run))
         ):
             raise FactoryError("not-approvable")
         candidate = self._patches.get(run_id)
         if candidate is None:
             raise FactoryError("patch-unavailable")
-        if digest != run["digest"] or digest != candidate.digest:
+        if (run["base"], run["path"], run["digest"]) != (
+            candidate.base,
+            candidate.path,
+            candidate.digest,
+        ) or digest != candidate.digest:
             raise FactoryError("digest-mismatch")
         self._settle(run, "approved")
         return {"run_id": run_id, "state": "approved", "digest": digest}
@@ -826,7 +1109,10 @@ class _RunBook:
                 result = self._approve_edit(payload["run_id"], payload["digest"])
             elif action == "retire_edit" and payload.keys() == {"run_id"}:
                 run = self._find(payload["run_id"])
-                if not _is_edit(run) or run["state"] != "uncertain":
+                if (
+                    not (_is_edit(run) or _implementation_v1(run))
+                    or run["state"] != "uncertain"
+                ):
                     raise FactoryError("not-retirable")
                 # Preserve the uncertainty and session provenance. This is
                 # only queue bookkeeping, never a native cancel or retry.
@@ -841,6 +1127,7 @@ class _RunBook:
                 if action == "reconcile_run":
                     if (
                         _is_edit(run)
+                        or _implementation_v1(run)
                         or run["state"] != "uncertain"
                         or not any(
                             step["state"] in {"submitting", "running", "uncertain"}
@@ -873,6 +1160,9 @@ class _RunBook:
 
     @classmethod
     def _settle(cls, run, state, reason=None):
+        if _implementation_v1(run):
+            cls._settle_implementation(run, state, reason)
+            return
         if not _is_edit(run):
             cls._settle_review(run, state, reason)
             return
@@ -891,6 +1181,23 @@ class _RunBook:
                     step["state"] = "cancelled"
                 else:
                     step["state"] = state
+
+    @staticmethod
+    def _settle_implementation(run, state, reason=None):
+        # A recorded pass or review stays available even if a sibling is lost.
+        for step in run["steps"]:
+            if step["state"] in _PENDING_STEPS:
+                step["state"] = "uncertain"
+                state, reason = "uncertain", reason or "outcome"
+            elif step["state"] in {"queued", "creating"}:
+                step["state"] = "cancelled"
+        if run["test_result"] == "running":
+            run["test_result"] = "unverified"
+        elif run["test_result"] == "queued":
+            run["test_result"] = "cancelled"
+        if run["test_result"] == "unverified":
+            state, reason = "uncertain", reason or "test"
+        run.update(state=state, reason=reason, cancel=False, reconcile=False)
 
     @staticmethod
     def _settle_review(run, fallback, reason=None):
@@ -1002,14 +1309,7 @@ class _RunBook:
             ):
                 raise FactoryError("storage")
             try:
-                factory_client.encode_record(
-                    {
-                        "version": factory_client.VERSION,
-                        "workspace_id": self.workspace_id,
-                        "data": self._patch_record(run, candidate),
-                    },
-                    factory_client.REPLY_LIMIT,
-                )
+                self._check_patch_reply(run, candidate)
             except FactoryError:
                 self._settle(run, "failed", "artifact")
                 self.save()
@@ -1017,6 +1317,112 @@ class _RunBook:
             self._settle(run, "awaiting_test" if accepted else "changes_requested")
             self.save()
             self._patches[run_id] = candidate
+
+    def _check_patch_reply(self, run, candidate):
+        factory_client.encode_record(
+            {
+                "version": factory_client.VERSION,
+                "workspace_id": self.workspace_id,
+                "data": self._patch_record(run, candidate),
+            },
+            factory_client.REPLY_LIMIT,
+        )
+
+    def seal_implementation(self, run_id, candidate, stop):
+        with self.condition:
+            run = self._find(run_id)
+            planner, writer, *_ = run["steps"]
+            if stop.is_set() or run["cancel"]:
+                return False
+            if (
+                not _implementation_v1(run)
+                or run["state"] != "running"
+                or run["digest"] is not None
+                or planner["state"] != "complete"
+                or writer["state"] != "running"
+                or (candidate.base, candidate.path) != (run["base"], run["path"])
+            ):
+                raise FactoryError("storage")
+            try:
+                self._check_patch_reply(run, candidate)
+            except FactoryError:
+                writer["state"] = "failed"
+                raise _ProposalEnd("failed", "artifact") from None
+            writer["state"] = "complete"
+            run["digest"] = candidate.digest
+            self.save()
+            self._patches[run_id] = candidate
+            return True
+
+    def admit_implementation_test(self, run_id, candidate, stop):
+        with self.condition:
+            run = self._find(run_id)
+            if stop.is_set() or run["cancel"]:
+                return False
+            if (
+                not _implementation_v1(run)
+                or run["state"] != "running"
+                or run["test_result"] != "queued"
+                or run["digest"] != candidate.digest
+                or self._patches.get(run_id) is not candidate
+            ):
+                raise FactoryError("storage")
+            run["test_result"] = "running"
+            self.save()
+            return True
+
+    def record_implementation_test(self, run_id, digest, image, result, stop):
+        with self.condition:
+            run = self._find(run_id)
+            if (
+                not _implementation_v1(run)
+                or run["state"] != "running"
+                or run["test_result"] != "running"
+                or (run["digest"], run["test_image"]) != (digest, image)
+            ):
+                raise FactoryError("storage")
+            if (stop.is_set() or run["cancel"]) and result != "unverified":
+                result = "cancelled"
+            run["test_result"] = result
+            self.save()
+
+    def record_implementation_review(self, run_id, role, digest, accepted):
+        with self.condition:
+            run = self._find(run_id)
+            step = next(step for step in run["steps"] if step["id"] == role)
+            if (
+                not _implementation_v1(run)
+                or run["state"] != "running"
+                or run["digest"] != digest
+                or step["state"] != "running"
+                or role not in _IMPLEMENTATION_REVIEWS
+            ):
+                raise FactoryError("storage")
+            step["state"] = "complete"
+            run["review_results"][role] = (
+                "accepted" if accepted else "changes_requested"
+            )
+            self.save()
+
+    def finish_implementation(self, run_id, candidate, stop, *, timed_out):
+        with self.condition:
+            run = self._find(run_id)
+            if stop.is_set() or run["cancel"]:
+                state, reason = "cancelled", "interrupted"
+            elif timed_out:
+                state, reason = "failed", "deadline"
+            elif self._patches.get(run_id) is not candidate:
+                state, reason = "failed", "artifact"
+            elif _implementation_verified(run):
+                state, reason = "awaiting_approval", None
+            elif "changes_requested" in run["review_results"].values():
+                state, reason = "changes_requested", None
+            elif run["test_result"] == "failed":
+                state, reason = "test_failed", "test"
+            else:
+                state, reason = "failed", "outcome"
+            self._settle_implementation(run, state, reason)
+            self.save()
 
     def admit(self, run_id, role, stop):
         """Linearize cancellation against the durable prompt-admission intent."""
@@ -1200,7 +1606,9 @@ class _ProposalEnd(Exception):
         self.reason = reason
 
 
-def _proposal_turn(book, run_id, step, prompt, stop, deadline, native, native_error):
+def _start_proposal_turn(
+    book, run_id, step, prompt, stop, deadline, native, native_error
+):
     role, session_id, message_id = step["id"], step["session_id"], step["message_id"]
     if stop.is_set() or book.cancelled(run_id):
         raise _ProposalEnd("cancelled")
@@ -1218,6 +1626,13 @@ def _proposal_turn(book, run_id, step, prompt, stop, deadline, native, native_er
         state = "uncertain" if getattr(exc, "uncertain", False) else "failed"
         raise _ProposalEnd(state, "admission") from None
     book.update(run_id, role=role, state="running")
+
+
+def _proposal_turn(book, run_id, step, prompt, stop, deadline, native, native_error):
+    _start_proposal_turn(
+        book, run_id, step, prompt, stop, deadline, native, native_error
+    )
+    session_id, message_id = step["session_id"], step["message_id"]
     try:
         while not stop.is_set() and not book.cancelled(run_id):
             if time.monotonic() >= deadline:
@@ -1226,6 +1641,8 @@ def _proposal_turn(book, run_id, step, prompt, stop, deadline, native, native_er
             if result is not None:
                 return result
             stop.wait(1)
+        if stop.is_set():
+            raise _ProposalEnd("uncertain", "interrupted")
         native.interrupt(session_id)
     except native_error as exc:
         settled = getattr(exc, "category", None) == "native-failure" and not getattr(
@@ -1291,12 +1708,206 @@ def _drive_edit(book, run, stop, native_review, native_error):
         book.settle(run_id, "failed", reason)
 
 
-def _drive_test(book, run, stop, native_review, native_error, test_runner=None):
+def _implementation_turn(
+    book, run_id, step, prompt, stop, deadline, native, native_error, decode
+):
+    try:
+        text = _proposal_turn(
+            book, run_id, step, prompt, stop, deadline, native, native_error
+        )
+        return decode(text)
+    except _ProposalEnd as exc:
+        book.update(run_id, role=step["id"], state=exc.state)
+        raise
+    except factory_edit.EditError:
+        book.update(run_id, role=step["id"], state="failed")
+        raise _ProposalEnd("failed", "candidate") from None
+
+
+def _observe_candidate_review(book, run_id, step, candidate, native, native_error):
+    role = step["id"]
+    try:
+        text = native.result(step["session_id"], step["message_id"], step["model"])
+        if text is None:
+            return False
+        accepted = factory_edit.review_accepted(candidate, text)
+    except factory_edit.EditError:
+        book.update(run_id, role=role, state="failed")
+    except native_error as exc:
+        settled = exc.category == "native-failure" and not exc.uncertain
+        book.update(run_id, role=role, state="failed" if settled else "uncertain")
+    else:
+        book.record_implementation_review(run_id, role, candidate.digest, accepted)
+    return True
+
+
+def _candidate_test_result(image, archive, stop, cancelled, test_runner=None):
     if __package__:
-        from . import factory_test_input, factory_test_runner
+        from . import factory_test_runner
+    else:
+        import factory_test_runner
+
+    if test_runner is None:
+        test_runner = factory_test_runner.run_tests
+    try:
+        passed = test_runner(image, archive, stop, cancelled)
+    except factory_test_runner.TestRunnerError as exc:
+        if exc.uncertain:
+            return "unverified"
+        return "cancelled" if exc.category == "cancelled" else "failed"
+    return "passed" if passed is True else "failed"
+
+
+def _verify_implementation(
+    book, run, candidate, archive, goal, stop, deadline, native, native_error
+):
+    run_id, image = run["id"], run["test_image"]
+
+    def cancelled():
+        return stop.is_set() or book.cancelled(run_id) or time.monotonic() >= deadline
+
+    if cancelled() or not book.admit_implementation_test(run_id, candidate, stop):
+        return
+    # Only the runner is threaded. The native attachment, models and prompts
+    # stay with the coordinator, and only the sealed bytes enter the executor.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        test = executor.submit(_candidate_test_result, image, archive, stop, cancelled)
+        pending = {}
+        for step in run["steps"][2:]:
+            if cancelled():
+                break
+            role = step["id"]
+            prompt = factory_edit.review_prompt(
+                candidate, focus=_IMPLEMENTATION_REVIEWS[role], goal=goal
+            )
+            try:
+                _start_proposal_turn(
+                    book, run_id, step, prompt, stop, deadline, native, native_error
+                )
+            except _ProposalEnd as exc:
+                book.update(run_id, role=role, state=exc.state)
+            else:
+                pending[role] = step
+
+        while (pending or test is not None) and not cancelled():
+            if test is not None and test.done():
+                book.record_implementation_test(
+                    run_id, candidate.digest, image, test.result(), stop
+                )
+                test = None
+            for role, step in tuple(pending.items()):
+                if cancelled():
+                    break
+                if _observe_candidate_review(
+                    book, run_id, step, candidate, native, native_error
+                ):
+                    del pending[role]
+            if pending or test is not None:
+                stop.wait(0.1 if not pending else 1)
+
+        if book.cancelled(run_id) and not stop.is_set():
+            for role, step in pending.items():
+                if stop.is_set():
+                    break
+                try:
+                    native.interrupt(step["session_id"])
+                except native_error:
+                    state = "uncertain"
+                else:
+                    state = "cancelled"
+                book.update(run_id, role=role, state=state)
+        if test is not None:
+            # The runner handles interruption and verifies cleanup before
+            # returning; shutdown never races it with a second engine call.
+            book.record_implementation_test(
+                run_id, candidate.digest, image, test.result(), stop
+            )
+
+
+def _drive_implementation(book, run, stop, native_review, native_error):
+    if __package__:
+        from . import factory_test_input
     else:
         import factory_test_input
-        import factory_test_runner
+
+    run_id, base, path = run["id"], run["base"], run["path"]
+    goal = book.take_goal(run_id)
+    if goal is None or stop.is_set() or book.cancelled(run_id):
+        book.settle(run_id, "cancelled", "interrupted")
+        return
+    deadline = time.monotonic() + _WORK_LIMIT
+    reason = "admission"
+    try:
+        with native_review() as native:
+            planner, writer, *_ = run["steps"]
+            native.check_models([step["model"] for step in run["steps"][1:]])
+            reason = "capture"
+            source = native.capture_file(base, path)
+            bundle = native.capture_test_tree(base)
+            plan = _implementation_turn(
+                book,
+                run_id,
+                planner,
+                factory_edit.plan_prompt(path, source, goal),
+                stop,
+                deadline,
+                native,
+                native_error,
+                factory_edit.read_plan,
+            )
+            book.update(run_id, role="plan", state="complete")
+            candidate = _implementation_turn(
+                book,
+                run_id,
+                writer,
+                factory_edit.writer_prompt(path, source, goal, plan=plan),
+                stop,
+                deadline,
+                native,
+                native_error,
+                lambda text: factory_edit.build_candidate(base, path, source, text),
+            )
+            try:
+                archive = factory_test_input.build_archive(candidate, bundle)
+            except factory_test_input.TestInputError:
+                book.update(run_id, role="implement", state="failed")
+                raise _ProposalEnd("failed", "artifact") from None
+            reason = "outcome"
+            native._check()
+            if not book.seal_implementation(run_id, candidate, stop):
+                book.update(run_id, role="implement", state="cancelled")
+                raise _ProposalEnd("cancelled", "interrupted")
+            _verify_implementation(
+                book,
+                run,
+                candidate,
+                archive,
+                goal,
+                stop,
+                deadline,
+                native,
+                native_error,
+            )
+            if not stop.is_set():
+                native._check()
+            book.finish_implementation(
+                run_id, candidate, stop, timed_out=time.monotonic() >= deadline
+            )
+    except _ProposalEnd as exc:
+        book.settle(run_id, exc.state, exc.reason)
+    except (native_error, factory_edit.EditError):
+        book.settle(run_id, "failed", reason)
+    except FactoryError as exc:
+        if exc.code != "unavailable":
+            raise
+        book.settle(run_id, "cancelled", "interrupted")
+
+
+def _drive_test(book, run, stop, native_review, native_error, test_runner=None):
+    if __package__:
+        from . import factory_test_input
+    else:
+        import factory_test_input
 
     def cancelled():
         return stop.is_set() or book.cancelled(run["id"])
@@ -1318,14 +1929,9 @@ def _drive_test(book, run, stop, native_review, native_error, test_runner=None):
     if cancelled():
         book.finish_test(run, "cancelled", stop)
         return
-    if test_runner is None:
-        test_runner = factory_test_runner.run_tests
-    try:
-        passed = test_runner(run["test_image"], archive, stop, cancelled)
-    except factory_test_runner.TestRunnerError as exc:
-        result = "unverified" if exc.uncertain else "failed"
-    else:
-        result = "passed" if passed is True else "failed"
+    result = _candidate_test_result(
+        run["test_image"], archive, stop, cancelled, test_runner
+    )
     book.finish_test(run, result, stop)
 
 
@@ -1334,6 +1940,8 @@ def _worker(book, stop, native_review, native_error):
         while (run := book.claim(stop)) is not None:
             if run["state"] == "testing":
                 drive = _drive_test
+            elif _implementation_v1(run):
+                drive = _drive_implementation
             else:
                 drive = _drive_edit if _is_edit(run) else _drive_run
             drive(book, run, stop, native_review, native_error)
@@ -1351,6 +1959,7 @@ def _answer(stream, book, workspace_id, owner_is_current):
     if not factory_client.same_user(stream):
         return
     response = {"version": factory_client.VERSION, "workspace_id": workspace_id}
+    limit = factory_client.REPLY_LIMIT
     try:
         request = factory_client.read_record(stream, factory_client.REQUEST_LIMIT)
         if (
@@ -1372,12 +1981,14 @@ def _answer(stream, book, workspace_id, owner_is_current):
             or not owner_is_current()
         ):
             raise FactoryError("unavailable")
-        response["data"] = book.request(request["action"], request["payload"])
+        action = request["action"]
+        limit = factory_client.reply_limit(action)
+        response["data"] = book.request(action, request["payload"])
     except FactoryError as exc:
         response["error"] = exc.code
     except (ValueError, RecursionError):
         response["error"] = "invalid"
-    stream.sendall(factory_client.encode_record(response, factory_client.REPLY_LIMIT))
+    stream.sendall(factory_client.encode_record(response, limit))
 
 
 def _owner_socket_stamp(address):

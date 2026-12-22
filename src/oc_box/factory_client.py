@@ -20,6 +20,8 @@ GENERATION = re.compile(r"[0-9a-f]{32}")
 REVIEW_REQUEST_KEY = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
 REVIEW_WORKFLOW = "diff-review"
 REVIEW_WORKFLOW_VERSION = 1
+IMPLEMENTATION_WORKFLOW = "python-implementation"
+IMPLEMENTATION_WORKFLOW_VERSION = 1
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")
 MODEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}/[A-Za-z0-9][A-Za-z0-9_./:-]{0,126}(?:#[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?"
@@ -27,7 +29,16 @@ MODEL = re.compile(
 TEST_IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 REQUEST_LIMIT = 4096
 REPLY_LIMIT = 64 * 1024
+STATUS_REPLY_LIMIT = 96 * 1024
 VERSION = 1
+_STATUS_ACTIONS = {
+    "snapshot",
+    "configure_review",
+    "pause_queue",
+    "resume_queue",
+    "cancel_run",
+    "reconcile_run",
+}
 
 ERRORS = {
     "unavailable": "Factory is not available for this workspace.",
@@ -40,6 +51,7 @@ ERRORS = {
     "busy": "The Factory queue is full.",
     "not-found": "No matching Factory run was found in this workspace.",
     "models-required": "Choose two different provider/model IDs in the Factory workflow first.",
+    "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
     "models-changed": "The displayed Factory review models changed. Review the current models before queuing again.",
     "not-cancellable": "This Factory run is no longer cancellable.",
     "not-reconcilable": "This Factory run does not have a pending outcome to verify.",
@@ -111,11 +123,25 @@ def read_record(stream, limit, *, timeout=1):
     return value
 
 
-def encode_record(value, limit):
-    wire = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
+def encode_record(value, limit, *, ensure_ascii=True):
+    try:
+        wire = (
+            json.dumps(value, ensure_ascii=ensure_ascii, separators=(",", ":")).encode()
+            + b"\n"
+        )
+    except UnicodeError:
+        raise FactoryError("invalid") from None
     if len(wire) > limit:
         raise FactoryError("invalid")
     return wire
+
+
+def reply_limit(action):
+    return (
+        STATUS_REPLY_LIMIT
+        if isinstance(action, str) and action in _STATUS_ACTIONS
+        else REPLY_LIMIT
+    )
 
 
 def call(
@@ -135,7 +161,7 @@ def call(
         ):
             raise FactoryError("invalid")
         request["generation"] = expected_generation
-    wire = encode_record(request, REQUEST_LIMIT)
+    wire = encode_record(request, REQUEST_LIMIT, ensure_ascii=False)
     dispatched = False
     try:
         with socket.socket(socket.AF_UNIX) as stream:
@@ -145,7 +171,7 @@ def call(
                 raise FactoryError("unavailable")
             dispatched = True
             stream.sendall(wire)
-            response = read_record(stream, REPLY_LIMIT, timeout=3)
+            response = read_record(stream, reply_limit(action), timeout=3)
     except (OSError, ValueError, RecursionError) as error:
         code = "unverified" if dispatched else "unavailable"
         if isinstance(error, FactoryError) and error.code == "unavailable":
@@ -207,6 +233,64 @@ def start_review_workflow(
     generation can only look up a retained receipt, never admit work. A
     receipt expires after 24 hours or when its run is evicted.
     """
+    return _start_workflow(
+        workspace_id,
+        {
+            "workflow": REVIEW_WORKFLOW,
+            "workflow_version": REVIEW_WORKFLOW_VERSION,
+            "base": base,
+            "head": head,
+            "coder": coder,
+            "reviewer": reviewer,
+            "source": source,
+        },
+        request_key,
+        expected_generation,
+        state_root,
+    )
+
+
+def start_implementation_workflow(
+    workspace_id,
+    *,
+    base,
+    path,
+    goal,
+    image,
+    implementer,
+    reviewer,
+    independent_reviewer,
+    source,
+    request_key,
+    expected_generation,
+    state_root=None,
+):
+    """Admit one implementation run with a user-selected trusted local image.
+
+    Use a fresh request key for a new goal. Retrying a key resolves the original
+    admission and cannot replace its goal, which is not stored in the receipt.
+    """
+    return _start_workflow(
+        workspace_id,
+        {
+            "workflow": IMPLEMENTATION_WORKFLOW,
+            "workflow_version": IMPLEMENTATION_WORKFLOW_VERSION,
+            "base": base,
+            "path": path,
+            "goal": goal,
+            "image": image,
+            "implementer": implementer,
+            "reviewer": reviewer,
+            "independent_reviewer": independent_reviewer,
+            "source": source,
+        },
+        request_key,
+        expected_generation,
+        state_root,
+    )
+
+
+def _start_workflow(workspace_id, inputs, request_key, expected_generation, state_root):
     if (
         not isinstance(request_key, str)
         or not REVIEW_REQUEST_KEY.fullmatch(request_key)
@@ -217,16 +301,7 @@ def start_review_workflow(
     result = call(
         workspace_id,
         "start_workflow",
-        {
-            "workflow": REVIEW_WORKFLOW,
-            "workflow_version": REVIEW_WORKFLOW_VERSION,
-            "request_key": request_key,
-            "base": base,
-            "head": head,
-            "coder": coder,
-            "reviewer": reviewer,
-            "source": source,
-        },
+        {**inputs, "request_key": request_key},
         state_root=state_root,
         expected_generation=expected_generation,
     )
