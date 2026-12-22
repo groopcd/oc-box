@@ -28,8 +28,8 @@ service plans and limits can change.
    Never commit it, put it in a command argument, paste it into an issue/chat or
    include it in a screenshot. There is no need to create a Buffer App Client.
 4. Once this workflow is integrated, open **Actions → LinkedIn release
-   announcement → Run workflow**, select a branch containing this integration,
-   choose **channels**, and leave the release tag/post ID blank.
+   announcement → Run workflow**, select `master`, choose **channels**, and leave
+   the release tag/post ID blank. This action is skipped on other branches.
    This action only queries Buffer. It prints LinkedIn **profile** IDs, public
    names and connection/queue availability; it creates no posts or GitHub assets.
    Repository Actions logs are visible to readers of this public repository.
@@ -186,21 +186,31 @@ immutable release tag, not moving branch HEAD.
 To force the LinkedIn job off for one release (including its devel preview) even
 when `run_linkedin` is selected, put the exact standalone line `<!-- linkedin:skip -->` in the release body
 **before publishing**. The earlier stable marker `<!-- oc-box: skip-linkedin -->`
-is also honored. Both `release` events and manual existing-release `publish=true`
-`workflow_dispatch` runs honor these release-body markers; manual dispatches
-also accept the explicit **skip_linkedin** input (default `false`). Neither
+is also honored. Manual existing-release `publish=true` `workflow_dispatch` runs
+honor these release-body markers and also accept the explicit **skip_linkedin**
+input (default `false`); `release` events never run the job at all. Neither
 opt-out changes PyPI publication or the separate manual announcement approval
 requirements. Do not repeat a PyPI upload to change announcement behavior.
 
+The job is also skipped, even with `run_linkedin` selected, when the GitHub
+release was already published before the dispatch, for example when retrying a
+failed PyPI upload: GitHub skips jobs that depend on a skipped `github_release`
+job. Use the manual **preview** and **announce** steps below instead.
+
 The reusable workflow's `workflow_call` interface requires `action`, which has no
 default, and `release_tag`. It does not interpret a blank action as permission to
-announce. For **every devel announce dispatch**,
-the workflow requires both lowercase 64-hex approval digests **before checkout**,
-not merely when the selected tool eventually runs. Stable publication calls do
-not need hashes.
+announce. Stable publication calls do not need hashes.
 
-Before exposing the Buffer key or executing selected devel release code, an
-isolated inline Python preflight checks the exact tag commit and its
+Announce and reconcile first run a read-only `artwork` job. It checks out the
+release tag and runs that tag's card renderer and rendering tests, with no Buffer
+key and before any approval check. Only then does the `announcement` job, which
+can write to the repository and receives the key, start. For **every devel
+announce dispatch**, that job requires both lowercase 64-hex approval digests
+**before its checkout**, not merely when the selected tool eventually runs.
+
+Before exposing the Buffer key or executing selected devel release code in the
+`announcement` job, an isolated inline Python preflight checks the exact tag
+commit and its
 `tools/announce_release.py` Git blob. The checked-out tool must match that blob
 byte-for-byte and declare the single literal
 `DEVEL_ANNOUNCEMENT_APPROVAL_POLICY = 1`, parsed with AST without importing or
@@ -310,7 +320,9 @@ If Buffer contains the matching post but the receipt was lost:
 
 1. Inspect Buffer yourself and find its post ID; do not confuse it with the
    LinkedIn URL or release ID.
-2. Dispatch **reconcile** with the same release tag and that Buffer post ID.
+2. Set `LINKEDIN_ANNOUNCEMENTS` to `true`, dispatch **reconcile** with the same
+   release tag and that Buffer post ID, and set the variable back to `false` when
+   the run finishes. While it is `false` the run skips every job without an error.
 3. The bridge only **reads** the existing Buffer post, verifies its ID, profile,
    exact text hash and scheduled/sending/sent status, then writes the missing
    GitHub receipt. It never creates or republishes a Buffer post.
