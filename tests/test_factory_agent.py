@@ -408,5 +408,123 @@ class AgentLifecycleTests(AgentFixture):
         self.assertEqual(manifest(self.project), before)
 
 
+class AgentExtraTests(AgentFixture):
+    def test_extra_settings_cannot_replace_isolation_settings(self):
+        for options in (
+            {"config_extra": {"providers": {}}},
+            {"config_extra": {"model": "other/model"}},
+            {"config_extra": {"update": "auto"}},
+            {"env_extra": {"HOME": "/elsewhere"}},
+            {"env_extra": {"PATH": "/elsewhere"}},
+            {"env_extra": {"XDG_CONFIG_HOME": "/elsewhere"}},
+            {"env_extra": {"OPENCODE_PASSWORD": "known"}},
+            {"env_extra": {"OPENCODE_CONFIG": "/elsewhere"}},
+            {"env_extra": {"NAME": 1}},
+            {"forward_extra": {factory_agent.MODEL_PORT: "/run/x.sock"}},
+            {"forward_extra": {factory_agent.SERVER_PORT: "/run/x.sock"}},
+            {"forward_extra": {"47814": "/run/x.sock"}},
+            {"forward_extra": {80: "/run/x.sock"}},
+            {"forward_extra": {47814: "x.sock"}},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(factory_agent.AgentError) as raised:
+                    self.agent(**options)
+                self.assertEqual(raised.exception.code, "extra")
+        servers = {"factory": {"type": "local", "command": ["x"]}}
+        config = {"mcp": {"servers": servers}}
+        agent = self.agent(config_extra=config)
+        servers.clear()  # the agent keeps its own copy
+        written = agent.opencode_config()
+        self.assertIn("factory", written["mcp"]["servers"])
+        self.assertEqual(written["update"], "disable")
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class AgentStepTests(AgentFixture):
+    def test_a_step_runs_offline_in_the_copy(self):
+        self.checkout()
+        agent = self.agent(
+            env_extra={"HTTPS_PROXY": "http://127.0.0.1:47812"},
+            forward_extra={47814: str(self.root / "absent.sock")},
+        )
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            agent.run_step(["true"])
+        self.assertEqual(raised.exception.code, "state")
+        agent.create()
+        step = agent.run_step(["sh", "-c", 'pwd; echo "proxy=${HTTPS_PROXY:-}"'])
+        self.assertEqual(step, (0, f"{agent.clone}\nproxy=\n".encode(), False))
+        self.assertEqual(agent.run_step(["cat"], stdin=b"\0fed").output, b"\0fed")
+        home = agent.run_step(["sh", "-c", 'echo "$HOME"'], system=True)
+        self.assertEqual(home.output, b"/nonexistent\n")
+        cut = agent.run_step(["sh", "-c", "seq 1000"], limit=100)
+        self.assertEqual((cut.output, cut.truncated), (b"", True))
+        tail = agent.run_step(
+            ["sh", "-c", "seq 1000; echo oops >&2"], limit=100, tail=True
+        )
+        self.assertEqual((tail.returncode, tail.truncated), (0, True))
+        self.assertTrue(tail.output.endswith(b"1000\noops\n"))
+        self.assertIsNone(agent.run_step(["sleep", "30"], timeout=1).returncode)
+        for argv in ([], "true", ["A=1", "true"], [""], ["true", 1]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(factory_agent.AgentError) as raised:
+                    agent.run_step(argv)
+                self.assertEqual(raised.exception.code, "step")
+
+    def test_changes_cover_commits_edits_and_new_files_without_touching_git(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        self.assertEqual(agent.changes(), [])
+        status, output = self.work_as(
+            agent,
+            "echo committed > added && git add added && git commit -qm work\n"
+            "echo 'value = 3' > app.py\n"
+            "rm .gitignore\n"
+            "printf 'a\\nb\\n' > new && printf '\\0\\1' > binary\n",
+        )
+        self.assertEqual(status, 0, output)
+        index = Path(agent.clone, ".git/index").read_bytes()
+        # Another launch over the same folder, as the agent's server would be.
+        spec = agent._spec(["/bin/sleep", "60"], cwd=agent.clone)
+        server = factory_sandbox.spawn(spec, stdin=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+        changes = agent.changes()
+        self.assertIsNone(server.poll())
+        self.assertEqual(
+            sorted(tuple(change.values()) for change in changes),
+            [
+                (".gitignore", 0, 1),
+                ("added", 1, 0),
+                ("app.py", 1, 1),
+                ("binary", None, None),
+                ("new", 2, 0),
+            ],
+        )
+        self.assertEqual(Path(agent.clone, ".git/index").read_bytes(), index)
+
+    def test_extras_reach_the_server_launch_only(self):
+        self.checkout()
+        notes = str(self.root / "notes.sock")
+        agent = self.agent(
+            env_extra={"HTTPS_PROXY": "http://127.0.0.1:47812"},
+            forward_extra={47814: notes},
+        )
+        agent.create()
+        launched = []
+
+        def spawn(spec, **options):
+            launched.append(spec)
+            raise OSError("stop here")
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            with self.assertRaises(OSError):
+                agent.start()
+        (spec,) = launched
+        self.assertEqual(spec["env"]["HTTPS_PROXY"], "http://127.0.0.1:47812")
+        self.assertEqual(spec["forward"]["47814"], notes)
+        self.assertIn(str(factory_agent.MODEL_PORT), spec["forward"])
+
+
 if __name__ == "__main__":
     unittest.main()

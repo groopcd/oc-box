@@ -506,6 +506,61 @@ class EgressProxyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.proxy.approve("localhost")
 
+    def test_an_unknown_host_is_decided_once_per_tunnel(self):
+        asked = []
+        answers = {"yes.example": True, "truthy.example": "once", "no.example": False}
+
+        def decide(host):
+            asked.append(host)
+            return answers[host]  # an unlisted host raises
+
+        self.proxy._decide = decide
+        for host, status in (
+            ("yes.example", b" 200 "),
+            ("yes.example", b" 200 "),  # not remembered without approve()
+            ("truthy.example", b" 403 "),
+            ("no.example", b" 403 "),
+            ("error.example", b" 403 "),
+            ("registry.example", b" 200 "),
+        ):
+            with self.subTest(host=host):
+                _, reply = self.tunnel(f"{host}:443")
+                self.assertIn(status, reply)
+        for target in ("yes.example:80", "localhost:443", "bad_name.example:443"):
+            _, reply = self.tunnel(target)
+            self.assertIn(b" 403 ", reply)
+        self.assertEqual(
+            asked,
+            [
+                "yes.example",
+                "yes.example",
+                "truthy.example",
+                "no.example",
+                "error.example",
+            ],
+        )
+        self.assertNotIn("yes.example", self.proxy.hosts)
+
+    def test_an_answer_after_close_opens_nothing(self):
+        waiting, release = threading.Event(), threading.Event()
+
+        def decide(host):
+            waiting.set()
+            release.wait(5)
+            return True
+
+        path = self.path + ".late"
+        proxy = relay.EgressProxy(path, decide=decide, resolve=self.fail)
+        client = socket.socket(socket.AF_UNIX)
+        self.addCleanup(client.close)
+        client.settimeout(5)
+        client.connect(path)
+        client.sendall(b"CONNECT late.example:443 HTTP/1.1\r\n\r\n")
+        self.assertTrue(waiting.wait(5))
+        proxy.close()
+        release.set()
+        self.assertIn(b" 403 ", client.recv(200))
+
     def test_private_and_loopback_addresses_are_never_dialled(self):
         for name in ("localhost", "127.0.0.1", "10.0.0.1", "169.254.1.2", "::1"):
             with self.subTest(name=name):

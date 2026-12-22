@@ -7,6 +7,7 @@ inside the sandbox. One owner per ``Agent``; it is not thread-safe.
 
 import base64
 import contextlib
+import copy
 import http.client
 import json
 import os
@@ -17,9 +18,11 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 if __package__:
@@ -42,7 +45,12 @@ _REVIEW_LIMIT = 32 * 1024 * 1024
 _REPLY_LIMIT = 8 * 1024 * 1024
 _EXPORT_LIMIT = 64 * 1024 * 1024
 _OUTPUT_LIMIT = 64 * 1024
+_CHANGES_LIMIT = 4 * 1024 * 1024
 _TAG_LIMIT = 5000
+# Settings that keep an agent inside its sandbox; extras may not replace them.
+_OWN_CONFIG = frozenset({"update", "model", "providers"})
+_OWN_ENV = frozenset({"HOME", "PATH", "TMPDIR", "VIRTUAL_ENV"})
+_OWN_ENV_PREFIXES = ("XDG_", "OPENCODE_")
 # For the coordinator's own steps inside the sandbox: nothing from the agent's
 # home, toolchains or virtual environment may stand in for a system tool.
 _STEP_ENV = {
@@ -68,6 +76,9 @@ REASONS = {
     "survivors": "Some agent processes could not be stopped; its folder was kept.",
     "bundle": "The agent's commits could not be collected safely.",
     "remove": "The agent folder could not be removed completely.",
+    "extra": "An extra agent setting would replace one of its isolation settings.",
+    "step": "The command is not valid.",
+    "changes": "The agent's changes could not be listed.",
 }
 
 
@@ -81,6 +92,14 @@ class AgentError(Exception):
 class Checkout:
     commit: str
     dirty: bool  # uncommitted changes exist and the agent does not have them
+
+
+class StepResult(NamedTuple):
+    """One ``run_step`` command. ``returncode`` is None when it timed out."""
+
+    returncode: int | None
+    output: bytes
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -323,6 +342,18 @@ fi
 [ -z "$(g status --porcelain)" ] || echo uncommitted
 g rev-list --count "$1..HEAD"
 """
+# A throwaway index, so new files are counted and a running agent's own index is
+# neither read nor locked.
+_CHANGES_SCRIPT = r"""set -eu
+cd clone
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export GIT_INDEX_FILE="$scratch/index" GIT_OPTIONAL_LOCKS=0
+g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+g read-tree "$1"
+g add --all --intent-to-add
+g diff --numstat -z --no-renames --no-ext-diff --no-textconv "$1" --
+"""
 
 
 class _UnixHTTP(http.client.HTTPConnection):
@@ -356,6 +387,42 @@ def _tool_paths(tools):
     return found
 
 
+def _extras(config, env, forward):
+    """Copies of the constructor's extra server settings, or AgentError."""
+    config, env, forward = dict(config or {}), dict(env or {}), dict(forward or {})
+    for name, value in env.items():
+        if not (
+            isinstance(name, str)
+            and isinstance(value, str)
+            and name not in _OWN_ENV
+            and not name.startswith(_OWN_ENV_PREFIXES)
+        ):
+            raise AgentError("extra")
+    for port, path in forward.items():
+        if not (
+            type(port) is int
+            and 1024 <= port <= 65535
+            and port not in (MODEL_PORT, SERVER_PORT)
+            and isinstance(path, str)
+            and os.path.isabs(path)
+        ):
+            raise AgentError("extra")
+    if config.keys() & _OWN_CONFIG:
+        raise AgentError("extra")
+    return copy.deepcopy(config), env, forward
+
+
+@contextlib.contextmanager
+def _standard_input(data):
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        yield data
+        return
+    with tempfile.TemporaryFile() as handle:
+        handle.write(data)
+        handle.seek(0)
+        yield handle
+
+
 def _remove_tree(path):
     """Delete an agent folder once nothing from the agent is running."""
     if not os.path.lexists(path):
@@ -378,13 +445,30 @@ def _remove_tree(path):
 class Agent:
     """One agent: ``create``, optionally ``prepare``, ``start``, ``prompt`` and
     ``wait``, then ``stop``, ``collect`` and ``cleanup``.
+
+    ``config_extra``, ``env_extra`` and ``forward_extra`` (loopback port to Unix
+    socket) reach the agent's server only, never ``prepare`` or ``run_step``.
     """
 
     def __init__(
-        self, root, run, name, project, route, *, home=None, opencode=OPENCODE
+        self,
+        root,
+        run,
+        name,
+        project,
+        route,
+        *,
+        home=None,
+        opencode=OPENCODE,
+        config_extra=None,
+        env_extra=None,
+        forward_extra=None,
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
+        self._config_extra, self._env_extra, self._forward_extra = _extras(
+            config_extra, env_extra, forward_extra
+        )
         self.name, self.route = name, route
         self.home = os.path.realpath(home or os.path.expanduser("~"))
         self.project = os.path.realpath(project)
@@ -646,10 +730,86 @@ class Agent:
             self.egress_events = list(proxy.events)
         return steps
 
+    def run_step(
+        self,
+        argv,
+        *,
+        stdin=None,
+        timeout=900,
+        limit=_OUTPUT_LIMIT,
+        tail=False,
+        system=False,
+    ):
+        """Run one offline command in the agent's copy, inside its sandbox.
+
+        It gets the agent's environment, or with ``system`` only system tools.
+        ``stdin`` is bytes or a file. With ``tail`` the last ``limit`` bytes are
+        kept, errors included. Otherwise more than ``limit`` bytes kills the
+        command and drops the output: check ``truncated`` before the status,
+        which can still be 0. The output is untrusted.
+        """
+        self._require("ready", "stopped")
+        if not (
+            isinstance(argv, (list, tuple))
+            and argv
+            and all(isinstance(part, str) and "\0" not in part for part in argv)
+            and argv[0]
+            and "=" not in argv[0]  # env would read it as a variable
+        ):
+            raise AgentError("step")
+        with _standard_input(stdin) as source:
+            status, output, cut = self._run(
+                ["/usr/bin/env", "--", *argv],
+                env=_STEP_ENV if system else self.environment(),
+                cwd=self.clone,
+                stdin=source,
+                timeout=timeout,
+                limit=limit,
+                tail=tail,
+            )
+        return StepResult(status, output if tail or not cut else b"", cut)
+
+    def changes(self):
+        """What the agent's copy changes compared with the base commit, now.
+
+        Committed, uncommitted and new files as ``{"path", "added", "removed"}``,
+        with None counts for binary files. All of it is untrusted and only fit
+        for display. It may run while the agent's server does.
+        """
+        self._require("ready", "running", "stopped")
+        try:
+            status, output, cut = self._run(
+                ["/bin/sh", "-c", _CHANGES_SCRIPT, "sh", self._original.commit],
+                env=_STEP_ENV,
+                timeout=120,
+                limit=_CHANGES_LIMIT,
+            )
+        # A running agent can disturb its own folder; that is not a run failure.
+        except (OSError, factory_sandbox.Refused):
+            raise AgentError("changes") from None
+        if status != 0 or cut:
+            raise AgentError("changes")
+        changes = []
+        for record in output.split(b"\0"):
+            fields = record.split(b"\t", 2)
+            if len(fields) == 3:
+                added, removed = (
+                    int(count) if count.isdigit() else None for count in fields[:2]
+                )
+                changes.append(
+                    {
+                        "path": fields[2].decode("utf-8", "replace"),
+                        "added": added,
+                        "removed": removed,
+                    }
+                )
+        return changes
+
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
         route = self.route
         return {
+            **self._config_extra,
             "update": "disable",
             "model": f"{route.provider}/{route.model}",
             "providers": {
@@ -678,7 +838,7 @@ class Agent:
         self._require("ready")
         model = os.path.join(self._ctl, "model.sock")
         self._relay = factory_relay.ModelRelay(model, self.route, self._token)
-        env = self.environment()
+        env = {**self.environment(), **self._env_extra}
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
         self.state = "running"
@@ -697,7 +857,7 @@ class Agent:
                     ],
                     env=env,
                     cwd=self.clone,
-                    forward={MODEL_PORT: model},
+                    forward={**self._forward_extra, MODEL_PORT: model},
                     api_fd=listener.fileno(),
                 )
                 # Closing stdin stops the server, also if this process dies.

@@ -6,7 +6,8 @@ the sandbox:
 * ``ModelRelay``: one model of one provider. It holds the API key, rebuilds every
   request and refuses provider features that would reach other hosts.
 * ``EgressProxy``: HTTPS CONNECT to an explicit host list, used for the package
-  registries while dependencies are prepared. Hosts can be approved later.
+  registries while dependencies are prepared. Hosts can be approved later, or
+  decided when an agent first asks for them.
 
 Nothing here logs request or response content.
 """
@@ -624,13 +625,37 @@ def public_addresses(host):
 
 
 class EgressProxy(_Server):
-    """HTTPS CONNECT to approved host names only, port 443 only."""
+    """HTTPS CONNECT to approved host names only, port 443 only.
 
-    def __init__(self, path, hosts=(), *, resolve=public_addresses):
+    ``decide(host)`` is asked about any other valid host name. It may block while
+    the user answers and must bound that wait itself. Only True opens that one
+    tunnel; ``approve`` keeps a host open.
+    """
+
+    def __init__(self, path, hosts=(), *, resolve=public_addresses, decide=None):
         self.hosts, self.events, self._resolve = set(), [], resolve
+        self._decide, self._closed = decide, False
         for host in hosts:
             self.approve(host)
         super().__init__(path, _TUNNELS_AT_ONCE)
+
+    def close(self):
+        self._closed = True
+        super().close()
+
+    def _permitted(self, host, port):
+        if port != "443":
+            return False
+        if host in self.hosts:
+            return True
+        if self._decide is None or not _HOST.fullmatch(host):
+            return False
+        try:
+            answer = self._decide(host)
+        except Exception:
+            return False
+        # An answer that arrives after close must not open anything.
+        return answer is True and not self._closed
 
     def approve(self, host):
         if not isinstance(host, str) or not _HOST.fullmatch(host):
@@ -660,7 +685,7 @@ class EgressProxy(_Server):
             return
         host, _, port = words[1].rpartition(":")
         host = host.lower()
-        if port != "443" or host not in self.hosts:
+        if not self._permitted(host, port):
             self._note(host, "denied")
             client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
