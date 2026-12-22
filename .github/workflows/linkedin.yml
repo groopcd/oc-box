@@ -111,10 +111,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - name: Install isolated card renderer
+      - name: Audit isolated card renderer and run rendering tests
+        shell: bash
         run: |
-          python -m venv "$RUNNER_TEMP/linkedin-tools"
-          "$RUNNER_TEMP/linkedin-tools/bin/python" -m pip install 'Pillow>=13,<14'
+          policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
+          git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
+            tools/release-artwork-requirements.lock tools/audit_release_python.sh \
+            tools/check_security_scan.py | tar -x -C "$policy"
+          bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
       - name: Generate preview without posting
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -130,7 +134,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  artwork:
+    if: >-
+      github.repository == 'groopcd/oc-box' &&
+      vars.LINKEDIN_ANNOUNCEMENTS == 'true' &&
+      (inputs.action == 'announce' || inputs.action == 'reconcile')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      attempt: ${{ steps.audit.outputs.attempt }}
+    steps:
+      - name: Validate read-only inputs
+        env:
+          ACTION: ${{ inputs.action }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python -I - <<'PY'
+          import os, re
+          action, tag = os.environ["ACTION"], os.environ["RELEASE_TAG"]
+          assert action in {"announce", "reconcile"}
+          assert re.fullmatch(r"v\d+\.\d+\.\d+(?:\.dev0)?", tag)
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: refs/tags/${{ inputs.release_tag }}
+      - name: Refuse marked Studio releases
+        run: |
+          policy=$(git ls-tree HEAD -- .github/studio-release-policy)
+          test -z "$policy"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Audit isolated card renderer and run rendering tests
+        id: audit
+        shell: bash
+        run: |
+          policy=$(mktemp -d "$RUNNER_TEMP/linkedin-policy.XXXXXXXX")
+          git archive "$GITHUB_WORKFLOW_SHA" -- tools/check_release_artwork.sh \
+            tools/release-artwork-requirements.lock tools/audit_release_python.sh \
+            tools/check_security_scan.py | tar -x -C "$policy"
+          bash "$policy/tools/check_release_artwork.sh" "$RUNNER_TEMP/linkedin-tools"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   announcement:
+    needs: artwork
     if: >-
       github.repository == 'groopcd/oc-box' &&
       vars.LINKEDIN_ANNOUNCEMENTS == 'true' &&
@@ -140,6 +191,10 @@ jobs:
     permissions:
       contents: write # Record card + create-only claim/receipt files on linkedin-announcements branch (compatible with immutable releases); never change tags.
     steps:
+      - name: Require an artwork audit from this run attempt
+        env:
+          AUDITED_ATTEMPT: ${{ needs.artwork.outputs.attempt }}
+        run: test "$AUDITED_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
       - name: Validate tag and approval before selecting source
         env:
           ACTION: ${{ inputs.action }}
@@ -230,10 +285,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - name: Install isolated card renderer
+      - name: Install hash-locked card renderer
+        shell: bash
         run: |
-          python -m venv "$RUNNER_TEMP/linkedin-tools"
-          "$RUNNER_TEMP/linkedin-tools/bin/python" -m pip install 'Pillow>=13,<14'
+          lock="$RUNNER_TEMP/release-artwork-requirements.lock"
+          git show "$GITHUB_WORKFLOW_SHA:tools/release-artwork-requirements.lock" > "$lock"
+          python -I -m venv "$RUNNER_TEMP/linkedin-tools"
+          "$RUNNER_TEMP/linkedin-tools/bin/python" -I -m pip --isolated install \
+            --require-hashes --only-binary=:all: --no-deps -r "$lock"
       - name: Announce or reconcile the existing post
         env:
           ACTION: ${{ inputs.action }}

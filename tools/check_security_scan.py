@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
@@ -19,6 +20,23 @@ OWASP_CWES = {
     "A08:2025 Software or Data Integrity Failures": {502},
 }
 PYTHON_OWASP = "A03:2025 Software Supply Chain Failures"
+# Reviewed, expiring risk acceptances. Only a caller that names a profile uses
+# one; the package release gate never does. An acceptance also stops applying once
+# the scanner lists a fixed release. Kept here rather than under docs/ so that
+# announcement-only changes do not redeploy the website.
+ACCEPTED_ADVISORIES = {
+    "release-artwork": (
+        # Maintainer-approved 2026-12-22. The crash needs ImageMath division or
+        # modulo on a crafted image. Card rendering draws new images and never
+        # loads ImageMath, and the artwork job refuses a renderer mentioning it.
+        {
+            "package": "pillow",
+            "version": "13.0.0",
+            "ids": frozenset(("CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9")),
+            "until": date(2027, 1, 15),
+        },
+    ),
+}
 
 
 class InvalidReport(ValueError):
@@ -268,6 +286,37 @@ def _python_advisory_ids(report):
     return sorted(visible)
 
 
+def _today():
+    return datetime.now(timezone.utc).date()
+
+
+def _accepted_advisories(report, profile):
+    """Rows covered by an unexpired acceptance for which no fix is listed."""
+    today = _today()
+    accepted = []
+    for dependency in report["dependencies"]:
+        for advisory in dependency["vulns"]:
+            aliases = advisory.get("aliases", [])
+            if advisory.get("fix_versions") != [] or not (
+                isinstance(aliases, list)
+                and all(isinstance(alias, str) for alias in aliases)
+            ):
+                continue
+            names = {advisory["id"], *aliases}
+            for entry in ACCEPTED_ADVISORIES[profile]:
+                if (
+                    dependency["name"].lower() == entry["package"]
+                    and dependency["version"] == entry["version"]
+                    # pip-audit merges records sharing an ID and keeps one fix
+                    # list, so any unknown ID on the row must refuse.
+                    and names <= entry["ids"]
+                    and today <= entry["until"]
+                ):
+                    accepted.append((entry, advisory["id"]))
+                    break
+    return accepted
+
+
 def _summarize_codeql(path):
     details = [
         "- Scope: CodeQL static source analysis of supplied SARIF only; "
@@ -303,6 +352,11 @@ def main(argv=None):
         "--scanner-exit", type=int, help="required for Python (pip-audit status)"
     )
     parser.add_argument("--commit", required=True, help="full 40-hex scanned commit ID")
+    parser.add_argument(
+        "--accept-profile",
+        choices=tuple(ACCEPTED_ADVISORIES),
+        help="apply a reviewed, expiring Python advisory acceptance",
+    )
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[a-fA-F0-9]{40}", args.commit):
         parser.error("invalid commit")
@@ -316,6 +370,10 @@ def main(argv=None):
         if args.kind == "codeql":
             _need(
                 args.scanner_exit is None, "Scanner exit status is only for pip-audit."
+            )
+            _need(
+                args.accept_profile is None,
+                "Advisory acceptance is only for pip-audit.",
             )
             blockers, details = _summarize_codeql(args.path)
         else:
@@ -336,6 +394,16 @@ def main(argv=None):
                     f"  - `{package}`: `{identifier}`"
                     for package, identifier in identifiers[:50]
                 )
+            if args.accept_profile:
+                for entry, identifier in _accepted_advisories(
+                    report, args.accept_profile
+                ):
+                    blockers -= 1
+                    details.append(
+                        f"- Accepted until {entry['until']} (reviewed; no fixed "
+                        f"release listed): `{entry['package']}` {entry['version']} "
+                        f"`{identifier}`."
+                    )
     except (InvalidReport, OSError) as exc:
         reason = (
             str(exc)

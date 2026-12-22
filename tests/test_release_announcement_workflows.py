@@ -578,6 +578,10 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                             mode in ("announce", "reconcile") and enabled == "true",
                         )
                         self.assertEqual(
+                            condition(job(self.linkedin, "artwork")),
+                            condition(job(self.linkedin, "announcement")),
+                        )
+                        self.assertEqual(
                             bool(
                                 evaluate(
                                     condition(job(self.linkedin, "inspect")), context
@@ -599,6 +603,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
         for name, modes in (
             ("channels", ("channels",)),
             ("inspect", ("preview",)),
+            ("artwork", ("announce", "reconcile")),
             ("announcement", ("announce", "reconcile")),
         ):
             source = job(self.linkedin, name)
@@ -808,7 +813,7 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
             if marked:
                 self.git("add", ".github/studio-release-policy")
                 self.git("commit", "-m", "Select Studio publication")
-            for job_name in ("inspect", "announcement"):
+            for job_name in ("inspect", "artwork", "announcement"):
                 source = job(
                     APP.joinpath(".github/workflows/linkedin.yml").read_text(), job_name
                 )
@@ -904,7 +909,9 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
         before = source.index("name: Validate tag and approval before selecting source")
         checkout = source.index("uses: actions/checkout@")
         verify = source.index("name: Verify selected devel tool approval fence")
-        dependencies = source.index("name: Install isolated card renderer")
+        dependencies = source.index(
+            "name: Install hash-locked card renderer"
+        )
         secret = source.index("BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}")
         execution = source.index('args=("$ACTION")')
         self.assertLess(before, checkout)

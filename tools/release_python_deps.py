@@ -113,7 +113,6 @@ def requirements(project):
         "pip",
         "build",
         "twine",
-        "Pillow>=13,<14",
         *project["build-system"]["requires"],
         *project["project"].get("dependencies", ()),
         *extras["vault"],

@@ -495,11 +495,14 @@ latest-root selection.  Explicit owning-launch ‘--resume’, import and
 model selections retain their deliberate selection behavior; ‘--new’
 starts another conversation in the same environment.  On other stable
 OpenCode 2.x releases, additional clients can also select an open root
-when the workspace's running terminal reports verified tabs.  Without a
-verified open default, the terminal offers native Home or the session
-picker.  Historical sessions aren't chosen for an attached client just
-because they were used recently.  Archived roots remain synchronized but
-are never chosen automatically.
+when the workspace's running terminal reports verified tabs.  For
+OpenCode 2.6.7 attachment, if that report is unavailable, the running
+service verifies a replacement from the saved tabs in tab order when the
+original session is no longer an eligible open root.  Without a verified
+open default, the terminal offers native Home or the session picker.
+Historical sessions aren't chosen for an attached client just because
+they were used recently.  Archived roots remain synchronized but are
+never chosen automatically.
 
      mkdir -p ~/devel/demo
      oc-box --project ~/devel/demo
@@ -7051,20 +7054,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options213966
-Node: Lifecycle and persistence313088
-Node: Distribution images315507
-Node: Sessions and recovery321163
-Node: Devices and host permissions327849
-Node: Resource reports330206
-Node: Configuration and environment332546
-Node: Files343927
-Node: Exit status354837
-Node: Examples356245
-Node: Troubleshooting358413
-Node: Installation and manuals371080
-Node: Authors and license381664
-Node: See also382271
+Node: Options214166
+Node: Lifecycle and persistence313288
+Node: Distribution images315707
+Node: Sessions and recovery321363
+Node: Devices and host permissions328049
+Node: Resource reports330406
+Node: Configuration and environment332746
+Node: Files344127
+Node: Exit status355037
+Node: Examples356445
+Node: Troubleshooting358613
+Node: Installation and manuals371280
+Node: Authors and license381864
+Node: See also382471
 
 End Tag Table
 

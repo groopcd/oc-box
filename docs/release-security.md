@@ -38,8 +38,10 @@ commit timestamp so `src/_oc_box_build.py` emits deterministic `.whl` and
 members, and zeroed gzip header metadata). Package installation checks may
 resolve independently; this
 is not a lockfile for end-user installs. The regular source matrix still checks
-Python 3.10; release-card rendering tests use Pillow 13 only on Python 3.13.
-Pillow is not an oc-box runtime dependency. Workflow top-level permissions stay
+Python 3.10. Optional card rendering uses a separate hash-pinned environment in
+the LinkedIn workflow. Its dependency audit must pass before any rendering tests
+or artwork generation run. Pillow is absent from both the package build and
+the ordinary oc-box installation. Workflow top-level permissions stay
 `contents: read` so scanners, test matrices, and the package build (`source`,
 `distros`, `codeql`, and `build`) all run strictly read-only — no third-party
 PyPI installation or `sudo` ever runs with `contents: write`. Because GitHub's
