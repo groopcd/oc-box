@@ -954,6 +954,10 @@ class PasteInput(_Framing):
         self._on_host_mouse = callback
         self._on_mouse_boundary = boundary
 
+    def safe_to_pause(self):
+        """Do not interrupt an incomplete terminal reply, paste or key frame."""
+        return not self._closed and self._state == "text" and not self._units.pending
+
 
 MAX_OUTPUT_CONTROL = 262144 - 256
 MAX_OUTPUT_PRIVATE = 65536

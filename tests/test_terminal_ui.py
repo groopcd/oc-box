@@ -1,0 +1,317 @@
+"""Factory advisory frames and host-only prompts through the native PTY relay."""
+
+import errno
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import sys
+import termios
+import time
+import unittest
+from unittest.mock import patch
+
+from oc_box import file_preview_host, host_drop_input, terminal_ui
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "src"
+PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
+FRAME = PREFIX + b"ses_Synthetic123\a"
+
+
+class FactoryFramesTests(unittest.TestCase):
+    def test_exact_split_frame_preserves_other_controls(self):
+        before = b"\x1b[32m\x1b]0;title\a\x1bPqdata\x1b\\" + "🗝".encode()
+        after = b"\x1b[0m\x1b[?25hordinary\x1b]8;;https://example.test\x1b\\"
+        stream = before + FRAME + after
+        for split in range(len(stream) + 1):
+            with self.subTest(split=split):
+                parser = terminal_ui._FactoryFrames()
+                events = [
+                    *parser.feed(stream[:split], 5),
+                    *parser.feed(stream[split:], 5.2),
+                ]
+                self.assertEqual(
+                    b"".join(text for text, _ in events) + parser.finish(),
+                    before + after,
+                )
+                self.assertEqual(
+                    [ident for _, ident in events if ident], ["ses_Synthetic123"]
+                )
+
+    def test_noncanonical_nested_and_oversized_bytes_are_preserved(self):
+        cases = {
+            "factory-owned id": PREFIX + b"ses_" + b"a" * 32 + b"\a",
+            "empty": PREFIX + b"\a",
+            "wrong session": PREFIX + b"user123\a",
+            "extra field": PREFIX + b"ses_abc:more\a",
+            "terminal-control payload": PREFIX + b"ses_abc\x1b[Z\a",
+            "incorrect terminator": FRAME[:-1] + b"\x1b\\",
+            "raw C1 OSC": b"\x9d" + FRAME[2:],
+            "encoded C1 OSC": b"\xc2\x9d" + FRAME[2:],
+            "embedded OSC": b"\x1b]2;" + FRAME,
+            "embedded encoded C1 string": b"\xc2\x90q" + FRAME + b"\xc2\x9c",
+            "embedded APC": b"\x1b_Gnot-a-frame" + FRAME + b"\x1b\\",
+            "unfinished CSI": b"\x1b[31" + FRAME,
+            "ambiguous ESC": b"\x1b" + FRAME,
+            "unicode after ESC": b"\x1b" + "🗝".encode(),
+            "oversized ID": PREFIX + b"ses_" + b"x" * 1024 + b"\a",
+        }
+        for name, stream in cases.items():
+            with self.subTest(name=name):
+                parser = terminal_ui._FactoryFrames()
+                events = [
+                    event
+                    for value in stream
+                    for event in parser.feed(bytes((value,)), 5)
+                ]
+                self.assertEqual(
+                    b"".join(text for text, _ in events) + parser.finish(), stream
+                )
+                self.assertFalse(any(ident for _, ident in events))
+
+    def test_stale_eof_and_same_read_burst(self):
+        parser = terminal_ui._FactoryFrames()
+        hold = FRAME[:-2]
+        self.assertEqual(list(parser.feed(hold, 5)), [])
+        self.assertEqual(parser.expire(5.9), b"")
+        self.assertEqual(parser.expire(6), hold)
+        self.assertEqual(list(parser.feed(FRAME[-2:], 6.1)), [(FRAME[-2:], None)])
+        self.assertEqual(
+            list(parser.feed(FRAME + FRAME + b"end", 6.2)),
+            [(b"", "ses_Synthetic123"), (b"end", None)],
+        )
+        self.assertEqual(list(parser.feed(hold, 7)), [])
+        self.assertEqual(parser.finish(), hold)
+
+    def test_host_input_requires_a_frame_boundary(self):
+        parser = host_drop_input.PasteInput(lambda _: None, reserve_osc72=True)
+        for begin, end in (
+            (b"\x1b[200~fragment", b"\x1b[201~"),
+            (b"\x1b]72;t=", b"unknown\a"),
+            (b"\xe8", b"\xa1\x8c"),
+        ):
+            self.assertTrue(parser.safe_to_pause())
+            parser.feed(begin)
+            self.assertFalse(parser.safe_to_pause())
+            parser.feed(end)
+            self.assertTrue(parser.safe_to_pause())
+
+
+class FactoryTerminalTests(unittest.TestCase):
+    def test_deadline_and_cancellation_rechecked_after_select(self):
+        for interrupt in ("deadline", "stopped", "lost tty", "caller cancelled"):
+            with self.subTest(interrupt=interrupt):
+                now, stopped, foreground, cancelled = [1], [False], [True], [False]
+                terminal = terminal_ui._FactoryTerminal(7, 9, 2, lambda: stopped[0])
+
+                def ready(readers, writers, errors, timeout):
+                    if interrupt == "deadline":
+                        now[0] = 2
+                    elif interrupt == "stopped":
+                        stopped[0] = True
+                    elif interrupt == "lost tty":
+                        foreground[0] = False
+                    else:
+                        cancelled[0] = True
+                    return readers, writers, []
+
+                with (
+                    patch.object(
+                        terminal_ui.time, "monotonic", side_effect=lambda: now[0]
+                    ),
+                    patch.object(
+                        terminal_ui,
+                        "factory_terminal_available",
+                        side_effect=lambda *_: foreground[0],
+                    ),
+                    patch.object(terminal_ui.termios, "tcflush"),
+                    patch.object(terminal_ui.select, "select", side_effect=ready),
+                    patch.object(terminal_ui.os, "read") as read,
+                ):
+                    terminal.discard_typeahead()
+                    self.assertIsNone(
+                        terminal.line(deadline=3, cancelled=lambda: cancelled[0])
+                    )
+                    read.assert_not_called()
+
+    def test_line_byte_limit_and_controls_fail_closed(self):
+        limit = terminal_ui._FACTORY_LINE_LIMIT
+        cases = (
+            ([b"a" * limit, b"\r"], b"a" * limit + b"\n"),
+            ([b"a" * limit, b"a", b"\rOK\r"], None),
+            ([b"\x1b[?7uAPPROVE\r"], None),
+            ([b"\xc2\x9cAPPROVE\r"], None),
+            (["Thé".encode(), b"\x7f", b"e\r"], b"The\n"),
+            ([b"\x03APPROVE\r"], None),
+        )
+        for chunks, expected in cases:
+            with self.subTest(chunks=len(chunks), expected=expected is not None):
+                terminal = terminal_ui._FactoryTerminal(7, 9, 2, lambda: False)
+                with (
+                    patch.object(terminal_ui.time, "monotonic", return_value=1),
+                    patch.object(
+                        terminal_ui, "factory_terminal_available", return_value=True
+                    ),
+                    patch.object(terminal_ui.termios, "tcflush") as flush,
+                    patch.object(
+                        terminal_ui.select, "select", return_value=([7], [], [])
+                    ),
+                    patch.object(terminal_ui.os, "read", side_effect=chunks) as read,
+                ):
+                    terminal.discard_typeahead()
+                    self.assertEqual(
+                        terminal.line(deadline=2, cancelled=lambda: False), expected
+                    )
+                    self.assertIsNone(
+                        terminal.line(deadline=2, cancelled=lambda: False)
+                    )
+                    flush.assert_called_once_with(7, termios.TCIFLUSH)
+                    self.assertTrue(
+                        all(call.args == (7, limit + 1) for call in read.call_args_list)
+                    )
+
+
+DRIVER = r"""
+import fcntl, os, select, sys, termios
+from oc_box import file_preview_host, host_drop, terminal_ui
+from unittest.mock import patch
+
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+assert terminal_ui.factory_terminal_available(0, 1)
+control = int(sys.argv[2])
+
+def open_menu(session_id, terminal, *, deadline, cancelled):
+    assert session_id == 'ses_Synthetic123'
+    assert not cancelled()
+    assert terminal.line(deadline=deadline, cancelled=cancelled) is None
+    for i, expected in enumerate((b'first\n', b'second\n')):
+        terminal.write(f'PREPARE-{i}\n', deadline=deadline)
+        assert select.select([control], [], [], 4)[0] and os.read(control, 1) == b'!'
+        if i == 0:
+            terminal.discard_typeahead()
+            terminal.write('CHOICE-0: café ', deadline=deadline)
+            answer = terminal.line(deadline=deadline, cancelled=cancelled)
+        else:
+            answer = terminal.line(prompt='CHOICE-1: ', deadline=deadline, cancelled=cancelled)
+        assert answer == expected
+    terminal.write('BEFORE-RESUME\n', deadline=deadline)
+    assert select.select([control], [], [], 4)[0] and os.read(control, 1) == b'!'
+
+def preview_open(*_):
+    raise AssertionError('No verified host click')
+
+# Only file-transfer storage discovery is synthetic. Parser, startup, private
+# OSC 72 reservation and teardown are the production drop relay.
+with patch.object(host_drop.sharing, 'protected_paths', return_value=()):
+    drops = host_drop.Relay(None, {}, None, profile='kitty')
+raise SystemExit(terminal_ui.run_tui(
+    [sys.executable, '-I', '-B', '-c', sys.argv[1]],
+    show_loading=False, file_drops=drops,
+    preview_relay=file_preview_host.Relay(), preview_open=preview_open,
+    factory_open=open_menu,
+))
+"""
+
+GUEST = rf"""
+import os, tty
+tty.setraw(0)
+os.write(1, {file_preview_host.PREFIX!r} + b'ready\a')
+os.write(1, b'\x1b]72;fake-drop\a\x1b]52;;?\a\x1b[32m' + {FRAME!r} + b'GUEST-SUFFIX\r\n')
+seen = b''
+while b'DONE' not in seen:
+    seen += os.read(0, 4096)
+assert seen == b'DONE', seen
+os.write(1, b'GUEST-DONE\r\n')
+"""
+
+
+class FactoryNativeRelayTests(unittest.TestCase):
+    def test_foreground_host_prompts_pause_guest_and_discard_answers(self):
+        master, slave = pty.openpty()
+        for fd in (master, slave):
+            self.addCleanup(os.close, fd)
+        control_read, control_write = os.pipe()
+        for fd in (control_read, control_write):
+            self.addCleanup(os.close, fd)
+        original = termios.tcgetattr(slave)
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", DRIVER, GUEST, str(control_read)],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            pass_fds=(control_read,),
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        )
+        output = bytearray()
+
+        def expect(text):
+            deadline = time.monotonic() + 5
+            while text not in output and (remaining := deadline - time.monotonic()) > 0:
+                if select.select([master], [], [], remaining)[0]:
+                    try:
+                        output.extend(os.read(master, 8192))
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break
+            self.assertIn(text, output)
+
+        try:
+            for idx, reply in enumerate((b"first\r", b"second\r")):
+                expect(f"PREPARE-{idx}".encode())
+                self.assertNotIn(b"GUEST-SUFFIX", output)
+                os.write(master, b"stale\r")
+                os.write(control_write, b"!")
+                expect("CHOICE-0: café".encode() if idx == 0 else b"CHOICE-1:")
+                os.write(master, reply)
+            expect(b"BEFORE-RESUME")
+            self.assertNotIn(b"GUEST-SUFFIX", output)
+            os.write(master, b"late-typeahead\r")
+            os.write(control_write, b"!")
+            expect(b"GUEST-SUFFIX")
+            os.write(master, b"DONE")
+            expect(b"GUEST-DONE")
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(termios.tcgetattr(slave), original)
+            self.assertTrue(os.get_blocking(slave))
+            self.assertIn(b"\x1b[32m", output)
+            for stripped in (
+                FRAME,
+                file_preview_host.PREFIX,
+                b"fake-drop",
+                b"\x1b]52;",
+                b"stale",
+                b"first",
+                b"second",
+                b"late-typeahead",
+            ):
+                self.assertNotIn(stripped, output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_pipe_is_transparent_even_with_callback(self):
+        code = f"""
+import sys
+from oc_box import terminal_ui
+def refuse(*args, **kwargs):
+    raise SystemExit(99)
+raise SystemExit(terminal_ui.run_tui(
+    [sys.executable, '-I', '-c', {f"import os; os.write(1, {FRAME!r})"!r}],
+    factory_open=refuse,
+))
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        )
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (0, FRAME, b"")
+        )

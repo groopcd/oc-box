@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -68,6 +69,283 @@ class VisibleOutput:
         return self.state == "text" and not self.decoder.getstate()[0]
 
 
+_FACTORY_PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
+_FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}")
+_FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
+_FACTORY_FRAME_SECONDS = 1.0
+_FACTORY_OPEN_SECONDS = 120.0
+_FACTORY_OPEN_COOLDOWN = 2.0
+_FACTORY_LINE_LIMIT = 1024
+_FACTORY_IO_SLICE = 0.05
+
+
+class _FactoryFrames:
+    """Recognize only fresh, top-level C0/BEL advisory frames.
+
+    Only the exact prefix and a bounded ID can wait for more bytes. Ordinary,
+    nested, malformed and stale terminal bytes pass through the existing relay
+    filters, including at EOF. Report at most one request per PTY read.
+    """
+
+    def __init__(self):
+        self._units = host_drop_input._Units()
+        self._state = "text"
+        self._osc = self._escaped = False
+        self._held = bytearray()
+        self._expires = 0.0
+
+    def _release(self):
+        data = bytes(self._held)
+        self._held.clear()
+        return data
+
+    def expire(self, now):
+        return self._release() if self._held and now >= self._expires else b""
+
+    def finish(self):
+        return self._release() + self._units.finish()
+
+    def _track(self, code):
+        if self._state == "string":
+            if (
+                code == 0x9C
+                or (self._osc and code == 7)
+                or (self._escaped and code == ord("\\"))
+            ):
+                self._state = "text"
+            self._escaped = code == 0x1B
+        elif self._state == "escape" and code in tuple(b"]PX^_"):
+            self._state = "string"
+            self._osc = code == ord("]")
+            self._escaped = False
+        elif code in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
+            self._state = "string"
+            self._osc = code == 0x9D
+            self._escaped = False
+        elif code == 0x9B or (self._state == "escape" and code == ord("[")):
+            self._state = "csi"
+        elif code == 0x1B:
+            # ESC ESC is ambiguous across terminals. Never match at the second
+            # ESC, but track a control string if a terminal restarts there.
+            self._state = "escape"
+        elif code in (0x18, 0x1A):
+            self._state = "text"
+        elif self._state == "csi":
+            if code is not None and 0x40 <= code <= 0x7E:
+                self._state = "text"
+        elif self._state in ("escape", "intermediate"):
+            self._state = (
+                "intermediate" if code is not None and 0x20 <= code <= 0x2F else "text"
+            )
+
+    def feed(self, content, now):
+        output = bytearray(self.expire(now))
+        reported = False
+        for code, raw in self._units.feed(content):
+            starts = self._state == "text" and code == 0x1B
+            self._track(code)
+            if starts:
+                self._held.extend(raw)
+                self._expires = now + _FACTORY_FRAME_SECONDS
+                continue
+            if self._held:
+                size = len(self._held)
+                if size < len(_FACTORY_PREFIX):
+                    keep = raw == _FACTORY_PREFIX[size : size + 1]
+                elif code == 7:
+                    ident = bytes(self._held[len(_FACTORY_PREFIX) :])
+                    if _FACTORY_ID.fullmatch(ident) and not _FACTORY_OWNED_ID.fullmatch(
+                        ident
+                    ):
+                        self._held.clear()
+                        if not reported:
+                            yield bytes(output), ident.decode("ascii")
+                            output.clear()
+                            reported = True
+                        continue
+                    keep = False
+                else:
+                    keep = (
+                        size < len(_FACTORY_PREFIX) + 128
+                        and len(raw) == 1
+                        and raw
+                        in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+                    )
+                if keep:
+                    self._held.extend(raw)
+                    continue
+                output.extend(self._release())
+            output.extend(raw)
+        if output:
+            yield bytes(output), None
+
+
+def factory_terminal_available(input_fd, output_fd):
+    """Factory prompts require the exact matching foreground host TTY pair."""
+    try:
+        group = os.getpgrp()
+        return (
+            os.isatty(input_fd)
+            and os.isatty(output_fd)
+            and os.fstat(input_fd).st_rdev == os.fstat(output_fd).st_rdev
+            and os.tcgetpgrp(input_fd) == os.tcgetpgrp(output_fd) == group
+        )
+    except OSError:
+        return False
+
+
+class _FactoryTerminal:
+    """Exact host descriptors, usable only within the synchronous handoff."""
+
+    def __init__(self, input_fd, output_fd, deadline, stopped):
+        self._input = input_fd
+        self._output = output_fd
+        self._deadline = deadline
+        self._stopped = stopped
+        self._active = True
+        self._prompt_armed = False
+
+    def cancelled(self):
+        return (
+            not self._active
+            or time.monotonic() >= self._deadline
+            or self._stopped()
+            or not factory_terminal_available(self._input, self._output)
+        )
+
+    def discard_typeahead(self):
+        if self.cancelled():
+            raise OSError("Factory host terminal is unavailable.")
+        termios.tcflush(self._input, termios.TCIFLUSH)
+        self._prompt_armed = True
+
+    def _ready(self, deadline, cancelled, *, reading):
+        while not self.cancelled() and not cancelled():
+            remaining = min(deadline, self._deadline) - time.monotonic()
+            if remaining <= 0:
+                break
+            readers = [self._input] if reading else []
+            writers = [] if reading else [self._output]
+            ready, writable, _ = select.select(
+                readers, writers, [], min(remaining, _FACTORY_IO_SLICE)
+            )
+            if ready or writable:
+                return (
+                    not self.cancelled()
+                    and not cancelled()
+                    and time.monotonic() < deadline
+                )
+        return False
+
+    def write(self, text, *, deadline):
+        """Write host-provided plain UTF-8 text with raw-terminal newlines."""
+        if any(not char.isprintable() and char not in "\n\t" for char in text):
+            raise ValueError("Factory host terminal requires plain text.")
+        data = memoryview(text.replace("\n", "\r\n").encode("utf-8"))
+        while data:
+            if not self._ready(deadline, lambda: False, reading=False):
+                raise TimeoutError("Factory host terminal is unavailable.")
+            try:
+                count = os.write(self._output, data)
+            except BlockingIOError:
+                continue
+            if not count:
+                raise OSError("Factory host terminal is unavailable.")
+            data = data[count:]
+
+    def line(self, *, deadline, cancelled, prompt=None):
+        """Read one non-echoed UTF-8 line, including a normalized newline.
+
+        A caller may supply the prompt here to flush typeahead immediately
+        before displaying it. Callers writing their own prompt must flush
+        immediately before that write. Invalid lines are drained, never split
+        into further answers.
+        """
+        if prompt is not None:
+            self.discard_typeahead()
+            self.write(prompt, deadline=deadline)
+        if not self._prompt_armed:
+            return None
+        self._prompt_armed = False
+        answer = bytearray()
+        invalid = False
+        while self._ready(deadline, cancelled, reading=True):
+            try:
+                chunk = os.read(self._input, _FACTORY_LINE_LIMIT + 1)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                self._active = False
+                return None
+            for value in chunk:
+                if value in (3, 4):  # Ctrl-C / Ctrl-D in the relay's raw mode.
+                    self._active = False
+                    return None
+                if value in (10, 13):
+                    if (
+                        invalid
+                        or self.cancelled()
+                        or cancelled()
+                        or time.monotonic() >= deadline
+                    ):
+                        return None
+                    try:
+                        text = answer.decode("utf-8")
+                    except UnicodeError:
+                        return None
+                    return (
+                        bytes(answer) + b"\n"
+                        if text.isprintable() or not text
+                        else None
+                    )
+                if invalid:
+                    continue
+                if value in (8, 127):
+                    while answer and answer.pop() & 0xC0 == 0x80:
+                        pass
+                elif value < 32 or len(answer) >= _FACTORY_LINE_LIMIT:
+                    invalid = True
+                else:
+                    answer.append(value)
+        return None
+
+
+def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped):
+    deadline = time.monotonic() + _FACTORY_OPEN_SECONDS
+    terminal = _FactoryTerminal(input_fd, output_fd, deadline, stopped)
+    blocking = {fd: os.get_blocking(fd) for fd in (input_fd, output_fd)}
+    input_safe = False
+    try:
+        for fd in blocking:
+            os.set_blocking(fd, False)
+        if not terminal.cancelled():
+            termios.tcflush(input_fd, termios.TCIFLUSH)
+            callback(
+                session_id, terminal, deadline=deadline, cancelled=terminal.cancelled
+            )
+    except Exception:
+        # A caller failure must not display raw errors or break the native TUI.
+        if not terminal.cancelled():
+            try:
+                terminal.write(
+                    "\noc-box: Factory host menu did not complete.\n", deadline=deadline
+                )
+            except (OSError, termios.error):
+                pass
+    finally:
+        terminal._active = False
+        try:
+            if factory_terminal_available(input_fd, output_fd):
+                termios.tcflush(input_fd, termios.TCIFLUSH)
+                input_safe = True
+        except (OSError, termios.error):
+            pass
+        finally:
+            for fd, value in blocking.items():
+                os.set_blocking(fd, value)
+    return input_safe
+
+
 def write_all(fd, content):
     view = memoryview(content)
     while view:
@@ -90,13 +368,16 @@ def run_tui(
     file_drops=None,
     preview_relay=None,
     preview_open=None,
+    factory_open=None,
     cwd=None,
 ):
     """Preserve terminal queries/input/resize; stop drawing at first UI text.
 
-    No background writer ever touches a running OpenCode screen. The relay is
-    byte-transparent apart from its temporary loading line before text renders,
-    unless an explicitly opted-in host file-drop handler was supplied.
+    No background writer ever touches a running OpenCode screen. An optional
+    ``factory_open(session_id, terminal, *, deadline, cancelled)`` may display
+    a host menu while forwarding is paused. The frame is advisory; the caller
+    owns verification and any consent. The synchronous callback must honor its
+    monotonic deadline and cancellation predicate, including for non-TTY work.
     """
     input_fd = sys.stdin.fileno() if input_fd is None else input_fd
     output_fd = sys.stdout.fileno() if output_fd is None else output_fd
@@ -105,6 +386,13 @@ def run_tui(
         raise ValueError("Host file drops require interactive terminal input/output.")
     if preview_relay is not None and (not interactive or not callable(preview_open)):
         raise ValueError("Host preview opening requires an interactive terminal.")
+    if factory_open is not None and not callable(factory_open):
+        raise TypeError("Factory host opening requires a callback.")
+    factory_frames = (
+        _FactoryFrames()
+        if factory_open is not None and factory_terminal_available(input_fd, output_fd)
+        else None
+    )
     relay_errors = ()
     if preview_relay is not None:
         if __package__:
@@ -122,6 +410,7 @@ def run_tui(
     worker = pending_open = None
     clear_banner = None
     handlers = {}
+    terminating = False
     try:
         if interactive:
             master, slave = pty.openpty()
@@ -155,9 +444,13 @@ def run_tui(
                 command, env=env, **({"cwd": cwd} if cwd is not None else {})
             )
         handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        handlers[signal.SIGTERM] = signal.signal(
-            signal.SIGTERM, lambda *_: process.terminate()
-        )
+
+        def terminate(*_):
+            nonlocal terminating
+            terminating = True
+            process.terminate()
+
+        handlers[signal.SIGTERM] = signal.signal(signal.SIGTERM, terminate)
         if not interactive:
             return process.wait()
 
@@ -176,6 +469,7 @@ def run_tui(
         started = time.monotonic()
         next_update = started
         stdin_open = True
+        next_factory_open = started
 
         def banner(clear=False):
             nonlocal banner_row, mark_cleanup
@@ -218,6 +512,7 @@ def run_tui(
                 banner(clear=True)
 
         clear_banner = clear_if_drawn
+        preview_input = None
 
         if preview_relay is not None:
             preview_input = (
@@ -231,8 +526,26 @@ def run_tui(
                 max_workers=1, thread_name_prefix="oc-box-host-open"
             )
 
+        def forward_native(output):
+            nonlocal loading
+            if preview_relay is not None:
+                output = preview_relay.output_bytes(output)
+            if file_drops is not None:
+                output = file_drops.output_bytes(output)
+            output = osc52_filter.feed(output)
+            if (loading or factory_frames is not None) and detector.feed(output):
+                loading = False
+            if output:
+                write_all(output_fd, output)
+
+        def factory_stopped():
+            return terminating or process.poll() is not None
+
         while True:
             now = time.monotonic()
+            if factory_frames is not None and (expired := factory_frames.expire(now)):
+                clear_if_drawn()
+                forward_native(expired)
             if file_drops is not None:
                 private_output = file_drops.pending_output()
                 if private_output:
@@ -244,6 +557,7 @@ def run_tui(
             ready, _, _ = select.select(readers, [], [], refresh)
             if preview_relay is not None:
                 preview_relay.check()
+            paused_for_factory = False
             if master in ready:
                 try:
                     output = os.read(master, 65536)
@@ -253,6 +567,8 @@ def run_tui(
                     output = b""
                 if not output:
                     clear_if_drawn()
+                    if factory_frames is not None and (last := factory_frames.finish()):
+                        forward_native(last)
                     trailing = b""
                     if preview_relay is not None:
                         trailing = preview_relay.finish_output()
@@ -268,16 +584,40 @@ def run_tui(
                 # boundary advances while filtering the next chunk, even when
                 # that chunk is still waiting to be written to the terminal.
                 clear_if_drawn()
-                if preview_relay is not None:
-                    output = preview_relay.output_bytes(output)
-                if file_drops is not None:
-                    output = file_drops.output_bytes(output)
-                output = osc52_filter.feed(output)
-                if loading and detector.feed(output):
-                    loading = False
-                if output:
-                    write_all(output_fd, output)
-            if input_fd in ready:
+                if factory_frames is None:
+                    forward_native(output)
+                else:
+                    input_parser = (
+                        file_drops.input if file_drops is not None else preview_input
+                    )
+                    for ordinary, session_id in factory_frames.feed(
+                        output, time.monotonic()
+                    ):
+                        if ordinary:
+                            forward_native(ordinary)
+                        if (
+                            session_id is not None
+                            and stdin_open
+                            and time.monotonic() >= next_factory_open
+                            and not factory_stopped()
+                            and factory_terminal_available(input_fd, output_fd)
+                            and safe_to_paint()
+                            and (input_parser is None or input_parser.safe_to_pause())
+                        ):
+                            if preview_relay is not None:
+                                preview_relay.break_press()
+                            stdin_open = _factory_open_on_host(
+                                factory_open,
+                                session_id,
+                                input_fd,
+                                output_fd,
+                                factory_stopped,
+                            )
+                            next_factory_open = (
+                                time.monotonic() + _FACTORY_OPEN_COOLDOWN
+                            )
+                            paused_for_factory = True
+            if input_fd in ready and not paused_for_factory:
                 content = os.read(input_fd, 65536)
                 if content:
                     if file_drops is not None:
