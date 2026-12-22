@@ -9,6 +9,7 @@ from time import monotonic
 if __package__:
     from . import (
         factory_client,
+        factory_edit,
         factory_mcp,
         factory_native,
         factory_service,
@@ -16,10 +17,19 @@ if __package__:
     )
 else:
     import factory_client
+    import factory_edit
     import factory_mcp
     import factory_native
     import factory_service
     import workspace_service
+
+
+_RUN_STATES = factory_mcp.RUN_STATES | {
+    "awaiting_approval",
+    "approved",
+    "changes_requested",
+    "test_failed",
+}
 
 
 class OwnerMenu:
@@ -107,7 +117,7 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
             return None
         if reply is None or ended():
             return None
-        return reply.decode("ascii").strip()
+        return reply.decode("utf-8").strip()
 
     def verified(attached):
         return (
@@ -146,11 +156,20 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     isinstance(run_id, str)
                     and factory_client.RUN_ID.fullmatch(run_id)
                     and isinstance(state, str)
-                    and state in factory_mcp.RUN_STATES
+                    and state in _RUN_STATES
                 ):
                     show(f"  {run_id}  {state}\n")
+            implementation = any(
+                isinstance(item, dict)
+                and item.get("id") == factory_client.IMPLEMENTATION_WORKFLOW
+                and item.get("version")
+                == factory_client.IMPLEMENTATION_WORKFLOW_VERSION
+                for item in view["workflows"]
+            )
             choice = ask(
-                "[r] Start review  [v] View run  [f] Read findings  [Enter] Back: "
+                "[r] Start review  "
+                + ("[i] Implement Python change  " if implementation else "")
+                + "[v] View run  [f] Read findings  [Enter] Back: "
             )
             if choice in ("v", "f"):
                 run_id = ask("Factory run ID: ")
@@ -169,8 +188,12 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     _show_run(latest, run_id, show)
                     ask("Press Enter to return to OpenCode. ")
                     return
-                role = ask("Review role [coder/reviewer]: ")
-                if role not in ("coder", "reviewer") or not verified(attached):
+                role = ask("Review role [coder/reviewer/independent_reviewer]: ")
+                if role not in (
+                    "coder",
+                    "reviewer",
+                    "independent_reviewer",
+                ) or not verified(attached):
                     return
                 finding = factory_client.read_findings(
                     box, path, data, run_id, role, expected_generation=generation
@@ -228,6 +251,30 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     raise factory_client.FactoryError("unverified")
                 show(f"\nFactory review queued: {run_id}\n")
                 ask("Press Enter to return to OpenCode. ")
+            elif choice == "i" and implementation:
+                inputs = _implementation_inputs(ask)
+                if inputs is None or not verified(attached):
+                    return
+                challenge = "START " + secrets.token_hex(3)
+                receipt = ask(
+                    f"\nCaller: {session}\nBase: {inputs['base']}\nFile: {inputs['path']}\n"
+                    f"Image: {inputs['image']}\nImplementer: {inputs['implementer']}\n"
+                    f"Reviewers: {inputs['reviewer']}, {inputs['independent_reviewer']}\n"
+                    "Factory will send source and change details to the selected providers and run offline tests.\n"
+                    f"Type {challenge} to queue exactly one implementation: "
+                )
+                if receipt != challenge or not verified(attached):
+                    return
+                started = factory_client.start_implementation_workflow(
+                    workspace_id,
+                    **inputs,
+                    source="terminal",
+                    request_key=factory_client.new_review_request_key(generation),
+                    state_root=state_root,
+                    expected_generation=generation,
+                )
+                show(f"\nFactory implementation queued: {started['run_id']}\n")
+                ask("Press Enter to return to OpenCode. ")
     except factory_client.FactoryError as error:
         show(f"\n{error}\n")
         ask("Press Enter to return to OpenCode. ")
@@ -242,12 +289,40 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         return
 
 
+def _implementation_inputs(ask):
+    base = ask("Full base commit: ")
+    if not factory_native._fits(factory_native._OBJECT, base):
+        return None
+    path = ask("Repository-relative Python file: ")
+    if not factory_edit.valid_path(path):
+        return None
+    image = ask("Trusted local image ID (sha256:…): ")
+    if not factory_native._fits(factory_client.TEST_IMAGE, image):
+        return None
+    models = {}
+    for role, name in (
+        ("implementer", "Implementer"),
+        ("reviewer", "Correctness reviewer"),
+        ("independent_reviewer", "Independent reviewer"),
+    ):
+        model = ask(f"{name} model (provider/model): ")
+        if not factory_native._fits(factory_client.MODEL, model):
+            return None
+        models[role] = model
+    if len({model.partition("#")[0] for model in models.values()}) != len(models):
+        raise factory_client.FactoryError("models-required")
+    goal = ask("Goal (input hidden): ")
+    if not factory_edit.valid_goal(goal):
+        return None
+    return {"base": base, "path": path, "image": image, "goal": goal, **models}
+
+
 def _show_run(view, run_id, show):
     for row in view["runs"]:
         if type(row) is not dict or row.get("id") != run_id:
             continue
         state = row.get("state")
-        if type(state) is not str or state not in factory_mcp.RUN_STATES:
+        if type(state) is not str or state not in _RUN_STATES:
             break
         show(f"\n{run_id}  {state}\n")
         stages = row.get("stages", row.get("steps"))
@@ -256,6 +331,11 @@ def _show_run(view, run_id, show):
             "coder": "Implementation reviewer",
             "reviewer": "Independent reviewer",
             "collect-findings": "Collect findings",
+            "plan": "Plan",
+            "implement": "Implement",
+            "independent_reviewer": "Regression reviewer",
+            "test": "Offline tests",
+            "approve": "Approval",
         }
         if isinstance(stages, list):
             for stage in stages[: len(roles)]:
@@ -267,8 +347,21 @@ def _show_run(view, run_id, show):
                     and stage_id in roles
                     and isinstance(state, str)
                     and state
-                    in (*factory_mcp.RUN_STATES, "creating", "submitting", "blocked")
+                    in (
+                        *factory_mcp.RUN_STATES,
+                        "creating",
+                        "submitting",
+                        "blocked",
+                        "awaiting_approval",
+                    )
                 ):
                     show(f"  {roles[stage_id]}: {state}\n")
+        if (
+            row.get("state") == "awaiting_approval"
+            and row.get("patch_available") is True
+        ):
+            show(
+                f"  Inspect the exact candidate on the host: oc-box factory inspect-edit {run_id}\n"
+            )
         return
     raise factory_client.FactoryError("not-found")

@@ -37,6 +37,7 @@ _RUN_ACTIONS = {
     "retire-edit",
 }
 _DIGEST_ACTIONS = {"test-edit", "approve-edit"}
+_IMPLEMENTATION_ROLES = ("implementer", "reviewer", "independent_reviewer")
 _FULL_COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
@@ -115,7 +116,20 @@ def parser():
     )
     model_options(start)
     findings = run_command("findings", "Read one completed Factory review's findings.")
-    findings.add_argument("--role", required=True, choices=("coder", "reviewer"))
+    findings.add_argument(
+        "--role", required=True, choices=("coder", "reviewer", "independent_reviewer")
+    )
+    implementation = command(
+        "implement",
+        "Run the bounded Python plan, implementation, review and test workflow.",
+    )
+    implementation.add_argument("--base", metavar="FULL_COMMIT", required=True)
+    implementation.add_argument("--path", metavar="FILE", required=True)
+    implementation.add_argument("--image", metavar="sha256:IMAGE_ID", required=True)
+    for role in _IMPLEMENTATION_ROLES:
+        implementation.add_argument(
+            "--" + role.replace("_", "-"), metavar="MODEL", required=True
+        )
     propose = command(
         "propose-edit",
         "Queue a proposal for one pinned Python file. Read the goal from stdin (up to 1024 UTF-8 bytes).",
@@ -295,7 +309,7 @@ def cli(box, arguments):
     args, unexpected = argument_parser.parse_known_args(arguments)
     action = args.action
     if unexpected:
-        if action == "propose-edit":
+        if action in ("propose-edit", "implement"):
             argument_parser.error(
                 "Unexpected arguments; supply the Factory goal on stdin."
             )
@@ -332,7 +346,7 @@ def cli(box, arguments):
             "Pass --image as a local Podman image content ID: 'sha256:' "
             "followed by 64 lowercase hex characters."
         )
-    if action == "propose-edit":
+    if action in ("propose-edit", "implement"):
         if not _FULL_COMMIT.fullmatch(args.base):
             raise box.BoxError(
                 "A Factory edit proposal requires --base as a full commit ID."
@@ -340,6 +354,25 @@ def cli(box, arguments):
         if not factory_edit.valid_path(args.path):
             raise box.BoxError(
                 "A Factory edit proposal requires --path as a repository-relative Python file."
+            )
+    if action == "implement":
+        implementation_models = {
+            role: getattr(args, role) for role in _IMPLEMENTATION_ROLES
+        }
+        if not all(
+            factory_client.MODEL.fullmatch(value)
+            for value in implementation_models.values()
+        ):
+            raise box.BoxError("Choose all three Factory models as provider/model IDs.")
+        if len(
+            {value.partition("#")[0] for value in implementation_models.values()}
+        ) != len(_IMPLEMENTATION_ROLES):
+            raise box.BoxError(
+                "Choose three distinct model IDs for implementation and both reviews."
+            )
+        if not _IMAGE_ID.fullmatch(args.image):
+            raise box.BoxError(
+                "Pass an already-local trusted image as sha256:IMAGE_ID."
             )
     if action == "bridge" and (args.base is not None or args.head is not None):
         if not all(
@@ -363,6 +396,31 @@ def cli(box, arguments):
             _show_status(
                 factory_client, workspace_id, box.state_root(), as_json=args.json
             )
+        elif action == "implement":
+            state_root = box.state_root()
+            view = factory_client.snapshot(workspace_id, state_root=state_root)
+            if view is None or not any(
+                workflow.get("id") == factory_client.IMPLEMENTATION_WORKFLOW
+                and workflow.get("version")
+                == factory_client.IMPLEMENTATION_WORKFLOW_VERSION
+                for workflow in view["workflows"]
+                if isinstance(workflow, dict)
+            ):
+                raise factory_client.FactoryError("unavailable")
+            generation = view["generation"]
+            reply = factory_client.start_implementation_workflow(
+                workspace_id,
+                base=args.base,
+                path=args.path,
+                image=args.image,
+                source="cli",
+                goal=_read_goal(box),
+                **implementation_models,
+                request_key=factory_client.new_review_request_key(generation),
+                expected_generation=generation,
+                state_root=state_root,
+            )
+            print(f"Factory implementation queued: {reply['run_id']}")
         elif action == "findings":
             view = factory_client.snapshot(workspace_id, state_root=box.state_root())
             if view is None:

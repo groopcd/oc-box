@@ -162,3 +162,31 @@ class FactoryTerminalTests(unittest.TestCase):
             self.box, self.path, self.data, RUN, "coder", expected_generation=GENERATION
         )
         self.assertIn("Synthetic finding.", shown)
+
+    def test_implementation_inputs_require_three_distinct_models_and_exact_source(self):
+        image = "sha256:" + "6" * 64
+        values = [
+            BASE,
+            "file.py",
+            image,
+            "fixture/one",
+            "fixture/two",
+            "fixture/three",
+            "Synthetic goal.",
+        ]
+        self.assertEqual(
+            menu._implementation_inputs(Mock(side_effect=values)),
+            {
+                "base": BASE,
+                "path": "file.py",
+                "image": image,
+                "goal": "Synthetic goal.",
+                "implementer": "fixture/one",
+                "reviewer": "fixture/two",
+                "independent_reviewer": "fixture/three",
+            },
+        )
+        self.assertIsNone(menu._implementation_inputs(Mock(return_value="HEAD")))
+        repeated = [*values[:5], "fixture/one#high", values[-1]]
+        with self.assertRaises(menu.factory_client.FactoryError):
+            menu._implementation_inputs(Mock(side_effect=repeated))

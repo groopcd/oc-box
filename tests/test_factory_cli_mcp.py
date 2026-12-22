@@ -48,6 +48,60 @@ def view(*runs):
 
 
 class FactoryCliTests(unittest.TestCase):
+    def test_implementation_passes_a_bounded_stdin_goal_and_exact_image(self):
+        path, data = Path("workspace.json"), {"id": WORKSPACE}
+        generation = "c" * 32
+        base, image = "a" * 40, "sha256:" + "1" * 64
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
+            patch.object(box, "find_workspace", return_value=(path, data)),
+            patch.object(
+                factory_client,
+                "snapshot",
+                return_value={
+                    "generation": generation,
+                    "workflows": [{"id": "python-implementation", "version": 1}],
+                },
+            ),
+            patch.object(
+                sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Synthetic goal.\n"))
+            ),
+            patch.object(
+                factory_client,
+                "start_implementation_workflow",
+                return_value={"run_id": RUN},
+            ) as start,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(
+                box.main(
+                    [
+                        "factory",
+                        "implement",
+                        "--base",
+                        base,
+                        "--path",
+                        "file.py",
+                        "--image",
+                        image,
+                        "--implementer",
+                        "fixture/one",
+                        "--reviewer",
+                        "fixture/two",
+                        "--independent-reviewer",
+                        "fixture/three",
+                    ]
+                ),
+                0,
+            )
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args, (WORKSPACE,))
+        self.assertEqual(start.call_args.kwargs["image"], image)
+        self.assertEqual(start.call_args.kwargs["goal"], "Synthetic goal.\n")
+        self.assertEqual(start.call_args.kwargs["expected_generation"], generation)
+        self.assertEqual(output.getvalue(), f"Factory implementation queued: {RUN}\n")
+
     def test_status_is_passive_and_unavailable_has_fixed_json_shape(self):
         output = io.StringIO()
         state = Path("/example/state")

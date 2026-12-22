@@ -139,16 +139,16 @@ _oc_box()
             --credential-mode) _oc_box_words 'none env selected vault'; return 0 ;;
             --workspace|--opencode-version|--import-session|--model|--env-secret|--vault-secret|--cpus|--memory|--pids-limit|--swap|--device|--podman-arg|--recipient|--min-passphrase-length|--port|--session|--ssh-host|--remote-oc-box|--text|--limit)
                 return 0 ;;
-            --base|--head|--coder|--reviewer|--digest)
+            --base|--head|--coder|--reviewer|--independent-reviewer|--implementer|--digest)
                 [[ $command == factory ]] && return 0 ;;
             --role)
                 if [[ $command == factory && $action == findings ]]; then
-                    _oc_box_words 'coder reviewer'; return 0
+                    _oc_box_words 'coder reviewer independent_reviewer'; return 0
                 fi ;;
             --image)
-                [[ $command == factory && $action == test-edit ]] && return 0 ;;
+                [[ $command == factory && ( $action == test-edit || $action == implement ) ]] && return 0 ;;
             --path)
-                [[ $command == factory && $action == propose-edit ]] && return 0 ;;
+                [[ $command == factory && ( $action == propose-edit || $action == implement ) ]] && return 0 ;;
         esac
     fi
 
@@ -169,11 +169,12 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status configure start-review findings propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge' ;;
+                '') options+=' serve status configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge' ;;
                 status) options+=" $selectors --json" ;;
                 configure) options+=" $selectors --coder --reviewer" ;;
                 start-review) options+=" $selectors --base --head --coder --reviewer" ;;
                 findings) options+=" $selectors --role" ;;
+                implement) options+=" $selectors --base --path --image --implementer --reviewer --independent-reviewer" ;;
                 propose-edit) options+=" $selectors --base --path --coder --reviewer" ;;
                 test-edit) options+=" $selectors --digest --image" ;;
                 approve-edit) options+=" $selectors --digest" ;;
