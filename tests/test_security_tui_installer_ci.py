@@ -839,6 +839,11 @@ class M10cReleaseBuildLockfileTests(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("pillow", release_python_deps.parse_lockfile(lockfile))
+        artwork = release_python_deps.parse_lockfile(
+            APP / "tools/release-artwork-requirements.lock"
+        )
+        self.assertEqual(artwork.keys(), {"pillow", "pip"})
 
         workflow = (APP / ".github/workflows/publish.yml").read_text()
         build_job = _job_block(workflow, "build")
@@ -1042,6 +1047,25 @@ class L10WorkflowAndEditorialHardeningTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_artwork_uses_workflow_policy_and_audits_before_rendering(self):
+        workflow = (APP / ".github/workflows/linkedin.yml").read_text()
+        for name, consumer in (
+            ("inspect", "Generate preview without posting"),
+            ("announcement", "Announce or reconcile the existing post"),
+        ):
+            with self.subTest(job=name):
+                job = _job_block(workflow, name)
+                self.assertIn('git archive "$GITHUB_WORKFLOW_SHA"', job)
+                self.assertLess(
+                    job.index('bash "$policy/tools/check_release_artwork.sh"'),
+                    job.index(consumer),
+                )
+        helper = (APP / "tools/check_release_artwork.sh").read_text()
+        self.assertIn("--require-hashes --only-binary=:all: --no-deps", helper)
+        audit = helper.index('audit_release_python.sh "$target" "$candidate" --gate')
+        self.assertLess(audit, helper.index("from PIL import"))
+        self.assertLess(audit, helper.index("-p test_release_card.py"))
 
     def test_l10d_linkedin_editorial_rejects_dot_and_encoded_path_traversal_and_disables_proxies(
         self,
