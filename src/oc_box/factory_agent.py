@@ -663,42 +663,44 @@ class Agent:
 
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
+        """The same shape for every route, so there is one place to extend it."""
         route = self.route
+        name = f"{route.provider}/{route.ident}"
         if isinstance(route, factory_relay.CopilotRoute):
-            return self._copilot_config(route)
-        name = f"{route.provider}/{route.model}"
+            provider = self._copilot_provider(route)
+        else:
+            provider = self._api_provider(route)
         return {
             "update": "disable",
             "model": name,
             # Titles would otherwise ask for a cheaper catalog model.
             "agents": {"title": {"model": name}},
-            "providers": {
-                route.provider: {
-                    "package": factory_relay.APIS[route.api].package,
-                    "settings": {
-                        "baseURL": f"http://127.0.0.1:{MODEL_PORT}/"
-                        + factory_relay.ROUTE,
-                        "apiKey": self._token,  # opens the relay, not the provider
-                    },
-                    "models": {
-                        route.model: {
-                            "name": route.model,
-                            "limit": {
-                                "context": route.context,
-                                "output": route.output,
-                            },
-                        }
-                    },
+            "providers": {route.provider: provider},
+        }
+
+    def _relay_url(self):
+        return f"http://127.0.0.1:{MODEL_PORT}/{factory_relay.ROUTE}"
+
+    def _api_provider(self, route):
+        return {
+            "package": factory_relay.APIS[route.api].package,
+            "settings": {
+                "baseURL": self._relay_url(),
+                "apiKey": self._token,  # opens the relay, not the provider
+            },
+            "models": {
+                route.model: {
+                    "name": route.model,
+                    "limit": {"context": route.context, "output": route.output},
                 }
             },
         }
 
-    def _copilot_config(self, route):
+    def _copilot_provider(self, route):
         """No sign-in inside the sandbox: only this model, pointed at the relay."""
-        base = f"http://127.0.0.1:{MODEL_PORT}/{factory_relay.ROUTE}"
         settings = {
             # Messages wants /v1 in its base URL, as in OpenCode's Copilot plugin.
-            "baseURL": base + ("/v1" if route.api == "anthropic" else ""),
+            "baseURL": self._relay_url() + ("/v1" if route.api == "anthropic" else ""),
             "apiKey": self._token,
         }
         limit = {"context": route.context, "output": route.output}
@@ -714,18 +716,7 @@ class Agent:
         }
         if route.capabilities:
             model["capabilities"] = route.capabilities
-        name = f"{route.provider}/{route.ident}"
-        return {
-            "update": "disable",
-            "model": name,
-            "agents": {"title": {"model": name}},
-            "providers": {
-                route.provider: {
-                    "settings": {"apiKey": self._token},
-                    "models": {route.ident: model},
-                }
-            },
-        }
+        return {"settings": {"apiKey": self._token}, "models": {route.ident: model}}
 
     def start(self, *, timeout=90):
         """Start this agent's private, unmodified OpenCode server."""
