@@ -383,7 +383,7 @@ def _factory_snapshot(client, workspace_id, state_root):
         runs.append(run)
     advertised = [
         name
-        for name in (*_FACTORY_ARGUMENTS, "finding_target")
+        for name in (*_FACTORY_ARGUMENTS, "finding_target", "model_catalog")
         if name != "start_implementation" and name in capabilities
     ]
     if "start_workflow" in advertised and any(
@@ -1938,6 +1938,86 @@ class AttachedStudioOwner:
         check()
         return {"factory": value}
 
+    def _factory_models(self, client, generation, check):
+        read_models = getattr(client, "read_models", None)
+        if not callable(read_models):
+            return None
+        check()
+        try:
+            catalog = read_models(
+                self.owner.box,
+                self.owner.path,
+                self.data,
+                expected_generation=generation,
+            )
+        except client.FactoryError:
+            return None
+        check()
+        workspace_id = self.identity.workspace_id
+        if (
+            type(catalog) is not dict
+            or catalog.get("workspace_id") != workspace_id
+            or catalog.get("generation") != generation
+            or type(rows := catalog.get("models")) is not list
+        ):
+            return None
+        models, seen = [], set()
+        for row in rows:
+            if (
+                type(row) is not dict
+                or type(model := row.get("model")) is not str
+                or not client.MODEL.fullmatch(model)
+                or "#" in model
+                or model in seen
+            ):
+                return None
+            seen.add(model)
+            models.append(
+                {"model": model, "label": _factory_text(row.get("label"), 256) or model}
+            )
+        return {
+            "workspace_id": workspace_id,
+            "generation": generation,
+            "models": models,
+        }
+
+    def live_factory_models(self, text, *, check):
+        try:
+            request = json.loads(text)
+        except (ValueError, RecursionError):
+            request = None
+        unavailable = {"catalog": None}
+        workspace_id = self.identity.workspace_id
+        if (
+            not self._factory_local
+            or type(request) is not dict
+            or request.keys() != {"workspace_id", "generation"}
+            or request["workspace_id"] != workspace_id
+            or type(generation := request["generation"]) is not str
+            or _FACTORY_GENERATION.fullmatch(generation) is None
+        ):
+            return unavailable
+        check()
+        client = _factory_client()
+        if client is None:
+            return unavailable
+        snapshot = _factory_snapshot(client, workspace_id, self.owner.box.state_root())
+        if (
+            snapshot is None
+            or snapshot["generation"] != generation
+            or "model_catalog" not in snapshot["capabilities"]
+        ):
+            return unavailable
+        return {"catalog": self._factory_models(client, generation, check)}
+
+    def _factory_model_error(self, client, generation, models, check):
+        catalog = self._factory_models(client, generation, check)
+        if catalog is None:
+            return {"status": "model-catalog-unavailable"}
+        if not set(models) <= {row["model"] for row in catalog["models"]}:
+            return {"status": "model-unavailable"}
+        return None
+
     def _factory_finding_context(self, run_id, role, generation, check):
         if (
             not self._factory_local
@@ -2166,7 +2246,7 @@ class AttachedStudioOwner:
         }
 
     def _start_factory_implementation(
-        self, client, state_root, generation, payload, check
+        self, client, state_root, generation, payload, check, *, model_catalog
     ):
         if __package__:
             from . import factory_edit
@@ -2188,7 +2268,13 @@ class AttachedStudioOwner:
         if not (callable(start) and callable(new_key)):
             return {"status": "refused"}
         models = {role: payload[role] for role in _FACTORY_IMPLEMENTATION_MODELS}
-        if not all(client.MODEL.fullmatch(model) for model in models.values()) or len(
+        if model_catalog:
+            error = self._factory_model_error(
+                client, generation, models.values(), check
+            )
+            if error is not None:
+                return error
+        elif not all(client.MODEL.fullmatch(model) for model in models.values()) or len(
             {model.partition("#")[0] for model in models.values()}
         ) != len(models):
             return {"status": "implementation-models-required"}
@@ -2267,9 +2353,15 @@ class AttachedStudioOwner:
             return {"status": "unavailable"}
         if action not in snapshot["capabilities"]:
             return {"status": "refused"}
+        model_catalog = "model_catalog" in snapshot["capabilities"]
         if action == "start_implementation":
             return self._start_factory_implementation(
-                client, state_root, generation, payload, check
+                client,
+                state_root,
+                generation,
+                payload,
+                check,
+                model_catalog=model_catalog,
             )
         if action == "start_workflow":
             key = payload["request_key"]
@@ -2294,7 +2386,13 @@ class AttachedStudioOwner:
                 if review is None or review.get("version") != 1:
                     return {"status": "refused"}
                 models = {role: payload[role] for role in _FACTORY_FINDING_ROLES}
-                if models != review["models"]:
+                if model_catalog:
+                    error = self._factory_model_error(
+                        client, generation, models.values(), check
+                    )
+                    if error is not None:
+                        return error
+                elif models != review["models"]:
                     return {"status": "models-changed"}
         if action == "start_review" and "start_workflow" in snapshot["capabilities"]:
             return {"status": "refused"}

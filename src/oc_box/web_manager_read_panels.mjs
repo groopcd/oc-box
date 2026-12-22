@@ -30,6 +30,128 @@ const operations = {
 const formType = "application/x-www-form-urlencoded";
 const hmac256 = { name: "HMAC", hash: "SHA-256" };
 
+export function mountFactoryModelCatalog(panel, runRead, onChange, listenerOptions) {
+  const document = panel.ownerDocument;
+  const status = panel.querySelector("[data-factory-model-status]");
+  const groups = new Map(Array.from(panel.querySelectorAll("[data-factory-model-picks]"), fieldset => [
+    fieldset.form, { fieldset, selects: Array.from(fieldset.querySelectorAll("select")) },
+  ]));
+  const legacy = panel.querySelectorAll("[data-factory-legacy-model]");
+  const lifetime = 10000;
+  let scope = null, reading = null, timer = null, expires = 0;
+  let models = new Map(), signature = null;
+
+  function option(value, label) {
+    const node = document.createElement("option");
+    node.value = value;
+    node.textContent = label;
+    return node;
+  }
+
+  function display(message) {
+    status.hidden = !scope || !message;
+    status.textContent = scope ? message : "";
+    for (const label of legacy) {
+      label.hidden = !!scope;
+      label.querySelector("input").disabled = !!scope;
+    }
+    for (const { fieldset, selects } of groups.values()) {
+      fieldset.hidden = !scope;
+      fieldset.disabled = !models.size;
+      for (const select of selects) {
+        const selected = select.value;
+        select.replaceChildren(option("", select.dataset.factoryModelRole ? "Use default model" : "Choose a model"));
+        for (const [model, label] of models) {
+          select.append(option(model, model === label ? model : `${label} (${model})`));
+        }
+        if (selected && !models.has(selected)) {
+          const missing = option(selected, `${selected} (unavailable)`);
+          missing.disabled = true;
+          select.append(missing);
+        }
+        select.value = selected;
+      }
+    }
+  }
+
+  function clear(message) {
+    clearTimeout(timer);
+    expires = 0;
+    signature = null;
+    models.clear();
+    display(message);
+  }
+
+  async function refresh(target) {
+    if (reading === target) return;
+    reading = target;
+    const deadline = performance.now() + lifetime;
+    try {
+      const { catalog } = await runRead(23, JSON.stringify(target), { wait: true }) ?? {};
+      if (scope !== target) return;
+      if (catalog?.workspace_id !== target.workspace_id || catalog.generation !== target.generation ||
+          !Array.isArray(catalog.models) || performance.now() >= deadline) throw new TypeError();
+      const rows = new Map(catalog.models.map(({ model, label }) => {
+        if (typeof model !== "string" || !model || typeof label !== "string" || !label) throw new TypeError();
+        return [model, label];
+      }));
+      if (rows.size !== catalog.models.length) throw new TypeError();
+      clearTimeout(timer);
+      expires = deadline;
+      timer = setTimeout(() => {
+        if (scope !== target) return;
+        clear("Factory model catalog expired.");
+        onChange();
+      }, Math.max(0, expires - performance.now()));
+      const next = JSON.stringify(catalog.models);
+      if (signature !== next) {
+        signature = next;
+        models = rows;
+        display(rows.size ? "" : "No enabled chat models are available to Factory.");
+      }
+      onChange();
+    } catch {
+      if (scope !== target) return;
+      clear("Factory model catalog unavailable.");
+      onChange();
+    } finally {
+      if (reading === target) reading = null;
+    }
+  }
+
+  for (const { fieldset } of groups.values()) fieldset.addEventListener("change", onChange, listenerOptions);
+  return {
+    sync(snapshot) {
+      if (!snapshot?.capabilities.includes("model_catalog")) {
+        if (scope) {
+          scope = null;
+          clear("");
+        }
+        return;
+      }
+      const { workspace_id, generation } = snapshot;
+      if (scope?.workspace_id !== workspace_id || scope.generation !== generation) {
+        scope = { workspace_id, generation };
+        clear("Loading Factory models…");
+      }
+      void refresh(scope);
+    },
+    modelsFor(form) {
+      if (!scope || performance.now() >= expires) return null;
+      const [primary, ...overrides] = groups.get(form).selects;
+      if (!models.has(primary.value)) return null;
+      const assignments = overrides.map(select => [select.dataset.factoryModelRole, select.value || primary.value]);
+      return assignments.every(([, model]) => models.has(model)) ? Object.fromEntries(assignments) : null;
+    },
+    resetForm(form) {
+      const { selects } = groups.get(form);
+      const selected = selects.map(select => select.value);
+      form.reset();
+      selects.forEach((select, index) => { select.value = selected[index]; });
+    },
+  };
+}
+
 const sampleTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00$/u;
 const logTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 // This is the display-only vocabulary of activity_log.format_event after the

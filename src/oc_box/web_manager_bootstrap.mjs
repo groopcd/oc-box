@@ -1,4 +1,4 @@
-import { prepareManagerWorkspaceApproval, readManagerEnrollmentSlot } from "./web_manager_read_panels.mjs";
+import { mountFactoryModelCatalog, prepareManagerWorkspaceApproval, readManagerEnrollmentSlot } from "./web_manager_read_panels.mjs";
 
 const launch = document.getElementById("studio-launch");
 const status = document.getElementById("studio-status");
@@ -180,7 +180,7 @@ const turnNotices = Object.freeze({
 
 // Full Studio reads are independently admitted by the same signed endpoint.
 // Restricted views and operations that change state keep the ordered slot.
-const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20, 22]);
+const liveReadKinds = new Set([1, 5, 6, 10, 12, 17, 19, 20, 22, 23]);
 const sessionReadKinds = new Set([1, 10, 12, 17, 19]);
 const changesSelection = kind => kind === 4 || kind === 13 || kind === 14;
 
@@ -219,6 +219,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   let finding = null;
   let pendingStart = null;
   let unconfirmedImplementation = null;
+  const catalog = mountFactoryModelCatalog(panel, runLive, updateControls, listenerOptions);
 
   const online = () => alive() && !document.hidden && win.navigator.onLine !== false;
   const watching = () => online() && !panel.hidden;
@@ -226,6 +227,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   const has = action => snapshot?.capabilities.includes(action) === true;
   const mayWrite = action => visible() && !writing && !needsRefresh && has(action);
   const startAction = () => has("start_workflow") ? "start_workflow" : "start_review";
+  const reviewChoice = () => has("model_catalog") ? catalog.modelsFor(start) :
+    reviewModels.coder && reviewModels.reviewer ? reviewModels : null;
   const runID = id => typeof id === "string" && /^F-[0-9a-f]{16}$/u.exec(id)?.[0] === id;
   const sameScope = target => target && snapshot?.workspace_id === target.workspace_id &&
     snapshot.generation === target.generation;
@@ -269,6 +272,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     "models-required": "Choose two different provider/model IDs for the review.",
     "models-changed": "The Factory models changed. Review the current choices before queuing again.",
     "implementation-models-required": "Choose three different provider/model IDs for implementation and both reviews.",
+    "model-catalog-unavailable": "Factory could not verify the current model catalog.",
+    "model-unavailable": "A selected model is no longer available. Review your model choices.",
     "implementation-invalid": "Provide a full commit ID, a relative Python file path, a bounded goal, and a trusted local image ID.",
     refused: "Factory refused this action.",
     "request-conflict": "Factory has a receipt for different inputs. Check the latest runs.",
@@ -462,15 +467,16 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     syncTab();
     start.hidden = !has(startAction());
     implementationForm.hidden = !has("start_implementation");
-    implementationForm.querySelector("button").disabled = !mayWrite("start_implementation");
+    implementationForm.querySelector("button").disabled = !mayWrite("start_implementation") ||
+      (has("model_catalog") && !catalog.modelsFor(implementationForm));
     implementationStatus.textContent = !writing && unconfirmedImplementation &&
       (!snapshot || snapshot.workspace_id === unconfirmedImplementation)
       ? "Python implementation start could not be confirmed. Check the run list before starting again." : "";
-    configure.hidden = !has("configure_review");
+    configure.hidden = !has("configure_review") || has("model_catalog");
     pause.hidden = !has(queueAction());
     pause.disabled = !mayWrite(queueAction());
     pause.textContent = snapshot?.paused ? "Resume queue" : "Pause queue";
-    start.querySelector("button").disabled = !!pendingStart || !mayWrite(startAction()) || !reviewModels.coder || !reviewModels.reviewer;
+    start.querySelector("button").disabled = !!pendingStart || !mayWrite(startAction()) || !reviewChoice();
     const currentStart = visible() && pendingStart?.workspace_id === snapshot.workspace_id ? pendingStart : null;
     startReceipt.hidden = !currentStart;
     verifyStart.disabled = !currentStart || !mayWrite("start_workflow");
@@ -508,8 +514,9 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     if (queue.textContent !== offline) queue.textContent = offline;
     configure.reset();
     for (const input of modelInputs) input.placeholder = "";
-    start.reset();
-    implementationForm.reset();
+    catalog.resetForm(start);
+    catalog.resetForm(implementationForm);
+    catalog.sync(null);
     workflows.replaceChildren();
     runsTitle.hidden = true;
     runs.replaceChildren();
@@ -529,6 +536,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       clearSnapshot();
     }
     snapshot = value;
+    catalog.sync(snapshot);
     if (!sameScope(selected)) {
       selected = null;
       focusSelection = false;
@@ -543,7 +551,7 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
     for (const input of modelInputs) input.placeholder = reviewModels[input.name] || "provider/model";
     workflows.replaceChildren(...value.workflows.map(workflow => {
       const label = `${workflow.label || workflow.id}${workflow.version ? ` v${workflow.version}` : ""}`;
-      const models = workflow.id === implementationWorkflow ? " · Choose models for each run" :
+      const models = workflow.id === implementationWorkflow || (workflow.id === "diff-review" && has("model_catalog")) ? " · Choose models for each run" :
         ` · Coder: ${workflow.models.coder || "Not set"} · Reviewer: ${workflow.models.reviewer || "Not set"}`;
       return element("li", label + models);
     }));
@@ -653,8 +661,8 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       else if (result?.status === "applied" && (!starting || admitted)) {
         feedback.textContent = admitted ? `${accepted[action]} Run ${result.run_id}.` : accepted[action];
         if (action === "configure_review") configure.reset();
-        if (implementation) implementationForm.reset();
-        else if (starting) start.reset();
+        if (implementation) catalog.resetForm(implementationForm);
+        else if (starting) catalog.resetForm(start);
       } else if (Object.hasOwn(refusedStarts, result?.status)) feedback.textContent = refusedStarts[result.status];
       else if (result === null) feedback.textContent = "Studio is busy. No Factory action was sent.";
       else if (implementation) feedback.textContent = "";
@@ -697,10 +705,11 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
   start.addEventListener("submit", event => {
     event.preventDefault();
     const action = startAction();
-    if (!event.isTrusted || pendingStart || !mayWrite(action) || !reviewModels.coder || !reviewModels.reviewer) return;
+    const models = reviewChoice();
+    if (!event.isTrusted || pendingStart || !mayWrite(action) || !models) return;
     let payload = {
       base: start.elements.base.value.trim(), head: start.elements.head.value.trim(),
-      coder: reviewModels.coder, reviewer: reviewModels.reviewer,
+      coder: models.coder, reviewer: models.reviewer,
     };
     if (action === "start_workflow") {
       // Same wire shape as the native client's generation-qualified request key.
@@ -722,15 +731,18 @@ function mountFactoryView({ document, main, runLive, alive, listenerOptions, sho
       feedback.textContent = "Enter a goal of at most 1,024 UTF-8 bytes.";
       return;
     }
-    for (const name of ["base", "path", "image", "implementer", "reviewer", "independent_reviewer"]) {
+    const models = has("model_catalog") ? catalog.modelsFor(implementationForm) :
+      Object.fromEntries(["implementer", "reviewer", "independent_reviewer"].map(name => [name, fields[name].value.trim()]));
+    if (!models) return;
+    for (const name of ["base", "path", "image"]) {
       payload[name] = fields[name].value.trim();
     }
     fields.goal.value = "";
-    void mutate("start_implementation", payload);
+    void mutate("start_implementation", { ...payload, ...models });
   }, listenerOptions);
   configure.addEventListener("submit", event => {
     event.preventDefault();
-    if (event.isTrusted) {
+    if (event.isTrusted && !configure.hidden) {
       const models = Object.fromEntries(modelInputs.map(input => [input.name, input.value.trim() || reviewModels[input.name] || ""]));
       void mutate("configure_review", models);
     }
@@ -809,7 +821,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     if (!alive()) return false;
     if (sessionReadKinds.has(kind) && (switching || opening || changesSelection(pending?.kind))) return false;
     if (kind === 1) return active();
-    if (kind === 22) return factory?.visible() === true;
+    if (kind === 22 || kind === 23) return factory?.visible() === true;
     if (kind === 19) return liveRail && active() && !mount.inert && root.sessionID !== NEW_DRAFT_ID &&
       boundSession === root.sessionID;
     return true;

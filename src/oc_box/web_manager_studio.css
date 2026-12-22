@@ -2336,8 +2336,18 @@ main:has(#studio-factory:not([hidden])) #studio-conversation-title {
 }
 
 #studio-factory form input,
-#studio-factory form textarea {
+#studio-factory form textarea,
+#studio-factory form select {
   min-width: 0;
+}
+
+#studio-factory [data-factory-model-picks] {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+#studio-factory [data-factory-model-picks] select {
+  width: 100%;
 }
 
 #studio-factory [data-factory-implementation] h3,

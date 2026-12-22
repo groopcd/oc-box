@@ -43,7 +43,7 @@ def wire(site, method, path, *, origin=None, body=b"", headers=()):
 
 
 class IngressTests(GuestOwnerFixture, unittest.TestCase):
-    def test_factory_findings_opcode_requires_full_local_studio_and_a_body(self):
+    def test_factory_scoped_read_opcodes_require_full_local_studio_and_a_body(self):
         full = {
             "read_only_chat": False,
             "send_only_chat": False,
@@ -51,22 +51,23 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             "live_attach_chat": True,
             "factory": True,
         }
-        ingress._validate_chat_prefix(22, ingress._CHAT_HEADER + 1, **full)
-        for overrides in (
-            {"read_only_chat": True},
-            {"send_only_chat": True},
-            {"live_attach_chat": False},
-            {"factory": False},
-        ):
-            with (
-                self.subTest(overrides=overrides),
-                self.assertRaises(ingress.IngressError),
+        for opcode in (22, 23):
+            ingress._validate_chat_prefix(opcode, ingress._CHAT_HEADER + 1, **full)
+            for overrides in (
+                {"read_only_chat": True},
+                {"send_only_chat": True},
+                {"live_attach_chat": False},
+                {"factory": False},
             ):
-                ingress._validate_chat_prefix(
-                    22, ingress._CHAT_HEADER + 1, **{**full, **overrides}
-                )
-        with self.assertRaises(ingress.IngressError):
-            ingress._validate_chat_prefix(22, ingress._CHAT_HEADER, **full)
+                with (
+                    self.subTest(opcode=opcode, overrides=overrides),
+                    self.assertRaises(ingress.IngressError),
+                ):
+                    ingress._validate_chat_prefix(
+                        opcode, ingress._CHAT_HEADER + 1, **{**full, **overrides}
+                    )
+            with self.subTest(opcode=opcode), self.assertRaises(ingress.IngressError):
+                ingress._validate_chat_prefix(opcode, ingress._CHAT_HEADER, **full)
 
     def test_alternate_view_basic_credentials_are_no_longer_accepted(self):
         native_site = SimpleNamespace(

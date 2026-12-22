@@ -83,6 +83,7 @@ _FACTORY = b"""\
     <button type="button" data-factory-pause hidden disabled>Pause queue</button>
   </header>
   <ul data-factory-workflows aria-label="Workflows and models"></ul>
+  <p data-factory-model-status role="status" hidden></p>
   <form data-factory-configure hidden>
     <label>Coder model <input name="coder" maxlength="256" autocomplete="off"></label>
     <label>Reviewer model <input name="reviewer" maxlength="256" autocomplete="off"></label>
@@ -91,6 +92,15 @@ _FACTORY = b"""\
   <form data-factory-start hidden>
     <label>Base ref <input name="base" required maxlength="256" autocomplete="off"></label>
     <label>Head ref <input name="head" required maxlength="256" autocomplete="off"></label>
+    <fieldset data-factory-model-picks hidden disabled>
+      <legend>Review models</legend>
+      <label>Default model <select required></select></label>
+      <details>
+        <summary>Override models by role</summary>
+        <label>Implementation reviewer model <select data-factory-model-role="coder"></select></label>
+        <label>Independent reviewer model <select data-factory-model-role="reviewer"></select></label>
+      </details>
+    </fieldset>
     <button type="submit" disabled>Queue review</button>
   </form>
   <form data-factory-implementation aria-labelledby="studio-factory-implementation-title" method="post" autocomplete="off" hidden>
@@ -98,9 +108,19 @@ _FACTORY = b"""\
     <label>Full commit ID <input name="base" required maxlength="64" pattern="[0-9a-f]{40}|[0-9a-f]{64}"></label>
     <label>Relative Python path <input name="path" required maxlength="200" placeholder="src/example.py"></label>
     <label>Trusted local image ID <input name="image" required maxlength="71" pattern="sha256:[0-9a-f]{64}" placeholder="sha256:..."></label>
-    <label>Implementer model <input name="implementer" required maxlength="256" placeholder="provider/model"></label>
-    <label>Correctness reviewer model <input name="reviewer" required maxlength="256" placeholder="provider/model"></label>
-    <label>Independent regression reviewer model <input name="independent_reviewer" required maxlength="256" placeholder="provider/model"></label>
+    <label data-factory-legacy-model>Implementer model <input name="implementer" required maxlength="256" placeholder="provider/model"></label>
+    <label data-factory-legacy-model>Correctness reviewer model <input name="reviewer" required maxlength="256" placeholder="provider/model"></label>
+    <label data-factory-legacy-model>Independent regression reviewer model <input name="independent_reviewer" required maxlength="256" placeholder="provider/model"></label>
+    <fieldset data-factory-model-picks hidden disabled>
+      <legend>Implementation models</legend>
+      <label>Default model <select required></select></label>
+      <details>
+        <summary>Override models by role</summary>
+        <label>Implementer model <select data-factory-model-role="implementer"></select></label>
+        <label>Correctness reviewer model <select data-factory-model-role="reviewer"></select></label>
+        <label>Independent regression reviewer model <select data-factory-model-role="independent_reviewer"></select></label>
+      </details>
+    </fieldset>
     <label>Goal (up to 1,024 UTF-8 bytes) <textarea name="goal" required maxlength="1024" rows="3" spellcheck="false"></textarea></label>
     <button type="submit" disabled>Start Python implementation</button>
   </form>

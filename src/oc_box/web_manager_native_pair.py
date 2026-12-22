@@ -2249,7 +2249,7 @@ class OriginalPairTransport:
                         deadline=deadline, check=checked
                     )
                 elif (
-                    action_kind in (20, 21, 22)
+                    action_kind in (20, 21, 22, 23)
                     and live_panels_allowed
                     and getattr(state, "_factory_enabled", False)
                 ):
@@ -2259,9 +2259,13 @@ class OriginalPairTransport:
                         result = self._owner.live_factory_action(
                             action_text, deadline=deadline, check=checked
                         )
-                    else:
+                    elif action_kind == 22:
                         result = self._owner.live_factory_findings(
                             action_text, deadline=deadline, check=checked
+                        )
+                    else:
+                        result = self._owner.live_factory_models(
+                            action_text, check=checked
                         )
                 elif action_kind == 7 and live_settings_allowed:
                     import json as _json

@@ -406,6 +406,177 @@ class AttachedStudioOwnerTests(unittest.TestCase):
                 {"status": "models-changed"},
             )
 
+    def test_factory_catalog_is_scoped_and_checks_new_runs_without_rewriting_receipts(
+        self,
+    ):
+        owner = self._make_owner()
+        wid = owner.identity.workspace_id
+        implementation, view, run = _implementation_fixture(wid)
+        generation = view["generation"]
+        default, reviewer = "fixture/shared", "fixture/independent"
+        implementation.update(
+            implementer=default, reviewer=reviewer, independent_reviewer=default
+        )
+        for step in run["steps"]:
+            step["model"] = reviewer if step["id"] == "reviewer" else default
+        review_id = "F-000000000000001a"
+        refs = {"base": "main", "head": "topic"}
+        review = {
+            "id": review_id,
+            "workflow": "diff-review",
+            "workflow_version": 1,
+            "source": "studio",
+            **refs,
+            "steps": [{"id": role, "model": default} for role in ("coder", "reviewer")],
+            "stages": [
+                {"id": stage, "depends_on": list(deps), "state": "queued"}
+                for stage, deps in attach._FACTORY_REVIEW_STAGES.items()
+            ],
+        }
+        view["workflows"].append(
+            {
+                "id": "diff-review",
+                "version": 1,
+                "models": {},
+            }
+        )
+        view["runs"].append(review)
+        rows = [
+            {
+                "model": default,
+                "label": "Shared model",
+                "variants": ["fast"],
+                "private": "ignored",
+            },
+            {"model": reviewer, "label": "Independent model", "variants": []},
+        ]
+        live = {"workspace_id": wid, "generation": generation, "models": rows}
+        key = generation + "." + "c" * 32
+        review_inputs = {
+            "workspace_id": wid,
+            "request_key": key,
+            **refs,
+            "coder": default,
+            "reviewer": default,
+        }
+        client = SimpleNamespace(
+            FactoryError=factory_client.FactoryError,
+            MODEL=factory_client.MODEL,
+            snapshot=Mock(return_value=view),
+            read_models=Mock(return_value=live),
+            new_review_request_key=Mock(return_value=key),
+            start_review_workflow=Mock(return_value={"run_id": review_id}),
+            start_implementation_workflow=Mock(return_value={"run_id": run["id"]}),
+        )
+        check = Mock()
+
+        def read(**scope):
+            return owner.live_factory_models(
+                json.dumps({"workspace_id": wid, "generation": generation, **scope}),
+                check=check,
+            )
+
+        def action(name, payload):
+            return owner.live_factory_action(
+                json.dumps(
+                    {
+                        "action": name,
+                        "generation": generation,
+                        "payload": payload,
+                    }
+                ),
+                check=check,
+            )
+
+        with patch.object(attach, "_factory_client", return_value=client):
+            self.assertEqual(read(), {"catalog": None})
+            owner._factory_local = True
+            self.assertEqual(read(), {"catalog": None})
+            view["capabilities"].append("model_catalog")
+            self.assertEqual(read(workspace_id="0" * 32), {"catalog": None})
+            self.assertEqual(read(generation="a" * 32), {"catalog": None})
+            client.read_models.assert_not_called()
+            self.assertEqual(
+                read(),
+                {
+                    "catalog": {
+                        **live,
+                        "models": [
+                            {"model": row["model"], "label": row["label"]}
+                            for row in rows
+                        ],
+                    }
+                },
+            )
+            client.read_models.assert_called_once_with(
+                box, self.path, owner.data, expected_generation=generation
+            )
+            for malformed in (
+                {**live, "workspace_id": "0" * 32},
+                {**live, "generation": "a" * 32},
+                {**live, "models": [rows[0], rows[0]]},
+            ):
+                client.read_models.return_value = malformed
+                self.assertEqual(read(), {"catalog": None})
+                self.assertEqual(
+                    action("start_workflow", review_inputs),
+                    {"status": "model-catalog-unavailable"},
+                )
+            client.start_review_workflow.assert_not_called()
+
+            client.read_models.return_value = live
+            self.assertEqual(
+                action("start_workflow", review_inputs)["run_id"], review_id
+            )
+            client.start_review_workflow.assert_called_once_with(
+                wid,
+                **refs,
+                coder=default,
+                reviewer=default,
+                source="studio",
+                request_key=key,
+                expected_generation=generation,
+                state_root=box.state_root(),
+            )
+            self.assertEqual(
+                action("start_implementation", implementation)["run_id"], run["id"]
+            )
+            self.assertEqual(
+                client.start_implementation_workflow.call_args.kwargs["implementer"],
+                default,
+            )
+            self.assertEqual(
+                client.start_implementation_workflow.call_args.kwargs[
+                    "independent_reviewer"
+                ],
+                default,
+            )
+            self.assertEqual(
+                client.start_implementation_workflow.call_args.kwargs["reviewer"],
+                reviewer,
+            )
+
+            client.read_models.return_value = {**live, "models": rows[1:]}
+            self.assertEqual(
+                action("start_workflow", review_inputs), {"status": "model-unavailable"}
+            )
+            self.assertEqual(
+                action("start_implementation", implementation),
+                {"status": "model-unavailable"},
+            )
+            client.start_implementation_workflow.assert_called_once()
+            client.read_models.side_effect = factory_client.FactoryError("unavailable")
+            self.assertEqual(read(), {"catalog": None})
+            client.read_models.reset_mock()
+            self.assertEqual(
+                action("verify_workflow_start", review_inputs)["run_id"], review_id
+            )
+            client.read_models.assert_not_called()
+            self.assertEqual(
+                client.start_review_workflow.call_args_list[0],
+                client.start_review_workflow.call_args_list[1],
+            )
+
     def test_factory_workflow_start_and_verification_bind_the_original_inputs(self):
         owner = self._make_owner()
         owner._factory_local = True

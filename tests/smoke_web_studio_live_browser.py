@@ -261,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
         # Inject a second turn shortly after Studio starts so auto-refresh is verified live.
         def inject_second():
             # Keep the synthetic queued prompts pending until the browser acts on them.
-            deadline = time.monotonic() + 65
+            deadline = time.monotonic() + 85
             while time.monotonic() < deadline:
                 if not native_api(url, pw, "GET", f"/api/session/{{s1}}/inbox")["data"]:
                     break
@@ -377,7 +377,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             factory = {{"paused": False, "generation": "b" * 32}}
             models = {{"coder": "fixture/coder", "reviewer": "fixture/reviewer"}}
             implementation_models = {{"implementer": "fixture/writer", "reviewer": "fixture/checker",
-                                     "independent_reviewer": "fixture/regression"}}
+                                       "independent_reviewer": "fixture/writer"}}
             implementations = []
             implementation_keys = set()
 
@@ -394,7 +394,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                              "label": "Admitted review fixture", "state": "queued", "source": "studio",
                              "base": "main", "head": "feature", "stages": stages(*(["queued"] * 4)),
                              "steps": [{{"id": role, "model": model, "state": "queued"}}
-                                       for role, model in models.items()]}}
+                                        for role, model in dict.fromkeys(models, "fixture/shared").items()]}}
 
             def factory_snapshot(workspace_id, *, state_root):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
@@ -404,13 +404,14 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 return {{
                     "workspace_id": workspace_id, "generation": generation, "ready": True, "paused": factory["paused"],
                     "capabilities": ["pause_queue", "resume_queue", "start_workflow", "start_review", "cancel_run",
-                                     "reconcile_run", "approve_edit", "test_edit", "finding_target"],
+                                      "reconcile_run", "approve_edit", "test_edit", "finding_target", "configure_review"]
+                                     + (["model_catalog"] if factory["paused"] else []),
                     "workflows": [{{"id": "patch-proposal", "label": "Python code proposal",
                                     "models": {{"coder": "fixture/edit", "reviewer": "fixture/independent"}}}},
                                    {{"id": "python-implementation", "version": 1,
                                      "label": "Verified Python implementation", "model_roles": list(implementation_models)}}]
                                   + ([{{"id": "diff-review", "version": 1, "label": "Two-model diff review",
-                                        "models": models if generation == "b" * 32 else {{**models, "reviewer": "fixture/updated"}}}}]
+                                         "models": {{}}}}]
                                     if factory["paused"] else []),
                     "runs": [{{"id": "F-0000000000000001", "workflow": "diff-review", "label": "Review fixture", "state": "running",
                                 "source": "studio", "base": "main", "head": "feature",
@@ -473,11 +474,23 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                     factory["paused"] = True
                 return {{}}
 
+            def factory_models(_box, path, data, *, expected_generation):
+                assert _box is box and path == ws_path and data["id"] == ws_data["id"]
+                if expected_generation != factory["generation"]:
+                    raise ValueError("Synthetic stale model request")
+                available = {{"fixture/shared": "Shared chat model"}} if expected_generation == "b" * 32 else {{
+                    "fixture/writer": "Writer model",
+                    **({{"fixture/regression": "Regression model"}} if implementations else {{"fixture/checker": "Checker model"}}),
+                }}
+                return {{"workspace_id": data["id"], "generation": expected_generation,
+                         "models": [{{"model": model, "label": label, "variants": ["fast"]}}
+                                    for model, label in available.items()]}}
+
             def factory_start(workspace_id, *, base, head, coder, reviewer, source, request_key,
                               expected_generation, state_root):
                 assert workspace_id == ws_data["id"] and state_root == box.state_root()
                 assert factory["paused"] and expected_generation == factory["generation"]
-                assert (base, head, coder, reviewer, source) == ("main", "feature", models["coder"], models["reviewer"], "studio")
+                assert (base, head, coder, reviewer, source) == ("main", "feature", "fixture/shared", "fixture/shared", "studio")
                 if "receipt" in factory:
                     assert expected_generation == "c" * 32 and request_key == factory["receipt"]
                     assert not factory.get("verified")
@@ -496,7 +509,8 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
                 assert request_key not in implementation_keys and len(implementations) < 2
                 implementation_keys.add(request_key)
                 assert base == "a" * 40 and path == "pkg/example.py" and image == "sha256:" + "b" * 64
-                assert (implementer, reviewer, independent_reviewer) == tuple(implementation_models.values())
+                assert implementer == independent_reviewer == implementation_models["implementer"]
+                assert reviewer == ("fixture/regression" if implementations else implementation_models["reviewer"])
                 accepted = not implementations
                 run_id = "F-0000000000000008" if accepted else "F-0000000000000009"
                 assert goal == ("PRIVATE_FIRST_IMPLEMENTATION_GOAL" if accepted else "PRIVATE_LOST_IMPLEMENTATION_GOAL")
@@ -528,7 +542,7 @@ with tempfile.TemporaryDirectory(prefix="studio-e2e-") as td:
             with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \\
                  patch.object(attach, "_probe_live_info", return_value=(srv.pid, version)), \\
                  patch.object(attach, "_factory_client", return_value=SimpleNamespace( \\
-                       snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings,
+                        snapshot=factory_snapshot, call=factory_action, read_findings=factory_findings, read_models=factory_models,
                        start_review_workflow=factory_start,
                        start_implementation_workflow=factory_implementation, MODEL=factory_client.MODEL,
                        new_review_request_key=factory_client.new_review_request_key, FactoryError=ValueError)), \\
@@ -733,6 +747,7 @@ def run_browser_smoke(
                   window.studioFixtureLostReceipt = { action: 20, count: 0 };
                   const factory = window.studioFixtureHeldFactory = { armed: false, release: null };
                   const finding = window.studioFixtureHeldFinding = { armed: false, release: null };
+                  const models = window.studioFixtureHeldModels = { armed: false, release: null };
                   const transcript = window.studioFixtureHeldTranscript = {
                     armed: true, release: null, statusStampBeforeReply: null,
                   };
@@ -754,6 +769,7 @@ def run_browser_smoke(
                     const holdStatus = opcode === 6 && status.armed;
                     const holdFactory = opcode === 20 && factory.armed;
                     const holdFinding = opcode === 22 && finding.armed;
+                    const holdModels = opcode === 23 && models.armed;
                     const statusDuringHold = opcode === 6 && transcript.release !== null;
                     const sendDuringHold = opcode === 2 && status.release !== null;
                     const response = await fetchNative(url, options);
@@ -787,6 +803,11 @@ def run_browser_smoke(
                       finding.armed = false;
                       await new Promise(resolve => { finding.release = resolve; });
                       finding.release = null;
+                    }
+                    if (holdModels && response.ok && models.armed) {
+                      models.armed = false;
+                      await new Promise(resolve => { models.release = resolve; });
+                      models.release = null;
                     }
                     if (sendDuringHold && response.ok && status.release !== null) {
                       status.queued = (await response.clone().json()).status === "queued";
@@ -1012,6 +1033,16 @@ def run_browser_smoke(
                 expect(
                     factory_panel.get_by_role("button", name="Queue review")
                 ).to_be_disabled()
+                expect(
+                    factory_panel.locator(
+                        "[data-factory-implementation] input[name='implementer']"
+                    )
+                ).to_be_visible()
+                expect(
+                    factory_panel.locator("[data-factory-model-status]")
+                ).to_be_hidden()
+                configure = factory_panel.locator("[data-factory-configure]")
+                expect(configure).to_be_visible()
                 rail_toggle = page.locator("#studio-toggle-rail")
                 rail_toggle.click()
                 assert page.evaluate("""() => Math.abs(document.getElementById('studio-factory').getBoundingClientRect().left -
@@ -1021,9 +1052,11 @@ def run_browser_smoke(
                 expect(
                     factory_panel.get_by_role("button", name="Resume queue")
                 ).to_be_visible(timeout=12_000)
+                expect(configure).to_be_hidden()
                 expect(
                     factory_panel.locator("[data-factory-workflows]").get_by_text(
-                        "fixture/reviewer", exact=False
+                        "Two-model diff review v1 · Choose models for each run",
+                        exact=True,
                     )
                 ).to_be_visible()
                 expect(
@@ -1036,9 +1069,28 @@ def run_browser_smoke(
                     retry_proposal.get_by_text("approve-edit", exact=False)
                 ).to_have_count(0)
                 start = factory_panel.locator("[data-factory-start]")
-                expect(start.get_by_role("button", name="Queue review")).to_be_enabled(
-                    timeout=12_000
+                queue_review = start.get_by_role("button", name="Queue review")
+                review_model = start.get_by_role("combobox", name="Default model")
+                expect(queue_review).to_be_disabled()
+                expect(review_model.locator("option")).to_have_text(
+                    ["Choose a model", "Shared chat model (fixture/shared)"]
                 )
+                review_model.select_option("fixture/shared")
+                expect(queue_review).to_be_enabled(timeout=12_000)
+                page.evaluate("window.studioFixtureHeldModels.armed = true")
+                page.wait_for_function(
+                    "() => window.studioFixtureHeldModels.release !== null",
+                    timeout=12_000,
+                )
+                expect(
+                    factory_panel.get_by_text(
+                        "Factory model catalog expired.", exact=True
+                    )
+                ).to_be_visible(timeout=14_000)
+                expect(queue_review).to_be_disabled()
+                page.evaluate("window.studioFixtureHeldModels.release()")
+                expect(queue_review).to_be_enabled(timeout=12_000)
+                expect(review_model).to_have_value("fixture/shared")
                 start.locator('input[name="base"]').fill("main")
                 start.locator('input[name="head"]').fill("feature")
                 page.evaluate(
@@ -1101,20 +1153,32 @@ def run_browser_smoke(
                     "button", name="Start Python implementation"
                 )
                 goal = implementation.locator("textarea")
+                implementation_model = implementation.get_by_role(
+                    "combobox", name="Default model"
+                )
+                correctness = implementation.get_by_role(
+                    "combobox", name="Correctness reviewer model"
+                )
 
                 def fill_implementation(goal_text):
                     fields = {
                         "base": "a" * 40,
                         "path": "pkg/example.py",
                         "image": "sha256:" + "b" * 64,
-                        "implementer": "fixture/writer",
-                        "reviewer": "fixture/checker",
-                        "independent_reviewer": "fixture/regression",
                     }
                     for field, value in fields.items():
                         implementation.locator(f'input[name="{field}"]').fill(value)
                     goal.fill(goal_text)
 
+                expect(implementation_start).to_be_disabled()
+                expect(
+                    implementation_model.locator("option[value='fixture/writer']")
+                ).to_have_count(1)
+                implementation_model.select_option("fixture/writer")
+                implementation.get_by_text(
+                    "Override models by role", exact=True
+                ).click()
+                correctness.select_option("fixture/checker")
                 expect(implementation_start).to_be_enabled()
                 fill_implementation("PRIVATE_FIRST_IMPLEMENTATION_GOAL")
                 implementation_start.click()
@@ -1167,6 +1231,13 @@ def run_browser_smoke(
                 expect(
                     verified_impl.get_by_role("button", name="View Planner findings")
                 ).to_have_count(0)
+                expect(
+                    correctness.locator("option[value='fixture/checker']")
+                ).to_be_disabled()
+                expect(correctness).to_have_value("fixture/checker")
+                expect(implementation_start).to_be_disabled()
+                correctness.select_option("fixture/regression")
+                expect(implementation_start).to_be_enabled()
 
                 fill_implementation("PRIVATE_LOST_IMPLEMENTATION_GOAL")
                 page.evaluate(
@@ -2165,6 +2236,7 @@ def run_browser_smoke(
                     "factory_offline_selection_and_stale_reply_fence": True,
                     "factory_exact_admission_findings_and_native_open": True,
                     "factory_versioned_stages_and_lost_start_receipt": True,
+                    "factory_automatic_models_single_mixed_and_expiry": True,
                     "factory_python_implementation_findings_and_host_approval": True,
                     "focus_md_w": focus_md_w,
                     "status_cards": status_check["count"],
