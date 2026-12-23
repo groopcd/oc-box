@@ -2154,8 +2154,11 @@ changes. A model needs an API key, stored in the workspace, configured, or in th
 workspace server's environment, or a GitHub Copilot sign-in; other OAuth
 sign-ins cannot be used. Copilot may be signed in inside OpenCode or through
 `COPILOT_GITHUB_TOKEN` in the workspace server's environment; `GH_TOKEN` and
-`GITHUB_TOKEN` are not used for it. `factory agent-models` lists the usable
-models. The
+`GITHUB_TOKEN` are not used for it, and none of the three signs any other
+provider in. A model must be reachable the same way without the project's own
+OpenCode config: one that config defines, or for which it changes the URL,
+package or key, cannot be used, so put such providers in your own
+configuration. `factory agent-models` lists the usable models. The
 keys stay in the workspace container, outside every agent sandbox. Each agent
 may make at most 100 model requests or use about 3 million tokens, and each run
 300 requests or 8 million tokens.

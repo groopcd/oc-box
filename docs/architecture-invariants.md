@@ -382,6 +382,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     listing decides support without reading any secret. Without a stored active
     sign-in, Copilot takes `COPILOT_GITHUB_TOKEN` only, never `GH_TOKEN` or
     `GITHUB_TOKEN`.
+  - The committed project config chooses no destination and no secret: a model
+    must have the same package and URL, and the same configured key, in the
+    catalog of a folder without project config, which also names its variables.
+    GitHub's three token variables are read for `github-copilot` alone, after
+    its host is checked.
   - Allow nothing the user could not read in full: `once` and `run` need the
     action and every resource displayed unclipped, `run` also every pattern,
     and the question must be among those shown. Quote each line of an agent's
