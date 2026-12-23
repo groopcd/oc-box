@@ -597,7 +597,7 @@ class CopilotRelayTests(UpstreamTests):
             "mcp-client-2025-04-04,fast-mode-2026-02-01,inline-tools-2026-09-15,"
             "compact-2026-01-12,mid-conversation-output-config-2026-07-01"
         )
-        beta = f"{dropped},{kept}"
+        beta = f"{dropped}, {kept.replace(',', ', ')}"  # spaces are allowed
         self.post(body, "/model/v1/messages", **{"anthropic-beta": beta})
         path, headers, _ = self.received[0]
         self.assertEqual(path, "/v1/messages")
@@ -938,6 +938,21 @@ class BudgetTests(UpstreamTests):
         self.assertIn(b'"billing_error"', data)
         self.assertIn(b"budget-tokens", data)
         self.assertEqual(len(self.received), 1)
+
+    def test_only_a_budget_short_for_ordinary_requests_is_used_up(self):
+        own, shared = relay.Budget(), relay.Budget(requests=100, tokens=8_000_000)
+        shared.used_tokens = 6_000_000
+        self.served([own, shared])  # the route answers with up to 1000 tokens
+        self.reply = CHAT_REPLY
+        response, data = self.post(chat(max_tokens=2_500_000))
+        self.assertEqual(response.status, 402)
+        self.assertIn(b"cannot cover this request (run-budget-tokens)", data)
+        self.assertEqual((own.exhausted, shared.exhausted), (None, None))
+        self.assertEqual(self.post()[0].status, 200)
+        self.settled(shared)
+        shared.used_tokens = shared.tokens - 500
+        self.assertEqual(self.post()[0].status, 402)
+        self.assertEqual((own.exhausted, shared.exhausted), (None, "tokens"))
 
     def test_refusals_never_read_as_a_sign_in_problem(self):
         budget = relay.Budget(requests=1)
