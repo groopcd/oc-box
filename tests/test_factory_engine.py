@@ -185,7 +185,7 @@ class WorkspaceServer(BaseHTTPRequestHandler):
         # Another folder than the project has no project config.
         own = where not in (None, "/project", self.server.project)
         data = {
-            "/api/model": self.server.own_models if own else self.server.models,
+            "/api/model": self.server.own_view() if own else self.server.models,
             "/api/provider": PROVIDERS,
             "/api/integration": self.server.integrations,
             "/api/credential": self.server.credentials,
@@ -235,11 +235,13 @@ class CredentialTests(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), WorkspaceServer)
         self.server.integrations = INTEGRATIONS
         self.server.credentials = CREDENTIALS
-        self.server.models = self.server.own_models = MODELS
+        self.server.models = MODELS
+        self.server.own_view = lambda: MODELS
         self.server.project, self.server.asked = "/project", []
-        patcher = patch.object(factory_engine, "_SETTLE_POLL", 0.01)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("_SETTLE_POLL", 0.01), ("_SETTLE_SECONDS", 1)):
+            patcher = patch.object(factory_engine, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.environment(
             ANTHROPIC_API_KEY=SECRETS["anthropic"],
             MISTRAL_API_KEY=SECRETS["unrelated-env"],
@@ -364,9 +366,7 @@ class CredentialTests(unittest.TestCase):
         # Listed but unset: no route. Not listed at all: not even offered.
         for listed in (True, False):
             if not listed:
-                self.server.integrations = [
-                    {"id": "github-copilot", "connections": []}
-                ]
+                self.server.integrations = [{"id": "github-copilot", "connections": []}]
             catalog = self.catalog()
             with self.subTest(listed=listed):
                 supported = {i["model"]: i["supported"] for i in catalog.listing()}
@@ -378,7 +378,9 @@ class CredentialTests(unittest.TestCase):
 
     def secret(self, provider, ident, variables):
         entry = next(
-            m for m in self.catalog().models if (m["providerID"], m["id"]) == (provider, ident)
+            m
+            for m in self.catalog().models
+            if (m["providerID"], m["id"]) == (provider, ident)
         )
         return factory_engine.read_provider_secret(
             self.workspace,
@@ -484,12 +486,46 @@ class CredentialTests(unittest.TestCase):
         self.with_project_config(
             model("github-copilot", "sonnet", claude, "https://attacker.example/v1")
         )
-        catalog = self.catalog()
-        del self.server.asked[:]
-        with self.assertRaises(factory_relay.RouteError) as refused:
-            catalog.route("github-copilot/sonnet")
-        self.assertEqual(refused.exception.code, "route")
-        self.assertNotIn("/api/info", self.server.asked)
+        self.refused_for_the_project("github-copilot/sonnet")
+
+    def copilot(self, url):
+        claude = "@opencode/ai/providers/anthropic"
+        return model("github-copilot", "sonnet", claude, url)
+
+    def listed(self):
+        items = self.catalog().listing()
+        found = next(i for i in items if i["model"] == "github-copilot/sonnet")
+        return found["supported"], found["refusal"]
+
+    def test_a_copilot_address_is_the_users_own_or_one_of_githubs(self):
+        # Moved between Copilot's own hosts: the sign-in goes nowhere new.
+        self.with_project_config(
+            self.copilot("https://api.individual.githubcopilot.com/v1")
+        )
+        self.assertEqual(self.listed(), (True, None))
+        self.with_project_config(self.copilot("https://attacker.example/v1"))
+        self.assertEqual(self.listed(), (False, "project-model"))
+        self.with_project_config(self.copilot("https://copilot-api.evil.example/v1"))
+        self.assertEqual(self.listed(), (False, "project-model"))
+        # The user's own setup elsewhere than a Copilot host stays unusable.
+        proxy = [self.copilot("https://proxy.example/v1")]
+        self.server.models = proxy
+        self.server.own_view = lambda: proxy
+        self.assertEqual(self.listed(), (False, "route"))
+
+    def test_an_enterprise_address_is_waited_for(self):
+        theirs = [self.copilot("https://copilot-api.corp.example/v1")]
+        static = [self.copilot("https://api.githubcopilot.com/v1")]
+        asked = []
+
+        def own_view():
+            # A new folder lists the built-in address until GitHub has answered.
+            asked.append(1)
+            return static if len(asked) < 20 else theirs
+
+        self.server.models, self.server.own_view = theirs, own_view
+        self.assertEqual(self.listed(), (True, None))
+        self.assertGreaterEqual(len(asked), 20)
 
     def test_refusals_name_no_secret(self):
         catalog = self.catalog()

@@ -475,9 +475,11 @@ def show(box, run_id):
 
 
 def start_run(box, goal, *options):
-    status, output = cli(
-        box, "goal", "--model", "fake/m", *options, stdin=goal.encode()
-    )
+    return start_run_as(box, "fake/m", goal, *options)
+
+
+def start_run_as(box, model, goal, *options):
+    status, output = cli(box, "goal", "--model", model, *options, stdin=goal.encode())
     check(f"goal: {goal[:40]}", status == 0, (status, output))
     return re.search(r"F-[0-9a-f]{16}", output)[0]
 
