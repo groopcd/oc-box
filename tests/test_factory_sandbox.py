@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import time
 import unittest
 import unittest.mock
@@ -233,62 +234,118 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(sandbox.private_entries(f"{etc}/absent"), [])
 
-    def test_files_changing_during_the_walk_are_walked_again(self):
+    def churned(self):
+        """A system folder, and the changes another process makes while it is read."""
         etc = Path(self.directory("etc"))
         os.chmod(etc, 0o755)
+        (etc / "key").write_text("x")
+        (etc / "key").chmod(0o600)
         (etc / "gone").write_text("x")
-        (etc / "moving").mkdir()
-        (etc / "moving/key").write_text("x")
-        (etc / "moving/key").chmod(0o600)
-        real_lstat, real_scandir = os.lstat, os.scandir
+        for name in ("doomed", "moving"):
+            (etc / name).mkdir()
+            (etc / name / "public").write_text("x")
+            (etc / name / "public").chmod(0o644)
+        real = {name: getattr(os, name) for name in ("lstat", "scandir", "open")}
 
         def vanish(path, *args, **kwargs):
-            if str(path).endswith("/gone") and (etc / "gone").exists():
-                (etc / "gone").unlink()
-            return real_lstat(path, *args, **kwargs)
+            if str(path).endswith("/gone") or path == "gone":
+                (etc / "gone").unlink(missing_ok=True)
 
-        with unittest.mock.patch.object(os, "lstat", vanish):
-            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moving/key"])
-
-        def rename(path):
-            # A folder renamed between being listed and being read.
-            if str(path).endswith("/moving"):
+        def change(target):
+            # A folder removed or renamed between being listed and being read.
+            if str(target).endswith("/doomed"):
+                shutil.rmtree(etc / "doomed", True)
+            if str(target).endswith("/moving") and (etc / "moving").exists():
                 (etc / "moving").rename(etc / "moved")
-            return real_scandir(path)
 
-        with unittest.mock.patch.object(os, "scandir", rename):
-            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moved/key"])
+        def patched(name, before):
+            def call(path, *args, **kwargs):
+                before(path)
+                return real[name](path, *args, **kwargs)
 
-    def test_a_walk_that_keeps_failing_still_refuses(self):
+            return unittest.mock.patch.object(os, name, call)
+
+        return etc, patched, vanish, change
+
+    def test_a_walk_skips_what_changes_under_it(self):
+        etc, patched, vanish, change = self.churned()
+        with patched("lstat", vanish), patched("scandir", change):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/key"])
+        self.assertFalse((etc / "gone").exists() or (etc / "doomed").exists())
+        self.assertTrue((etc / "moved").exists())
+
+    def test_rules_skip_what_changes_while_they_are_made(self):
+        etc, patched, vanish, change = self.churned()
+
+        def before_open(path):
+            vanish(path)
+            change(f"{etc}/{path}")
+
+        with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (str(etc),)):
+            with patched("open", before_open):
+                self.assertEqual(self.granted(), set())
+        self.assertFalse((etc / "gone").exists() or (etc / "doomed").exists())
+
+    def test_a_folder_that_cannot_be_read_still_refuses(self):
         etc = self.directory("etc")
-        for error, tries in ((FileNotFoundError(2, "gone"), 5), (OSError(5, "io"), 1)):
-            with self.subTest(type(error).__name__):
-                walk = unittest.mock.Mock(side_effect=error)
-                with unittest.mock.patch.object(sandbox, "_walk_private", walk):
-                    with self.assertRaises(type(error)):
-                        sandbox.private_entries(etc)
-                self.assertEqual(walk.call_count, tries)
-        # A folder that cannot be listed refuses the launch instead of being skipped.
-        failing = unittest.mock.Mock(side_effect=OSError(5, "io"))
-        with unittest.mock.patch.object(os, "scandir", failing):
-            with self.assertRaises(sandbox.Refused) as refused:
-                with sandbox._step("setup"):
-                    sandbox.private_entries(etc)
-        self.assertEqual(refused.exception.code, "setup")
+        os.chmod(etc, 0o755)
+        failing = unittest.mock.Mock(side_effect=OSError(errno.EIO, "io"))
+        for walk in (
+            lambda: sandbox.private_entries(etc),
+            lambda: list(sandbox.system_file_rules()),
+        ):
+            with unittest.mock.patch.object(sandbox, "GUARDED_DIRS", (etc,)):
+                with unittest.mock.patch.object(os, "scandir", failing):
+                    with self.assertRaises(sandbox.Refused) as refused:
+                        with sandbox._step("setup"):
+                            walk()
+            self.assertEqual(refused.exception.code, "setup")
 
-    def test_a_mask_target_replaced_before_the_mount_is_masked_again(self):
+    def test_a_mask_that_changes_is_retried_only_where_it_is_the_protection(self):
         target = Path(self.directory("etc")) / "shadow"
         target.write_text("x")
         mount = unittest.mock.Mock(side_effect=[FileNotFoundError(2, "x"), None])
         with unittest.mock.patch.object(sandbox, "_mount", mount):
-            sandbox._mask(str(target), False, 0)
+            sandbox._mask(str(target), False, 0, True)
             self.assertEqual(mount.call_count, 2)
-            mount.side_effect = FileNotFoundError(2, "x")
-            with self.assertRaises(FileNotFoundError):
-                sandbox._mask(str(target), False, 0)
+            mount.side_effect = NotADirectoryError(20, "x")
+            sandbox._mask(str(target), True, 0, False)  # Landlock still denies it
+            self.assertEqual(mount.call_count, 3)
+            with self.assertRaises(NotADirectoryError):
+                sandbox._mask(str(target), True, 0, True)
             target.unlink()
-            sandbox._mask(str(target), False, 0)
-        self.assertEqual(mount.call_count, 7)
+            sandbox._mask(str(target), False, 0, True)
+        self.assertEqual(mount.call_count, 8)
+
+    def test_the_forwarder_keeps_serving_without_threads_to_spare(self):
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(os.path.join(self.directory("run"), "in.sock"))
+        listener.listen()
+        failures = [True, False]
+        real = threading.Thread
+
+        def thread(*args, **kwargs):
+            if failures and failures.pop(0):
+                raise RuntimeError("can't start new thread")
+            return real(*args, **kwargs)
+
+        fake = types.SimpleNamespace(Thread=thread)
+        slots = threading.BoundedSemaphore(1)
+        with unittest.mock.patch.object(sandbox, "threading", fake):
+            serving = real(
+                target=sandbox._serve,
+                args=(listener, socket.AF_UNIX, "/absent", slots),
+                daemon=True,
+            )
+            serving.start()
+            for _ in range(2):  # the first is dropped, the second is taken up
+                client = socket.socket(socket.AF_UNIX)
+                client.settimeout(10)
+                client.connect(listener.getsockname())
+                self.assertEqual(client.recv(1), b"")
+                client.close()
+            self.assertTrue(serving.is_alive())
+        self.assertTrue(slots.acquire(timeout=10))  # no slot was lost
 
 
 class SystemCallFilterTests(unittest.TestCase):
@@ -838,6 +895,44 @@ class KernelSandboxTests(unittest.TestCase):
         self.assertLessEqual(len(held), 32)
         for client in held:
             client.close()
+
+    def test_a_full_process_limit_leaves_the_control_channel_working(self):
+        control = self.root / "ctl"
+        control.mkdir()
+        api = socket.socket(socket.AF_UNIX)
+        api.bind(str(control / "api.sock"))
+        api.listen()
+        script = (
+            "import socket, threading\n"
+            "server = socket.create_server(('127.0.0.1', 4001))\n"
+            "threading.stack_size(65536)\n"
+            "release = threading.Event()\n"
+            "try:\n"
+            "    while True:\n"
+            "        threading.Thread(target=release.wait, daemon=True).start()\n"
+            "except RuntimeError: pass\n"
+            "print('full', flush=True)\n"
+            "for answer in (b'while full', b'afterwards'):\n"
+            "    peer, _ = server.accept(); peer.sendall(answer); peer.close()\n"
+            "    release.set()\n"
+        )
+        process = self.launch(
+            self.spec(
+                ["/usr/bin/python3", "-I", "-c", script],
+                api_fd=api.fileno(),
+                server_port=4001,
+                processes=40,
+            )
+        )
+        api.close()
+        self.assertEqual(process.stdout.readline(), b"full\n")
+        for answer in (b"while full", b"afterwards"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(20)
+                client.connect(str(control / "api.sock"))
+                self.assertEqual(client.recv(100), answer)
+        _, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
 
     def test_process_ids_work_within_the_launch_but_not_in_proc(self):
         script = (

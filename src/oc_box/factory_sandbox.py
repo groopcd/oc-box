@@ -259,18 +259,24 @@ def landlock_rules(agent_dir, toolchains=()):
     return rules
 
 
+def _changed(error):
+    """True for what an unrelated process changing the system can cause."""
+    return isinstance(
+        error, (FileNotFoundError, NotADirectoryError, PermissionError)
+    ) or (isinstance(error, OSError) and error.errno == errno.ELOOP)
+
+
 def system_file_rules(skip=()):
     """Rules for the files below the guarded folders that anyone may read now.
 
     A rule belongs to the file, not to its name, so a private file that replaces
     one of them, or is created later, has none. A public file that is replaced is
-    unreadable too, until the next launch. Each descriptor is only open until the
-    next one is asked for.
+    unreadable too, until the next launch. Whatever vanishes while it is listed
+    gets no rule. Each descriptor is only open until the next one is asked for.
     """
 
     def failed(error):
-        # What is not listed gets no rule.
-        if not isinstance(error, (FileNotFoundError, PermissionError)):
+        if not _changed(error):
             raise error
 
     for root in GUARDED_DIRS:
@@ -283,7 +289,8 @@ def system_file_rules(skip=()):
             for name in files:
                 try:
                     descriptor = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
-                except FileNotFoundError:
+                except OSError as error:
+                    failed(error)
                     continue
                 try:
                     # Judged on the descriptor the rule is made from.
@@ -320,22 +327,12 @@ def private_entries(root, skip=()):
     """System files an unprivileged user could not read, such as keys and shadow.
 
     The sandbox maps its user onto the workspace user (container root by default),
-    so ownership alone would otherwise expose them.
+    so ownership alone would otherwise expose them. They are masked on top of
+    getting no Landlock rule, so one that changes during the walk may be left out.
     """
-    for attempt in range(_CHURN_ATTEMPTS):
-        try:
-            return _walk_private(root, skip)
-        except (FileNotFoundError, NotADirectoryError):
-            # Something was removed or renamed during the walk.
-            if attempt == _CHURN_ATTEMPTS - 1:
-                raise
 
-
-def _walk_private(root, skip):
     def failed(error):
-        # A folder that was not listed would stay unmasked. Without permission to
-        # list it, the sandbox, which has the same user, cannot list it either.
-        if not isinstance(error, PermissionError):
+        if not _changed(error):
             raise error
 
     found = []
@@ -343,20 +340,22 @@ def _walk_private(root, skip):
         return found
     for directory, names, files in os.walk(root, onerror=failed):
         keep = []
-        for name in names:
+        for name in (*names, *files):
             path = os.path.join(directory, name)
-            mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode) and path not in skip:
-                if mode & 0o005 == 0o005:
-                    keep.append(name)
-                else:
-                    found.append(path)
-        names[:] = keep
-        for name in files:
-            path = os.path.join(directory, name)
-            mode = os.lstat(path).st_mode
-            if stat.S_ISREG(mode) and not mode & 0o004:
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as error:
+                failed(error)
+                continue
+            if stat.S_ISDIR(mode):
+                if path not in skip:
+                    if mode & 0o005 == 0o005:
+                        keep.append(name)
+                    else:
+                        found.append(path)
+            elif stat.S_ISREG(mode) and not mode & 0o004:
                 found.append(path)
+        names[:] = keep
     return found
 
 
@@ -564,8 +563,12 @@ def _directory_fd(path):
     return os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
-def _mask(path, is_dir, flags):
-    """Hide one private file or folder; one that is gone needs no mask."""
+def _mask(path, is_dir, flags, required):
+    """Hide one file or folder; one that is gone needs no mask.
+
+    Without ``required``, one that changes right now is left to Landlock, which
+    has no rule for it.
+    """
     for attempt in range(_CHURN_ATTEMPTS):
         if not os.path.lexists(path):
             return
@@ -575,7 +578,9 @@ def _mask(path, is_dir, flags):
             else:
                 _mount("/dev/null", path, None, _MS_BIND)
             return
-        except FileNotFoundError:  # removed or replaced just now
+        except (FileNotFoundError, NotADirectoryError):  # changed just now
+            if not required:
+                return
             if attempt == _CHURN_ATTEMPTS - 1:
                 raise
 
@@ -599,8 +604,8 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
     for target in ("/var/tmp", "/tmp"):
         if os.path.isdir(target):
             _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
-    for path, is_dir in masked:
-        _mask(path, is_dir, flags)
+    for path, is_dir, required in masked:
+        _mask(path, is_dir, flags, required)
     if os.path.lexists(project):
         _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
     _mount("tmpfs", home, "tmpfs", flags, "mode=755,size=1m")
@@ -723,9 +728,19 @@ def pipe_sockets(first, second):
     second.close()
 
 
+def _forwarder_threads(ports, api):
+    """The most threads a forwarder with these listeners runs, with some slack."""
+    connections = ports * _FORWARD_LIMIT + api * _CONTROL_LIMIT
+    return connections * 2 + ports + api + 8
+
+
 def _serve(listener, family, address, slots):
     while True:
-        client, _ = listener.accept()
+        try:
+            client, _ = listener.accept()
+        except OSError:  # out of descriptors or memory: keep listening
+            time.sleep(0.1)
+            continue
         if not slots.acquire(blocking=False):
             client.close()
             continue
@@ -735,13 +750,17 @@ def _serve(listener, family, address, slots):
             try:
                 upstream.connect(address)
                 pipe_sockets(client, upstream)
-            except OSError:
+            except (OSError, RuntimeError):  # RuntimeError: no second thread
                 client.close()
                 upstream.close()
             finally:
                 slots.release()
 
-        threading.Thread(target=handle, daemon=True).start()
+        try:
+            threading.Thread(target=handle, daemon=True).start()
+        except RuntimeError:  # no thread to be had: drop this one, keep serving
+            client.close()
+            slots.release()
 
 
 def _discard_standard_streams():
@@ -962,28 +981,33 @@ def enter(spec, report_fd):
         toolchains = toolchain_dirs(home, project)
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
-        masked = [(path, os.path.isdir(path)) for path in foreign_mounts(points)]
+        # (path, is a folder, whether the mask is the only thing that hides it)
+        masked = [(path, os.path.isdir(path), True) for path in foreign_mounts(points)]
         for root in GUARDED_DIRS:
             masked += [
-                (path, os.path.isdir(path))
+                (path, os.path.isdir(path), False)
                 for path in private_entries(root, (RUNTIME_DIR, project, home))
             ]
         # System OpenCode config outranks the agent's own, and the caller may name
         # further folders, such as a Git folder kept outside the project.
         masked += [
-            (path, True)
+            (path, True, True)
             for path in ("/etc/opencode", *spec.get("hide", ()))
             if os.path.isdir(path)
         ]
         masked.sort(key=lambda item: item[0].count("/"))
     with _step("userns"):
         _new_namespaces(spec["gid"])
-        # Counted per user namespace, so this bounds one launch only.
+        # Counted per user namespace, so this bounds one launch only. The command
+        # later takes a lower limit than the forwarder keeps, so it can never use
+        # up the threads the forwarder needs.
+        spare = _forwarder_threads(len(forwards), api_fd is not None)
         hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
-        limit = spec.get("processes", PROCESS_LIMIT)
+        limit = spec.get("processes", PROCESS_LIMIT) + spare
         if hard != resource.RLIM_INFINITY:
             limit = min(limit, hard)
         resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
+        command_limit = max(limit - spare, limit // 2)
     with _step("mounts"):
         _build_mounts(agent_dir, project, home, toolchains, masked)
     with _step("network"):
@@ -1004,6 +1028,7 @@ def enter(spec, report_fd):
         )
     _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd)
     with _step("setup"):
+        resource.setrlimit(resource.RLIMIT_NPROC, (command_limit, command_limit))
         os.setsid()  # its own process group, apart from the launcher's
         _drop_capabilities()
     with _step("landlock"):
