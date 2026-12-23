@@ -14,8 +14,10 @@ from oc_box import factory_terminal as legacy
 
 try:
     from fake_orchestrator import FakeOrchestrator, WORKSPACE
+    from saved_runs_support import FAILED, READY, save_runs
 except ImportError:
     from tests.fake_orchestrator import FakeOrchestrator, WORKSPACE
+    from tests.saved_runs_support import FAILED, READY, save_runs
 
 
 def challenge(prompt):
@@ -183,6 +185,43 @@ class OrchestratorMenuTests(_MenuCase):
             self.menu("1", "q", "1", "run", "", "")
             self.assertIn("nothing was allowed", self.text)
 
+    def test_a_run_loading_its_results_is_waited_for(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+            result, run.view["result"] = run.view["result"], None
+            fake._touch(run)
+            with patch.object(factory_terminal_orch.time, "sleep"):
+                self.menu("1", "", "")
+            self.assertIn("The saved results are still loading.", self.text)
+            self.assertNotIn("[a] Apply", self.text)
+
+            def loaded(seconds):
+                run.view["result"] = result
+
+            with patch.object(factory_terminal_orch.time, "sleep", loaded):
+                self.menu("1", "", "")
+            self.assertIn("Loading the saved results", self.text)
+            self.assertIn("[a] Apply", self.text)
+
+    def test_a_refusal_while_loading_is_asked_again(self):
+        with self.fake("ready") as fake:
+            fake.fail_next("results-loading", "orch_diff")
+            with patch.object(factory_terminal_orch.time, "sleep") as sleep:
+                self.menu("1", "d", "", "", size=(80, 200))
+            sleep.assert_called_once()
+            self.assertIn("+    summary = summarize()", self.text)
+
+    def test_a_stale_result_is_explained_without_the_command_line(self):
+        with self.fake("ready") as fake:
+
+            def late(prompt):
+                fake._runs[-1].view["result"]["head"] = "c" * 40
+                return challenge(prompt)
+
+            self.menu("1", "a", "yes", "yes", late, "", "", size=(80, 200))
+            self.assertIn("not the one you read", self.text)
+            self.assertNotIn("oc-box factory show", self.text)
+
     def test_plan_is_shown_and_approved_only_on_yes(self):
         with self.fake("plan") as fake:
             run_id = fake.run_ids[0]
@@ -309,7 +348,7 @@ class OrchestratorMenuTests(_MenuCase):
             fake.calls.clear()
             # The stopped run moved down, so the ready one is now first.
             self.menu("1", "a", challenge, "", "")
-            self.assertIn("Open the workspace with oc-box start", self.text)
+            self.assertIn("Open the workspace with 'oc-box start'", self.text)
             self.assertEqual(fake.calls, [])
 
     def test_workflows_and_end_of_handoff_leave_the_menu(self):
@@ -414,6 +453,61 @@ class OwnerRoutingTests(unittest.TestCase):
             self.assertIn("belong to the window that started Factory", text)
             self.assertEqual(replies, [])
             self.assertEqual(fake.calls, [])
+
+    def test_slash_factory_lists_saved_runs_and_starts_only_on_request(self):
+        connection = {"url": "http://127.0.0.1:1234", "password": "synthetic-only"}
+        owner = SimpleNamespace(ready=True, closing=False, connection=connection)
+
+        @contextmanager
+        def attach(*args, **kwargs):
+            yield SimpleNamespace(peer_pid=legacy.os.getpid(), connection=connection)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_runs(root)
+            box = SimpleNamespace(state_root=lambda: root, BoxError=RuntimeError)
+            fake = FakeOrchestrator(root, WORKSPACE, "mockup")
+            self.addCleanup(fake.close)
+            written, replies = [], []
+
+            class Terminal:
+                def write(self, text, *, deadline):
+                    written.append(text)
+
+                def line(self, *, deadline, cancelled, prompt=None, echo=False):
+                    written.append(prompt)
+                    return (replies.pop(0) + "\n").encode()
+
+            def open_menu(*typed):
+                written.clear()
+                replies[:] = typed
+                legacy.OwnerMenu(
+                    box, root / "workspace.json", {"id": WORKSPACE}, owner
+                ).open(
+                    "ses_native_root",
+                    Terminal(),
+                    deadline=legacy.monotonic() + 30,
+                    cancelled=lambda: False,
+                )
+                self.assertEqual(replies, [])
+                return "".join(written)
+
+            with (
+                patch.object(legacy.workspace_service, "_attach_control", attach),
+                patch.object(legacy.factory_mcp, "_native_source", return_value=None),
+                patch.object(legacy.factory_mcp, "_native_root", return_value=True),
+                patch.object(factory_orch_daemon, "ensure") as ensure,
+            ):
+                ensure.side_effect = lambda *args: fake.start()
+                text = open_menu("")
+                self.assertIn("Factory is not running. Saved runs:", text)
+                self.assertIn(f"{READY} · ready · Changes saved", text)
+                self.assertIn(f"{FAILED} · failed", text)
+                ensure.assert_not_called()
+                text = open_menu("s", "")
+                ensure.assert_called_once()
+                self.assertIn("Add a workspace summary command", text)
+                self.assertEqual(fake.calls, [])
 
     def test_close_asks_the_coordinator_it_started_to_exit(self):
         for scenario, closed in (("unavailable", True), ("mockup", False)):

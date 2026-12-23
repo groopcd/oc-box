@@ -65,21 +65,24 @@ class FactoryTerminalTests(unittest.TestCase):
             )
 
     def test_owner_says_what_closing_does_to_unfinished_runs(self):
-        for state, refused, said in (
-            ("running", False, "Stopping Factory"),
-            ("complete", False, None),
-            ("awaiting_approval", True, "stays open"),
-            ("complete", True, None),
+        stopping, stays, saved = "Stopping Factory", "stays open", "still wait"
+        for state, refusal, said in (
+            ("running", None, [stopping]),
+            ("complete", None, []),
+            ("awaiting_approval", "shutdown-active", [stays]),
+            ("complete", "shutdown-active", []),
+            ("complete", "shutdown-ready", [saved]),
+            ("running", "shutdown-ready", [saved, stopping]),
         ):
             view = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
 
             def orch(workspace, action, payload=None, **options):
-                if action == "orch_shutdown" and refused:
-                    raise menu.factory_client.FactoryError("not-stoppable")
+                if action == "orch_shutdown" and refusal:
+                    raise menu.factory_client.FactoryError(refusal)
                 return {"generation": GENERATION}
 
             with (
-                self.subTest(state=state, refused=refused),
+                self.subTest(state=state, refusal=refusal),
                 patch.object(menu.factory_orch_daemon, "running", return_value=False),
                 patch.object(menu.factory_orch_daemon, "ensure"),
                 patch.object(menu.factory_client, "snapshot", return_value=view),
@@ -89,10 +92,10 @@ class FactoryTerminalTests(unittest.TestCase):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
                 owner_menu.close()
-            if said is None:
-                printed.assert_not_called()
-            else:
-                self.assertIn(said, printed.call_args.args[0])
+            lines = [call.args[0] for call in printed.call_args_list]
+            self.assertEqual(len(lines), len(said), lines)
+            for line, expected in zip(lines, said):
+                self.assertIn(expected, line)
 
     def test_owner_reports_a_fixed_startup_refusal(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)

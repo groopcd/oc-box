@@ -53,6 +53,9 @@ FLAG_WORDS = {
 }
 _MARKS = {"done": " ✓", "active": " ●", "failed": " ✗", "waiting": ""}
 _PERMISSIONS = {"ask": "ask each time", "auto": "auto (network still asks)"}
+# A read refused while saved results load is asked again this often, half a second
+# apart.
+_LOAD_TRIES = 20
 _DECISIONS = {
     "pending": "pending",
     "approve": "approves",
@@ -103,6 +106,18 @@ def _one(value):
     return str(value).replace("\n", " ")
 
 
+def error_text(code):
+    """The client's wording, except where it names the command line."""
+    if code == "head-mismatch":
+        return "This run's result is not the one you read. Read the results again."
+    return factory_client.ERRORS.get(code, factory_client.ERRORS["unverified"])
+
+
+def loading(run):
+    """A ready run whose saved results are still being read."""
+    return run["state"] == "ready" and run["result"] is None
+
+
 def _active(run):
     return run["state"] not in (*protocol.FINISHED_STATES, "ready")
 
@@ -116,6 +131,8 @@ def state_text(run, recover):
         )
     elif state == "awaiting_plan":
         text = "Read the plan, then approve it. Agents have not started."
+    elif loading(run):
+        text = "The saved results are still loading."
     elif state == "ready":
         text = "Ready to review. Your checkout is unchanged until you apply."
     elif state == "applied":
@@ -176,9 +193,16 @@ class _Menu:
         self.goal = ""  # kept for another try within this menu only
 
     def read(self, action, payload=None):
-        return factory_client.orch(
-            self.data["id"], action, payload, state_root=self.box.state_root()
-        )
+        for attempt in range(1, _LOAD_TRIES + 1):
+            try:
+                return factory_client.orch(
+                    self.data["id"], action, payload, state_root=self.box.state_root()
+                )
+            except factory_client.FactoryError as error:
+                # Refused before anything was read: ask again shortly.
+                if error.code != "results-loading" or attempt == _LOAD_TRIES:
+                    raise
+                time.sleep(0.5)
 
     def send(self, action, payload, generation):
         """One change the user just confirmed at the host terminal; never resent."""
@@ -197,7 +221,10 @@ class _Menu:
         try:
             self.send(action, payload, generation)
         except factory_client.FactoryError as error:
-            self.show(f"\n{_UNCONFIRMED if error.code == 'unverified' else error}\n")
+            text = (
+                _UNCONFIRMED if error.code == "unverified" else error_text(error.code)
+            )
+            self.show(f"\n{text}\n")
         else:
             self.show(f"\n{done}\n")
 
@@ -274,7 +301,7 @@ class _Menu:
         """Show one run until the user goes back; False leaves the menu."""
         while True:
             try:
-                reply = self.read("orch_run", {"run_id": run_id})
+                reply = self.loaded(run_id)
             except factory_client.FactoryError as error:
                 if error.code != "not-found":
                     raise
@@ -309,6 +336,18 @@ class _Menu:
                 choices[choice][1](run, generation)
             elif choice != "u":
                 self.show("That is not a menu choice. Nothing was changed.\n")
+
+    def loaded(self, run_id):
+        """The run, given a moment to load its saved results."""
+        reply = self.read("orch_run", {"run_id": run_id})
+        if loading(reply["run"]):
+            self.show("\nLoading the saved results…\n")
+        for _ in range(_LOAD_TRIES):
+            if not loading(reply["run"]):
+                break
+            time.sleep(0.5)
+            reply = self.read("orch_run", {"run_id": run_id})
+        return reply
 
     def plan(self, run, generation=None):
         return self.read_through(_plan_text(run))
@@ -417,7 +456,7 @@ class _Menu:
                 text += data["text"]
                 offset = data["next"]
         except factory_client.FactoryError as error:
-            self.show(f"\n{error}\n")
+            self.show(f"\n{error_text(error.code)}\n")
         return text
 
     def diff(self, run, generation=None):
@@ -431,7 +470,7 @@ class _Menu:
                         "orch_diff", {"run_id": run["id"], "offset": offset}
                     )
                 except factory_client.FactoryError as error:
-                    self.show(f"\n{error}\n")
+                    self.show(f"\n{error_text(error.code)}\n")
                     return
                 if data["head"] != head:
                     self.show("\nThe results changed. Read them again.\n")
@@ -591,7 +630,7 @@ class _Menu:
                     "Check the run list before starting another.\n"
                 )
             else:
-                self.show(f"\n{error}\n")
+                self.show(f"\n{error_text(error.code)}\n")
             return None
         self.goal = ""
         self.show(f"\nStarted {run_id}.\n")
@@ -746,6 +785,23 @@ def _result_text(run):
     if run["state"] == "ready":
         lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
+
+
+def saved_menu(rows, *, show, ask):
+    """List the saved runs while no coordinator runs; True to start Factory.
+
+    Only their saved facts exist, so a run is named by its ID.
+    """
+    show(
+        "\nFactory is not running."
+        + (" Saved runs:\n" if rows else " There are no saved runs.\n")
+    )
+    for row in rows:
+        recover = " · recovery needed" if row["recoverable"] else ""
+        show(f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}\n")
+    if rows:
+        show("Their details open once Factory runs.\n")
+    return ask("[s] Start Factory  [Enter] Back: ") == "s"
 
 
 def menu(box, path, data, *, show, ask, checked, pick_models, size=lambda: (80, 24)):

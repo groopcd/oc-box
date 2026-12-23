@@ -13,10 +13,12 @@ try:
     from tui_test_support import FastAsyncioTestCase
     import test_tui_factory as fixtures
     from fake_orchestrator import SCENARIOS, FakeOrchestrator
+    from saved_runs_support import FAILED, READY, save_runs
 except ImportError:
     from tests.tui_test_support import FastAsyncioTestCase
     from tests import test_tui_factory as fixtures
     from tests.fake_orchestrator import SCENARIOS, FakeOrchestrator
+    from tests.saved_runs_support import FAILED, READY, save_runs
 
 AVAILABLE = fixtures.AVAILABLE
 if AVAILABLE:
@@ -140,6 +142,100 @@ class OrchestratorViewTests(FastAsyncioTestCase):
                     self.assertEqual(app.query_one("#content").active, "factory")
                     await self.press(app, pilot, "n")
                     self.assertIsInstance(app.screen, tui_orch._GoalForm)
+
+    @asynccontextmanager
+    async def stopped(self, *, running=True):
+        """A workspace with saved runs and no coordinator."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_runs(root)
+            backend = fixtures._Backend(root)
+            backend.state = "running" if running else "stopped"
+            fake = FakeOrchestrator(root, WORKSPACE, "mockup")
+            try:
+                with patch.object(factory_orch_daemon, "ensure") as ensure:
+                    ensure.side_effect = lambda *args: fake.start()
+                    app = DashboardApp(backend)
+                    async with app.run_test(size=(120, 40)) as pilot:
+                        app._poll_timer.pause()
+                        await self.settle(app, pilot)
+                        await pilot.press("8")
+                        await self.settle(app, pilot)
+                        panel = app.query_one(tui_orch.OrchPanel)
+                        fake.ensure = ensure
+                        yield app, pilot, fake, panel
+            finally:
+                fake.close()
+
+    def listed(self, panel):
+        runs = panel.query_one("#orch-runs", OptionList)
+        return [
+            runs.get_option_at_index(index).id
+            for index in range(runs.option_count)
+            if runs.get_option_at_index(index).id
+        ]
+
+    async def test_saved_runs_are_shown_without_starting_anything(self):
+        async with self.stopped() as (app, pilot, fake, panel):
+            self.assertEqual(self.listed(panel), [READY, FAILED])
+            self.assertIn("2 saved runs", text(app, "#orch-summary"))
+            head = text(app, "#orch-head")
+            self.assertIn("Factory is not running", head)
+            self.assertIn(READY, head)
+            await self.press(app, pilot, "down", "a", "y", "X")
+            await self.refresh(app, pilot, panel)
+            self.assertIn(FAILED, text(app, "#orch-head"))
+            fake.ensure.assert_not_called()
+            self.assertEqual(fake.calls, [])
+            # The user asks for Factory: only then is it started.
+            await self.press(app, pilot, "g")
+            fake.ensure.assert_called_once()
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Add a workspace summary command", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-start_factory").display)
+
+    async def test_saved_runs_of_a_stopped_workspace_are_read_only(self):
+        async with self.stopped(running=False) as (app, pilot, fake, panel):
+            self.assertEqual(self.listed(panel), [READY, FAILED])
+            self.assertIn("oc-box start", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-start_factory").display)
+            await self.press(app, pilot, "g", "n")
+            fake.ensure.assert_not_called()
+
+    async def test_a_run_loading_its_results_is_read_again_and_cannot_apply(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            result, run.view["result"] = run.view["result"], None
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("still loading", text(app, "#orch-head"))
+            self.assertFalse(app.query_one("#orch-do-apply").display)
+            # Loaded without a new revision: the view asks again by itself.
+            run.view["result"] = result
+            await self.refresh(app, pilot, panel)
+            self.assertIn("Flagged files", text(app, "#orch-result"))
+            self.assertTrue(app.query_one("#orch-do-apply").display)
+
+    async def test_a_page_refused_while_loading_is_read_again_shortly(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            fake.fail_next("results-loading", "orch_diff")
+            await self.press(app, pilot, "v")
+            self.assertIn("still loading", text(app, ".orch-modal-status"))
+            await pilot.pause(1.2)
+            await self.settle(app, pilot)
+            self.assertIn("+    summary = summarize()", text(app, "#orch-pages Static"))
+
+    async def test_a_stale_result_is_explained_without_the_command_line(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "a")
+            for need in ("flags", "findings"):
+                app.screen.query_one(f"#orch-ack-{need}", Checkbox).value = True
+            await pilot.pause()
+            fake._runs[-1].view["result"]["head"] = "c" * 40
+            await self.click(app, pilot, "#orch-apply-confirm")
+            status = text(app, ".orch-modal-status")
+            self.assertIn("not the one you read", status)
+            self.assertNotIn("oc-box factory show", status)
 
     async def test_showing_runs_asks_for_no_model_catalog(self):
         # orch_models starts an engine in the container; only a start may do that.

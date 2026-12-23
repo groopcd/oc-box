@@ -1,6 +1,5 @@
 """Host-owned Factory menu for the private native terminal relay."""
 
-from contextlib import suppress
 import hmac
 import os
 import secrets
@@ -73,9 +72,7 @@ class OwnerMenu:
             self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
-        # An earlier window's coordinator may have finished its runs and left.
-        with suppress(factory_client.FactoryError):
-            self._ensure()
+        # Opening the menu starts nothing; it offers to when nothing runs.
         open_menu(
             self.box,
             self.path,
@@ -85,6 +82,7 @@ class OwnerMenu:
             terminal,
             deadline=deadline,
             cancelled=cancelled,
+            start=self._ensure,
         )
 
     def close(self):
@@ -110,15 +108,24 @@ class OwnerMenu:
                 generation=current["generation"],
             )
         except factory_client.FactoryError as error:
-            # Refused on purpose: the coordinator stays for its agent runs.
-            if unfinished and error.code == "not-stoppable":
-                print(
-                    "oc-box: Factory stays open for its agent runs. Unfinished "
-                    "reviews and implementations end, and unapproved patches are "
-                    "discarded, when it exits.",
-                    flush=True,
-                )
-            return
+            # Refused on purpose: the runs stay for the user.
+            if error.code == "shutdown-active":
+                if unfinished:
+                    print(
+                        "oc-box: Factory stays open for its agent runs. Unfinished "
+                        "reviews and implementations end, and unapproved patches are "
+                        "discarded, when it exits.",
+                        flush=True,
+                    )
+                return
+            if error.code != "shutdown-ready":
+                return
+            # Nothing still works, so the coordinator leaves with this window.
+            print(
+                "oc-box: A Factory run's changes still wait for you. They are "
+                "saved: open the workspace again to apply or discard them.",
+                flush=True,
+            )
         if unfinished:
             print(
                 "oc-box: Stopping Factory. Unfinished runs are interrupted and "
@@ -127,8 +134,13 @@ class OwnerMenu:
             )
 
 
-def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled):
-    """Treat a native menu request as advisory; admit work only from host input."""
+def open_menu(
+    box, path, data, owner, session, terminal, *, deadline, cancelled, start=None
+):
+    """Treat a native menu request as advisory; admit work only from host input.
+
+    ``start`` starts the coordinator when the user asks for it here.
+    """
     workspace_id = data["id"]
     state_root = box.state_root()
 
@@ -194,6 +206,11 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
         ) as attached:
             if not verified(attached):
                 raise factory_client.FactoryError("unavailable")
+            if __package__:
+                from . import factory_terminal_orch
+            else:
+                import factory_terminal_orch
+            older = False
             try:
                 orchestrates = factory_orch_daemon.running(
                     workspace_id, state_root=state_root
@@ -201,12 +218,21 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
             except factory_client.FactoryError as error:
                 if error.code != "orch-unsupported":
                     raise
-                orchestrates = False
+                orchestrates, older = False, True
+            view = None
+            if not orchestrates:
+                view = factory_client.snapshot(workspace_id, state_root=state_root)
+                if view is None and not older:
+                    saved = factory_orch_daemon.saved_runs(path)
+                    wanted = factory_terminal_orch.saved_menu(saved, show=show, ask=ask)
+                    if not wanted or not verified(attached):
+                        return
+                    if start is None:
+                        factory_orch_daemon.ensure(box, path, data)
+                    else:
+                        start()
+                    orchestrates = True
             if orchestrates:
-                if __package__:
-                    from . import factory_terminal_orch
-                else:
-                    import factory_terminal_orch
                 if (
                     factory_terminal_orch.menu(
                         box,
@@ -221,13 +247,13 @@ def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled)
                     != factory_terminal_orch.WORKFLOWS
                 ):
                     return
-            view = factory_client.snapshot(workspace_id, state_root=state_root)
-            if view is None:
-                if orchestrates:
+                view = factory_client.snapshot(workspace_id, state_root=state_root)
+                if view is None:
                     return leave(
                         "Review and implementation workflows belong to the window "
                         "that started Factory. They return once its agent runs finish."
                     )
+            if view is None:
                 raise factory_client.FactoryError("unavailable")
             generation = view["generation"]
             paused = view.get("paused") is True
