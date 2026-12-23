@@ -266,7 +266,7 @@ class WorkspaceHost:
     def _attached(self):
         try:
             context = workspace_service._attach_control(
-                self.box, self.path, self.data, create_runtime=False
+                self.box, self.path, self.data, create_runtime=False, holder="factory"
             )
             attached = context.__enter__()
         except Exception:

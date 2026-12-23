@@ -2451,6 +2451,7 @@ class Owner:
         self.ui_bridge = ui_bridge is True
         self.address = socket_path(box, data)
         self.clients = 0
+        self.factory_clients = 0  # of those, the holds of Factory's coordinator
         self.condition = threading.Condition()
         self.ready = False
         self.closing = False
@@ -2922,7 +2923,7 @@ class Owner:
             import native_tabs
 
         assert self.child is not None
-        held = False
+        held = factory = False
         with stream:
             if self._guest_stop_token is not None or self._guest_proof is not None:
                 # Also refuse stale/already accepted legacy streams, before
@@ -2961,6 +2962,8 @@ class Owner:
                     # metadata I/O. Only attach retains it after the reply.
                     self.clients += 1
                     held = True
+                    factory = request.get("holder") == "factory"
+                    self.factory_clients += factory
                 selected, replacement_verified = self._select_default_session(
                     admission=True
                 )
@@ -3005,6 +3008,7 @@ class Owner:
                 if held:
                     with self.condition:
                         self.clients -= 1
+                        self.factory_clients -= factory
                         self.condition.notify_all()
 
     def _guest_control_withheld(self, proof):
@@ -3035,7 +3039,8 @@ class Owner:
         if self._guest_stop_token is not None or self._guest_proof is not None:
             raise self.box.BoxError("Studio guest requires its original work fence.")
         with self.condition:
-            if self.clients:
+            # Factory says itself why it holds; there is no client to close.
+            if self.clients > self.factory_clients:
                 if lifecycle_output.concise():
                     lifecycle_output.record(
                         "lifecycle.notice",
@@ -3135,7 +3140,7 @@ class AttachedControl:
 
 
 @contextlib.contextmanager
-def _attach_control(box, path, data, *, named=None, create_runtime=True):
+def _attach_control(box, path, data, *, named=None, create_runtime=True, holder=None):
     """Hold the original connected stream, never acquire a second lease.
 
     Borrowers must not close it, read additional replies, or treat a same-user
@@ -3172,7 +3177,7 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
         if named is not None:
             connection = named.exchange(stream, peer_pid)
         else:
-            connection = _legacy_attachment(box, data, stream)
+            connection = _legacy_attachment(box, data, stream, holder)
             if safeguard:
                 engine_env = safeguard.bind_client(
                     box,
@@ -3218,10 +3223,11 @@ def _attach_control(box, path, data, *, named=None, create_runtime=True):
         stream.close()
 
 
-def _legacy_attachment(box, data, stream):
-    stream.sendall(
-        (json.dumps({"action": "attach", "workspace": data["id"]}) + "\n").encode()
-    )
+def _legacy_attachment(box, data, stream, holder=None):
+    request = {"action": "attach", "workspace": data["id"]}
+    if holder:  # an owner that does not know the key ignores it
+        request["holder"] = holder
+    stream.sendall((json.dumps(request) + "\n").encode())
     connection = read_control(stream)
     if connection.get("error"):
         raise box.BoxError(connection["error"])
