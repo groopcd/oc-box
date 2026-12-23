@@ -2878,10 +2878,49 @@ details.studio-orch-card {
   color: var(--workspace-warn);
 }
 
+/* Disarmed: the card just appeared, changed or moved, or was not read yet. */
+#studio-factory [data-orch-guard][aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: progress;
+}
+
+.studio-orch-read-hint {
+  visibility: hidden;
+  color: var(--workspace-warn);
+  font-size: 12.5px;
+}
+
+.studio-orch-read-hint.studio-orch-unread {
+  visibility: visible;
+}
+
+/* Runs of spaces take their room, so nothing can hide past the edge behind them. */
+#studio-factory .studio-orch .studio-orch-request pre,
+#studio-factory .studio-orch .studio-orch-patterns code,
+#studio-factory .studio-orch .studio-orch-asked,
+#studio-factory .studio-orch [data-orch-plan-details] :is(p, code) {
+  white-space: break-spaces;
+}
+
+/* Commands show their characters in order, whatever scripts they mix. */
+#studio-factory .studio-orch .studio-orch-request pre,
+#studio-factory .studio-orch .studio-orch-patterns code,
+#studio-factory .studio-orch [data-orch-plan-details] code {
+  direction: ltr;
+  unicode-bidi: isolate-override;
+}
+
+#studio-factory [data-orch-flags] {
+  max-height: none;
+}
+
+.studio-orch-subjects {
+  display: grid;
+  gap: 4px;
+}
+
 .studio-orch-request pre {
   margin: 0;
-  max-height: 12rem;
-  overflow: auto;
   padding: 7px 10px;
   border: 1px solid var(--workspace-line);
   border-radius: 7px;
@@ -2894,9 +2933,7 @@ details.studio-orch-card {
   white-space: pre-wrap;
 }
 
-.studio-orch-task,
-.studio-orch-asked,
-.studio-orch-patterns {
+.studio-orch-task {
   max-height: 9rem;
   overflow: auto;
 }

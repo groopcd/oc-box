@@ -585,7 +585,50 @@ def _mask(path, is_dir, flags, required):
                 raise
 
 
-def _build_mounts(agent_dir, project, home, toolchains, masked):
+def _accounts(gid, own_home):
+    """``(file, entry)`` naming the sandbox's user and its group."""
+    if ":" in own_home or "\n" in own_home:
+        own_home = "/"
+    shell = "/bin/bash" if os.access("/bin/bash", os.X_OK) else "/bin/sh"
+    user = f"agent:x:{SANDBOX_UID}:{gid}:Factory agent:{own_home}:{shell}"
+    return (
+        ("/etc/passwd", os.fsencode(user)),
+        ("/etc/group", f"agent:x:{gid}:".encode()),
+    )
+
+
+def _account_copy(path, entry):
+    """``entry`` followed by what anyone may read of ``path``."""
+    with open(path, "rb") as handle:
+        public = os.fstat(handle.fileno()).st_mode & 0o004
+        return entry + b"\n" + (handle.read() if public else b"")
+
+
+def _add_account(path, entry):
+    """Show the sandbox a copy of ``path`` that also names its user or group.
+
+    Tools such as ``id`` and Node's ``os.userInfo`` fail without one. The copy
+    lies over the original in this mount namespace only. Its source is removed at
+    once: the mount keeps the content, and nothing else can reach or change it.
+    """
+    source = "/run/oc-box-account"
+    for _ in range(_CHURN_ATTEMPTS):
+        try:
+            content = _account_copy(path, entry)
+            with open(source, "xb") as handle:
+                handle.write(content)
+            try:
+                _mount(source, path, None, _MS_BIND)
+            finally:
+                os.unlink(source)
+            _set_read_only(path)
+            return
+        except FileNotFoundError:  # absent, or being replaced right now
+            continue
+
+
+def _build_mounts(agent_dir, project, home, toolchains, masked, accounts):
+    """Arrange what the sandbox sees; return the empty folders it may list."""
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
     _set_read_only("/")
@@ -594,20 +637,28 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
     scratch_fd = _directory_fd(os.path.join(agent_dir, "tmp"))
     tools = [(path, _directory_fd(path)) for path in toolchains]
     flags = _MS_NOSUID | _MS_NODEV
-    for target, extra, options in (
-        ("/run", _MS_RDONLY, "mode=755,size=4k"),
-        ("/dev/shm", 0, "mode=1777,size=512m"),
+    for target, options in (
+        ("/run", "mode=755,size=16m"),
+        ("/dev/shm", "mode=1777,size=512m"),
     ):
         if os.path.isdir(target):
-            _mount("tmpfs", target, "tmpfs", flags | extra, options)
+            _mount("tmpfs", target, "tmpfs", flags, options)
     # Disk backed and short: Unix socket paths are limited to 107 bytes.
     for target in ("/var/tmp", "/tmp"):
         if os.path.isdir(target):
             _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
     for path, is_dir, required in masked:
         _mask(path, is_dir, flags, required)
+    if os.path.isdir("/run"):
+        for path, entry in accounts:
+            _add_account(path, entry)
+        _set_read_only("/run", recursive=False)
+    empty = []
     if os.path.lexists(project):
-        _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
+        # Empty and listable: a link into the checkout finds nothing there, rather
+        # than failing with "permission denied" and stopping tools that follow it.
+        _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=755,size=4k")
+        empty.append(project)
     _mount("tmpfs", home, "tmpfs", flags, "mode=755,size=1m")
     for path, descriptor in tools:
         os.makedirs(path, exist_ok=True)
@@ -621,6 +672,7 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
     os.close(scratch_fd)
     if os.path.exists(project) and os.listdir(project):
         raise Refused("mounts")
+    return empty
 
 
 def _new_namespaces(gid):
@@ -1009,7 +1061,8 @@ def enter(spec, report_fd):
         resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
         command_limit = max(limit - spare, limit // 2)
     with _step("mounts"):
-        _build_mounts(agent_dir, project, home, toolchains, masked)
+        accounts = _accounts(spec["gid"], spec["env"].get("HOME") or agent_dir)
+        empty = _build_mounts(agent_dir, project, home, toolchains, masked, accounts)
     with _step("network"):
         _loopback_up()
     with _step("setup"):
@@ -1035,6 +1088,7 @@ def enter(spec, report_fd):
         _apply_landlock(
             itertools.chain(
                 landlock_rules(agent_dir, toolchains),
+                [(path, READ_DIR) for path in empty],
                 system_file_rules((RUNTIME_DIR, project, home)),
             )
         )

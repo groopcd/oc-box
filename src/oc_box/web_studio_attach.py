@@ -1958,7 +1958,11 @@ class AttachedStudioOwner:
         client = _factory_client() if self._factory_local else None
         value = (
             _factory_orch().read(
-                client, self.owner.box.state_root(), self.identity.workspace_id, text
+                client,
+                self.owner.box.state_root(),
+                self.owner.path,
+                self.identity.workspace_id,
+                text,
             )
             if client
             else None
