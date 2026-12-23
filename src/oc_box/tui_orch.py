@@ -34,6 +34,7 @@ from textual.widgets.option_list import Option
 
 if __package__:
     from . import factory_orch_protocol as protocol
+    from .factory_text import visible
     from .factory_terminal_orch import (
         FLAG_WORDS,
         STAGE_NAMES,
@@ -42,11 +43,11 @@ if __package__:
         loading,
         stage_detail,
         state_text,
-        visible,
     )
     from .tui_factory import _WrapRow
 else:
     import factory_orch_protocol as protocol
+    from factory_text import visible
     from factory_terminal_orch import (
         FLAG_WORDS,
         STAGE_NAMES,
@@ -55,7 +56,6 @@ else:
         loading,
         stage_detail,
         state_text,
-        visible,
     )
     from tui_factory import _WrapRow
 
@@ -145,7 +145,9 @@ _LOGGING = (
 
 
 def _line(value):
-    return "".join(char if char.isprintable() else " " for char in visible(value))
+    # The coordinator already escaped its text; prose mode changes none of that,
+    # keeps right-to-left letters it kept and still catches anything else.
+    return visible(str(value), prose=True).replace("\n", " ")
 
 
 def _block(value, prefix="  "):
@@ -332,6 +334,8 @@ def result_content(run):
         for path in result["conflicts"]:
             parts.append((f"  {_line(path)}\n", "$error"))
     head("Checks")
+    if result["details_lost"]:
+        parts.append((f"  {protocol.DETAILS_LOST_TEXT}\n", "$warning"))
     if not result["checks"]:
         parts.append(("  Not tested: there are no checks.\n", "$warning"))
     for check in result["checks"]:
@@ -769,6 +773,8 @@ class _ApplyReview(_OrchModal):
             # objections are passed on the way to them.
             with _ReadScroll(classes="orch-modal-body", id="orch-apply-scroll"):
                 yield Static(result_content(self.run), markup=False)
+                if self.run["result"]["details_lost"]:  # next to what is confirmed
+                    yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
                 if "findings" in self.needs:
@@ -2246,9 +2252,14 @@ class OrchPanel(Vertical, can_focus=True):
         if action == "diff":
             return run["result"] is not None and bool(run["result"]["files"])
         if action == "output":
-            return run["result"] is not None and any(
-                check["state"] in ("passed", "failed", "timeout")
-                for check in run["result"]["checks"]
+            result = run["result"]
+            return (
+                result is not None
+                and not result["details_lost"]
+                and any(
+                    check["state"] in ("passed", "failed", "timeout")
+                    for check in result["checks"]
+                )
             )
         if action == "apply":
             if run["state"] == "awaiting_plan":
