@@ -745,6 +745,8 @@ _STANDALONE_OWNED_DIRS = (
     "plugins/oc-box-ui-state",
 )
 _CONTAINER_NOTE_HEADER = "# oc-box environment for this launch"
+# The launch note's sentences from here on point the agent to the built-in skill.
+_GUIDE_NOTE_START = "`oc-box` commands run on the user's computer"
 
 
 def _sync_standalone_config(
@@ -885,6 +887,15 @@ def _sync_standalone_config(
                         ("\n\n" + payload_text[idx:]) if idx >= 0 else payload_text
                     )
                     agents_path.write_text(existing + note_body, encoding="utf-8")
+                else:
+                    # An older note stays as written, since the user may have
+                    # edited it; only add what it lacks.
+                    start = payload_text.find(_GUIDE_NOTE_START)
+                    added = payload_text[start:] if start >= 0 else ""
+                    if usable and "`oc-box-guide`" in added:
+                        if "`oc-box-guide`" not in existing:
+                            existing = existing.rstrip("\n") + "\n\n" + added
+                            agents_path.write_text(existing, encoding="utf-8")
             written_relpaths.add("AGENTS.md")
             continue
         is_owned = name in _STANDALONE_OWNED_FILES or any(

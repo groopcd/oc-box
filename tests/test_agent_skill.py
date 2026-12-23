@@ -211,6 +211,21 @@ class SkillDeliveryTests(unittest.TestCase):
                         leftover.rmdir()
                     (self.host / "skills").rmdir()
 
+    def test_a_standalone_note_written_before_the_skill_gains_the_pointer_once(self):
+        home = self.root / "older"
+        agents = home / ".config/opencode/AGENTS.md"
+        agents.parent.mkdir(parents=True)
+        before = "# Mine\n\n# oc-box environment for this launch\nOld note, edited.\n"
+        agents.write_text(before)
+        payload = self.payload(standalone=True)
+        for _ in range(2):
+            sync_config.sync_config(home, payload, "2.5.1", standalone=True)
+        text = agents.read_text()
+        self.assertTrue(text.startswith(before))
+        self.assertEqual(text.count("Load the `oc-box-guide` skill"), 1)
+        self.assertEqual(text.count("run on the user's computer"), 1)
+        self.assertEqual(text.count("# oc-box environment for this launch"), 1)
+
     def test_standalone_sync_updates_the_skill_and_never_fails_on_odd_paths(self):
         def sync(home, text):
             sync_config.sync_config(
