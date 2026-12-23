@@ -334,7 +334,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   seconds of a key press or mouse click, and it must never do more than show a
   host menu: every change needs input typed there. Never count what a terminal
   sends by itself, some of it on request of the guest (query replies, reports,
-  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed. Only the run list and a run's
+  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed.
+  A slow relay is not an idle terminal: end an unfinished sequence only after the
+  input was seen idle. Only the run list and a run's
   screen are redrawn, and only while nothing is typed; never redraw a prompt
   that asks for consent. The native palette and slash action send
   only an advisory session ID through the terminal relay. The host revalidates
