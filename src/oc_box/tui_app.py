@@ -1381,6 +1381,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             panel = self.query_one(SettingsPanel)
             if not panel.dirty:
                 panel.load_values(self._settings_snapshot())
+            self._sync_preferences(reload=True)
         elif tab == "sessions":
             self._sync_session_scope_default()
         elif tab == "logs":
@@ -1792,6 +1793,73 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if not self._admit_settings_request(event) or self._clipboard_private():
             return
         event.panel.load_values(self._settings_snapshot())
+        if event.panel.preference_changes():
+            self._load_preferences(event.panel, event.panel.preference_target)
+
+    def _sync_preferences(self, *, reload=False):
+        panel = self.query_one(SettingsPanel)
+        target = self.selected if self._workspace() else None
+        if panel.preference_target != target or (
+            reload and not panel.preference_changes()
+        ):
+            self._load_preferences(panel, target)
+
+    def _load_preferences(self, panel, target, message=""):
+        fields, editable = [], False
+        read = getattr(self.backend, "read_preferences", None)
+        if target is None:
+            message = "Select a registered workspace."
+        elif self.demo:
+            message = "Demo: synthetic defaults only."
+        elif not callable(read):
+            message = "This backend cannot read workspace preferences."
+        else:
+            try:
+                fields = read(target)
+            except DashboardError as error:
+                message = str(error)
+            except Exception:
+                message = "Workspace preferences could not be read."
+            else:
+                editable = not self.read_only
+                if self.read_only:
+                    message = "Read-only mode: preferences cannot be saved."
+        panel.load_preferences(target, fields, editable, message)
+
+    def on_settings_panel_save_preferences_requested(self, event):
+        event.stop()
+        save = getattr(self.backend, "save_preferences", None)
+        if (
+            self.demo
+            or self.read_only
+            or not callable(save)
+            or not self._admit_settings_request(event)
+            or not self._settings_controls_active()
+            or event.workspace != self.selected
+        ):
+            return
+        if not event.changes:
+            event.panel.show_preference_result("No preference changes.")
+            return
+        try:
+            save(
+                event.workspace,
+                event.changes,
+                read_only=self.read_only,
+                demo=self.demo,
+            )
+        except DashboardError as error:
+            event.panel.show_preference_result(str(error))
+        except Exception:
+            event.panel.show_preference_result(
+                "Workspace preferences could not be saved."
+            )
+        else:
+            self._load_preferences(
+                event.panel,
+                event.workspace,
+                "Saved. Applies to future client launches.",
+            )
 
     def on_settings_panel_save_host_logging_requested(self, event):
         event.stop()
@@ -2506,6 +2574,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._render_limits(item)
         self._render_fix(item)
         self._render_saved_limits(item)
+        self._sync_preferences()
         if not item:
             self._update_text(
                 "#status-summary",

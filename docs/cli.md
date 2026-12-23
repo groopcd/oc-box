@@ -663,6 +663,12 @@ oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
 ```
 
+Web Studio Settings and the TUI Settings tab show every setting listed here,
+together with the [`addon`](#addon) switches. They read the list when they start,
+load the saved values when Settings is opened, and save only the values you
+changed. Choosing **Inherit** for host file opening there removes the saved
+choice.
+
 `--project` and `--workspace` are mutually exclusive. With no change option this
 is read-only. The independent settings accept `on`/`off` except `--startup-logo`:
 
@@ -1738,7 +1744,7 @@ log or storage refreshes. Use Connect / refresh (or `r` on an already-connected
 Sessions tab) to fetch a new snapshot. Explicit filters/project selection and
 session actions can update the displayed rows.
 
-All preferences appear directly in the Settings tab, without an extra window
+All dashboard settings appear directly in the Settings tab, without an extra window
 or duplicate monitoring controls. The categorized inline form covers
 Monitoring (auto-refresh/interval), Display
 (built-in Textual theme/details), Sessions (scope/text filter only, no automatic
@@ -1753,6 +1759,13 @@ Apply changes only allowlisted dashboard preferences **for this session**, with
 no persistence or logging. Search text is never persisted. These preferences cannot
 weaken `--read-only`, modify OpenCode `cli.json` or host settings, or change
 workspace resources or credentials.
+
+Settings → **Workspace preferences** shows every
+[`preferences`](#preferences) setting and [`addon`](#addon) switch for the
+workspace selected in the header. **Save preferences** writes only the values you
+changed; they apply to future client launches. Unsaved edits stay when you leave
+and reopen Settings, and are discarded when you select another workspace. Demo
+and read-only views cannot save.
 
 In Settings → **Workspace limits**, select a stopped workspace in the header,
 enter any fixed CPU (cores), RAM, task count, or swap-only limit, then choose

@@ -1099,3 +1099,134 @@ test("Vertical composer resizer, OpenCode inline timestamps, and persistent web 
     ac.abort();
   }
 });
+
+test("Settings builds preferences from the host description, saves only edits and reloads on reopen", async () => {
+  const doc = fakeDocument();
+  const mainEl = doc.createElement("main");
+  const status = doc.createElement("div");
+  const tabs = doc.createElement("nav");
+  mainEl.append(tabs, status);
+  const server = {
+    brand_new_thing: false,
+    untouched: true,
+    open_files: true,
+    logo: "ascii",
+    agents: "off",
+  };
+  const fields = () => [
+    { key: "brand_new_thing", label: "Brand new thing", kind: "switch", value: server.brand_new_thing },
+    { key: "untouched", label: "Untouched", kind: "switch", value: server.untouched },
+    { key: "open_files", label: "Open files", kind: "switch", value: server.open_files, inherit: "installation policy", inherited: false },
+    { key: "logo", label: "Logo", kind: "choice", value: server.logo, choices: [["ascii", "ASCII"], ["graphics", "Graphics"]] },
+    { key: "agents", label: "Agents", kind: "number", value: server.agents, minimum: 1, maximum: 8 },
+  ];
+  const writes = [];
+  let reads = 0;
+  let dashboardSaves = true;
+  let hold = null;
+  const ac = new AbortController();
+  const shell = mountLiveStudioShell({
+    document: doc,
+    mainEl,
+    status,
+    tabs,
+    chatChoice: doc.createElement("div"),
+    refresh: doc.createElement("button"),
+    alive: () => true,
+    runLive: async (kind, body) => {
+      if (kind === 8) {
+        reads += 1;
+        const dashboard = { auto_refresh: true, refresh_interval: 2, theme: "navy", inline_timestamps: true, session_blink: true };
+        return { dashboard, preferences: { ...server }, preference_fields: fields(), logging: {}, ceilings: {} };
+      }
+      if (kind === 9) {
+        const request = JSON.parse(body);
+        writes.push(request);
+        if (request.section === "dashboard" && !dashboardSaves) return { ok: false, message: "Busy." };
+        if (request.section === "logging") await hold;
+        if (request.section === "preferences") Object.assign(server, request.values);
+        return { ok: true, message: "Saved.", settings: { preferences: { ...server } } };
+      }
+      return { ok: true };
+    },
+    listenerOptions: { signal: ac.signal },
+    getSessionId: () => "ses_prefs",
+    switchSession: async () => {},
+  });
+  const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  const row = text => mainEl.findAll(n => n.localName === "label" && n.textContent.startsWith(text))[0];
+  const control = text => row(text).findAll(n => n.localName === "input" || n.localName === "select")[0];
+  const save = () => mainEl.findAll(n => n.localName === "button" && n.textContent === "Save workspace preferences")[0];
+
+  try {
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(control("Brand new thing").checked, false);
+    assert.equal(control("Open files").value, "true");
+    assert.equal(control("Agents").value, "off");
+
+    // Unchanged controls are never written back.
+    save().dispatch("click");
+    await settle();
+    assert.equal(writes.length, 0);
+
+    control("Brand new thing").checked = true;
+    control("Open files").value = "inherit";
+    control("Agents").value = "4";
+    save().dispatch("click");
+    await settle();
+    assert.deepEqual(writes.at(-1), {
+      section: "preferences",
+      values: { brand_new_thing: true, open_files: null, agents: 4 },
+    });
+
+    // A change made elsewhere shows when Settings is opened again.
+    server.logo = "graphics";
+    shell.handleLivePanel("status");
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(control("Logo").value, "graphics");
+
+    // An unsaved edit survives reopening.
+    control("Untouched").checked = false;
+    const before = reads;
+    shell.handleLivePanel("status");
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(reads, before);
+    assert.equal(control("Untouched").checked, false);
+    control("Untouched").checked = true;
+
+    // Pause belongs to this page, so reloading Settings must not resume polling.
+    const pause = () => mainEl.findAll(n => n.localName === "button" && ["Pause", "Resume"].includes(n.textContent))[0];
+    pause().dispatch("click");
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(pause().textContent, "Resume");
+
+    // A failed dashboard autosave does not stop later reloads.
+    dashboardSaves = false;
+    const blink = () => mainEl.findAll(n => n.id === "studio-pref-web-session-blink")[0];
+    blink().checked = false;
+    blink().dispatch("change");
+    await settle();
+    server.logo = "ascii";
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(control("Logo").value, "ascii");
+
+    // Text typed while a save is in flight stays an unsaved edit.
+    let release;
+    hold = new Promise(resolve => { release = resolve; });
+    control("Private log directory").value = "/tmp/a";
+    mainEl.findAll(n => n.localName === "button" && n.textContent === "Save host logging")[0].dispatch("click");
+    control("Private log directory").value = "/tmp/ab";
+    release();
+    await settle();
+    shell.handleLivePanel("settings");
+    await settle();
+    assert.equal(control("Private log directory").value, "/tmp/ab");
+  } finally {
+    ac.abort();
+  }
+});

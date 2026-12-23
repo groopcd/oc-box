@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from oc_box import workspace_preferences
 from oc_box.tui import DemoBackend
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
@@ -109,6 +110,7 @@ class InlineSettingsTests(FastAsyncioTestCase):
                             "Sessions",
                             "Logs",
                             "Host logging",
+                            "Workspace preferences",
                             "Safety and terminals",
                         ],
                     )
@@ -135,6 +137,13 @@ class InlineSettingsTests(FastAsyncioTestCase):
                         "host-logging-mirror",
                         "host-logging-default",
                         "host-logging-save",
+                        *(
+                            f"wspref-{field['key']}"
+                            for field in workspace_preferences.controls(
+                                {}, resolve_policy=False
+                            )
+                        ),
+                        "save-workspace-preferences",
                     ):
                         with self.subTest(field=ident):
                             field = panel.query_one("#" + ident)

@@ -1546,13 +1546,11 @@ class AttachedStudioOwner:
         """Read all live-safe workspace preferences, host logging, and resource ceilings."""
         if __package__:
             from . import (
-                host_file_open_policy,
                 log_config,
                 resource_monitor,
                 status_report,
             )
         else:
-            import host_file_open_policy
             import log_config
             import resource_monitor
             import status_report
@@ -1563,29 +1561,8 @@ class AttachedStudioOwner:
             prefs = workspace_preferences.read(path, wid)
         except Exception:
             prefs = {"host_drop": True}
-        addons = prefs.get("addons") if isinstance(prefs.get("addons"), dict) else {}
-        try:
-            default_file_open = bool(host_file_open_policy.enabled())
-        except Exception:
-            default_file_open = False
-        file_open_val = prefs.get("host_file_open")
-        preferences = {
-            "host_drop": bool(prefs.get("host_drop", True)),
-            "host_clipboard": bool(prefs.get("host_clipboard", False)),
-            "host_clipboard_symlinks": bool(prefs.get("host_clipboard_symlinks", True)),
-            "host_file_open": None if file_open_val is None else bool(file_open_val),
-            "host_file_open_default": default_file_open,
-            "image_preview": bool(prefs.get("image_preview", False)),
-            "live_history_sync": bool(prefs.get("live_history_sync", True)),
-            "live_history_sync_sidebar": bool(
-                prefs.get("live_history_sync_sidebar", True)
-            ),
-            "features_sidebar": bool(prefs.get("features_sidebar", True)),
-            "factory": bool(prefs.get("factory", True)),
-            "startup_logo": str(prefs.get("startup_logo") or "graphics"),
-            "activity_timeline": bool(addons.get("activity-timeline", False)),
-            "inline_timestamps": bool(addons.get("inline-timestamps", False)),
-        }
+        preference_fields = workspace_preferences.controls(prefs)
+        preferences = {field["key"]: field["value"] for field in preference_fields}
 
         try:
             log_snap = log_config.load_host_settings()
@@ -1659,6 +1636,7 @@ class AttachedStudioOwner:
         return {
             "dashboard": dashboard,
             "preferences": preferences,
+            "preference_fields": preference_fields,
             "logging": logging_data,
             "ceilings": ceilings,
             "configured_limits": configured,
@@ -1734,41 +1712,7 @@ class AttachedStudioOwner:
             if not isinstance(data, dict):
                 return {"ok": False, "message": "Invalid preference values."}
             try:
-                kwargs = {}
-                for key in (
-                    "host_drop",
-                    "host_clipboard",
-                    "host_clipboard_symlinks",
-                    "host_file_open",
-                    "image_preview",
-                    "live_history_sync",
-                    "live_history_sync_sidebar",
-                    "features_sidebar",
-                    "factory",
-                ):
-                    if key in data and data[key] is not None:
-                        if type(data[key]) is not bool:
-                            return {"ok": False, "message": f"Invalid value for {key}."}
-                        kwargs[key] = data[key]
-                if "startup_logo" in data and data["startup_logo"] is not None:
-                    if data["startup_logo"] not in workspace_preferences.STARTUP_LOGOS:
-                        return {"ok": False, "message": "Invalid startup logo choice."}
-                    kwargs["startup_logo"] = data["startup_logo"]
-                if kwargs:
-                    workspace_preferences.set_preferences(path, wid, **kwargs)
-                for field_name, addon_name in (
-                    ("activity_timeline", "activity-timeline"),
-                    ("inline_timestamps", "inline-timestamps"),
-                ):
-                    if field_name in data and data[field_name] is not None:
-                        if type(data[field_name]) is not bool:
-                            return {
-                                "ok": False,
-                                "message": f"Invalid value for {addon_name}.",
-                            }
-                        workspace_preferences.set_preferences(
-                            path, wid, addon=(addon_name, data[field_name])
-                        )
+                changed = workspace_preferences.save_controls(path, wid, data)
             except workspace_preferences.PreferenceError as exc:
                 return {"ok": False, "message": str(exc)}
             except Exception:
@@ -1778,7 +1722,9 @@ class AttachedStudioOwner:
                 }
             return {
                 "ok": True,
-                "message": "Saved workspace preferences (applies to future client launches).",
+                "message": "Saved workspace preferences (applies to future client launches)."
+                if changed
+                else "No preference changes.",
                 "settings": self.live_settings_read(),
             }
 

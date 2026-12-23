@@ -30,6 +30,7 @@ if __package__:
         runtime_safeguard,
         session_terminal,
         status_report,
+        workspace_preferences,
         workspace_service,
     )
 else:
@@ -37,6 +38,7 @@ else:
     import runtime_safeguard
     import session_terminal
     import status_report
+    import workspace_preferences
     import workspace_service
 
 
@@ -984,6 +986,24 @@ class DashboardBackend:
             import tui_limit_apply
 
         tui_limit_apply.apply(self.box, draft, read_only=read_only, demo=demo)
+
+    def read_preferences(self, workspace):
+        """Preference and add-on values for one registered workspace."""
+        path, data = self.selected(workspace)
+        try:
+            saved = workspace_preferences.read(path, data["id"])
+        except workspace_preferences.PreferenceError as error:
+            raise DashboardError(str(error)) from None
+        return workspace_preferences.controls(saved)
+
+    def save_preferences(self, workspace, changes, *, read_only, demo):
+        if read_only or demo:
+            raise DashboardError("Workspace preferences are read-only in this view.")
+        path, data = self.selected(workspace)
+        try:
+            workspace_preferences.save_controls(path, data["id"], changes)
+        except workspace_preferences.PreferenceError as error:
+            raise DashboardError(str(error)) from None
 
     def prepare_saved_limits(self, selection, limits, *, read_only, demo):
         if __package__:

@@ -141,6 +141,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reuse the CLI fixed-limit transaction, including exact readback and pending
   intent. Never start, stop, or recreate the workspace for this action. Demo and
   read-only mode cannot save.
+- **Workspace preferences and add-ons (`workspace_preferences.PREFERENCES`)**:
+  The single list of `oc-box preferences` and `oc-box addon` entries. The CLI,
+  Web Studio Settings and TUI Settings build their controls from it; do not add
+  per-entry interface code. A new entry still needs its launch behaviour, its
+  `docs/cli.md` line and its shell completion. Screens save only changed values
+  through `save_controls`, so an older view cannot undo another writer, and
+  `None` returns an inheriting choice to its policy. TUI demo never reads the
+  preference file; demo and read-only never write it. `BOOLEAN_FIELDS` (the
+  reviewed, positionally encoded web-manager save) and the Studio dashboard
+  `web` values are separate and are not extended by the list.
 - **`tui_sessions.py`**: Paginated metadata-only catalogs and private UI
   favorites. Preserve source/store identity, verified controller-archive
   provenance, native child cascades, and process-local activity limits.
