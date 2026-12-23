@@ -18,6 +18,7 @@ import http.client
 import io
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -106,6 +107,8 @@ def _script(prompt):
         return [_write("README.md", f"A greeting project.\nFrom {task}.\n")]
     if "SCENARIO-REOPEN" in prompt:
         return [_write(f"{task}.txt", "hello\n")]
+    if "SCENARIO-UPGRADE" in prompt:
+        return [_write(f"old-{task}.txt", "hello\n")]
     if "SCENARIO-STOP" in prompt:
         return [_shell("sleep 61")]
     if "SCENARIO-KILL" in prompt:
@@ -1022,6 +1025,17 @@ def drive_clear(box, config, run_id):
     old = base / ("engine-" + "0" * 32)
     old.mkdir()
     (old / "factory_engine.py").write_text("")
+    # 2.1.338.dev0 kept them below the passwd home. What is already there is not
+    # this test's to remove: a process that names it keeps it.
+    passwd = Path(pwd.getpwuid(os.getuid()).pw_dir, ".local/state/oc-box-factory")
+    there = [path.name for path in passwd.glob("engine-*")]
+    hold = "import sys; sys.stdin.read()"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold, *there], stdin=subprocess.PIPE
+    )
+    left = passwd / ("engine-" + "1" * 32)
+    left.mkdir(parents=True)
+    (left / "factory_engine.py").write_text("")
     status, output = cli(box, "clear-finished")
     check(
         "clearing only lists the finished runs until confirmed",
@@ -1036,12 +1050,81 @@ def drive_clear(box, config, run_id):
         and {path.name for path in base.glob("engine-*")} == current,
         sorted(path.name for path in base.glob("engine-*")),
     )
+    check(
+        "so does one that 2.1.338.dev0 left below the passwd home",
+        until(lambda: not left.exists())
+        and sorted(path.name for path in passwd.glob("engine-*")) == sorted(there),
+        sorted(path.name for path in passwd.glob("engine-*")),
+    )
+    holder.communicate()
+    shutil.rmtree(left, ignore_errors=True)
     status, output = cli(box, "runs")
     check(
         "the list is empty afterwards",
         status == 0 and "No orchestrator runs." in output,
         (status, output),
     )
+
+
+def drive_upgrade(box, config, project):
+    """A ready run that 2.1.338.dev0 stored below the passwd home still applies.
+
+    That release started the engine without HOME. The run's folder is moved to
+    where it would have put it, and removed from there afterwards.
+    """
+    options = ("--approval", "start", "--permissions", "auto")
+    run_id = start_run(box, "SCENARIO-UPGRADE: add two files.", *options)
+    run = wait_for(box, run_id, settled)
+    check("a run is ready before the upgrade", run["state"] == "ready", run)
+    head = (run["result"] or {}).get("head") or "0" * 40
+    kill_coordinator(config)
+    old = Path(
+        pwd.getpwuid(os.getuid()).pw_dir, ".local/state/oc-box-factory/runs", run_id
+    )
+    old.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(run_folder(config, run_id), old)
+    try:
+        # A link is not followed: for now the bundle cannot be taken.
+        bundle, kept = old / "combined.bundle", old / "kept.bundle"
+        bundle.rename(kept)
+        bundle.symlink_to(kept)
+        engine_log = Path(config["engine_log"])
+        seen = engine_log.stat().st_size
+        cli(box, "show", run_id)  # starts a coordinator, which reads the results
+        refused = until(
+            lambda: b'"error":"engine"' in engine_log.read_bytes()[seen:], 120
+        )
+        run = show(box, run_id)
+        check(
+            "old results that cannot be read now do not fail the run",
+            refused and run["state"] == "ready",
+            (refused, run["state"], run.get("reason")),
+        )
+        bundle.unlink()
+        kept.rename(bundle)
+        status, output = cli(box, "diff", run_id)
+        check(
+            "once they can, they are brought to the workspace home",
+            status == 0 and "+++ b/old-t1.txt" in output,
+            (status, output),
+        )
+        copied = sorted(path.name for path in run_folder(config, run_id).iterdir())
+        check(
+            "and only the files that are needed",
+            copied == ["combined.bundle", "combined.diff", "combined.json"],
+            copied,
+        )
+        status, output = cli(box, "apply", run_id, "--head", head)
+        check(
+            "the run from before the upgrade applies",
+            status == 0 and (project / "old-t2.txt").read_text() == "hello\n",
+            (status, output),
+        )
+    finally:
+        shutil.rmtree(old, ignore_errors=True)
+        for folder in (old.parent, old.parent.parent):
+            with contextlib.suppress(OSError):
+                folder.rmdir()  # only if empty
 
 
 def main(argv=None):
@@ -1098,6 +1181,7 @@ def main(argv=None):
         drive_conflict(box, config, project, reviewer)
         drive_stop(box, config, project)
         drive_reopen(box, config, project)
+        drive_upgrade(box, config, project)
     finally:
         with contextlib.suppress(Exception):
             cli(box, "shutdown")

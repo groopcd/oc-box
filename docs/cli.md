@@ -2112,8 +2112,9 @@ from the list, and `clear-finished --confirm` removes all of those at once.
 Without `--confirm` they only say what would go. A run that is unfinished, waits
 to be applied or still needs recovery is never removed: discard a waiting one
 first. Neither command changes your checkout. `clear-finished` also removes the
-program folders that earlier releases left in the workspace home, where no process
-can still be using them.
+program folders that earlier releases left in the workspace home (and under
+`/root`, where `v2.1.338.dev0` kept them), where no process can still be using
+them.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
 anything fails the whole run. A plan or review that cannot be read is asked for

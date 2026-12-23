@@ -290,6 +290,40 @@ class ProgramFolderTests(unittest.TestCase):
         for kept in (own, launcher, loader):
             self.assertEqual(len(list(kept.iterdir())), 2)
 
+    def old_release(self, old_home, letter):
+        """A program folder where 2.1.338.dev0 kept them, below the passwd home."""
+        path = old_home / ".local/state/oc-box-factory" / ("engine-" + letter * 32)
+        path.mkdir(parents=True)
+        (path / "factory_engine.py").write_text("pass\n")
+        return path
+
+    def test_folders_below_the_passwd_home_go_too(self):
+        own, old_home = self.folder("a"), self.root / "passwd"
+        stale, same = self.old_release(old_home, "b"), self.old_release(old_home, "a")
+        run = stale.parent / "runs" / "combined.json"  # brought over, never removed
+        run.parent.mkdir()
+        run.write_text("{}")
+        removed = factory_engine.prune_programs(
+            str(self.base), str(own), old_home=str(old_home)
+        )
+        self.assertEqual(removed, 1)
+        self.assertEqual(
+            [stale.exists(), same.exists(), run.exists()], [False, True, True]
+        )
+
+    def test_the_passwd_home_is_reached_through_no_link(self):
+        own, old_home = self.folder("a"), self.root / "passwd"
+        stale = self.old_release(self.root / "elsewhere", "b")
+        old_home.mkdir()
+        (old_home / ".local").symlink_to(self.root / "elsewhere" / ".local")
+        for home in (old_home, self.root / "no-such-home"):
+            with self.subTest(home=home.name):
+                removed = factory_engine.prune_programs(
+                    str(self.base), str(own), old_home=str(home)
+                )
+                self.assertEqual(removed, 0)
+        self.assertTrue(stale.exists())
+
     def test_nothing_goes_when_the_processes_cannot_all_be_seen(self):
         own = self.folder("a")
         self.folder("b")
@@ -309,6 +343,24 @@ class ProgramFolderTests(unittest.TestCase):
                     factory_engine.prune_programs(str(self.base), str(own)), 0
                 )
         self.assertEqual(len(self.names()), 1)
+
+
+class OldHomeTests(unittest.TestCase):
+    def test_the_old_home_is_the_passwd_home_when_it_is_another_place(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = os.path.realpath(temporary.name)
+        args = {"mode": "tool", "run_id": "F-" + "1" * 16, "project": home}
+        for passwd, old in ((home + "-passwd", home + "-passwd"), (home, None)):
+            with (
+                self.subTest(passwd=passwd),
+                patch.dict(os.environ, {"HOME": home}),
+                patch.object(factory_engine.pwd, "getpwuid") as entry,
+            ):
+                entry.return_value.pw_dir = passwd
+                engine = factory_engine.Engine(io.BytesIO())
+                engine.op_init(args)
+                self.assertEqual(engine.old_home, old)
 
 
 class FailureNoteTests(unittest.TestCase):

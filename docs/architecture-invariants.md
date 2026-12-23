@@ -490,6 +490,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   results are derived from them again, and what was only in memory is gone.
+  2.1.338.dev0 ran the engine without HOME and stored them below the passwd home.
+  When the workspace home has no state for a run, the engine copies the bundle
+  and state from there: plain files of its own user, through no link, the state
+  last. Only their absence fails the run; anything else keeps it `ready` to be
+  tried again. The old folder is left as it was.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
@@ -527,8 +532,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
   - Only the coordinator removes runs from the list, and only those
     `protocol.removable` allows. Clearing names the runs the user was shown.
-    Old `engine-<hash>` folders are removed only inside the container, when no
-    process names them and every process can be read.
+    Old `engine-<hash>` folders, in the workspace home and where 2.1.338.dev0
+    kept them below the passwd home, are removed only inside the container, when
+    no process names them and every process can be read. Stored runs stay.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on
