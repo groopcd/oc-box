@@ -92,12 +92,12 @@ class NativeCLI:
 
     def run(self, command, **kwargs):
         require(
-            kwargs.get("capture") is True and kwargs.get("private") is True,
+            kwargs.get("capture") is True
+            and kwargs.get("private") is True
+            and kwargs.get("input") == "",
             "Native CLI capture lost its private production transport.",
         )
-        result = box.run(
-            command, cwd=self.directory, stdin=subprocess.DEVNULL, **kwargs
-        )
+        result = box.run(command, cwd=self.directory, **kwargs)
         if not result.stdout.strip():
             self.empty_successes.append((command[2].upper(), command[3]))
         return result
