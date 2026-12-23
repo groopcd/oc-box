@@ -4,6 +4,7 @@ import contextlib
 import copy
 import io
 import importlib.util
+import inspect
 import json
 import marshal
 import os
@@ -552,6 +553,8 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                 "messages": [],
             }
             records, transcripts, passwords, launches, backups = {}, {}, [], [], []
+            imports = []
+            detect_signature = inspect.signature(box.detect_opencode_release)
 
             def create(project, distro):
                 name = project.name
@@ -567,7 +570,6 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                 }
                 path = root / ("metadata-" + ident + ".json")
                 records[name] = (path, data)
-                transcripts[ident] = copy.deepcopy(baseline)
                 (project / box.MARKER).write_text(ident)
                 return path, data
 
@@ -579,15 +581,31 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                     data for _, data in records.values() if data["id"] == arguments[-1]
                 )
                 launches.append((arguments[0], Path(data["project"]).name))
+                # The stub must keep the signature the real launcher calls.
+                self.assertEqual(
+                    inspect.signature(box.detect_opencode_release.side_effect),
+                    detect_signature,
+                )
+                self.assertEqual(box.detect_opencode_release(isolated=False), "2.3.0")
+                # Like the product, only an explicit request imports host history.
+                if "--import-session" in arguments:
+                    self.assertEqual(arguments[0], "start")
+                    ident = arguments[arguments.index("--import-session") + 1]
+                    self.assertEqual(ident, baseline["info"]["id"])
+                    transcripts[data["id"]] = copy.deepcopy(baseline)
+                    imports.append(Path(data["project"]).name)
+                selected = (
+                    baseline["info"]["id"]
+                    if data["id"] in transcripts
+                    else "ses_new_conversation"
+                )
                 password = fixture.vault.hidden()
                 if password != passwords[0]:
                     raise box.BoxError("Unable to unlock synthetic fixture")
                 if arguments[0] == "reset":
                     box.remove_resources(data, keep_home=True)
                     data["cid"] = "reset-" + data["cid"]
-                self.assertEqual(
-                    box.run_tui(["opencode", "--session", baseline["info"]["id"]]), 0
-                )
+                self.assertEqual(box.run_tui(["opencode", "--session", selected]), 0)
 
             def native(data, ident, state, port):
                 state["markers"].update({"VAULT_SHELL_OK", "VAULT_MCP_OK"})
@@ -684,7 +702,10 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                 patch.object(
                     fixture,
                     "home_snapshot",
-                    return_value={"complete-home-tree": "same"},
+                    side_effect=lambda data: {
+                        "complete-home-tree": "same",
+                        "home-root-mode": "700" if "restored_from" in data else "755",
+                    },
                 ),
                 patch.object(
                     fixture.crypto,
@@ -702,6 +723,7 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                 report = fixture.new_report("2.3.0")
                 fixture.run(root, binary, "2.3.0", "tumbleweed", report)
             self.assertEqual(backups, [False, True])
+            self.assertEqual(imports, ["source-a"])
             self.assertEqual(
                 launches,
                 [
@@ -753,6 +775,12 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                 initial = fixture.home_snapshot({})
                 self.assertEqual(len(initial["complete-home-tree"]), 64)
                 self.assertEqual(initial, fixture.home_snapshot({}))
+                self.assertEqual(initial["home-root-mode"], "700")
+                root.chmod(0o755)
+                self.assertEqual(
+                    fixture.home_snapshot({}), {**initial, "home-root-mode": "755"}
+                )
+                root.chmod(0o700)
                 payload.write_text("other")
                 changed = fixture.home_snapshot({})
                 self.assertNotEqual(initial, changed)
