@@ -49,6 +49,8 @@ ERRORS = {
     "receipt-expired": "This Factory start receipt is no longer available. Check the run list before starting another run.",
     "receipt-capacity": "This Factory coordinator has reached its start receipt limit. Check the run list before starting another run.",
     "busy": "The Factory queue is full.",
+    "already-serving": "A Factory coordinator already serves this workspace. See 'oc-box factory status'.",
+    "owner-gone": "A Factory coordinator still serves this workspace, but the window that started it is closed or not answering, so this is unavailable. See 'oc-box factory status'.",
     "not-found": "No matching Factory run was found in this workspace.",
     "models-required": "Choose a provider/model for each Factory role first.",
     "implementation-models-required": "Choose a provider/model for implementation and each review role.",
@@ -277,6 +279,15 @@ def snapshot(workspace_id, *, state_root=None):
     ):
         return None
     return view
+
+
+def why_unavailable(workspace_id, *, state_root=None):
+    """The error to report where there is no ``snapshot``. Only reads."""
+    try:
+        call(workspace_id, "snapshot", state_root=state_root)
+    except FactoryError as error:
+        return error
+    return FactoryError("unavailable")
 
 
 def read_models(box, path, data, *, expected_generation):
