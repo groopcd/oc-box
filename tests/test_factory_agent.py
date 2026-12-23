@@ -1,8 +1,13 @@
 import json
 import os
 import shutil
+import signal
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -99,6 +104,22 @@ class FlagTests(unittest.TestCase):
         for path in ("src/app.py", "README.md", "docs/setup.py.md"):
             self.assertEqual(factory_result.categories("100644", path), [])
 
+    def test_what_runs_or_instructs_later_is_flagged(self):
+        paths = (
+            "AGENTS.md CLAUDE.md .claude/settings.json .claude/skills/x/SKILL.md "
+            ".agents/skills/x/SKILL.md requirements.txt uv.lock package-lock.json "
+            ".pylintrc bunfig.toml mise.toml .mise.toml .eslintrc.cjs "
+            ".devcontainer.json x.code-workspace .forgejo/workflows/ci.yml "
+            ".travis.yml gradle/wrapper/gradle-wrapper.properties "
+            "Directory.Build.targets pytest.ini .vimrc .nvim.lua "
+            ".helix/languages.toml turbo.json .OpenCode/plugins/x.js go.sum .env.local "
+            "rust-toolchain.toml gulpfile.js Gruntfile.js SConstruct deno.json "
+            "Package.swift mix.exs build.sbt tasks.py .yarn/releases/y.cjs"
+        ).split()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(factory_result.categories("100644", path))
+
     def test_only_a_bundle_with_one_head_and_a_base_is_accepted(self):
         oid = "a" * 40
         good = f"# v2 git bundle\n-{oid} subject HEAD\n{oid} HEAD\n\nPACK".encode()
@@ -142,6 +163,102 @@ class FlagTests(unittest.TestCase):
                     )
 
 
+class TeardownTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.victim = self.root / "original"
+        (self.victim / "hooks").mkdir(parents=True)
+        (self.victim / "file").write_text("x")
+        self.victim.chmod(0o755)
+        (self.victim / "hooks").chmod(0o755)
+        (self.victim / "file").chmod(0o644)
+
+    def modes(self):
+        return [
+            stat.S_IMODE((self.victim / name).stat().st_mode)
+            for name in (".", "hooks", "file")
+        ]
+
+    def test_removal_never_changes_permissions_through_a_link(self):
+        folder = self.root / "box"
+        (folder / "locked/inner").mkdir(parents=True)
+        (folder / "swapped").mkdir()
+        for name, target in (("a", "."), ("b", "hooks"), ("c", "file")):
+            (folder / name).symlink_to(self.victim / target)
+        (folder / "locked").chmod(0)
+        real_chmod = os.chmod
+
+        def swap_then_chmod(path, mode, **options):
+            name = os.fspath(path)
+            if name.startswith("/proc/self/fd/"):
+                name = os.readlink(name)
+            swapped = folder / "swapped"
+            if name == str(swapped) and not swapped.is_symlink():
+                # What a surviving process would do between the check and the use.
+                swapped.rmdir()
+                swapped.symlink_to(self.victim)
+            return real_chmod(path, mode, **options)
+
+        with unittest.mock.patch.object(os, "chmod", swap_then_chmod):
+            factory_agent._remove_tree(str(folder))
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.modes(), [0o755, 0o755, 0o644])
+
+    @unittest.skipUnless(namespaces_available(), "host has no user namespaces")
+    def test_a_process_whose_first_thread_exited_is_still_running(self):
+        group = 424242
+        code = (
+            "import ctypes, os, threading, time\n"
+            "libc, gid = ctypes.CDLL(None), os.getgid()\n"
+            "libc.unshare(0x10000000)  # the group map that marks a launch\n"
+            "open('/proc/self/setgroups', 'w').write('deny')\n"
+            f"open('/proc/self/gid_map', 'w').write(f'{group} {{gid}} 1')\n"
+            "threading.Thread(target=time.sleep, args=(20,)).start()\n"
+            "libc.syscall(60, 0)\n"
+        )
+        process = subprocess.Popen([sys.executable, "-c", code])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        stat_file = Path(f"/proc/{process.pid}/stat")
+        for _ in range(100):
+            if b") Z " in stat_file.read_bytes():
+                break
+            time.sleep(0.05)
+        self.assertIn(b") Z ", stat_file.read_bytes())
+        self.assertTrue(factory_agent._belongs(process.pid, group))
+        process.kill()
+        process.wait()
+        self.assertFalse(factory_agent._belongs(process.pid, group))
+
+    def test_stop_cuts_the_way_out_first_and_does_not_wait_on_a_held_pipe(self):
+        route = factory_relay.ModelRoute(
+            "fixture", "fixture-model", "openai-chat", "http://127.0.0.1:9/v1", "k"
+        )
+        agent = factory_agent.Agent(self.root, "run", "one", self.root, route)
+        server = subprocess.Popen(
+            ["/bin/sh", "-c", "sleep 30 & read line; exit 0"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        self.addCleanup(os.killpg, server.pid, signal.SIGKILL)
+        order = []
+
+        class Relay:
+            stats = {}
+
+            def close(self):
+                order.append(server.poll())  # None: the server was still running
+
+        agent._server, agent._relay = server, Relay()
+        agent._discard_output(server.stdout)
+        started = time.monotonic()
+        agent.stop()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(order, [None])
+
+
 class AgentFixture(unittest.TestCase):
     def setUp(self):
         base = Path(HOME) / ".cache"
@@ -181,8 +298,8 @@ class AgentFixture(unittest.TestCase):
         (project / "app.py").write_text("value = 'uncommitted'\n")
         return git(project, "rev-parse", "HEAD")
 
-    def agent(self, name="one", **options):
-        route = factory_relay.ModelRoute(
+    def agent(self, name="one", route=None, **options):
+        route = route or factory_relay.ModelRoute(
             "fixture", "fixture-model", "openai-chat", "http://127.0.0.1:9/v1", "k"
         )
         options.setdefault("opencode", "/usr/bin/git")
@@ -198,6 +315,141 @@ class AgentFixture(unittest.TestCase):
             ["/bin/sh", "-c", "set -e\n" + script], cwd=agent.clone, **options
         )
         return status, output.decode()
+
+
+@unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
+class StoppingTests(AgentFixture):
+    """``stop`` and ``cancel`` from another thread, as a coordinator calls them."""
+
+    def setUp(self):
+        super().setUp()
+        self.nap = f"sleep 6{os.getpid()}"  # recognisable among all processes
+        self.sleeper = ["/bin/sh", "-c", f"touch started; {self.nap}"]
+
+    def in_thread(self, action):
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(action())
+            except factory_agent.AgentError as error:
+                outcome.append(error.code)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def stop_once_started(self, agent, action):
+        marker = Path(agent.clone) / "started"
+        thread, outcome = self.in_thread(action)
+        for _ in range(400):
+            if marker.exists() or not thread.is_alive():
+                break
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), outcome)
+        started = time.monotonic()
+        agent.stop()
+        thread.join(20)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(outcome, ["stopped"])
+        self.assertEqual(processes_with(self.nap), [])
+        marker.unlink()
+
+    def assert_stopped(self, action):
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            action()
+        self.assertEqual(raised.exception.code, "stopped")
+
+    def test_a_running_prepare_or_check_step_is_killed(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        then = ["/bin/sh", "-c", "touch second"]
+        for label, action in (
+            ("check", lambda: agent.run_step(self.sleeper, timeout=90)),
+            ("prepare", lambda: agent.prepare([self.sleeper, then], timeout=90)),
+        ):
+            with self.subTest(label):
+                self.stop_once_started(agent, action)
+        self.assertFalse((Path(agent.clone) / "second").exists())
+        self.assertEqual(agent.run_step(["/bin/true"]).returncode, 0)
+        agent.cancel()
+        self.assert_stopped(lambda: agent.run_step(["/bin/true"]))
+        self.assert_stopped(agent.changes)
+
+    def test_a_stop_during_a_launch_waits_for_it_and_ends_it(self):
+        self.checkout()
+        agent = self.agent()
+        agent.create()
+        real_spawn = factory_sandbox.spawn
+        stopper = threading.Thread(target=agent.stop)
+        waited = []
+
+        def spawn(spec, **options):
+            stopper.start()
+            stopper.join(0.5)
+            waited.append(stopper.is_alive())
+            return real_spawn(spec, **options)
+
+        started = time.monotonic()
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            self.assert_stopped(
+                lambda: agent.run_step(["/bin/sh", "-c", self.nap], timeout=90)
+            )
+        stopper.join(20)
+        self.assertEqual(waited, [True])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(processes_with(self.nap), [])
+
+    def test_a_stop_during_create_leaves_no_copy(self):
+        self.checkout()
+        agent = self.agent()
+        real_spawn = factory_sandbox.spawn
+        stoppers = []
+
+        def spawn(spec, **options):
+            if not stoppers:
+                stoppers.append(threading.Thread(target=agent.stop))
+                stoppers[0].start()
+                stoppers[0].join(0.5)
+            return real_spawn(spec, **options)
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", spawn):
+            self.assert_stopped(agent.create)
+        stoppers[0].join(20)
+        self.assertFalse(Path(agent.directory).exists())
+
+    def test_a_server_that_is_still_starting_is_killed(self):
+        self.checkout()
+        # Stands in for a slow server: bash runs "serve" from the copy.
+        (self.project / "serve").write_text(f"touch started\n{self.nap}\n")
+        git(self.project, "add", "serve")
+        git(self.project, "commit", "-qm", "slow server")
+        agent = self.agent(opencode="/bin/bash")
+        agent.create()
+        self.stop_once_started(agent, lambda: agent.start(timeout=90))
+        self.assertEqual((agent.state, agent.alive), ("stopped", False))
+        self.assertIsNone(agent._relay)
+
+    def test_a_reviewer_and_a_model_variant_change_only_the_settings(self):
+        variants = ({"id": "high", "settings": {"reasoningEffort": "high"}},)
+        route = factory_relay.ModelRoute(
+            "fixture",
+            "fixture-model",
+            "openai-chat",
+            "http://127.0.0.1:9/v1",
+            "k-synthetic",
+            variants=variants,
+        )
+        reviewer = self.agent("two", route=route, project_config=False)
+        plain = self.agent()
+        for name in ("PROJECT_CONFIG", "CLAUDE_CODE"):
+            self.assertEqual(reviewer.environment()[f"OPENCODE_DISABLE_{name}"], "1")
+            self.assertNotIn(f"OPENCODE_DISABLE_{name}", plain.environment())
+        model = reviewer.opencode_config()["providers"]["fixture"]["models"]
+        self.assertEqual(model["fixture-model"]["variants"], list(variants))
+        model = plain.opencode_config()["providers"]["fixture"]["models"]
+        self.assertNotIn("variants", model["fixture-model"])
 
 
 @unittest.skipUnless(namespaces_available(), "host cannot run the agent sandbox")
@@ -393,6 +645,65 @@ class AgentLifecycleTests(AgentFixture):
         with self.assertRaises(factory_agent.AgentError) as raised:
             agent.start()
         self.assertEqual(raised.exception.code, "state")
+
+    def test_a_copilot_sign_in_never_enters_the_sandbox(self):
+        self.checkout()
+        signin = "gho_" + "SYNTHETIC0NOT0A0REAL0TOKEN".ljust(36, "0")
+        route = factory_relay.CopilotRoute(
+            "github-copilot",
+            "claude-sonnet-4.5",
+            "anthropic",
+            "https://api.githubcopilot.com",
+            signin,
+        )
+        agent = self.agent(route=route)
+        agent.create()
+        specs = []
+
+        def record(spec, **options):
+            specs.append(spec)
+            raise factory_sandbox.Refused("setup")
+
+        with unittest.mock.patch.object(factory_sandbox, "spawn", record):
+            with self.assertRaises(factory_sandbox.Refused):
+                agent.start()
+        sent = json.dumps(specs)
+        self.assertIn(agent._token, sent)  # the relay token, not the sign-in
+        self.assertNotIn("gho_", sent)
+        config = agent.opencode_config()
+        self.assertEqual(
+            config["providers"]["github-copilot"]["models"]["claude-sonnet-4.5"][
+                "settings"
+            ]["baseURL"],
+            "http://127.0.0.1:47811/model/v1",
+        )
+        self.assertEqual(
+            config["agents"]["title"]["model"], "github-copilot/claude-sonnet-4.5"
+        )
+        for folder, _, names in os.walk(agent.directory):
+            for name in names:
+                path = Path(folder, name)
+                if path.is_file():
+                    self.assertNotIn(b"gho_SYNTHETIC", path.read_bytes(), path)
+
+    def test_agents_of_a_run_share_a_spending_limit_unless_one_is_given(self):
+        self.checkout()
+        first, second = self.agent("one"), self.agent("two")
+        self.assertIs(first.run_budget, second.run_budget)
+        self.assertIsNot(first.budget, second.budget)
+        spend = first.spend()
+        self.assertEqual(
+            (spend["agent"]["requests"], spend["agent"]["tokens"]),
+            (factory_relay.AGENT_REQUESTS, factory_relay.AGENT_TOKENS),
+        )
+        self.assertEqual(
+            (spend["run"]["requests"], spend["run"]["tokens"]),
+            (factory_relay.RUN_REQUESTS, factory_relay.RUN_TOKENS),
+        )
+        own, shared = factory_relay.Budget(3, 10), factory_relay.Budget(9, 90)
+        third = self.agent("three", budget=own, run_budget=shared)
+        self.assertIs(third.budget, own)
+        self.assertIs(third.run_budget, shared)
 
     def test_a_missing_requirement_refuses_before_any_copy_is_made(self):
         self.checkout()

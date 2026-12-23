@@ -15,40 +15,102 @@ _OBJECT = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _MODE = re.compile(r"[0-7]{6}")
 _HEADER_LIMIT = 1 << 20
 
-_BUILD_NAMES = frozenset(
+
+def _names(text):
+    return frozenset(text.split())
+
+
+# All compared in lower case: some filesystems and tools ignore case.
+_BUILD_NAMES = _names(
     "setup.py setup.cfg pyproject.toml conftest.py tox.ini noxfile.py package.json "
-    "binding.gyp Makefile makefile GNUmakefile CMakeLists.txt meson.build build.rs "
-    "Cargo.toml Rakefile Gemfile build.gradle build.gradle.kts settings.gradle "
-    "settings.gradle.kts pom.xml Dockerfile Containerfile compose.yaml compose.yml "
-    "docker-compose.yml justfile Justfile Taskfile.yml composer.json flake.nix "
-    "Procfile".split()
+    "binding.gyp makefile gnumakefile cmakelists.txt meson.build meson_options.txt "
+    "build.rs build.zig cargo.toml rakefile gemfile build.gradle build.gradle.kts "
+    "settings.gradle settings.gradle.kts gradlew gradle-wrapper.properties mvnw "
+    "maven-wrapper.properties pom.xml dockerfile containerfile compose.yaml "
+    "compose.yml docker-compose.yml vagrantfile brewfile justfile taskfile.yml "
+    "composer.json flake.nix procfile turbo.json nx.json hatch.toml environment.yml "
+    "pnpm-workspace.yaml build build.bazel workspace workspace.bazel "
+    # What gets installed and run is decided by these as much as by the manifest.
+    "uv.lock poetry.lock pdm.lock pipfile pipfile.lock package-lock.json "
+    "npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb cargo.lock "
+    "go.mod go.sum gemfile.lock composer.lock flake.lock "
+    # Other ecosystems' build files, task runners and toolchain selection.
+    "rust-toolchain rust-toolchain.toml go.work go.work.sum sconstruct sconscript "
+    "wscript deno.json deno.jsonc deno.lock package.swift package.resolved mix.exs "
+    "mix.lock rebar.config dune dune-project stack.yaml setup.hs shard.yml "
+    "pubspec.yaml pubspec.lock cpanfile makefile.pl build.pl build.xml cakefile "
+    "jakefile guardfile capfile fastfile podfile podfile.lock dangerfile berksfile "
+    "magefile.go earthfile tiltfile skaffold.yaml module.bazel .bazelrc "
+    ".bazelversion nuget.config vcpkg.json conanfile.py conanfile.txt "
+    "hatch_build.py fabfile.py build.boot project.clj deps.edn"
 )
+# Ordinary names further down; task files at the top of a project.
+_TOP_BUILD_NAMES = _names("tasks.py global.json")
 _BUILD_PATTERNS = (
     "*.mk",
+    "*.cmake",
+    "*.bzl",
+    "*.nix",
     "*.gemspec",
+    "*.gradle",
+    "*.gradle.kts",
+    "*.props",
+    "*.targets",
+    "*.csproj",
+    "*.fsproj",
+    "*.vcxproj",
+    "requirements*.txt",
+    "constraints*.txt",
     "*.config.js",
     "*.config.cjs",
     "*.config.mjs",
     "*.config.ts",
     "*.config.mts",
+    "gulpfile.*",
+    "gruntfile.*",
+    "*.sbt",
+    "*.cabal",
+    "*.opam",
+    "*.podspec",
+    "*.rockspec",
 )
-_TOOL_FOLDERS = frozenset({".vscode", ".idea", ".zed", ".devcontainer", ".cargo"})
-_TOOL_NAMES = frozenset(
-    {".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnp.cjs"}
+# What an agent is told or allowed to run.
+_AGENT_FOLDERS = frozenset({".opencode", ".claude", ".agents"})
+_AGENT_NAMES = _names(
+    "opencode.json opencode.jsonc .mcp.json agents.md claude.md context.md skill.md"
 )
-_CI_FOLDERS = frozenset({".github", ".gitlab", ".circleci", ".buildkite"})
-_CI_NAMES = frozenset({".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml"})
+_TOOL_FOLDERS = frozenset(
+    ".vscode .idea .zed .devcontainer .cargo .helix .cursor .vim .nvim .config "
+    ".yarn .mvn .bundle .swiftpm".split()
+)
+_TOOL_NAMES = _names(
+    ".envrc .npmrc .yarnrc .yarnrc.yml .pnpmfile.cjs .pnp.cjs .pylintrc pylintrc "
+    ".flake8 mypy.ini .mypy.ini pytest.ini mise.toml .mise.toml mise.local.toml "
+    ".tool-versions .python-version .nvmrc bunfig.toml .devcontainer.json .vimrc "
+    ".exrc .nvimrc .nvim.lua .gdbinit .lldbinit .rubocop.yml .pryrc .irbrc "
+    ".bashrc .zshrc .profile .gitconfig .cursorrules .windsurfrules .clinerules "
+    "gemini.md"
+)
+_TOOL_PATTERNS = (
+    ".env",
+    ".env.*",
+    "*.code-workspace",
+    ".eslintrc*",
+    ".prettierrc*",
+    ".babelrc*",
+    ".stylelintrc*",
+)
+_CI_FOLDERS = frozenset(
+    ".github .gitlab .circleci .buildkite .forgejo .gitea .woodpecker".split()
+)
+_CI_NAMES = _names(
+    ".gitlab-ci.yml jenkinsfile azure-pipelines.yml .travis.yml .drone.yml "
+    ".woodpecker.yml bitbucket-pipelines.yml appveyor.yml .appveyor.yml .cirrus.yml"
+)
 _HOOK_FOLDERS = frozenset({".githooks", ".husky"})
-_HOOK_NAMES = frozenset(
-    {
-        ".gitattributes",
-        ".gitmodules",
-        ".pre-commit-config.yaml",
-        ".pre-commit-hooks.yaml",
-        "lefthook.yml",
-        "lefthook.yaml",
-        ".lefthook.yml",
-    }
+_HOOK_NAMES = _names(
+    ".gitattributes .gitmodules .pre-commit-config.yaml .pre-commit-hooks.yaml "
+    "lefthook.yml lefthook.yaml .lefthook.yml"
 )
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd", ".pth")
 _SCRIPT_NAMES = frozenset({"sitecustomize.py", "usercustomize.py"})
@@ -70,23 +132,29 @@ class Result:
 
 def categories(mode, path):
     """Why a changed path deserves review before it runs outside the sandbox."""
-    parts = path.split("/")
+    parts = path.lower().split("/")
     name, folders = parts[-1], set(parts[:-1])
     found = []
+
+    def matches(patterns):
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
     if mode == "120000":
         found.append("symlink")
     if mode == "160000":
         found.append("submodule")
-    if ".opencode" in parts or name in ("opencode.json", "opencode.jsonc", ".mcp.json"):
+    if _AGENT_FOLDERS.intersection(parts) or name in _AGENT_NAMES:
         found.append("opencode")
     if folders & _HOOK_FOLDERS or name in _HOOK_NAMES:
         found.append("git-hook")
     if folders & _CI_FOLDERS or name in _CI_NAMES:
         found.append("ci")
-    if folders & _TOOL_FOLDERS or name in _TOOL_NAMES:
+    if folders & _TOOL_FOLDERS or name in _TOOL_NAMES or matches(_TOOL_PATTERNS):
         found.append("tooling")
-    if name in _BUILD_NAMES or any(
-        fnmatch.fnmatchcase(name, pattern) for pattern in _BUILD_PATTERNS
+    if (
+        name in _BUILD_NAMES
+        or matches(_BUILD_PATTERNS)
+        or (name in _TOP_BUILD_NAMES and not folders)
     ):
         found.append("build")
     if (

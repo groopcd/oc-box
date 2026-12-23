@@ -39,7 +39,7 @@ _COMMAND_GROUPS = (
             ("tui", "Open the experimental workspace manager"),
             ("share", "Share a host file or directory read-only with a live workspace"),
             ("attach", "Attach a host image to a native OpenCode session"),
-            ("factory", "Run and manage opt-in Factory reviews"),
+            ("factory", "Run opt-in Factory agents and reviews"),
         ),
     ),
     (

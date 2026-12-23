@@ -99,11 +99,16 @@ _LAST_SYSCALL = 471
 _NAMESPACE_FLAGS = 0x7E020080
 
 _CLONE_NEWNS, _CLONE_NEWUTS, _CLONE_NEWIPC = 0x00020000, 0x04000000, 0x08000000
-_CLONE_NEWUSER, _CLONE_NEWNET = 0x10000000, 0x40000000
+_CLONE_NEWUSER, _CLONE_NEWNET, _CLONE_NEWPID = 0x10000000, 0x40000000, 0x20000000
 _MS_RDONLY, _MS_NOSUID, _MS_NODEV = 1, 2, 4
 _MS_BIND, _MS_REC, _MS_PRIVATE = 4096, 16384, 1 << 18
 
-_FORWARD_LIMIT = 64
+# Connections at once for each forwarded port. They are separate so that nothing
+# inside can use up the slots of the coordinator's control channel.
+_FORWARD_LIMIT = 32
+_CONTROL_LIMIT = 16
+# Tries while system files change underneath the sandbox being set up.
+_CHURN_ATTEMPTS = 5
 _START_TIMEOUT = 60
 
 
@@ -266,8 +271,26 @@ def private_entries(root, skip=()):
     The sandbox maps its user onto the workspace user (container root by default),
     so ownership alone would otherwise expose them.
     """
+    for attempt in range(_CHURN_ATTEMPTS):
+        try:
+            return _walk_private(root, skip)
+        except (FileNotFoundError, NotADirectoryError):
+            # Something was removed or renamed during the walk.
+            if attempt == _CHURN_ATTEMPTS - 1:
+                raise
+
+
+def _walk_private(root, skip):
+    def failed(error):
+        # A folder that was not listed would stay unmasked. Without permission to
+        # list it, the sandbox, which has the same user, cannot list it either.
+        if not isinstance(error, PermissionError):
+            raise error
+
     found = []
-    for directory, names, files in os.walk(root):
+    if not os.path.isdir(root):
+        return found
+    for directory, names, files in os.walk(root, onerror=failed):
         keep = []
         for name in names:
             path = os.path.join(directory, name)
@@ -490,6 +513,22 @@ def _directory_fd(path):
     return os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
+def _mask(path, is_dir, flags):
+    """Hide one private file or folder; one that is gone needs no mask."""
+    for attempt in range(_CHURN_ATTEMPTS):
+        if not os.path.lexists(path):
+            return
+        try:
+            if is_dir:
+                _mount("tmpfs", path, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
+            else:
+                _mount("/dev/null", path, None, _MS_BIND)
+            return
+        except FileNotFoundError:  # removed or replaced just now
+            if attempt == _CHURN_ATTEMPTS - 1:
+                raise
+
+
 def _build_mounts(agent_dir, project, home, toolchains, masked):
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
@@ -510,12 +549,7 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
         if os.path.isdir(target):
             _mount(f"/proc/self/fd/{scratch_fd}", target, None, _MS_BIND)
     for path, is_dir in masked:
-        if not os.path.lexists(path):
-            continue
-        if is_dir:
-            _mount("tmpfs", path, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
-        else:
-            _mount("/dev/null", path, None, _MS_BIND)
+        _mask(path, is_dir, flags)
     if os.path.lexists(project):
         _mount("tmpfs", project, "tmpfs", flags | _MS_RDONLY, "mode=000,size=4k")
     _mount("tmpfs", home, "tmpfs", flags, "mode=755,size=1m")
@@ -534,17 +568,23 @@ def _build_mounts(agent_dir, project, home, toolchains, masked):
 
 
 def _new_namespaces(gid):
-    """Private user, mount, network, IPC and UTS namespaces.
+    """Private user, mount, network, IPC, UTS and PID namespaces.
 
-    ``gid`` is unique to this launch. It is visible in ``/proc/PID/gid_map``, which
-    is how the coordinator later finds every process that belongs to the launch.
+    The PID namespace starts with the next child. ``gid`` is unique to this launch.
+    It is visible in ``/proc/PID/gid_map``, which is how the coordinator checks
+    that no process of the launch is left.
     """
     uid, outer_gid = os.getuid(), os.getgid()
     with contextlib.suppress(PermissionError):
         os.setgroups([])
     _syscall(
         _SYS_UNSHARE,
-        _CLONE_NEWUSER | _CLONE_NEWNS | _CLONE_NEWNET | _CLONE_NEWIPC | _CLONE_NEWUTS,
+        _CLONE_NEWUSER
+        | _CLONE_NEWNS
+        | _CLONE_NEWNET
+        | _CLONE_NEWIPC
+        | _CLONE_NEWUTS
+        | _CLONE_NEWPID,
     )
     for name, text in (
         ("setgroups", "deny"),
@@ -653,14 +693,20 @@ def _serve(listener, family, address, slots):
         threading.Thread(target=handle, daemon=True).start()
 
 
-def _start_forwarder(forwards, api_fd, server_port, report_fd):
+def _discard_standard_streams():
+    null = os.open("/dev/null", os.O_RDWR)
+    for descriptor in (0, 1, 2):
+        os.dup2(null, descriptor)
+    os.close(null)
+
+
+def _start_forwarder(forwards, api_fd, server_port, unrelated):
     """Fork a byte forwarder that may only reach the given coordinator sockets.
 
     It stays outside the command's Landlock domain, so the command can neither
-    signal, trace nor borrow its descriptors. It exits when the command does.
+    signal, trace nor borrow its descriptors. It ends with the launch.
     """
     ready_read, ready_write = os.pipe()
-    parent = os.getpid()
     if os.fork():
         os.close(ready_write)
         reply = os.read(ready_read, 32)
@@ -671,15 +717,9 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
     step = "network"
     try:
         os.close(ready_read)
-        os.close(report_fd)
-        # Not PR_SET_PDEATHSIG: the parent's Landlock signal scope would silently
-        # drop that signal. Watching its process descriptor needs no permission.
-        command = os.pidfd_open(parent)
-        if os.getppid() != parent:
-            os._exit(1)
-        null = os.open("/dev/null", os.O_RDWR)
-        for descriptor in (0, 1, 2):
-            os.dup2(null, descriptor)
+        for descriptor in unrelated:
+            os.close(descriptor)
+        _discard_standard_streams()
         jobs = []
         for port, descriptor in forwards.items():
             jobs.append(
@@ -687,6 +727,7 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
                     socket.create_server(("127.0.0.1", port)),
                     socket.AF_UNIX,
                     f"/proc/self/fd/{descriptor}",
+                    _FORWARD_LIMIT,
                 )
             )
         if api_fd is not None:
@@ -695,6 +736,7 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
                     socket.socket(fileno=api_fd),
                     socket.AF_INET,
                     ("127.0.0.1", server_port),
+                    _CONTROL_LIMIT,
                 )
             )
         step = "setup"
@@ -706,18 +748,127 @@ def _start_forwarder(forwards, api_fd, server_port, report_fd):
         step = "seccomp"
         install_seccomp(seccomp_program())
         step = "network"
-        slots = threading.BoundedSemaphore(_FORWARD_LIMIT)
-        for listener, family, address in jobs:
+        for listener, family, address, limit in jobs:
+            slots = threading.BoundedSemaphore(limit)
             threading.Thread(
                 target=_serve, args=(listener, family, address, slots), daemon=True
             ).start()
         os.write(ready_write, b"ready")
         os.close(ready_write)
-        select.select([command], [], [])
-        os._exit(0)
+        while True:
+            signal.pause()
     except Exception:
         os.write(ready_write, step.encode())
     finally:
+        os._exit(1)
+
+
+# ---- the launch's processes ------------------------------------------------------
+# A launch is a PID namespace. Ending its first process makes the kernel kill all
+# the others, however they detached, forked or hid, before it can be waited for.
+def _exit_code(status):
+    code = os.waitstatus_to_exitcode(status)
+    return code if code >= 0 else 128 - code
+
+
+def _gone(process_fd):
+    return bool(select.select([process_fd], [], [], 0)[0])
+
+
+def _supervise(first, owner, unrelated):
+    """The launcher: wait for the launch, and end it on request or orphaning."""
+
+    def end(*_):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(first, signal.SIGKILL)
+
+    try:
+        signal.signal(signal.SIGTERM, end)
+        for descriptor in unrelated:
+            os.close(descriptor)
+        _discard_standard_streams()
+        _drop_capabilities()
+        first_fd = os.pidfd_open(first)
+        watched = [first_fd, owner]
+        while True:
+            ready = select.select(watched, [], [])[0]
+            if first_fd in ready:
+                break
+            end()  # the coordinator is gone
+            watched.remove(owner)
+        code = _exit_code(os.waitpid(first, 0)[1])
+    except BaseException:
+        end()
+        code = 1
+    os._exit(code)
+
+
+def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
+    """Process 1 of the launch. Returns only in the process that runs the command."""
+    try:
+        # Process 1 ignores signals from inside that it has no handler for.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        with _step("setup"):
+            # The launcher has no Landlock domain, so this signal is delivered.
+            _prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+            if _gone(launcher) or _gone(owner):
+                os._exit(1)
+        with _step("network"):
+            _start_forwarder(
+                forwards,
+                api_fd,
+                spec.get("server_port"),
+                [report_fd, owner, launcher],
+            )
+        with _step("setup"):
+            go_read, go_write = os.pipe()
+            command = os.fork()
+        if not command:
+            with _step("setup"):
+                for descriptor in (go_write, owner, launcher):
+                    os.close(descriptor)
+                if os.read(go_read, 1) != b"g":
+                    os._exit(1)
+                os.close(go_read)
+                for descriptor in (
+                    *forwards.values(),
+                    *([] if api_fd is None else [api_fd]),
+                ):
+                    os.close(descriptor)
+            return
+        with _step("setup"):
+            for descriptor in (
+                go_read,
+                report_fd,
+                *forwards.values(),
+                *([] if api_fd is None else [api_fd]),
+            ):
+                os.close(descriptor)
+            _discard_standard_streams()
+            _drop_capabilities()
+        with _step("landlock"):
+            _apply_landlock([])  # no files, and no signals out of its own domain
+        with _step("seccomp"):
+            install_seccomp(seccomp_program())
+        with _step("setup"):
+            os.write(go_write, b"g")
+            os.close(go_write)
+        command_fd = os.pidfd_open(command)
+        while True:
+            ready = select.select([command_fd, owner, launcher], [], [], 1)[0]
+            if owner in ready or launcher in ready:
+                os._exit(1)
+            with contextlib.suppress(ChildProcessError):
+                while True:  # orphans of the command are reparented here
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                    if not pid:
+                        break
+                    if pid == command:
+                        os._exit(_exit_code(status))
+    except Refused as refused:
+        os.write(report_fd, f"refused {refused.code}\n".encode())
+        os._exit(REFUSED_EXIT)
+    except BaseException:
         os._exit(1)
 
 
@@ -730,14 +881,18 @@ def _close_other_descriptors(keep):
 
 
 def enter(spec, report_fd):
-    """Confine the current single-threaded process exactly as ``spec`` describes."""
+    """Build the sandbox ``spec`` describes around a new process.
+
+    Returns only in that process, fully confined. The calling launcher and the
+    launch's first process never return.
+    """
     check_host()
     agent_dir, project, home = spec["agent_dir"], spec["project"], spec["home"]
     with _step("layout"):
         check_layout(agent_dir, project, home)
     with _step("setup"):
-        api_fd = spec.get("api_fd")
-        _close_other_descriptors({0, 1, 2, report_fd, api_fd})
+        api_fd, owner = spec.get("api_fd"), spec["owner_fd"]
+        _close_other_descriptors({0, 1, 2, report_fd, api_fd, owner})
         if any(os.isatty(descriptor) for descriptor in (0, 1, 2)):
             raise Refused("setup")
         if os.getsid(0) != os.getpid():
@@ -782,10 +937,23 @@ def enter(spec, report_fd):
         _build_mounts(agent_dir, project, home, toolchains, masked)
     with _step("network"):
         _loopback_up()
-        _start_forwarder(forwards, api_fd, spec.get("server_port"), report_fd)
-        for descriptor in (*forwards.values(), *([] if api_fd is None else [api_fd])):
-            os.close(descriptor)
     with _step("setup"):
+        launcher = os.pidfd_open(os.getpid())
+        first = os.fork()
+    if first:
+        _supervise(
+            first,
+            owner,
+            [
+                report_fd,
+                launcher,
+                *forwards.values(),
+                *([] if api_fd is None else [api_fd]),
+            ],
+        )
+    _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd)
+    with _step("setup"):
+        os.setsid()  # its own process group, apart from the launcher's
         _drop_capabilities()
     with _step("landlock"):
         _apply_landlock(landlock_rules(agent_dir, toolchains))
@@ -802,10 +970,22 @@ def launcher_python():
     return system if os.access(system, os.X_OK) else sys.executable
 
 
+def end(process, grace=10):
+    """End a launch and wait until every process in it is gone."""
+    if process.poll() is None:
+        process.terminate()  # the launcher kills the launch and waits for it
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(grace)
+    if process.poll() is None:
+        process.kill()  # the launch's first process still dies with its launcher
+        process.wait()
+
+
 def spawn(spec, *, pass_fds=(), **popen):
     """Start the launcher for one spec and return once its command is running.
 
-    The spec travels in sealed anonymous memory, never in argv or on disk.
+    The spec travels in sealed anonymous memory, never in argv or on disk. The
+    launch ends with its command, with ``end``, or when this process exits.
     """
     if __package__:
         from . import private_memory
@@ -814,7 +994,10 @@ def spawn(spec, *, pass_fds=(), **popen):
 
     spec_fd = private_memory.create("oc-box-factory-sandbox", allow_sealing=True)
     report_read, report_write = os.pipe()
+    owner = -1
     try:
+        owner = os.pidfd_open(os.getpid())  # readable once this process is gone
+        spec = {**spec, "owner_fd": owner}
         data = memoryview(json.dumps(spec).encode())
         while data:
             data = data[os.write(spec_fd, data) :]
@@ -831,7 +1014,7 @@ def spawn(spec, *, pass_fds=(), **popen):
                 str(spec_fd),
                 str(report_write),
             ],
-            pass_fds=(spec_fd, report_write, *api, *pass_fds),
+            pass_fds=(spec_fd, report_write, owner, *api, *pass_fds),
             start_new_session=True,
             **options,
         )
@@ -848,8 +1031,7 @@ def spawn(spec, *, pass_fds=(), **popen):
                     return process
                 break
             report += chunk
-        process.kill()
-        process.wait()
+        end(process)
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream:
                 stream.close()
@@ -858,8 +1040,9 @@ def spawn(spec, *, pass_fds=(), **popen):
     finally:
         os.close(spec_fd)
         os.close(report_read)
-        if report_write >= 0:
-            os.close(report_write)
+        for descriptor in (report_write, owner):
+            if descriptor >= 0:
+                os.close(descriptor)
 
 
 def main(argv):

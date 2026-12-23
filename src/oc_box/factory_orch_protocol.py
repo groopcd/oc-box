@@ -39,6 +39,7 @@ WRITE_ACTIONS = (
     "orch_resume",
     "orch_discard",
     "orch_apply",
+    "orch_recover",
     "orch_shutdown",
 )
 ACTIONS = READ_ACTIONS + WRITE_ACTIONS
@@ -55,7 +56,7 @@ TASK_PATHS = 16
 CHECKS = 4
 ARGS = 16
 PREPARE_COMMANDS = 4
-PENDING_REQUESTS = 8  # shown at once; more wait their turn
+PENDING_REQUESTS = 4  # shown at once; more wait their turn
 REQUEST_ITEMS = 8  # resources, and patterns
 NOTES_SHOWN = 30
 NOTES_PER_AGENT = 10
@@ -82,7 +83,7 @@ PATH_BYTES = 200
 ARG_BYTES = 200
 ACTION_BYTES = 64
 HOST_BYTES = 253
-RESOURCE_BYTES = 300
+RESOURCE_BYTES = 1000
 PROMPT_BYTES = 300  # the text of a pending request
 LATEST_BYTES = 120
 DETAIL_BYTES = 80
@@ -163,6 +164,8 @@ REASONS = (
     "container",
     "engine",
     "uncertain",
+    "budget",
+    "project",
 )
 STAGES = ("plan", "build", "combine", "verify", "apply")
 STAGE_STATES = ("waiting", "active", "done", "failed")
@@ -197,6 +200,9 @@ FLAG_CATEGORIES = (
     "build",
     "script",
     "executable",
+    "ignore-rules",
+    "not-shown",
+    "ignored",
 )
 CHECK_STATES = ("waiting", "running", "passed", "failed", "timeout")
 BASELINES = ("not-run", "passed", "failed")
@@ -223,6 +229,8 @@ REASON_TEXT = {
     "container": "The workspace container stopped or changed.",
     "engine": "The run engine stopped unexpectedly.",
     "uncertain": "The outcome could not be confirmed. Check your checkout.",
+    "budget": "The model spending limit of an agent or of the run was reached.",
+    "project": "Factory needs the project to be a Git repository with that commit.",
 }
 WARNING_TEXT = {
     "uncommitted": "Agents do not see the uncommitted changes in your checkout.",
@@ -241,6 +249,11 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# A request that does not fit a view says so in its message.
+HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
+HIDDEN_PATTERNS_NOTICE = (
+    "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
+)
 
 # ---- identifiers --------------------------------------------------------------
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")
@@ -448,6 +461,7 @@ _REQUESTS = {
     "orch_pause": _RUN_REQUEST,
     "orch_resume": _RUN_REQUEST,
     "orch_discard": _RUN_REQUEST,
+    "orch_recover": _RUN_REQUEST,
     "orch_apply": {
         **_RUN_REQUEST,
         "head": _match(OBJECT_ID),
@@ -478,6 +492,8 @@ _ROW = {
     "attention": _int(),
     "revision": _int(),
     "created_at": _int(),
+    # Offer "Recover the unfinished apply" (orch_recover) for this run.
+    "recoverable": _bool,
 }
 
 
@@ -748,6 +764,14 @@ def valid_reply(action, data):
 def valid_result(result):
     """A ``result`` view, as the combine stage publishes it."""
     return _RESULT(result)
+
+
+def request_answers(request):
+    """The answers a pending request view can take."""
+    message = request["message"] if request["kind"] == "permission" else ""
+    if message == HIDDEN_NOTICE:
+        return ("deny",)
+    return ("once", "deny") if message == HIDDEN_PATTERNS_NOTICE else ANSWERS
 
 
 def valid_note(to, kind, text):

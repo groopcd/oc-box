@@ -760,7 +760,7 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
         pause = (
             b'{"action":"pause_queue","payload":{},"generation":"' + b"b" * 32 + b'"}'
         )
-        for kind, body in ((20, b""), (21, pause)):
+        for kind, body in ((20, b""), (21, pause), (24, pause), (25, pause)):
             flags = dict(
                 read_only_chat=False,
                 send_only_chat=False,
@@ -812,6 +812,28 @@ class ChatAuthorizationAndSendGateTests(unittest.TestCase):
             for frame in (discovery, action):
                 self.assertEqual(self._dispatch(state, frame, relay), [])
             self.assertEqual(relay.call_count, 2)
+
+            # The orchestrator's read and write opcodes, under the same gates.
+            read = _sign_chat(key, 1, 24, pause)
+            write = _sign_chat(key, 2, 25, pause)
+            for flag, value in (
+                ("_factory_enabled", False),
+                ("_read_only_chat", True),
+                ("_send_only_chat", True),
+            ):
+                with self.subTest(mode=flag), patch.object(state, flag, value):
+                    for frame in (read, write):
+                        self.assertEqual(self._dispatch(state, frame, relay), [])
+            self.assertEqual(relay.call_count, 2)
+            for kind, frame in ((24, read), (25, write)):
+                self.assertEqual(
+                    self._dispatch(state, frame, relay), [{"status": "applied"}]
+                )
+                self.assertEqual(
+                    relay.call_args.args[0].live_action, (kind, pause.decode())
+                )
+                self.assertEqual(self._dispatch(state, frame, relay), [])
+            self.assertEqual(relay.call_count, 4)
 
     def test_live_selection_epoch_withholds_old_and_during_switch_reads(self):
         state, key = self._make_possession()

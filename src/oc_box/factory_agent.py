@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -79,6 +80,7 @@ REASONS = {
     "extra": "An extra agent setting would replace one of its isolation settings.",
     "step": "The command is not valid.",
     "changes": "The agent's changes could not be listed.",
+    "stopped": "The agent was stopped while this was running.",
 }
 
 
@@ -269,14 +271,27 @@ def _members(gid):
 
 
 def _belongs(pid, gid):
+    """True while any thread of a process from that launch is still running.
+
+    A process whose first thread exited looks like a zombie although its other
+    threads run, so every thread is checked.
+    """
     try:
-        with open(f"/proc/{pid}/gid_map") as handle:
-            fields = handle.read(128).split()
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            state = handle.read(512).rpartition(b") ")[2][:1]
+        threads = os.listdir(f"/proc/{pid}/task")
     except OSError:
         return False
-    return len(fields) == 3 and fields[0] == str(gid) and state not in (b"Z", b"X")
+    for thread in threads:
+        try:
+            with open(f"/proc/{pid}/task/{thread}/stat", "rb") as handle:
+                state = handle.read(512).rpartition(b") ")[2][:1]
+            if state in (b"Z", b"X"):
+                continue
+            with open(f"/proc/{pid}/task/{thread}/gid_map") as handle:
+                fields = handle.read(128).split()
+        except OSError:
+            continue
+        return len(fields) == 3 and fields[0] == str(gid)
+    return False
 
 
 def _send(pid, gid, number):
@@ -294,10 +309,11 @@ def _send(pid, gid, number):
 
 
 def reap(gid, rounds=500):
-    """Kill everything from one launch, however it detached. True when none is left.
+    """Confirm that nothing from one launch is left. True when none is.
 
-    Members are stopped before any is killed, so a forking process cannot stay
-    ahead of the sweep.
+    Ending a launch already kills its whole PID namespace; this checks that, and
+    kills anything that is somehow still there. It never reports success for a
+    launch with a running thread.
     """
     stopped = set()
     for _ in range(rounds):
@@ -423,20 +439,31 @@ def _standard_input(data):
         yield handle
 
 
+def _unlock(name, parent=None):
+    """Make one folder removable, never following a symbolic link.
+
+    The descriptor pins the entry itself, so swapping the name afterwards cannot
+    move the permission change to another file.
+    """
+    pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if stat.S_ISDIR(os.fstat(pinned).st_mode):
+            os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+    finally:
+        os.close(pinned)
+
+
 def _remove_tree(path):
     """Delete an agent folder once nothing from the agent is running."""
     if not os.path.lexists(path):
         return
     try:
-        os.chmod(path, 0o700)
-        # Make folders the agent locked removable. Very deep paths are left to
-        # rmtree, which walks by descriptor.
-        for directory, names, _ in os.walk(path):
+        _unlock(path)
+        # Both walks go by directory descriptor and never follow links.
+        for _, names, _, parent in os.fwalk(path):
             for name in names:
-                child = os.path.join(directory, name)
                 with contextlib.suppress(OSError):
-                    if not os.path.islink(child):
-                        os.chmod(child, 0o700)
+                    _unlock(name, parent)
         shutil.rmtree(path)
     except (OSError, RecursionError):
         raise AgentError("remove") from None
@@ -448,6 +475,13 @@ class Agent:
 
     ``config_extra``, ``env_extra`` and ``forward_extra`` (loopback port to Unix
     socket) reach the agent's server only, never ``prepare`` or ``run_step``.
+
+    With ``project_config=False`` OpenCode loads no configuration, instructions,
+    skills, plugins or MCP servers from the checkout, except that it still adds a
+    nested ``AGENTS.md`` when it reads a file beside or below it. Keep content
+    nobody reviewed out of such a checkout.
+
+    ``stop`` and ``cancel`` may be called from another thread.
     """
 
     def __init__(
@@ -463,6 +497,9 @@ class Agent:
         config_extra=None,
         env_extra=None,
         forward_extra=None,
+        budget=None,
+        run_budget=None,
+        project_config=True,
     ):
         if not all(_NAME.fullmatch(part) for part in (run, name)):
             raise AgentError("agent")
@@ -470,6 +507,7 @@ class Agent:
             config_extra, env_extra, forward_extra
         )
         self.name, self.route = name, route
+        self.project_config = bool(project_config)
         self.home = os.path.realpath(home or os.path.expanduser("~"))
         self.project = os.path.realpath(project)
         self.opencode = os.path.realpath(opencode)
@@ -483,10 +521,18 @@ class Agent:
         self._token = secrets.token_urlsafe(32)
         self._password = secrets.token_urlsafe(32)
         self._gids = set()
-        self._server = self._relay = self._original = None
+        self._launching = threading.Lock()  # one launch, or stopping, at a time
+        self._steps = set()  # commands running to completion
+        self._stops, self._cancelled = 0, False
+        self._server = self._relay = self._original = self._drain = None
         self._owned = False  # only a folder this object made may be removed
         self.state = "new"
         self.relay_stats, self.egress_events = {}, []
+        # Spending ceilings; agents of one run share the second one.
+        self.budget = budget or factory_relay.Budget()
+        self.run_budget = run_budget or factory_relay.run_budget(
+            os.path.dirname(self.directory)
+        )
 
     def __enter__(self):
         return self
@@ -516,6 +562,9 @@ class Agent:
         }
         for kind in ("config", "data", "cache", "state"):
             env[f"XDG_{kind.upper()}_HOME"] = os.path.join(box, kind)
+        if not self.project_config:
+            env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"  # also nested CLAUDE.md
         if os.path.isdir(os.path.join(venv, "bin")):
             env["VIRTUAL_ENV"] = venv
             paths.insert(0, os.path.join(venv, "bin"))
@@ -569,33 +618,51 @@ class Agent:
                 raise AgentError("survivors")
             self._gids.discard(gid)
 
+    def _check_stopped(self, stops):
+        if self._cancelled or stops != self._stops:
+            raise AgentError("stopped")
+
     def _run(
-        self, argv, *, timeout=600, limit=_OUTPUT_LIMIT, tail=False, stdin=None, **spec
+        self,
+        argv,
+        *,
+        timeout=600,
+        limit=_OUTPUT_LIMIT,
+        tail=False,
+        stdin=None,
+        stops=None,
+        **spec,
     ):
         """Run one command to completion inside the sandbox.
 
         Returns its status (None on timeout), bounded output and whether output
-        was cut. Nothing it started survives.
+        was cut. Nothing it started survives. ``stops`` is ``self._stops`` from
+        when the operation this belongs to began: a ``stop`` since then ends it.
         """
-        spec = self._spec(argv, **spec)
-        process = factory_sandbox.spawn(
-            spec,
-            stdin=subprocess.DEVNULL if stdin is None else stdin,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if tail else subprocess.DEVNULL,
-        )
+        stops = self._stops if stops is None else stops
+        with self._launching:
+            self._check_stopped(stops)
+            spec = self._spec(argv, **spec)
+            process = factory_sandbox.spawn(
+                spec,
+                stdin=subprocess.DEVNULL if stdin is None else stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if tail else subprocess.DEVNULL,
+            )
+            self._steps.add(process)
         output, cut = bytearray(), []
 
         def drain():
-            for chunk in iter(lambda: process.stdout.read1(65536), b""):
-                output.extend(chunk)
-                if len(output) > limit:
-                    cut.append(True)
-                    if tail:
-                        del output[:-limit]
-                    else:
-                        output.clear()
-                        process.kill()
+            with process.stdout:  # only this thread ever touches the stream
+                for chunk in iter(lambda: process.stdout.read1(65536), b""):
+                    output.extend(chunk)
+                    if len(output) > limit:
+                        cut.append(True)
+                        if tail:
+                            del output[:-limit]
+                        else:
+                            output.clear()
+                            process.terminate()
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
@@ -604,12 +671,11 @@ class Agent:
         except subprocess.TimeoutExpired:
             status = None
         finally:
-            process.kill()
-            process.wait()
-            # Also closes pipes held by anything left behind.
+            factory_sandbox.end(process)
+            self._steps.discard(process)
             self._reap(spec["gid"])
             reader.join(30)
-            process.stdout.close()
+        self._check_stopped(stops)
         return status, bytes(output), bool(cut)
 
     def _check_opencode(self):
@@ -619,7 +685,7 @@ class Agent:
         ):
             raise AgentError("opencode")
 
-    def _preflight(self):
+    def _preflight(self, stops):
         """Build the full sandbox once, so a missing feature refuses up front."""
         model = os.path.join(self._ctl, "preflight.sock")
         api = os.path.join(self._ctl, "preflight-api.sock")
@@ -632,6 +698,7 @@ class Agent:
                 env=_STEP_ENV,
                 forward={MODEL_PORT: model},
                 api_fd=listener.fileno(),
+                stops=stops,
             )
         os.unlink(model)
         os.unlink(api)
@@ -642,6 +709,7 @@ class Agent:
     def create(self, revision="HEAD"):
         """Refuse, or make the agent's private copy of one committed state."""
         self._require("new")
+        stops = self._stops
         factory_sandbox.check_host()
         factory_sandbox.check_layout(self.box, self.project, self.home)
         self._check_opencode()
@@ -657,8 +725,8 @@ class Agent:
                 os.makedirs(os.path.join(self.box, name), 0o700)
             os.mkdir(self._ctl, 0o700)
             os.mkdir(self._results, 0o700)
-            self._preflight()
-            self._copy()
+            self._preflight(stops)
+            self._copy(stops)
         except BaseException:
             self._reap()
             _remove_tree(self.directory)
@@ -666,7 +734,7 @@ class Agent:
         self.state = "ready"
         return Checkout(self._original.commit, self._original.dirty)
 
-    def _copy(self):
+    def _copy(self, stops):
         original = self._original
         setup = os.path.join(self.box, "setup")
         with open(os.path.join(setup, "refs"), "x", errors="surrogateescape") as handle:
@@ -689,6 +757,7 @@ class Agent:
                 env=_STEP_ENV,
                 stdin=pack,
                 timeout=1800,
+                stops=stops,
             )
         if status != 0:
             raise AgentError("clone")
@@ -701,6 +770,7 @@ class Agent:
         runs with that route open.
         """
         self._require("ready")
+        stops = self._stops
         path = os.path.join(self._ctl, "registry.sock")
         proxy = factory_relay.EgressProxy(path, factory_relay.REGISTRY_HOSTS)
         address = f"http://127.0.0.1:{PROXY_PORT}"
@@ -721,6 +791,7 @@ class Agent:
                     forward={PROXY_PORT: path},
                     timeout=timeout,
                     tail=True,
+                    stops=stops,
                 )
                 steps.append(
                     Step(tuple(argv), status, output.decode("utf-8", "replace"))
@@ -807,97 +878,159 @@ class Agent:
 
     # ---- server ---------------------------------------------------------------
     def opencode_config(self):
+        """The same shape for every route, so there is one place to extend it."""
         route = self.route
+        name = f"{route.provider}/{route.ident}"
+        if isinstance(route, factory_relay.CopilotRoute):
+            provider = self._copilot_provider(route)
+        else:
+            provider = self._api_provider(route)
         return {
             **self._config_extra,
             "update": "disable",
-            "model": f"{route.provider}/{route.model}",
-            "providers": {
-                route.provider: {
-                    "package": factory_relay.APIS[route.api].package,
-                    "settings": {
-                        "baseURL": f"http://127.0.0.1:{MODEL_PORT}/"
-                        + factory_relay.ROUTE,
-                        "apiKey": self._token,  # opens the relay, not the provider
-                    },
-                    "models": {
-                        route.model: {
-                            "name": route.model,
-                            "limit": {
-                                "context": route.context,
-                                "output": route.output,
-                            },
-                        }
-                    },
-                }
-            },
+            "model": name,
+            # Titles would otherwise ask for a cheaper catalog model.
+            "agents": {"title": {"model": name}},
+            "providers": {route.provider: provider},
         }
+
+    def _relay_url(self):
+        return f"http://127.0.0.1:{MODEL_PORT}/{factory_relay.ROUTE}"
+
+    def _api_provider(self, route):
+        model = {
+            "name": route.model,
+            "limit": {"context": route.context, "output": route.output},
+        }
+        if route.variants:
+            model["variants"] = list(route.variants)
+        return {
+            "package": factory_relay.APIS[route.api].package,
+            "settings": {
+                "baseURL": self._relay_url(),
+                "apiKey": self._token,  # opens the relay, not the provider
+            },
+            "models": {route.model: model},
+        }
+
+    def _copilot_provider(self, route):
+        """No sign-in inside the sandbox: only this model, pointed at the relay."""
+        settings = {
+            # Messages wants /v1 in its base URL, as in OpenCode's Copilot plugin.
+            "baseURL": self._relay_url() + ("/v1" if route.api == "anthropic" else ""),
+            "apiKey": self._token,
+        }
+        limit = {"context": route.context, "output": route.output}
+        if route.input:
+            limit["input"] = route.input
+        model = {
+            "name": route.ident,
+            "modelID": route.model,
+            "package": route.package,
+            "settings": settings,
+            "limit": limit,
+            "variants": list(route.variants),
+        }
+        if route.capabilities:
+            model["capabilities"] = route.capabilities
+        return {"settings": {"apiKey": self._token}, "models": {route.ident: model}}
 
     def start(self, *, timeout=90):
         """Start this agent's private, unmodified OpenCode server."""
         self._require("ready")
+        stops = self._stops
+        try:
+            with self._launching:
+                self._check_stopped(stops)
+                output = self._launch_server()
+            self._await_server(output, time.monotonic() + timeout)
+            with self._launching:
+                self._check_stopped(stops)
+                self._discard_output(self._server.stdout)
+            query = urlencode({"location[directory]": self.clone})
+            self._json("GET", "/api/location?" + query)
+        except BaseException:
+            stopped = self._cancelled or stops != self._stops
+            self.stop()
+            if stopped:
+                raise AgentError("stopped") from None
+            raise
+
+    def _launch_server(self):
+        """Start the relay and the server; return a descriptor of its output."""
         model = os.path.join(self._ctl, "model.sock")
-        self._relay = factory_relay.ModelRelay(model, self.route, self._token)
+        self._relay = factory_relay.ModelRelay(
+            model,
+            self.route,
+            self._token,
+            budgets=(self.budget, self.run_budget),
+        )
         env = {**self.environment(), **self._env_extra}
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
         self.state = "running"
+        api = os.path.join(self._ctl, "api.sock")
+        with factory_relay.unix_listener(api) as listener:
+            spec = self._spec(
+                [
+                    self.opencode,
+                    "serve",
+                    "--stdio",
+                    "--hostname",
+                    "127.0.0.1",
+                    "--port",
+                    str(SERVER_PORT),
+                ],
+                env=env,
+                cwd=self.clone,
+                forward={**self._forward_extra, MODEL_PORT: model},
+                api_fd=listener.fileno(),
+            )
+            # Closing stdin stops the server, also if this process dies.
+            self._server = factory_sandbox.spawn(
+                spec,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        # A copy, so that ``stop`` closing the stream cannot pull it from under
+        # the wait for the server.
+        return os.dup(self._server.stdout.fileno())
+
+    def _await_server(self, descriptor, deadline):
         try:
-            api = os.path.join(self._ctl, "api.sock")
-            with factory_relay.unix_listener(api) as listener:
-                spec = self._spec(
-                    [
-                        self.opencode,
-                        "serve",
-                        "--stdio",
-                        "--hostname",
-                        "127.0.0.1",
-                        "--port",
-                        str(SERVER_PORT),
-                    ],
-                    env=env,
-                    cwd=self.clone,
-                    forward={**self._forward_extra, MODEL_PORT: model},
-                    api_fd=listener.fileno(),
-                )
-                # Closing stdin stops the server, also if this process dies.
-                self._server = factory_sandbox.spawn(
-                    spec,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
-            self._await_server(time.monotonic() + timeout)
-        except BaseException:
-            self.stop()
-            raise
-
-    def _await_server(self, deadline):
-        descriptor = self._server.stdout.fileno()
-        received = b""
-        while b"\n" not in received:
-            left = deadline - time.monotonic()
-            if left <= 0 or len(received) > 65536:
-                raise AgentError("server")
-            if select.select([descriptor], [], [], min(left, 1))[0]:
-                chunk = os.read(descriptor, 4096)
-                if not chunk:
+            received = b""
+            while b"\n" not in received:
+                left = deadline - time.monotonic()
+                if left <= 0 or len(received) > 65536:
                     raise AgentError("server")
-                received += chunk
-        stream = self._server.stdout
+                if select.select([descriptor], [], [], min(left, 1))[0]:
+                    chunk = os.read(descriptor, 4096)
+                    if not chunk:
+                        raise AgentError("server")
+                    received += chunk
+        finally:
+            os.close(descriptor)
 
+    def spend(self):
+        """What this agent and its run have used of their budgets."""
+        return {"agent": self.budget.snapshot(), "run": self.run_budget.snapshot()}
+
+    def _discard_output(self, stream):
         def discard():
-            with contextlib.suppress(OSError, ValueError):
+            # Owns the stream: closing it from another thread would block while
+            # this one is reading.
+            with contextlib.suppress(OSError, ValueError), stream:
                 while stream.read1(65536):
                     pass
 
-        threading.Thread(target=discard, daemon=True).start()
-        query = urlencode({"location[directory]": self.clone})
-        self._json("GET", "/api/location?" + query)
+        self._drain = threading.Thread(target=discard, daemon=True)
+        self._drain.start()
 
     @property
     def alive(self):
-        return self._server is not None and self._server.poll() is None
+        server = self._server  # ``stop`` may run in another thread
+        return server is not None and server.poll() is None
 
     def request(self, method, path, body=None, *, timeout=60, limit=_REPLY_LIMIT):
         """One bounded request to the agent's server; its reply is untrusted."""
@@ -950,12 +1083,14 @@ class Agent:
             raise AgentError("api")
         return base + session + suffix
 
-    def session(self, *, agent="build", permissions=None):
+    def session(self, *, agent="build", permissions=None, variant=None):
         body = {
             "location": {"directory": self.clone},
             "agent": agent,
-            "model": {"providerID": self.route.provider, "id": self.route.model},
+            "model": {"providerID": self.route.provider, "id": self.route.ident},
         }
+        if variant is not None:
+            body["model"]["variant"] = variant
         if permissions is not None:
             body["permissions"] = permissions
         reply = self._json("POST", "/api/session", body)
@@ -1004,38 +1139,57 @@ class Agent:
         return data
 
     def stop(self):
-        """Stop the server and every process the agent ever started."""
-        if self._server is not None:
-            server = self._server
-            with contextlib.suppress(OSError):
-                server.stdin.close()
-            try:
-                server.wait(10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-            server.stdout.close()
-            self._server = None
-        if self._relay is not None:  # close the way out before sweeping
-            self._relay.close()
-            self.relay_stats = self._relay.stats
-            self._relay = None
-        self._reap()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(self._ctl, "api.sock"))
-        if self.state == "running":
-            self.state = "stopped"
+        """Stop the server and every process the agent ever started.
+
+        Another thread may call this while a command runs: the command is killed
+        and the operation it belongs to raises ``AgentError("stopped")``.
+        Operations begun afterwards work as usual; ``cancel`` rules them out.
+        """
+        with self._launching:
+            self._stops += 1
+            if self._relay is not None:  # first close the way out
+                self._relay.close()
+                self.relay_stats = self._relay.stats
+                self._relay = None
+            for process in list(self._steps):
+                factory_sandbox.end(process)
+            server, self._server = self._server, None
+            if server is not None:
+                with contextlib.suppress(OSError):
+                    server.stdin.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    server.wait(10)
+                factory_sandbox.end(server)
+            self._reap()
+            # Pipes last, once nothing can hold the other end.
+            if self._drain is not None:
+                self._drain.join(5)
+                self._drain = None
+            elif server is not None:
+                server.stdout.close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(self._ctl, "api.sock"))
+            if self.state == "running":
+                self.state = "stopped"
+
+    def cancel(self):
+        """``stop``, and never launch anything for this agent again."""
+        self._cancelled = True
+        self.stop()
 
     # ---- results ----------------------------------------------------------------
     def collect(self, *, commit_leftovers=False):
         """Return the agent's commits as a checked ``git bundle``."""
         self._require("ready", "stopped")
+        stops = self._stops
         self._reap()
         base = self._original.commit
         bundle_path = os.path.join(self._results, "result.bundle")
         flag = "1" if commit_leftovers else "0"
         status, output, cut = self._run(
-            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag], env=_STEP_ENV
+            ["/bin/sh", "-c", _STATUS_SCRIPT, "sh", base, flag],
+            env=_STEP_ENV,
+            stops=stops,
         )
         lines = output.decode("ascii", "replace").split()
         if status != 0 or cut or not lines or not lines[-1].isdigit():
@@ -1063,18 +1217,19 @@ class Agent:
             env=_STEP_ENV,
             timeout=1800,
             limit=_BUNDLE_LIMIT,
+            stops=stops,
         )
         if status != 0 or cut:
             raise AgentError("bundle")
         try:
             factory_result.bundle_prerequisites(data)
-            return self._review_bundle(data, bundle_path, uncommitted)
+            return self._review_bundle(data, bundle_path, uncommitted, stops)
         except (ValueError, KeyError, RecursionError, OSError):
             raise AgentError("bundle") from None
         finally:
             _remove_tree(self._review)
 
-    def _review_bundle(self, data, bundle_path, uncommitted):
+    def _review_bundle(self, data, bundle_path, uncommitted, stops):
         original = self._original
         _remove_tree(self._review)
         for name in ("tmp", "setup"):
@@ -1100,6 +1255,7 @@ class Agent:
                 stdin=pack,
                 timeout=1800,
                 limit=_REVIEW_LIMIT,
+                stops=stops,
             )
         if status != 0 or cut:
             raise ValueError("bundle check failed")

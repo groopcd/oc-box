@@ -328,7 +328,7 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   incompatible record shape needs a new file name, not an edit in place.
 - **Factory agent sandbox (`factory_sandbox.py`, `factory_relay.py`,
   `factory_agent.py`, `factory_result.py`):** An agent runs stock OpenCode in
-  private user, mount, network, IPC and UTS namespaces, with Landlock ABI 9
+  private user, mount, network, IPC, UTS and PID namespaces, with Landlock ABI 9
   (Linux 7.1) and a seccomp filter. Every step must succeed or nothing runs;
   never add a weaker fallback. The project, the workspace home (except listed
   toolchain folders), added volumes and private system files are hidden, and
@@ -337,14 +337,75 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets. The relay holds the model key,
     forwards only allowlisted, re-serialized requests (no provider-side tools or
-    remote URLs) and refuses OAuth sign-ins. Package registries are reachable
+    remote URLs) and refuses other OAuth sign-ins. Package registries are reachable
     only during preparation, before the agent first starts.
+  - GitHub Copilot uses the workspace sign-in only through `CopilotRoute`: an
+    exact Copilot API host and its one inference path (the host also serves
+    GitHub's MCP server and agent APIs), headers rebuilt from scratch, and the
+    token never in an agent's config, environment, files or logs.
+  - Every request is charged to the agent's budget and its run's shared budget
+    before it is sent, reserving at least the model's output limit, and runs in
+    parallel only while the budget covers each request at its worst; one that must
+    wait is held in the relay, keeping no request or parsing slot, and dropped if
+    its client leaves or the relay closes.
+  - Answer refusals so that only sign-in problems read as one: OpenCode treats
+    every 401 and 403 as such and retries only rate limits (429 waiting or busy,
+    402 budget used up, 400 refused request). Unknown cost
+    counts as the reservation. Never leave a relay without a budget, and report
+    a spent budget from the relay's own codes, not from OpenCode's error type.
   - Never run host Git or any unsandboxed process in an agent's folder, and
     never read a file there by path. Results leave as a bundle from the
     sandbox's standard output, checked in a second throwaway sandbox.
-  - Stop every process of a launch before collecting or removing its folder;
-    keep the folder if that cannot be confirmed. Server replies, exports, paths
-    and command output are untrusted. OpenCode prompts are not a boundary.
+  - End a launch by ending its PID namespace's first process, never by listing
+    and killing processes; it also ends when the coordinator or launcher dies.
+    Confirm that no thread is left before collecting or removing its folder, and
+    keep the folder if that cannot be confirmed. `/proc` keeps outer process IDs
+    (a new one cannot be mounted), so `ps`, `pkill` and `psutil` fail inside.
+  - `stop` may come from another thread: every launch takes the same lock, and a
+    command it kills makes its operation raise instead of returning a result.
+  - `project_config=False` is for reviewers. OpenCode still adds a nested
+    `AGENTS.md` near files it reads, so their checkout must stay at the base.
+  - A variant of a key-based model may only select options; never copy its
+    headers or connection settings into the sandbox.
+  - Change permissions in agent folders only through descriptors that pin a
+    real directory. Never close a pipe another thread reads, and cut the relay
+    before stopping an agent.
+  - Server replies, exports, paths and command output are untrusted. OpenCode
+    prompts are not a boundary.
+- **Factory orchestrator (`factory_orch*.py`, `factory_engine*.py`,
+  `factory_note.py`):** The host coordinator makes every decision; the engine in
+  the workspace container only runs agents and reports. Everything it reports is
+  untrusted: validate it, clip it and render it as plain text.
+  - Model keys never reach the host. `factory_engine.read_provider_secret` is the
+    only code that reads a secret, and only the chosen provider's. Catalog
+    entries lose configured keys, headers and request bodies on arrival, and
+    listing decides support without reading any secret. Without a stored active
+    sign-in, Copilot takes `COPILOT_GITHUB_TOKEN` only, never `GH_TOKEN` or
+    `GITHUB_TOKEN`.
+  - Allow nothing the user could not read in full: `once` and `run` need the
+    action and every resource displayed unclipped, `run` also every pattern,
+    and the question must be among those shown. Quote each line of an agent's
+    note so it cannot pose as another message.
+  - Match grant wildcards without backtracking.
+  - Find the detached coordinator with `orch_snapshot`; the legacy `snapshot`
+    fails once the launching window is gone.
+  - Persist only run facts (`factory/orch-v1.json`): never goals, titles, plans,
+    notes, commands, grants, output or keys, there or in logs. Nothing resumes
+    after a restart, and `ready` results are derived from disk again.
+  - Never resend after an unconfirmed prompt, reply or apply; only the user's
+    answer to that question repeats a reply. A turn is over only when every sent
+    prompt was seen, no input waits and nothing is pending.
+  - A run's time counts while its turn goes on and no question holds it.
+  - `removed` records that the engine confirmed a finished run's folder is gone;
+    otherwise a later coordinator tries again.
+  - Session rules deny each Code Mode tool family by name: those tools run even
+    with `execute` denied. Reviewers run with project configuration disabled.
+  - A note's sender is the socket it arrived on. Only builders get a network
+    gate; approval is enforced there, outside the agent.
+  - Apply and recovery run only on the user's request, under workspace
+    admission; persist `applying` first and never exit while either writes.
+  - Hold the owner's lease only while a run works or waits. A changed container
+    or stop request fails those runs.
 - **Factory code proposals (`factory_edit.py`, `factory_native.py`):** The
   proposal reads exactly one regular Python blob from the admitted full commit
   and literal path, skipping the working tree and index. Verify the commit,

@@ -275,6 +275,11 @@ def _factory_client():
         return None
 
 
+def _factory_orch():
+    module = f"{__package__}.web_manager_orch" if __package__ else "web_manager_orch"
+    return import_module(module)
+
+
 def _factory_text(value, limit):
     if type(value) is str and len(value) <= limit and value.isprintable():
         try:
@@ -1946,6 +1951,36 @@ class AttachedStudioOwner:
         )
         check()
         return {"factory": value}
+
+    def live_orch_read(self, text, *, check):
+        """Answer the orchestrator view for this verified local workspace."""
+        check()
+        client = _factory_client() if self._factory_local else None
+        value = (
+            _factory_orch().read(
+                client, self.owner.box.state_root(), self.identity.workspace_id, text
+            )
+            if client
+            else None
+        )
+        check()
+        return {"orch": value}
+
+    def live_orch_write(self, text, *, check):
+        check()
+        client = _factory_client() if self._factory_local else None
+        if client is None:
+            return {"orch": {"status": "refused"}}
+        return {
+            "orch": _factory_orch().write(
+                client,
+                self.owner.box,
+                self.owner.path,
+                self.data,
+                self.identity.workspace_id,
+                text,
+            )
+        }
 
     def _factory_models(self, client, generation, check):
         read_models = getattr(client, "read_models", None)

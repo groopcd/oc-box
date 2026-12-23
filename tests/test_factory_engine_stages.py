@@ -1,0 +1,780 @@
+import base64
+import json
+import os
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from oc_box import factory_engine_stages as stages
+
+
+GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/nonexistent",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "User",
+    "GIT_AUTHOR_EMAIL": "user@example.invalid",
+    "GIT_COMMITTER_NAME": "User",
+    "GIT_COMMITTER_EMAIL": "user@example.invalid",
+}
+SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(stages.__file__)))
+
+
+def git(repository, *args):
+    return subprocess.run(
+        ["git", "-C", str(repository), *args],
+        env=GIT_ENV,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def snapshot(root):
+    """The working tree as a user sees it, including file identity and times."""
+    found = {}
+    for directory, names, files in os.walk(root):
+        if directory == str(root):  # Git's own folder, wherever it is
+            names[:] = [name for name in names if name not in (".git", ".repo")]
+        for name in [*names, *files]:
+            path = os.path.join(directory, name)
+            info = os.lstat(path)
+            key = os.path.relpath(path, root)
+            if os.path.islink(path):
+                found[key] = ("link", os.readlink(path), info.st_ino)
+            elif os.path.isdir(path):
+                found[key] = ("dir", info.st_mode)
+            else:
+                found[key] = (
+                    info.st_mode,
+                    info.st_ino,
+                    info.st_mtime_ns,
+                    Path(path).read_bytes(),
+                )
+    return found
+
+
+def encode(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+class CheckoutFixture(unittest.TestCase):
+    FILES = {
+        "app.py": b"value = 1\n",
+        "keep.txt": b"keep\n",
+        "old/name.txt": b"moved\n",
+        "gone/deep/only.txt": b"delete me\n",
+        "tool.sh": b"#!/bin/sh\n",
+        "blob.bin": b"\x00\x01\x02",
+        "becomes-folder": b"file\n",
+        "becomes-file/inside.txt": b"inside\n",
+        ".gitignore": b".env\n",
+    }
+
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="oc-box-apply-")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        git(self.project, "init", "-q", "-b", "main")
+        for name, data in self.FILES.items():
+            self.write(name, data)
+        os.symlink("app.py", self.project / "alias")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "base")
+        self.base = git(self.project, "rev-parse", "HEAD")
+
+    def write(self, name, data):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def committed(self, path):
+        line = git(self.project, "ls-tree", self.base, "--", path)
+        if not line:
+            return None
+        mode, kind, oid = line.split("\t")[0].split(" ")
+        return None if kind == "tree" else [mode, oid]
+
+    def payload(self, *changes):
+        """``(path, data)`` writes, ``(path, None)`` deletes, ``(path, data, mode)``."""
+        entries = []
+        for path, data, *mode in changes:
+            mode = mode[0] if mode else "100644"
+            entries.append(
+                {
+                    "path": path,
+                    "old": self.committed(path),
+                    "new": None if data is None else [mode, encode(data)],
+                }
+            )
+        return {"version": 1, "base": self.base, "entries": entries}
+
+    def everything(self):
+        """One change of every supported kind."""
+        return self.payload(
+            ("app.py", b"value = 2\n"),
+            ("new/nested/file.py", b"print()\n"),
+            ("old/name.txt", None),
+            ("renamed/name.txt", b"moved\n"),
+            ("gone/deep/only.txt", None),
+            ("tool.sh", b"#!/bin/sh\n", "100755"),
+            ("blob.bin", b"\x00\xff" * 100),
+            ("alias", b"keep.txt", "120000"),
+            ("becomes-folder", None),
+            ("becomes-folder/child.txt", b"child\n"),
+            ("becomes-file/inside.txt", None),
+            ("becomes-file", b"now a file\n"),
+        )
+
+    def apply(self, payload):
+        return stages.apply(str(self.project), payload, stages.digest(payload))
+
+    def assert_refused(self, code, payload, paths=None):
+        before = snapshot(self.project)
+        with self.assertRaises(stages.ApplyError) as raised:
+            self.apply(payload)
+        self.assertEqual(raised.exception.code, code)
+        if paths is not None:
+            self.assertEqual(raised.exception.paths, paths)
+        self.assertEqual(snapshot(self.project), before)
+        return raised.exception
+
+    def assert_no_leftovers(self):
+        self.assertFalse((self.project / ".git/oc-box-apply").exists())
+
+
+class ApplyTests(CheckoutFixture):
+    def test_every_kind_of_change_lands_uncommitted_and_unstaged(self):
+        os.chmod(self.project / "app.py", 0o600)
+        self.write("notes-of-mine.txt", b"untracked\n")
+        self.write("keep.txt", b"my own edit\n")
+        reply = self.apply(self.everything())
+
+        self.assertEqual(reply["state"], "applied")
+        self.assertIn("gone/deep/only.txt", reply["removed"])
+        project = self.project
+        self.assertEqual((project / "app.py").read_bytes(), b"value = 2\n")
+        self.assertEqual((project / "app.py").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((project / "new/nested/file.py").read_bytes(), b"print()\n")
+        self.assertEqual((project / "renamed/name.txt").read_bytes(), b"moved\n")
+        self.assertFalse((project / "old").exists())
+        self.assertFalse((project / "gone").exists())
+        self.assertTrue(os.access(project / "tool.sh", os.X_OK))
+        self.assertEqual((project / "blob.bin").read_bytes(), b"\x00\xff" * 100)
+        self.assertEqual(os.readlink(project / "alias"), "keep.txt")
+        self.assertEqual(
+            (project / "becomes-folder/child.txt").read_bytes(), b"child\n"
+        )
+        self.assertEqual((project / "becomes-file").read_bytes(), b"now a file\n")
+        # The user's own unrelated work is untouched; nothing is staged.
+        self.assertEqual((project / "keep.txt").read_bytes(), b"my own edit\n")
+        self.assertEqual(git(project, "diff", "--cached", "--name-only"), "")
+        self.assertEqual(git(project, "rev-parse", "HEAD"), self.base)
+        self.assert_no_leftovers()
+        with self.assertRaises(stages.ApplyError) as raised:
+            self.apply(self.payload(("app.py", b"value = 3\n")))
+        self.assertEqual(raised.exception.code, "dirty")
+
+    def test_only_the_exact_approved_digest_applies(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        approved = stages.digest(payload)
+        for change in (
+            {"path": "keep.txt", "old": self.committed("keep.txt")},
+            {"new": ["100644", encode(b"value = 3\n")]},
+            {"new": ["100755", encode(b"value = 2\n")]},
+        ):
+            with self.subTest(change=change):
+                other = json.loads(json.dumps(payload))
+                other["entries"][0].update(change)
+                with self.assertRaises(stages.ApplyError) as raised:
+                    stages.apply(str(self.project), other, approved)
+                self.assertEqual(raised.exception.code, "digest")
+        for wrong in ("", "0" * 64, None):
+            with self.assertRaises(stages.ApplyError):
+                stages.apply(str(self.project), payload, wrong)
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+
+    def test_a_moved_head_is_refused(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        git(self.project, "commit", "-qm", "more", "--allow-empty")
+        self.assert_refused("moved", payload)
+
+    def test_changes_to_affected_paths_are_never_overwritten(self):
+        def edit():
+            self.write("app.py", b"mine\n")
+
+        def stage_only():
+            self.write("app.py", b"mine\n")
+            git(self.project, "add", "app.py")
+            self.write("app.py", b"value = 1\n")
+
+        def delete():
+            os.unlink(self.project / "app.py")
+
+        def chmod():
+            os.chmod(self.project / "app.py", 0o755)
+
+        def become_link():
+            os.unlink(self.project / "app.py")
+            os.symlink("keep.txt", self.project / "app.py")
+
+        def line_endings():
+            self.write("app.py", b"value = 1\r\n")
+
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", None))
+        for change in (edit, stage_only, delete, chmod, become_link, line_endings):
+            with self.subTest(change=change.__name__):
+                git(self.project, "reset", "-q", "--hard")
+                change()
+                self.assert_refused("dirty", payload, ["app.py"])
+
+    def test_untracked_and_ignored_files_are_in_the_way(self):
+        for name, payload in (
+            ("new.txt", self.payload(("new.txt", b"theirs\n"))),
+            (".env", self.payload((".env", b"theirs\n"))),
+            (
+                "becomes-file/mine.txt",
+                self.payload(
+                    ("becomes-file/inside.txt", None), ("becomes-file", b"x\n")
+                ),
+            ),
+        ):
+            with self.subTest(name=name):
+                self.write(name, b"SYNTHETIC-USER-DATA\n")
+                self.assert_refused("untracked", payload)
+                os.unlink(self.project / name)
+        self.write("folder", b"mine\n")
+        self.assert_refused("untracked", self.payload(("folder/a.txt", b"x\n")))
+
+    def test_hostile_paths_are_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        for path, code in (
+            (".git/config", "unsafe"),
+            (".GIT/hooks/post-checkout", "unsafe"),
+            ("sub/.git/config", "unsafe"),
+            (".git./config", "unsafe"),
+            (".g\u200cit/config", "unsafe"),
+            (".git::$INDEX_ALLOCATION/config", "unsafe"),
+            ("git~1/config", "unsafe"),
+            ("../outside/x", "unsafe"),
+            ("a/../../outside/x", "unsafe"),
+            (str(outside / "x"), "unsafe"),
+            ("a//b", "unsafe"),
+            ("./a", "unsafe"),
+            ("bad\nname", "unsafe"),
+            ("bidi\u202ename", "unsafe"),
+            ("bytes\udcff", "unsafe"),
+            (".gitmodules", "submodule"),
+        ):
+            with self.subTest(path=path):
+                payload = {
+                    "version": 1,
+                    "base": self.base,
+                    "entries": [
+                        {"path": path, "old": None, "new": ["100644", encode(b"x")]}
+                    ],
+                }
+                self.assert_refused(code, payload)
+        self.assert_refused(
+            "submodule", self.payload(("vendor", self.base.encode(), "160000"))
+        )
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_nothing_is_written_through_a_link_or_into_a_nested_repository(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        os.symlink(outside, self.project / "escape")
+        self.assert_refused("symlink", self.payload(("escape/x", b"x\n")))
+        nested = self.project / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        self.assert_refused("submodule", self.payload(("nested/x", b"x\n")))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_new_links_must_stay_inside_the_checkout(self):
+        os.symlink(self.root, self.project / "escape")
+        for target in (
+            b"/etc/passwd",
+            b"../outside",
+            b"old/../../outside",
+            b"..",
+            b".git/config",
+            b"escape/x",
+            b"escape",
+            b"link",
+        ):
+            with self.subTest(target=target):
+                self.assert_refused("symlink", self.payload(("link", target, "120000")))
+        self.assert_refused(
+            "symlink",
+            self.payload(("one", b"two/x", "120000"), ("two", b"old", "120000")),
+        )
+        self.apply(self.payload(("old/link", b"../app.py", "120000")))
+        self.assertEqual((self.project / "old/link").read_bytes(), b"value = 1\n")
+
+    def test_checkout_configuration_and_new_attributes_run_nothing(self):
+        marker = self.root / "ran"
+        command = f"touch {marker}; cat"
+        for key in ("filter.evil.clean", "filter.evil.smudge", "core.fsmonitor"):
+            git(self.project, "config", key, command)
+        hook = self.project / ".git/hooks/post-index-change"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        hook.chmod(0o755)
+        self.apply(
+            self.payload(
+                (".gitattributes", b"* filter=evil\n"), ("app.py", b"value = 2\n")
+            )
+        )
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\n")
+        self.assertFalse(marker.exists())
+
+    def test_a_half_done_git_operation_is_refused(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge"):
+            with self.subTest(name=name):
+                marker = self.project / ".git" / name
+                marker.write_text(self.base + "\n")
+                self.assert_refused("operation", payload)
+                marker.unlink()
+
+    def test_a_second_apply_on_the_same_checkout_is_busy(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        with stages._locked(str(self.project)):
+            self.assert_refused("busy", payload)
+
+    def test_malformed_requests_are_refused(self):
+        good = self.payload(("app.py", b"value = 2\n"))
+        entry = good["entries"][0]
+        for bad in (
+            None,
+            {},
+            {**good, "version": 2},
+            {**good, "base": "HEAD"},
+            {**good, "entries": []},
+            {**good, "entries": [entry, entry]},
+            {**good, "entries": [{**entry, "new": ["100600", ""]}]},
+            {**good, "entries": [{**entry, "new": ["100644", "!!"]}]},
+            {**good, "entries": [{**entry, "old": None, "new": None}]},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(stages.ApplyError) as raised:
+                    stages.apply(str(self.project), bad, "0" * 64)
+                self.assertEqual(raised.exception.code, "request")
+        # A payload that misstates the base commit is refused.
+        lie = json.loads(json.dumps(good))
+        lie["entries"][0]["old"] = self.committed("keep.txt")
+        self.assert_refused("request", lie)
+
+
+class InterruptionTests(CheckoutFixture):
+    def fail_on(self, name, number, error):
+        real = getattr(os, name)
+        calls = []
+
+        def replacement(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == number:
+                raise error
+            return real(*args, **kwargs)
+
+        return unittest.mock.patch.object(os, name, replacement)
+
+    def test_a_failure_at_any_step_leaves_the_checkout_as_it_was(self):
+        payload = self.everything()
+        before = snapshot(self.project)
+        failures = 0
+        for name in ("rename", "rmdir", "mkdir", "link", "symlink", "fsync"):
+            for number in range(1, 60):
+                with self.subTest(name=name, number=number):
+                    try:
+                        with self.fail_on(name, number, OSError(28, "full")):
+                            self.apply(payload)
+                    except stages.ApplyError as error:
+                        self.assertIn(error.code, ("failed", "filesystem"))
+                        self.assertEqual(snapshot(self.project), before)
+                        self.assert_no_leftovers()
+                        failures += 1
+                        continue
+                # Past the last call of this kind: put the checkout back.
+                git(self.project, "reset", "-q", "--hard")
+                git(self.project, "clean", "-qfd")
+                before = snapshot(self.project)
+                break
+        self.assertGreater(failures, 40)
+
+    def test_an_interrupt_is_rolled_back_and_passed_on(self):
+        before = snapshot(self.project)
+        with self.fail_on("link", 4, KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.apply(self.everything())
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_an_edit_made_during_apply_survives(self):
+        real = os.rename
+
+        def edit_first(source, target, **kwargs):
+            if source == "app.py":
+                self.write("app.py", b"saved just now\n")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "rename", edit_first):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(self.everything())
+        self.assertEqual(raised.exception.code, "dirty")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"saved just now\n")
+        self.assertEqual((self.project / "old/name.txt").read_bytes(), b"moved\n")
+        self.assert_no_leftovers()
+
+    def test_a_file_that_appears_during_apply_is_not_overwritten(self):
+        real = os.link
+
+        def appear(source, target, **kwargs):
+            if target == "file.py":
+                self.write("new/nested/file.py", b"appeared\n")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", appear):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(self.everything())
+        self.assertEqual(raised.exception.code, "untracked")
+        self.assertEqual(
+            (self.project / "new/nested/file.py").read_bytes(), b"appeared\n"
+        )
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 1\n")
+        self.assert_no_leftovers()
+
+    def test_a_commit_made_during_apply_rolls_it_back(self):
+        real = os.link
+
+        def commit(source, target, **kwargs):
+            if target == "file.py":
+                git(self.project, "commit", "-qm", "meanwhile", "--allow-empty")
+            return real(source, target, **kwargs)
+
+        before = snapshot(self.project)
+        with unittest.mock.patch.object(os, "link", commit):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(self.everything())
+        self.assertEqual(raised.exception.code, "moved")
+        self.assertEqual(snapshot(self.project), before)
+
+    def process(self, payload, signal_name, number):
+        """Apply in a child that signals itself at the given hard link."""
+        script = (
+            "import json, os, signal, sys\n"
+            f"sys.path.insert(0, {SOURCE!r})\n"
+            "from oc_box import factory_engine_stages as stages\n"
+            "real, seen = os.link, []\n"
+            "def link(*a, **k):\n"
+            "    seen.append(1)\n"
+            f"    if len(seen) == {number}:\n"
+            f"        os.kill(os.getpid(), signal.{signal_name})\n"
+            "    return real(*a, **k)\n"
+            "os.link = link\n"
+            "payload = json.load(sys.stdin)\n"
+            "try:\n"
+            f"    stages.apply({str(self.project)!r}, payload, stages.digest(payload))\n"
+            "except KeyboardInterrupt:\n"
+            "    print('interrupted')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script],
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            timeout=120,
+        )
+
+    def test_an_interrupted_process_rolls_back(self):
+        before = snapshot(self.project)
+        done = self.process(self.everything(), "SIGINT", 4)
+        self.assertEqual(done.stdout, b"interrupted\n")
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_a_killed_apply_blocks_until_it_is_recovered(self):
+        before = snapshot(self.project)
+        payload = self.everything()
+        # The first link is the hard link check, before anything has moved.
+        for number in range(1, 9):
+            with self.subTest(number=number):
+                done = self.process(payload, "SIGKILL", number)
+                self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+                if number > 1:
+                    self.assertNotEqual(snapshot(self.project), before)
+                    with self.assertRaises(stages.ApplyError) as raised:
+                        self.apply(payload)
+                    self.assertEqual(raised.exception.code, "interrupted")
+                    self.assertEqual(
+                        stages.recover(str(self.project))["state"], "restored"
+                    )
+                else:
+                    stages.recover(str(self.project))
+                self.assertEqual(snapshot(self.project), before)
+                self.assert_no_leftovers()
+        self.assertEqual(stages.recover(str(self.project))["state"], "clean")
+        self.assertEqual(self.apply(payload)["state"], "applied")
+
+    def test_recovery_keeps_what_the_user_changed_since(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 3)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        self.write("app.py", b"edited after the crash\n")
+        reply = stages.recover(str(self.project))
+        self.assertEqual(
+            reply,
+            {"state": "restored", "head": None, "kept": ["app.py"], "saved": []},
+        )
+        self.assertEqual(
+            (self.project / "app.py").read_bytes(), b"edited after the crash\n"
+        )
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"keep\n")
+        self.assert_no_leftovers()
+
+    def test_two_versions_of_the_users_content_are_both_kept(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        done = self.process(payload, "SIGKILL", 2)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        # A late write through an open handle, then a new file in its place.
+        (self.project / ".git/oc-box-apply/old/0").write_bytes(b"late write\n")
+        self.write("app.py", b"newer\n")
+        reply = stages.recover(str(self.project))
+        ((path, place),) = reply["saved"]
+        self.assertEqual((reply["state"], path), ("restored", "app.py"))
+        self.assertEqual((self.project / ".git" / place).read_bytes(), b"late write\n")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"newer\n")
+        self.assert_no_leftovers()
+
+    def test_a_save_during_apply_never_blocks_later_ones(self):
+        payload = self.payload(("app.py", b"value = 2\n"), ("keep.txt", b"new\n"))
+        real = os.link
+
+        def edit_in_place(source, target, **kwargs):
+            if target == "keep.txt" and source.isdigit():
+                self.write("app.py", b"value = 2\nmine\n")  # our new file
+                self.write("keep.txt", b"also mine\n")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", edit_in_place):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(payload)
+        self.assertEqual(raised.exception.code, "kept")
+        self.assertEqual(raised.exception.paths, ["app.py"])
+        self.assertEqual((self.project / "app.py").read_bytes(), b"value = 2\nmine\n")
+        self.assertEqual((self.project / "keep.txt").read_bytes(), b"also mine\n")
+        self.assert_no_leftovers()
+        self.assert_refused("dirty", payload)
+        git(self.project, "reset", "-q", "--hard")
+        self.assertEqual(self.apply(payload)["state"], "applied")
+
+
+class HardeningTests(CheckoutFixture):
+    def test_a_journal_too_large_to_read_back_is_refused_before_moving(self):
+        with unittest.mock.patch.object(stages, "_JOURNAL_LIMIT", 200):
+            self.assert_refused("limit", self.everything())
+        self.assert_no_leftovers()
+
+    def test_rollback_does_not_depend_on_the_journal_file(self):
+        before = snapshot(self.project)
+        real = os.link
+
+        def damage(source, target, **kwargs):
+            if target == "file.py":
+                (self.project / ".git/oc-box-apply/journal").write_text("{")
+                raise OSError(28, "full")
+            return real(source, target, **kwargs)
+
+        with unittest.mock.patch.object(os, "link", damage):
+            with self.assertRaises(stages.ApplyError) as raised:
+                self.apply(self.everything())
+        self.assertEqual(raised.exception.code, "failed")
+        self.assertEqual(snapshot(self.project), before)
+        self.assert_no_leftovers()
+
+    def test_a_damaged_journal_is_reported_and_never_guessed_at(self):
+        stage = self.project / ".git/oc-box-apply"
+        stage.mkdir()
+        for text in ("{", "[]", '{"state": "applying", "ops": [{}]}'):
+            with self.subTest(text=text):
+                (stage / "journal").write_text(text)
+                with self.assertRaises(stages.ApplyError) as raised:
+                    stages.recover(str(self.project))
+                self.assertEqual(raised.exception.code, "incomplete")
+                self.assertTrue((stage / "journal").exists())
+
+    def test_paths_too_deep_or_long_to_write_are_refused(self):
+        for path in ("d/" * 70 + "f", "zz/" + "n" * 300, "/".join(["n" * 200] * 11)):
+            with self.subTest(path=path[:20]):
+                payload = {
+                    "version": 1,
+                    "base": self.base,
+                    "entries": [
+                        {
+                            "path": "app.py",
+                            "old": self.committed("app.py"),
+                            "new": None,
+                        },
+                        {"path": path, "old": None, "new": ["100644", encode(b"x")]},
+                    ],
+                }
+                self.assert_refused("unsafe", payload)
+        self.assert_no_leftovers()
+
+    def test_a_folder_git_would_read_as_a_repository_is_refused(self):
+        config = b'[core]\n\tpager = "touch ran; cat"\n'
+        head = ("vendor/HEAD", b"ref: refs/heads/main\n")
+        for extra in (
+            (("vendor/objects/keep", b""), ("vendor/refs/keep", b"")),
+            (("vendor/commondir", b"../elsewhere\n"),),
+        ):
+            with self.subTest(extra=extra):
+                payload = self.payload(head, ("vendor/config", config), *extra)
+                self.assert_refused("bare", payload)
+        # One that is already committed may not be reconfigured either.
+        for name, data in (head, ("fixture/objects/k", b""), ("fixture/refs/k", b"")):
+            self.write(name.replace("vendor", "fixture"), data)
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-qm", "fixture")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        self.assert_refused("bare", self.payload(("fixture/config", config)))
+        self.assert_refused("bare", self.payload(("fixture/hooks/x", b"x\n")))
+
+    def test_the_git_folder_is_protected_under_any_name(self):
+        git(
+            self.project,
+            "init",
+            "-q",
+            "--separate-git-dir",
+            str(self.project / ".repo"),
+        )
+        hook = (".repo/hooks/pre-commit", b"#!/bin/sh\n", "100755")
+        self.assert_refused("unsafe", self.payload(hook))
+        for target in (b".repo/config", b".repo"):  # nor a link leading there
+            self.assert_refused("symlink", self.payload(("way", target, "120000")))
+        self.assertFalse((self.project / ".repo/hooks/pre-commit").exists())
+
+    def acl(self, *entries):
+        return struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perm, who) for tag, perm, who in entries
+        )
+
+    def test_access_rules_and_attributes_survive_or_apply_refuses(self):
+        anyone = 0xFFFFFFFF
+        rules = self.acl(
+            (1, 6, anyone), (2, 6, 65534), (4, 0, anyone), (16, 6, anyone), (32, 0, 0)
+        )
+        rules = rules[:-4] + struct.pack("<I", anyone)
+        target = self.project / "app.py"
+        try:
+            os.setxattr(target, "system.posix_acl_access", rules)
+            os.setxattr(target, "user.note", b"keep")
+        except OSError:
+            self.skipTest("this filesystem has no access rules")
+        before = (target.stat().st_mode, os.getxattr(target, "system.posix_acl_access"))
+        self.apply(self.payload(("app.py", b"value = 2\n")))
+        self.assertEqual(
+            (target.stat().st_mode, os.getxattr(target, "system.posix_acl_access")),
+            before,
+        )
+        self.assertEqual(os.getxattr(target, "user.note"), b"keep")
+        # A new file would not inherit a folder's default rules: refuse.
+        (self.project / "private").mkdir()
+        os.setxattr(self.project / "private", "system.posix_acl_default", rules)
+        self.assert_refused("attributes", self.payload(("private/new", b"x\n")))
+
+    def test_an_unfinished_apply_keeps_the_name_of_its_result(self):
+        payload = self.payload(("app.py", b"value = 2\n"))
+        with unittest.mock.patch.object(stages, "_discard", lambda descriptor: None):
+            stages.apply(
+                str(self.project), payload, stages.digest(payload), head="a" * 40
+            )
+        reply = stages.recover(str(self.project))
+        self.assertEqual((reply["state"], reply["head"]), ("applied", "a" * 40))
+
+    def unnameable(self, group):
+        return unittest.mock.patch.object(stages, "_overflow_group", return_value=group)
+
+    def test_a_group_that_cannot_be_named_is_lost_only_if_it_granted_nothing(self):
+        target = self.project / "app.py"
+        payload = self.payload(("app.py", b"value = 2\n"))
+        for mode in (0o664, 0o604, 0o640):
+            with self.subTest(mode=oct(mode)), self.unnameable(target.stat().st_gid):
+                os.chmod(target, mode)
+                self.assert_refused("attributes", payload)
+        os.chmod(target, 0o644)
+        with self.unnameable(target.stat().st_gid):
+            self.apply(payload)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+    def test_a_new_file_gets_no_group_rights_the_shared_group_cannot_receive(self):
+        shared = self.project / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o2775)
+        before = os.umask(0o002)
+        self.addCleanup(os.umask, before)
+        with self.unnameable(shared.stat().st_gid):
+            self.apply(self.payload(("shared/new", b"x\n")))
+        self.assertEqual((shared / "new").stat().st_mode & 0o777, 0o644)
+
+    def test_a_file_of_an_unmapped_group_applies_in_a_user_namespace(self):
+        namespace = ["unshare", "-U", "--map-root-user"]
+        try:
+            subprocess.run([*namespace, "true"], check=True, capture_output=True)
+            os.chown(self.project / "app.py", -1, 12345)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("needs a user namespace and a second group")
+        git(self.project, "update-index", "-q", "--refresh")
+        payload = self.payload(("app.py", b"value = 2\n"))
+        script = (
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {SOURCE!r})\n"
+            "from oc_box import factory_engine_stages as stages\n"
+            f"path = {str(self.project / 'app.py')!r}\n"
+            "assert os.stat(path).st_gid == stages._overflow_group()\n"
+            "payload = json.load(sys.stdin)\n"
+            f"project = {str(self.project)!r}\n"
+            "print(stages.apply(project, payload, stages.digest(payload))['state'])\n"
+        )
+        done = subprocess.run(
+            [*namespace, sys.executable, "-I", "-B", "-c", script],
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(done.stdout, b"applied\n", done.stderr)
+
+    def test_a_clean_crlf_checkout_is_applied_with_its_line_endings(self):
+        self.write("app.py", b"one\ntwo\n")
+        git(self.project, "commit", "-qam", "lines")
+        self.base = git(self.project, "rev-parse", "HEAD")
+        git(self.project, "config", "core.autocrlf", "true")
+        (self.project / "app.py").unlink()
+        git(self.project, "checkout", "-q", "app.py")
+        self.assertEqual((self.project / "app.py").read_bytes(), b"one\r\ntwo\r\n")
+        payload = self.payload(("app.py", b"one\n2\n"), ("keep.txt", None))
+        before = snapshot(self.project)
+        with unittest.mock.patch.object(stages, "_head", side_effect=[self.base, ""]):
+            with self.assertRaises(stages.ApplyError):
+                self.apply(payload)
+        self.assertEqual(snapshot(self.project), before)
+        self.apply(payload)
+        self.assertEqual((self.project / "app.py").read_bytes(), b"one\r\n2\r\n")
+        self.assertEqual(git(self.project, "diff", "--numstat", "app.py")[:3], "1\t1")
+        # Endings Git did not convert are still the user's change.
+        git(self.project, "config", "--unset", "core.autocrlf")
+        git(self.project, "reset", "-q", "--hard")
+        self.write("app.py", b"one\r\ntwo\r\n")
+        self.assert_refused("dirty", payload, ["app.py"])
+
+
+if __name__ == "__main__":
+    unittest.main()

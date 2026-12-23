@@ -186,6 +186,64 @@ class PolicyTests(unittest.TestCase):
             sorted(sandbox.private_entries(etc, skip=(str(private),))),
             [f"{etc}/key", f"{etc}/shadow"],
         )
+        self.assertEqual(sandbox.private_entries(f"{etc}/absent"), [])
+
+    def test_files_changing_during_the_walk_are_walked_again(self):
+        etc = Path(self.directory("etc"))
+        os.chmod(etc, 0o755)
+        (etc / "gone").write_text("x")
+        (etc / "moving").mkdir()
+        (etc / "moving/key").write_text("x")
+        (etc / "moving/key").chmod(0o600)
+        real_lstat, real_scandir = os.lstat, os.scandir
+
+        def vanish(path, *args, **kwargs):
+            if str(path).endswith("/gone") and (etc / "gone").exists():
+                (etc / "gone").unlink()
+            return real_lstat(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(os, "lstat", vanish):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moving/key"])
+
+        def rename(path):
+            # A folder renamed between being listed and being read.
+            if str(path).endswith("/moving"):
+                (etc / "moving").rename(etc / "moved")
+            return real_scandir(path)
+
+        with unittest.mock.patch.object(os, "scandir", rename):
+            self.assertEqual(sandbox.private_entries(str(etc)), [f"{etc}/moved/key"])
+
+    def test_a_walk_that_keeps_failing_still_refuses(self):
+        etc = self.directory("etc")
+        for error, tries in ((FileNotFoundError(2, "gone"), 5), (OSError(5, "io"), 1)):
+            with self.subTest(type(error).__name__):
+                walk = unittest.mock.Mock(side_effect=error)
+                with unittest.mock.patch.object(sandbox, "_walk_private", walk):
+                    with self.assertRaises(type(error)):
+                        sandbox.private_entries(etc)
+                self.assertEqual(walk.call_count, tries)
+        # A folder that cannot be listed refuses the launch instead of being skipped.
+        failing = unittest.mock.Mock(side_effect=OSError(5, "io"))
+        with unittest.mock.patch.object(os, "scandir", failing):
+            with self.assertRaises(sandbox.Refused) as refused:
+                with sandbox._step("setup"):
+                    sandbox.private_entries(etc)
+        self.assertEqual(refused.exception.code, "setup")
+
+    def test_a_mask_target_replaced_before_the_mount_is_masked_again(self):
+        target = Path(self.directory("etc")) / "shadow"
+        target.write_text("x")
+        mount = unittest.mock.Mock(side_effect=[FileNotFoundError(2, "x"), None])
+        with unittest.mock.patch.object(sandbox, "_mount", mount):
+            sandbox._mask(str(target), False, 0)
+            self.assertEqual(mount.call_count, 2)
+            mount.side_effect = FileNotFoundError(2, "x")
+            with self.assertRaises(FileNotFoundError):
+                sandbox._mask(str(target), False, 0)
+            target.unlink()
+            sandbox._mask(str(target), False, 0)
+        self.assertEqual(mount.call_count, 7)
 
 
 class SystemCallFilterTests(unittest.TestCase):
@@ -317,8 +375,9 @@ attempt("affinity", lambda: os.sched_setaffinity(pid, os.sched_getaffinity(0)))
 attempt("userns", namespaces)
 
 def forwarders():
+    own = os.readlink("/proc/self")  # /proc keeps the outer process IDs
     for name in os.listdir("/proc"):
-        if name.isdigit() and int(name) != os.getpid():
+        if name.isdigit() and name != own:
             try:
                 argv = open(f"/proc/{name}/cmdline", "rb").read()
             except OSError:
@@ -592,6 +651,169 @@ class KernelSandboxTests(unittest.TestCase):
                 with contextlib.suppress(sandbox.Refused):
                     self.launch(spec, **popen).communicate(timeout=30)
                 self.assertEqual(self.left_behind(spec["gid"]), [])
+
+    def hidden(self):
+        """Processes that hide from simple sweeps and keep a heartbeat file.
+
+        One leaves only a second thread running; one is a chain that forks and
+        exits continuously. Both detach, and end by themselves after 30 s.
+        """
+        return (
+            "import ctypes, os, threading, time\n"
+            "def beat():\n"
+            "    end = time.time() + 30\n"
+            "    while time.time() < end:\n"
+            "        open('beat', 'a').write('.'); time.sleep(0.05)\n"
+            "def hide():\n"
+            "    os.setsid()\n"
+            "    null = os.open('/dev/null', os.O_RDWR)\n"
+            "    for n in (0, 1, 2): os.dup2(null, n)\n"
+            "if os.fork() == 0:\n"
+            "    hide()\n"
+            "    threading.Thread(target=beat).start()\n"
+            "    ctypes.CDLL(None).syscall(60, 0)  # only the first thread exits\n"
+            "if os.fork() == 0:\n"
+            "    hide()\n"
+            "    end, last = time.time() + 30, 0\n"
+            "    while time.time() < end:\n"
+            "        if os.fork(): os._exit(0)\n"
+            "        if time.time() - last > 0.05:\n"
+            "            last = time.time()\n"
+            "            open('beat', 'a').write('.')\n"
+            "    os._exit(0)\n"
+            "time.sleep(0.5)\n"
+        )
+
+    def assert_silent(self):
+        """Independent of any process listing: nothing is still writing."""
+        beat = self.agent_dir / "beat"
+        size = beat.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(beat.stat().st_size, size)
+        beat.unlink()
+
+    def test_nothing_outlives_its_command(self):
+        spec = self.spec(["/usr/bin/python3", "-I", "-c", self.hidden()])
+        process = self.launch(spec)
+        started = time.monotonic()
+        output, errors = process.communicate(timeout=20)
+        self.assertEqual((process.returncode, output), (0, b""), errors)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assert_silent()
+        self.assertEqual(list(factory_agent._members(spec["gid"])), [])
+
+    def test_ending_or_killing_the_launcher_ends_every_process(self):
+        script = self.hidden() + "print('up', flush=True)\ntime.sleep(30)\n"
+        for label, action in (
+            ("ended", sandbox.end),
+            ("killed", lambda process: (process.kill(), process.wait())),
+        ):
+            with self.subTest(label):
+                spec = self.spec(["/usr/bin/python3", "-I", "-c", script])
+                process = self.launch(spec)
+                self.assertEqual(process.stdout.readline(), b"up\n")
+                self.assertTrue(list(factory_agent._members(spec["gid"])))
+                action(process)
+                self.assertEqual(self.left_behind(spec["gid"]), [])
+                self.assert_silent()
+                process.stdout.close()
+                process.stderr.close()
+
+    def test_every_process_ends_when_the_coordinator_is_killed(self):
+        script = self.hidden() + "time.sleep(30)\n"
+        spec = self.spec(["/usr/bin/python3", "-I", "-c", script])
+        self.addCleanup(factory_agent.reap, spec["gid"])
+        coordinator = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import json, subprocess, sys, time\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from oc_box import factory_sandbox\n"
+                "factory_sandbox.spawn(json.loads(sys.argv[2]),"
+                " stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)\n"
+                "print('spawned', flush=True)\n"
+                "time.sleep(60)\n",
+                str(Path(sandbox.__file__).parents[1]),
+                json.dumps(spec),
+            ],
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(coordinator.stdout.close)
+        self.assertEqual(coordinator.stdout.readline(), b"spawned\n")
+        time.sleep(1)
+        self.assertTrue(list(factory_agent._members(spec["gid"])))
+        coordinator.kill()
+        coordinator.wait()
+        self.assertEqual(self.left_behind(spec["gid"]), [])
+        self.assert_silent()
+
+    def test_flooding_a_forwarded_port_leaves_the_control_channel_open(self):
+        control = self.root / "ctl"
+        control.mkdir()
+        upstream = socket.socket(socket.AF_UNIX)
+        upstream.bind(str(control / "out.sock"))
+        upstream.listen(256)
+        api = socket.socket(socket.AF_UNIX)
+        api.bind(str(control / "api.sock"))
+        api.listen()
+        self.addCleanup(upstream.close)
+        held = []
+
+        def accept():
+            with contextlib.suppress(OSError):
+                while True:
+                    held.append(upstream.accept()[0])
+
+        threading.Thread(target=accept, daemon=True).start()
+        script = (
+            "import socket, time\n"
+            "server = socket.create_server(('127.0.0.1', 4001))\n"
+            "flood = [socket.create_connection(('127.0.0.1', 4000))"
+            " for _ in range(100)]\n"
+            "time.sleep(0.5); print('flooded', flush=True)\n"
+            "peer, _ = server.accept(); peer.sendall(b'still here'); peer.close()\n"
+        )
+        process = self.launch(
+            self.spec(
+                ["/usr/bin/python3", "-I", "-c", script],
+                forward={"4000": str(control / "out.sock")},
+                api_fd=api.fileno(),
+                server_port=4001,
+            )
+        )
+        api.close()
+        self.assertEqual(process.stdout.readline(), b"flooded\n")
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(20)
+            client.connect(str(control / "api.sock"))
+            self.assertEqual(client.recv(100), b"still here")
+        _, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        self.assertLessEqual(len(held), 32)
+        for client in held:
+            client.close()
+
+    def test_process_ids_work_within_the_launch_but_not_in_proc(self):
+        script = (
+            "import os, signal, subprocess, sys\n"
+            "shell = subprocess.run(['/bin/bash', '-c',"
+            " 'sleep 30 & kill $!; wait $!; echo $?'], capture_output=True, text=True)\n"
+            "child = subprocess.Popen(['sleep', '30'])\n"
+            "child.terminate()\n"
+            "try: os.kill(int(sys.argv[1]), 0); outside = 'reached'\n"
+            "except ProcessLookupError: outside = 'unknown'\n"
+            "print(shell.stdout.strip(), child.wait(), outside,"
+            " os.readlink('/proc/self') == str(os.getpid()))\n"
+        )
+        process = self.launch(
+            self.spec(["/usr/bin/python3", "-I", "-c", script, str(os.getpid())])
+        )
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        # /proc still numbers processes as outside: tools that look up their own
+        # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
+        self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
 
     def test_scratch_space_and_process_count_are_bounded(self):
         script = (
