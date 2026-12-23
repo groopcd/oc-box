@@ -258,9 +258,16 @@ class PolicyTests(unittest.TestCase):
             if str(target).endswith("/moving") and (etc / "moving").exists():
                 (etc / "moving").rename(etc / "moved")
 
+        busy = []
+
         def patched(name, before):
             def call(path, *args, **kwargs):
-                before(path)
+                if not busy:  # the changes use these functions themselves
+                    busy.append(True)
+                    try:
+                        before(path)
+                    finally:
+                        busy.pop()
                 return real[name](path, *args, **kwargs)
 
             return unittest.mock.patch.object(os, name, call)
