@@ -363,6 +363,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     `source`. Replies carry data or a fixed code, never error text.
   - The host listens on nothing and gives the relay no credential. A channel
     that cannot start never stops a launch.
+  - Requests run in the opening window's context: `factory_menu_ready` reads
+    context variables, which a new thread does not inherit. Test ownership with
+    the real `Owner`, not a stand-in.
 - **Factory state files:** Write `runs-v2.json`; only read the released
   `runs.json`, so a rollback keeps a file the earlier release accepts. A new
   incompatible record shape needs a new file name, not an edit in place.

@@ -277,7 +277,9 @@ Phase 2 was run inside an oc-box container (SELinux labels `container_t`): the
 relay at its real path, the gateway, the real coordinator socket of the test
 fake, and a plugin in OpenCode 2.6.7. Reads and a discard went through, both
 forms of apply were refused, closing left no socket or process, and a Factory
-agent sandbox could not reach the socket.
+agent sandbox could not reach the socket. That run used a stand-in for the
+owner's readiness check, which hid a bug since fixed: with the real owner every
+change was refused. A test now uses the real `Owner`.
 
 **One host run failed.** In a disposable Fedora 45 VM (SELinux enforcing,
 rootless Podman 6.1.3), the launch hook started the relay through real

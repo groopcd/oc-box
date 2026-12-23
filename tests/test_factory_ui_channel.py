@@ -716,6 +716,63 @@ class EndToEndTests(unittest.TestCase):
                 channel.close()
 
 
+class RealOwnerTests(unittest.TestCase):
+    """The owner's own readiness check, which depends on the caller's context."""
+
+    def test_the_owning_window_may_change_runs_until_it_closes(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        data = {"id": WORKSPACE, "container": "synthetic", "home": "/home/x"}
+        connection = {"url": "u", "password": "p", "workspace": WORKSPACE}
+        with patch.object(workspace_service, "socket_path", return_value=root):
+            owner = workspace_service.Owner(box, root / "workspace.json", data)
+        owner.ready = owner.bound = True
+        owner.listener, owner.child = object(), Mock()
+        owner.child.poll.return_value = None
+        owner.connection = connection
+        token = workspace_service.CONNECTION.set(connection)
+        self.addCleanup(workspace_service.CONNECTION.reset, token)
+        self.assertTrue(owner.factory_menu_ready())
+        start = Mock()
+        with (
+            FakeOrchestrator(root / "state", WORKSPACE, "ready") as fake,
+            patch.dict(os.environ, {factory_ui_channel.ENABLE: "1"}),
+            patch.object(box, "state_root", return_value=root / "state"),
+            patch.object(
+                workspace_service,
+                "history_worker_command",
+                return_value=relay_command(root / "ui"),
+            ),
+        ):
+            channel = box._factory_channel(
+                root / "workspace.json",
+                data,
+                owner,
+                SimpleNamespace(_ensure=start),
+            )
+            self.addCleanup(channel.close)
+            path = root / "ui" / f"{channel.name}.sock"
+            wait_for(path.exists)
+
+            def ask(action, payload=None, generation=None):
+                return json.loads(exchange(path, line(action, payload, generation)))
+
+            snapshot = ask("orch_snapshot")["data"]
+            generation, run_id = snapshot["generation"], snapshot["runs"][0]["id"]
+            self.assertEqual(
+                ask("start", {}), {"v": 1, "id": 1, "ok": True, "data": {"ok": True}}
+            )
+            start.assert_called_once_with()
+            self.assertTrue(ask("orch_discard", {"run_id": run_id}, generation)["ok"])
+            owner.closing = True
+            self.assertEqual(
+                ask("orch_stop", {"run_id": run_id}, generation)["error"],
+                "unavailable",
+            )
+            self.assertEqual([action for action, _ in fake.calls], ["orch_discard"])
+
+
 class OwnerHookTests(unittest.TestCase):
     """Off unless asked for, and a failure never stops the launch."""
 

@@ -9,6 +9,7 @@ Off unless ``OC_BOX_FACTORY_CHANNEL=1``: no screen uses it yet.
 """
 
 import contextlib
+import contextvars
 import os
 import queue
 import secrets
@@ -52,7 +53,11 @@ class Channel:
         )
         self._writer = threading.Thread(target=self._write, daemon=True)
         self._writer.start()
-        self._reader = threading.Thread(target=self._read, daemon=True)
+        # Requests are the window's own: the owner is recognised by context
+        # variables, which a new thread does not inherit.
+        self._reader = threading.Thread(
+            target=contextvars.copy_context().run, args=(self._read,), daemon=True
+        )
         self._reader.start()
 
     def _write(self):
