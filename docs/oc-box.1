@@ -838,6 +838,10 @@ Anything an agent can read, including your committed history, can reach its mode
 .IP "\(bu" 2
 The sandbox relies on the host kernel. It is not a virtual machine.
 .IP "\(bu" 2
+Agents can read the command lines of other processes in the workspace. Do not put passwords or tokens in command arguments while agents run.
+.IP "\(bu" 2
+System files are checked when an agent starts. A file under \fB/\:etc\fR, \fB/\:opt\fR or \fB/\:usr/\:local\fR that is made private by changing it in place stays readable to agents that are already running; replaced and new files do not.
+.IP "\(bu" 2
 Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
 .IP "\(bu" 2
 The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.

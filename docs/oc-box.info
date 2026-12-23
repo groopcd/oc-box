@@ -2559,6 +2559,13 @@ Not protected:
      reach its model provider and any site you allow.
    • The sandbox relies on the host kernel.  It is not a virtual
      machine.
+   • Agents can read the command lines of other processes in the
+     workspace.  Do not put passwords or tokens in command arguments
+     while agents run.
+   • System files are checked when an agent starts.  A file under
+     ‘/etc’, ‘/opt’ or ‘/usr/local’ that is made private by changing it
+     in place stays readable to agents that are already running;
+     replaced and new files do not.
    • Factory protects your project from its own agents, not from the
      rest of the workspace: the ordinary OpenCode session runs outside
      the sandbox.  It can read the same keys, edit your OpenCode
@@ -7505,20 +7512,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options236204
-Node: Lifecycle and persistence335631
-Node: Distribution images338050
-Node: Sessions and recovery343706
-Node: Devices and host permissions350392
-Node: Resource reports352749
-Node: Configuration and environment355089
-Node: Files367364
-Node: Exit status378274
-Node: Examples379682
-Node: Troubleshooting381850
-Node: Installation and manuals394517
-Node: Authors and license405101
-Node: See also405708
+Node: Options236616
+Node: Lifecycle and persistence336043
+Node: Distribution images338462
+Node: Sessions and recovery344118
+Node: Devices and host permissions350804
+Node: Resource reports353161
+Node: Configuration and environment355501
+Node: Files367776
+Node: Exit status378686
+Node: Examples380094
+Node: Troubleshooting382262
+Node: Installation and manuals394929
+Node: Authors and license405513
+Node: See also406120
 
 End Tag Table
 

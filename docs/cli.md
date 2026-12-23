@@ -2291,6 +2291,11 @@ Not protected:
 * Anything an agent can read, including your committed history, can reach its
   model provider and any site you allow.
 * The sandbox relies on the host kernel. It is not a virtual machine.
+* Agents can read the command lines of other processes in the workspace. Do not
+  put passwords or tokens in command arguments while agents run.
+* System files are checked when an agent starts. A file under `/etc`, `/opt` or
+  `/usr/local` that is made private by changing it in place stays readable to
+  agents that are already running; replaced and new files do not.
 * Factory protects your project from its own agents, not from the rest of the
   workspace: the ordinary OpenCode session runs outside the sandbox. It can read
   the same keys, edit your OpenCode configuration and change Factory's files.
