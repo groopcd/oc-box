@@ -3,7 +3,6 @@
 import hmac
 import os
 import secrets
-from threading import Event, Thread
 from time import monotonic
 
 if __package__:
@@ -12,7 +11,7 @@ if __package__:
         factory_edit,
         factory_mcp,
         factory_native,
-        factory_orch_protocol,
+        factory_orch_daemon,
         factory_service,
         workspace_service,
     )
@@ -21,7 +20,7 @@ else:
     import factory_edit
     import factory_mcp
     import factory_native
-    import factory_orch_protocol
+    import factory_orch_daemon
     import factory_service
     import workspace_service
 
@@ -36,15 +35,15 @@ _UNFINISHED = frozenset(("queued", "running", "awaiting_approval"))
 
 
 class OwnerMenu:
-    """Keep the opted-in coordinator scoped to the foreground workspace owner."""
+    """Start the workspace owner's Factory coordinator and let it go with the window.
+
+    The coordinator is a background process, so agent runs outlive this window:
+    on close it is asked to exit, which it refuses while any run is unfinished.
+    """
 
     def __init__(self, box, path, data, owner):
         self.box, self.path, self.data, self.owner = box, path, data, owner
-        self._stop = Event()
-        self._ready = Event()
-        self._exited = Event()
-        self._thread = None
-        self._joined = False  # another coordinator already served this workspace
+        self._started = False  # by this window; another one keeps its own lifecycle
 
     def start(self):
         if not self.owner.ready or self.owner.closing:
@@ -55,27 +54,14 @@ class OwnerMenu:
             factory_client.snapshot(self.data["id"], state_root=self.box.state_root())
             is not None
         ):
-            # An explicitly started coordinator has its own lifecycle.
-            self._joined = True
             return
-        self._thread = Thread(target=self._serve, name="oc-box-factory-owner")
-        self._thread.start()
-        if not self._ready.wait(8) or self._exited.is_set():
-            self.close()
-            raise self.box.BoxError("Factory could not start for this workspace owner.")
-
-    def _serve(self):
         try:
-            factory_service.serve(
-                self.box, self.path, self.data, stop=self._stop, ready=self._ready
-            )
-        except Exception:
-            # A startup refusal produces a fixed foreground message. An
-            # unexpected worker exception must not print private diagnostics.
-            pass
-        finally:
-            self._exited.set()
-            self._ready.set()
+            factory_orch_daemon.ensure(self.box, self.path, self.data)
+        except factory_client.FactoryError:
+            raise self.box.BoxError(
+                "Factory could not start for this workspace owner."
+            ) from None
+        self._started = True
 
     def open(self, session, terminal, *, deadline, cancelled):
         open_menu(
@@ -90,63 +76,43 @@ class OwnerMenu:
         )
 
     def close(self):
-        if self._thread is not None:
-            view = factory_client.snapshot(
-                self.data["id"], state_root=self.box.state_root()
+        if not self._started:
+            return
+        self._started = False
+        workspace_id, state_root = self.data["id"], self.box.state_root()
+        view = factory_client.snapshot(workspace_id, state_root=state_root)
+        if view is None:
+            return
+        unfinished = any(
+            isinstance(row, dict) and row.get("state") in _UNFINISHED
+            for row in view["runs"]
+        )
+        try:
+            current = factory_client.orch(
+                workspace_id, "orch_snapshot", state_root=state_root
             )
-            if view is not None and (
-                any(
-                    isinstance(row, dict) and row.get("state") in _UNFINISHED
-                    for row in view["runs"]
-                )
-                or self._orchestrating(view)
-            ):
-                print(
-                    "oc-box: Stopping Factory. Unfinished runs are interrupted and "
-                    "unapproved patches are discarded.",
-                    flush=True,
-                )
-            self._stop.set()
-            if self._thread.ident is not None:
-                self._thread.join()
-            self._thread = None
-        elif self._joined:
-            self._joined = False
-            self._release_orchestrator()
-
-    def _orchestrator(self, action, *, generation=None):
-        return factory_client.orch(
-            self.data["id"],
-            action,
-            state_root=self.box.state_root(),
-            generation=generation,
-        )
-
-    def _orchestrating(self, view):
-        """Whether agents of this window's own coordinator would be cut off."""
-        if "orchestrate" not in view.get("capabilities", ()):
-            return False
-        try:
-            runs = self._orchestrator("orch_snapshot")["runs"]
-        except factory_client.FactoryError:
-            return False
-        return any(
-            row["state"] not in (*factory_orch_protocol.FINISHED_STATES, "ready")
-            for row in runs
-        )
-
-    def _release_orchestrator(self):
-        """Ask an idle background coordinator to exit; it refuses with open runs."""
-        try:
-            view = self._orchestrator("orch_snapshot")
-            self._orchestrator("orch_shutdown", generation=view["generation"])
+            factory_client.orch(
+                workspace_id,
+                "orch_shutdown",
+                state_root=state_root,
+                generation=current["generation"],
+            )
         except factory_client.FactoryError as error:
-            if error.code == "not-stoppable":
+            # Refused on purpose: the coordinator stays for its agent runs.
+            if unfinished and error.code == "not-stoppable":
                 print(
-                    "oc-box: Factory has unfinished runs and keeps running in the "
-                    "background. Follow them with /factory or oc-box manage.",
+                    "oc-box: Factory stays open for its agent runs. Unfinished "
+                    "reviews and implementations end, and unapproved patches are "
+                    "discarded, when it exits.",
                     flush=True,
                 )
+            return
+        if unfinished:
+            print(
+                "oc-box: Stopping Factory. Unfinished runs are interrupted and "
+                "unapproved patches are discarded.",
+                flush=True,
+            )
 
 
 def open_menu(box, path, data, owner, session, terminal, *, deadline, cancelled):

@@ -12,11 +12,11 @@ from oc_box import factory_orch_protocol as protocol
 try:
     from tui_test_support import FastAsyncioTestCase
     import test_tui_factory as fixtures
-    from fake_orchestrator import FakeOrchestrator
+    from fake_orchestrator import SCENARIOS, FakeOrchestrator
 except ImportError:
     from tests.tui_test_support import FastAsyncioTestCase
     from tests import test_tui_factory as fixtures
-    from tests.fake_orchestrator import FakeOrchestrator
+    from tests.fake_orchestrator import SCENARIOS, FakeOrchestrator
 
 AVAILABLE = fixtures.AVAILABLE
 if AVAILABLE:
@@ -36,6 +36,11 @@ if AVAILABLE:
 
 WORKSPACE = fixtures.WORKSPACE
 SIZES = ((120, 40), (80, 24), (60, 20))
+
+
+needs_recovery = unittest.skipUnless(
+    "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
+)
 
 
 def text(app, selector):
@@ -583,15 +588,51 @@ class OrchestratorViewTests(FastAsyncioTestCase):
                 app.screen.query_one("#orch-goal", TextArea).text, "Still here."
             )
 
+    async def test_every_change_makes_sure_the_coordinator_runs(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "d", "space")
+            self.assertEqual(fake.ensure.call_count, 2)
+            fake.ensure.side_effect = tui_orch._client().FactoryError("owner-required")
+            await self.press(app, pilot, "space")
+            self.assertIn("Open the workspace", text(app, "#notice"))
+            self.assertEqual(
+                [action for action, _ in fake.calls], ["orch_answer", "orch_pause"]
+            )
+
+    @needs_recovery
+    async def test_recovery_is_offered_only_for_recoverable_runs(self):
+        async with self.dashboard() as (app, pilot, fake, panel):
+            await self.press(app, pilot, "R")
+            self.assertEqual(len(app.screen_stack), 1)
+            self.assertFalse(app.query_one("#orch-do-recover").display)
+        async with self.dashboard("recover") as (app, pilot, fake, panel):
+            run_id = fake.run_ids[0]
+            head = text(app, "#orch-head")
+            self.assertIn("did not finish cleanly", head)
+            self.assertIn("Apply: Recover the unfinished apply first", head)
+            self.assertIn(
+                "Recover the unfinished apply before", text(app, "#orch-result")
+            )
+            await self.press(app, pilot, "R")
+            self.assertEqual(app.screen.focused.id, "orch-cancel")
+            await self.click(app, pilot, "#orch-confirm")
+            self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+            self.assertFalse(app.query_one("#orch-do-recover").display)
+
+    @needs_recovery
+    async def test_a_refused_checkout_can_be_applied_again(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            run = fake._runs[-1]
+            run.view["result"]["apply"].update(blockers=["checkout"], needs=[])
+            fake._touch(run)
+            await self.refresh(app, pilot, panel)
+            self.assertIn("The last apply was refused.", text(app, "#orch-result"))
+            await self.press(app, pilot, "a")
+            await self.click(app, pilot, "#orch-apply-confirm")
+            self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
+
     async def test_every_scenario_renders_at_every_size(self):
-        for scenario in (
-            "mockup",
-            "plan",
-            "ready",
-            "failed",
-            "unavailable",
-            "limits",
-        ):
+        for scenario in SCENARIOS:
             for size in SIZES:
                 with self.subTest(scenario=scenario, size=size):
                     async with self.dashboard(scenario, size=size) as (

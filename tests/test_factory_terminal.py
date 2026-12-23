@@ -1,7 +1,6 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -40,63 +39,80 @@ class FactoryTerminalTests(unittest.TestCase):
             "workflows": [{"id": "diff-review", "models": MODELS}],
         }
 
-    def test_owner_closes_only_the_coordinator_it_started(self):
-        stopped = Event()
-
-        def serve(box, path, data, *, stop, ready):
-            ready.set()
-            if stop.wait(3):
-                stopped.set()
-
+    def test_owner_starts_and_releases_only_its_own_coordinator(self):
         for existing in (self.snapshot, None):
             with (
                 self.subTest(existing=existing is not None),
-                patch.object(menu.factory_client, "snapshot", return_value=existing),
                 patch.object(
-                    menu.factory_service, "serve", side_effect=serve
-                ) as worker,
+                    menu.factory_client,
+                    "snapshot",
+                    side_effect=[existing, self.snapshot],
+                ),
+                patch.object(menu.factory_orch_daemon, "ensure") as ensure,
+                patch.object(
+                    menu.factory_client,
+                    "orch",
+                    return_value={"generation": GENERATION},
+                ) as orch,
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
-                try:
-                    owner_menu.start()
-                finally:
-                    owner_menu.close()
-                self.assertEqual(worker.call_count, int(existing is None))
-                self.assertEqual(stopped.is_set(), existing is None)
+                owner_menu.start()
+                owner_menu.close()
+                owner_menu.close()
+            self.assertEqual(ensure.call_count, int(existing is None))
+            self.assertEqual(
+                [call.args[1] for call in orch.call_args_list],
+                ["orch_snapshot", "orch_shutdown"] if existing is None else [],
+            )
 
-    def test_owner_says_when_closing_interrupts_unfinished_runs(self):
-        def serve(box, path, data, *, stop, ready):
-            ready.set()
-            stop.wait(3)
-
-        for state, announced in (("running", True), ("complete", False)):
+    def test_owner_says_what_closing_does_to_unfinished_runs(self):
+        for state, refused, said in (
+            ("running", False, "Stopping Factory"),
+            ("complete", False, None),
+            ("awaiting_approval", True, "stays open"),
+            ("complete", True, None),
+        ):
             running = {**self.snapshot, "runs": [{"id": RUN, "state": state}]}
+
+            def orch(workspace, action, payload=None, **options):
+                if action == "orch_shutdown" and refused:
+                    raise menu.factory_client.FactoryError("not-stoppable")
+                return {"generation": GENERATION}
+
             with (
-                self.subTest(state=state),
+                self.subTest(state=state, refused=refused),
                 patch.object(
                     menu.factory_client, "snapshot", side_effect=[None, running]
                 ),
-                patch.object(menu.factory_service, "serve", side_effect=serve),
+                patch.object(menu.factory_orch_daemon, "ensure"),
+                patch.object(menu.factory_client, "orch", side_effect=orch),
                 patch("builtins.print") as printed,
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
                 owner_menu.close()
-                self.assertEqual(printed.called, announced)
+            if said is None:
+                printed.assert_not_called()
+            else:
+                self.assertIn(said, printed.call_args.args[0])
 
-    def test_owner_reports_a_fixed_startup_refusal_and_reaps_the_worker(self):
+    def test_owner_reports_a_fixed_startup_refusal(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (
             patch.object(menu.factory_client, "snapshot", return_value=None),
             patch.object(
-                menu.factory_service, "serve", side_effect=TypeError("private detail")
+                menu.factory_orch_daemon,
+                "ensure",
+                side_effect=menu.factory_client.FactoryError("unavailable"),
             ),
-            self.assertRaisesRegex(
-                self.box.BoxError, "Factory could not start for this workspace owner"
-            ),
+            patch.object(menu.factory_client, "orch") as orch,
         ):
-            owner_menu.start()
-        self.assertIsNone(owner_menu._thread)
+            with self.assertRaisesRegex(
+                self.box.BoxError, "Factory could not start for this workspace owner"
+            ):
+                owner_menu.start()
+            owner_menu.close()
+        orch.assert_not_called()
 
     def use_menu(
         self,

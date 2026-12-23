@@ -34,9 +34,23 @@ from textual.widgets.option_list import Option
 
 if __package__:
     from . import factory_orch_protocol as protocol
+    from .factory_terminal_orch import (
+        FLAG_WORDS,
+        STAGE_NAMES,
+        blocker_notes,
+        stage_detail,
+        state_text,
+    )
     from .tui_factory import _WrapRow
 else:
     import factory_orch_protocol as protocol
+    from factory_terminal_orch import (
+        FLAG_WORDS,
+        STAGE_NAMES,
+        blocker_notes,
+        stage_detail,
+        state_text,
+    )
     from tui_factory import _WrapRow
 
 
@@ -77,13 +91,8 @@ _GROUPS = (
     ("failed", "FAILED", "$error"),
 )
 _COLOURS = {group: colour for group, _, colour in _GROUPS}
-_STAGE_NAMES = {
-    "plan": ("Plan", "Plan"),
-    "build": ("Build in parallel", "Build"),
-    "combine": ("Combine", "Combine"),
-    "verify": ("Verify", "Verify"),
-    "apply": ("Apply", "Apply"),
-}
+# The short forms of the stage names, where the long ones do not fit.
+_SHORT_STAGES = {**STAGE_NAMES, "build": "Build"}
 _STAGE_MARKS = {
     "done": (" ✓", "$success"),
     "active": (" ●", "$primary"),
@@ -106,18 +115,6 @@ _DECISIONS = {
     "approve": ("Approves", "$success"),
     "changes-requested": ("Requests changes", "$warning"),
     "invalid": ("Unreadable review", "$error"),
-}
-# Known categories get plainer words; any other category is shown as it is.
-_FLAG_WORDS = {
-    "symlink": "symbolic link",
-    "submodule": "submodule",
-    "opencode": "OpenCode setting",
-    "git-hook": "Git hook",
-    "ci": "CI workflow",
-    "tooling": "developer tooling",
-    "build": "build file",
-    "script": "script",
-    "executable": "executable",
 }
 _NOTE_COLOURS = {
     "interface": "$warning",
@@ -184,30 +181,12 @@ def stage_line(stages, width):
             mark, colour = _STAGE_MARKS[stage["state"]]
             if parts:
                 parts.append((joiner, "$text-muted"))
-            parts.append((_STAGE_NAMES[stage["id"]][short] + mark, colour))
+            names = _SHORT_STAGES if short else STAGE_NAMES
+            parts.append((names[stage["id"]] + mark, colour))
         line = Content.assemble(*parts)
         if line.cell_length <= width:
             break
     return line
-
-
-def status_line(run):
-    state = run["state"]
-    if state == "awaiting_plan":
-        text = "Read the plan, then approve it. Agents have not started."
-    elif state == "ready":
-        text = "Ready to review. Your checkout is unchanged until you apply."
-    elif state == "applied":
-        text = "Applied to your checkout as uncommitted changes."
-    elif state == "discarded":
-        text = "Discarded."
-    elif state in protocol.FINISHED_STATES:
-        text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
-    else:
-        text = "Your checkout is unchanged until you apply."
-    if run["paused"]:
-        text += " Paused: nothing new starts; running turns finish."
-    return text
 
 
 def _names(run):
@@ -334,7 +313,7 @@ def result_content(run):
             parts.append(
                 (
                     f"  ! {_line(flag['path'])} · "
-                    f"{_FLAG_WORDS.get(category, category)}\n",
+                    f"{FLAG_WORDS.get(category, category)}\n",
                     "$warning",
                 )
             )
@@ -373,11 +352,9 @@ def result_content(run):
     apply = result["apply"]
     if run["state"] == "ready":
         head("Apply")
-        for blocker in apply["blockers"]:
-            parts.append((f"  Blocked: {protocol.BLOCKER_TEXT[blocker]}\n", "$error"))
-        for need in apply["needs"]:
-            parts.append((f"  {protocol.NEEDS_TEXT[need]}\n", "$warning"))
-        if not apply["blockers"]:
+        for severe, text in blocker_notes(run):
+            parts.append((f"  {text}\n", "$error" if severe else "$warning"))
+        if apply["allowed"]:
             parts.append(
                 (
                     "  Changes your working tree only; nothing is committed.\n",
@@ -561,11 +538,23 @@ class _Confirm(_OrchModal):
     submit_id = "orch-confirm"
 
     def __init__(
-        self, scope, generation, run_id, *, title, text, label, action, payload, check
+        self,
+        scope,
+        generation,
+        run_id,
+        *,
+        title,
+        text,
+        label,
+        action,
+        payload,
+        check,
+        keep="Keep",
     ):
         super().__init__(scope, generation, run_id)
         self.title_text, self.text, self.label = title, text, label
         self.action_name, self.payload, self.check = action, payload, check
+        self.keep = keep
 
     def compose(self):
         with Vertical():
@@ -575,7 +564,7 @@ class _Confirm(_OrchModal):
             yield Static("", classes="orch-modal-status", markup=False)
             with Horizontal(classes="orch-modal-buttons"):
                 yield Button(self.label, id="orch-confirm", variant="error")
-                yield Button("Keep", id="orch-cancel")
+                yield Button(self.keep, id="orch-cancel")
 
     def sync(self, panel):
         problem = ""
@@ -1229,6 +1218,7 @@ class OrchPanel(Vertical, can_focus=True):
         Binding("v", "diff", "Diff", show=False),
         Binding("o", "output", "Check output", show=False),
         Binding("a", "apply", "Apply", show=False),
+        Binding("R", "recover", "Recover apply", show=False),
         Binding("D", "discard", "Discard", show=False),
         Binding("escape", "back", "Runs", show=False),
     ]
@@ -1302,6 +1292,7 @@ class OrchPanel(Vertical, can_focus=True):
             for action, key, label in (
                 ("back", "Esc", "Runs"),
                 ("open", "Enter", "Open run"),
+                ("recover", "R", "Recover apply"),
                 ("apply", "a", "Apply"),
                 ("plan", "p", "Plan"),
                 ("transcript", "t", "Transcript"),
@@ -1336,16 +1327,12 @@ class OrchPanel(Vertical, can_focus=True):
     def activate(self):
         """The Factory tab was opened: take the keys and read at once."""
         focused = self.screen.focused
-        if (
-            focused is None
-            or not focused.is_on_screen
-            or focused.has_class("nav-choice")
-            or focused.id == "section-picker"
-        ):
-            runs = self.query_one("#orch-runs")
-            target = runs if self.snapshot and self.snapshot["runs"] else self
+        pane = self.app.query_one("#factory")
+        # Not "is it still visible": the old tab's widget looks so until the
+        # next refresh, and is only blurred after that.
+        if focused is None or pane not in focused.ancestors_with_self:
             # The picker takes its focus back after a choice; go after it.
-            self.call_after_refresh(target.focus)
+            self.call_after_refresh(self._take_focus)
         self._last_read = 0
         self.refresh_snapshot()
 
@@ -1423,6 +1410,18 @@ class OrchPanel(Vertical, can_focus=True):
         if self._run is not None and self._run["id"] == run_id:
             return self._run
         return None
+
+    def _take_focus(self):
+        """Focus the run list, or the panel while there is no list to focus."""
+        runs = self.query_one("#orch-runs")
+        listed = self.snapshot and self.snapshot["runs"] and runs.display
+        if self._pane_active() and self.app.screen is self.screen:
+            # Set at once, so a read that lands next sees where the focus is.
+            self.screen.set_focus(runs if listed else self)
+
+    def _focus_run(self):
+        table = self.query_one("#orch-agents")
+        self.screen.set_focus(table if table.display else self)
 
     def keep_draft(self, scope, text):
         self._drafts[scope[0]] = text
@@ -1618,7 +1617,14 @@ class OrchPanel(Vertical, can_focus=True):
         runs = self.query_one("#orch-runs", OptionList)
         rows = self.snapshot["runs"] if self.snapshot else []
         keys = [
-            (row["id"], row["group"], row["title"], row["summary"], row["paused"])
+            (
+                row["id"],
+                row["group"],
+                row["title"],
+                row["summary"],
+                row["paused"],
+                row.get("recoverable"),
+            )
             for row in rows
         ]
         if keys != self._rows:
@@ -1640,6 +1646,8 @@ class OrchPanel(Vertical, can_focus=True):
                     summary = row["summary"] or row["state"].replace("_", " ")
                     if row["paused"]:
                         summary = f"paused · {summary}"
+                    if row.get("recoverable"):
+                        summary = f"recover · {summary}"
                     options.append(
                         Option(
                             Content.assemble(
@@ -1689,11 +1697,13 @@ class OrchPanel(Vertical, can_focus=True):
             Content.styled(_line(run["title"] or run["id"]), "bold"),
             stage_line(run["stages"], width if width > 0 else 40),
             Content.styled(
-                f"{status_line(run)} Permissions: "
+                f"{state_text(run, '(R)')} Permissions: "
                 f"{_PERMISSION_WORDS[run['permissions']]}.",
-                "$text-muted",
+                "$warning" if run.get("recoverable") else "$text-muted",
             ),
         ]
+        if detail := stage_detail(run):
+            parts.append(Content.styled(detail, "$warning"))
         for warning in run["warnings"]:
             parts.append(Content.styled(protocol.WARNING_TEXT[warning], "$warning"))
         if run["truncated"]:
@@ -1778,6 +1788,7 @@ class OrchPanel(Vertical, can_focus=True):
             )
             rows.append((agent["id"], cells))
         ids = [key for key, _ in rows]
+        table.display = bool(rows)  # no lone header for a run without agents
         if self._agent not in ids:
             waiting = [
                 request["agent_id"]
@@ -1984,6 +1995,8 @@ class OrchPanel(Vertical, can_focus=True):
             if run["state"] == "awaiting_plan":
                 return writer and run["plan"] is not None
             return writer and run["state"] == "ready" and run["result"] is not None
+        if action == "recover":
+            return writer and bool(run.get("recoverable"))
         if action == "discard":
             return (
                 writer
@@ -2010,6 +2023,7 @@ class OrchPanel(Vertical, can_focus=True):
             "diff",
             "output",
             "apply",
+            "recover",
             "discard",
             "back",
         ):
@@ -2058,10 +2072,11 @@ class OrchPanel(Vertical, can_focus=True):
     def action_open(self):
         self.add_class("-detail")
         if self.has_class("-narrow"):
-            self.call_after_refresh(self.query_one("#orch-agents").focus)
+            # The run becomes visible only after the next refresh.
+            self.call_after_refresh(self._focus_run)
             self.call_after_refresh(self._resized)
         else:
-            self.query_one("#orch-agents").focus()
+            self._focus_run()
         self._render_controls()
 
     def on_option_list_option_selected(self, event):
@@ -2233,7 +2248,7 @@ class OrchPanel(Vertical, can_focus=True):
             )
         )
 
-    def _confirm(self, *, title, text, label, action, payload, check):
+    def _confirm(self, *, title, text, label, action, payload, check, **options):
         self._push(
             _Confirm(
                 self._scope,
@@ -2245,6 +2260,7 @@ class OrchPanel(Vertical, can_focus=True):
                 action=action,
                 payload=payload,
                 check=check,
+                **options,
             )
         )
 
@@ -2292,6 +2308,21 @@ class OrchPanel(Vertical, can_focus=True):
             action="orch_discard",
             payload={"run_id": self._run["id"]},
             check=lambda run: run is not None and run["result"] is not None,
+        )
+
+    def action_recover(self):
+        if self._writing():
+            return
+        self._confirm(
+            title="Recover the unfinished apply?",
+            text=f"{_line(self._run['title'])}\n\nRecovery puts your original files "
+            "back where an apply did not finish, or confirms that it had. Files you "
+            "changed since are kept. The outcome appears under Apply.",
+            label="Recover",
+            keep="Not now",
+            action="orch_recover",
+            payload={"run_id": self._run["id"]},
+            check=lambda run: run is not None and bool(run.get("recoverable")),
         )
 
     def action_pause(self):
@@ -2486,15 +2517,25 @@ class OrchPanel(Vertical, can_focus=True):
         app = self.app
         code = None
         try:
-            _client().orch(
-                scope[0],
-                action,
-                payload,
-                state_root=app.backend.box.state_root(),
-                generation=generation,
-            )
+            client = _client()
+            box = app.backend.box
+            path, data = box.find_workspace(workspace_id=scope[0])
+            if path is None or not data or data.get("id") != scope[0]:
+                raise client.FactoryError("unavailable")
+            _daemon().ensure(box, path, data)
         except Exception as error:
-            code = getattr(error, "code", "unverified")
+            code = getattr(error, "code", "unavailable")  # nothing was sent
+        else:
+            try:
+                client.orch(
+                    scope[0],
+                    action,
+                    payload,
+                    state_root=box.state_root(),
+                    generation=generation,
+                )
+            except Exception as error:
+                code = getattr(error, "code", "unverified")
         if app.is_running:
             app.call_from_thread(self._sent, scope, done, success, code)
 

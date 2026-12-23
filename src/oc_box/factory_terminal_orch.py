@@ -1,8 +1,10 @@
 """Terminal-menu view of the Factory orchestrator: the essential subset.
 
 Start a goal, approve its plan, answer questions, stop, read status and results,
-and apply. Coordinator text is untrusted: the caller's ``show`` strips control
-characters, and multi-line text is indented so it cannot pose as a menu line.
+apply, and recover an unfinished apply. Coordinator text is untrusted: the
+caller's ``show`` strips control characters, and multi-line text is indented so it
+cannot pose as a menu line. The wording about a run's state is shared with the
+Textual view.
 """
 
 import secrets
@@ -26,12 +28,27 @@ _GROUPS = (
     ("done", "Done"),
     ("failed", "Failed"),
 )
-_STAGES = {
+STAGE_NAMES = {
     "plan": "Plan",
     "build": "Build in parallel",
     "combine": "Combine",
     "verify": "Verify",
     "apply": "Apply",
+}
+# Known categories get plainer words; any other category is shown as it is.
+FLAG_WORDS = {
+    "symlink": "symbolic link",
+    "submodule": "submodule",
+    "opencode": "OpenCode setting",
+    "git-hook": "Git hook",
+    "ci": "CI workflow",
+    "tooling": "developer tooling",
+    "build": "build file",
+    "script": "script",
+    "executable": "executable",
+    "ignore-rules": "changes ignore rules",
+    "not-shown": "not shown in the diff",
+    "ignored": "hidden by your ignore rules",
 }
 _MARKS = {"done": " ✓", "active": " ●", "failed": " ✗", "waiting": ""}
 _PERMISSIONS = {"ask": "ask each time", "auto": "auto (network still asks)"}
@@ -58,6 +75,67 @@ def _active(run):
     return run["state"] not in (*protocol.FINISHED_STATES, "ready")
 
 
+def state_text(run, recover):
+    """What the run's state means for the checkout. ``recover`` names the key."""
+    state = run["state"]
+    if run.get("recoverable"):
+        text = (
+            f"An apply to your checkout did not finish cleanly. Recover it {recover}."
+        )
+    elif state == "awaiting_plan":
+        text = "Read the plan, then approve it. Agents have not started."
+    elif state == "ready":
+        text = "Ready to review. Your checkout is unchanged until you apply."
+    elif state == "applied":
+        text = "Applied to your checkout as uncommitted changes."
+    elif state == "discarded":
+        text = "Discarded."
+    elif state in protocol.FINISHED_STATES:
+        text = protocol.REASON_TEXT.get(run["reason"]) or state.capitalize() + "."
+    else:
+        text = "Your checkout is unchanged until you apply."
+    if run["paused"]:
+        text += " Paused: nothing new starts; running turns finish."
+    return text
+
+
+def stage_detail(run):
+    """The current stage's own words: progress, a refusal or an apply's outcome."""
+    stages = run["stages"]
+    stage = next(
+        (item for item in stages if item["state"] in ("active", "failed")), stages[-1]
+    )
+    # The plan's approval and the builders' counts are already on screen.
+    if not stage["detail"] or (
+        stage["state"] == "active" and stage["id"] in ("plan", "build")
+    ):
+        return ""
+    return f"{STAGE_NAMES[stage['id']]}: {_one(stage['detail'])}"
+
+
+def blocker_notes(run):
+    """``(severe, text)`` for everything that stands in the way of applying."""
+    notes = []
+    for blocker in run["result"]["apply"]["blockers"]:
+        if blocker != "checkout":
+            notes.append((True, f"Blocked: {protocol.BLOCKER_TEXT[blocker]}"))
+        elif run.get("recoverable"):
+            notes.append((False, "Recover the unfinished apply before applying."))
+        else:
+            # This one may simply be tried again once the checkout fits.
+            notes.append(
+                (
+                    False,
+                    f"The last apply was refused. {protocol.BLOCKER_TEXT[blocker]} "
+                    "Fix that and apply again.",
+                )
+            )
+    notes.extend(
+        (False, protocol.NEEDS_TEXT[need]) for need in run["result"]["apply"]["needs"]
+    )
+    return notes
+
+
 class _Menu:
     def __init__(self, box, path, data, *, show, ask, checked, pick_models):
         self.box, self.path, self.data = box, path, data
@@ -74,6 +152,7 @@ class _Menu:
         """One change the user just confirmed at the host terminal; never resent."""
         if not self.checked():
             raise factory_client.FactoryError("unavailable")
+        factory_orch_daemon.ensure(self.box, self.path, self.data)
         return factory_client.orch(
             self.data["id"],
             action,
@@ -112,9 +191,10 @@ class _Menu:
                 for row in rows:
                     listed.append(row["id"])
                     paused = "paused · " if row["paused"] else ""
+                    recover = " · recovery needed" if row.get("recoverable") else ""
                     self.show(
                         f"  {len(listed)}. {_one(row['title']) or row['id']} · "
-                        f"{paused}{_one(row['summary'])}\n"
+                        f"{paused}{_one(row['summary'])}{recover}\n"
                     )
             if not listed:
                 self.show("No runs yet.\n")
@@ -156,6 +236,8 @@ class _Menu:
             run, generation = reply["run"], reply["generation"]
             self.show(_status_text(run))
             choices = {}
+            if run.get("recoverable"):
+                choices["c"] = ("Recover the unfinished apply", self.recover)
             if run["state"] == "awaiting_plan" and run["plan"]:
                 choices["p"] = ("Review and approve the plan", self.approve)
             elif run["plan"]:
@@ -245,6 +327,21 @@ class _Menu:
             return
         self.change("orch_stop", {"run_id": run["id"]}, generation, "Stop requested.")
 
+    def recover(self, run, generation):
+        self.show(
+            "\nRecovery puts your original files back where an apply did not "
+            "finish, or confirms that it had. Files you changed since are kept.\n"
+        )
+        if not self.yes("recover the unfinished apply in your checkout"):
+            self.show("Nothing was changed.\n")
+            return
+        self.change(
+            "orch_recover",
+            {"run_id": run["id"]},
+            generation,
+            "Recovery requested. Refresh to see the outcome.",
+        )
+
     def results(self, run, generation=None):
         self.show(_result_text(run))
         for check in run["result"]["checks"]:
@@ -302,7 +399,7 @@ class _Menu:
         result = run["result"]
         self.show(_result_text(run))
         apply = result["apply"]
-        if not apply["allowed"] or apply["blockers"]:
+        if not apply["allowed"]:
             self.show("\nThese changes cannot be applied now.\n")
             return
         acknowledged = {"flags": False, "findings": False}
@@ -472,27 +569,17 @@ def _asks(run, request):
 
 
 def _status_text(run):
-    if run["state"] == "awaiting_plan":
-        state = "Read the plan, then approve it. Agents have not started."
-    elif run["state"] == "ready":
-        state = "Ready to review. Your checkout is unchanged until you apply."
-    elif run["state"] == "applied":
-        state = "Applied to your checkout as uncommitted changes."
-    elif run["state"] in protocol.FINISHED_STATES:
-        state = protocol.REASON_TEXT.get(run["reason"]) or (
-            run["state"].capitalize() + "."
-        )
-    else:
-        state = "Your checkout is unchanged until you apply."
     lines = [
         f"\n{_one(run['title']) or run['id']} · {run['id']}",
         " · ".join(
-            _STAGES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
+            STAGE_NAMES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
         ),
-        state + (" Paused." if run["paused"] else ""),
+        state_text(run, "with [c]"),
         f"Permissions: {_PERMISSIONS[run['permissions']]} · up to "
         f"{run['max_agents']} agents",
     ]
+    if detail := stage_detail(run):
+        lines.append(detail)
     lines.extend(f"! {protocol.WARNING_TEXT[item]}" for item in run["warnings"])
     if run["agents"]:
         lines.append("Agents")
@@ -566,7 +653,8 @@ def _result_text(run):
     if result["flags"]:
         lines.append("Flagged files · read these before applying")
         lines.extend(
-            f"  ! {_one(flag['path'])} · {_one(flag['category'])}"
+            f"  ! {_one(flag['path'])} · "
+            f"{FLAG_WORDS.get(flag['category'], _one(flag['category']))}"
             for flag in result["flags"]
         )
         if result["flags_total"] > len(result["flags"]):
@@ -596,11 +684,7 @@ def _result_text(run):
             lines.append(f"    {where}")
             lines.append(_quote(finding["text"]))
     if run["state"] == "ready":
-        lines.extend(
-            f"Blocked: {protocol.BLOCKER_TEXT[item]}"
-            for item in result["apply"]["blockers"]
-        )
-        lines.extend(protocol.NEEDS_TEXT[item] for item in result["apply"]["needs"])
+        lines.extend(text for _, text in blocker_notes(run))
     return "\n".join(lines) + "\n"
 
 

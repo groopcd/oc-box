@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import factory_orch_daemon, factory_terminal_orch
+from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_terminal as legacy
 
 try:
@@ -22,7 +23,9 @@ def challenge(prompt):
     return re.search(r"Type ((?:START|APPLY) [0-9a-f]{6})", prompt)[1]
 
 
-class OrchestratorMenuTests(unittest.TestCase):
+class _MenuCase(unittest.TestCase):
+    """Run the menu against the fake with scripted answers."""
+
     @contextmanager
     def fake(self, scenario="mockup"):
         with tempfile.TemporaryDirectory() as directory:
@@ -60,6 +63,8 @@ class OrchestratorMenuTests(unittest.TestCase):
         self.text = "".join(self.shown) + "".join(self.prompts)
         return outcome
 
+
+class OrchestratorMenuTests(_MenuCase):
     def test_status_is_grouped_and_browsing_changes_nothing(self):
         with self.fake() as fake:
             self.assertIsNone(self.menu("1", "u", "", ""))
@@ -190,7 +195,8 @@ class OrchestratorMenuTests(unittest.TestCase):
             )
             self.assertEqual(len(fake.run_ids), count + 1)
             self.assertIn(f"Started {fake.run_ids[0]}.", self.text)
-            self.assertEqual(fake.ensure.call_count, 1)
+            # Before the status read and again before the write.
+            self.assertEqual(fake.ensure.call_count, 2)
 
     def test_unconfirmed_start_is_reported_and_not_resent(self):
         with self.fake() as fake:
@@ -216,6 +222,19 @@ class OrchestratorMenuTests(unittest.TestCase):
     def test_nothing_is_sent_once_the_owner_no_longer_verifies(self):
         with self.fake() as fake:
             self.menu("1", "s", "yes", "", "", checked=lambda: False)
+            self.assertEqual(fake.calls, [])
+
+    def test_every_change_makes_sure_the_coordinator_runs(self):
+        with self.fake() as fake:
+            self.menu("1", "q", "1", "d", "s", "yes", "", "")
+            self.assertEqual(fake.ensure.call_count, 2)
+            fake.ensure.side_effect = legacy.factory_client.FactoryError(
+                "owner-required"
+            )
+            fake.calls.clear()
+            # The stopped run moved down, so the ready one is now first.
+            self.menu("1", "a", challenge, "", "")
+            self.assertIn("Open the workspace with oc-box start", self.text)
             self.assertEqual(fake.calls, [])
 
     def test_workflows_and_end_of_handoff_leave_the_menu(self):
@@ -279,19 +298,47 @@ class OwnerRoutingTests(unittest.TestCase):
             self.assertEqual(replies, [])
             self.assertEqual(fake.calls, [])
 
-    def test_close_releases_only_an_idle_background_coordinator(self):
+    def test_close_asks_the_coordinator_it_started_to_exit(self):
         for scenario, closed in (("unavailable", True), ("mockup", False)):
             with self.subTest(scenario=scenario), self.fake(scenario) as fake:
                 owner = SimpleNamespace(ready=True, closing=False)
                 menu = legacy.OwnerMenu(self.box, None, {"id": WORKSPACE}, owner)
-                with patch("builtins.print") as printed:
-                    menu.close()  # never started: nothing to release
-                    self.assertEqual(fake.calls, [])
+                menu.close()  # never started: nothing to release
+                menu.start()  # one already serves: it keeps its own lifecycle
+                menu.close()
+                self.assertEqual(fake.calls, [])
+                with (
+                    patch.object(legacy.factory_client, "snapshot") as snapshot,
+                    patch.object(factory_orch_daemon, "ensure"),
+                ):
+                    snapshot.side_effect = [None, fake._legacy_snapshot()]
                     menu.start()
                     menu.close()
                 self.assertEqual(fake.calls, [("orch_shutdown", {})])
                 self.assertEqual(fake.closed, closed)
-                self.assertEqual(printed.called, not closed)
+
+
+@unittest.skipUnless(
+    "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
+)
+class RecoveryMenuTests(_MenuCase):
+    def test_recovery_needs_yes_and_its_outcome_is_shown(self):
+        with self.fake("recover") as fake:
+            run_id = fake.run_ids[0]
+            self.menu("1", "c", "no", "c", "yes", "", "")
+            self.assertIn("recovery needed", self.text)
+            self.assertIn("Apply: Recover the unfinished apply first", self.text)
+            self.assertIn("puts your original files back", self.text)
+            self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+
+    def test_a_refused_checkout_can_be_applied_again(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+            run.view["result"]["apply"].update(blockers=["checkout"], needs=[])
+            fake._touch(run)
+            self.menu("1", "a", challenge, "", "")
+            self.assertIn("The last apply was refused.", self.text)
+            self.assertEqual([action for action, _ in fake.calls], ["orch_apply"])
 
 
 if __name__ == "__main__":
