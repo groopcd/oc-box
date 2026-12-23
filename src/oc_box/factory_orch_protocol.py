@@ -111,6 +111,7 @@ ROLE_SECONDS = {"planner": 15 * 60, "builder": 45 * 60, "reviewer": 15 * 60}
 STEP_SECONDS = 15 * 60  # each prepare or check command
 HOST_HOLD_SECONDS = 120
 IDLE_SECONDS = 30 * 60
+GRACE_SECONDS = 60  # without its window, after the last run: time to read it
 PING_SECONDS = 60
 ENGINE_LINE_LIMIT = 1024 * 1024
 NOTE_PORT = 47814
@@ -256,6 +257,10 @@ NEEDS_TEXT = {
     "findings": "Confirm the reviewers' objections.",
 }
 NETWORK_WARNING = "The agent can send data to this site."
+# For a result with ``details_lost``, reopened after a restart.
+DETAILS_LOST_TEXT = (
+    "Review and check details were not kept after a restart; read the diff."
+)
 # A request that does not fit a view says so in its message.
 HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied."
 HIDDEN_PATTERNS_NOTICE = (
@@ -666,6 +671,8 @@ _RESULT = _object(
             len(REVIEWER_IDS),
             unique=("agent_id",),
         ),
+        # Findings, notes and what the checks ran and printed are only in memory.
+        "details_lost": _bool,
         "apply": _object(
             {
                 "allowed": _bool,

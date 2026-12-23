@@ -66,6 +66,7 @@ def result(*, flags=(), findings=False, check="passed"):
                 "notes": "",
             },
         ],
+        "details_lost": False,
         "apply": {
             "allowed": check == "passed",
             "needs": [
@@ -328,6 +329,7 @@ class OrchestratorCase(unittest.TestCase):
             daemon=True,
         )
         thread.start()
+        self.serving = thread  # asking it anything would keep it alive
         self.assertTrue(ready.wait(10))
         running = [True]
 
@@ -935,6 +937,7 @@ class RestartTests(OrchestratorCase):
         run = self.until(lambda: (r := self.view(ready))["result"] and r)
         self.assertEqual(run["state"], "ready")
         self.assertEqual(run["result"]["checks"][0]["state"], "passed")
+        self.assertTrue(run["result"]["details_lost"])
         self.assertTrue(run["result"]["apply"]["allowed"])
         self.assertEqual(self.call("orch_diff", run_id=ready, offset=0)["text"], DIFF)
 
@@ -1337,8 +1340,8 @@ class SafetyTests(OrchestratorCase):
         self.assertEqual(output["text"], f"ok {shown}\n")
 
 
-class ReopenTests(OrchestratorCase):
-    """After the coordinator stopped: what is saved, read again on request."""
+class StoredResultsCase(OrchestratorCase):
+    """An engine that still has the results of runs saved as ``ready``."""
 
     def setUp(self):
         super().setUp()
@@ -1368,6 +1371,10 @@ class ReopenTests(OrchestratorCase):
         run_id = self.start()
         self.in_state(run_id, "ready")
         return run_id
+
+
+class ReopenTests(StoredResultsCase):
+    """After the coordinator stopped: what is saved, read again on request."""
 
     def apply_args(self, run_id):
         return {
@@ -1420,8 +1427,13 @@ class ReopenTests(OrchestratorCase):
             return self.cli(action, **options)
 
         run_id = self.ready()
+        self.assertNotIn(
+            protocol.DETAILS_LOST_TEXT, self.cli("show", run_id=run_id)
+        )
         self.assertEqual(slowly("diff", run_id=run_id), DIFF)
-        self.assertIn(HEAD, slowly("show", run_id=run_id))
+        shown = slowly("show", run_id=run_id)
+        self.assertIn(HEAD, shown)
+        self.assertIn(protocol.DETAILS_LOST_TEXT, shown)
         applied = slowly(
             "apply",
             run_id=run_id,
@@ -1512,6 +1524,55 @@ class ReopenTests(OrchestratorCase):
         self.finish_builders(run_id)
         self.in_state(run_id, "ready")
         self.refused("shutdown-ready", "orch_shutdown")
+
+
+class WindowClosedTests(StoredResultsCase):
+    """A detached coordinator whose window is gone."""
+
+    def test_a_ready_run_keeps_its_plan_and_findings_until_it_is_dealt_with(self):
+        run_id = self.ready()
+        self.window = False
+        time.sleep(1.5)  # several turns of the serve loop
+        view = self.view(run_id)
+        self.assertTrue(view["plan"]["tasks"])
+        self.assertEqual(view["result"]["checks"][0]["name"], "Unit")
+        self.assertEqual(self.host.leases, 0)  # quit and start are not held up
+        with patch.object(protocol, "GRACE_SECONDS", 1):
+            self.call("orch_discard", run_id=run_id)
+            self.assertEqual(self.view(run_id)["state"], "discarded")  # time to read
+            self.serving.join(15)
+        self.assertFalse(self.serving.is_alive())
+
+    def test_a_new_run_moves_the_coordinator_to_a_replaced_container(self):
+        self.ready()
+        self.host.container = ("d" * 64, "again", 2)
+        self.engines.hold |= {"t1", "t2"}
+        run_id = self.start()  # before the watcher looked again
+        self.in_state(run_id, "building")
+        time.sleep(2)
+        self.assertFalse(self.orchestrator.lost)
+        self.assertEqual(self.view(run_id)["state"], "building")
+
+    def test_the_container_going_ends_one_kept_for_ready_runs(self):
+        run_id = self.ready()
+        for change in ("stop", "replaced"):
+            with self.subTest(change=change):
+                self.shut_down()
+                self.start_coordinator()  # a saved run is watched like any
+                self.window = False
+                time.sleep(1)
+                self.assertTrue(self.serving.is_alive())
+                if change == "stop":
+                    self.host.stop_token = "stopped"
+                else:
+                    self.host.container = ("d" * 64, "again", 2)
+                self.serving.join(15)
+                self.assertFalse(self.serving.is_alive())
+                rows = factory_orch_daemon.saved_runs(self.registration)
+                self.assertEqual(
+                    [(row["id"], row["state"]) for row in rows], [(run_id, "ready")]
+                )
+                self.window = True
 
 
 class HostTests(unittest.TestCase):

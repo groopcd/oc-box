@@ -393,6 +393,7 @@ class Orchestrator:
     # ---- lifecycle --------------------------------------------------------------
     def start(self):
         self.owner = self._host.owner_ready()
+        self._anchor()
         self._ticker = threading.Thread(target=self._tick_loop, daemon=True)
         self._ticker.start()
 
@@ -406,6 +407,20 @@ class Orchestrator:
     def active(self):
         with self.lock:
             return any(run.state in _ACTIVE for run in self.runs.values())
+
+    def keeps_serving(self):
+        """Whether unfinished runs keep a detached coordinator without its window:
+        a ready one only while the container it was seen with is watched."""
+        with self.lock:
+            return any(
+                run.state in _ACTIVE
+                or (run.state == "ready" and run.identity is not None)
+                for run in self.runs.values()
+            )
+
+    def asked_within(self, seconds):
+        with self.lock:
+            return time.monotonic() - self._touched < seconds
 
     def idle_expired(self):
         with self.lock:
@@ -1720,6 +1735,9 @@ class Orchestrator:
             self.runs[run.id] = run
             self._keys[key] = (digest, run.id)
             self.lost = False
+            for other in self.runs.values():
+                if other.state == "ready":  # now kept for today's container
+                    other.identity = None
             self._touch(run)
             if self.broken:
                 del self.runs[run.id]
@@ -2175,28 +2193,52 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 lease[0].__exit__(None, None, None)
 
+    def _anchor(self):
+        """Watch the container for ready runs none was noted for: saved and
+        recovered ones keep a coordinator only while that container stays."""
+        with self.lock:
+            loose = [
+                run
+                for run in self.runs.values()
+                if run.state == "ready" and run.identity is None
+            ]
+        if not loose or self.lost:
+            return
+        try:
+            identity, baseline = self._host.identity(), self._host.stop_baseline()
+        except FactoryError:
+            return
+        with self.lock:
+            for run in loose:
+                run.identity, run.stop_baseline = identity, baseline
+
     def _watch_container(self, elapsed, count):
         """Runs cannot outlive the container or a requested stop."""
+        if count % 5 == 0:
+            self._anchor()
+        every = 5 if self.active() else 30  # ready ones can wait for days
         with self.lock:
             watched = [
-                run
+                (run, run.identity, run.stop_baseline)
                 for run in self.runs.values()
                 if run.state not in protocol.FINISHED_STATES
                 and run.state != "applying"
                 and run.identity is not None
             ]
         identity = unchecked = object()
-        for run in watched:
-            changed = not self._host.stop_unchanged(run.stop_baseline)
-            if not changed and count % 5 == 0:
+        for run, seen, baseline in watched:
+            changed = not self._host.stop_unchanged(baseline)
+            if not changed and count % every == 0:
                 if identity is unchecked:
                     try:
                         identity = self._host.identity()
                     except FactoryError:
                         identity = None
-                changed = identity != run.identity
+                changed = identity != seen
             if changed:
                 with self.lock:
+                    if run.identity != seen:
+                        continue  # a new run moved the coordinator on meanwhile
                     self.lost = True
                     run.identity = None
                     if run.state in _ACTIVE:
@@ -2490,6 +2532,7 @@ def _stored_result(run, summary):
         "conflicts": [],
         "checks": [],
         "reviews": [],
+        "details_lost": True,  # only the checks' and reviews' verdicts were saved
         "apply": {},
     }
     factory_orch_stages._show(result, summary)

@@ -92,6 +92,7 @@ def _verify(ctx):
         "conflicts": [],
         "checks": [],
         "reviews": [],
+        "details_lost": False,
         "apply": {"allowed": False, "needs": [], "blockers": ["state"]},
     }
     ctx.progress("combine", "Merging the agents' work")
