@@ -2878,10 +2878,13 @@ details.studio-orch-card {
   color: var(--workspace-warn);
 }
 
+.studio-orch-subjects {
+  display: grid;
+  gap: 4px;
+}
+
 .studio-orch-request pre {
   margin: 0;
-  max-height: 12rem;
-  overflow: auto;
   padding: 7px 10px;
   border: 1px solid var(--workspace-line);
   border-radius: 7px;
@@ -2894,9 +2897,7 @@ details.studio-orch-card {
   white-space: pre-wrap;
 }
 
-.studio-orch-task,
-.studio-orch-asked,
-.studio-orch-patterns {
+.studio-orch-task {
   max-height: 9rem;
   overflow: auto;
 }

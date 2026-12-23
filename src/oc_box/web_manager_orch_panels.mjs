@@ -86,6 +86,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   let planShown = "", ackKey = "", messageKey = "";
   // Typed messages and replies, kept while their run cannot be shown.
   const drafts = new Map(), replies = new Map();
+  const refusals = new Map();  // why an answer was not taken, shown on its question
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -222,13 +223,13 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   };
 
   async function act(action, payload, done = "") {
-    if (!mayWrite()) return false;
+    if (!mayWrite()) return null;
     confirm = null;
     const result = await send(action, payload);
     say(result.status === "ok" ? done : result.message || label(outcomes, result.status),
       result.status === "unconfirmed");
     render();
-    return result.status === "ok";
+    return result;
   }
 
   // ---- state -------------------------------------------------------------------
@@ -276,6 +277,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (replaced) {
       forget();
       replies.clear();  // a new coordinator numbers its questions again
+      refusals.clear();
       if (!keepFeedback) say("");
     }
     coordinator = data.snapshot.generation;
@@ -307,7 +309,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
     let target = refocus.isConnected && !refocus.disabled && !refocus.closest("[hidden]") ? refocus : null;
     if (!target && run()) {
-      target = (refocusRequest && ui.requests.querySelector("button:not(:disabled)")) || ui["run-title"];
+      target = (refocusRequest && ui.requests.querySelector("button:not(:disabled):not([hidden])")) || ui["run-title"];
     }
     target?.focus({ preventScroll: true });
     if (target) refocus = null;
@@ -640,8 +642,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       else item.removeAttribute("aria-current");
       setText(item.firstElementChild, label(STAGES, stage.id));
       const state = label(STAGE_STATES, stage.state);
+      // Once combining and verifying are done, their text is leftover progress.
+      const detail = stage.state === "done" && ["combine", "verify"].includes(stage.id) ? "" : stage.detail;
       setText(item.lastElementChild, stage.state === "done" || stage.state === "failed" ?
-        [state, stage.detail].filter(Boolean).join(" · ") : stage.detail || state);
+        [state, detail].filter(Boolean).join(" · ") : detail || state);
     });
   }
 
@@ -790,14 +794,23 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const sendReply = element("button", "Send reply and deny");
     sendReply.type = "submit";
     form.append(text, sendReply);
-    card.append(element("p", "Needs you", "studio-orch-eyebrow"), title, element("pre"),
-      element("p", "", "studio-orch-asked"), element("div", undefined, "studio-orch-patterns"),
-      element("p", "", "studio-orch-warning"), element("p", "", "studio-orch-muted"), row, form);
-    const answer = (choice, message = "") => {
-      void act("orch_answer", { run_id: current.id, request_id: request.id, answer: choice, message });
+    const refusal = element("p", "", "studio-orch-warning");
+    refusal.setAttribute("role", "alert");
+    card.append(element("p", "Needs you", "studio-orch-eyebrow"), title,
+      element("div", undefined, "studio-orch-subjects"), element("p", "", "studio-orch-asked"),
+      element("div", undefined, "studio-orch-patterns"), element("p", "", "studio-orch-warning"),
+      element("p", "", "studio-orch-muted"), refusal, row, form);
+    const answer = async (choice, message = "") => {
+      refusals.delete(draft);
+      const result = await act("orch_answer",
+        { run_id: current.id, request_id: request.id, answer: choice, message });
+      if (result && result.status !== "ok") {
+        refusals.set(draft, result.message || label(outcomes, result.status));
+        render();
+      }
     };
     for (const [node, choice] of [[once, "once"], [all, "run"], [deny, "deny"]]) {
-      node.addEventListener("click", event => { if (event.isTrusted) answer(choice); }, listenerOptions);
+      node.addEventListener("click", event => { if (event.isTrusted) void answer(choice); }, listenerOptions);
     }
     const toggle = open => {
       form.hidden = !open;
@@ -811,7 +824,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       if (!event.isTrusted) return;
       const message = tidy(text.value);
       if (bytes(message) > ANSWER_BYTES) say("Shorten the reply to 1,000 bytes or less.");
-      else answer("deny", message);
+      else void answer("deny", message);
     }, listenerOptions);
     return card;
   }
@@ -822,22 +835,31 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     const focused = ui.requests.contains(document.activeElement);
     reconcile(ui.requests, items, request => `${current.id}/${request.id}`,
       request => requestCard(current, request), (card, request) => {
-        const [, title, code, asked, patterns, warning, hold, buttons] = card.children;
+        const [, title, subjects, asked, patterns, warning, hold, refusal, buttons] = card.children;
         const network = request.kind === "network";
+        // Only what the coordinator says can be allowed; unknown means deny.
+        const answers = view.words.answers?.[request.id] ?? ["deny"];
+        const limited = !answers.includes("once") || !answers.includes("run");
+        const [once, all] = buttons.children;
+        once.hidden = !answers.includes("once");
+        all.hidden = !answers.includes("run");
         const who = `${agentName(request.agent_id)} agent`;
         setText(title, network ? `${who} wants to reach a website` :
           ["bash", "shell"].includes(request.action) ? `${who} asks to run` : `${who} asks: ${request.action}`);
-        const subject = network ? request.host : request.resources.join("\n");
-        setText(code, subject);
-        code.hidden = !subject;
+        // Commands and patterns appear whole: what is offered must all be readable.
+        list(subjects, (network ? [request.host] : request.resources).filter(Boolean),
+          value => element("pre", value));
         setText(asked, request.message);
         asked.hidden = !request.message;
+        asked.classList.toggle("studio-orch-warning", limited);
         const shownPatterns = network ? [] : request.patterns;
-        list(patterns, [network ? "“For this run” lets every builder in this run reach this site." :
-          shownPatterns.length ? "“Allow for this run” covers every agent in this run, for:" :
-            "“Allow for this run” covers the same request from every agent in this run.",
-          ...shownPatterns.map(value => ({ value }))], value => typeof value === "string" ?
-          element("p", value) : element("code", value.value));
+        list(patterns, !answers.includes("run") ? [] : [
+          network ? "“For this run” lets every builder in this run reach this site." :
+            shownPatterns.length ? "“Allow for this run” covers every agent in this run, for:" :
+              "“Allow for this run” covers the same request from every agent in this run.",
+          ...shownPatterns.map(value => ({ value })),
+        ], value => typeof value === "string" ? element("p", value) : element("code", value.value));
+        setText(refusal, refusals.get(card.dataset.key) ?? "");
         setText(warning, network ? view.words.network : "");
         warning.hidden = !network;
         setText(hold, request.held ? "The agent waits until you answer." :
@@ -848,7 +870,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
         buttons.lastElementChild.disabled = false;
       });
     if (focused && !ui.requests.contains(document.activeElement) && !writing) {
-      (ui.requests.querySelector("button") ?? ui["run-title"]).focus({ preventScroll: true });
+      (ui.requests.querySelector("button:not([hidden])") ?? ui["run-title"]).focus({ preventScroll: true });
     }
   }
 
@@ -1110,7 +1132,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       say(text.trim() ? "Shorten the message to 2,000 bytes or less." : "Write a message first.");
       return;
     }
-    if (await act("orch_message", { run_id: selectedRun, agent_id: selectedAgent, text }, "Message sent.")) {
+    const result = await act("orch_message", { run_id: selectedRun, agent_id: selectedAgent, text }, "Message sent.");
+    if (result?.status === "ok") {
       if (drafts.get(key) === typed) drafts.delete(key);
       if (messageKey === key && ui.message.elements.text.value === typed) ui.message.reset();
     }

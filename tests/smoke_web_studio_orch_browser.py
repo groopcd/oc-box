@@ -29,16 +29,25 @@ import urllib.request
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _CHILD = r"""
-import http.server, json, os, sys, tempfile, threading
+import contextlib, http.server, json, os, secrets, signal, subprocess, sys, tempfile, threading
 from pathlib import Path
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
-repo, opencode = sys.argv[1], sys.argv[2]
-sys.path[:0] = [repo + "/src", repo + "/tests"]
+# A terminated harness still cleans up.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
-with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
-    root = Path(td)
+repo, opencode, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path[:0] = [repo + "/src", repo + "/tests"]
+real = mode == "real"  # the real coordinator instead of the fake
+
+# The agent sandbox has a private /tmp, so a real run works under the cache.
+with tempfile.TemporaryDirectory(
+    prefix="studio-orch-",
+    dir=Path.home() / ".cache" if real else None,
+    ignore_cleanup_errors=True,
+) as td:
+    root = Path(os.path.realpath(td))
     home, proj, state = root / "home", root / "example-app", root / "state"
     for directory in (home / ".config", proj, state):
         directory.mkdir(parents=True, mode=0o700)
@@ -59,13 +68,36 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
     import oc_box.web_named_protocol as wnp
     import oc_box.web_guest_duplex_exec as duplex_exec
     import oc_box.web_guest_duplex_worker as duplex_worker
-    from oc_box import factory_client, factory_orch_daemon
+    from oc_box import factory_client, factory_orch_daemon, factory_orch_host
     from oc_box import factory_orch_protocol as protocol
-    from fake_orchestrator import SCENARIOS, FakeOrchestrator
+    from fake_orchestrator import FakeOrchestrator
     from smoke_web_studio_live_v2 import start_native_server, native_api
 
-    server, url, password = start_native_server(opencode, home, proj)
-    fake = None
+    if real:
+        import smoke_factory_orch as coord
+
+        # One shell command that can be shown whole, then one that cannot.
+        commands = ["printf '%s' " + "long " * words + "end" for words in (170, 260)]
+        script = coord._script
+        coord._script = lambda prompt: (
+            script(prompt)
+            if "SCENARIO-LONG" not in prompt
+            else [coord._shell(c) for c in commands] if "Your task (t1," in prompt else []
+        )
+        coord.git(proj, "init", "-q", "-b", "main")
+        (proj / "README.md").write_text("A greeting project.\n")
+        coord.git(proj, "add", "-A")
+        coord.git(proj, "commit", "-qm", "start")
+        (root / "engine-home").mkdir(mode=0o700)
+        model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), coord.Model)
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        # Studio pairs only with a token shaped like a real workspace service's.
+        coord.PASSWORD = secrets.token_urlsafe(32)
+        server, port = coord.start_workspace_server(root, proj, model.server_address[1])
+        url, password = f"http://127.0.0.1:{port}", coord.PASSWORD
+    else:
+        server, url, password = start_native_server(opencode, home, proj)
+    fake = config = reviewer = None
     lock = threading.Lock()
     ensured = []
     extra = {"categories": False, "refuse_ensure": False}
@@ -80,6 +112,31 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
         wc.capture(path)
 
         reads = []
+
+        if real:
+            config = {
+                "state": str(box.state_root()),
+                "project": str(proj),
+                "registration": str(path),
+                "engine_home": str(root / "engine-home"),
+                "engine_log": str(root / "engine.log"),
+                "serve_log": str(root / "serve.log"),
+                "pid_file": str(root / "serve.pid"),
+                "port": port,
+            }
+            (root / "config.json").write_text(json.dumps(config))
+            reviewer = coord.connect_keys(config, proj)
+            coord.WORKSPACE = data["id"]
+            (root / "serve.py").write_text(
+                "import json, sys\n"
+                f"sys.path[:0] = [{repo + '/src'!r}, {repo + '/tests'!r}]\n"
+                "import smoke_factory_orch as coord\n"
+                f"coord.WORKSPACE, coord.PASSWORD = {data['id']!r}, {coord.PASSWORD!r}\n"
+                "sys.exit(coord.serve(json.loads(open(sys.argv[1]).read())))\n"
+            )
+
+        def serve_command(_workspace_id):
+            return [sys.executable, "-B", str(root / "serve.py"), str(root / "config.json")]
 
         def serve(scenario):
             global fake
@@ -139,6 +196,13 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
 
         def command(body):
             op = body["op"]
+            if op == "workdir":
+                return {"path": str(root)}
+            if op == "checkout":
+                files, head, status = coord.snapshot_of(proj)
+                return {"files": sorted(files), "head": head, "status": status}
+            if op == "reviewer":
+                return {"model": reviewer}
             if op == "scenario":
                 serve(body["name"])
                 return {}
@@ -150,8 +214,6 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
             if op == "refuse_ensure":
                 extra["refuse_ensure"] = True
                 return {}
-            if op == "contract":  # what the coordinator's protocol offers here
-                return {"scenarios": SCENARIOS, "reasons": protocol.REASONS}
             if op == "ensured":
                 return {"count": len(ensured)}
             if op == "calls":
@@ -167,6 +229,17 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
                     for name, value in body["values"].items():
                         setattr(fake, name, value)
                     fake.revision += 1
+                elif op == "request":  # a question, and what of it can be shown
+                    run = fake._runs[-1]
+                    request = run.view["requests"][0]
+                    request["message"] = {
+                        "": "",
+                        "patterns": protocol.HIDDEN_PATTERNS_NOTICE,
+                        "all": protocol.HIDDEN_NOTICE,
+                    }[body["notice"]]
+                    if "resources" in body:
+                        request["resources"] = body["resources"]
+                    fake._touch(run)
                 elif op == "detail":  # what an apply or recovery reports
                     run = fake._runs[-1]
                     run.view["stages"][4]["detail"] = body["text"]
@@ -204,7 +277,8 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
         control = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Control)
         threading.Thread(target=control.serve_forever, daemon=True).start()
         print(f"CONTROL http://127.0.0.1:{control.server_address[1]}", flush=True)
-        serve("mockup")
+        if not real:
+            serve("mockup")
 
         connection = {
             "url": url, "password": password, "workspace": data["id"],
@@ -233,15 +307,29 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
         def sidebar(self, active_session=None, *, deadline=None, check=None):
             return {"session_id": active_session, "title": "example session"}
 
-        with patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")), \
-             patch.object(attach, "_probe_live_info", return_value=(server.pid, version)), \
-             patch.object(protocol, "valid_reply", lenient_reply), \
-             patch.object(factory_orch_daemon, "ensure", ensure), \
-             patch.object(attach.AttachedStudioOwner, "live_session_sidebar", sidebar), \
-             patch.object(ws, "api", side_effect=local_api), \
-             patch.object(ws, "client_command", side_effect=local_client_command), \
-             patch.object(box, "exec_command", side_effect=local_exec_command), \
-             patch.object(duplex_exec, "_command", side_effect=local_duplex_command):
+        coordinator_patches = (
+            [
+                patch.object(factory_orch_daemon, "command", serve_command),
+                patch.object(factory_orch_host, "WorkspaceHost", lambda *_: coord.Host(config)),
+            ]
+            if real
+            else [
+                patch.object(protocol, "valid_reply", lenient_reply),
+                patch.object(factory_orch_daemon, "ensure", ensure),
+            ]
+        )
+        with contextlib.ExitStack() as patches:
+            for patcher in (
+                patch.object(wnp, "_running_instance", return_value=("a" * 64, "2026-12-13T00:00:00Z")),
+                patch.object(attach, "_probe_live_info", return_value=(server.pid, version)),
+                *coordinator_patches,
+                patch.object(attach.AttachedStudioOwner, "live_session_sidebar", sidebar),
+                patch.object(ws, "api", side_effect=local_api),
+                patch.object(ws, "client_command", side_effect=local_client_command),
+                patch.object(box, "exec_command", side_effect=local_exec_command),
+                patch.object(duplex_exec, "_command", side_effect=local_duplex_command),
+            ):
+                patches.enter_context(patcher)
             attach.run_live_studio(
                 box, path, data, connection, owning=False, no_open=True,
                 read_only=False, requested_session=None,
@@ -249,15 +337,28 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
     finally:
         if fake is not None:
             fake.close()
-        server.terminate()
-        server.wait(timeout=5)
+        if real:
+            if config is not None:
+                with contextlib.suppress(Exception):
+                    live = factory_client.orch(data["id"], "orch_snapshot", state_root=box.state_root())
+                    factory_client.orch(
+                        data["id"], "orch_shutdown",
+                        state_root=box.state_root(), generation=live["generation"],
+                    )
+                coord.stop_coordinator(config)  # it is detached from this process
+            server.stdin.close()
+            server.wait(30)
+            model.shutdown()
+        else:
+            server.terminate()
+            server.wait(timeout=5)
 """
 
 
 class Studio:
     """The served Studio in a child with its own terminal, and its control channel."""
 
-    def __init__(self, opencode):
+    def __init__(self, opencode, mode="fake"):
         master, slave = pty.openpty()
 
         def terminal():
@@ -270,7 +371,7 @@ class Studio:
             if name != "OC_BOX_CONTAINER" and not name.startswith("OPENCODE")
         }
         self.process = subprocess.Popen(
-            [sys.executable, "-B", "-c", _CHILD, str(REPO_ROOT), str(opencode)],
+            [sys.executable, "-B", "-c", _CHILD, str(REPO_ROOT), str(opencode), mode],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -281,7 +382,7 @@ class Studio:
         os.close(slave)
         self.master = master
         self.output = bytearray()
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 180
         self.url = self.control = None
         while time.monotonic() < deadline and not (self.url and self.control):
             self._read(0.1)
@@ -337,15 +438,27 @@ class Studio:
         raise AssertionError(f"No {action} call: {self.calls()[after:]}")
 
     def close(self):
+        # Enter disconnects Studio, so the child can clean up after itself. Once
+        # a browser has paired, Studio takes the first Enter for something else.
+        for _ in range(12):
+            try:
+                os.write(self.master, b"\r")
+                self.process.wait(timeout=5)
+                break
+            except OSError:
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
         if hasattr(self, "_stop"):
             self._stop.set()
             self._pump.join(timeout=2)
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=5)
         os.close(self.master)
 
 
@@ -550,6 +663,49 @@ class Flow:
         expect(flaky).to_have_attribute("aria-current", "true")
         expect(cards).to_have_count(0)
         self.checked.append("requests_and_keyboard")
+
+    def limited_answers(self):
+        expect = self.expect
+        self.scenario("mockup", "Add a workspace summary command")
+        card = self.at("[data-orch-requests] section").first
+        button = {
+            name: card.get_by_role("button", name=name, exact=True)
+            for name in ("Allow once", "Allow for this run", "Deny", "Reply…")
+        }
+        # Long commands appear whole, each in its own box, with nothing to scroll.
+        command = "printf '%s' " + "long " * 190 + "end"
+        self.studio("request", notice="", resources=[command, "second command"])
+        boxes = card.locator("pre")
+        expect(boxes).to_have_count(2, timeout=10_000)
+        assert boxes.first.text_content() == command
+        assert boxes.first.evaluate(
+            "node => node.scrollHeight <= node.clientHeight + 1 &&"
+            " node.scrollWidth <= node.clientWidth + 1"
+        )
+        self.studio("request", notice="patterns")
+        expect(button["Allow for this run"]).to_be_hidden(timeout=10_000)
+        expect(button["Allow once"]).to_be_visible()
+        expect(card).to_contain_text("answer 'once' or 'deny'")
+        expect(card).not_to_contain_text("covers every agent")
+        self.studio("request", notice="all")
+        expect(button["Allow once"]).to_be_hidden(timeout=10_000)
+        expect(button["Allow for this run"]).to_be_hidden()
+        expect(button["Deny"]).to_be_enabled()
+        expect(button["Reply…"]).to_be_enabled()
+        expect(card).to_contain_text("it can only be denied")
+        self.shot("hidden-request")
+        self.studio("request", notice="")
+        expect(button["Allow once"]).to_be_enabled(timeout=10_000)
+        before = self.count()
+        self.studio("fail", code="request-hidden")
+        button["Allow once"].click()
+        self.studio.last_call("orch_answer", before)
+        expect(card.get_by_role("alert")).to_contain_text(
+            "nothing was allowed", timeout=10_000
+        )
+        self.page.wait_for_timeout(2200)
+        expect(card.get_by_role("alert")).to_contain_text("nothing was allowed")
+        self.checked.append("limited_answers_and_whole_commands")
 
     def agents_messages_and_run_controls(self):
         expect = self.expect
@@ -772,9 +928,8 @@ class Flow:
         expect(self.button("Apply to my checkout")).to_be_hidden()
         expect(self.button("Review diff")).to_be_enabled()
         self.shot("failed")
-        if "budget" in self.studio("contract")["reasons"]:
-            self.studio("patch", values={"reason": "budget"})
-            self.text("[data-orch-run-summary]", "spending limit")
+        self.studio("patch", values={"reason": "budget"})
+        self.text("[data-orch-run-summary]", "spending limit")
         before = self.count()
         self.button("Discard results").click()
         self.button("Discard").click()
@@ -786,9 +941,6 @@ class Flow:
 
     def recovery(self):
         expect = self.expect
-        if "recover" not in self.studio("contract")["scenarios"]:
-            expect(self.button("Recover unfinished apply")).to_be_hidden()
-            return
         title = "Add a workspace summary command"
         self.scenario("recover", title)
         recover = self.button("Recover unfinished apply")
@@ -1016,6 +1168,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                 for step in (
                     flow.overview,
                     flow.requests_and_keyboard,
+                    flow.limited_answers,
                     flow.agents_messages_and_run_controls,
                     flow.start,
                     flow.plan,
