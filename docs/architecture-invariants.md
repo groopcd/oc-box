@@ -353,6 +353,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The forwarder runs under a higher process limit than the command, and
     OpenCode's commands under a lower one than its server, so neither can be
     starved of threads. Losing a thread or a connection must not stop a listener.
+    The lower limit comes from a launcher-written read-only file that bash reads
+    (`BASH_ENV`), and the config pins bash; MCP, language and formatter servers
+    and plugins do not go through it.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets (model relay, note tool, approved

@@ -49,7 +49,7 @@ _OUTPUT_LIMIT = 64 * 1024
 _CHANGES_LIMIT = 4 * 1024 * 1024
 _TAG_LIMIT = 5000
 # Settings that keep an agent inside its sandbox; extras may not replace them.
-_OWN_CONFIG = frozenset({"update", "model", "providers"})
+_OWN_CONFIG = frozenset({"update", "model", "providers", "shell"})
 _OWN_ENV = frozenset({"HOME", "PATH", "TMPDIR", "VIRTUAL_ENV", "BASH_ENV"})
 _OWN_ENV_PREFIXES = ("XDG_", "OPENCODE_")
 # Of a launch's processes and threads, those kept for OpenCode itself. It aborts
@@ -942,8 +942,11 @@ class Agent:
         agents = dict(self._config_extra.get("agents", {}))
         # Titles would otherwise ask for a cheaper catalog model.
         agents["title"] = {**agents.get("title", {}), "model": name}
+        # The project could otherwise choose "sh", which reads no BASH_ENV.
+        shell = {"shell": "/bin/bash"} if os.path.exists("/bin/bash") else {}
         return {
             **self._config_extra,
+            **shell,
             "update": "disable",
             "model": name,
             "agents": agents,
@@ -1026,18 +1029,6 @@ class Agent:
             os.mkdir(path, 0o700)
         _remove_tree(self.venv)  # its programs would come first on PATH
 
-    def _command_limits(self):
-        """A file that gives every command of the agent a lower process limit.
-
-        OpenCode runs commands with ``bash -c``, which reads ``BASH_ENV`` first.
-        """
-        path = os.path.join(self.box, "command-limits.sh")
-        _remove_tree(path)  # the agent can write here, so it could be a link
-        with open(path, "x") as handle:
-            limit = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
-            handle.write(f"ulimit -u {limit} 2>/dev/null\n")
-        return path
-
     def _launch_server(self):
         """Start the relay and the server; return a descriptor of its output."""
         model = os.path.join(self._ctl, "model.sock")
@@ -1048,7 +1039,7 @@ class Agent:
             budgets=(self.budget, self.run_budget),
         )
         env = {**self.environment(), **self._env_extra}
-        env["BASH_ENV"] = self._command_limits()
+        env["BASH_ENV"] = factory_sandbox.COMMAND_LIMITS
         env["OPENCODE_PASSWORD"] = self._password
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self.opencode_config())
         self.state = "running"
@@ -1069,6 +1060,7 @@ class Agent:
                 forward={**self._forward_extra, MODEL_PORT: model},
                 api_fd=listener.fileno(),
             )
+            spec["command_processes"] = factory_sandbox.PROCESS_LIMIT - _SERVER_THREADS
             # Closing stdin stops the server, also if this process dies.
             self._server = factory_sandbox.spawn(
                 spec,

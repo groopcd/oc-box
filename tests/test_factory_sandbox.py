@@ -983,6 +983,26 @@ class KernelSandboxTests(unittest.TestCase):
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
 
+    def test_the_command_limit_cannot_be_changed_from_inside(self):
+        script = (
+            f'file="$BASH_ENV"; test "$file" = {sandbox.COMMAND_LIMITS} || exit 9\n'
+            "echo $(ulimit -u)\n"
+            ': > "$file" 2>/dev/null; echo $?\n'
+            'rm -f "$file" 2>/dev/null; echo $?\n'
+            'mv "$file" "$file.old" 2>/dev/null; echo $?\n'
+            # A new shell reads the file again, whatever this one tried.
+            "bash -c 'echo $(ulimit -u)'\n"
+            "bash -c 'ulimit -u 1000' 2>/dev/null; echo $?\n"
+        )
+        spec = self.spec(["/bin/bash", "-c", script], command_processes=100)
+        spec["env"]["BASH_ENV"] = sandbox.COMMAND_LIMITS
+        process = self.launch(spec)
+        output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors.decode())
+        lines = output.decode().split()
+        self.assertEqual((lines[0], lines[4]), ("100", "100"), lines)
+        self.assertNotIn("0", (lines[1], lines[2], lines[3], lines[5]), lines)
+
     def test_links_into_the_checkout_find_nothing_there(self):
         (self.project / "sub").mkdir()
         for name in ("app.py", "sub/data"):

@@ -37,6 +37,9 @@ REFUSED_EXIT = 78
 SANDBOX_UID = 1000
 # Processes and threads of one launch, well below the container's own limit.
 PROCESS_LIMIT = 1024
+# With ``command_processes`` in a spec, a file that only the launcher can write:
+# bash reads it first (BASH_ENV) and takes that lower process limit.
+COMMAND_LIMITS = "/run/oc-box-command-limits"
 
 REASONS = {
     "platform": "The agent sandbox needs Linux on x86_64.",
@@ -627,7 +630,7 @@ def _add_account(path, entry):
             continue
 
 
-def _build_mounts(agent_dir, project, home, toolchains, masked, accounts):
+def _build_mounts(agent_dir, project, home, toolchains, masked, accounts, processes):
     """Arrange what the sandbox sees; return the empty folders it may list."""
     _mount(None, "/", None, _MS_REC | _MS_PRIVATE)
     _mount(agent_dir, agent_dir, None, _MS_BIND | _MS_REC)
@@ -652,7 +655,12 @@ def _build_mounts(agent_dir, project, home, toolchains, masked, accounts):
     if os.path.isdir("/run"):
         for path, entry in accounts:
             _add_account(path, entry)
+        if processes:
+            with open(COMMAND_LIMITS, "x") as handle:
+                handle.write(f"ulimit -u {processes:d} 2>/dev/null\n")
         _set_read_only("/run", recursive=False)
+    elif processes:
+        raise Refused("mounts")
     empty = []
     if os.path.lexists(project):
         # Empty and listable: a link into the checkout finds nothing there, rather
@@ -1062,7 +1070,10 @@ def enter(spec, report_fd):
         command_limit = max(limit - spare, limit // 2)
     with _step("mounts"):
         accounts = _accounts(spec["gid"], spec["env"].get("HOME") or agent_dir)
-        empty = _build_mounts(agent_dir, project, home, toolchains, masked, accounts)
+        processes = spec.get("command_processes")
+        empty = _build_mounts(
+            agent_dir, project, home, toolchains, masked, accounts, processes
+        )
     with _step("network"):
         _loopback_up()
     with _step("setup"):
@@ -1089,6 +1100,7 @@ def enter(spec, report_fd):
             itertools.chain(
                 landlock_rules(agent_dir, toolchains),
                 [(path, READ_DIR) for path in empty],
+                [(COMMAND_LIMITS, READ_FILE)] if processes else [],
                 system_file_rules((RUNTIME_DIR, project, home)),
             )
         )

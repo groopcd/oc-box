@@ -348,8 +348,7 @@ class ServerSetupTests(AgentFixture):
         'mkdir -p "$XDG_CONFIG_HOME/opencode/plugins" ../venv/bin && '
         'echo planted > "$XDG_CONFIG_HOME/opencode/AGENTS.md" && '
         'echo planted > "$HOME/.bashrc" && echo planted > ../venv/bin/git && '
-        "rm -rf ../data && ln -s /etc ../data && echo kept > kept && "
-        "ln -s /etc/hostname ../command-limits.sh"
+        "rm -rf ../data && ln -s /etc ../data && echo kept > kept"
     )
 
     def started_with(self, agent):
@@ -396,11 +395,17 @@ class ServerSetupTests(AgentFixture):
         self.checkout()
         agent = self.agent()
         agent.create()
-        agent.run_step(["/bin/sh", "-c", self.PLANT])
-        limits = Path(self.started_with(agent)["env"]["BASH_ENV"])
-        self.assertFalse(limits.is_symlink())  # the planted link was not followed
+        spec = self.started_with(agent)
         limit = factory_sandbox.PROCESS_LIMIT - factory_agent._SERVER_THREADS
-        self.assertEqual(limits.read_text(), f"ulimit -u {limit} 2>/dev/null\n")
+        self.assertEqual(spec["command_processes"], limit)
+        self.assertEqual(spec["env"]["BASH_ENV"], factory_sandbox.COMMAND_LIMITS)
+        self.assertFalse(
+            factory_sandbox.inside(factory_sandbox.COMMAND_LIMITS, agent.box)
+        )
+        self.assertEqual(agent.opencode_config()["shell"], "/bin/bash")
+        with self.assertRaises(factory_agent.AgentError) as raised:
+            self.agent("two", config_extra={"shell": "/bin/sh"})
+        self.assertEqual(raised.exception.code, "extra")
 
     def test_a_reviewer_cannot_start_while_a_command_runs(self):
         self.checkout()
