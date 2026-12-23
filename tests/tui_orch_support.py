@@ -9,11 +9,11 @@ from oc_box import factory_orch_daemon
 
 try:
     from tui_test_support import FastAsyncioTestCase
-    import test_tui_factory as fixtures
+    import tui_factory_support as fixtures
     from fake_orchestrator import FakeOrchestrator
 except ImportError:
     from tests.tui_test_support import FastAsyncioTestCase
-    from tests import test_tui_factory as fixtures
+    from tests import tui_factory_support as fixtures
     from tests.fake_orchestrator import FakeOrchestrator
 
 AVAILABLE = fixtures.AVAILABLE

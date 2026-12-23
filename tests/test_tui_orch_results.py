@@ -11,12 +11,12 @@ from oc_box import factory_orch_protocol as protocol
 
 try:
     from tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
-    import test_tui_factory as fixtures
+    import tui_factory_support as fixtures
     from fake_orchestrator import FakeOrchestrator
     from saved_runs_support import FAILED, READY, save_runs
 except ImportError:
     from tests.tui_orch_support import AVAILABLE, WORKSPACE, OrchestratorViewCase, text
-    from tests import test_tui_factory as fixtures
+    from tests import tui_factory_support as fixtures
     from tests.fake_orchestrator import FakeOrchestrator
     from tests.saved_runs_support import FAILED, READY, save_runs
 
