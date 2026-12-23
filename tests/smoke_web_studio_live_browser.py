@@ -2301,6 +2301,35 @@ def run_browser_smoke(
                     timeout=15_000,
                 )
 
+                # Preference controls come from the host's list. Saving writes the
+                # edits, and reopening Settings reads them back from the host.
+                settings = page.locator("#studio-live-settings")
+                factory = settings.get_by_label("Factory menu")
+                file_open = settings.get_by_label("Host file open")
+                save_preferences = settings.get_by_role(
+                    "button", name="Save workspace preferences"
+                )
+                for value in ("true", "inherit"):
+                    if value == "true":
+                        factory.uncheck()
+                    file_open.select_option(value)
+                    save_preferences.click()
+                    expect(save_preferences).to_be_enabled(timeout=15_000)
+                    expect(settings).to_contain_text("Saved workspace preferences")
+                    page.evaluate(
+                        """() => { window.__settingsGrid = document.querySelector("#studio-live-settings .studio-settings-grid"); }"""
+                    )
+                    for panel in ("Status", "Settings"):
+                        page.locator(
+                            "#studio-approved-panels button", has_text=panel
+                        ).click()
+                    page.wait_for_function(
+                        """() => { const grid = document.querySelector("#studio-live-settings .studio-settings-grid"); return grid && grid !== window.__settingsGrid; }""",
+                        timeout=15_000,
+                    )
+                    expect(factory).not_to_be_checked()
+                    expect(file_open).to_have_value(value)
+
                 # Eager + creates a real new ses... session immediately and switches to it;
                 # closing that active tab via × sends close_tab and returns cleanly!
                 prev_sid = page.evaluate(

@@ -758,7 +758,8 @@ without duplicate sidebars, live composer `Shift+Enter` newline, `Enter` and
 `Send` queueing, PNG/text file attachment queueing with transcript badges,
 zero-scroll attached Terminal viewport fitting (with redundant `Set exact size`
 removed) across `1600×900` and `1440×900` viewports, and zero uncaught page
-errors. The
+errors. It also saves a workspace preference, returns host file opening to
+Inherit, and reads both back after reopening Settings. The
 `studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
 `chromium` and `firefox` in parallel on CI pushes, pull requests, and release
 pipelines. This fixture replaces the outer Podman exec boundary with local
