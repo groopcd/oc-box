@@ -421,6 +421,14 @@ class FactoryClosingTests(unittest.TestCase):
         self.assertIn(b"Factory closed: nothing was typed for 10 minutes.", shown)
         self.assertIn(b"Press Enter on its own to return.", shown)
 
+    def test_a_terminal_left_in_newline_mode_can_still_leave(self):
+        self.typing((0.1, b"a line\r\n"), (0.5, b"\r\n"))
+        started = time.monotonic()
+        with patch.object(terminal_ui, "_FACTORY_PAUSE_SECONDS", 0.3):
+            self.terminal().hold("idle")
+        self.assertGreater(time.monotonic() - started, 0.5)
+        self.assertEqual(select.select([self.slave], [], [], 0)[0], [])
+
     def test_a_window_that_is_going_away_is_not_held_for_long(self):
         for reason, stopped in (("stopping", False), ("idle", True)):
             with (
@@ -576,7 +584,9 @@ raise SystemExit(terminal_ui.run_tui(
     show_loading=False, factory_open=open_menu,
 ))
 """
-        enabled = b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[>5u"
+        enabled = (
+            b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[>5u\x1b[20h\x1b[?9001h"
+        )
         guest = rf"""
 import os, signal, tty
 tty.setraw(0)
@@ -628,14 +638,24 @@ while len(sizes) < 2:
             expect(b"CHOICE: ")
             shown = bytes(output)
             menu = shown.index(b"CHOICE: ")
-            for sequence in (b"?1003l", b"?1006l", b"?2004l", b">0u", b"2J"):
+            quieted = (
+                b"?1003l",
+                b"?1006l",
+                b"?2004l",
+                b"?9001l",
+                b">0u",
+                b"20l",
+                b"2J",
+            )
+            for sequence in quieted:
                 self.assertLess(shown.index(b"\x1b[" + sequence), menu)
             os.write(master, "abç\x7fc\r".encode())
             expect(b"SIZE 24;")
             shown = bytes(output)
             self.assertIn("abç\b \bc\r\nGOT abc".encode(), shown)
             restored = shown[shown.index(b"GOT abc") : shown.index(b"SIZE 23;")]
-            for sequence in (b"?1003h", b"?1006h", b"?2004h", b"<u", b"?25l"):
+            kept = (b"?1003h", b"?1006h", b"?2004h", b"?9001h", b"<u", b"?25l", b"20h")
+            for sequence in kept:
                 self.assertIn(b"\x1b[" + sequence, restored)
             self.assertEqual(process.wait(timeout=5), 0)
         finally:

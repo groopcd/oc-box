@@ -349,7 +349,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   mode that was left on. The idle limit counts from the last input, not from
   redraws. A menu the user did not end says why and holds the terminal until an
   Enter on an empty line after a pause, discarding what is typed meanwhile:
-  never return to the app under someone who is typing. Ask only a coordinator this launch started to exit
+  never return to the app under someone who is typing. `suspend` must reset
+  whatever makes Enter send something else, and that screen must stay leavable. Ask only a coordinator this launch started to exit
   (`orch_shutdown`), and do so before waiting for workspace clients, since its
   workers hold owner leases. It refuses while a run is unfinished; never force it.
 - **Factory state files:** Write `runs-v2.json`; only read the released
