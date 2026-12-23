@@ -2,25 +2,17 @@
 
 import copy
 from pathlib import Path
-import os
-import pty
-import select
 import shutil
-import subprocess
-import sys
 import tempfile
-import termios
 from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import backup_crypto, history_recovery
+from oc_box import history_recovery
 from tools import exercise_studio_installed_podman as exercise
 from tools.studio_installed_fixture import (
-    archive_restore_prompt as prompt,
     archive_workspace_restore as restore,
-    send_coordination,
 )
 import test_web_studio_guest_root_preflight as root_fixture
 
@@ -40,144 +32,8 @@ _BEFORE, _STARTED, _FINISHED = (
 )
 _NEVER = "0001-01-01T00:00:00Z"
 
-_CONSOLE = r"""
-import fcntl
-import json
-import os
-import select
-import subprocess
-import sys
-import termios
-from time import monotonic
-
-from oc_box.web_manager_foreground import _Terminal
-from oc_box.web_manager_workspace_actions import _local_line
-
-mode, key_file = sys.argv[1:]
-fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-tty = _Terminal(0)
-end = monotonic() + 12
-
-def line(prompt):
-    return _local_line(tty, prompt, deadline=end, cancelled=lambda: False)
-
-def no_input(wait=0.5):
-    assert not select.select([0], [], [], wait)[0]
-
-assert line("\nAbsolute archive path on this host (Enter to decline): ") == "/synthetic/portable.ocbox"
-assert line("Absolute NEW project path on this host (Enter to decline): ") == "/synthetic/restored"
-assert line(
-    "\nWorkspace: " + "a" * 32 + "\nProject: '/synthetic/project'\n"
-    "Archive: '/synthetic/portable.ocbox'\nFresh restore destination: '/synthetic/restored'\n"
-    "Approval closes this Studio connection and starts the original "
-    "owner's normal history and shutdown sequence. No writer will "
-    "run unless its native exit, stop and release are verified. "
-    "Studio rechecks the verified result connection before "
-    "committing. A later disconnect does not cancel a committed handoff. "
-    "The archive password stays on this terminal. The final result is "
-    "printed here and can be shown by a verified browser result connection.\n"
-    "Type APPROVE ARCHIVE HANDOFF and press Enter: "
-) == "APPROVE ARCHIVE HANDOFF"
-if mode == "echo":
-    tty.write("Enter passphrase: ", deadline=end)
-    no_input(1)
-    sys.exit(0)
-opened = subprocess.run(
-    ["age", "--decrypt", key_file], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-    timeout=8, check=True,
-)
-assert opened.stdout == b"synthetic archive"
-summary = {
-    "format": "workspace", "kind": "portable",
-    "destination": "/synthetic/changed" if mode == "wrong-summary" else "/synthetic/restored",
-}
-review = json.dumps(summary, ensure_ascii=True, indent=2) + \
-    "\nType RESTORE and press Enter to approve this authenticated archive: "
-if mode in ("wrong-summary", "changed-destination"):
-    tty.write(review, deadline=end)
-    no_input()
-else:
-    assert line(review) == "RESTORE"
-"""
-
 
 @unittest.skipUnless(shutil.which("age"), "native age unavailable")
-class RestorePromptTests(unittest.TestCase):
-    def test_age_unlock_and_exact_second_approval_on_the_original_tty(self):
-        with tempfile.TemporaryDirectory() as directory:
-            key_file = Path(directory) / "key.age"
-            with backup_crypto.memory_file(b"synthetic archive") as seed:
-                backup_crypto._passphrase_tool(
-                    ["age", "-p", "-o", str(key_file)],
-                    _PHRASE.decode("ascii"),
-                    source=seed,
-                    prompts=(b"Enter passphrase", b"Confirm passphrase"),
-                )
-            for mode in ("verified", "echo", "wrong-summary", "changed-destination"):
-                with self.subTest(mode=mode):
-                    self.exercise_tty(mode, key_file)
-
-    def exercise_tty(self, mode, key_file):
-        master, slave = pty.openpty()
-        try:
-            os.set_blocking(master, False)
-            if hasattr(termios, "tcsetwinsize"):
-                termios.tcsetwinsize(slave, (40, 120))
-            else:
-                import fcntl, struct
-
-                fcntl.ioctl(
-                    slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0)
-                )
-            process = subprocess.Popen(
-                [sys.executable, "-B", "-c", _CONSOLE, mode, key_file],
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-            )
-        finally:
-            os.close(slave)
-        review_calls = []
-
-        def recheck(*, before_write=False):
-            review_calls.append(before_write)
-            if before_write and mode == "changed-destination":
-                raise ValueError("synthetic changed destination")
-
-        try:
-            held = send_coordination.HeldSendChild(process)
-            self.assertTrue(select.select([master], [], [], 3)[0])
-            arguments = dict(
-                workspace=_WORKSPACE,
-                project=_PROJECT,
-                root="ses_exact",
-                archive=_ARCHIVE,
-                destination=_TARGET,
-                summary=_SUMMARY,
-                passphrase=bytearray(_PHRASE),
-                recheck=recheck,
-                deadline=monotonic() + 12,
-            )
-            if mode == "verified":
-                prompt.review_portable_restore(master, held, **arguments)
-            else:
-                with self.assertRaises(prompt.RestorePromptUnverified):
-                    prompt.review_portable_restore(master, held, **arguments)
-            self.assertEqual(held.reap(deadline=monotonic() + 12), 0)
-            self.assertEqual(
-                review_calls,
-                [False, True]
-                if mode in ("verified", "changed-destination")
-                else [False],
-            )
-        finally:
-            if process.returncode is None:
-                process.terminate()
-                process.wait(timeout=4)
-            os.close(master)
-
-
 def _data(ident, project):
     return {
         "id": ident,

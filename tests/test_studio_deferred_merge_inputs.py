@@ -223,24 +223,6 @@ class DocumentAndScopeTests(unittest.TestCase):
             "a" * 64, "b" * 64, grant.relay._digest(identity), "c" * 64, "d" * 64
         ), merge.operations.Scope(identity, "2" * 32, "3" * 32)
 
-    def test_route_absence_uses_same_production_parser_as_positive_backup(self):
-        ingress = grant.ingress
-        site = ingress.ports._ReservedSite(
-            ingress.ports.Role.MANAGER, "127.0.0.1", ("127.0.0.1", 1234), None, ()
-        )
-        self.assertEqual(grant._manager_route_absence(site), grant._NO_ROUTE)
-        alias = b"POST " + grant._NO_ROUTE[0] + b" HTTP/1.1"
-        with patch.dict(
-            ingress._WORKSPACE_ACTION_RULES,
-            {
-                alias: ingress._WORKSPACE_ACTION_RULES[
-                    b"POST " + ingress.SESSION_BACKUP_PROPOSE_PATH + b" HTTP/1.1"
-                ]
-            },
-        ):
-            with self.assertRaises(merge.DeferredMergeUnverified):
-                grant._manager_route_absence(site)
-
     def test_retired_packet_binds_candidate_admission_and_scope_but_is_not_a_loan(self):
         scope, old = self._scope()
         start = "e" * 64
@@ -422,7 +404,7 @@ snapshot = {
     "host_mirror_sha256": mirror,
 }
 observed = inputs.DeferredObservations(
-    grant.DocumentObservation(("sessions",), ("session-backup",), grant._NO_ROUTE),
+    grant.DocumentObservation(("sessions",), ("session-archive",), grant._NO_ROUTE),
     binding_scope,
     mirror,
     mirror,

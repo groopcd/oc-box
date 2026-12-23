@@ -1407,7 +1407,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             self.assertIn(b'from "./web_manager_read_panels.mjs";', bootstrap)
             self.assertRegex(
                 bootstrap,
-                rb"await prepareManagerWorkspaceApproval\(status, \{\s*enrollmentKey: key, slot, actionsMount,",
+                rb"await prepareManagerWorkspaceApproval\(status, \{\s*enrollmentKey: key, slot,",
             )
             for path in ingress.page.TERMINAL_PATHS:
                 self.assertEqual(get(path), b"")

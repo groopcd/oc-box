@@ -1240,29 +1240,22 @@ and panels after cryptographic enrollment completes:
   images, PDF, or text files), at most 20 MiB each and 25 MiB in total.
   Attachments need the default full mode, not `--read-only` or `--send-only`.
 - **Status**, **Sessions** (paginated workspace catalog, favorites, archive,
-  unarchive, tree inspection, session-tree delete with host-TTY confirmation,
-  and `.ocsession` backup), **Logs** (private activity and preparation rings),
-  and **Storage** (with explicit measurement).
+  unarchive, tree inspection, and session-tree delete with host-TTY
+  confirmation), **Logs** (private activity and preparation rings), and
+  **Storage** (with explicit measurement).
 - **Terminals** (persistent native session shell PTY with resize, pop-out,
   docking, detach, and reconnect).
 - **Settings** (saves of Studio display choices and future-client workspace
   preferences in `ui-preferences.json`, host logging settings and automatic
   resource ceilings).
-- **Backup/Restore** (live read-only `.ocbox`/`.ocsession` inspection, live
-  `.ocsession` backup/restore, and new-directory workspace restore).
 - **Factory** (a view next to Chat, with a session open; not with `--ssh` or
   `--ssh-host`): orchestrator runs and the review workflows. See
   [factory](#factory).
 
-Stopped-only mutations remain strictly enforced: **Workspace backup**
-(`full`/`portable`) and **Workspace purge** never stop or mutate an externally
-owned running workspace. When attached to a running owner, workspace backup and
-purge refuse and direct you to stop the owner first. When `oc-box web` owns the
-launch, an approved workspace backup disconnects Studio, waits for attached
-clients, syncs host history, stops the container, and runs `oc-box backup` on
-the positively verified stopped workspace. Destructive confirmations, archive
-host paths, and encryption passphrases stay on the host controlling terminal
-and never cross browser DOM or HTTP/WebSocket payloads.
+Studio does not back up, restore, or remove workspaces; use `oc-box backup`,
+`oc-box restore`, and `oc-box purge` on the host. Destructive confirmations stay
+on the host controlling terminal and never cross browser DOM or HTTP/WebSocket
+payloads.
 
 Optional restriction flags `--read-only` and `--send-only` (mutually exclusive)
 limit Studio to read-only browsing or text-Send-only access without composer
@@ -1294,8 +1287,8 @@ oc-box web --ssh-host user@devbox --project /work/demo --no-open --remote-oc-box
 
 Local `oc-box` opens one multiplexed SSH session, forwards both exact remote
 loopback ports to local `127.0.0.1`, and opens Studio locally once both tunnels
-are active. Remote vault unlocks, backup passphrases, and confirmations remain
-on that interactive SSH terminal.
+are active. Remote vault unlocks and confirmations remain on that interactive
+SSH terminal.
 
 From inside an existing SSH session on the remote host:
 

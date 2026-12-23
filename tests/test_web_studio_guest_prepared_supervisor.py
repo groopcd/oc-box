@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import web_manager_workspace_actions as actions
 from oc_box import web_studio_guest_live_history as history
 from oc_box import web_studio_guest_prepared_carrier as carrier
 from oc_box import web_studio_guest_prepared_profile as prepared
@@ -895,84 +894,6 @@ class PreparedSupervisorIdentityTests(unittest.TestCase):
         ):
             with self.assertRaises(prepared.PreparedProfileError):
                 wire.parse_tree_result(invalid, reply_seal, reply_request)
-
-    def test_optional_tree_receipt_kind_requires_original_qualified_exports(self):
-        empty = wire.TreePathKind.EMPTY
-        for label, kind, expected in (
-            ("qualified exports", empty, (True, empty)),
-            ("unqualified exports", empty, (False, None)),
-            ("conflicting kind", wire.TreePathKind.NONEMPTY, None),
-            ("changed foreground identity", empty, None),
-        ):
-            with self.subTest(label=label):
-                custody = object.__new__(carrier.Custody)
-                custody._on_owner_thread = Mock(return_value=True)
-                custody._tree_attempted = custody._retirement_attempted = False
-                custody._tree_result = None
-                custody._seal = b"s" * 16
-                custody._tx = (17,)
-                custody._check_outer = Mock()
-                custody._run = Mock()
-                custody._wait = Mock(return_value=None)
-                custody._readable = Mock()
-                custody._readable.poll.return_value = []
-                identity = object()
-                checked = custody._checked = carrier.CheckedHistory(
-                    identity, b"[[],[]]"
-                )
-                plan = SimpleNamespace(
-                    root="ses_root",
-                    members=(("ses_root", None, "p", "/p", None, None),),
-                )
-                launch = SimpleNamespace(
-                    owner=SimpleNamespace(custody=custody),
-                    _history=checked,
-                    _resident_work_fenced=Mock(
-                        side_effect=[
-                            identity,
-                            object()
-                            if label == "changed foreground identity"
-                            else identity,
-                        ]
-                    ),
-                )
-                source_actions = SimpleNamespace(
-                    _launch=launch,
-                    _checked_backup_exports=Mock(
-                        return_value=None if label == "unqualified exports" else [{}]
-                    ),
-                )
-                handoff = launch._workspace_handoff = actions._ResidentArchiveHandoff(
-                    source_actions, None, session_backup=plan
-                )
-                request = wire.tree_request(
-                    wire.final_request(custody._seal, checked._payload),
-                    plan.root,
-                    wire.tree_digest(plan.members),
-                )
-                reply = wire.tree_result(custody._seal, request, True, kind)
-                custody._read_history = Mock(return_value=reply)
-                deadline = monotonic() + 2
-                with patch.object(
-                    carrier.os, "write", return_value=len(request)
-                ) as write:
-                    result = custody.check_session_tree(
-                        checked, handoff, deadline=deadline
-                    )
-                    self.assertIsNone(
-                        custody.check_session_tree(checked, handoff, deadline=deadline)
-                    )
-                    write.assert_called_once_with(17, request)
-                custody._read_history.assert_called_once_with(
-                    wire.TREE_RESULT_SIZE, deadline
-                )
-                self.assertIs(custody._tree_result, result)
-                if expected is None:
-                    self.assertIsNone(result)
-                else:
-                    self.assertIs(result.source, checked)
-                    self.assertIs(result.handoff, handoff)
-                    self.assertEqual((result.matched, result.path_kind), expected)
 
     def test_new_sidecars_require_original_child_fds_not_just_paths(self):
         with (

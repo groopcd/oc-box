@@ -7,12 +7,10 @@ const frameHost = document.getElementById("studio-frame");
 const approval = document.getElementById("studio-approval-check");
 const tabs = document.getElementById("studio-approved-panels");
 const settingsMount = document.getElementById("studio-settings");
-const actionsMount = document.getElementById("studio-workspace-actions");
 const terminalMount = document.getElementById("studio-terminal");
 const chatChoice = document.getElementById("studio-chat-choice");
 const captions = Object.freeze({
-  status: "Status", sessions: "Sessions", logs: "Logs", storage: "Storage", backups: "Backup/Restore",
-  terminals: "Terminals",
+  status: "Status", sessions: "Sessions", logs: "Logs", storage: "Storage", terminals: "Terminals",
 });
 const manager = /^(https?):\/\/manager\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
 const native = /^(https?):\/\/native\.([0-9a-f]{32})\.localhost:[1-9][0-9]{0,4}$/u;
@@ -109,7 +107,7 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
             view.hide();
             status.hidden = true;
           } else {
-            status.hidden = kind === "terminals" || kind === "backups";
+            status.hidden = kind === "terminals";
             view.show(kind);
           }
         };
@@ -2036,7 +2034,7 @@ async function enroll() {
       current();
     }
     view = await prepareManagerWorkspaceApproval(status, {
-      enrollmentKey: key, slot, actionsMount,
+      enrollmentKey: key, slot,
       openSession: autoPanels ? id => { void chatApi?.openSession(id); } : null,
       terminalOptions: terminal ? {
         mount: terminalMount, session,

@@ -33,7 +33,6 @@ from oc_box import (
     web_manager_owner as owners,
     web_manager_page as page,
     web_manager_reservations as ports,
-    web_manager_workspace_proposals as workspace_proposals,
     web_named_protocol,
     web_studio_attach as attach,
     web_studio_file_preview,
@@ -1764,7 +1763,10 @@ class AttachedStudioOwnerTests(unittest.TestCase):
             self.assertTrue(loaded.live_terminal)
             self.assertIn(b'data-auto-panels="true"', loaded.html)
             self.assertIn(b'data-reattach="true"', loaded.html)
-            self.assertIn(b'data-live-operations="true"', loaded.html)
+            self.assertIn(
+                b'<div id="studio-status" hidden data-live-operations="true">',
+                loaded.html,
+            )
             self.assertNotIn(b"studio-open-chat", loaded.html)
             self.assertNotIn(b"studio-open-stock", loaded.html)
             self.assertNotIn(b"studio-view-status", loaded.html)
@@ -1845,11 +1847,11 @@ class FakeAttached:
 with patch.object(attach, "AttachedStudioOwner", FakeAttached), \\
      patch.object(attach.pairing, "OriginalPairTransport", FakeTransport), \\
      patch.object(owners, "_foreground", return_value=True):
-    code, handoff = attach.run_live_studio(
+    code = attach.run_live_studio(
         SimpleNamespace(), Path("/tmp/w1"), {{"id": "w1"}}, {{"url": "http://127.0.0.1:1"}},
         owning=False, no_open=True,
     )
-    assert code == 0 and handoff is None, (code, handoff)
+    assert code == 0, code
 """
         for label, send_bytes in (("enter", b"\n"), ("eof", b"\x04")):
             with self.subTest(disconnect=label):

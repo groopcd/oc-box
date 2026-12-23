@@ -1401,29 +1401,20 @@ message (PNG, JPEG, GIF or WebP images, PDF, or text files), at most 20
 MiB each and 25 MiB in total.  Attachments need the default full mode,
 not ‘--read-only’ or ‘--send-only’.  - **Status**, **Sessions**
 (paginated workspace catalog, favorites, archive, unarchive, tree
-inspection, session-tree delete with host-TTY confirmation, and
-‘.ocsession’ backup), **Logs** (private activity and preparation rings),
-and **Storage** (with explicit measurement).  - **Terminals**
-(persistent native session shell PTY with resize, pop-out, docking,
-detach, and reconnect).  - **Settings** (saves of Studio display choices
-and future-client workspace preferences in ‘ui-preferences.json’, host
-logging settings and automatic resource ceilings).  - **Backup/Restore**
-(live read-only ‘.ocbox’/‘.ocsession’ inspection, live ‘.ocsession’
-backup/restore, and new-directory workspace restore).  - **Factory** (a
-view next to Chat, with a session open; not with ‘--ssh’ or
-‘--ssh-host’): orchestrator runs and the review workflows.  See
-[factory](#factory).
+inspection, and session-tree delete with host-TTY confirmation),
+**Logs** (private activity and preparation rings), and **Storage** (with
+explicit measurement).  - **Terminals** (persistent native session shell
+PTY with resize, pop-out, docking, detach, and reconnect).  -
+**Settings** (saves of Studio display choices and future-client
+workspace preferences in ‘ui-preferences.json’, host logging settings
+and automatic resource ceilings).  - **Factory** (a view next to Chat,
+with a session open; not with ‘--ssh’ or ‘--ssh-host’): orchestrator
+runs and the review workflows.  See [factory](#factory).
 
-Stopped-only mutations remain strictly enforced: **Workspace backup**
-(‘full’/‘portable’) and **Workspace purge** never stop or mutate an
-externally owned running workspace.  When attached to a running owner,
-workspace backup and purge refuse and direct you to stop the owner
-first.  When ‘oc-box web’ owns the launch, an approved workspace backup
-disconnects Studio, waits for attached clients, syncs host history,
-stops the container, and runs ‘oc-box backup’ on the positively verified
-stopped workspace.  Destructive confirmations, archive host paths, and
-encryption passphrases stay on the host controlling terminal and never
-cross browser DOM or HTTP/WebSocket payloads.
+Studio does not back up, restore, or remove workspaces; use ‘oc-box
+backup’, ‘oc-box restore’, and ‘oc-box purge’ on the host.  Destructive
+confirmations stay on the host controlling terminal and never cross
+browser DOM or HTTP/WebSocket payloads.
 
 Optional restriction flags ‘--read-only’ and ‘--send-only’ (mutually
 exclusive) limit Studio to read-only browsing or text-Send-only access
@@ -1454,8 +1445,8 @@ Podman or OpenCode needed):
 
 Local ‘oc-box’ opens one multiplexed SSH session, forwards both exact
 remote loopback ports to local ‘127.0.0.1’, and opens Studio locally
-once both tunnels are active.  Remote vault unlocks, backup passphrases,
-and confirmations remain on that interactive SSH terminal.
+once both tunnels are active.  Remote vault unlocks and confirmations
+remain on that interactive SSH terminal.
 
 From inside an existing SSH session on the remote host:
 
@@ -7818,20 +7809,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description7161
 Node: Commands13338
-Node: Options249396
-Node: Lifecycle and persistence352575
-Node: Distribution images355229
-Node: Sessions and recovery360888
-Node: Devices and host permissions367858
-Node: Resource reports370215
-Node: Configuration and environment372577
-Node: Files386360
-Node: Exit status397358
-Node: Examples398766
-Node: Troubleshooting400934
-Node: Installation and manuals413605
-Node: Authors and license424396
-Node: See also425003
+Node: Options248761
+Node: Lifecycle and persistence351940
+Node: Distribution images354594
+Node: Sessions and recovery360253
+Node: Devices and host permissions367223
+Node: Resource reports369580
+Node: Configuration and environment371942
+Node: Files385725
+Node: Exit status396723
+Node: Examples398131
+Node: Troubleshooting400299
+Node: Installation and manuals412970
+Node: Authors and license423761
+Node: See also424368
 
 End Tag Table
 

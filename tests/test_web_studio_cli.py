@@ -108,7 +108,7 @@ class DefaultWebStudioCliTests(unittest.TestCase):
                 return_value=contextlib.nullcontext(fake_attached),
             ) as attach_ctl,
             patch.object(
-                web_studio_attach, "run_live_studio", return_value=(0, None)
+                web_studio_attach, "run_live_studio", return_value=0
             ) as run_live,
             patch.object(box, "workspace_lock", side_effect=AssertionError("lock")),
             patch.object(

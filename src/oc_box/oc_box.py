@@ -11226,26 +11226,6 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         result = _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
-    pending_backup = getattr(args, "_pending_owned_backup", None)
-    if pending_backup is not None and result == 0:
-        if __package__:
-            from . import backups
-        else:
-            import backups
-        backup_args = argparse.Namespace(
-            project=None,
-            workspace=pending_backup.workspace_id,
-            output=pending_backup.output,
-            portable=pending_backup.portable,
-            recipient=[],
-            host=False,
-            opencode_auth_export=None,
-            min_passphrase_length=None,
-        )
-        try:
-            backups.make_backup(sys.modules[__name__], backup_args)
-        except backups.BackupError as exc:
-            raise BoxError(str(exc)) from exc
     return result
 
 

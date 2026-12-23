@@ -724,10 +724,6 @@ class WorkspaceRepeatCases(unittest.TestCase):
             replace(self.result, browser=witness.Outcome.EXPIRED),
             replace(self.result, interrupted=True),
             replace(self.result, retained=True),
-            replace(
-                self.result,
-                archive_receiver_retirement=installed.ArchiveReceiverRetirement.UNCONFIRMED,
-            ),
             replace(self.result, history=replace(self.history)),
             replace(self.result, release=replace(self.result.release)),
         ):

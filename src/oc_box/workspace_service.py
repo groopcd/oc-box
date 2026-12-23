@@ -4123,7 +4123,7 @@ def web_session(box, data, connection, args):
         if requested is None and (launch_ctx["owning"] or read_only or send_only):
             requested = connection.get("session")
         try:
-            code, pending_backup = web_studio_attach.run_live_studio(
+            return web_studio_attach.run_live_studio(
                 box,
                 launch_ctx["path"],
                 data,
@@ -4144,9 +4144,6 @@ def web_session(box, data, connection, args):
             )
         except web_studio_attach.AttachedStudioError as exc:
             raise box.BoxError(str(exc)) from exc
-        if launch_ctx["owning"]:
-            args._pending_owned_backup = pending_backup
-        return code
     if getattr(args, "web_ssl", False):
         raise box.BoxError(
             "'oc-box web --ssl' requires a Studio launch context and cannot fall back to plain HTTP."

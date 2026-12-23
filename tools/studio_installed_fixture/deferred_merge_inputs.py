@@ -221,7 +221,7 @@ _SNAPSHOT_FIELDS = frozenset(
 )
 _READ_CAPABILITIES = frozenset(value.value for value in grant.Capability)
 _OPERATION_CAPABILITIES = frozenset(value.value for value in merge.operations.Operation)
-_FORBIDDEN_OPERATIONS = frozenset({merge._MERGE.value, "session-merge"})
+_FORBIDDEN_OPERATIONS = frozenset({merge._MERGE, "session-merge"})
 _NO_ROUTE_TEXT = tuple(route.decode("ascii") for route in grant._NO_ROUTE)
 
 
@@ -571,11 +571,7 @@ class DeferredMergeInputs:
         self._joined = True
         result = a._stopped_result()
         witness._require_workspace_release(result)
-        _require(
-            type(result.history.source) is merge.installed.CheckedHistory
-            and result.archive_receiver_retirement
-            is merge.installed.ArchiveReceiverRetirement.VERIFIED
-        )
+        _require(type(result.history.source) is merge.installed.CheckedHistory)
         checked = _checked_payload(
             a._owner.custody, a._identity, result.history.source._payload, witness._root
         )

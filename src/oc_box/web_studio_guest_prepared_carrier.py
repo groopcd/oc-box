@@ -199,16 +199,6 @@ class WorkspaceHistoryReceipt:
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _SessionTreeResult:
-    """A normalized match may lack uniform raw path evidence."""
-
-    source: CheckedHistory
-    handoff: object
-    matched: bool
-    path_kind: prepared_wire.TreePathKind | None = None
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _RestoreExchange:
     """Local dispatch record and guest claims, never finalization authority."""
 
@@ -512,8 +502,6 @@ class Custody(host.ResidentExecCustody):
         self._restore_review = None
         self._restore_attempted = False
         self._restore_exchange = None
-        self._tree_attempted = False
-        self._tree_result = None
         self._retirement_attempted = False
         self._checked = None
         self._workspace_receipt = None
@@ -1484,80 +1472,6 @@ class Custody(host.ResidentExecCustody):
             return None
         return self._checked
 
-    def check_session_tree(self, checked, handoff, *, deadline):
-        """One optional check after CHECKED, before any retirement ticket."""
-        if __package__:
-            from .web_manager_workspace_actions import _ResidentArchiveHandoff
-        else:
-            from web_manager_workspace_actions import _ResidentArchiveHandoff
-
-        if (
-            not self._on_owner_thread()
-            or self._tree_attempted
-            or self._retirement_attempted
-            or type(checked) is not CheckedHistory
-            or checked is not self._checked
-            or type(handoff) is not _ResidentArchiveHandoff
-            or handoff.session_backup is None
-            or not 0 < deadline - monotonic() <= prepared_wire.TREE_SECONDS
-        ):
-            return None
-        self._tree_attempted = True
-        launch = handoff.actions._launch
-        identity = checked.identity
-
-        def checkpoint():
-            _require(
-                launch._workspace_handoff is handoff
-                and launch.owner.custody is self
-                and launch._history is checked
-                and launch._resident_work_fenced(
-                    deadline=deadline, terminal_pending=checked._terminal_pending
-                )
-                is identity
-            )
-            self._check_outer(deadline)
-            self._run.check_live_borrow(identity, deadline=deadline)
-            _require(self._wait(peek=True) is None and not self._readable.poll(0))
-
-        try:
-            checkpoint()
-            plan = handoff.session_backup
-            request = prepared_wire.tree_request(
-                prepared_wire.final_request(self._seal, checked._payload),
-                plan.root,
-                prepared_wire.tree_digest(plan.members),
-            )
-            _require(os.write(self._tx[0], request) == len(request))
-            reply = self._read_history(prepared_wire.TREE_RESULT_SIZE, deadline)
-            matched, path_kind = prepared_wire.parse_tree_result(
-                reply, self._seal, request
-            )
-            if path_kind is not None:
-                nonempty = path_kind is prepared_wire.TreePathKind.NONEMPTY
-                _require(
-                    plan.members
-                    and all(
-                        (type(member[4]) is str and bool(member[4]))
-                        if nonempty
-                        else member[4] is None
-                        for member in plan.members
-                    )
-                )
-            if matched:
-                # Qualify the actual immutable exports before accepting the
-                # optional pass, without retaining a second decoded snapshot.
-                matched = (
-                    handoff.actions._checked_backup_exports(checked, plan) is not None
-                )
-            checkpoint()
-            self._tree_result = _SessionTreeResult(
-                checked, handoff, matched, path_kind if matched else None
-            )
-        except (KeyboardInterrupt, Exception):
-            return None
-        return self._tree_result
-
     def retire(self, ticket, *, deadline, authorize):
         """A generic callback cannot authorize the prepared owner's EOF."""
         return host.Result.RETAIN_ORIGINAL
@@ -1657,7 +1571,6 @@ class Custody(host.ResidentExecCustody):
             or type(foreground) is not _ForegroundLaunch
             or foreground.owner is not self._held._owner._prepared_owner
             or self._retirement_attempted
-            or (self._tree_attempted and self._tree_result is None)
             or self._result is not None
             or type(deadline) not in (int, float)
             or not 0 < deadline - monotonic() <= host.retirement._MAX_SECONDS
@@ -1683,13 +1596,6 @@ class Custody(host.ResidentExecCustody):
 
         try:
             checked = verify(deadline)
-            handoff = getattr(foreground, "_workspace_handoff", None)
-            if getattr(handoff, "session_backup", None) is not None:
-                _require(
-                    type(result := self._tree_result) is _SessionTreeResult
-                    and result.handoff is handoff
-                    and result.source is checked
-                )
             _require(
                 foreground._resident_work_fenced(
                     deadline=deadline, terminal_pending=checked._terminal_pending

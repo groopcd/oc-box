@@ -173,7 +173,7 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
         )
         self.assertIn(b"Studio browser: reviewed workspace.", workspace_page.html)
         self.assertIn(b'data-send-only="true"', workspace_page.html)
-        self.assertIn(b'id="studio-workspace-actions"', workspace_page.html)
+        self.assertNotIn(b'id="studio-workspace-actions"', workspace_page.html)
         self.assertIsNotNone(workspace_page.settings_panel)
         self.assertIsNotNone(workspace_page.chat_composer)
         self.assertIsNone(workspace_page.terminal_assets)
@@ -187,18 +187,13 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             settings=True,
             workspace_only=True,
             terminal=True,
-            archive_result="ws://result." + "a" * 32 + ".localhost:13458",
         )
         self.assertIn(b'id="studio-terminal" hidden', terminal_page.html)
         self.assertEqual(
             tuple(terminal_page.terminal_assets), ingress.page.TERMINAL_PATHS
         )
         self.assertIn(
-            b"connect-src 'self' ws://result."
-            + b"a" * 32
-            + b".localhost:13458 ws://"
-            + manager.authority.encode()
-            + b";",
+            b"connect-src 'self' ws://" + manager.authority.encode() + b";",
             terminal_page.html,
         )
         self.assertNotIn(b"ws://", terminal_page.frame_policy)
@@ -366,11 +361,6 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
                 ingress.SESSION_ACTION_PROPOSE_PATH,
                 b"catalog=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
                 ingress.Operation.SESSION_ACTION_PROPOSE,
-            ),
-            (
-                ingress.WORKSPACE_ACTION_PROPOSE_PATH,
-                b"ticket=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
-                ingress.Operation.WORKSPACE_ACTION_PROPOSE,
             ),
         ):
             with self.subTest(path=path):

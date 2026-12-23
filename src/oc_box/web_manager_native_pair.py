@@ -852,7 +852,6 @@ class OriginalPairTransport:
         read_only_chat=False,
         send_only_chat=False,
         workspace_only=False,
-        archive_result=None,
         manager_terminal=False,
         auto_panels=False,
         single_lifetime_terminal=True,
@@ -964,7 +963,6 @@ class OriginalPairTransport:
                     or stock_composer
                     or (not attached and manager_settings is not workspace_only)
                     or (attached and manager_settings)
-                    or (archive_result is not None and not workspace_only)
                 )
             )
             or (
@@ -995,14 +993,6 @@ class OriginalPairTransport:
             or (manager_status and manager_workspace_reads)
             or type(manager_page) is not bool
             or type(manager_settings) is not bool
-            or (
-                archive_result is not None
-                and not (
-                    manager_page
-                    and manager_settings
-                    and type(self._owner) is HeldResidentOwner
-                )
-            )
             or (manager_settings and not (manager_status or manager_workspace_reads))
             or (stock_mount and not before_mount)
             or (
@@ -1082,7 +1072,6 @@ class OriginalPairTransport:
             _retain_coordinator=self._retain_coordinator,
             _chat=chat_handler,
             _read_only_chat=read_only_chat,
-            _archive_result=archive_result,
             **({"_send_only_chat": True} if send_only_chat else {}),
             **({"_workspace_only": True} if workspace_only else {}),
             **({"_manager_terminal": True} if manager_terminal else {}),

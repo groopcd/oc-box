@@ -30,47 +30,6 @@ from test_web_studio_guest_owner import GuestOwnerFixture
 
 
 class ForegroundSettingsTests(unittest.TestCase):
-    def test_archive_receiver_waits_only_for_a_locally_closed_handoff(self):
-        for drain, pending, handoff, outcome, waits in (
-            (DrainReview.VERIFIED, None, object(), foreground.Outcome.CLOSED, True),
-            (
-                DrainReview.UNCONFIRMED,
-                object(),
-                object(),
-                foreground.Outcome.CLOSED,
-                True,
-            ),
-            (DrainReview.UNCONFIRMED, None, object(), foreground.Outcome.CLOSED, False),
-            (DrainReview.UNCONFIRMED, object(), None, foreground.Outcome.CLOSED, False),
-            (
-                DrainReview.UNCONFIRMED,
-                object(),
-                object(),
-                foreground.Outcome.INTERRUPTED,
-                False,
-            ),
-        ):
-            with self.subTest(drain=drain, outcome=outcome, waits=waits):
-                launch = foreground._ForegroundLaunch(None, None, frozenset())
-                launch._retirement = drain
-                launch._workspace_handoff = handoff
-                receiver = launch._archive_receiver = Mock()
-                with (
-                    patch.object(
-                        foreground, "_terminal", return_value=nullcontext(object())
-                    ),
-                    patch.object(launch, "_serve", return_value=outcome),
-                    patch.object(launch, "retire", return_value=drain),
-                    patch.object(
-                        launch, "_workspace_terminal_stop_pending", return_value=pending
-                    ),
-                ):
-                    self.assertIs(
-                        foreground._run_foreground(launch, "ses_fixture"), launch
-                    )
-                self.assertEqual(receiver.stop_unsealed.call_count, int(waits))
-                self.assertEqual(receiver.close.call_count, int(not waits))
-
     def binding_options(self, launch):
         terminal, transport, allocation = Mock(), Mock(), Mock()
         transport.bind.return_value.coordinator._listening._scope = object()
@@ -495,7 +454,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                 workspace_only = mode is foreground.Mode.REVIEWED_WORKSPACE_2_4_1
                 self.assertIs(bound.get("workspace_only", False), workspace_only)
                 self.assertIs(bound["manager_settings"], workspace_only)
-                self.assertIsNone(bound["archive_result"])
+                self.assertNotIn("archive_result", bound)
 
     def test_workspace_composers_wait_for_read_approval_and_separate_settings_arm(self):
         identity = SimpleNamespace(workspace_id="a" * 32)
@@ -679,9 +638,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                 state.arm_manager_settings.assert_not_called()  # No ENABLE SETTINGS.
                 if outcome is foreground.Outcome.CLOSED:
                     self.assertIn("Type ENABLE SETTINGS", notices[2])
-                    state._reads.finish_workspace_review.assert_called_once_with(
-                        grant, None
-                    )
+                    state._reads.finish_workspace_review.assert_called_once_with(grant)
                 else:
                     self.assertEqual(len(notices), 2)
                     state._reads.finish_workspace_review.assert_not_called()

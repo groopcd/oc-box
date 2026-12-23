@@ -4,16 +4,11 @@ from contextlib import nullcontext
 from hashlib import sha256
 from io import BytesIO
 import json
-import os
 from pathlib import Path
-import pty
-import select
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
-import termios
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -24,8 +19,6 @@ from oc_box import backup_archive, backup_crypto, backups
 from tools import exercise_studio_installed_podman as exercise
 from tools.studio_installed_fixture import (
     archive_backup_artifact as artifact,
-    archive_backup_prompt as prompt,
-    send_coordination,
 )
 
 
@@ -33,120 +26,9 @@ _WORKSPACE = "a" * 32
 _PROJECT = "/synthetic/project"
 _FILE = Path("/synthetic/output/portable.ocbox")
 _FIXTURE_PHRASE = b"0123456789abcdef" * 2
-_PTY_SCRIPT = """
-import fcntl
-import os
-import select
-import sys
-import termios
-from time import monotonic
-
-from oc_box import secret_prompt
-from oc_box.web_manager_foreground import _Terminal
-from oc_box.web_manager_workspace_actions import _local_line
-
-mode = sys.argv[1]
-fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-tty = _Terminal(0)
-end = monotonic() + 5
-
-def line(value):
-    return _local_line(tty, value, deadline=end, cancelled=lambda: False)
-
-def no_input():
-    assert not select.select([0], [], [], 0.4)[0]
-
-assert line("\\nAbsolute archive path on this host (Enter to decline): ") == "/synthetic/output/portable.ocbox"
-assert line("Type FULL or PORTABLE for the new backup: ") == "PORTABLE"
-project = "/synthetic/changed" if mode == "scope" else "/synthetic/project"
-review = (
-    "\\nWorkspace: " + "a" * 32 + "\\n"
-    f"Project: {project!a}\\nArchive: '/synthetic/output/portable.ocbox'\\n"
-    "Backup kind: portable\\n"
-    "Approval closes this Studio connection and starts the original "
-    "owner's normal history and shutdown sequence. No writer will "
-    "run unless its native exit, stop and release are verified. "
-    "Studio rechecks the verified result connection before "
-    "committing. A later disconnect does not cancel a committed handoff. "
-    "The archive password stays on this terminal. The final result is "
-    "printed here and can be shown by a verified browser result connection.\\n"
-    "Type APPROVE ARCHIVE HANDOFF and press Enter: "
-)
-if mode == "scope":
-    tty.write(review, deadline=end)
-    no_input()
-    sys.exit(0)
-assert line(review) == "APPROVE ARCHIVE HANDOFF"
-if mode == "valid":
-    assert secret_prompt.new_passphrase("backup", 8) == "0123456789abcdef" * 2
-    sys.exit(0)
-phrase_prompt = "New backup passphrase (8+ characters): "
-if mode == "repaint":
-    attrs = termios.tcgetattr(0)
-    attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.IEXTEN | termios.ISIG)
-    termios.tcsetattr(0, termios.TCSAFLUSH, attrs)
-draw = f"\\x1b[?2004h\\r\\x1b[2K{phrase_prompt} [0 chars, masked]\\r\\x1b[{len(phrase_prompt)}C"
-os.write(1, draw.encode("ascii"))
-if mode == "repaint":
-    data = os.read(0, 64)
-    assert len(data) == 32
-    os.write(1, data)  # A forbidden unmasked redraw; Enter must not be sent.
-no_input()
-"""
 
 
 class ArchivePromptTests(unittest.TestCase):
-    def test_original_tty_separate_approval_and_positive_mask_checks(self):
-        for mode in ("valid", "scope", "echo", "repaint"):
-            with self.subTest(mode=mode):
-                master, slave = pty.openpty()
-                try:
-                    os.set_blocking(master, False)
-                    if hasattr(termios, "tcsetwinsize"):
-                        termios.tcsetwinsize(slave, (40, 120))
-                    else:
-                        import fcntl, struct
-
-                        fcntl.ioctl(
-                            slave,
-                            termios.TIOCSWINSZ,
-                            struct.pack("HHHH", 40, 120, 0, 0),
-                        )
-                    process = subprocess.Popen(
-                        [sys.executable, "-B", "-c", _PTY_SCRIPT, mode],
-                        stdin=slave,
-                        stdout=slave,
-                        stderr=slave,
-                        start_new_session=True,
-                    )
-                finally:
-                    os.close(slave)
-                try:
-                    held = send_coordination.HeldSendChild(process)
-                    self.assertTrue(select.select([master], [], [], 3)[0])
-                    args = dict(
-                        workspace=_WORKSPACE,
-                        project=_PROJECT,
-                        root="sesFixture",
-                        output=_FILE,
-                        passphrase=bytearray(_FIXTURE_PHRASE),
-                        deadline=monotonic() + 5,
-                    )
-                    if mode == "valid":
-                        prompt.review_portable_backup(master, held, **args)
-                    else:
-                        with self.assertRaisesRegex(
-                            prompt.BackupPromptUnverified,
-                            "^installed-workspace-backup-prompt-unverified$",
-                        ):
-                            prompt.review_portable_backup(master, held, **args)
-                    self.assertEqual(held.reap(deadline=monotonic() + 6), 0)
-                finally:
-                    if process.returncode is None:
-                        process.terminate()
-                        process.wait(timeout=3)
-                    os.close(master)
-
     def test_archive_owner_declines_creation_of_terminal(self):
         case = object.__new__(exercise.InstalledWorkspaceBackup)
         case._owned = Mock()

@@ -26,10 +26,7 @@ if __package__:
         workspace_service,
     )
     from . import web_named_protocol as engine
-    from .web_manager_archive_receiver import Retirement as ArchiveReceiverRetirement
     from . import web_manager_foreground as browser, web_manager_retained as retained
-    from . import web_manager_operations as operations
-    from . import web_manager_workspace_actions as actions
     from . import web_studio_compat
     from . import web_studio_guest_durable_fence as fence
     from . import web_studio_guest_host_history as archive
@@ -43,7 +40,6 @@ if __package__:
         CheckedHistory,
         WorkspaceHistoryReceipt,
     )
-    from . import web_studio_guest_prepared_wire as prepared_wire
     from .web_studio_guest_prepared_profile import NativeSendReview
     from .web_studio_guest_resident_producer import _EnginePin, _PreparedHomeBinding
     from .history_recovery import passive_workspace_mounts
@@ -59,11 +55,8 @@ else:
     import workspace_podman
     import workspace_service
     import web_named_protocol as engine
-    from web_manager_archive_receiver import Retirement as ArchiveReceiverRetirement
     import web_manager_foreground as browser
-    import web_manager_operations as operations
     import web_manager_retained as retained
-    import web_manager_workspace_actions as actions
     import web_studio_compat
     import web_studio_guest_durable_fence as fence
     import web_studio_guest_host_history as archive
@@ -77,7 +70,6 @@ else:
         CheckedHistory,
         WorkspaceHistoryReceipt,
     )
-    import web_studio_guest_prepared_wire as prepared_wire
     from web_studio_guest_prepared_profile import NativeSendReview
     from web_studio_guest_resident_producer import _EnginePin, _PreparedHomeBinding
     from history_recovery import passive_workspace_mounts
@@ -121,7 +113,6 @@ class Step(Enum):
     SOURCE_HISTORY_UNVERIFIED = (
         "Studio could not verify settled history on the original worker."
     )
-    SESSION_TREE_UNVERIFIED = "Studio could not verify the optional session-tree check on the original worker."
     HOST_ARCHIVE_UNVERIFIED = (
         "Studio could not verify the host archive and workspace checkpoint."
     )
@@ -146,11 +137,9 @@ class Result:
     launch: object = None
     history: archive.HostHistoryReceipt | WorkspaceHistoryReceipt | None = None
     release: retained.Release | None = None
-    workspace_action: operations.Status | None = None
     retained: bool = False
     interrupted: bool = False
     archive_repeat: archive._Repeat | None = None
-    archive_receiver_retirement: ArchiveReceiverRetirement | None = None
 
     @property
     def diagnostic(self):
@@ -164,24 +153,13 @@ class Result:
             message += (
                 " The original attempt remains retained; no fallback was attempted."
             )
-        if self.archive_receiver_retirement is ArchiveReceiverRetirement.UNCONFIRMED:
-            message += (
-                " Studio could not verify retirement of its archive result connection."
-            )
         return message
 
     @property
     def exit_code(self):
         if self.interrupted or self.browser is browser.Outcome.INTERRUPTED:
             return 130
-        if self.retained or (
-            self.archive_receiver_retirement is ArchiveReceiverRetirement.UNCONFIRMED
-        ):
-            return 1
-        if (
-            self.workspace_action is not None
-            and self.workspace_action.state is not operations.State.COMPLETED
-        ):
+        if self.retained:
             return 1
         if self.step in (Step.COMPLETE, Step.WORKSPACE_COMPLETE) and self.browser in (
             browser.Outcome.CLOSED,
@@ -1046,9 +1024,8 @@ def run_prepared(
         or (not review_required and generation.native_send_review is not None)
     ):
         raise retained.ScopeError()
-    result = None
     try:
-        result = _run_prepared(
+        return _run_prepared(
             scope,
             selected_root,
             approved_init,
@@ -1057,50 +1034,13 @@ def run_prepared(
             history_policy=history_policy,
         )
     finally:
-        launch = getattr(scope, "_resident_launch", None)
-        finished = None
-        try:
-            if mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1:
-                resident = getattr(scope, "_resident_owner", None)
-                if (
-                    type(resident) is browser.HeldResidentOwner
-                    and type(resident.custody) is browser.Custody
-                ):
-                    resident.custody.abort_pending_terminal()
-            if getattr(launch, "_workspace_handoff", None) is not None:
-                finished = actions.finish_resident_archive(
-                    scope,
-                    archive_receipt=None if result is None else result.history,
-                    release=None if result is None else result.release,
-                )
-                if result is not None and type(finished) is actions._FinishedArchive:
-                    result = replace(result, workspace_action=finished.status)
-        finally:
-            receiver = getattr(launch, "_archive_receiver", None)
-            if receiver is not None:
-                retirement = ArchiveReceiverRetirement.UNCONFIRMED
-                try:
-                    retirement = receiver.finish(
-                        finished.delivery
-                        if type(finished) is actions._FinishedArchive
-                        else None
-                    )
-                except KeyboardInterrupt:
-                    if result is None:
-                        raise
-                    result = replace(result, interrupted=True)
-                except Exception:
-                    pass  # Keep the independent native and writer outcomes.
-                if result is not None:
-                    result = replace(
-                        result,
-                        archive_receiver_retirement=(
-                            ArchiveReceiverRetirement.VERIFIED
-                            if retirement is ArchiveReceiverRetirement.VERIFIED
-                            else ArchiveReceiverRetirement.UNCONFIRMED
-                        ),
-                    )
-    return result
+        if mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1:
+            resident = getattr(scope, "_resident_owner", None)
+            if (
+                type(resident) is browser.HeldResidentOwner
+                and type(resident.custody) is browser.Custody
+            ):
+                resident.custody.abort_pending_terminal()
 
 
 def _run_prepared(
@@ -1155,15 +1095,6 @@ def _run_prepared(
         )
     ):
         return Result(Step.SOURCE_HISTORY_UNVERIFIED, outcome, launch)
-    handoff = getattr(launch, "_workspace_handoff", None)
-    if handoff is not None and handoff.session_backup is not None:
-        tree_result = scope.in_foreground(
-            lambda _: native_owner.custody.check_session_tree(
-                checked, handoff, deadline=monotonic() + prepared_wire.TREE_SECONDS
-            )
-        )
-        if tree_result is None:
-            return Result(Step.SESSION_TREE_UNVERIFIED, outcome, launch)
     if history_policy is HistoryPolicy.WORKSPACE_ONLY:
         receipt = scope.keep_prepared_workspace_history(
             checked,

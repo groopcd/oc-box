@@ -1,6 +1,5 @@
 // Manager read panels and the opt-in reader for the isolated manager document.
 import "./web_manager_session_panel.mjs";
-import { mountWorkspaceProposals } from "./web_manager_operation_panels.mjs";
 import { mountLogsCopy } from "./web_manager_logs_copy.mjs";
 
 const panelKinds = ["status", "sessions", "logs", "storage"];
@@ -482,7 +481,7 @@ function storageReadings(raw, { humanBytes = true } = {}) {
  */
 export function createManagerReadPanels(mount, {
   request, ownsMount = () => true, permits = () => true, canFollow = () => true, sessions,
-  sessionActions, sessionTree, sessionBackup, sessionFavorites, openSession = null,
+  sessionActions, sessionTree, sessionFavorites, openSession = null,
   humanBytes = true,
 } = {}) {
   if (mount?.localName !== "div" || mount.hasChildNodes() ||
@@ -517,8 +516,6 @@ export function createManagerReadPanels(mount, {
     if (panel.kind === "sessions") sessionFavorites?.hide();
     panel.cancelTree?.();
     panel.cancelTree = null;
-    panel.cancelBackup?.();
-    panel.cancelBackup = null;
     panel.logs = null;
     panel.copy?.clear();
     panel.result.replaceChildren();
@@ -634,13 +631,11 @@ export function createManagerReadPanels(mount, {
           kind === "sessions" ? sessions.renderSessions(document, raw, {
             actions: sessionActions,
             inspectTree: sessionTree,
-            openBackup: sessionBackup,
             favorites: sessionFavorites,
             favoritesVisible: node => pageVisible() && shown(node),
             visible: shown,
             treeVisible: node => pageVisible() && shown(node),
             onTreeCancel: cancel => { panel.cancelTree = cancel; },
-            onBackupCancel: cancel => { panel.cancelBackup = cancel; },
             openSession,
             navigate: next => void load(panel, "sessions", null, next),
           }) :
@@ -904,7 +899,7 @@ function checkedCapabilities(capabilities) {
 }
 
 async function mountApprovedReads(mount, {
-  enrollmentKey, slot, permits, first, unavailable, presentApproval = false, actionsMount = null,
+  enrollmentKey, slot, permits, first, unavailable, presentApproval = false,
   terminalOptions = null, openSession = null,
 }) {
   const document = mount?.ownerDocument;
@@ -916,14 +911,11 @@ async function mountApprovedReads(mount, {
   let closed = false;
   const currentDocument = () => !closed && window.document === document && window.top === window &&
     window.location.href === location && mount.ownerDocument === document &&
-    mount.isConnected && mount.parentNode === parent && !serviceWorker?.controller &&
-    (actionsMount === null || (actionsMount.isConnected && actionsMount.parentNode === parent));
+    mount.isConnected && mount.parentNode === parent && !serviceWorker?.controller;
   if (window?.isSecureContext !== true || !fullMatch(managerOrigin, origin) ||
       !currentDocument() || !parent || mount.localName !== "div" || mount.hasChildNodes() ||
-      (actionsMount !== null && (actionsMount === mount || actionsMount.localName !== "div" ||
-        !actionsMount.hidden || actionsMount.hasChildNodes())) ||
       (terminalOptions !== null && (!presentApproval || terminalOptions.mount === mount ||
-        terminalOptions.mount === actionsMount || terminalOptions.mount?.localName !== "div" ||
+        terminalOptions.mount?.localName !== "div" ||
         terminalOptions.mount.parentNode !== parent || !terminalOptions.mount.hidden ||
         terminalOptions.mount.hasChildNodes() ||
         !fullMatch(/^ses[A-Za-z0-9_-]{1,125}$/u, terminalOptions.session) ||
@@ -937,9 +929,9 @@ async function mountApprovedReads(mount, {
   const subtle = window.crypto.subtle;
   const fetch = window.fetch.bind(window);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let readKey = null, pending = null, panel = null, workspace = null, terminal = null;
+  let readKey = null, pending = null, panel = null, terminal = null;
   let approved = null;
-  let sessions, sessionFavorites, sessionBackup;
+  let sessions, sessionFavorites;
   const allows = kind => presentApproval
     ? approved?.has(operations[kind]?.capability) === true : permits(kind);
   const canShow = kind => allows(kind) || (kind === "storage" && allows("measure"));
@@ -955,14 +947,11 @@ async function mountApprovedReads(mount, {
     closed = true;
     revoke();
     panel?.destroy();
-    workspace?.destroy();
-    sessionBackup?.destroy();
-    if (actionsMount) actionsMount.hidden = true;
     window.removeEventListener("pagehide", destroy);
     serviceWorker?.removeEventListener("controllerchange", destroy);
   }
 
-  const liveMode = actionsMount?.dataset?.liveOperations === "true";
+  const liveMode = mount.dataset?.liveOperations === "true";
 
   async function verifiedResult(token, limit, project, {
     signal, approval = false, eligible = () => true, priorView = null,
@@ -1054,20 +1043,10 @@ async function mountApprovedReads(mount, {
 
   async function checkApproval() {
     if (!presentApproval || approved !== null) return null;
-    const result = await verifiedResult("approval", 128, raw => {
-      const offered = raw && Object.hasOwn(raw, "workspaceActions");
-      const row = fields(raw, offered ? ["capabilities", "workspaceActions"] : ["capabilities"]);
-      if (offered && row.workspaceActions !== true) throw unavailable();
-      const capabilities = checkedCapabilities(row.capabilities);
-      if (offered && !capabilities.has("storage")) throw unavailable();
-      return { capabilities, proposals: Boolean(offered) };
-    }, { approval: true });
+    const result = await verifiedResult("approval", 128,
+      raw => checkedCapabilities(fields(raw, ["capabilities"]).capabilities), { approval: true });
     if (result === null || !currentDocument() || !readKey) return null;
-    approved = result.capabilities;
-    if (result.proposals && actionsMount) {
-      workspace = await mountWorkspaceProposals(actionsMount, window, readKey,
-        () => readKey !== null && currentDocument(), currentDocument);
-    }
+    approved = result;
     if (terminalOptions && approved.has("sessions") && currentDocument()) {
       const { mount: terminalMount, session, attach, current } = terminalOptions;
       const root = new TextEncoder().encode(session);
@@ -1089,8 +1068,7 @@ async function mountApprovedReads(mount, {
         },
       });
     }
-    return Object.freeze([...panelKinds.filter(canShow), ...(workspace ? ["backups"] : []),
-      ...(terminal ? ["terminals"] : [])]);
+    return Object.freeze([...panelKinds.filter(canShow), ...(terminal ? ["terminals"] : [])]);
   }
 
   window.addEventListener("pagehide", destroy, { once: true });
@@ -1107,7 +1085,6 @@ async function mountApprovedReads(mount, {
       readKey = await subtle.importKey("raw", derived, hmac256, false, ["sign"]);
     } finally { derived.fill(0); }
     if (!currentDocument()) throw unavailable();
-    sessionBackup = sessions?.prepareSessionBackup(window, () => readKey, currentDocument, actionsMount);
     panel = createManagerReadPanels(mount, {
       request,
       sessions,
@@ -1116,7 +1093,6 @@ async function mountApprovedReads(mount, {
         () => readKey !== null && currentDocument()) : null,
       sessionTree: sessions ? await sessions.prepareSessionTreeInspection(window, readKey,
         () => readKey !== null && currentDocument()) : null,
-      sessionBackup: sessionBackup?.open,
       openSession: liveMode ? openSession : null,
       humanBytes: !presentApproval || liveMode,
       permits: allows,
@@ -1138,11 +1114,6 @@ async function mountApprovedReads(mount, {
     const hideRead = presentApproval && !canShow(kind);
     panel.show(hideRead ? null : kind);
     mount.hidden = hideRead;
-    if (workspace) {
-      const target = kind === "backups" || kind === "storage" ? kind : null;
-      workspace.show(target);
-      actionsMount.hidden = target === null;
-    }
   }
   return Object.freeze({
     show,
@@ -1197,9 +1168,9 @@ export async function mountApprovedManagerWorkspaceReads(mount, { enrollmentKey,
 }
 
 /** The original bootstrap retains this reader privately until host review. */
-export function prepareManagerWorkspaceApproval(mount, { enrollmentKey, slot, actionsMount, terminalOptions, openSession } = {}) {
+export function prepareManagerWorkspaceApproval(mount, { enrollmentKey, slot, terminalOptions, openSession } = {}) {
   return mountApprovedReads(mount, {
-    enrollmentKey, slot, first: null, presentApproval: true, actionsMount, terminalOptions, openSession,
+    enrollmentKey, slot, first: null, presentApproval: true, terminalOptions, openSession,
     unavailable: () => new TypeError("Approved workspace reads are not available."),
   });
 }

@@ -1598,7 +1598,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                 self.subTest(mode=mode),
                 service.studio_launch_context(path=self.path, owning=owning),
                 patch(
-                    "oc_box.web_studio_attach.run_live_studio", return_value=(0, None)
+                    "oc_box.web_studio_attach.run_live_studio", return_value=0
                 ) as launch,
             ):
                 self.assertEqual(

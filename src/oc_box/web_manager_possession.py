@@ -2155,7 +2155,6 @@ def bind_possession(
     _read_only_chat=False,
     _send_only_chat=False,
     _workspace_only=False,
-    _archive_result=None,
     _manager_terminal=False,
     _auto_panels=False,
     _single_lifetime_terminal=True,
@@ -2288,9 +2287,6 @@ def bind_possession(
         raise ingress.IngressError()
 
     def manager_input(request, *, deadline, current):
-        if request.operation in ingress._WORKSPACE_ACTIONS:
-            state._reads.dispatch_workspace_action(request)
-            return
         if request.operation in ingress._SESSION_ACTIONS:
             state._reads.dispatch_session_action(request)
             return
@@ -2356,7 +2352,6 @@ def bind_possession(
                 read_only_chat=_read_only_chat,
                 send_only_chat=_send_only_chat,
                 workspace_only=_workspace_only,
-                archive_result=_archive_result,
                 **({"terminal": True} if _manager_terminal else {}),
                 **({"auto_panels": True} if _auto_panels else {}),
                 **(

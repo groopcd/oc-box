@@ -2335,12 +2335,6 @@ class PreparedProfileTests(unittest.TestCase):
                 self.assertIn(b'<textarea id="studio-chat-draft"', page)
                 self.assertNotIn(b'id="workspace-studio-composer"', page)
                 self.assertNotIn(b'id="studio-workspace-actions"', page)
-                # The read-panel bootstrap imports this asset before enrollment.
-                self.assertTrue(
-                    request(
-                        pair.manager, ingress.page.WORKSPACE_ACTION_PANEL_PATH
-                    ).startswith(b"HTTP/1.1 200")
-                )
                 self.assertEqual(composer, b"")
             else:
                 self.assertTrue(composer.startswith(b"HTTP/1.1 200"))
@@ -2651,10 +2645,7 @@ class PreparedProfileTests(unittest.TestCase):
                         ),
                         b"",
                     )
-                for path, field in (
-                    (ingress.SESSION_ACTION_PROPOSE_PATH, b"catalog"),
-                    (ingress.WORKSPACE_ACTION_PROPOSE_PATH, b"ticket"),
-                ):
+                for path, field in ((ingress.SESSION_ACTION_PROPOSE_PATH, b"catalog"),):
                     self.assertEqual(
                         request(
                             pair.manager,

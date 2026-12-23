@@ -3,8 +3,6 @@
 // The original private bootstrap calls mountApprovedManagerWorkspaceReads
 // with its enrollmentKey, slot, and foreground-approved capabilities.
 // Only an armed original Sessions snapshot may offer a review.
-import { mountWorkspaceProposals } from "./web_manager_operation_panels.mjs";
-
 const limit = 16;
 const totalLimit = 1000;
 const searchLimit = 128;
@@ -36,54 +34,6 @@ export function prepareSessionArchive(window, readKey, currentDocument) {
 
 export function prepareSessionTreeInspection(window, readKey, currentDocument) {
   return prepareReview(window, readKey, currentDocument, true);
-}
-
-export function prepareSessionBackup(window, readKey, currentDocument, actionsMount) {
-  const archiveOrigin = actionsMount?.dataset?.archiveResult;
-  const liveOperations = actionsMount?.dataset?.liveOperations === "true";
-  if (!archiveOrigin && !liveOperations) return null;
-  let active = null;
-  let closed = false;
-  function discard(view) {
-    if (active === view) active = null;
-    view.panels?.destroy();
-    view.mount.remove();
-  }
-  return Object.freeze({
-    async open(catalog, index, visible) {
-      if (active !== null) return null;
-      if (closed || !currentDocument() || readKey() === null || !visible()) throw unavailable();
-      const mount = actionsMount.ownerDocument.createElement("div");
-      mount.id = "studio-session-backup-result";
-      const view = active = {mount, panels: null};
-      const currentSelection = () => active === view && readKey() !== null &&
-        currentDocument() && visible();
-      const originalDocument = () => currentDocument() && mount.isConnected &&
-        mount.parentNode === actionsMount.parentNode;
-      try {
-        const panels = view.panels = await mountWorkspaceProposals(
-          mount, window, readKey(), currentSelection, originalDocument,
-          Object.freeze({catalog, index, archiveOrigin, liveOperations}),
-        );
-        if (!currentSelection()) throw unavailable();
-        // The result belongs to this document, outside the replaceable read view.
-        actionsMount.after(mount);
-        return Object.freeze({
-          show: panels.show,
-          retireSelection() {
-            if (active === view && !panels.retireSelection()) discard(view);
-          },
-        });
-      } catch {
-        discard(view);
-        throw unavailable();
-      }
-    },
-    destroy() {
-      closed = true;
-      if (active !== null) discard(active);
-    },
-  });
 }
 
 async function prepareReview(window, readKey, currentDocument, tree) {
@@ -208,30 +158,26 @@ export function checkedSessions(raw) {
   const offered = raw && Object.hasOwn(raw, "archiveReview");
   const inspect = raw && Object.hasOwn(raw, "treeReview");
   const deletable = raw && Object.hasOwn(raw, "deleteReview");
-  const backup = raw && Object.hasOwn(raw, "sessionBackupReview");
   const [entries, position, ...rest] = fields(raw, "sessions",
     ...(paged ? ["page", "total", "view"] : ["hasEarlier"]),
     ...(offered ? ["archiveReview"] : []), ...(inspect ? ["treeReview"] : []),
-    ...(deletable ? ["deleteReview"] : []),
-    ...(backup ? ["sessionBackupReview"] : []));
+    ...(deletable ? ["deleteReview"] : []));
   const [total, view] = paged ? rest : [];
   const hasEarlier = !paged && position;
   const review = offered ? rest[paged ? 2 : 0] : undefined;
   const treeReview = inspect ? own(raw, "treeReview") : undefined;
   const deleteReview = deletable ? own(raw, "deleteReview") : undefined;
-  const sessionBackupReview = backup ? own(raw, "sessionBackupReview") : undefined;
   const word = value => typeof value === "string" && word32.exec(value)?.[0] === value;
   if (offered && (!word(review) || (paged && review !== view))) throw unavailable();
   if (inspect && (!paged || !word(treeReview) || treeReview !== view)) throw unavailable();
   if (deletable && (!paged || !word(deleteReview) || deleteReview !== view)) throw unavailable();
-  if (backup && (!paged || !word(sessionBackupReview) || sessionBackupReview !== view)) throw unavailable();
   if (!Array.isArray(entries) || Object.getPrototypeOf(entries) !== Array.prototype ||
       entries.length > limit || Reflect.ownKeys(entries).length !== entries.length + 1) throw new TypeError();
   if (paged) {
     if (!word(view) || !Number.isSafeInteger(total) || total < 0 || total > totalLimit ||
         !Number.isSafeInteger(position) || position < 0 || position * limit >= Math.max(1, total) ||
         entries.length !== Math.min(limit, total - position * limit) ||
-        ((offered || inspect || deletable || backup) && entries.length === 0)) throw new TypeError();
+        ((offered || inspect || deletable) && entries.length === 0)) throw new TypeError();
   } else if (typeof hasEarlier !== "boolean" || (entries.length === limit && !hasEarlier)) {
     throw new TypeError();
   }
@@ -251,8 +197,7 @@ export function checkedSessions(raw) {
   });
   const page = paged ? { position, total, view } : null;
   return { rows, page, hasEarlier, ...(offered ? { archiveReview: review } : {}),
-    ...(inspect ? { treeReview } : {}), ...(deletable ? { deleteReview } : {}),
-    ...(backup ? { sessionBackupReview } : {}) };
+    ...(inspect ? { treeReview } : {}), ...(deletable ? { deleteReview } : {}) };
 }
 
 // One paired reader owns these display IDs. Its local lifetime starts before
@@ -303,16 +248,15 @@ export function createSessionFavorites(window, currentDocument) {
 }
 
 export function renderSessions(document, raw, {
-  actions, inspectTree, openBackup, openSession, visible, treeVisible, onTreeCancel, onBackupCancel, navigate, favorites, favoritesVisible,
+  actions, inspectTree, openSession, visible, treeVisible, onTreeCancel, navigate, favorites, favoritesVisible,
 } = {}) {
-  const { rows, page, hasEarlier, archiveReview, treeReview, deleteReview, sessionBackupReview } = checkedSessions(raw);
+  const { rows, page, hasEarlier, archiveReview, treeReview, deleteReview } = checkedSessions(raw);
   const panel = document.createElement("section");
   const offersArchive = Boolean(archiveReview && actions && visible);
   const offersDelete = Boolean(deleteReview && actions && visible);
   const offersTree = Boolean(treeReview && inspectTree && treeVisible && onTreeCancel);
-  const offersBackup = Boolean(sessionBackupReview && openBackup && visible && onBackupCancel);
   const offersOpen = typeof openSession === "function";
-  const offersReview = offersArchive || offersDelete || offersTree || offersBackup || offersOpen;
+  const offersReview = offersArchive || offersDelete || offersTree || offersOpen;
   const offersFavorites = Boolean(page && favoritesVisible && favorites?.available());
   const actionNotice = document.createElement("p");
   actionNotice.setAttribute("role", "status");
@@ -324,18 +268,12 @@ export function renderSessions(document, raw, {
   const displayed = [];
   const favoriteButtons = [];
   let spent = false, pending = false, inspection = null;
-  let backupView = null;
-  const cancelBackup = () => {
-    backupView?.panels?.retireSelection();
-    backupView = null;
-  };
   const cancelTree = () => {
     if (!inspection) return;
     inspection.controller.abort();
     actionNotice.textContent = "Tree inspection cancelled in this view. Refresh sessions to start again.";
   };
   if (offersTree) onTreeCancel(cancelTree);
-  if (offersBackup) onBackupCancel(cancelBackup);
 
   async function act(event, choice, row = null) {
     const shown = () => visible(panel) && (row === null || !row.hidden);
@@ -379,32 +317,6 @@ export function renderSessions(document, raw, {
       }
     } finally {
       inspection = null;
-      pending = false;
-    }
-  }
-  async function selectBackup(event, index, row, id) {
-    const shown = () => visible(panel) && !row.hidden;
-    if (event.isTrusted !== true || spent || pending || !shown()) return;
-    spent = pending = true;
-    for (const control of buttons) control.disabled = true;
-    const view = backupView = {panels: null};
-    actionNotice.textContent = `Selected for backup: ${id}.`;
-    try {
-      const current = () => backupView === view && shown();
-      const panels = await openBackup(sessionBackupReview, index, current);
-      if (!current()) {
-        panels?.retireSelection();
-        return;
-      }
-      if (panels === null) {
-        actionNotice.textContent = "This tab already has a session backup request.";
-        return;
-      }
-      view.panels = panels;
-      panels.show("backups");
-    } catch {
-      if (shown()) actionNotice.textContent = "The original-tab session backup result connection is unavailable.";
-    } finally {
       pending = false;
     }
   }
@@ -465,7 +377,6 @@ export function renderSessions(document, raw, {
         }
         if (offersDelete) action("Review delete", event => { void act(event, { index, deleteTree: true }, row); });
         if (offersTree) action("Inspect tree", event => { void inspect(event, index, row); });
-        if (offersBackup) action("Select for backup", event => { void selectBackup(event, index, row, values[1]); });
         row.append(cell);
       }
       body.append(row);

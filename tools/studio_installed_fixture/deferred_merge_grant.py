@@ -219,8 +219,6 @@ class EarlierGrant:
             and a._stopped_result() is observation.result
             and run.cleanup_verified
             and run.state._closed is True
-            and observation.result.archive_receiver_retirement
-            is merge.installed.ArchiveReceiverRetirement.VERIFIED
             and type(run.owner.custody.exit_code) is int
             and run.owner.custody.exit_code == 0
             and a._retained._held[1].closed

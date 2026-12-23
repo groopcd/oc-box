@@ -120,34 +120,6 @@ class SessionProposals:
                     nonce, rows, min(self._grant.expires_at, monotonic() + 40)
                 )
 
-    def take_backup_choice(self, nonce, index):
-        with self._lock:
-            catalog = self._catalog
-            if (
-                not self._live()
-                or catalog is None
-                or catalog.spent
-                or monotonic() >= catalog.expires
-                or self._tree is not None
-                or (self._review is not None and self._review.result == b"p")
-                or not hmac.compare_digest(nonce, catalog.nonce)
-                or not 0 <= index < len(catalog.rows)
-            ):
-                return None
-            catalog.spent = True
-            return catalog, catalog.rows[index]
-
-    def backup_choice_current(self, selection):
-        with self._lock:
-            return (
-                selection is not None
-                and self._catalog is selection[0]
-                and self._catalog.spent
-                and any(row is selection[1] for row in self._catalog.rows)
-                and self._live()
-                and monotonic() < self._catalog.expires
-            )
-
     def dispatch(self, request):
         document, exchange = self._document, request._exchange
         coord = document._coordinator

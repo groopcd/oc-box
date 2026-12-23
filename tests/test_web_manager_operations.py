@@ -19,7 +19,7 @@ class SyntheticPlan:
 class OperationCoordinatorTests(unittest.TestCase):
     def setUp(self):
         self.scope = ops.Scope("workspace", "manager-session", "generation")
-        self.operation = ops.Operation.WORKSPACE_BACKUP
+        self.operation = ops.Operation.SESSION_ARCHIVE
         self.plan = SyntheticPlan(1, "PRIVATE-HOST-PLAN")
         self.payload = object()
         self.prepare = Mock(return_value=self.plan)

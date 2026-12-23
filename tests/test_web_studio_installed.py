@@ -457,62 +457,6 @@ class InstalledStudioTests(unittest.TestCase):
                 else:
                     scope.finish_prepared_native.assert_not_called()
 
-    def test_archive_receiver_uncertainty_keeps_the_verified_writer_and_release(self):
-        scope = object.__new__(studio.retained._RetainedStudio)
-        generation = studio.PassiveGeneration(
-            None, "fixture", "c" * 64, "synthetic", (), (), None, "a" * 64
-        )
-        scope._passive_generation = generation
-        receiver = Mock()
-        scope._resident_launch = SimpleNamespace(
-            _workspace_handoff=object(), _archive_receiver=receiver
-        )
-        release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
-        base = studio.Result(
-            studio.Step.COMPLETE, studio.browser.Outcome.CLOSED, release=release
-        )
-        writer = studio.operations.Status(studio.operations.State.COMPLETED, None)
-        delivery = object()
-
-        with (
-            patch.object(studio, "_run_prepared", return_value=base),
-            patch.object(
-                studio.actions,
-                "finish_resident_archive",
-                return_value=studio.actions._FinishedArchive(writer, delivery),
-            ) as finish_writer,
-        ):
-            for value, interrupted, expected in (
-                (studio.ArchiveReceiverRetirement.VERIFIED, False, 0),
-                (studio.ArchiveReceiverRetirement.UNCONFIRMED, False, 1),
-                (studio.ArchiveReceiverRetirement.UNCONFIRMED, True, 130),
-            ):
-                with self.subTest(value=value, interrupted=interrupted):
-                    receiver.finish.reset_mock()
-                    finish_writer.reset_mock()
-                    receiver.finish.return_value = value
-                    receiver.finish.side_effect = (
-                        KeyboardInterrupt if interrupted else None
-                    )
-                    result = studio.run_prepared(
-                        scope, "ses_fixture", approved_init=None, generation=generation
-                    )
-                    self.assertIs(result.step, studio.Step.COMPLETE)
-                    self.assertIs(result.release, release)
-                    self.assertIs(result.workspace_action, writer)
-                    self.assertIs(result.archive_receiver_retirement, value)
-                    self.assertFalse(result.retained)
-                    self.assertEqual(result.exit_code, expected)
-                    self.assertEqual(
-                        "could not verify retirement of its archive result connection"
-                        in result.diagnostic,
-                        value is studio.ArchiveReceiverRetirement.UNCONFIRMED,
-                    )
-                    receiver.finish.assert_called_once_with(delivery)
-                    finish_writer.assert_called_once_with(
-                        scope, archive_receipt=None, release=release
-                    )
-
     def test_early_browser_preflight_failure_closes_only_the_unpublished_loan(self):
         for error in (studio.browser.LaunchError(), KeyboardInterrupt()):
             with self.subTest(error=type(error)):

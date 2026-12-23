@@ -187,9 +187,7 @@ class _ForegroundLaunch:
         self.allocation = self.pair = self.transport = self.state = None
         self.sockets = self.browser = self.outcome = self._retirement = None
         self._history = None
-        self._workspace_handoff = None
         self._resident_restore = None
-        self._archive_receiver = None
         self._terminal_broker = None
         self._terminal_closure = None
         self._first_terminal_review = None
@@ -316,21 +314,6 @@ class _ForegroundLaunch:
         )
         resident_writes = resident_chat and self._settings and not self._send_only_chat
         reviewed_views = read_only_chat or self._send_only_chat
-        workspace_review = (
-            self._settings
-            and type(self.owner) is HeldResidentOwner
-            and Capability.STORAGE in self._capabilities
-        )
-        if workspace_review:
-            if __package__:
-                from .web_manager_archive_receiver import Receiver
-            else:
-                from web_manager_archive_receiver import Receiver
-
-            try:
-                self._archive_receiver = Receiver(self.pair.manager.origin)
-            except (OSError, ValueError):
-                pass  # Read-only archive inspection does not need a receiver.
         self.state = self.transport.bind(
             before_mount=True,
             stock_mount=True,
@@ -343,18 +326,13 @@ class _ForegroundLaunch:
             manager_settings=self._settings,
             chat=resident_chat,
             read_only_chat=read_only_chat,
-            archive_result=(
-                self._archive_receiver.origin
-                if self._archive_receiver is not None
-                else None
-            ),
             **({"send_only_chat": True} if self._send_only_chat else {}),
             **({"workspace_only": True} if self._workspace_only else {}),
             **({"manager_terminal": True} if manager_terminal else {}),
         )
         defer_panels = (
-            workspace_review or self._workspace_only
-        ) and self.state._reads.expect_workspace_review()
+            self._workspace_only and self.state._reads.expect_workspace_review()
+        )
         if self._workspace_only and not defer_panels:
             return Outcome.REFUSED
         coordinator = self.state.coordinator
@@ -479,30 +457,9 @@ class _ForegroundLaunch:
             return Outcome.CLOSED if ended is not None else Outcome.EXPIRED
         broker = None
         session_actions = None
-        session_backup = None
-        workspace_actions = None
-        reviewed = None
-        if workspace_review and defer_panels:
-            if __package__:
-                from .web_manager_workspace_proposals import review_arm
-            else:
-                from web_manager_workspace_proposals import review_arm
-
-            try:
-                reviewed = review_arm(self, terminal, grant, held=held)
-            except Exception:
-                pass
-            if not self._workspace_only:
-                workspace_actions = self.state._reads.finish_workspace_review(
-                    grant, reviewed
-                )
         if self._settings:
             if type(self.owner) is HeldResidentOwner:
                 session_actions = self.state._reads.arm_session_actions(grant)
-                try:
-                    session_backup = self.state._reads.arm_session_backup(self, grant)
-                except Exception:
-                    session_backup = None
             broker = settings_driver.arm(
                 terminal, self.state, grant, identity=self._identity, held=held
             )
@@ -521,9 +478,7 @@ class _ForegroundLaunch:
             # Publish it only after the independent proposal decisions.
             if manager_terminal:
                 self._arm_terminal(grant)
-            workspace_actions = self.state._reads.finish_workspace_review(
-                grant, reviewed
-            )
+            self.state._reads.finish_workspace_review(grant)
         terminal.write(
             "\nRead approval recorded. Use Show approved panels in the original manager page.\n"
             "Press Enter or Ctrl-C to disconnect Studio.\n",
@@ -559,16 +514,8 @@ class _ForegroundLaunch:
         def service_proposals():
             if self._terminal_broker is not None:
                 self._terminal_broker.service(terminal)
-            if workspace_actions is not None:
-                handoff = workspace_actions.service(terminal, held=held)
-                if handoff is not None and handoff is self._workspace_handoff:
-                    return handoff
             if session_actions is not None:
                 session_actions.service(terminal, held=held)
-            if session_backup is not None:
-                handoff = session_backup.service(terminal, held=held)
-                if handoff is not None and handoff is self._workspace_handoff:
-                    return handoff
             if (
                 observation is not None
                 and held()
@@ -577,13 +524,7 @@ class _ForegroundLaunch:
                 observation._service_wait(self, scope, terminal, grant, selected_root)
 
         have_proposals = observation is not None or any(
-            row is not None
-            for row in (
-                self._terminal_broker,
-                session_actions,
-                session_backup,
-                workspace_actions,
-            )
+            row is not None for row in (self._terminal_broker, session_actions)
         )
         ended = (
             settings_driver.wait(
@@ -597,8 +538,6 @@ class _ForegroundLaunch:
             if broker is not None or have_proposals
             else terminal.line(deadline=grant.expires_at, cancelled=lambda: not held())
         )
-        if ended is not None and ended is self._workspace_handoff:
-            return Outcome.CLOSED
         if not held():
             return Outcome.OWNER_LOST
         return Outcome.CLOSED if ended is not None else Outcome.EXPIRED
@@ -796,7 +735,6 @@ class _ForegroundLaunch:
                 or not self._settings
                 or self._send_only_chat
                 or self.outcome is not Outcome.CLOSED
-                or self._workspace_handoff is not None
                 or self._resident_restore is not None
                 or type(self.owner) is not HeldResidentOwner
                 or type(self.owner.custody) is not Custody
@@ -1022,20 +960,5 @@ def _run_foreground(held, selected_root):
     except Exception:
         held.outcome = Outcome.REFUSED
     finally:
-        try:
-            held.retire()
-        finally:
-            receiver = held._archive_receiver
-            if receiver is not None:
-                if (
-                    held.outcome is Outcome.CLOSED
-                    and held._workspace_handoff is not None
-                    and (
-                        held.cleanup_verified
-                        or held._workspace_terminal_stop_pending() is not None
-                    )
-                ):
-                    receiver.stop_unsealed()
-                else:
-                    receiver.close()
+        held.retire()
     return held

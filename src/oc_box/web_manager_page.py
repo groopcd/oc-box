@@ -16,7 +16,6 @@ SCRIPT_PATH = b"/oc-box/studio/manager-bootstrap.mjs"
 PANELS_PATH = b"/oc-box/studio/web_manager_read_panels.mjs"
 LOGS_COPY_PATH = b"/oc-box/studio/web_manager_logs_copy.mjs"
 SESSION_PANEL_PATH = b"/oc-box/studio/web_manager_session_panel.mjs"
-WORKSPACE_ACTION_PANEL_PATH = b"/oc-box/studio/web_manager_operation_panels.mjs"
 SETTINGS_PANEL_PATH = b"/oc-box/studio/web_manager_settings_panel.mjs"
 FRAME_PATH = b"/oc-box/studio/frame-bootstrap.mjs"
 ORIGINAL_PATH = b"/oc-box/studio/original-frame"
@@ -43,9 +42,6 @@ _READ_PANELS_LIMIT = 128 * 1024
 _ORIGIN = re.compile(
     rb"(https?)://(manager|native)\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
 )
-_RESULT_ORIGIN = re.compile(
-    rb"(wss?)://result\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
-)
 _CSP = b"Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; "
 _REFERRER = b"\r\nReferrer-Policy: origin\r\n"
 _HTML = (
@@ -60,8 +56,8 @@ _HTML = (
     b':chat::factory:<div id="studio-frame" data-native-origin=":native:"></div>\n'
     b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>\n'
     b'<nav id="studio-approved-panels" aria-label="Approved workspace panels" hidden></nav>\n'
-    b'<div id="studio-status" hidden></div>'
-    b":workspace-actions::settings::terminal:</main>\n"
+    b'<div id="studio-status" hidden:live-operations:></div>'
+    b":settings::terminal:</main>\n"
     b'<script type="module" src="/oc-box/studio/manager-bootstrap.mjs"></script>\n'
     b"</html>\n"
 )
@@ -351,7 +347,6 @@ class _Page:
     settings_panel: bytes | None
     chat_transcript: bytes | None = None
     chat_composer: bytes | None = None
-    workspace_action_panel: bytes | None = None
     read_only_chat: bool = False
     send_only_chat: bool = False
     workspace_only: bool = False
@@ -388,7 +383,6 @@ def load(
     read_only_chat=False,
     send_only_chat=False,
     workspace_only=False,
-    archive_result=None,
     terminal=False,
     auto_panels=False,
     single_lifetime_terminal=True,
@@ -448,21 +442,6 @@ def load(
         raise ValueError("The fixed Studio browser origins are unavailable.")
     ws_scheme = b"wss" if left[1] == b"https" else b"ws"
     connections = [b"'self'"]
-    result_attribute = b""
-    if archive_result is not None:
-        result = archive_result.encode("ascii") if type(archive_result) is str else b""
-        match = _RESULT_ORIGIN.fullmatch(result)
-        if (
-            not settings
-            or match is None
-            or match[1] != ws_scheme
-            or match[2] != left[3]
-            or match[3] in (left[4], right[4])
-            or int(match[3]) > 65535
-        ):
-            raise ValueError("The fixed Studio archive result origin is unavailable.")
-        connections.append(result)
-        result_attribute = b' data-archive-result="' + result + b'"'
     if terminal:
         connections.append(ws_scheme + b"://" + manager.split(b"://", 1)[1])
     live_img_csp = (
@@ -538,15 +517,6 @@ def load(
         if chat
         else b""
     )
-    live_ops_attr = b' data-live-operations="true"' if live_operations else b""
-    workspace_actions = (
-        b""
-        if read_only_chat or (send_only_chat and not workspace_only)
-        else b'<div id="studio-workspace-actions" hidden'
-        + result_attribute
-        + live_ops_attr
-        + b"></div>"
-    )
     mode_label = b""
     if read_only_chat:
         mode_label = (
@@ -588,10 +558,13 @@ def load(
             .replace(b":chat:", chat_html)
             .replace(b":factory:", _FACTORY if factory else b"")
             .replace(
+                b":live-operations:",
+                b' data-live-operations="true"' if live_operations else b"",
+            )
+            .replace(
                 b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>',
                 approval_tag,
             )
-            .replace(b":workspace-actions:", workspace_actions)
             .replace(
                 b":settings:",
                 b'<div id="studio-settings" hidden></div>' if settings else b"",
@@ -615,8 +588,6 @@ def load(
         else None,
         script("web_studio_transcript.mjs") if chat else None,
         script("web_studio_composer.mjs") if chat and not read_only_chat else None,
-        # The read panels import this module even without a writer mount.
-        script("web_manager_operation_panels.mjs"),
         read_only_chat,
         send_only_chat,
         workspace_only,

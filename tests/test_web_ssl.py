@@ -565,7 +565,7 @@ class StudioTLSProtocolTests(unittest.TestCase):
                         reservations.Role.NATIVE: nat_ctx,
                     },
                 )
-            # page.load rejects mixed http/https pair or mismatched archive_result scheme
+            # page.load rejects a mixed http/https pair
             mixed_native = SimpleNamespace(
                 role=reservations.Role.NATIVE,
                 hostname=pair_http.native.hostname,
@@ -576,11 +576,6 @@ class StudioTLSProtocolTests(unittest.TestCase):
             mixed_pair = SimpleNamespace(manager=pair_http.manager, native=mixed_native)
             with self.assertRaises(ValueError):
                 page.load(mixed_pair)
-            with self.assertRaises(ValueError):
-                page.load(
-                    pair_http,
-                    archive_result=f"wss://{pair_http.manager.authority}/archive",
-                )
         finally:
             alloc_http.close()
 
@@ -788,7 +783,7 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                             ),
                         ),
                     ):
-                        code, handoff = web_studio_attach.run_live_studio(
+                        code = web_studio_attach.run_live_studio(
                             SimpleNamespace(),
                             Path("/work/w1"),
                             {"id": "a" * 32},
@@ -799,7 +794,7 @@ class WebSSLCliAndSSHIntegrationTests(unittest.TestCase):
                             ssl_mode=True,
                             ssl_ca_mode=ca_mode,
                         )
-                    self.assertEqual((code, handoff), (0, None))
+                    self.assertEqual(code, 0)
                     self.assertEqual(len(bind_calls), 1)
                     self.assertEqual(bind_calls[0].get("reserve_ttl"), 300)
                     expect_bounce = (ca_mode != "persistent-ca") or ssh_mode
