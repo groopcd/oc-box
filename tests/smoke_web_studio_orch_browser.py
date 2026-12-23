@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
     import oc_box.web_guest_duplex_worker as duplex_worker
     from oc_box import factory_client, factory_orch_daemon
     from oc_box import factory_orch_protocol as protocol
-    from fake_orchestrator import FakeOrchestrator
+    from fake_orchestrator import SCENARIOS, FakeOrchestrator
     from smoke_web_studio_live_v2 import start_native_server, native_api
 
     server, url, password = start_native_server(opencode, home, proj)
@@ -150,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
             if op == "refuse_ensure":
                 extra["refuse_ensure"] = True
                 return {}
+            if op == "contract":  # what the coordinator's protocol offers here
+                return {"scenarios": SCENARIOS, "reasons": protocol.REASONS}
             if op == "ensured":
                 return {"count": len(ensured)}
             if op == "calls":
@@ -165,14 +167,22 @@ with tempfile.TemporaryDirectory(prefix="studio-orch-") as td:
                     for name, value in body["values"].items():
                         setattr(fake, name, value)
                     fake.revision += 1
+                elif op == "detail":  # what an apply or recovery reports
+                    run = fake._runs[-1]
+                    run.view["stages"][4]["detail"] = body["text"]
+                    run.view["revision"] += 1
+                    fake.revision += 1
                 elif op in ("hostile", "categories", "patch"):
                     run = fake._runs[-1]
                     if op == "hostile":
                         hostile(run)
                     elif op == "categories":
-                        flags = run.view["result"]["flags"]
-                        flags[0]["category"] = "ignore-rules"
-                        flags[1]["category"] = "not-shown"
+                        names = ("ignore-rules", "not-shown", "ignored", "later-kind")
+                        run.view["result"]["flags"] = [
+                            {"path": f"file-{number}", "category": name}
+                            for number, name in enumerate(names)
+                        ]
+                        run.view["result"]["flags_total"] = len(names)
                     else:
                         run.view.update(body["values"])
                     fake._touch(run)
@@ -683,8 +693,11 @@ class Flow:
         expect(apply).to_be_disabled(timeout=10_000)
         self.studio("categories")
         flags = self.at("[data-orch-flags]")
-        expect(flags).to_contain_text("ignore-rules", timeout=10_000)
-        expect(flags).to_contain_text("not-shown")
+        expect(flags).to_contain_text("Changes ignore rules", timeout=10_000)
+        expect(flags).to_contain_text("Content not shown in the diff")
+        expect(flags).to_contain_text("git status will not show it")
+        # A category from a later coordinator still appears, under its own name.
+        expect(flags).to_contain_text("later-kind")
         self.button("Review diff").click()
         added = self.at("[data-orch-viewer-body] .studio-orch-add")
         expect(added.first).to_be_visible(timeout=10_000)
@@ -713,6 +726,9 @@ class Flow:
         assert sent["ack_flags"] is True and sent["ack_findings"] is True, sent
         assert sent["head"] == "b" * 40, sent
         expect(apply).to_be_hidden(timeout=10_000)
+        # Nothing can pause or stop a write into the checkout.
+        expect(self.button("Pause")).to_be_hidden()
+        expect(self.button("Stop run")).to_be_hidden()
         self.checked.append("flags_findings_diff_output_apply")
 
     def failed(self):
@@ -730,6 +746,9 @@ class Flow:
         expect(self.button("Apply to my checkout")).to_be_hidden()
         expect(self.button("Review diff")).to_be_enabled()
         self.shot("failed")
+        if "budget" in self.studio("contract")["reasons"]:
+            self.studio("patch", values={"reason": "budget"})
+            self.text("[data-orch-run-summary]", "spending limit")
         before = self.count()
         self.button("Discard results").click()
         self.button("Discard").click()
@@ -738,6 +757,56 @@ class Flow:
             "Discarded", timeout=10_000
         )
         self.checked.append("failed_and_discard")
+
+    def recovery(self):
+        expect = self.expect
+        if "recover" not in self.studio("contract")["scenarios"]:
+            expect(self.button("Recover unfinished apply")).to_be_hidden()
+            return
+        title = "Add a workspace summary command"
+        self.scenario("recover", title)
+        recover = self.button("Recover unfinished apply")
+        expect(recover).to_be_visible(timeout=10_000)
+        expect(self.at("[data-orch-attention-title]")).to_have_text(
+            "Recover the unfinished apply"
+        )
+        self.button("Go to recovery").click()
+        expect(recover).to_be_focused()
+        self.text("[data-orch-apply-detail]", "Recover the unfinished apply first")
+        self.shot("recover")
+        # A checkout blocker leaves apply open for another try.
+        self.text("[data-orch-blockers]", "Your checkout no longer fits")
+        apply = self.button("Apply to my checkout")
+        expect(apply).to_be_enabled()
+        before = self.count()
+        apply.click()
+        self.studio.last_call("orch_apply", before)
+        self.scenario("recover", title)
+        expect(recover).to_be_enabled(timeout=10_000)
+        before = self.count()
+        recover.click()
+        expect(self.button("Not now")).to_be_focused()
+        self.button("Not now").click()
+        self.nothing_sent(before)
+        recover.click()
+        self.button("Recover").click()
+        sent = self.studio.last_call("orch_recover", before)
+        assert list(sent) == ["run_id"], sent
+        expect(recover).to_be_hidden(timeout=10_000)
+        self.studio("detail", text="Recovered; kept your src/example_cli.py")
+        self.text("[data-orch-apply-detail]", "Recovered; kept your src/example_cli.py")
+        # An unconfirmed result can be recovered too, and discarding warns.
+        self.run_button("Rename the settings module").click()
+        expect(recover).to_be_visible(timeout=10_000)
+        before = self.count()
+        self.button("Discard results").click()
+        self.text("[data-orch-run-confirm]", "no longer be recovered")
+        self.button("Keep them").click()
+        self.nothing_sent(before)
+        recover.click()
+        self.button("Recover").click()
+        self.studio.last_call("orch_recover", before)
+        self.checked.append("recovery_and_retried_apply")
 
     def unavailable(self):
         expect = self.expect
@@ -926,6 +995,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.plan,
                     flow.ready_review_and_apply,
                     flow.failed,
+                    flow.recovery,
                     flow.unavailable,
                     flow.hostile,
                     flow.offline_and_restart,

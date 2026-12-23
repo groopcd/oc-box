@@ -143,6 +143,7 @@ _FACTORY = b"""\
             <button type="button" data-orch-act="pause">Pause</button>
             <button type="button" data-orch-act="resume">Resume</button>
             <button type="button" class="studio-orch-danger" data-orch-act="stop">Stop run</button>
+            <button type="button" class="studio-orch-primary" data-orch-act="recover" hidden>Recover unfinished apply</button>
             <button type="button" class="studio-orch-danger" data-orch-act="discard">Discard results</button>
           </div>
         </div>
@@ -219,6 +220,7 @@ _FACTORY = b"""\
       <section class="studio-orch-card" data-orch-results aria-labelledby="studio-orch-results-title" hidden>
         <h3 id="studio-orch-results-title">Results</h3>
         <ul class="studio-orch-rows" data-orch-results-rows></ul>
+        <p class="studio-orch-muted" data-orch-apply-detail role="status"></p>
         <div data-orch-files-box hidden>
           <div class="studio-orch-head"><h4>Changed files</h4><span class="studio-orch-pill" data-orch-files-count></span></div>
           <ul class="studio-orch-files" data-orch-files></ul>

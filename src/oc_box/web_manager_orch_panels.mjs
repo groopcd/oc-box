@@ -28,6 +28,8 @@ const FLAGS = {
   symlink: "Symbolic link", submodule: "Submodule", opencode: "OpenCode configuration",
   "git-hook": "Git hook", ci: "CI configuration", tooling: "Developer tooling",
   build: "Build file", script: "Script", executable: "Executable file",
+  "ignore-rules": "Changes ignore rules", "not-shown": "Content not shown in the diff",
+  ignored: "Git ignores it: git status will not show it",
 };
 const CHECK_STATES = { waiting: "Waiting", running: "Running", passed: "Passed", failed: "Failed", timeout: "Timed out" };
 const BASELINES = { passed: "Passes without these changes.", failed: "Also fails without these changes." };
@@ -57,8 +59,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     "agent-confirm", "message", "results", "results-rows", "files-box", "files-count", "files",
     "conflicts-box", "conflicts", "flags-box", "flags-count", "flags", "checks-box", "checks",
     "reviews-box", "reviews", "apply", "ack-flags", "ack-findings", "blockers", "diff", "apply-button",
+    "apply-detail",
   ].map(name => [name, find(name)]));
-  const actions = Object.fromEntries(["pause", "resume", "stop", "discard"].map(
+  const actions = Object.fromEntries(["pause", "resume", "stop", "recover", "discard"].map(
     name => [name, panel.querySelector(`[data-orch-act="${name}"]`)]));
   const goal = ui.goal.elements;
   const roleSelects = [goal.planner_model, goal.builder_model, goal.reviewer_model];
@@ -273,6 +276,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     if (replaced) {
       forget();
       replies.clear();  // a new coordinator numbers its questions again
+      if (!keepFeedback) say("");
     }
     coordinator = data.snapshot.generation;
     const rows = data.snapshot.runs;
@@ -573,7 +577,7 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
     reconcile(box, [wanted], item => `${item.action}:${item.payload.agent_id ?? ""}`, item => {
       const row = element("div");
-      const yes = button(item.yes, "studio-orch-danger");
+      const yes = button(item.yes, item.action === "orch_recover" ? "studio-orch-primary" : "studio-orch-danger");
       const no = button(item.no);
       yes.addEventListener("click", event => {
         if (event.isTrusted) void act(item.action, item.payload, item.done);
@@ -613,10 +617,12 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     else if (current.state !== "discarded") summary += " Your checkout is unchanged until you apply.";
     setText(ui["run-summary"], summary.trim());
     const finished = FINISHED.includes(current.state);
-    const active = !finished && current.state !== "ready";
+    // A write into the checkout cannot be paused or stopped.
+    const active = !finished && !["ready", "applying"].includes(current.state);
     actions.pause.hidden = !active || current.paused;
     actions.resume.hidden = !active || !current.paused;
     actions.stop.hidden = !active;
+    actions.recover.hidden = current.recoverable !== true;
     actions.discard.hidden = !(current.state === "ready" || (finished && current.result &&
       !["applied", "discarded"].includes(current.state)));
     for (const node of Object.values(actions)) node.disabled = !mayWrite();
@@ -848,14 +854,17 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
 
   function renderAttention() {
     const current = run();
-    const waiting = current && !current.requests.length && ["awaiting_plan", "ready"].includes(current.state);
+    const waiting = current && !current.requests.length &&
+      (["awaiting_plan", "ready"].includes(current.state) || current.recoverable === true);
     ui.attention.hidden = !waiting;
     if (waiting) {
-      const plan = current.state === "awaiting_plan";
-      setText(ui["attention-title"], plan ? "Approve the plan" : "Review the changes");
-      setText(ui["attention-text"], plan ? "No agent builds until you approve." :
-        "Apply them to your checkout, or discard them.");
-      setText(ui["attention-open"], plan ? "Go to plan" : "Go to results");
+      const [title, text, open] = current.recoverable === true ?
+        ["Recover the unfinished apply", "An earlier apply did not finish in your checkout.", "Go to recovery"] :
+        current.state === "awaiting_plan" ? ["Approve the plan", "No agent builds until you approve.", "Go to plan"] :
+          ["Review the changes", "Apply them to your checkout, or discard them.", "Go to results"];
+      setText(ui["attention-title"], title);
+      setText(ui["attention-text"], text);
+      setText(ui["attention-open"], open);
     }
     const others = ready() ? snapshot().runs.filter(row => row.group === "needs_you" && row.id !== selectedRun) : [];
     ui.others.hidden = !others.length;
@@ -915,6 +924,9 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
       item.append(element("span", name), value);
       return item;
     });
+    // What the last apply or recovery did.
+    const outcome = current.stages.find(stage => stage.id === "apply")?.detail ?? "";
+    setText(ui["apply-detail"], outcome ? `Apply: ${outcome}` : "");
     for (const name of ["files-box", "conflicts-box", "flags-box", "checks-box", "reviews-box"]) ui[name].hidden = true;
     ui.apply.hidden = !result;
     if (!result) {
@@ -996,7 +1008,8 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
 
   function mayApply() {
     const current = run(), apply = current?.result?.apply;
-    return mayWrite() && current?.state === "ready" && apply?.allowed === true && !apply.blockers.length &&
+    // A "checkout" blocker leaves apply allowed, so that it can be tried again.
+    return mayWrite() && current?.state === "ready" && apply?.allowed === true &&
       (!apply.needs.includes("flags") || ui.apply.elements.ack_flags.checked) &&
       (!apply.needs.includes("findings") || ui.apply.elements.ack_findings.checked);
   }
@@ -1056,8 +1069,16 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
   }));
   on(actions.discard, "click", () => askConfirm({
     box: "run", action: "orch_discard", payload: { run_id: selectedRun }, opener: actions.discard,
-    text: "Discard this run's results? They cannot be brought back.", yes: "Discard", no: "Keep them",
-    done: "Discarded.",
+    text: run()?.recoverable === true ?
+      "Discard this run's results? Its unfinished apply can then no longer be recovered from here." :
+      "Discard this run's results? They cannot be brought back.",
+    yes: "Discard", no: "Keep them", done: "Discarded.",
+  }));
+  on(actions.recover, "click", () => askConfirm({
+    box: "run", action: "orch_recover", payload: { run_id: selectedRun }, opener: actions.recover,
+    text: "Recover the unfinished apply? Factory puts back the files it had replaced, or tidies up if it had " +
+      "finished. Files you changed since are kept.",
+    yes: "Recover", no: "Not now", done: "Recovering. The result appears under Apply.",
   }));
   on(ui["agent-stop"], "click", () => askConfirm({
     box: "agent", action: "orch_stop_agent", payload: { run_id: selectedRun, agent_id: selectedAgent },
@@ -1095,9 +1116,10 @@ export function mountOrchestrator({ document, panel, tab, runLive, alive, listen
     }
   }, listenerOptions);
   on(ui["attention-open"], "click", () => {
-    const plan = run()?.state === "awaiting_plan";
+    const current = run();
+    const plan = current?.state === "awaiting_plan";
     if (plan) ui["plan-details"].open = true;
-    const target = plan ? ui.approve : ui.diff;
+    const target = current?.recoverable === true ? actions.recover : plan ? ui.approve : ui.diff;
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
   });

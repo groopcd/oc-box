@@ -142,24 +142,23 @@ def write(client, box, path, data, workspace_id, text):
         else value
         for key, value in payload.items()
     }
+    if __package__:
+        from . import factory_orch_daemon
+    else:
+        import factory_orch_daemon
     state_root = box.state_root()
     try:
-        if action in ("connect", "orch_start"):
-            if __package__:
-                from . import factory_orch_daemon
-            else:
-                import factory_orch_daemon
-
-            factory_orch_daemon.ensure(box, path, data)
+        # Every write is an explicit user action, so it may start the coordinator.
+        factory_orch_daemon.ensure(box, path, data)
         if action == "connect":
             return {"status": "ok"}
-        if action == "orch_start":
-            payload["source"] = "studio"
-            snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
-            if snapshot["generation"] != generation:
-                return {"status": "changed"}
+        snapshot = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+        if snapshot["generation"] != generation:
+            return {"status": "changed"}
     except client.FactoryError as error:
         return _refusal(error)  # nothing was asked to change a run
+    if action == "orch_start":
+        payload["source"] = "studio"
     try:
         reply = client.orch(
             workspace_id,

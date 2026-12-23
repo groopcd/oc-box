@@ -173,20 +173,41 @@ class StudioOrchestratorTests(unittest.TestCase):
                 self.assertEqual(reply["code"], "unavailable", action)
         self.assertEqual(fake.calls, [])
 
-    def test_refusals_carry_the_shared_wording_and_only_connect_starts_anything(self):
+    def test_every_write_ensures_the_coordinator_and_reads_never_do(self):
         fake = self.fake()
         run_id = self.read(self.text("view"))["snapshot"]["runs"][0]["id"]
         ensure = Mock()
+        payload = {"run_id": run_id}
         with patch.object(factory_orch_daemon, "ensure", ensure):
+            self.read(self.text("orch_models", generation=fake.generation))
+            ensure.assert_not_called()
             fake.fail_next("not-stoppable")
             reply = self.write(
-                self.text("orch_pause", {"run_id": run_id}, generation=fake.generation)
+                self.text("orch_pause", payload, generation=fake.generation)
             )
-            ensure.assert_not_called()
+            ensure.assert_called_once_with(self.box, Path("/fixture"), {})
+            old = self.write(self.text("orch_stop", payload, generation="0" * 32))
             self.assertEqual(self.write(self.text("connect")), {"status": "ok"})
         self.assertEqual(reply["code"], "not-stoppable")
         self.assertEqual(reply["message"], factory_client.ERRORS["not-stoppable"])
-        ensure.assert_called_once()
+        self.assertEqual(old, {"status": "changed"})
+        self.assertEqual(ensure.call_count, 3)
+        self.assertEqual([action for action, _ in fake.calls], ["orch_pause"])
+
+    @unittest.skipUnless(
+        "orch_recover" in protocol.WRITE_ACTIONS, "needs the recovery contract"
+    )
+    def test_recovery_is_passed_on_for_the_run_the_user_chose(self):
+        fake = self.fake("recover")
+        rows = self.read(self.text("view"))["snapshot"]["runs"]
+        self.assertTrue(all(row["recoverable"] for row in rows))
+        payload = {"run_id": rows[0]["id"]}
+        with patch.object(factory_orch_daemon, "ensure", Mock()):
+            reply = self.write(
+                self.text("orch_recover", payload, generation=fake.generation)
+            )
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(fake.calls, [("orch_recover", payload)])
 
     def test_attached_owner_serves_only_a_verified_local_workspace(self):
         owner = SimpleNamespace(
