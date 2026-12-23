@@ -254,6 +254,8 @@ HIDDEN_NOTICE = "Not all of this request can be shown, so it can only be denied.
 HIDDEN_PATTERNS_NOTICE = (
     "Not all that 'run' would allow can be shown; answer 'once' or 'deny'."
 )
+# What a model refused for the project's config shows as its stage's detail.
+PROJECT_MODEL_TEXT = "The project's config defines or changes this model's endpoint or key."
 
 # ---- identifiers --------------------------------------------------------------
 RUN_ID = re.compile(r"F-[0-9a-f]{16}")

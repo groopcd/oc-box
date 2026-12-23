@@ -829,6 +829,8 @@ class Orchestrator:
                 return
             if error.code == "model":
                 text = factory_relay.REASONS.get(detail)
+                if detail == "project-model":
+                    text = protocol.PROJECT_MODEL_TEXT
             elif error.code == "sandbox":
                 text = factory_sandbox.REASONS.get(detail)
                 if detail in protocol.UNAVAILABLE:
@@ -1756,13 +1758,15 @@ class Orchestrator:
             else:
                 run.requests.remove(request)
                 if answer == "deny":
-                    self._reply(
-                        run,
-                        agent,
-                        request,
-                        "reject",
-                        message or "The user denied this.",
-                    )
+                    default = "The user denied this."
+                    if not request.shown:  # tell the agent what to do instead
+                        default = (
+                            "Denied: too long to show the user in full. Split it "
+                            f"into at most {protocol.REQUEST_ITEMS} commands a "
+                            f"call, each under {protocol.RESOURCE_BYTES} bytes, "
+                            "with no control characters."
+                        )
+                    self._reply(run, agent, request, "reject", message or default)
                 else:
                     if answer == "run":
                         run.grants |= {

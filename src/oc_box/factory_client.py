@@ -65,7 +65,7 @@ ERRORS = {
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
     "orch-limit": "Factory has as many unfinished runs as it allows. Finish, stop or discard one first.",
-    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key.",
+    "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
     "plan-changed": "The plan changed or no longer waits for approval. Read it again.",
     "request-gone": "That question no longer waits for an answer.",
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
@@ -77,7 +77,7 @@ ERRORS = {
     "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
     "workspace-stopped": "The workspace container is not running.",
-    "owner-required": "Open the workspace with 'oc-box start' first.",
+    "owner-required": "Open the workspace with oc-box start first.",
     "ack-required": "Confirm the flagged files and review objections before applying.",
 }
 

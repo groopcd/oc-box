@@ -687,6 +687,12 @@ class RunTests(OrchestratorCase):
         run = self.in_state(self.start(), "failed")
         self.assertEqual(run["reason"], "project")
         del self.engines.override["open"]
+        self.engines.override["resolve"] = refuse("model", "project-model")
+        run = self.in_state(self.start(), "failed")
+        self.assertEqual(
+            (run["reason"], run["stages"][0]["detail"]),
+            ("model", protocol.PROJECT_MODEL_TEXT),
+        )
         self.engines.override["resolve"] = refuse("model", "credential")
         run = self.in_state(self.start(), "failed")
         self.assertEqual(run["reason"], "model")
@@ -1083,6 +1089,9 @@ class SafetyTests(OrchestratorCase):
         self.until(lambda: len(self.engines.called("permission")) == count)
         replies = self.engines.called("permission")
         self.assertEqual({r["decision"] for r in replies}, {"reject"})
+        for reply in replies:  # the agent learns why, and what to do instead
+            self.assertIn("too long to show the user", reply["message"])
+            self.assertIn("Split it", reply["message"])
         self.assertEqual(self.orchestrator.runs[run_id].grants, set())
 
         self.ask("per_nine", ["echo"] * 9)
