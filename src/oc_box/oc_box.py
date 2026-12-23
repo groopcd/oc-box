@@ -7295,6 +7295,26 @@ def _factory_foreground():
         return False
 
 
+def _offer_to_wait(path, data, owner):
+    """Let the user keep running work alive a while longer before quit stops it."""
+    try:
+        baseline = workspace_control.observe(path)
+    except workspace_control.ControlError:
+        return
+
+    def interrupted():
+        if owner.child is not None and owner.child.poll() is not None:
+            return True
+        try:
+            return workspace_control.observe(path) != baseline
+        except workspace_control.ControlError:
+            return True
+
+    workspace_service.offer_to_wait(
+        sys.modules[__name__], data, owner.connection, interrupted=interrupted
+    )
+
+
 def launch_client(path, data, args, version, exported, owner=None):
     factory_requested = getattr(args, "factory", False) is True
     if factory_requested and (
@@ -7677,6 +7697,13 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
+                if (
+                    type(owner) is workspace_service.Owner
+                    and args.command in ("start", "reset", "web")
+                    and owner._named_stop_token is None
+                    and owner._guest_stop_token is None
+                ):
+                    _offer_to_wait(path, data, owner)
                 if (
                     workspace_service.cancel_background_jobs_on_exit
                     is _DEFAULT_CANCEL_BACKGROUND_JOBS

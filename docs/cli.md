@@ -1251,8 +1251,22 @@ The retired single-origin `/auth/oc-box-sessions` iframe wrapper and `--studio`,
 Studio UI external acceptance currently covers Brave (`studio-workspace-only-v2-brave`);
 Firefox support remains deferred for a follow-up release.
 
-After the last client exits, V2 final sync waits up to 30 seconds for the same
-private server's foreground sessions and unconsumed background jobs to settle.
+When the OpenCode 2.x UI of `oc-box start`, `reset` or `web` ends while
+conversation turns, background commands or subagents are still running, the
+launcher says what is running and asks whether to wait or stop. Pressing Enter
+waits until that work has finished; typing `s`, at the question or at any later
+point, stops it. `oc-box stop` from another terminal also ends the wait. Work
+that needs an answer in the closed UI cannot finish, so stop it. Nothing is
+asked when nothing is running, and without a terminal to ask on the launcher
+stops the work. Closing the terminal window skips the exit steps, including this
+question and history synchronization.
+
+Stopping interrupts running turns and cancels background jobs. Their remaining
+output is not produced, and `oc-box` does not resume them at the next start.
+
+After the last client exits and any wait or stop above, V2 final sync waits up
+to 30 seconds for the same private server's foreground sessions and unconsumed
+background jobs to settle.
 An idle persistent shell terminal does not block this wait. Timeout or an invalid
 activity response refuses live history export. Unless the guarded post-stop path
 below completes in full, history remains pending and the command returns nonzero.

@@ -300,6 +300,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   service. Owners wait for attached clients before sync/stop, and lifecycle
   locks remain exclusive against reset/purge/backup. Attach never refreshes
   credentials.
+- **Quit with running work (V2):** `offer_to_wait` asks before the exit stop.
+  It only delays the ordinary interrupt, job cancellation, settle and sync; it
+  never replaces them, and no failure in it may skip history sync. Without a
+  terminal it proceeds to the stop.
 - **Factory coordination (`factory_client.py`, `factory_service.py`):** An explicit
   per-workspace coordinator serves one versioned protocol on a private,
   same-user Unix socket. Browsing never prepares a workspace or starts the

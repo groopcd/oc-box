@@ -1403,27 +1403,42 @@ removed.  Browser-side Studio UI external acceptance currently covers
 Brave (‘studio-workspace-only-v2-brave’); Firefox support remains
 deferred for a follow-up release.
 
-After the last client exits, V2 final sync waits up to 30 seconds for
-the same private server's foreground sessions and unconsumed background
-jobs to settle.  An idle persistent shell terminal does not block this
-wait.  Timeout or an invalid activity response refuses live history
-export.  Unless the guarded post-stop path below completes in full,
-history remains pending and the command returns nonzero.  Normal cleanup
-still stops the container, so running work is not promised to continue.
-This is bounded checking, not an atomic freeze of every possible history
-producer.  With [‘--lifecycle-diagnostics’](#launcher-diagnostics), the
-‘History wait timeout:’ diagnostic reports the wait phase
-(‘foreground-query’, ‘background-query’ or ‘poll-delay’) and counts from
-the last complete, validated activity/job observation.  Job counts
-distinguish running, completed, error and cancelled entries, with
-separate allowlisted shell/subagent/image kind counts; counts above 9999
-appear as ‘9999+’.  If no complete pair was validated, the observation
-is ‘unavailable’, not zero.  These are previous observations, not proof
-of the current state or that a native request succeeded: a request
-failure at the deadline also retains the ‘activity-timeout’ category.
-In this diagnostic mode the existing line keeps its format.  A separate
-‘History wait timing:’ line is emitted only for ‘activity-timeout’, not
-on normal success:
+When the OpenCode 2.x UI of ‘oc-box start’, ‘reset’ or ‘web’ ends while
+conversation turns, background commands or subagents are still running,
+the launcher says what is running and asks whether to wait or stop.
+Pressing Enter waits until that work has finished; typing ‘s’, at the
+question or at any later point, stops it.  ‘oc-box stop’ from another
+terminal also ends the wait.  Work that needs an answer in the closed UI
+cannot finish, so stop it.  Nothing is asked when nothing is running,
+and without a terminal to ask on the launcher stops the work.  Closing
+the terminal window skips the exit steps, including this question and
+history synchronization.
+
+Stopping interrupts running turns and cancels background jobs.  Their
+remaining output is not produced, and ‘oc-box’ does not resume them at
+the next start.
+
+After the last client exits and any wait or stop above, V2 final sync
+waits up to 30 seconds for the same private server's foreground sessions
+and unconsumed background jobs to settle.  An idle persistent shell
+terminal does not block this wait.  Timeout or an invalid activity
+response refuses live history export.  Unless the guarded post-stop path
+below completes in full, history remains pending and the command returns
+nonzero.  Normal cleanup still stops the container, so running work is
+not promised to continue.  This is bounded checking, not an atomic
+freeze of every possible history producer.  With
+[‘--lifecycle-diagnostics’](#launcher-diagnostics), the ‘History wait
+timeout:’ diagnostic reports the wait phase (‘foreground-query’,
+‘background-query’ or ‘poll-delay’) and counts from the last complete,
+validated activity/job observation.  Job counts distinguish running,
+completed, error and cancelled entries, with separate allowlisted
+shell/subagent/image kind counts; counts above 9999 appear as ‘9999+’.
+If no complete pair was validated, the observation is ‘unavailable’, not
+zero.  These are previous observations, not proof of the current state
+or that a native request succeeded: a request failure at the deadline
+also retains the ‘activity-timeout’ category.  In this diagnostic mode
+the existing line keeps its format.  A separate ‘History wait timing:’
+line is emitted only for ‘activity-timeout’, not on normal success:
 
    • ‘complete-pairs=N’ counts all fully validated foreground/background
      pairs, not just quiet or recovery-eligible pairs.
@@ -7533,20 +7548,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options238053
-Node: Lifecycle and persistence337487
-Node: Distribution images339906
-Node: Sessions and recovery345562
-Node: Devices and host permissions352248
-Node: Resource reports354605
-Node: Configuration and environment356945
-Node: Files369220
-Node: Exit status380130
-Node: Examples381538
-Node: Troubleshooting383706
-Node: Installation and manuals396373
-Node: Authors and license406957
-Node: See also407564
+Node: Options238925
+Node: Lifecycle and persistence338359
+Node: Distribution images340778
+Node: Sessions and recovery346434
+Node: Devices and host permissions353120
+Node: Resource reports355477
+Node: Configuration and environment357817
+Node: Files370092
+Node: Exit status381002
+Node: Examples382410
+Node: Troubleshooting384578
+Node: Installation and manuals397245
+Node: Authors and license407829
+Node: See also408436
 
 End Tag Table
 

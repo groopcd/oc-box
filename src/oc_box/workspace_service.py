@@ -2095,6 +2095,110 @@ if __name__ == "__main__":
 """
 
 
+_WORK_LABELS = {
+    "shell": "background command",
+    "subagent": "background subagent",
+    "image": "image generation",
+    "video": "video generation",
+    "codemode": "background script",
+}
+
+
+def _quit_work(box, data, connection):
+    """``(running, settling)`` for this private server, or None if unreadable.
+
+    ``running`` describes live turns and jobs. ``settling`` is true while a
+    finished job's notice can still wake its conversation.
+    """
+    try:
+        active = api(box, data, connection, "GET", "/api/session/active", timeout=10)[
+            "data"
+        ]
+        jobs = api(box, data, connection, "GET", "/api/experimental/job", timeout=10)[
+            "data"
+        ]
+        live = [job.get("kind") for job in jobs if job["status"] == "running"]
+        settling = any(job["status"] in ("completed", "error") for job in jobs)
+        counts = [(len(active), "conversation turn")]
+        for kind, label in _WORK_LABELS.items():
+            counts.append((live.count(kind), label))
+        other = sum(kind not in _WORK_LABELS for kind in live)
+        counts.append((other, "background task"))
+    except (
+        box.BoxError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
+        return None
+    running = ", ".join(
+        f"{count} {label}{'' if count == 1 else 's'}"
+        for count, label in counts
+        if count
+    )
+    return running, settling
+
+
+def offer_to_wait(box, data, connection, *, interrupted, interval=2.0):
+    """Ask before quitting stops running work.
+
+    Returning always leads to the ordinary stop, so this only ever delays it.
+    ``interrupted`` reports an explicit workspace stop or a lost server.
+    """
+    import termios
+
+    def say(text):
+        startup_output.line(f"oc-box: {text}", flush=True)
+
+    try:
+        work = _quit_work(box, data, connection)
+        if work is None or not work[0]:
+            return
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            say(f"No terminal to ask on; stopping {work[0]}.")
+            return
+        # Keys typed into the closed TUI must not answer the question.
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        say(f"Still running: {work[0]}.")
+        say("  Enter  wait for it to finish, then sync history")
+        say("  s      stop it now, then sync history")
+        if input("oc-box: Wait or stop? [Enter/s] ").strip().lower().startswith("s"):
+            return
+        say("Waiting. Type s and press Enter to stop now.")
+        shown, quiet, settled, unreadable = work[0], 0, 0, 0
+        while not interrupted():
+            if select.select([sys.stdin], [], [], interval)[0]:
+                reply = sys.stdin.readline()
+                if not reply or reply.strip().lower().startswith("s"):
+                    return
+                continue
+            work = _quit_work(box, data, connection)
+            if work is None:
+                # One failed query must not stop work the user chose to keep.
+                unreadable += 1
+                if unreadable >= 10:
+                    say("Running work can no longer be checked; stopping it.")
+                    return
+                continue
+            running, settling = work
+            unreadable = 0
+            quiet = 0 if running or settling else quiet + 1
+            settled = settled + 1 if settling and not running else 0
+            if quiet >= 2 or settled >= 15:
+                return
+            if running and running != shown:
+                shown = running
+                say(f"Still running: {running}.")
+    except (EOFError, KeyboardInterrupt):
+        print()
+    except (OSError, termios.error):
+        return
+
+
 def cancel_background_jobs_on_exit(
     box, data, connection, *, timeout=8.0, status_out=None
 ):
