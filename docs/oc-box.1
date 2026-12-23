@@ -690,7 +690,7 @@ The goal, up to 4000 UTF\-8 bytes, is read from stdin and never from arguments; 
 .PP
 In Studio, open the Factory tab, describe the goal, choose a model and press **Start agents**. In the dashboard, open Factory (key \fB8\fR) and press \fBn\fR\&. For the \fB/\:factory\fR menu, use the OpenCode 2.x terminal of the \fBoc\-box start\fR that started the workspace (see \fB\-\-factory\fR); the menu asks you to type a one\-time code before anything starts.
 .PP
-A workspace keeps at most four unfinished runs, including runs whose changes wait to be applied, and at most 12 runs in total; a finished run is dropped to make room. At most four agents work at once across all runs. A run shows the stages plan, build, combine, verify and apply.
+A workspace keeps at most four unfinished runs, including runs whose changes wait to be applied, and at most 12 runs in total; a finished run is dropped to make room, but never one that still needs recovery. At most four agents work at once across all runs. A run shows the stages plan, build, combine, verify and apply.
 .SS factory — plan approval and permissions
 .PP
 Both are chosen for each run.
@@ -767,7 +767,9 @@ A file cannot be replaced safely, for example because of its filesystem or acces
 .PP
 Edits to other files are fine. A replaced file keeps its access control lists and ordinary extended attributes, and apply refuses rather than lose access rules. It gets the system's default security label: a custom SELinux label, or an IMA or EVM signature, on it is not kept. Apply refuses a file with any other \fBsecurity.\fR attribute, such as Samba or Smack access rules or file capabilities, and also a file whose SELinux label does not let the workspace replace it.
 .PP
-If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied.
+If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied; a run that still needs recovery cannot be discarded until it is recovered.
+.PP
+\fBv2.1.338.dev0\fR could discard such a run, which took away its \fBrecover\fR\&. Your original files are still in \fBoc\-box\-apply\fR inside the Git folder: take another run as far as \fBapply\fR, which then reports the unfinished apply and offers \fBrecover\fR\&.
 .SS factory — closing, quitting and stopping
 .PP
 A background coordinator on the host drives the runs, not the window you started them from. If you run \fBoc\-box factory serve\fR yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
@@ -796,7 +798,7 @@ Once its window is closed, when no run is unfinished any more and no command or 
 .PP
 So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator.
 .PP
-If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, \fBfactory serve\fR and \fBfactory bridge\fR are unavailable until it ends. \fBoc\-box factory status\fR says so, lists the runs it holds and how to finish them, and starts nothing: apply or discard each ready run, let the others finish or end one with \fBstop\-run\fR, or end everything with \fBoc\-box stop\fR\&.
+If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, \fBfactory serve\fR and \fBfactory bridge\fR are unavailable until it ends. \fBoc\-box factory status\fR says so, lists the runs it holds and how to finish them, and starts nothing: recover any unfinished apply, apply or discard each ready run, let the others finish or end one with \fBstop\-run\fR, or end everything with \fBoc\-box stop\fR\&.
 .PP
 Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, apply or discard the waiting runs and run \fBoc\-box factory shutdown\fR, or run \fBoc\-box stop\fR\&.
 .PP

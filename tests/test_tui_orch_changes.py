@@ -228,6 +228,16 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             self.assertTrue(app.screen.query_one("#orch-approve", Button).disabled)
             self.assertIn("plan changed", text(app, ".orch-modal-status"))
 
+    async def test_a_run_that_needs_recovery_meanwhile_cannot_be_discarded(self):
+        async with self.dashboard("ready") as (app, pilot, fake, panel):
+            await self.press(app, pilot, "D")
+            self.assertFalse(app.screen.query_one("#orch-confirm", Button).disabled)
+            fake._runs[-1].interrupted = True  # an apply elsewhere did not finish
+            fake._touch(fake._runs[-1])
+            await self.refresh(app, pilot, panel)
+            self.assertTrue(app.screen.query_one("#orch-confirm", Button).disabled)
+            self.assertEqual(fake.calls, [])
+
     @needs_recovery
     async def test_recovery_is_offered_only_for_recoverable_runs(self):
         async with self.dashboard() as (app, pilot, fake, panel):
@@ -242,6 +252,10 @@ class OrchestratorChangeTests(OrchestratorViewCase):
             self.assertIn(
                 "Recover the unfinished apply before", text(app, "#orch-result")
             )
+            self.assertIn("Discarding is offered once the apply is recovered.", head)
+            self.assertFalse(app.query_one("#orch-do-discard").display)
+            await self.press(app, pilot, "D")
+            self.assertEqual(len(app.screen_stack), 1)
             await self.press(app, pilot, "R")
             self.assertEqual(app.screen.focused.id, "orch-cancel")
             await self.click(app, pilot, "#orch-confirm")

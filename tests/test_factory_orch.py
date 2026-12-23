@@ -382,6 +382,10 @@ class OrchestratorCase(unittest.TestCase):
         return self.until(check)
 
     def start(self, **changes):
+        arguments = self.start_arguments(**changes)
+        return self.call("orch_start", **arguments)["run_id"]
+
+    def start_arguments(self, **changes):
         payload = {
             "request_key": factory_client.new_review_request_key(self.book.generation),
             "base": "HEAD",
@@ -394,7 +398,7 @@ class OrchestratorCase(unittest.TestCase):
             "reviewer_model": "x/m",
             "source": "cli",
         }
-        return self.call("orch_start", **{**payload, **changes})["run_id"]
+        return {**payload, **changes}
 
     def building(self, **changes):
         """A run whose builders wait for the test."""
@@ -1066,6 +1070,149 @@ class ApplyTests(OrchestratorCase):
         self.call("orch_discard", run_id=run_id)
         self.assertEqual(self.view(run_id)["state"], "discarded")
         self.until(lambda: self.engines.called("remove"))
+
+
+class UnrecoveredRunTests(OrchestratorCase):
+    """A run whose apply did not finish is the only thing that offers recovery."""
+
+    def ready(self):
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        return run_id
+
+    def apply_run(self, run_id):
+        self.call(
+            "orch_apply", run_id=run_id, head=HEAD, ack_flags=False, ack_findings=False
+        )
+
+    def unconfirmed(self):
+        run_id = self.ready()
+        self.outcomes = [("uncertain", "uncertain")]
+        self.apply_run(run_id)
+        self.in_state(run_id, "uncertain")
+        return run_id
+
+    def blocked(self):
+        """A ready run whose apply met an unfinished one in the checkout."""
+        run_id = self.ready()
+
+        def refused(ctx):
+            ctx.engine("stage-apply", {}, timeout=1)
+            return protocol.Outcome("ready", "checkout")
+
+        self.engines.override["stage-apply"] = lambda link, args: {
+            "state": "refused",
+            "code": "interrupted",
+            "paths": [],
+        }
+        with patch.object(factory_orch.factory_orch_stages, "run_apply", refused):
+            self.apply_run(run_id)
+            self.until(lambda: self.view(run_id)["recoverable"])
+        return run_id
+
+    def assert_kept(self, run_id, state):
+        self.refused("recover-first", "orch_discard", run_id=run_id)
+        run = self.view(run_id)
+        self.assertEqual((run["state"], run["recoverable"]), (state, True))
+        self.assertIsNotNone(run["result"])
+
+    def recovered(self, run_id):
+        self.engines.override["stage-recover"] = lambda link, args: {
+            "state": "restored",
+            "kept": [],
+            "saved": [],
+        }
+        self.call("orch_recover", run_id=run_id)
+        return self.until(
+            lambda: (
+                not (r := self.view(run_id))["recoverable"]
+                and r["state"] == "ready"
+                and r
+            )
+        )
+
+    def test_it_cannot_be_discarded_until_it_is_recovered(self):
+        for make, state in ((self.unconfirmed, "uncertain"), (self.blocked, "ready")):
+            with self.subTest(state=state):
+                run_id = make()
+                removals = self.engines.called("remove")
+                self.assert_kept(run_id, state)
+                self.assertEqual(self.engines.called("remove"), removals)
+                self.recovered(run_id)
+                self.call("orch_discard", run_id=run_id)
+                self.assertEqual(self.view(run_id)["state"], "discarded")
+                self.until(lambda: self.engines.called("remove") != removals)
+
+    def test_the_command_line_says_to_recover_without_asking(self):
+        run_id = self.unconfirmed()
+        box = SimpleNamespace(
+            state_root=lambda: self.root / "state", BoxError=RuntimeError
+        )
+        args = argparse.Namespace(action="discard", run_id=run_id, json=False)
+        # An older coordinator, still running after an upgrade, would discard it.
+        with patch.object(self.orchestrator, "_orch_discard") as agreed:
+            with self.assertRaisesRegex(RuntimeError, f"factory recover {run_id}"):
+                factory_cli._orchestrate(
+                    box, factory_client, self.registration, {"id": WORKSPACE}, args
+                )
+        agreed.assert_not_called()
+
+    def test_it_is_never_forgotten_to_make_room(self):
+        doubtful = self.unconfirmed()
+        finished = self.ready()
+        self.call("orch_discard", run_id=finished)
+        self.engines.hold |= {"planner"}
+        with patch.object(protocol, "KEPT_RUNS", 2):
+            newest = self.start()  # the newer, discarded run makes room
+            rows = self.call("orch_snapshot")["runs"]
+            self.assertEqual([row["id"] for row in rows], [newest, doubtful])
+            self.refused("orch-limit", "orch_start", **self.start_arguments())
+        self.assertTrue(self.view(doubtful)["recoverable"])
+
+    def test_a_restart_still_offers_the_recovery(self):
+        for make in (self.unconfirmed, self.blocked):
+            with self.subTest(make=make.__name__):
+                run_id = make()
+                self.shut_down()
+                state = self.registration.parent / "factory" / protocol.STATE_FILE
+                saved = {
+                    run["id"]: run for run in json.loads(state.read_text())["runs"]
+                }
+                self.assertEqual(saved[run_id]["state"], "uncertain")
+                self.start_coordinator()
+                run = self.view(run_id)
+                self.assertEqual(
+                    (run["state"], run["recoverable"]), ("uncertain", True)
+                )
+                self.refused("recover-first", "orch_discard", run_id=run_id)
+
+    def test_only_a_recovery_clears_a_blocked_run(self):
+        run_id = self.blocked()
+        for outcome in (("ready", "engine"), ("ready", "checkout"), ("failed",)):
+            with self.subTest(outcome=outcome):
+                self.outcomes = [outcome]
+                self.apply_run(run_id)
+                self.until(lambda: self.view(run_id)["state"] == "ready")
+                self.assert_kept(run_id, "ready")
+
+    def test_nothing_fails_a_run_while_it_applies(self):
+        run_id = self.ready()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def slowly(ctx):
+            gate.wait(10)
+            return protocol.Outcome("uncertain", "uncertain")
+
+        with patch.object(factory_orch.factory_orch_stages, "run_apply", slowly):
+            self.apply_run(run_id)
+            run = self.orchestrator.runs[run_id]
+            with self.orchestrator.lock:  # as a late container check would
+                self.orchestrator._end(run, "failed", "container")
+            self.assertEqual(run.state, "applying")
+            gate.set()
+            self.in_state(run_id, "uncertain")
+        self.assert_kept(run_id, "uncertain")
 
 
 class RestartTests(OrchestratorCase):

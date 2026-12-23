@@ -479,6 +479,10 @@ class Orchestrator:
                 }
                 for agent in run.agents.values()
             ]
+            if _recoverable(run):
+                # A restart must offer the recovery too. Older releases accept no
+                # further key, so a blocked ready run is saved as uncertain.
+                facts["state"], facts["reason"] = "uncertain", "uncertain"
             runs.append(facts)
         return {"version": 1, "runs": runs}
 
@@ -576,6 +580,9 @@ class Orchestrator:
     def _end(self, run, state, reason=None):
         """Finish a run and everything it still runs."""
         if run.state in protocol.FINISHED_STATES:
+            return
+        # An apply reports its own outcome, and an unfinished one stays on record.
+        if run.state == "applying" or _recoverable(run):
             return
         # ``oc-box stop`` asks before it stops anything, so whatever broke first
         # (the engine, an agent, a check), the stop is why.
@@ -1827,14 +1834,16 @@ class Orchestrator:
         return {"run_id": run.id}
 
     def _evict(self):
+        # A run that still needs recovery is never forgotten: its record is what
+        # offers the recovery.
         finished = [
-            r for r in self.runs.values() if r.state in protocol.FINISHED_STATES
+            r
+            for r in self.runs.values()
+            if r.state in protocol.FINISHED_STATES and not _recoverable(r)
         ]
         if not finished:
             raise FactoryError("orch-limit")
-        # Uncertain results may still be recovered; they go last.
-        finished.sort(key=lambda r: (r.state == "uncertain", r.order))
-        del self.runs[finished[0].id]
+        del self.runs[min(finished, key=lambda r: r.order).id]
 
     def _orch_approve(self, run_id, plan_revision):
         with self.lock:
@@ -1965,7 +1974,9 @@ class Orchestrator:
             run = self._find(run_id)
             if run.state not in (*protocol.FINISHED_STATES, "ready"):
                 raise FactoryError("not-stoppable")
-            stored = run.state in ("ready", "uncertain")
+            if _recoverable(run):
+                raise FactoryError("recover-first")
+            stored = run.state == "ready"
             run.result, run.diff, run.outputs = None, "", {}
             run.verify = False
             if run.state != "applied":
@@ -2017,7 +2028,6 @@ class Orchestrator:
             if run.state != "ready":
                 raise FactoryError("not-appliable")
             run.state, run.checkout_blocked = "applying", False
-            run.interrupted = False
             run.details.pop("apply", None)
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written
@@ -2057,10 +2067,13 @@ class Orchestrator:
                 run.diff, run.outputs = "", {}
                 run.result = None
                 run.details.pop("apply", None)
-            elif outcome.state == "ready":
+            elif outcome.state == "ready" or (
+                outcome.state == "failed" and run.interrupted
+            ):
                 run.state, run.reason = "ready", None
                 run.checkout_blocked = outcome.reason == "checkout"
-                run.interrupted = bool(context) and context.refusal == "interrupted"
+                # Only a recovery clears this: a refusal need not have looked.
+                run.interrupted |= bool(context) and context.refusal == "interrupted"
             elif outcome.state == "failed":
                 run.state, run.reason, run.failed_stage = "failed", "artifact", 4
             else:

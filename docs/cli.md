@@ -2011,7 +2011,7 @@ you to type a one-time code before anything starts.
 
 A workspace keeps at most four unfinished runs, including runs whose changes wait
 to be applied, and at most 12 runs in total; a finished run is dropped to make
-room. At most four agents work at once across all runs. A run shows the stages
+room, but never one that still needs recovery. At most four agents work at once across all runs. A run shows the stages
 plan, build, combine, verify and apply.
 
 ### factory — plan approval and permissions
@@ -2190,7 +2190,12 @@ since are kept, and an original that cannot return to its place is saved in
 `oc-box-saved` inside the Git folder. Do not delete the `oc-box-apply` files
 there by hand. An apply whose outcome could not be confirmed leaves the run
 `uncertain`: check your checkout, then recover. `discard` removes the results of
-a finished run or of one waiting to be applied.
+a finished run or of one waiting to be applied; a run that still needs recovery
+cannot be discarded until it is recovered.
+
+`v2.1.338.dev0` could discard such a run, which took away its `recover`. Your
+original files are still in `oc-box-apply` inside the Git folder: take another run
+as far as `apply`, which then reports the unfinished apply and offers `recover`.
 
 ### factory — closing, quitting and stopping
 
@@ -2240,8 +2245,9 @@ If the window closed without a normal quit, a coordinator that still holds runs
 serves only the orchestrator. In a new window the review and implementation
 workflows, `factory serve` and `factory bridge` are unavailable until it ends.
 `oc-box factory status` says so, lists the runs it holds and how to finish them,
-and starts nothing: apply or discard each ready run, let the others finish or end
-one with `stop-run`, or end everything with `oc-box stop`.
+and starts nothing: recover any unfinished apply, apply or discard each ready run,
+let the others finish or end one with `stop-run`, or end everything with
+`oc-box stop`.
 
 Upgrading does not restart a running coordinator, which keeps running the old
 code until it ends. Before relying on the new version, apply or discard the

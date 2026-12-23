@@ -980,7 +980,7 @@ def drive_reopen(box, config, project):
     status, output = cli(box, "shutdown")
     check(
         "shutdown says to apply or discard it",
-        "Apply or discard" in str(status),
+        "Apply, recover or discard" in str(status),
         (status, output),
     )
     kill_coordinator(config)

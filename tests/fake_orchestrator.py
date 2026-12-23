@@ -854,6 +854,8 @@ class FakeOrchestrator:
         run = self._find(run_id)
         if run.view["state"] not in (*protocol.FINISHED_STATES, "ready"):
             raise FactoryError("not-stoppable")
+        if run.view["recoverable"]:
+            raise FactoryError("recover-first")
         run.view["result"] = None
         run.diff, run.outputs = "", {}
         if run.view["state"] != "applied":

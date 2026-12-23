@@ -2300,6 +2300,7 @@ class OrchPanel(Vertical, can_focus=True):
             return (
                 writer
                 and run["state"] != "discarded"
+                and not run.get("recoverable")
                 and not _active(run)
                 and run["result"] is not None
             )
@@ -2611,7 +2612,11 @@ class OrchPanel(Vertical, can_focus=True):
             label="Discard",
             action="orch_discard",
             payload={"run_id": self._run["id"]},
-            check=lambda run: run is not None and run["result"] is not None,
+            check=lambda run: (
+                run is not None
+                and run["result"] is not None
+                and not run.get("recoverable")
+            ),
         )
 
     def action_recover(self):
