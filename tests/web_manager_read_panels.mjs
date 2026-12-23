@@ -1403,6 +1403,24 @@ test("Storage inventory and an explicitly requested measurement are separate bou
   assert.equal(f.calls.length, 4); // No fallback read or retry.
 });
 
+test("Factory failure lines are shown, and only with their own words", async () => {
+  const f = fixture();
+  f.view.show("logs");
+  const shown = ["factory.failed step=server-start cause=SIGABRT", "factory.failed step=walk cause=ENOENT"];
+  f.click("Refresh logs");
+  await f.respond(logs(shown.map(message => row(message, "error"))));
+  assert.deepEqual(dataRows(f.mount).map(x => x[2]), shown);
+  for (const message of [
+    "factory.failed step=server-start cause=secret",
+    "factory.failed step=/etc/passwd cause=ENOENT",
+    "history.pass step=walk",
+  ]) {
+    f.click("Refresh logs");
+    await f.respond(logs([row(message, "error")]));
+    assert.equal(dataRows(f.mount).length, 0, message);
+  }
+});
+
 test("Logs use only the closed source and severity contract and render bounded literal rows", async () => {
   const f = fixture();
   f.view.show("logs");

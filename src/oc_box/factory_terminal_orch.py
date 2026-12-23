@@ -120,7 +120,8 @@ def command_text(argv):
     """``argv`` as one shell command line, quoted to be read rather than short."""
     words = []
     for arg in argv:
-        if _BARE_WORD.fullmatch(arg):
+        # Bare, a first word with "=" would be an assignment, not the command.
+        if _BARE_WORD.fullmatch(arg) and (words or "=" not in arg):
             words.append(arg)
         elif "'" not in arg:
             words.append(f"'{arg}'")

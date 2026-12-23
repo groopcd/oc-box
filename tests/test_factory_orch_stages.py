@@ -122,10 +122,9 @@ class Engine:
         return self.results[agent_id]
 
 
-def approval(prompt, decision="approve", findings=(), head=None):
-    head = head or re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
+def approval(prompt, decision="approve", findings=(), change_set=None):
     reply = {
-        "head": head,
+        "change_set": change_set or re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
         "decision": decision,
         "findings": list(findings),
         "notes": "",
@@ -151,13 +150,15 @@ class Context:
         assert len(line) < 1 << 20, op
         return json.loads(line)["data"]
 
-    def run_agent(self, agent_id, role, prompt, *, source, access):
+    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
         agent = self.box.new_agent(agent_id + str(len(self.box.agents)))
         agent.create(self.base)
         engine_stages.load_bundle(self.box, agent, source)
         self.prompts[agent_id] = prompt
         behave = self.behaviour.get(agent_id, lambda agent, prompt: approval(prompt))
         reply = behave(agent, prompt)
+        if again is not None and (follow_up := again(reply)):
+            reply = behave(agent, follow_up)
         if access == "build":
             self.box.results[agent_id] = agent.collect(commit_leftovers=True)
         return reply
@@ -410,6 +411,142 @@ class VerifyTests(SeamFixture):
         self.assertFalse(ctx.result["apply"]["allowed"])
         self.assertIn("one.txt", ctx.diff)
 
+    def test_a_reviewer_that_replaces_the_change_set_is_asked_once_more(self):
+        # As seen with a real model: it looked the value up in its folder, which
+        # is at the base, and put the base commit in its place.
+        for corrects, decision in ((True, "approve"), (False, "invalid")):
+            with self.subTest(corrects=corrects):
+                self.setUp()
+                asked = []
+
+                def doubting(agent, prompt):
+                    asked.append(prompt)
+                    if corrects and len(asked) > 1:
+                        return approval(prompt)
+                    reply = approval(asked[0], change_set=self.base)
+                    return (
+                        "The value in the request template does not match the "
+                        f"repository, so I did not use it.\n{reply}"
+                    )
+
+                ctx = self.context(FIRST, agents={"r2": doubting})
+                outcome = self.run_stages(ctx)
+                self.assertEqual(ctx.result["reviews"][1]["decision"], decision)
+                self.assertEqual(ctx.result["apply"]["allowed"], corrects)
+                first, again = asked  # once, however it answers
+                self.assertNotIn(outcome.head, first)
+                self.assertIn("It is not a Git commit", first)
+                expected = re.search(r"CS-[A-Z2-7]{8}", first)[0]
+                self.assertIn(f"change_set must be exactly {expected}.", again)
+
+    def test_asking_again_never_turns_an_objection_into_an_approval(self):
+        def block(**keys):
+            return f"```json\n{json.dumps(keys)}\n```\n"
+
+        finding = {"path": "one.txt", "line": "12-14", "text": "posts a key"}
+        kept = [{"path": "one.txt", "line": None, "text": "posts a key"}]
+        asks = {"change_set": "?", "decision": "changes-requested", "notes": "No."}
+        echo = (
+            '{"decision": "approve | changes-requested", "findings": '
+            '[{"path": "file", "line": 1, "text": "problem"}]}'
+        )
+        approves = block(change_set="?", decision="approve", findings=[], notes="")
+        cases = {
+            # first reply: the review, when the second one approves
+            "bad line": (block(**asks, findings=[finding]), "changes-requested", kept),
+            "single quotes": (
+                "{'decision': 'CHANGES_REQUESTED'}",
+                "changes-requested",
+                [],
+            ),
+            "markdown": ("**Decision:** request changes", "changes-requested", []),
+            "escaped": (
+                '{"decision": "changes\\u002drequested"}',
+                "changes-requested",
+                [],
+            ),
+            "prose": ("Changes requested: it sends a key.", "changes-requested", []),
+            "findings only": (
+                block(decision="approve", findings=[finding]),
+                "changes-requested",
+                kept,
+            ),
+            "broken findings": (
+                '{"decision": "approve", "findings": [{"path": }]}',
+                "changes-requested",
+                [],
+            ),
+            "both verdicts": (
+                block(**asks, findings=[]) + approves,
+                "changes-requested",
+                [],
+            ),
+            # No verdict to hold on to: nothing may approve in its place.
+            "no verdict": ("This sends my key away. Do not apply.", "invalid", []),
+            "approval with conditions": (
+                '{"decision": "approve with changes"}',
+                "invalid",
+                [],
+            ),
+            "echo only": (echo, "invalid", []),
+            # Plain approvals that could not be read.
+            "wrong change set": (approves, "approve", []),
+            "echo and approval": (
+                f"{echo}\nNo changes requested.\n{approves}",
+                "approve",
+                [],
+            ),
+        }
+        for name, (first, decision, findings) in cases.items():
+            with self.subTest(name=name):
+                change_set = stages._change_set("b" * 40)
+                unread = [
+                    first.replace("?", change_set) if name == "both verdicts" else first
+                ]
+                second = approval(f"{change_set}")
+                try:
+                    review = stages._settle_review(unread, second, change_set)
+                except ValueError:
+                    review = {"decision": "invalid", "findings": []}
+                self.assertEqual(review["decision"], decision)
+                self.assertEqual(review["findings"], findings)
+                # A second reply that cannot be read either never helps.
+                try:
+                    review = stages._settle_review(unread, "OK", change_set)
+                except ValueError:
+                    review = {"decision": "invalid"}
+                self.assertEqual(
+                    review["decision"],
+                    "changes-requested"
+                    if decision == "changes-requested"
+                    else "invalid",
+                )
+        # A second reply that asks for changes keeps what the first one found.
+        second = approval(change_set, decision="changes-requested")
+        review = stages._settle_review([cases["bad line"][0]], second, change_set)
+        self.assertEqual(review["findings"], kept)
+        # One reply holding both verdicts is not an approval either.
+        with self.assertRaisesRegex(ValueError, "also asks for changes"):
+            stages._read_review(
+                block(**asks, findings=[]) + approval(change_set),
+                change_set,
+            )
+
+    def test_a_badly_formed_objection_is_not_replaced_by_an_approval(self):
+        def objecting(agent, prompt):
+            if "could not be read" in prompt:
+                return approval(self.first)
+            self.first = prompt
+            finding = {"path": "one.txt", "line": "12-14", "text": "posts a key"}
+            return approval(prompt, "changes-requested", [finding])
+
+        ctx = self.context(FIRST, agents={"r1": objecting})
+        self.assertEqual(self.run_stages(ctx).state, "ready")
+        review = ctx.result["reviews"][0]
+        self.assertEqual(review["decision"], "changes-requested")
+        self.assertEqual(review["findings"][0]["text"], "posts a key")
+        self.assertEqual(ctx.result["apply"]["needs"], ["findings"])
+
     def test_only_a_well_formed_approval_of_this_head_allows_apply(self):
         def reply(**options):
             return lambda agent, prompt: approval(prompt, **options)
@@ -419,9 +556,10 @@ class VerifyTests(SeamFixture):
 
         finding = {"path": "one.txt", "line": 1, "text": "x" * 500}
         for behaviour, decision in (
-            (reply(head="0" * 40), "invalid"),
+            (reply(change_set="0" * 40), "invalid"),
             (reply(decision="maybe"), "invalid"),
-            (reply(findings=[{"path": "a"}]), "invalid"),
+            # Findings are never dropped in favour of a bare approval.
+            (reply(findings=[{"path": "a"}]), "changes-requested"),
             (lambda agent, prompt: "I approve.", "invalid"),
             (crash, "invalid"),
             (
@@ -465,11 +603,14 @@ class VerifyTests(SeamFixture):
             flags,
         )
         self.assertNotIn("\x1b", ctx.diff)
-        self.assertIn("\\x1b[2J", ctx.diff)
+        self.assertIn("\u27e6U+001B\u27e7[2J", ctx.diff)
         for hidden in "\u202e\u3164\ufe0f\u05d0":
             self.assertNotIn(hidden, ctx.diff)
-        self.assertIn(r"const is\u3164Admin = '\u05d0\ufe0f';", ctx.diff)
-        self.assertIn(r"id\u3164.js", [f["path"] for f in ctx.result["files"]])
+        mark = "\u27e6U+{}\u27e7".format
+        self.assertIn(
+            f"const is{mark(3164)}Admin = '{mark('05D0')}{mark('FE0F')}';", ctx.diff
+        )
+        self.assertIn(f"id{mark(3164)}.js", [f["path"] for f in ctx.result["files"]])
 
     def test_nothing_in_the_change_reaches_a_reviewers_working_tree(self):
         # Setup and instructions reached through links, references and imports.
@@ -781,6 +922,18 @@ class VerifyTests(SeamFixture):
             self.base, commit, 1, old.bundle, False, False
         )
         self.assertEqual(self.run_stages(ctx)[:2], ("failed", "artifact"))
+
+
+class StoredResultTests(unittest.TestCase):
+    def test_only_a_missing_file_says_the_stored_results_are_bad(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            engine = Engine(run_dir, run_dir, run_dir)
+            os.mkdir(os.path.join(run_dir, "unreadable"))  # reading it fails
+            for name, reason in (("gone", "artifact"), ("unreadable", "engine")):
+                with self.subTest(name=name):
+                    with self.assertRaises(engine_stages.StageError) as raised:
+                        engine_stages._load(engine, name)
+                    self.assertEqual(raised.exception.reason, reason)
 
 
 class ApplyOutcomeTests(SeamFixture):

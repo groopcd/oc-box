@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from oc_box import factory_engine, factory_orch_host, factory_relay
+from oc_box import factory_engine, factory_orch_host, factory_relay, factory_sandbox
 from oc_box import factory_orch_protocol as protocol
 
 PASSWORD = "synthetic-server-password"
@@ -173,6 +173,10 @@ class WorkspaceServer(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def project_models(self):
+        models = self.server.models
+        return models() if callable(models) else models
+
     def do_GET(self):
         expected = base64.b64encode(f"opencode:{PASSWORD}".encode()).decode()
         if self.headers.get("Authorization") != f"Basic {expected}":
@@ -185,7 +189,7 @@ class WorkspaceServer(BaseHTTPRequestHandler):
         # Another folder than the project has no project config.
         own = where not in (None, "/project", self.server.project)
         data = {
-            "/api/model": self.server.own_view() if own else self.server.models,
+            "/api/model": self.server.own_view() if own else self.project_models(),
             "/api/provider": PROVIDERS,
             "/api/integration": self.server.integrations,
             "/api/credential": self.server.credentials,
@@ -227,6 +231,20 @@ class RemovalTests(unittest.TestCase):
                     self.assertTrue(os.path.isdir(engine.run_dir))
                     self.assertEqual(engine.op_end({"keep": keep}), reply)
                     self.assertEqual(os.path.isdir(engine.run_dir), keep)
+
+
+class FailureNoteTests(unittest.TestCase):
+    def test_the_engine_sends_what_failed_with_its_next_message(self):
+        factory_sandbox.take_notes()
+        factory_sandbox._NOTED.clear()
+        sink = io.BytesIO()
+        engine = factory_engine.Engine(sink)
+        factory_sandbox.note("walk", "ENOENT")
+        engine.send({"seq": 1, "ok": True, "data": {}})
+        engine.send({"seq": 2, "ok": True, "data": {}})
+        first, second = map(json.loads, sink.getvalue().splitlines())
+        self.assertEqual(first["diagnostics"], ["walk ENOENT"])
+        self.assertNotIn("diagnostics", second)
 
 
 class CredentialTests(unittest.TestCase):
@@ -431,6 +449,7 @@ class CredentialTests(unittest.TestCase):
                 "anthropic", "c", claude, f"{url}?k={SECRETS['github-token']}"
             ),
             "package": model("anthropic", "c", COMPATIBLE, url),
+            "model id": model("anthropic", "c", claude, url, modelID="claude-dearer"),
             "key": model(
                 "anthropic",
                 "c",
@@ -512,6 +531,44 @@ class CredentialTests(unittest.TestCase):
         self.server.models = proxy
         self.server.own_view = lambda: proxy
         self.assertEqual(self.listed(), (False, "route"))
+
+    def test_the_project_cannot_choose_which_model_is_paid_for(self):
+        public = "https://api.githubcopilot.com/v1"
+        swapped = {**self.copilot(public), "modelID": "dearer"}
+        alias = {**self.copilot(public), "id": "cheap", "modelID": "dearer"}
+        self.with_project_config(swapped)
+        self.assertEqual(self.listed(), (False, "project-model"))
+        self.refused_for_the_project("github-copilot/sonnet")
+        # A name the project made up for another model.
+        self.with_project_config(alias)
+        self.refused_for_the_project("github-copilot/cheap")
+        # An ID the user's own setup maps to another model stays usable.
+        aliased = {**MODELS[0], "id": "fast", "modelID": "m"}
+        self.server.models = [aliased]
+        self.server.own_view = lambda: [aliased]
+        self.assertTrue(self.catalog().listing()[0]["supported"])
+
+    def test_a_cold_servers_catalog_is_waited_for(self):
+        asked = []
+
+        def cold():  # nothing until the project's location has loaded
+            asked.append(1)
+            return [] if len(asked) < 10 else MODELS
+
+        self.server.models = cold
+        self.assertEqual(len(self.catalog().listing()), 6)
+        # A chosen model that only an account's later list has is waited for too.
+        late = model("alpha", "late", COMPATIBLE, "https://api.alpha.example/v1")
+        del asked[:]
+
+        def growing():
+            asked.append(1)
+            return MODELS if len(asked) < 20 else [*MODELS, late]
+
+        self.server.models = growing
+        self.server.own_view = lambda: [*MODELS, late]
+        catalog = factory_engine.Catalog(self.workspace, "/neutral", ["alpha/late#x"])
+        self.assertIn("late", [entry["id"] for entry in catalog.models])
 
     def test_an_enterprise_address_is_waited_for(self):
         theirs = [self.copilot("https://copilot-api.corp.example/v1")]

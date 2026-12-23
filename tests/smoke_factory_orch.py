@@ -148,6 +148,7 @@ class Model(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         prompt = _text(messages[users[0]]) if users else ""
+        latest = _text(messages[users[-1]]) if users else ""
         self.seen.append(
             {
                 "path": self.path,
@@ -161,17 +162,26 @@ class Model(BaseHTTPRequestHandler):
         delta, finish = {"content": "Title"}, "stop"
         if body.get("tools"):
             delta = {"content": "Done."}
+            # In the first run, answer as real models have: a plan over a limit,
+            # and a review that "corrects" the change set it was given.
+            first_run = "SCENARIO" not in prompt
             if "You are the planner" in prompt:
-                delta = {"content": f"```json\n{json.dumps(_plan(prompt))}\n```"}
+                plan = _plan(prompt)
+                if first_run and "could not be used" not in latest:
+                    plan = {**plan, "title": "A title " * 12}
+                delta = {"content": f"```json\n{json.dumps(plan)}\n```"}
             elif "Review the combined changes" in prompt:
-                head = re.search(r'"head": "([0-9a-f]+)"', prompt)[1]
                 review = {
-                    "head": head,
+                    "change_set": re.search(r"CS-[A-Z2-7]{8}", prompt)[0],
                     "decision": "approve",
                     "findings": [],
                     "notes": "Small and tested.",
                 }
-                delta = {"content": f"```json\n{json.dumps(review)}\n```"}
+                doubt = ""
+                if first_run and "could not be read" not in latest:
+                    review["change_set"] = "b" * 40
+                    doubt = "The value in the template does not match the repository.\n"
+                delta = {"content": f"{doubt}```json\n{json.dumps(review)}\n```"}
             else:
                 script = _script(prompt)
                 done = sum(1 for m in messages[users[0] :] if m.get("role") == "tool")
@@ -649,6 +659,13 @@ def drive(box, config, project, reviewer):
     print(printed)
     run = show(box, run_id)
     check("the run is ready", run["state"] == "ready", (run["state"], run["reason"]))
+    for agent, told in (
+        ("planner", "title must be one line of 1 to 80 bytes"),
+        ("r1", "Your review could not be read: change_set must be exactly CS-"),
+        ("r2", "Your review could not be read: change_set must be exactly CS-"),
+    ):
+        _, said = cli(box, "transcript", run_id, agent)
+        check(f"{agent} was asked once more, and why", said.count(told) == 1, said)
     check(
         "it passed through planning, approval and building",
         {"awaiting_plan", "building"} <= seen,

@@ -326,6 +326,13 @@ class ManagerReadTests(unittest.TestCase):
         self.assertEqual(js_cat("command"), al.COMMANDS)
         self.assertEqual(js_cat("outcome"), al.OUTCOMES)
         self.assertEqual(js_cat("reason"), al.REASONS)
+        self.assertEqual(js_cat("step"), al.FACTORY_STEPS)
+        # Every other cause is an errno or signal name, which the page matches.
+        system = re.compile(r"(?:E|SIG)[A-Z0-9]{1,20}")
+        self.assertEqual(
+            {cause for cause in al.FACTORY_CAUSES if not system.fullmatch(cause)},
+            js_words("causeWords"),
+        )
         self.assertEqual(js_words("logMetrics"), al.METRICS)
 
     def test_owner_cpu_sampler_persists_per_owner_and_isolates_owners(self):

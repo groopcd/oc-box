@@ -360,7 +360,7 @@ def _read_events(
     if not journald:
         options = {"limit": limit, "level": level, "workspace": workspace}
         if follow:
-            options["strict_snapshot"] = True
+            options["strict_snapshot"] = options["sliding"] = True
         if preparation_only:
             options["preparation_only"] = True
         return activity_log.read_events(root, **options)
@@ -465,7 +465,9 @@ def cli(box, arguments):
             display = dict(
                 json_lines=args.json, table=args.table, preparation_only=args.tail
             )
-            initial = _ordered_records(previous, details=args.details)[-initial_limit:]
+            initial = activity_log.newest(
+                _ordered_records(previous, details=args.details), initial_limit
+            )
             _emit(initial, **display)
             heading = not initial
             while args.follow:

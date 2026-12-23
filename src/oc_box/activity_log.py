@@ -6,11 +6,13 @@ lifecycle operation into a failure. ``root`` is the *state* root; the journal
 lives in its private ``log/`` directory by default. No reader creates files.
 """
 
+import errno
 import fcntl
 import io
 import json
 import os
 import re
+import signal
 import stat
 import time
 from collections import deque
@@ -67,6 +69,27 @@ _DETAIL_STEPS = {
         "scratch-directory-cleanup": "Checking isolated scratch cleanup",
     },
 }
+# Why a Factory sandbox launch or agent server failed: a step, and an errno,
+# signal or fixed word. These rows have their own ring, because older launchers
+# refuse to write beside records they do not know.
+FACTORY_EVENT = "factory.failed"
+FACTORY_STEPS = frozenset(
+    (
+        "platform kernel landlock userns mounts network seccomp layout setup "
+        "descriptors paths walk fork init command exec launch forwarder "
+        "server-start server-request server-exit reap engine"
+    ).split()
+)
+FACTORY_CAUSES = frozenset(
+    (
+        *errno.errorcode.values(),
+        *(number.name for number in signal.Signals),
+        *"check timeout closed exit invalid http other".split(),
+        *"OSError ValueError TypeError KeyError IndexError AttributeError".split(),
+        *"RuntimeError MemoryError RecursionError UnicodeDecodeError".split(),
+        *"JSONDecodeError RemoteDisconnected BadStatusLine IncompleteRead".split(),
+    )
+)
 _DETAIL_CODES = frozenset({"started", "success", "failure", "timeout", "unavailable"})
 _DETAIL_STREAM = frozenset({"stdout", "stderr"})
 _DETAIL_STREAM_CODES = frozenset({"omitted", "output-limit"})
@@ -90,6 +113,7 @@ EVENTS = frozenset(
         "history.pass",
         "history.recovery",
         "history.result",
+        FACTORY_EVENT,
     }
 )
 COMMANDS = frozenset(
@@ -236,6 +260,7 @@ _LOCK = "activity.lock"
 _PRUNE = ".activity.prune"
 _PREPARATION_DIRECTORY = "preparation"
 _PREPARATION_DETAIL_DIRECTORY = "preparation-details"
+_FACTORY_DIRECTORY = "factory"
 _MAX_FILE_BYTES = 256 * 1024
 _BACKUP_COUNT = 3
 # Safety bounds are independent of the current write/retention policy.
@@ -259,6 +284,9 @@ _DETAIL_REQUIRED = frozenset(
     {"timestamp", "event", "command", "stage", "step", "source", "code"}
 )
 _DETAIL_FIELDS = _DETAIL_REQUIRED | {"workspace", "count", "exit_code", "duration_ms"}
+_FACTORY_FIELDS = frozenset(
+    {"timestamp", "event", "level", "workspace", "step", "cause"}
+)
 _WORKSPACE = re.compile(r"[0-9a-f]{32}\Z")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\Z")
 
@@ -381,12 +409,12 @@ def _journal_directory(root, *, create, policy, ring):
             yield parent
             return
         # Older launchers can append to either existing ring during an
-        # upgrade. Never mix detailed or preparation rows into those files.
-        name = (
-            _PREPARATION_DETAIL_DIRECTORY
-            if ring == "detail"
-            else _PREPARATION_DIRECTORY
-        )
+        # upgrade. Never mix detailed, preparation or Factory rows into those.
+        name = {
+            "detail": _PREPARATION_DETAIL_DIRECTORY,
+            "preparation": _PREPARATION_DIRECTORY,
+            "factory": _FACTORY_DIRECTORY,
+        }[ring]
         if create:
             try:
                 os.mkdir(name, 0o700, dir_fd=parent)
@@ -498,6 +526,8 @@ def _event_ring(event):
         return "detail"
     if event in PREPARATION_EVENTS:
         return "preparation"
+    if event == FACTORY_EVENT:
+        return "factory"
     return "activity"
 
 
@@ -535,6 +565,12 @@ def _sanitize(record):
     if event == PREPARATION_DETAIL_EVENT:
         if not _DETAIL_REQUIRED <= record.keys() <= _DETAIL_FIELDS or not _valid_detail(
             record
+        ):
+            return None
+    elif event == FACTORY_EVENT:
+        if not record.keys() <= _FACTORY_FIELDS or any(
+            name in record and not _choice(record[name], choices)
+            for name, choices in (("step", FACTORY_STEPS), ("cause", FACTORY_CAUSES))
         ):
             return None
     elif set(record) - _FIELDS or not _choice(event, EVENTS):
@@ -608,7 +644,7 @@ def event_level(record) -> str:
         if code in ("started", "success", "omitted"):
             return "debug"
         return "error"
-    if event == "command.failed" or record.get("outcome") in (
+    if event in ("command.failed", FACTORY_EVENT) or record.get("outcome") in (
         "failure",
         "refused",
         "unavailable",
@@ -634,6 +670,9 @@ def format_event(record) -> str:
         return ""
     parts = [record["event"]]
     parts.extend(f"{name}={record[name]}" for name in _DISPLAY_FIELDS if name in record)
+    if record["event"] == FACTORY_EVENT:
+        names = ("step", "cause")
+        parts.extend(f"{name}={record[name]}" for name in names if name in record)
     parts.extend(
         f"{name}={value}" for name, value in sorted(record.get("metrics", {}).items())
     )
@@ -1075,6 +1114,7 @@ def record_event(
     source=None,
     code=None,
     count=None,
+    cause=None,
     timestamp=None,
     root=None,
 ) -> bool:
@@ -1106,6 +1146,7 @@ def record_event(
             source=source,
             code=code,
             count=count,
+            cause=cause,
         )
         if record is None:
             return False
@@ -1216,6 +1257,7 @@ def read_events(
     workspace=None,
     strict_snapshot=False,
     preparation_only=False,
+    sliding=False,
 ) -> list[dict]:
     """Return the latest valid records oldest-first, without creating anything.
 
@@ -1227,6 +1269,9 @@ def read_events(
     partial read. The current write policy does not truncate earlier valid files:
     reads are capped at 16 files, 4 MiB/file, 16 MiB total and 10,000 records.
     Invalid filters and read failures return an empty list.
+
+    Factory failures are trimmed as ``newest`` does, unless ``sliding``: a
+    follower compares one window with the next, which may only drop its oldest.
     """
     return _read_events(
         root,
@@ -1235,7 +1280,23 @@ def read_events(
         workspace=workspace,
         strict_snapshot=strict_snapshot,
         ring="preparation" if preparation_only else "activity",
+        sliding=sliding,
     )
+
+
+def newest(records, limit):
+    """The last ``limit`` of ``records``, oldest first. Factory failures take at
+    most a quarter of them while there is other activity to show."""
+    others = sum(record.get("event") != FACTORY_EVENT for record in records)
+    room = max(limit - min(others, limit), limit // 4, 1)
+    surplus = len(records) - others - room
+    kept = []
+    for record in records:
+        if surplus > 0 and record.get("event") == FACTORY_EVENT:
+            surplus -= 1
+        else:
+            kept.append(record)
+    return kept[-limit:]
 
 
 def read_preparation_details(
@@ -1273,6 +1334,7 @@ def _read_events(
     strict_snapshot=False,
     ring="activity",
     policy=None,
+    sliding=False,
 ):
     if (
         type(limit) is not int
@@ -1337,5 +1399,20 @@ def _read_events(
                 finally:
                     os.close(fd)
     except Exception:  # noqa: BLE001 - malformed/unavailable diagnostics fail closed.
-        return []
-    return list(records)
+        records = None
+    found = [] if records is None else list(records)
+    if ring == "activity":
+        failures = _read_events(
+            root,
+            limit=limit,
+            level=level,
+            workspace=workspace,
+            strict_snapshot=strict_snapshot,
+            ring="factory",
+            policy=policy,
+        )
+        if failures:
+            merged = sorted([*found, *failures], key=lambda item: item["timestamp"])
+            count = min(limit, _MAX_READ_EVENTS)
+            return merged[-count:] if sliding else newest(merged, count)
+    return found

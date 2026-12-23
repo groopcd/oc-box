@@ -214,6 +214,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   empty; JSON Lines with no matches emits nothing. Preserve legitimate owned
   legacy state permissions while keeping log directories/files private. Reason
   codes and metric names use closed sets; metric values are bounded integers.
+  `factory.failed` rows carry only a closed-set step and cause, live in their own
+  ring so that older launchers never meet them, and are read with the activity.
+  They must not crowd it out: the coordinator writes only so many an hour, and a
+  read gives them at most a quarter while there is other activity (`newest`). A
+  follower reads `sliding` windows, which drop only their oldest rows.
   Never journal raw argv, errors, env, stdout/stderr, prompts, transcripts,
   pairing links, authentication, clipboard data, or other free-form text.
 - `logs --tail` reads an independent private preparation ring beneath the
@@ -353,6 +358,14 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - The forwarder runs under a higher process limit than the command, and
     OpenCode's commands under a lower one than its server, so neither can be
     starved of threads. Losing a thread or a connection must not stop a listener.
+    The lower limit comes from a launcher-written read-only file that bash reads
+    (`BASH_ENV`), and the config pins bash; MCP, language and formatter servers
+    and plugins do not go through it.
+  - Agents never ask for session titles (a title is set at creation and the title
+    agent disabled): a dropped title request is charged its whole reservation.
+  - Never discard the cause of a failed launch or server: `factory_sandbox.note`
+    keeps a step and an errno, signal or exception name, which the engine sends
+    to the host journal. Fixed user-facing codes and messages do not change.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets (model relay, note tool, approved
@@ -392,8 +405,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     Without a stored active sign-in it takes `COPILOT_GITHUB_TOKEN` only, never
     `GH_TOKEN` or `GITHUB_TOKEN`.
   - The committed project config chooses no destination and no secret: a model
-    must have the same package and URL, and the same configured key, in the
-    catalog of a folder without project config, which also names its variables.
+    must have the same package, URL, model ID and configured key in the catalog
+    of a folder without project config, which also names its variables. Both
+    catalogs are waited for: a cold server loads one only when asked.
     GitHub's three token variables are read for `github-copilot` alone, after
     its host is checked. A Copilot model pointing elsewhere than GitHub's hosts
     is usable only where the user's own setup points it there (an enterprise),
@@ -428,9 +442,17 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Show what the user approves or compares (commands, patterns, paths, hosts,
     diffs, output, model names) through `factory_text.visible`, which writes out
     invisible, default-ignorable and right-to-left characters; prose keeps
-    right-to-left letters. Escape, never drop, and apply it again in the
-    coordinator to whatever an engine reports. A request with control or format
-    characters can only be denied, and a plan must fit its limits as shown.
+    right-to-left letters. Escape, never drop. Text that never went through it
+    takes one `raw=True` pass, which also writes out the escape mark; shown text
+    is passed again only without it, in the coordinator over whatever an engine
+    reports and in the screens. A request with control or format characters can
+    only be denied, and a plan must fit its limits as shown.
+  - A review names what it judged by `_change_set(head)`, which does not look
+    like a commit. A plan or review that cannot be read is asked for once more in
+    the same session; parsing stays strict, and unreadable never means approval.
+    The retry never takes an objection back: after an unreadable first reply an
+    approval counts only if that reply plainly approved and held no objection or
+    findings (`_settle_review`).
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.
@@ -483,6 +505,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     and starts nothing.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
+  - A reload fails a `ready` run, which lets its results be removed, only on
+    `artifact` or another head. Any other error is retried, each time later, up
+    to an hour apart; a waiting screen brings the next try forward a little.
 - **Factory screens approve only what was shown (`tui_orch.py`,
   `factory_terminal_orch.py`, `web_manager_orch_panels.mjs`):** Untrusted text
   is drawn as text, never markup or control sequences, and cannot start a menu

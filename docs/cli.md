@@ -2095,7 +2095,8 @@ checks and reviews; `runs`, `show` and `agent-models` accept `--json`.
 
 Commands, patterns, paths, hosts, names, diffs and check output are shown with
 control, invisible and right-to-left characters written out, for example as
-`\u3164`, so nothing can hide in what you read or change its order. Goals, notes
+`⟦U+3164⟧`, so nothing can hide in what you read or change its order. A `⟦`
+that is really there is written out too, so the two never look alike. Goals, notes
 and review text keep right-to-left letters. Tabs show as spaces. A diff shown
 this way is for reading; apply writes the real content.
 
@@ -2104,8 +2105,13 @@ starts nothing new while running turns finish, and `resume-run` continues.
 `stop-run` ends every agent and removes the results.
 
 A builder that fails, reaches a limit, or reports a blocker without changing
-anything fails the whole run. A reviewer that fails or reaches a limit counts as
-a missing review, which blocks apply; reviews are not repeated. Time limits count
+anything fails the whole run. A plan or review that cannot be read is asked for
+once more, saying what was wrong, within the same limits. Asking again never takes
+an objection back: if the first reply asked for changes or listed findings, the
+review requests changes, and a second reply can approve only if the first one
+already plainly did. A reviewer whose reply still cannot be read, or that fails or
+reaches a limit, counts as a missing review, which blocks apply; a review is not
+repeated otherwise. Time limits count
 while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
@@ -2246,7 +2252,8 @@ use. Agents can use:
 The project's own OpenCode configuration cannot choose where a key goes. A model
 must be reachable the same way without it. So a provider or model that only the
 project defines, such as a gateway or a local model server set up there, and a
-project override of a model's endpoint, package or key, do not work in Factory.
+project override of a model's endpoint, package, key or model ID, do not work
+in Factory.
 Define them in your own OpenCode configuration instead.
 
 GitHub's token variables, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`,
@@ -2291,6 +2298,11 @@ Not protected:
 * Anything an agent can read, including your committed history, can reach its
   model provider and any site you allow.
 * The sandbox relies on the host kernel. It is not a virtual machine.
+* Agents can read the command lines of other processes in the workspace. Do not
+  put passwords or tokens in command arguments while agents run.
+* System files are checked when an agent starts. A file under `/etc`, `/opt` or
+  `/usr/local` that is made private by changing it in place stays readable to
+  agents that are already running; replaced and new files do not.
 * Factory protects your project from its own agents, not from the rest of the
   workspace: the ordinary OpenCode session runs outside the sandbox. It can read
   the same keys, edit your OpenCode configuration and change Factory's files.
@@ -2942,6 +2954,13 @@ library; no systemd, dashboard extras, Podman, native OpenCode, vault unlock or
 running workspace is needed. The command does not create, trim or rotate logs,
 start a container, or modify the workspace registry, project files or session
 history. It does not read Podman output or native OpenCode logfiles.
+
+When a Factory sandbox or agent server fails, the journal gets a `factory.failed`
+line that names only the step and an errno, signal or fixed word, such as
+`step=server-start cause=SIGABRT`. Include these lines when you report a problem.
+They are kept beside the activity files and are not sent to journald. A failure
+that keeps repeating is written only a few times an hour, and these lines take at
+most a quarter of what `oc-box logs` shows while there is other activity.
 
 Use `oc-box logs --tail` for the preparation view: container creation and
 image pulls, baseline packages, runtime tools, the matching OpenCode CLI, and

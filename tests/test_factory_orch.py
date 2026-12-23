@@ -1,6 +1,7 @@
 """The orchestrator over its real socket, with a scripted stand-in engine."""
 
 import argparse
+import collections
 import contextlib
 import io
 import itertools
@@ -17,7 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oc_box import factory_cli, factory_client, factory_native, factory_orch
+from oc_box import activity_log, factory_cli, factory_client, factory_native
+from oc_box import factory_orch
 from oc_box import factory_mcp, factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
@@ -427,6 +429,46 @@ class OrchestratorCase(unittest.TestCase):
         )
 
 
+class FailureJournalTests(OrchestratorCase):
+    def test_only_known_words_from_the_engine_are_journaled(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+            self.orchestrator._journal_failures(
+                ["walk ENOENT", "server-exit SIGABRT", "/etc secret", 5]
+            )
+            self.orchestrator._journal_failures("walk ENOENT")
+            records = activity_log.read_events(state)
+        self.assertEqual(
+            [(r["workspace"], r["step"], r["cause"]) for r in records],
+            [
+                (WORKSPACE, "walk", "ENOENT"),
+                (WORKSPACE, "server-exit", "SIGABRT"),
+            ],
+        )
+
+    def test_what_repeats_is_journaled_only_so_often(self):
+        state = str(self.root / "journal")
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": state}):
+
+            def journaled(*notes):
+                for first in range(0, len(notes), 32):
+                    self.orchestrator._journal_failures(list(notes[first : first + 32]))
+                return len(activity_log.read_events(state))
+
+            self.assertEqual(journaled(*["exec ENOENT"] * 500), 3)
+            others = [
+                f"{step} {cause}"
+                for step in sorted(activity_log.FACTORY_STEPS)
+                for cause in ("ENOENT", "EACCES")
+            ]
+            self.assertEqual(journaled(*others), 30)
+            # An hour later they are journaled again.
+            self.orchestrator._noted = collections.deque(
+                (when - 3600, kept) for when, kept in self.orchestrator._noted
+            )
+            self.assertEqual(journaled("exec ENOENT"), 31)
+
+
 class RunTests(OrchestratorCase):
     def test_plan_approval_then_build_combine_and_apply(self):
         run_id = self.start(approval="ask", base="HEAD")
@@ -725,6 +767,61 @@ class RunTests(OrchestratorCase):
             run["stages"][0]["detail"],
             "Factory agents need an API key for the chosen model.",
         )
+
+    def test_an_unusable_plan_is_asked_for_once_more_naming_the_problem(self):
+        self.engines.hold.add("planner")
+        good = plan()
+        long = {**good, "title": "x" * (protocol.TITLE_BYTES + 1)}
+        for second, state in ((good, "awaiting_plan"), (long, "failed")):
+            with self.subTest(state=state):
+                asked = len(self.engines.called("prompt", "planner"))
+
+                def prompts():
+                    return self.engines.called("prompt", "planner")[asked:]
+
+                run_id = self.start(approval="ask")
+                self.until(prompts)
+                self.engines.plan = long
+                self.engines.idle("planner", run=run_id)
+                self.until(lambda: len(prompts()) == 2)
+                self.assertIn("title must be", prompts()[1]["text"])
+                self.engines.plan = second
+                self.engines.idle("planner", run=run_id)
+                run = self.in_state(run_id, state)
+                self.assertEqual(len(prompts()), 2)  # once, not until it works
+                if state == "failed":
+                    self.assertEqual(run["reason"], "plan")
+                else:
+                    self.call("orch_stop", run_id=run_id)
+
+    def test_a_follow_up_runs_in_the_same_agent_session(self):
+        replies = []
+
+        def combine(ctx):
+            def again(reply):
+                return None if replies else replies.append(reply) or "Once more."
+
+            ctx.run_agent(
+                "r1",
+                "reviewer",
+                "Review.",
+                source="combined",
+                access="read-only",
+                again=again,
+            )
+            return self.combine(ctx)
+
+        patcher = patch.object(
+            factory_orch.factory_orch_stages, "run_combine_and_verify", combine
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        run_id = self.start()
+        self.in_state(run_id, "ready")
+        texts = [args["text"] for args in self.engines.called("prompt", "r1")]
+        self.assertEqual(texts, ["Review.", "Once more."])
+        opened = self.engines.called("open", "r1")
+        self.assertEqual(len(opened), 1)
 
     def test_a_lost_owner_is_replaced_by_the_next_one(self):
         self.building()
@@ -1290,7 +1387,7 @@ class SafetyTests(OrchestratorCase):
 
     def test_what_is_approved_or_compared_hides_and_reorders_nothing(self):
         filler, hebrew = "\u3164", "\u05d0"
-        shown, letter = r"\u3164", r"\u05d0"
+        shown, letter = "\u27e6U+3164\u27e7", "\u27e6U+05D0\u27e7"
 
         def combine(ctx):
             view = result(findings=True)
@@ -1331,7 +1428,7 @@ class SafetyTests(OrchestratorCase):
         # Control characters are written out too, but can still only be denied.
         self.ask("per_b", ["ls\x1b[2K"])
         hidden = self.question(run_id, [request["id"]])
-        self.assertEqual(hidden["resources"], [r"ls\x1b[2K"])
+        self.assertEqual(hidden["resources"], ["ls\u27e6U+001B\u27e7[2K"])
         self.assertEqual(protocol.request_answers(hidden), ("deny",))
         self.answer(run_id, hidden, "deny")
 
@@ -1439,6 +1536,75 @@ class ReopenTests(StoredResultsCase):
         self.assertEqual(self.call("orch_diff", run_id=oldest, offset=0)["text"], DIFF)
         self.call("orch_apply", **self.apply_args(oldest))
         self.in_state(oldest, "applied")
+
+    @patch.object(factory_orch, "_RELOAD_ASKED_SECONDS", 0)
+    def test_a_passing_fault_while_reloading_keeps_the_results(self):
+        run_id = self.ready()
+        describe = self.engines.override["stage-describe"]
+        page = self.engines.override["stage-diff"]
+        attempts = []
+
+        def refused(link, args):
+            attempts.append(link.run)
+            return {"error": "sandbox" if len(attempts) % 2 else "engine"}
+
+        for stage in ("stage-describe", "stage-diff"):
+            with self.subTest(stage=stage):
+                del attempts[:]
+                self.engines.override["stage-describe"] = describe
+                self.engines.override["stage-diff"] = page
+                self.engines.override[stage] = refused
+                self.shut_down()
+                self.start_coordinator()
+                self.until(lambda: attempts)
+                for tries in (2, 3):  # asked for again, it is tried again
+                    self.refused(
+                        "results-loading", "orch_diff", run_id=run_id, offset=0
+                    )
+                    self.until(lambda: len(attempts) >= tries)
+                self.assertEqual(self.view(run_id)["state"], "ready")
+                self.assertNotIn("remove", [op for op, _ in self.engines.ops])
+
+        self.shut_down()  # the next start, with the fault gone
+        self.engines.override["stage-describe"] = describe
+        self.engines.override["stage-diff"] = page
+        self.start_coordinator()
+        self.until(lambda: self.view(run_id)["result"])
+        self.assertEqual(self.call("orch_diff", run_id=run_id, offset=0)["text"], DIFF)
+
+    def test_a_reload_that_keeps_failing_is_tried_less_and_less_often(self):
+        run_id = self.ready()
+        self.engines.override["stage-describe"] = lambda link, args: {"error": "engine"}
+        self.shut_down()
+        self.start_coordinator()
+        run = self.orchestrator.runs[run_id]
+
+        def pause(failed):
+            self.until(lambda: run.verify_failed == failed)
+            return round(run.verify_after - run.verify_tried)
+
+        self.assertEqual(pause(1), 30)
+        # Someone waiting for the results gets a try soon, though not at once.
+        for _ in range(3):
+            self.refused("results-loading", "orch_diff", run_id=run_id, offset=0)
+        self.assertEqual(pause(1), factory_orch._RELOAD_ASKED_SECONDS)
+        for failed, seconds in ((2, 60), (3, 120), (4, 240)):
+            run.verify_after = 0.0  # the time has come
+            self.assertEqual(pause(failed), seconds)
+        run.verify_failed, run.verify_after = 50, 0.0
+        self.assertEqual(pause(51), 3600)
+        self.assertEqual(self.view(run_id)["state"], "ready")
+
+    def test_stored_results_of_another_head_are_not_accepted(self):
+        run_id = self.ready()
+        describe = self.engines.override["stage-describe"]
+        self.engines.override["stage-describe"] = lambda link, args: {
+            **describe(link, args),
+            "head": "c" * 40,
+        }
+        self.shut_down()
+        self.start_coordinator()
+        self.assertEqual(self.in_state(run_id, "failed")["reason"], "artifact")
 
     def test_the_command_line_waits_for_saved_results(self):
         def slowly(action, **options):
@@ -1650,6 +1816,37 @@ class WindowClosedTests(StoredResultsCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_show_quotes_commands_so_their_words_can_be_told_apart(self):
+        run = collections.defaultdict(
+            lambda: None,
+            id="F-" + "0" * 16,
+            state="awaiting_plan",
+            warnings=[],
+            agents=[],
+            requests=[],
+            notes=[],
+            stages=[],
+        )
+        shown = []
+        for argv in (["pytest", "-k", "not slow"], ["pytest", "-k", "not", "slow"]):
+            run["plan"] = {
+                "revision": 1,
+                "summary": "s",
+                "tasks": [],
+                "checks": [{"name": "Unit", "argv": argv}],
+                "prepare": [argv],
+            }
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._print_run(protocol, run)
+            lines = output.getvalue().split("\n")
+            shown.append([x for x in lines if "Check Unit" in x or "Prepare" in x])
+        self.assertEqual(
+            shown[0],
+            ["  Check Unit: pytest -k 'not slow'", "  Prepare: pytest -k 'not slow'"],
+        )
+        self.assertEqual(shown[1][0], "  Check Unit: pytest -k not slow")
+
     def test_show_says_when_a_list_of_files_is_cut(self):
         view = result(flags=[f"f{n}" for n in range(protocol.FLAGS)])
         run = {"id": "F-" + "0" * 16, "state": "failed"}
@@ -1695,6 +1892,22 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.host.stop_unchanged(baseline))
         workspace_control.request_stop(self.path)
         self.assertFalse(self.host.stop_unchanged(baseline))
+
+    def test_engine_failure_notes_reach_their_handler(self):
+        script = (
+            "import json, sys\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'event': 'ready'}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    print(json.dumps({'seq': json.loads(line)['seq'], 'ok': True,"
+            " 'data': {}, 'diagnostics': ['walk ENOENT']}), flush=True)\n"
+        )
+        link = factory_orch_host.EngineLink([sys.executable, "-c", script], b"{}")
+        self.addCleanup(link.close, wait=10)
+        notes = []
+        link.on_notes = notes.append
+        self.assertEqual(link.call("ping"), {})
+        self.assertEqual(notes, [["walk ENOENT"]])
 
     def test_the_engine_command_is_the_private_workspace_exec(self):
         secret = "synthetic-password-" + "x" * 20

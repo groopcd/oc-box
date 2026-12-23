@@ -9,6 +9,7 @@ Goals, titles, plans, notes, commands, grants, output and keys stay in memory
 written to ``factory/orch-v1.json``.
 """
 
+import collections
 import contextlib
 import functools
 import hashlib
@@ -21,11 +22,12 @@ import time
 import uuid
 
 if __package__:
-    from . import factory_orch_host, factory_orch_stages, factory_relay
+    from . import activity_log, factory_orch_host, factory_orch_stages, factory_relay
     from . import factory_sandbox
     from . import factory_orch_protocol as protocol
     from .factory_client import FactoryError
 else:
+    import activity_log
     import factory_orch_host
     import factory_orch_protocol as protocol
     import factory_orch_stages
@@ -107,6 +109,12 @@ _HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+")
 _PENDING = 64  # requests kept per run
 _STARTS = 1024  # remembered start keys
 _CHANGE_TICKS = 5
+_RELOAD_SECONDS = 30  # before a failed reload is tried again, doubling each time
+_RELOAD_LIMIT_SECONDS = 3600
+_RELOAD_ASKED_SECONDS = 5  # the least between tries for someone who is waiting
+_NOTE_SECONDS = 3600  # what the next two limits on failure rows count over
+_NOTE_ROWS = 30
+_NOTE_REPEATS = 3  # of which this many may say the same
 
 _PLANNER = """You are the planner of a Factory run. After you, agents work in parallel, each on one task in its own private copy of this repository, and their changes are combined. You can only read.
 
@@ -118,6 +126,8 @@ Limits in bytes: title 80, summary 400, name 32 (each different), goal 1500 (com
 
 The goal:
 {goal}"""
+
+_PLAN_AGAIN = """Your plan could not be used: {problem} Reply again with only the whole JSON object in a ```json block, keeping within every limit (they are in bytes)."""
 
 _BUILDER = """You are one of several agents working on parts of a larger goal, each in its own private copy of the repository. Do only your own task; others handle the rest, and the changes are combined afterwards. Commit your work with git when you finish (uncommitted changes are committed for you).
 
@@ -213,8 +223,8 @@ def prepare_commands(files):
     return commands
 
 
-def _line(value, limit=protocol.LATEST_BYTES):
-    return protocol.clip(value, limit)
+def _line(value, limit=protocol.LATEST_BYTES, *, shown=False):
+    return protocol.clip(value, limit, shown=shown)
 
 
 def _exact(value, limit, *, lines=False):
@@ -223,7 +233,7 @@ def _exact(value, limit, *, lines=False):
     show as escapes."""
     plain = value.replace("\r\n", "\n").replace("\t", "    ")
     return protocol._printable(plain) and (
-        protocol.clip(value, limit, lines=lines) == protocol.visible(plain)
+        protocol.clip(value, limit, lines=lines) == protocol.visible(plain, raw=True)
     )
 
 
@@ -351,7 +361,8 @@ class Run:
         self.link = None
         self.identity = self.stop_baseline = None
         self.verify = False  # stored results to check again after a restart
-        self.verify_after = 0.0
+        self.verify_after = self.verify_tried = 0.0
+        self.verify_failed = 0  # tries in a row
         self.wanted = 0  # higher: a user waits for these results
         self.restored = False  # saved by an earlier coordinator
         self.removed = False  # the engine confirmed the run's folder is gone
@@ -383,6 +394,8 @@ class Orchestrator:
         self._catalog_loading = False
         self._drivers, self._writers, self._closers = [], [], []
         self._links = set()
+        self._noted = collections.deque()  # (when, step and cause) journalled
+        self._noting = threading.Lock()
         self._lease = None
         self._payload = None
         self._saved = None
@@ -542,6 +555,7 @@ class Orchestrator:
             protocol.ENTRY_BYTES,
             lines=True,
             prose=kind in ("reply", "prompt", "note"),
+            shown=kind == "note",
         )
         agent.transcript.append({"seq": agent.sequence, "kind": kind, "text": text})
         agent.size += len(text.encode())
@@ -582,6 +596,26 @@ class Orchestrator:
         self._touch(run)
 
     # ---- engine -----------------------------------------------------------------
+    def _journal_failures(self, notes):
+        """Keep why the engine says something failed; the journal takes known
+        words, and only so many an hour, so what repeats cannot fill it."""
+        for note in notes[:32] if isinstance(notes, list) else ():
+            step, _, cause = str(note).partition(" ")
+            with self._noting:
+                now = time.monotonic()
+                while self._noted and self._noted[0][0] <= now - _NOTE_SECONDS:
+                    self._noted.popleft()
+                same = sum(kept == (step, cause) for _, kept in self._noted)
+                if len(self._noted) >= _NOTE_ROWS or same >= _NOTE_REPEATS:
+                    continue
+                if activity_log.record_event(
+                    "factory.failed",
+                    workspace=self.workspace_id,
+                    step=step,
+                    cause=cause,
+                ):
+                    self._noted.append((now, (step, cause)))
+
     def _engine(self, run_id, mode, *, on_event=None, on_exit=None):
         """Start an engine and hand it the workspace server to read."""
         if self._payload is None:
@@ -593,6 +627,7 @@ class Orchestrator:
             link = factory_orch_host.EngineLink(
                 command, data, on_event=on_event, on_exit=on_exit
             )
+            link.on_notes = self._journal_failures
         try:
             info = link.call(
                 "init",
@@ -907,8 +942,13 @@ class Orchestrator:
         reply = self._turn(
             run, planner, _PLANNER.format(goal=run.goal, max_agents=run.max_agents)
         )
-        self._finish(run, planner, collect=False)
         plan = protocol.parse_plan(reply)
+        if plan is None:  # real models overshoot a limit now and then: ask once
+            reply = self._turn(
+                run, planner, _PLAN_AGAIN.format(problem=protocol.plan_problem(reply))
+            )
+            plan = protocol.parse_plan(reply)
+        self._finish(run, planner, collect=False)
         if plan is None:
             raise _Fail("plan")
         files = link.call("base", {"base": run.base}, 120).get("files")
@@ -1069,8 +1109,11 @@ class Orchestrator:
             others=others or "none",
         )
 
-    def _stage_agent(self, run, ident, role, prompt, source, access):
-        """A resolver or reviewer for the combine stage; returns its reply."""
+    def _stage_agent(self, run, ident, role, prompt, source, access, again):
+        """A resolver or reviewer for the combine stage; returns its reply.
+
+        ``again(reply)`` may name one follow-up, asked in the same session and
+        counted against the same budgets and time."""
         name = _agent_name(ident)
         agent = self._add_agent(run, ident, role, name)
         self._take_slot(run, agent)
@@ -1089,6 +1132,8 @@ class Orchestrator:
                 }
             self._open(run, agent, access=access, source=source, **options)
             reply = self._turn(run, agent, prompt)
+            if again is not None and (follow_up := again(reply)):
+                reply = self._turn(run, agent, follow_up)
             self._finish(run, agent, collect=access == "build")
         except Exception:
             with self.lock:
@@ -1127,7 +1172,9 @@ class Orchestrator:
         with self.lock:
             if run.cancelled:
                 return
-            run.details[stage] = protocol.clip(detail, protocol.DETAIL_BYTES)
+            run.details[stage] = protocol.clip(
+                detail, protocol.DETAIL_BYTES, shown=True
+            )
             if stage == "combine" and run.state in ("building", "preparing"):
                 run.state = "combining"
             elif stage == "verify" and run.state == "combining":
@@ -1153,7 +1200,7 @@ class Orchestrator:
             elif kind == "requests" and isinstance(event.get("requests"), list):
                 self._reconcile(run, agent, event["requests"])
             elif kind == "update":
-                agent.latest = _line(str(event.get("latest", "")))
+                agent.latest = str(event.get("latest", ""))[: protocol.LATEST_BYTES + 1]
                 entries = event.get("entries")
                 for entry in entries if isinstance(entries, list) else ():
                     if isinstance(entry, dict) and entry.get("kind") in (
@@ -1481,7 +1528,7 @@ class Orchestrator:
                     else status
                     if index == current
                     else "waiting",
-                    "detail": protocol.clip(detail, protocol.DETAIL_BYTES),
+                    "detail": protocol.clip(detail, protocol.DETAIL_BYTES, shown=True),
                 }
             )
         return stages
@@ -1593,7 +1640,10 @@ class Orchestrator:
         """Refuse for now while a ready run's saved results are not read yet."""
         if _unloaded(run):
             self._want(run)
-            run.verify_after = 0.0  # asked for: no waiting out a failed try
+            # Asked for, a failed try is not waited out; screens ask every second.
+            run.verify_after = min(
+                run.verify_after, run.verify_tried + _RELOAD_ASKED_SECONDS
+            )
             raise FactoryError("results-loading" if self.owner else "owner-required")
 
     def _orch_run(self, run_id):
@@ -1740,9 +1790,7 @@ class Orchestrator:
             run.max_agents = payload["max_agents"]
             run.base = payload["base"]
             run.goal = payload["goal"]
-            run.title = protocol.clip(
-                run.goal.strip(), protocol.TITLE_BYTES, prose=True
-            )
+            run.title = run.goal.strip()[: protocol.TITLE_BYTES + 1]
             self.runs[run.id] = run
             self._keys[key] = (digest, run.id)
             self.lost = False
@@ -2060,24 +2108,30 @@ class Orchestrator:
 
     # ---- restart -------------------------------------------------------------------
     def _verify_stored(self, run):
-        """After a restart, a ``ready`` run keeps only what still checks out."""
+        """After a restart, a ``ready`` run keeps only what still checks out.
+
+        Only a verdict on the stored results, ``artifact`` or another head, fails
+        the run, which lets them be removed. Anything else is tried again later.
+        """
         link, result, diff = None, None, ""
         try:
             link, _ = self._engine(run.id, "tool")
-            summary = link.call("stage-describe", {"base": run.base}, 1800)
-            if summary.get("error") or summary.get("head") != run.head:
+            summary = _stored(link.call("stage-describe", {"base": run.base}, 1800))
+            if summary["head"] != run.head:
                 raise _Fail("artifact")
             pages, offset = [], 0
             while offset is not None:
-                page = link.call("stage-diff", {"offset": offset}, 600)
+                page = _stored(link.call("stage-diff", {"offset": offset}, 600))
                 pages.append(page["text"])
                 offset = page["next"]
             diff = "".join(pages)
             result = _stored_result(run, summary)
-        except (_Fail, KeyError, TypeError):
+            if not protocol.valid_result(result):
+                result = None
+        except _Fail:
             result = False
         except Exception:
-            result = None  # the engine is not available: try again later
+            result = None  # it may pass: keep the results and try again
         finally:
             if link is not None:
                 self._discard_link(link)
@@ -2085,10 +2139,15 @@ class Orchestrator:
             if run.state != "ready" or not run.verify:
                 return
             if result is None:
-                run.verify_after = time.monotonic() + 30
+                run.verify_tried = time.monotonic()
+                run.verify_after = run.verify_tried + min(
+                    _RELOAD_SECONDS * 2 ** min(run.verify_failed, 10),
+                    _RELOAD_LIMIT_SECONDS,
+                )
+                run.verify_failed += 1
                 return
-            run.verify = False
-            if result is False or not protocol.valid_result(result):
+            run.verify, run.verify_failed = False, 0
+            if result is False:
                 self._end(run, "failed", "artifact")
                 return
             run.result, run.diff = result, protocol.visible(diff)
@@ -2277,9 +2336,9 @@ class _Stages:
             self.refusal = reply.get("code")
         return reply
 
-    def run_agent(self, agent_id, role, prompt, *, source, access):
+    def run_agent(self, agent_id, role, prompt, *, source, access, again=None):
         return self._orchestrator._stage_agent(
-            self._run, agent_id, role, prompt, source, access
+            self._run, agent_id, role, prompt, source, access, again
         )
 
     def publish(self, result, diff):
@@ -2441,8 +2500,8 @@ def _recoverable(run):
 
 def _shown_result(result):
     """A result as its reader approves it, whatever the engine reported."""
-    path = functools.partial(protocol.clip, limit=protocol.PATH_BYTES)
-    words = functools.partial(protocol.clip, lines=True, prose=True)
+    path = functools.partial(protocol.clip, limit=protocol.PATH_BYTES, shown=True)
+    words = functools.partial(protocol.clip, lines=True, prose=True, shown=True)
     name = functools.partial(protocol.clip, limit=protocol.NAME_BYTES)
     return {
         **result,
@@ -2486,7 +2545,7 @@ def _run_row(run, summary):
         "state": run.state,
         "reason": run.reason,
         "paused": run.paused,
-        "summary": _line(summary, protocol.SUMMARY_BYTES),
+        "summary": _line(summary, protocol.SUMMARY_BYTES, shown=True),
         "attention": len(run.requests) or int(run.state in ("awaiting_plan", "ready")),
         "revision": run.revision,
         "created_at": run.created_at,
@@ -2535,6 +2594,14 @@ def _compose(catalog):
         if item.get("supported") is not True:
             add(item["model"], str(item.get("label", "")), False)
     return list({m["model"]: m for m in models}.values())[: protocol.MODELS]
+
+
+def _stored(reply):
+    """An engine's reply about stored results. Only ``artifact`` says they are
+    bad; a refused sandbox or another fault may not happen again."""
+    if error := reply.get("error"):
+        raise _Fail(error) if error == "artifact" else ValueError(error)
+    return reply
 
 
 def _stored_result(run, summary):

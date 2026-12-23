@@ -106,6 +106,7 @@ class EngineLink:
         self._lock = threading.Lock()
         self._pending = {}
         self._sequence = 0
+        self.on_notes = lambda notes: None  # why things failed in the engine
         self._ready = threading.Event()
         self.closed = False
         options = {
@@ -153,6 +154,8 @@ class EngineLink:
                 message = json.loads(line)
                 if not isinstance(message, dict):
                     break
+                if notes := message.pop("diagnostics", None):
+                    self.on_notes(notes)
                 if "event" in message:
                     if message["event"] == "ready":
                         self._ready.set()

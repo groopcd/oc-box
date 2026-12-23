@@ -1130,9 +1130,8 @@ class Flow:
             assert self.reads_in_order(viewer, word), button
         # A transcript line arrives escaped by the coordinator and is shown as is.
         self.button("Open transcript").click()
-        self.expect(viewer).to_contain_text(
-            "cat src/\\u05d0\\u05d1\\u05d2.py", timeout=10_000
-        )
+        written = "".join(f"\u27e6U+{ord(letter):04X}\u27e7" for letter in word)
+        self.expect(viewer).to_contain_text(f"cat src/{written}.py", timeout=10_000)
         self.shot("right-to-left")
         self.scenario("mockup", "Add a workspace summary command")
         self.studio("queue", commands=[f"cat {word}"], first=70)

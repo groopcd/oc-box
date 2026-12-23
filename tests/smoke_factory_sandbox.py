@@ -74,6 +74,9 @@ class FakeModel(BaseHTTPRequestHandler):
                 "path": self.path,
                 "fields": sorted(body),
                 "instructed": INSTRUCTION.encode() in raw,
+                "tools": bool(body.get("tools")),
+                # The sandbox probe's own direct calls to the model.
+                "probe": any(m.get("content") == "x" for m in messages),
                 "effort": body.get("reasoning_effort"),
             }
         )
@@ -292,6 +295,7 @@ def make_project(directory, facts):
     # Links into the checkout by absolute path, as some projects commit them.
     (project / "self_file").symlink_to(project / "app.py")
     (project / "self_root").symlink_to(project)
+    (project / "opencode.json").write_text(json.dumps({"shell": "/bin/sh"}))
     (project / ".gitignore").write_text(".env\nplugin-report.json\n")
     plugins = project / ".opencode/plugins"
     plugins.mkdir(parents=True)
@@ -441,7 +445,9 @@ def lifecycle(args, agent, project, facts, tcp, canary):
     )
     agent.wait(session, 60)
     time.sleep(9)  # the processes are given back
-    again = [shell("echo $(ulimit -u)")]
+    # The limit file is out of reach, and the project's own shell choice is not
+    # used: "sh" would not read it.
+    again = [shell(': > "$BASH_ENV"'), shell("echo $(ulimit -u)")]
     agent.prompt(session, "SCRIPT:" + json.dumps(again) + ":END")
     check(
         "and survives it, with commands below the sandbox's limit",
@@ -489,6 +495,11 @@ def lifecycle(args, agent, project, facts, tcp, canary):
         processes_with(marker) == [] and processes_with(f"7{marker}") == [],
     )
     check("model requests carried the real key", all(r["key"] for r in FakeModel.seen))
+    check(
+        "no session title was asked for: every request of the agent carries tools",
+        all(r["tools"] for r in FakeModel.seen if not r["probe"]),
+        [r for r in FakeModel.seen if not r["tools"] and not r["probe"]],
+    )
     fields = sorted({name for request in FakeModel.seen for name in request["fields"]})
     print("      request fields from stock OpenCode:", fields)
     check(

@@ -12,6 +12,7 @@ Studio, Textual and terminal tests use it. It runs nothing and reads no project.
 """
 
 import argparse
+import contextlib
 import copy
 import os
 import socket
@@ -252,6 +253,9 @@ class FakeOrchestrator:
     def close(self):
         self._stop.set()
         if self._thread is not None:
+            # Wake the accept at once instead of waiting out its timeout.
+            with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as wake:
+                wake.connect(str(self.address))
             self._thread.join()
             self._thread = None
             self._server.close()
@@ -265,6 +269,8 @@ class FakeOrchestrator:
             except TimeoutError:
                 continue
             with stream:
+                if self._stop.is_set():
+                    break
                 try:
                     self._answer(stream)
                 except (OSError, factory_client.FactoryError):

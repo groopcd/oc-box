@@ -111,6 +111,67 @@ class ActivityLogTests(ActivityJournalFixture):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(path.stat().st_nlink, 1)
 
+    def test_factory_failures_leave_room_for_other_activity(self):
+        def events(**options):
+            found = journal.read_events(self.root, **options)
+            return [record["event"].partition(".")[0] for record in found]
+
+        for _ in range(6):
+            self.seed()
+        for _ in range(40):
+            self.assertTrue(
+                journal.record_event(
+                    "factory.failed", root=self.root, step="exec", cause="ENOENT"
+                )
+            )
+        self.assertEqual(events(limit=8), ["command"] * 6 + ["factory"] * 2)
+        # With little else to show they fill the rest, and one is always room.
+        self.assertEqual(events(limit=40), ["command"] * 6 + ["factory"] * 34)
+        self.assertEqual(events(limit=1), ["factory"])
+        # A follower's window only slides; what it first shows is trimmed.
+        self.assertEqual(events(limit=8, sliding=True), ["factory"] * 8)
+        window = journal.read_events(self.root, sliding=True)
+        self.assertEqual(
+            journal.newest(window, 8), journal.read_events(self.root, limit=8)
+        )
+
+    def test_factory_failures_have_their_own_ring_and_show_with_activity(self):
+        self.seed()
+        fields = {"workspace": "a" * 32, "step": "walk", "cause": "ENOENT"}
+        self.assertTrue(
+            journal.record_event("factory.failed", root=self.root, **fields)
+        )
+        # Older launchers refuse records they do not know, so none are mixed in.
+        self.assertNotIn(b"factory", self.active.read_bytes())
+        records = journal.read_events(self.root)
+        self.assertEqual(
+            [record["event"] for record in records],
+            ["command.finished", "factory.failed"],
+        )
+        self.assertEqual(
+            journal.read_events(self.root, level="error", workspace="a" * 32),
+            records[1:],
+        )
+        self.assertEqual(
+            journal.format_event(records[1]),
+            f"factory.failed workspace={'a' * 32} step=walk cause=ENOENT",
+        )
+        self.assertNotIn(
+            "factory.failed",
+            [r["event"] for r in journal.read_events(self.root, preparation_only=True)],
+        )
+        for wrong in (
+            {"step": "/etc/passwd"},
+            {"cause": "SYNTHETIC secret words"},
+            {"step": "walk", "reason": "io"},
+            {"step": "walk", "exit_code": 1},
+        ):
+            with self.subTest(wrong):
+                self.assertFalse(
+                    journal.record_event("factory.failed", root=self.root, **wrong)
+                )
+        self.assertFalse(self.record(step="walk", cause="ENOENT"))
+
     def test_all_fixed_events_commands_and_outcomes_are_supported(self):
         for event in journal.EVENTS:
             fields = {}
