@@ -741,6 +741,7 @@ class FakeOrchestrator:
                 run
                 for run in self._runs
                 if run.view["state"] in protocol.FINISHED_STATES
+                and not run.view["recoverable"]
             )
             self._runs.remove(oldest)
         run = self._add(
@@ -861,6 +862,24 @@ class FakeOrchestrator:
         if run.view["state"] != "applied":
             run.view.update(state="discarded", reason=None)
         return self._done(run)
+
+    def _orch_delete(self, run_id):
+        if not protocol.removable(self._find(run_id).view):
+            raise FactoryError("not-removable")
+        self._runs.remove(self._find(run_id))
+        self.revision += 1
+        return {"ok": True}
+
+    def _orch_clear(self, run_ids):
+        gone = [
+            run
+            for run in self._runs
+            if run.view["id"] in run_ids and protocol.removable(run.view)
+        ]
+        for run in gone:
+            self._runs.remove(run)
+        self.revision += 1
+        return {"ok": True, "removed": len(gone)}
 
     def _orch_apply(self, run_id, head, ack_flags, ack_findings):
         run = self._find(run_id)

@@ -36,6 +36,7 @@ _GROUPS = (
     ("done", "Done"),
     ("failed", "Failed"),
 )
+_REMOVED = "removed"  # the run a screen showed is gone from the list
 STAGE_NAMES = {
     "plan": "Plan",
     "build": "Build in parallel",
@@ -400,8 +401,11 @@ class _Menu:
                 )
         if not listed:
             lines.append("No runs yet.")
+        after = "  "  # on a line of its own, so that nothing wraps midway
+        if any(map(protocol.removable, snapshot["runs"])):
+            after = "  [c] Clear finished runs\n"
         prompt = (
-            "[n] New goal  [number] Open a run  "
+            f"[n] New goal  [number] Open a run{after}"
             "[w] Review and implementation workflows\n[Enter] Back: "
         )
         return "\n".join(lines) + "\n", prompt, (snapshot, listed)
@@ -422,6 +426,9 @@ class _Menu:
                 run_id = self.new_goal(snapshot)
                 if run_id is not None and not self.run(run_id):
                     return None
+                continue
+            if choice == "c" and any(map(protocol.removable, snapshot["runs"])):
+                self.clear_finished(snapshot)
                 continue
             run_id = None
             if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
@@ -459,6 +466,8 @@ class _Menu:
             choices["s"] = ("Stop run", self.stop)
         if _discardable(run):
             choices["x"] = ("Discard", self.discard)
+        if protocol.removable(run):
+            choices["r"] = ("Remove", self.remove)
         menu = "  ".join(f"[{key}] {label}" for key, (label, _) in choices.items())
         text = _status_text(run)
         return text, f"{menu}\n[Enter] Back to runs: ", (run, generation, choices)
@@ -480,7 +489,8 @@ class _Menu:
             if not choice:
                 return True
             if choice in choices:
-                choices[choice][1](run, generation)
+                if choices[choice][1](run, generation) == _REMOVED:
+                    return True
             else:
                 self.note("That is not a menu choice. Nothing was changed.")
 
@@ -591,6 +601,46 @@ class _Menu:
             self.note("The run changed. Nothing was discarded.")
             return
         self.change("orch_discard", {"run_id": run["id"]}, generation, "Discarded.")
+
+    def remove(self, run, generation):
+        challenge = "DELETE " + secrets.token_hex(3)
+        if (
+            self.ask(
+                f"\nRemove {_one(run['title']) or run['id']} from the list\n"
+                "Its record is removed for good. Your checkout is not changed.\n"
+                f"Type {challenge} to remove it: "
+            )
+            != challenge
+        ):
+            self.note("The code did not match. Nothing was removed.")
+            return None
+        self.change(
+            "orch_delete", {"run_id": run["id"]}, generation, "Removed from the list."
+        )
+        return _REMOVED  # back to the list: this screen has nothing left to show
+
+    def clear_finished(self, snapshot):
+        rows = [row for row in snapshot["runs"] if protocol.removable(row)]
+        names = "".join(
+            f"  {_one(row['title']) or row['id']} · {row['state']}\n" for row in rows
+        )
+        if not self.read_through(
+            f"\nClear finished runs\n{names}They are removed from the list for good, "
+            "with old Factory program folders nothing uses. Your checkout is not "
+            "changed.\n"
+        ):
+            self.note("Nothing was removed.")
+            return
+        challenge = "CLEAR " + secrets.token_hex(3)
+        if self.ask(f"Type {challenge} to remove them: ") != challenge:
+            self.note("The code did not match. Nothing was removed.")
+            return
+        self.change(
+            "orch_clear",
+            {"run_ids": [row["id"] for row in rows]},
+            snapshot["generation"],
+            "Finished runs removed.",
+        )
 
     def results(self, run, generation=None):
         self.show(_result_text(run))

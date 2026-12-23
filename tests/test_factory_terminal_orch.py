@@ -23,7 +23,8 @@ except ImportError:
 
 def challenge(prompt):
     """Type the code the menu asks for."""
-    return re.search(r"Type ((?:START|APPLY|DISCARD) [0-9a-f]{6})", prompt)[1]
+    pattern = r"Type ((?:START|APPLY|DISCARD|DELETE|CLEAR) [0-9a-f]{6})"
+    return re.search(pattern, prompt)[1]
 
 
 class Idle:
@@ -727,6 +728,60 @@ class DiscardTests(_MenuCase):
             self.assertIn("\nYour checkout is not changed.\n", self.text)
             self.assertIn("Discarded.", self.text)
             self.assertEqual(self.text.count("[x] Discard"), 2)
+
+    def test_removing_a_run_needs_its_code(self):
+        with self.fake("ready") as fake:
+            run_id = fake.run_ids[0]
+            fake._runs[-1].view["state"] = "applied"
+            fake._touch(fake._runs[-1])
+            self.menu("1", "r", "DELETE 000000", "r", challenge, "")
+            self.assertEqual(fake.calls, [("orch_delete", {"run_id": run_id})])
+            self.assertIn("Nothing was removed.", self.text)
+            self.assertIn("Your checkout is not changed.", self.text)
+            self.assertIn("Removed from the list.", self.text)
+            self.assertNotIn(run_id, fake.run_ids)
+
+    def test_removal_is_offered_for_finished_runs_only(self):
+        for state, recoverable, offered in (
+            ("applied", False, True),
+            ("discarded", False, True),
+            ("failed", False, True),
+            ("stopped", False, True),
+            ("ready", False, False),
+            ("ready", True, False),
+            ("uncertain", True, False),
+            ("building", False, False),
+        ):
+            with self.subTest(state=state, recoverable=recoverable):
+                with self.fake("ready") as fake:
+                    fake._runs[-1].view["state"] = state
+                    fake._runs[-1].interrupted = recoverable
+                    fake._touch(fake._runs[-1])
+                    self.menu("1", "", "")
+                    self.assertEqual("[r] Remove" in self.text, offered)
+                    self.assertEqual("[c] Clear finished runs" in self.text, offered)
+
+    def test_clearing_removes_only_the_finished_runs_it_listed(self):
+        with self.fake("ready") as fake:
+            ready = fake.run_ids[0]
+            gone = [
+                fake._add(f"Old {state}", state).view["id"]
+                for state in ("applied", "failed", "discarded")
+            ]
+            kept = fake._add("Unconfirmed apply", "uncertain").view["id"]
+
+            def meanwhile(prompt):  # one that finishes while the code is typed
+                self.late = fake._add("Late", "stopped").view["id"]
+                return challenge(prompt)
+
+            self.menu("c", "CLEAR 000000", "c", meanwhile, "")
+            [(action, payload)] = fake.calls
+            self.assertEqual(action, "orch_clear")
+            self.assertEqual(sorted(payload["run_ids"]), sorted(gone))
+            self.assertEqual(sorted(fake.run_ids), sorted([ready, kept, self.late]))
+            self.assertIn("Old failed · failed", self.text)
+            self.assertNotIn("Unconfirmed apply · uncertain", self.text)
+            self.assertIn("Finished runs removed.", self.text)
 
     def test_discard_is_offered_where_it_removes_something_safely(self):
         for state, recoverable, offered in (

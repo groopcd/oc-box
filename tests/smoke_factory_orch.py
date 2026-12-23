@@ -681,7 +681,9 @@ def drive(box, config, project, reviewer):
     kinds = [(a[1], a[2]["action"], a[3]) for a in answered]
     for key, kind, request, status in answered:
         asked = request["host"] or "; ".join(request["resources"])
-        print(f"question {key} from {request['agent_id']}: {kind} {asked[:80]} ({status})")
+        print(
+            f"question {key} from {request['agent_id']}: {kind} {asked[:80]} ({status})"
+        )
     check(
         "permission questions were asked and answered",
         any(k == "permission" and s == 0 for k, _, s in kinds),
@@ -897,8 +899,7 @@ def drive_conflict(box, config, project, reviewer):
     check("apply after a restart", status == 0, (status, output))
     check(
         "the merged line is in the checkout",
-        (project / "README.md").read_text()
-        == "A greeting project.\nFrom t1 and t2.\n",
+        (project / "README.md").read_text() == "A greeting project.\nFrom t1 and t2.\n",
     )
     git(project, "add", "-A")
     git(project, "commit", "-qm", "merged")
@@ -1009,8 +1010,38 @@ def drive_reopen(box, config, project):
         status == 0 and (project / "t2.txt").read_text() == "hello\n",
         (status, output),
     )
+    drive_clear(box, config, run_id)
     status, output = cli(box, "shutdown")
     check("shutdown stops the idle coordinator", status == 0, (status, output))
+
+
+def drive_clear(box, config, run_id):
+    """Clearing finished runs also drops the programs of earlier releases."""
+    base = Path(config["engine_home"], ".local/state/oc-box-factory")
+    current = {path.name for path in base.glob("engine-*")}
+    old = base / ("engine-" + "0" * 32)
+    old.mkdir()
+    (old / "factory_engine.py").write_text("")
+    status, output = cli(box, "clear-finished")
+    check(
+        "clearing only lists the finished runs until confirmed",
+        status != 0 and run_id in output and old.exists(),
+        (status, output),
+    )
+    status, output = cli(box, "clear-finished", "--confirm")
+    check("finished runs are removed", status == 0, (status, output))
+    check(
+        "an old program folder goes, the running release's stays",
+        until(lambda: not old.exists())
+        and {path.name for path in base.glob("engine-*")} == current,
+        sorted(path.name for path in base.glob("engine-*")),
+    )
+    status, output = cli(box, "runs")
+    check(
+        "the list is empty afterwards",
+        status == 0 and "No orchestrator runs." in output,
+        (status, output),
+    )
 
 
 def main(argv=None):

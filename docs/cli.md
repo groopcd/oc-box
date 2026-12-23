@@ -2011,8 +2011,8 @@ you to type a one-time code before anything starts.
 
 A workspace keeps at most four unfinished runs, including runs whose changes wait
 to be applied, and at most 12 runs in total; a finished run is dropped to make
-room, but never one that still needs recovery. At most four agents work at once across all runs. A run shows the stages
-plan, build, combine, verify and apply.
+room, but never one that still needs recovery. At most four agents work at once
+across all runs. A run shows the stages plan, build, combine, verify and apply.
 
 ### factory — plan approval and permissions
 
@@ -2107,6 +2107,14 @@ this way is for reading; apply writes the real content.
 starts nothing new while running turns finish, and `resume-run` continues.
 `stop-run` ends every agent and removes the results.
 
+`delete-run RUN_ID --confirm` removes an applied, discarded, failed or stopped run
+from the list, and `clear-finished --confirm` removes all of those at once.
+Without `--confirm` they only say what would go. A run that is unfinished, waits
+to be applied or still needs recovery is never removed: discard a waiting one
+first. Neither command changes your checkout. `clear-finished` also removes the
+program folders that earlier releases left in the workspace home, where no process
+can still be using them.
+
 A builder that fails, reaches a limit, or reports a blocker without changing
 anything fails the whole run. A plan or review that cannot be read is asked for
 once more, saying what was wrong, within the same limits. Asking again never takes
@@ -2136,6 +2144,10 @@ implementation workflows choose models the same way.
 `[x] Discard` removes what a ready, failed or stopped run keeps, after you type a
 `DISCARD` code. While an apply can still be recovered it is offered only once you
 have recovered it.
+
+`[r] Remove` takes a finished run off the list after you type a `DELETE` code.
+`[c] Clear finished runs`, on the run list, does that for all of them after a
+`CLEAR` code, like `clear-finished`.
 
 ### factory — checks, reviews and apply
 

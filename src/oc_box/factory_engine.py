@@ -18,6 +18,7 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import threading
 import time
@@ -58,6 +59,11 @@ _SETTLE_SECONDS, _SETTLE_POLL = 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
+# An engine program folder, how a process shows which one it runs (a path in it,
+# or the digest in the loader's own code), and what such a folder holds.
+_PROGRAM = re.compile(r"engine-([0-9a-f]{32})")
+_RUNNING = re.compile(rb'engine-([0-9a-f]{32})|DIGEST = "([0-9a-f]{64})"')
+_PROGRAM_FILE = re.compile(r"[a-z_]+\.py(\.[0-9]+)?")
 # The only environment variable that may sign Copilot in. GITHUB_TOKEN and
 # GH_TOKEN serve other purposes and are never read for it.
 _COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
@@ -731,6 +737,67 @@ def _first_line(text):
     return str(text).strip().split("\n", 1)[0][:200]
 
 
+def _programs_in_use(proc):
+    """The digests of the folders any process here runs from, or None when not
+    every process can be seen."""
+    used = set()
+    for name in os.listdir(proc):
+        if not name.isdecimal():
+            continue
+        try:
+            with open(os.path.join(proc, name, "cmdline"), "rb") as stream:
+                command = stream.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended
+        except OSError:
+            return None
+        used.update(
+            (folder or digest[:32]).decode()
+            for folder, digest in _RUNNING.findall(command)
+        )
+    return used
+
+
+def prune_programs(base, own, proc="/proc"):
+    """Remove the engine program folders in ``base`` that nothing can still be
+    using, keeping ``own``. Whatever is unexpected stays. Returns how many went.
+
+    Only ``own`` can be started again meanwhile: a workspace has one coordinator.
+    """
+    mine = _PROGRAM.fullmatch(os.path.basename(own))
+    if mine is None or os.path.dirname(own) != os.path.realpath(base):
+        return 0
+    names = os.listdir(base)  # listed first: a later process is seen below
+    used = _programs_in_use(proc)
+    if used is None:
+        return 0
+    removed = 0
+    for name in names:
+        found = _PROGRAM.fullmatch(name)
+        if found is None or found[1] == mine[1] or found[1] in used:
+            continue
+        with contextlib.suppress(OSError):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            folder = os.open(os.path.join(base, name), flags)
+            try:
+                files = os.listdir(folder)
+                if os.fstat(folder).st_uid != os.getuid() or not all(
+                    _PROGRAM_FILE.fullmatch(item)
+                    and stat.S_ISREG(
+                        os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode
+                    )
+                    for item in files
+                ):
+                    continue
+                for item in files:
+                    os.unlink(item, dir_fd=folder)
+                os.rmdir(os.path.join(base, name))
+                removed += 1
+            finally:
+                os.close(folder)
+    return removed
+
+
 class Engine:
     """``project``, ``home``, ``run_dir``, ``new_agent``, ``result`` and ``stop``
     are also the stages' view of the engine."""
@@ -1248,6 +1315,11 @@ class Engine:
         for agent in copies:
             with contextlib.suppress(Exception):
                 agent.cleanup(keep_result=False)
+
+    def op_prune(self, args):
+        """Remove the program folders of earlier releases that nothing uses."""
+        own = os.path.dirname(os.path.realpath(__file__))
+        return {"removed": prune_programs(os.path.dirname(self.root), own)}
 
     def remove_results(self):
         if self.run_dir and os.path.dirname(self.run_dir) == self.root:

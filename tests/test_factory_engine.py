@@ -233,6 +233,84 @@ class RemovalTests(unittest.TestCase):
                     self.assertEqual(os.path.isdir(engine.run_dir), keep)
 
 
+class ProgramFolderTests(unittest.TestCase):
+    """Old engine program folders go only when nothing can be running from them."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.base = self.root / "oc-box-factory"
+        self.base.mkdir()
+
+    def folder(self, letter, *files):
+        path = self.base / ("engine-" + letter * 32)
+        path.mkdir()
+        for name in files or ("factory_engine.py", "factory_engine.py.42"):
+            (path / name).write_text("pass\n")
+        return path
+
+    def running(self, *argv):
+        """A process whose command line is ``argv``."""
+        process = subprocess.Popen(
+            [sys.executable, "-c", *argv], stdout=subprocess.PIPE, text=True
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(process.stdout.close)
+        self.assertEqual(process.stdout.readline(), "up\n")
+
+    def names(self):
+        return sorted(path.name for path in self.base.iterdir())
+
+    def test_only_folders_nothing_runs_from_are_removed(self):
+        own, unused = self.folder("a"), self.folder("b")
+        launcher, loader = self.folder("c"), self.folder("d")
+        wait = "print('up', flush=True); import time; time.sleep(60)"
+        self.running(wait, str(launcher / "factory_sandbox.py"))  # a sandbox's
+        self.running(f'DIGEST = "{"d" * 64}"\n{wait}')  # an engine's loader
+        # Whatever is unexpected stays.
+        other = self.folder("e", "notes.txt", "factory_engine.py")
+        nested = self.folder("f")
+        (nested / "more.py").mkdir()
+        linked = self.folder("1")
+        (linked / "link.py").symlink_to(other / "notes.txt")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "factory_engine.py").write_text("kept\n")
+        (self.base / ("engine-" + "2" * 32)).symlink_to(outside)
+        (self.base / "engine-short").mkdir()
+        (self.base / "runs").mkdir()
+        before = self.names()
+
+        self.assertEqual(factory_engine.prune_programs(str(self.base), str(own)), 1)
+        self.assertEqual(self.names(), [n for n in before if n != unused.name])
+        self.assertTrue((outside / "factory_engine.py").exists())
+        self.assertTrue((other / "notes.txt").exists())
+        for kept in (own, launcher, loader):
+            self.assertEqual(len(list(kept.iterdir())), 2)
+
+    def test_nothing_goes_when_the_processes_cannot_all_be_seen(self):
+        own = self.folder("a")
+        self.folder("b")
+        hidden = self.root / "proc" / "7" / "cmdline"
+        hidden.mkdir(parents=True)  # reading it fails, and not because it ended
+        proc = str(self.root / "proc")
+        self.assertEqual(
+            factory_engine.prune_programs(str(self.base), str(own), proc), 0
+        )
+        self.assertEqual(len(self.names()), 2)
+
+    def test_nothing_goes_unless_the_engine_runs_from_there(self):
+        self.folder("b")
+        for own in (self.root / ("engine-" + "a" * 32), self.base / "checkout"):
+            with self.subTest(own=own.name):
+                self.assertEqual(
+                    factory_engine.prune_programs(str(self.base), str(own)), 0
+                )
+        self.assertEqual(len(self.names()), 1)
+
+
 class FailureNoteTests(unittest.TestCase):
     def test_the_engine_sends_what_failed_with_its_next_message(self):
         factory_sandbox.take_notes()

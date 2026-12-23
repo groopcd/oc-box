@@ -16,8 +16,9 @@ else:
 
 
 _PAGES = ("orch_models", "orch_diff", "orch_output", "orch_transcript")
-# Studio never shuts the coordinator down.
-_WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a != "orch_shutdown")
+# Studio never shuts the coordinator down, and has no control to remove runs.
+_HOST_ONLY = ("orch_shutdown", "orch_delete", "orch_clear")
+_WRITES = tuple(a for a in protocol.WRITE_ACTIONS if a not in _HOST_ONLY)
 _TYPED = ("goal", "message", "text")
 
 

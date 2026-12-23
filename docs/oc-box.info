@@ -2348,6 +2348,15 @@ apply writes the real content.
 ‘resume-run’ continues.  ‘stop-run’ ends every agent and removes the
 results.
 
+‘delete-run RUN_ID --confirm’ removes an applied, discarded, failed or
+stopped run from the list, and ‘clear-finished --confirm’ removes all of
+those at once.  Without ‘--confirm’ they only say what would go.  A run
+that is unfinished, waits to be applied or still needs recovery is never
+removed: discard a waiting one first.  Neither command changes your
+checkout.  ‘clear-finished’ also removes the program folders that
+earlier releases left in the workspace home, where no process can still
+be using them.
+
 A builder that fails, reaches a limit, or reports a blocker without
 changing anything fails the whole run.  A plan or review that cannot be
 read is asked for once more, saying what was wrong, within the same
@@ -2381,6 +2390,10 @@ choose models the same way.
 ‘[x] Discard’ removes what a ready, failed or stopped run keeps, after
 you type a ‘DISCARD’ code.  While an apply can still be recovered it is
 offered only once you have recovered it.
+
+‘[r] Remove’ takes a finished run off the list after you type a ‘DELETE’
+code.  ‘[c] Clear finished runs’, on the run list, does that for all of
+them after a ‘CLEAR’ code, like ‘clear-finished’.
 
 4.22 factory — checks, reviews and apply
 ========================================
@@ -7588,20 +7601,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6916
 Node: Commands12896
-Node: Options239716
-Node: Lifecycle and persistence340214
-Node: Distribution images342633
-Node: Sessions and recovery348289
-Node: Devices and host permissions354975
-Node: Resource reports357332
-Node: Configuration and environment359672
-Node: Files371947
-Node: Exit status382857
-Node: Examples384265
-Node: Troubleshooting386433
-Node: Installation and manuals399100
-Node: Authors and license409684
-Node: See also410291
+Node: Options240459
+Node: Lifecycle and persistence340957
+Node: Distribution images343376
+Node: Sessions and recovery349032
+Node: Devices and host permissions355718
+Node: Resource reports358075
+Node: Configuration and environment360415
+Node: Files372690
+Node: Exit status383600
+Node: Examples385008
+Node: Troubleshooting387176
+Node: Installation and manuals399843
+Node: Authors and license410427
+Node: See also411034
 
 End Tag Table
 

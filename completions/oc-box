@@ -186,7 +186,7 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard shutdown' ;;
+                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard delete-run clear-finished shutdown' ;;
                 status|models|agent-models|runs|show) options+=" $selectors --json" ;;
                 serve) options+=" $selectors --detached" ;;
                 goal) options+=" $selectors --base --model --planner --builder --reviewer --approval --permissions --agents" ;;
@@ -194,6 +194,7 @@ _oc_box()
                     options+=" $selectors --reply"
                     (( positional == 2 )) && options+=' once run deny' ;;
                 apply) options+=" $selectors --head --ack-flags --ack-findings" ;;
+                delete-run|clear-finished) options+=" $selectors --confirm" ;;
                 configure) options+=" $selectors --model --coder --reviewer" ;;
                 start-review) options+=" $selectors --base --head --model --coder --reviewer" ;;
                 findings) options+=" $selectors --role" ;;

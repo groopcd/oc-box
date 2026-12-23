@@ -1986,6 +1986,49 @@ class Orchestrator:
             self._writer(self._remove_results, run)
         return {"ok": True}
 
+    def _orch_delete(self, run_id):
+        with self.lock:
+            run = self._find(run_id)
+            if not _removable(run):
+                raise FactoryError("not-removable")
+            self._forget([run])
+        return {"ok": True}
+
+    def _orch_clear(self, run_ids):
+        """Remove those of ``run_ids`` that are still removable, and then the old
+        engine program folders."""
+        with self.lock:
+            runs = [self.runs.get(run_id) for run_id in run_ids]
+            runs = [run for run in runs if run is not None and _removable(run)]
+            self._forget(runs, programs=True)
+        return {"ok": True, "removed": len(runs)}
+
+    def _forget(self, runs, *, programs=False):
+        for run in runs:
+            del self.runs[run.id]
+        self._touch()
+        if self.broken:
+            raise FactoryError("storage")
+        # Results not confirmed gone would otherwise never be tried again.
+        left = [run for run in runs if not run.removed]
+        if left or programs:
+            self._writer(self._tidy, left, programs)
+
+    def _tidy(self, runs, programs):
+        for run in runs:
+            self._remove_results(run)
+        if not programs:
+            return
+        link = None
+        try:
+            link, _ = self._engine("tidy", "tool")
+            link.call("prune", {}, 300)
+        except Exception:
+            pass  # best effort: they stay private in the workspace home
+        finally:
+            if link is not None:
+                self._discard_link(link)
+
     def _writer(self, target, *args):
         thread = threading.Thread(target=target, args=args, daemon=True)
         with self.lock:
@@ -2529,6 +2572,10 @@ def _unloaded(run):
 def _recoverable(run):
     """Whether to offer recovery: a doubtful or blocked apply in the checkout."""
     return run.state == "uncertain" or (run.state == "ready" and run.interrupted)
+
+
+def _removable(run):
+    return protocol.removable({"state": run.state, "recoverable": _recoverable(run)})
 
 
 def _shown_result(result):
