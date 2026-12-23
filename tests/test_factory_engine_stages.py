@@ -15,6 +15,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from oc_box import factory_agent
 from oc_box import factory_engine_stages as stages
 
 
@@ -387,6 +388,24 @@ class ApplyTests(CheckoutFixture):
             thread.join()
         self.assertEqual(max(worst), 1)
         self.assert_no_leftovers()
+
+    def test_the_workspace_marker_is_not_uncommitted_work(self):
+        def dirty():
+            return factory_agent._inspect(str(self.project), "HEAD").dirty
+
+        self.write(".oc-box-id", b"0" * 32)
+        self.assertFalse(dirty())
+        for change in ("new.txt", "app.py"):
+            with self.subTest(change=change):
+                self.write(change, b"mine\n")
+                self.assertTrue(dirty())
+                git(self.project, "checkout", "-q", "app.py")
+                (self.project / "new.txt").unlink(missing_ok=True)
+        # A marker someone committed counts like any other tracked file.
+        git(self.project, "add", ".oc-box-id")
+        git(self.project, "commit", "-qm", "marker")
+        self.write(".oc-box-id", b"1" * 32)
+        self.assertTrue(dirty())
 
     def test_a_half_done_git_operation_is_refused(self):
         payload = self.payload(("app.py", b"value = 2\n"))
