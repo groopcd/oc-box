@@ -217,6 +217,11 @@ def _copilots_own(entry):
     return True
 
 
+def _billed(entry):
+    """The model ID a request for ``entry`` is sent with."""
+    return entry.get("modelID") or entry["id"]
+
+
 def _enterprise_host(entry):
     """Whether ``entry`` points where an enterprise's Copilot would be."""
     host = urlsplit(entry["settings"].get("baseURL") or "").hostname or ""
@@ -318,8 +323,12 @@ class Catalog:
     would resolve it, through ``read_provider_secret``.
     """
 
-    def __init__(self, workspace, neutral):
+    def __init__(self, workspace, neutral, wanted=()):
         self._workspace, self._neutral = workspace, neutral
+        # A cold server only starts loading the project's catalog when asked, and
+        # an account's Copilot models arrive after the built-in list.
+        chosen = [ref.partition("#")[0].partition("/") for ref in wanted]
+        self._settle(True, {(provider, ident): None for provider, _, ident in chosen})
         self.models, self.providers, self.integrations = self._read(True)
         # An enterprise's Copilot address arrives once GitHub has answered.
         self._settle(
@@ -339,7 +348,8 @@ class Catalog:
 
     def _settle(self, location, expected):
         """A location loads its catalog in the background when first asked: wait
-        until it stops changing and shows ``expected``, or give up."""
+        until it stops changing and shows the ``expected`` models, each with that
+        ``(package, settings)`` or any for None, or give up."""
         previous, deadline = None, time.monotonic() + _SETTLE_SECONDS
         while time.monotonic() < deadline:
             reply = self._workspace.get("/api/model", location=location)
@@ -351,7 +361,9 @@ class Catalog:
             if (
                 found
                 and found == previous
-                and all(found.get(k) == v for k, v in expected.items())
+                and all(
+                    k in found and v in (None, found[k]) for k, v in expected.items()
+                )
             ):
                 return
             previous = found
@@ -398,11 +410,12 @@ class Catalog:
 
     def _mine(self, entry):
         """The user's own definition of ``entry``; None when the project's config
-        defines it or changes where it goes."""
+        defines it, or changes where it goes or which model is paid for."""
         mine = self.own.get(entry["providerID"], {}).get(entry["id"])
-        if mine is None or (mine.get("package"), mine["settings"]) != (
+        if mine is None or (mine.get("package"), mine["settings"], _billed(mine)) != (
             entry.get("package"),
             entry["settings"],
+            _billed(entry),
         ):
             return None
         return mine
@@ -410,6 +423,10 @@ class Catalog:
     def _copilot_address(self, entry):
         """None when Copilot's sign-in may go where ``entry`` points, else the
         refusal code."""
+        # An account's models may not be listed there yet; each is its own name.
+        mine = self.own.get(factory_relay.COPILOT, {}).get(entry["id"])
+        if _billed(entry) != (_billed(mine) if mine else entry["id"]):
+            return _PROJECT_MODEL
         if _copilots_own(entry):
             return None  # whoever chose it
         if self._mine(entry) is None:
@@ -793,21 +810,21 @@ class Engine:
             sandbox = refused.code
         return {"home": self.home, "sandbox": sandbox}
 
-    def _catalog(self):
+    def _catalog(self, wanted=()):
         if self.workspace is None:
             raise Fault("server")
         neutral = os.path.join(self.home, _NEUTRAL)
         if factory_sandbox.inside(neutral, self.project):
             raise Fault("sandbox", "layout")
         os.makedirs(neutral, 0o700, exist_ok=True)
-        return Catalog(self.workspace, neutral)
+        return Catalog(self.workspace, neutral, wanted)
 
     def op_models(self, args):
         return {"models": self._catalog().listing()}
 
     def op_resolve(self, args):
         """Build the routes the run needs; the keys stay here."""
-        catalog = self._catalog()
+        catalog = self._catalog(args["models"])
         for ref in args["models"]:
             try:
                 self.routes[ref] = catalog.route(ref)
