@@ -8372,7 +8372,7 @@ def parser():
         action="store_const",
         const=True,
         default=None,
-        help="offer the /factory menu and refuse to start where it cannot; on by default on the launch that starts the workspace (host terminal, OpenCode 2.x)",
+        help="require the /factory menu and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
     )
     factory_choice.add_argument(
         "--no-factory",
