@@ -14,7 +14,7 @@
 | Understand the experimental boundary | [Design and scope](#design-and-scope) · [Stable-release validation gate](#stable-release-validation-gate) |
 | Install or restore dashboard dependencies | [Installation](#installation) · [Missing dependencies after a GitHub upgrade](#missing-tui-dependencies-after-a-github-upgrade) · [Card redesign availability](#card-redesign-availability) |
 | Launch, navigate and use the clipboard | [Launch and navigation](#launch-and-navigation) · [Copying and pasting](#copying-and-pasting) |
-| Find a dashboard section | [TUI guide](#tui-guide): [Status](#1-status), [Settings](#2-settings), [Sessions](#3-sessions), [Terminals](#4-terminals), [Logs](#5-logs), [Storage](#6-storage), [Backup/restore](#7-backuprestore) |
+| Find a dashboard section | [TUI guide](#tui-guide): [Status](#1-status), [Settings](#2-settings), [Sessions](#3-sessions), [Terminals](#4-terminals), [Logs](#5-logs), [Storage](#6-storage), [Backup/restore](#7-backuprestore), [Factory](#8-factory) |
 | Review private prompts and cancellation | [Paths and passwords](#paths-and-passwords) · [Progress and cancellation](#progress-and-cancellation) |
 
 ---
@@ -206,6 +206,7 @@ not gain a container-mode bypass from the existence of demo mode.
 | --- | --- |
 | `1`–`5` | Status, Settings, Sessions, Terminals, Logs |
 | `6`, `7` | Storage, Backup/restore |
+| `8` | Factory |
 | `r` | Refresh the current view |
 | `s` or `F2` | Open all dashboard settings outside focused text inputs or the native shell |
 | `Ctrl+L` | Open Logs and focus the log search |
@@ -798,6 +799,50 @@ refer only to newly restored sessions. Existing history is not overwritten and
 restored work is not run. Native import success alone is not accepted: history
 and inventory are verified afterward. A partial failure reports observed new and
 attempted IDs for explicit recovery, not an atomic rollback or automatic delete.
+
+### 8. Factory
+
+The Factory section shows the selected workspace's orchestrator runs: you give a
+goal, agents build it in sandboxed copies, and nothing reaches your project until
+you apply it. Read the [command reference](cli.md#factory) for requirements,
+spending limits, sign-ins and what the sandbox does not protect. The older review
+and Python implementation workflows are in the collapsed **Review and
+implementation workflows** section below the runs.
+
+Browsing starts no coordinator, workspace or agent. While Factory is stopped,
+the section lists the saved runs by ID. Press `g` to start it and open them, or
+`n` for a new goal, which also starts it; both need the workspace open. With
+`--read-only` nothing can be started, answered or changed.
+
+| Key | Action |
+| --- | --- |
+| `n` | New goal |
+| `g` | Start a stopped Factory to open its saved runs |
+| `P` | Switch the permissions of new goals between `ask` and `auto` |
+| `p` | Read the plan, and approve it |
+| `y`, `Y`, `d` | Answer a question: once, for this run, or deny |
+| `r` | Deny with a reply to the agent |
+| `]` | Next question |
+| `m`, `x` | Message or stop the selected builder |
+| `t` | Read the selected agent's activity |
+| `v`, `o` | Read the diff or a check's output |
+| `Space`, `X` | Pause or resume, or stop the run |
+| `a` | Review the results and apply them |
+| `R` | Recover an unfinished apply |
+| `D` | Discard the results |
+| `Escape` | Back to the run list on a narrow terminal |
+
+These keys act inside the Factory section, and only those that fit the selected
+run are offered. A question that is not fully on screen opens in its own window.
+Allowing, approving a plan and applying unlock once every line of that window has
+been shown; it says which lines are still missing, and `PageDown` continues.
+Answers and the approve, apply and stop buttons wait 0.8 seconds after they
+appear or change. Applying asks you to confirm flagged files and reviewers'
+objections when there are any.
+
+A finished result keeps its findings and check output only while the coordinator
+runs, which a normal quit of the workspace ends. Read them before you quit; see
+[closing, quitting and stopping](cli.md#factory--closing-quitting-and-stopping).
 
 ### Paths and passwords
 

@@ -732,6 +732,10 @@ nonzero. Do not delete control files to bypass that refusal; verify the host sta
 before repairing the control condition. Older launchers or direct Podman commands
 do not participate in this coordination protocol. V1 stop behavior is unchanged.
 
+Stopping the container also fails Factory runs that are working or waiting for
+your approval or answer. Factory changes already waiting to be applied are kept.
+The Factory coordinator ends, and with it the plans, notes and findings it held.
+
 ```sh
 oc-box stop --project ~/devel/demo
 ```
@@ -1161,6 +1165,9 @@ and panels after cryptographic enrollment completes:
   preference booleans in `ui-preferences.json`).
 - **Backup/Restore** (live read-only `.ocbox`/`.ocsession` inspection, live
   `.ocsession` backup/restore, and new-directory workspace restore).
+- **Factory** (a view next to Chat, with a session open; not with `--ssh` or
+  `--ssh-host`): orchestrator runs and the review workflows. See
+  [factory](#factory).
 
 Stopped-only mutations remain strictly enforced: **Workspace backup**
 (`full`/`portable`) and **Workspace purge** never stop or mutate an externally
@@ -1591,8 +1598,8 @@ execution inside a container: no host services, actual registry/log access or
 host/workspace actions. Refreshing demo data does not animate those sample values;
 use normal host mode (optionally `--read-only`) for live measurements.
 
-The seven sections are Status, Settings, Sessions, Terminals, Logs, Storage and
-Backup/restore. `1`–`7` select
+The eight sections are Status, Settings, Sessions, Terminals, Logs, Storage,
+Backup/restore and [Factory](#factory). `1`–`8` select
 them; `r` refreshes and `q` quits outside a focused embedded terminal. A left
 navigation rail is used on wide terminals; below 118 columns or 32 rows it becomes a header
 section picker. The header keeps case-insensitive literal
@@ -1926,21 +1933,389 @@ are not host acceptance.
 
 ### factory
 
-Factory is an opt-in coordinator for an existing private OpenCode 2.x workspace.
-Its orchestrator, described at the end of this section, builds toward a goal
-with several agents. The first workflow runs two independent, read-only review sessions
-against the same committed Git diff. The sessions can use one shared model or
-different models. They do not edit the checkout or run tests. The diff is sent
-to the selected providers, and review replies stay in the native sessions.
+Factory runs additional agents for an existing private OpenCode 2.x workspace.
+It is opt-in: nothing runs until you ask for it. It does two kinds of work:
+
+* The orchestrator: you state a goal, a planner splits it into one to six tasks,
+  builder agents work in parallel, each on its own sandboxed copy of your
+  committed files, and the combined changes are checked and reviewed. Nothing
+  reaches your project until you apply it.
+* Fixed review and Python implementation workflows, described under
+  `factory — review and implementation workflows`.
+
+The syntax is `oc-box factory ACTION`. Each action accepts `--project PATH` or
+`--workspace ID` after the action name, and otherwise selects the registered
+current directory. Run the commands in a host terminal, not inside the
+workspace. You can follow and steer orchestrator runs from these commands, the
+Factory tab in Studio, the Factory tab in the dashboard (`oc-box tui`) and the
+`/factory` terminal menu.
+
+### factory — requirements
+
+The orchestrator needs:
+
+* An OpenCode 2.x workspace, opened with `oc-box start` or `oc-box web`.
+* A project folder that is the top folder of a Git repository with at least one
+  commit.
+* On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or
+  later). The container uses the host kernel; check with `uname -r`.
+* A rootless Podman workspace container that allows its user to create
+  unprivileged user namespaces, private mounts and networks, and a system call
+  filter.
+* A model agents can use; see `factory — models, sign-ins and spending`.
+
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run
+fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or
+later, and no agent runs. `auto` permissions and starting right away change
+nothing about this. The orchestrator has been exercised with rootless Podman on
+openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+
+### factory — starting a run
+
+Open the workspace first. The orchestrator commands start a background
+coordinator when needed, so `oc-box factory serve` is not required.
+
+```sh
+oc-box factory agent-models
+printf '%s\n' 'Add a summary command with tests' |
+  oc-box factory goal --model provider-a/coding-model
+oc-box factory runs
+oc-box factory show RUN_ID
+oc-box factory approve-plan RUN_ID
+oc-box factory answer RUN_ID q1 once
+oc-box factory diff RUN_ID
+oc-box factory apply RUN_ID --head HEAD_COMMIT
+```
+
+Options of `goal`:
+
+* `--model` sets the model for all roles. `--planner`, `--builder` and
+  `--reviewer` override one role. Without `--model`, give all three. A model is
+  `provider/model` or `provider/model#variant`.
+* `--approval ask` (default) waits for you to approve the plan; `start` does not.
+* `--permissions ask` (default) or `auto`.
+* `--agents 1` to `4` sets how many of the run's agents work at once (default 3).
+* `--base` takes `HEAD` (default) or a full commit ID.
+
+The goal, up to 4000 UTF-8 bytes, is read from stdin and never from arguments; at
+a terminal, finish it with Ctrl-D. The text of `message` (2000 bytes) and of
+`answer --reply` (1000 bytes) is read the same way.
+
+In Studio, open the Factory tab, describe the goal, choose a model and press
+**Start agents**. In the dashboard, open Factory (key `8`) and press `n`. For the
+`/factory` menu, start the workspace with `oc-box start --factory`; the menu asks
+you to type a one-time code before anything starts.
+
+A workspace keeps at most four unfinished runs, including runs whose changes wait
+to be applied, and at most 12 runs in total; a finished run is dropped to make
+room. At most four agents work at once across all runs. A run shows the stages
+plan, build, combine, verify and apply.
+
+### factory — plan approval and permissions
+
+Both are chosen for each run.
+
+With plan approval `ask`, the run waits after planning. The plan lists the tasks,
+the paths each expects to change, the checks that will run and the commands that
+install dependencies. Start the agents with `approve-plan` or with the approve
+action in the screens. A plan cannot be edited: stop the run and start again with
+a clearer goal. With `start`, agents start as soon as the plan is made.
+
+Permissions decide what builders, and the agent that resolves conflicts, ask you
+while they work. The planner and reviewers can only read and never ask.
+
+* `ask` (default): reading, searching and editing files in the agent's own copy
+  need no approval. Shell commands and other tools do.
+* `auto`: commands and tools run without asking. Other websites still ask.
+
+In both modes agents cannot put free-form questions to you, start subagents, or
+use web search, web fetch, Code Mode, automation, browser or image tools.
+
+Answer with `answer RUN_ID REQUEST_ID once`, `run` or `deny`, using the request
+ID that `show` prints. `once` allows this request. `run` also allows later
+requests from any agent of the run that match the patterns shown. `deny` refuses
+and tells the agent. `--reply` adds your own message to an answer.
+
+Nothing is allowed that cannot be shown to you in full. A request with more than
+8 commands, or with a command over 1000 bytes or containing control or format
+characters, such as zero-width or direction override characters, offers only
+`deny`; denying it tells the agent to split it. When only the patterns for `run`
+do not fit, it offers `once` and `deny`. Four questions are shown at once; others
+wait their turn.
+
+In Studio, the dashboard and the `/factory` menu you allow, approve and apply
+what has been shown to you. Allowing and approving a plan need the whole request
+or plan to have been on screen. Applying needs the flagged files and reviewers'
+objections on screen, and in the dashboard the whole results window. Buttons in
+Studio and the dashboard also stay inactive for 0.8 seconds after they appear or
+change, so a repeated key or a double click cannot act on unread text.
+
+These prompts are not a security boundary: an agent with a shell could change its
+own permission rules. The sandbox is the boundary, and neither `auto` nor
+`start` widens it.
+
+### factory — websites and notes
+
+Agents have no network except their model. When a builder or the conflict
+resolver tries to reach another HTTPS host, you are asked, in both permission
+modes:
+
+* `once` lets that agent reach the host until it finishes.
+* `run` lets every builder of the run reach it.
+* `deny` refuses it for that agent.
+
+The connection waits up to two minutes for your answer and then fails. The
+question stays, and allowing it later tells the agent to try again. Only port 443
+on public addresses is reachable, through the `HTTPS_PROXY` variable set for the
+agent. Plain HTTP, SSH and programs that ignore the proxy have no network. An
+agent may ask about at most 20 different hosts. A site you allow can receive
+anything the agent can read, including your code.
+
+Package registries are not open to working agents either, unless you allow them
+like any other host. Dependencies are installed before a builder or a check copy
+starts working, from the public Python and npm registries, by fixed rules for
+files in the project's top folder: `uv.lock` uses `uv sync --frozen`, otherwise
+`requirements.txt` is installed into a virtual environment, and
+`package-lock.json` uses `npm ci --ignore-scripts`. Private registries and other
+package managers are not set up. If installation fails, the run continues with a
+warning.
+
+Builders can send short notes through the coordinator: a finding, a changed
+interface, a blocker or a question, to one task, all builders or the coordinator.
+An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A
+received note is labelled as information from another agent, not from you. The
+planner and reviewers get none. `message RUN_ID AGENT_ID` sends a builder your
+own message. `show` lists notes and whether they were delivered.
+
+### factory — following and steering a run
+
+`show` lists the plan, agents, open questions, notes, changed and flagged files,
+checks and reviews; `runs`, `show` and `agent-models` accept `--json`.
+`transcript RUN_ID AGENT_ID` prints an agent's activity.
+
+Commands, patterns, paths, hosts, names, diffs and check output are shown with
+control, invisible and right-to-left characters written out, for example as
+`\u3164`, so nothing can hide in what you read or change its order. Goals, notes
+and review text keep right-to-left letters. Tabs show as spaces. A diff shown
+this way is for reading; apply writes the real content.
+
+`stop-agent RUN_ID AGENT_ID` stops one builder and skips its task. `pause-run`
+starts nothing new while running turns finish, and `resume-run` continues.
+`stop-run` ends every agent and removes the results.
+
+A builder that fails, reaches a limit, or reports a blocker without changing
+anything fails the whole run. A reviewer that fails or reaches a limit counts as
+a missing review, which blocks apply; reviews are not repeated. Time limits count
+while an agent works, not while it waits for your answer: 15 minutes for the
+planner and each reviewer, 45 for a builder or the resolver, and 15 for each
+installation or check command.
+
+### factory — checks, reviews and apply
+
+When the builders finish, their commits are merged in task order; work they left
+uncommitted is committed for them. Text conflicts go to a resolver agent. Binary
+conflicts and unresolved conflicts fail the run.
+
+The checks in the plan, at most four, run offline on a fresh copy: dependencies
+are installed at the base commit, then the combined changes are checked out. A
+failed check is also run on the base commit, to show whether it failed before. A
+failed check fails the run: those changes cannot be applied, although `diff` and
+`output RUN_ID CHECK` show what happened until the coordinator exits. A plan without checks is reported
+as not tested. Checks run the combined code, including tests the agents changed,
+so a pass is only as good as those tests.
+
+Two reviewer agents then read the project as it was before the changes, together
+with the diff. They get no notes and do not load the project's OpenCode
+configuration. When a review requests changes, applying needs `--ack-findings`.
+A missing or unreadable review blocks apply.
+
+Files that could run or instruct later are flagged: for example OpenCode settings
+and plugins, Git hooks, CI, build files, scripts, executables, symbolic links,
+ignore rules, files your ignore rules hide, and content that is binary or too
+large to show. Read them; applying then needs `--ack-flags`. At most 100 flagged
+entries are listed, most pressing first, with folders of many files summed up.
+You can still apply when there are more, and the diff shows every changed file,
+binary and very large ones by size and hash. A submodule change,
+an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
+
+`apply RUN_ID --head HEAD_COMMIT`, with the head that `show` prints, writes the
+reviewed changes into your working tree. Nothing is staged or committed; new
+files appear as untracked. The workspace must be open. Apply refuses and leaves
+your files unchanged when:
+
+* `HEAD` is no longer the commit the run started from.
+* A merge, rebase, cherry-pick or revert is in progress.
+* A file it would change has staged or unstaged edits.
+* An untracked or ignored file is in the way.
+* A file cannot be replaced safely, for example because of its filesystem or
+  access rules.
+
+Edits to other files are fine.
+
+If an apply was interrupted, `show` offers `recover RUN_ID`. It puts your
+original files back, or confirms that the apply had finished. Files you changed
+since are kept, and an original that cannot return to its place is saved in
+`oc-box-saved` inside the Git folder. Do not delete the `oc-box-apply` files
+there by hand. An apply whose outcome could not be confirmed leaves the run
+`uncertain`: check your checkout, then recover. `discard` removes the results of
+a finished run or of one waiting to be applied.
+
+### factory — closing, quitting and stopping
+
+A background coordinator on the host drives the runs, not the window you started
+them from. If you run `oc-box factory serve` yourself and start runs through it,
+that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
+
+* Closing the terminal window, or losing an SSH connection, does not stop working
+  runs. The container keeps running, and you can follow and answer from another
+  terminal. That launch's normal exit steps, such as history synchronization, do
+  not happen.
+* Quitting OpenCode normally waits while a run is working or waiting for your
+  plan approval or answer, and says that Factory is working. Answer from another
+  terminal, Studio or the dashboard, or use `oc-box stop`. Runs whose changes
+  wait to be applied do not keep the workspace open: it quits and stops the
+  container.
+* `oc-box stop`, and anything else that stops or replaces the container, such as
+  `reset` or restarting the computer, fails every run that is working or waiting
+  for your plan approval or answer. Changes already waiting to be applied are
+  kept. An apply in progress finishes first.
+* Starting a run, applying and recovering need the workspace open.
+
+Logging out of the host may end the coordinator or the container; this depends on
+the system and has not been tested.
+
+The coordinator saves only run facts, such as state, models, commits and check
+and review verdicts, in `orch-v1.json`. Goals, titles, plans, notes, questions,
+transcripts, check output and review findings are held in memory only. Changes
+waiting to be applied are kept in the workspace's private home.
+
+While the container keeps running, the coordinator stays as long as a run is
+unfinished, including one whose changes wait for you, so that its plan, findings
+and check output are there when you come back. It holds up neither quitting nor
+starting, `reset` or `backup`. It exits:
+
+* When the workspace container stops or is replaced. A normal exit of the
+  workspace does this, and so do `oc-box stop` and `reset`.
+* On `factory shutdown`, which is refused while a run is unfinished.
+* While its window is open, after 30 idle minutes with nothing unfinished.
+* Once its window is closed, when no run is unfinished any more and no command
+  or screen has asked it anything for a minute.
+
+So read the plan, findings and check output you care about before you quit
+OpenCode. The changes are kept, but those details end with the coordinator.
+
+If the window closed without a normal quit, a coordinator that still holds runs
+serves only the orchestrator. In a new window the review and implementation
+workflows, `factory serve` and `factory bridge` are unavailable until it ends.
+`oc-box factory status` says so, lists the runs it holds and how to finish them,
+and starts nothing: apply or discard each ready run, let the others finish or end
+one with `stop-run`, or end everything with `oc-box stop`.
+
+Upgrading does not restart a running coordinator, which keeps running the old
+code until it ends. Before relying on the new version, apply or discard the
+waiting runs and run `oc-box factory shutdown`, or run `oc-box stop`.
+
+Once the coordinator has ended, `runs` lists the saved runs, by ID, without
+starting anything. With the workspace open, `show RUN_ID` starts a coordinator
+again, which first rereads the saved changes. You can still read the diff and
+apply. The file list, flagged files and the verdicts of checks and reviews are
+kept; the plan, notes, check commands and output and review findings are not, and
+the result says so. Runs that were working are marked interrupted, and nothing
+resumes by itself.
+
+The screens list saved runs while Factory is stopped, and start it only when you
+ask: `g` or a new goal in the dashboard, `s` in the `/factory` menu, or
+**Start Factory** in Studio.
+
+### factory — models, sign-ins and spending
+
+`agent-models` lists the workspace's chat models and marks those agents cannot
+use. Agents can use:
+
+* API-key providers, when the workspace's model list gives the model an endpoint
+  address and it uses the Anthropic Messages, OpenAI Responses or
+  OpenAI-compatible chat format. The key may be stored by OpenCode in the
+  workspace, configured for the model, or set in the environment of the
+  workspace's OpenCode server. The endpoint must use HTTPS, or HTTP to the
+  workspace itself or the host, such as a local model server with a configured
+  key.
+* GitHub Copilot, with the sign-in made in OpenCode inside the workspace, or
+  `COPILOT_GITHUB_TOKEN` in the environment of the workspace's OpenCode server.
+  A stored sign-in is used first. Choose a specific model, not Auto.
+
+The project's own OpenCode configuration cannot choose where a key goes. A model
+must be reachable the same way without it. So a provider or model that only the
+project defines, such as a gateway or a local model server set up there, and a
+project override of a model's endpoint, package or key, do not work in Factory.
+Define them in your own OpenCode configuration instead.
+
+GitHub's token variables, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN`,
+sign no other provider in. Copilot uses only the first of them, and only at a
+GitHub Copilot address.
+
+Other OAuth sign-ins cannot be used. Keys stay in the workspace container and are
+never sent to the host coordinator or placed in an agent sandbox. An agent
+reaches its model only through a relay, outside the sandbox, that adds the key.
+Your goal and code go to the providers you choose.
+
+Each agent may make at most 100 model requests or use about 3 million tokens, and
+each run 300 requests or 8 million tokens. Every request reserves at least the
+model's largest reply before it is sent, so a limit can be reached before that
+much is used. A spent limit fails the run, or counts as a missing review when a
+reviewer spends it. The limits are fixed and are not a money limit: there is no daily or per-workspace cap, several runs can be
+unfinished at once, and your provider bills or counts every request. Watch your
+provider's usage page.
+
+### factory — sandbox limits and what is not protected
+
+Inside an agent's sandbox:
+
+* `ps`, `pkill` and libraries such as `psutil` fail, so tests that use them fail.
+* There are no new pseudo-terminals, no `/dev/tty` and no GPU, KVM or other
+  special devices, and no mounting, new namespaces or containers.
+* System folders are read-only, so system packages cannot be installed.
+* Of your workspace home, only language toolchain folders such as
+  `~/.nvm/versions` or `~/.rustup` are visible: no Git, SSH, npm or cargo
+  settings or credentials.
+* Services listening in the workspace or on the host are not reachable.
+* Only committed files are there. Uncommitted changes and untracked or ignored
+  files such as `.env` are not copied, and submodules and Git LFS content are not
+  fetched.
+* A symbolic link that points back into your checkout with an absolute path finds
+  nothing: the checkout is hidden, shown as an empty folder or not at all.
+* Commands run as a user named `agent`, not as you, and cannot become root.
+* CPU, memory and disk are shared with the workspace, not limited per agent.
+
+Not protected:
+
+* Anything an agent can read, including your committed history, can reach its
+  model provider and any site you allow.
+* The sandbox relies on the host kernel. It is not a virtual machine.
+* Factory protects your project from its own agents, not from the rest of the
+  workspace: the ordinary OpenCode session runs outside the sandbox. It can read
+  the same keys, edit your OpenCode configuration and change Factory's files.
+* The planner and builders load the project's OpenCode configuration, including
+  plugins and MCP servers, inside their sandbox.
+* Applied changes are ordinary code in your project. Read the diff and the
+  flagged files; checks and reviewers can miss problems or be misled.
+
+### factory — review and implementation workflows
+
+These fixed workflows predate the orchestrator. They use the workspace's own
+native sessions, not the agent sandbox or the spending limits above. The first
+runs two independent, read-only review sessions against the same committed Git
+diff. The sessions can use one shared model or different models. They do not edit
+the checkout or run tests. The diff is sent to the selected providers, and review
+replies stay in the native sessions.
 
 Run the workspace normally, then start `oc-box factory serve` in another host
 terminal. Open a third terminal to configure and queue work, or use the Factory
-tab in the workspace interfaces. The tab remains visible when Factory is
-offline; it clears run information and disables actions. Inspection never
-starts Factory, starts a workspace, or unlocks the vault. Studio and Textual do
-not start the coordinator. The Studio tab appears only in full local Studio with
-a session open, not with `--read-only`, `--send-only`, `--workspace-only`, or
-`--ssh-host`.
+tab in the workspace interfaces, where Studio and the dashboard keep these
+workflows in a collapsed section. The tab remains visible when Factory is
+offline; it clears run information and disables actions. Looking at the tab never
+starts Factory, starts a workspace, or unlocks the vault. The Studio tab appears
+only in full local Studio with a session open, not with `--read-only`,
+`--send-only`, `--ssh`, or `--ssh-host`.
 
 ```sh
 oc-box factory serve --workspace WORKSPACE_ID
@@ -1952,14 +2327,12 @@ oc-box factory start-review --workspace WORKSPACE_ID --base main --head HEAD \
 oc-box factory status --workspace WORKSPACE_ID --json
 ```
 
-Each action accepts `--project PATH` or `--workspace ID` after the action name,
-and otherwise selects the registered current directory. The Factory tabs and
-terminal menu load the enabled chat models from the active workspace. Pick one
-default model for the run, with optional overrides per role. At the host CLI,
-`--model` sets the default for all roles; `--coder` and `--reviewer` can override
-it for one run. A model may include `#variant`. If you omit the choices for a
-review, Factory can use its saved defaults. `pause` and `resume` control queue
-admission.
+The Factory tabs and terminal menu load the enabled chat models from the active
+workspace. Pick one default model for the run, with optional overrides per role.
+At the host CLI, `--model` sets the default for all roles; `--coder` and
+`--reviewer` can override it for one run. A model may include `#variant`. If you
+omit the choices for a review, Factory can use its saved defaults. `pause` and
+`resume` control queue admission.
 `status` also shows, where they apply, the isolated test result, a fixed reason
 for a run that did not succeed, and for a run awaiting approval a reminder that
 the tested code reports its own result.
@@ -2096,13 +2469,15 @@ podman build -t localhost/factory-python-tests:local factory-image
 
 For the owning OpenCode V2 terminal, use `oc-box start --factory` on the host.
 In an ordinary workspace conversation, use `/factory` or **Open Factory** in the
-command palette. The host menu lists runs, shows progress and findings, cancels a
-run, pauses or resumes the queue, and can start a review or a Python
-implementation after you confirm its inputs. Choose a run by its list number or
-ID. The menu closes after ten minutes. The owning launch starts Factory if
-necessary and closes the coordinator it starts when OpenCode exits: unfinished
-runs are then interrupted and unapproved patches are discarded. This option is
-scoped to the current launch.
+command palette. The host menu first lists orchestrator runs; choose the review
+and implementation workflows from there to list, inspect or cancel their runs,
+pause or resume the queue, and start a review or a Python implementation after
+you confirm its inputs. Choose a run by its list number or ID. The menu closes
+after ten minutes. The owning launch starts a coordinator if none answers and
+asks it to exit when OpenCode exits: unfinished reviews and implementations are
+then interrupted and unapproved patches are discarded. See
+`factory — closing, quitting and stopping` for a coordinator that stays for
+orchestrator runs. This option is scoped to the current launch.
 
 For model-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP
 bridge from the host. A bridge without commits is read-only. Passing both full
@@ -2121,100 +2496,12 @@ inactivity, or ten minutes total. It does not change installed OpenCode
 configuration. Ordinary subagents remain available for ad hoc work that does
 not need a tracked Factory run.
 
-Factory keeps its private run history in `runs-v2.json`. History saved by an
-earlier release is imported from `runs.json`, which is then left unchanged so
-that `oc-box upgrade --rollback` still has a file the earlier release accepts.
-The two are not merged: a rolled-back release does not see newer runs or model
-choices, and runs made while rolled back do not appear after upgrading again.
-
-Orchestrator runs: you state a goal; a planner splits it into one to six tasks;
-builders work in parallel, each in its own sandboxed copy of the committed
-project; their changes are combined, checked offline and reviewed by two
-read-only agents. Nothing reaches your checkout until you apply it. Open the
-workspace with `oc-box start` first. These commands start a background
-coordinator when needed, so `factory serve` is not required. Runs keep going
-after the terminal that opened the workspace closes; a normal exit of the
-workspace waits while runs are working, and `oc-box stop` interrupts them. The
-coordinator also stays for runs whose changes wait for you, with their plans,
-findings and check output, without holding up a quit or start. It ends when you
-have applied or discarded them, or with the workspace container. Once its window
-is closed, `factory status` says what it holds and how to finish; the review and
-implementation workflows and `factory serve` are unavailable until it ends.
-
-```sh
-printf '%s\n' 'Add a summary command with tests' |
-  oc-box factory goal --model provider-a/coding-model
-oc-box factory runs
-oc-box factory show RUN_ID
-oc-box factory approve-plan RUN_ID
-oc-box factory answer RUN_ID q1 once
-oc-box factory diff RUN_ID
-oc-box factory apply RUN_ID --head HEAD_COMMIT
-```
-
-The sandbox needs Linux 7.1 or later on x86_64 with Landlock ABI 9 and
-unprivileged user namespaces, and the project must be a Git repository. Agents
-see committed files only; `show` warns when the checkout has uncommitted
-changes. A model needs an API key, stored in the workspace, configured, or in the
-workspace server's environment, or a GitHub Copilot sign-in; other OAuth
-sign-ins cannot be used. Copilot may be signed in inside OpenCode or through
-`COPILOT_GITHUB_TOKEN` in the workspace server's environment; `GH_TOKEN` and
-`GITHUB_TOKEN` are not used for it, and none of the three signs any other
-provider in. A model must be reachable the same way without the project's own
-OpenCode config: one that config defines, or for which it changes the URL,
-package or key, cannot be used, so put such providers in your own
-configuration. `factory agent-models` lists the usable models. The
-keys stay in the workspace container, outside every agent sandbox. Each agent
-may make at most 100 model requests or use about 3 million tokens, and each run
-300 requests or 8 million tokens.
-
-Options of `goal`:
-
-* `--model`, or `--planner`, `--builder` and `--reviewer`, as `provider/model`
-  or `provider/model#variant`.
-* `--approval ask` (default) waits for `approve-plan`; `start` proceeds.
-* `--permissions ask` (default) asks before shell commands and other tools that
-  do more than read and edit the agent's own copy; `auto` does not. Answering
-  `run` allows the same pattern for the rest of the run. Nothing is allowed
-  that cannot be shown in full: a request with more than 8 commands, or a
-  command or pattern over 1000 bytes or with control characters, says so and
-  offers only `deny` (or `once` and `deny` when just the `run` patterns do not
-  fit). Four questions are shown at once. These prompts are not a security
-  boundary; the sandbox is.
-* `--agents 1` to `4` sets how many agents work at once (default 3). At most four
-  agents run in one workspace.
-* `--base` takes `HEAD` (default) or a full commit ID.
-
-The goal, `message` text and a `--reply` are read from stdin, never from
-arguments. Agents have no network except the model. A request for another HTTPS
-site asks you in either permission mode: `once` lets that agent reach it, `run`
-every builder, and `deny` refuses. An agent can send data to a site you allow.
-
-Commands, patterns, paths, diffs, check output and model names are shown with
-control, invisible and right-to-left characters written out, as in `\u3164`, so
-nothing in them can hide or change its order. Prose, such as goals, notes and
-review text, keeps right-to-left letters.
-
-`show` lists the plan, agents, open questions, notes between agents, changed
-files, files that run or instruct later (such as OpenCode settings, hooks, CI,
-scripts or files your ignore rules hide), checks and reviews. `message`,
-`stop-run`, `stop-agent`, `pause-run` and `resume-run` steer a run; `diff`,
-`output` and `transcript` show the changes, a check's output and an agent's
-activity. `apply --head` writes the reviewed changes into the working tree,
-uncommitted; add `--ack-flags` or `--ack-findings` when `show` asks. It refuses
-when HEAD moved, a merge or rebase is in progress, or you changed the same
-files. If an apply was interrupted, `show` offers `recover RUN_ID`, which puts
-your original files back. `discard` removes a finished or ready run's results,
-and `shutdown` stops an idle coordinator. A run whose changes still wait for you
-keeps it: apply or discard that run first.
-
-The coordinator saves only run facts in `orch-v1.json`. Goals, titles, plans,
-notes and transcripts stay in memory, so after a restart a run is shown by its
-ID, and runs that were working are marked interrupted. A reopened result keeps
-the verdicts of its checks and reviews, not their output, findings or notes. With no coordinator
-running, `runs` lists the saved runs without starting one. Have the workspace
-open with `oc-box start` and name a run, as in `show RUN_ID`, to start it. The
-first command then waits while the saved results are read.
+Factory keeps the private run history of these workflows in `runs-v2.json`.
+History saved by an earlier release is imported from `runs.json`, which is then
+left unchanged so that `oc-box upgrade --rollback` still has a file the earlier
+release accepts. The two are not merged: a rolled-back release does not see newer
+runs or model choices, and runs made while rolled back do not appear after
+upgrading again.
 
 ### terminal
 
@@ -4925,8 +5212,11 @@ oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 Enable the Factory menu for an owning, foreground `oc-box start` launch with
 stock OpenCode V2. Use `/factory` or **Open Factory** in the terminal command
 palette. It works only on the launch that starts the workspace; stop a running
-workspace first. Starting a run requires a host confirmation of the exact inputs.
-The option applies to this launch only.
+workspace first. The launch starts a background Factory coordinator if none
+answers. Opening the menu starts nothing: with no coordinator running, it lists
+the saved runs and offers to start one with `s`. Starting a run requires a host confirmation of the exact inputs: a typed
+one-time code. The option applies to this launch only. See
+`factory — closing, quitting and stopping` for what happens to runs at exit.
 The menu uses the native TUI command capability. If the installed native client
 does not provide it, use the Factory tab or the host `oc-box factory` commands.
 
