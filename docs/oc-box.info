@@ -3257,6 +3257,12 @@ rotate logs, start a container, or modify the workspace registry,
 project files or session history.  It does not read Podman output or
 native OpenCode logfiles.
 
+When a Factory sandbox or agent server fails, the journal gets a
+‘factory.failed’ line that names only the step and an errno, signal or
+fixed word, such as ‘step=server-start cause=SIGABRT’.  Include these
+lines when you report a problem.  They are kept beside the activity
+files and are not sent to journald.
+
 Use ‘oc-box logs --tail’ for the preparation view: container creation
 and image pulls, baseline packages, runtime tools, the matching OpenCode
 CLI, and plugin dependencies.  It shows task starts and results, with
@@ -7505,20 +7511,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options236204
-Node: Lifecycle and persistence335631
-Node: Distribution images338050
-Node: Sessions and recovery343706
-Node: Devices and host permissions350392
-Node: Resource reports352749
-Node: Configuration and environment355089
-Node: Files367364
-Node: Exit status378274
-Node: Examples379682
-Node: Troubleshooting381850
-Node: Installation and manuals394517
-Node: Authors and license405101
-Node: See also405708
+Node: Options236523
+Node: Lifecycle and persistence335950
+Node: Distribution images338369
+Node: Sessions and recovery344025
+Node: Devices and host permissions350711
+Node: Resource reports353068
+Node: Configuration and environment355408
+Node: Files367683
+Node: Exit status378593
+Node: Examples380001
+Node: Troubleshooting382169
+Node: Installation and manuals394836
+Node: Authors and license405420
+Node: See also406027
 
 End Tag Table
 

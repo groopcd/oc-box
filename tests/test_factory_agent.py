@@ -391,6 +391,32 @@ class ServerSetupTests(AgentFixture):
                 self.assertFalse((box / "data").is_symlink())
                 self.assertNotIn(str(box / "venv"), spec["env"]["PATH"])
 
+    def test_a_server_that_will_not_start_leaves_its_cause(self):
+        self.checkout()
+        (self.project / "serve").write_text(
+            "case $SERVE in abort) kill -ABRT $$;; exit) exit 3;; *) sleep 30;; esac\n"
+        )
+        git(self.project, "add", "serve")
+        git(self.project, "commit", "-qm", "failing server")
+        factory_sandbox.take_notes()
+        factory_sandbox._NOTED.clear()
+        for mode, cause in (
+            ("abort", "SIGABRT"),
+            ("exit", "exit"),
+            ("sleep", "timeout"),
+        ):
+            with self.subTest(mode):
+                agent = self.agent(
+                    mode, opencode="/bin/bash", env_extra={"SERVE": mode}
+                )
+                agent.create()
+                with self.assertRaises(factory_agent.AgentError) as raised:
+                    agent.start(timeout=3 if mode == "sleep" else 60)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.cause), ("server", cause)
+                )
+                self.assertIn(f"server-start {cause}", factory_sandbox.take_notes())
+
     def test_commands_get_a_lower_process_limit_than_the_server(self):
         self.checkout()
         agent = self.agent()

@@ -3,8 +3,10 @@ import ctypes
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -16,7 +18,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from oc_box import factory_agent
+from oc_box import activity_log, factory_agent
 from oc_box import factory_sandbox as sandbox
 
 
@@ -373,6 +375,66 @@ class PolicyTests(unittest.TestCase):
                 client.close()
             self.assertTrue(serving.is_alive())
         self.assertTrue(slots.acquire(timeout=10))  # no slot was lost
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        sandbox.take_notes()
+        sandbox._NOTED.clear()
+
+    def test_a_failed_step_keeps_the_step_and_errno_only(self):
+        with self.assertRaises(sandbox.Refused) as raised:
+            with sandbox._step("setup", "walk"):
+                raise OSError(errno.EIO, "SYNTHETIC-MESSAGE", "/SYNTHETIC/path")
+        refused = raised.exception
+        self.assertEqual(str(refused), sandbox.REASONS["setup"])
+        self.assertEqual(refused.report(), b"refused setup walk EIO\n")
+
+    def test_causes_are_words_from_closed_sets(self):
+        class Odd(Exception):
+            pass
+
+        for error, cause in (
+            (ValueError("SYNTHETIC-MESSAGE"), "ValueError"),
+            (Odd("SYNTHETIC-MESSAGE"), "other"),
+            (socket.timeout(), "timeout"),
+            (OSError("no errno"), "OSError"),
+        ):
+            self.assertEqual(sandbox.cause_of(error), cause)
+        for status, cause in (
+            (134, "SIGABRT"),
+            (-9, "SIGKILL"),
+            (3, "exit"),
+            (None, "closed"),
+        ):
+            self.assertEqual(sandbox.exit_cause(status), cause)
+
+    def test_a_repeating_failure_is_kept_only_a_few_times(self):
+        for _ in range(10):
+            sandbox.note("server-request", "timeout")
+        self.assertEqual(sandbox.take_notes(), ["server-request timeout"] * 3)
+        self.assertEqual(sandbox.take_notes(), [])
+
+    def test_the_journal_knows_every_step_and_cause_that_can_be_noted(self):
+        folder = Path(sandbox.__file__).parent
+        source = "".join(
+            (folder / name).read_text()
+            for name in ("factory_sandbox.py", "factory_agent.py", "factory_engine.py")
+        )
+        steps = set(sandbox.REASONS)
+        for pattern in (
+            r'_step\("[a-z]+", "([a-z-]+)"\)',
+            r'note\(\s*"([a-z-]+)"',
+            r'Refused\("[a-z]+", "([a-z-]+)"',
+            r'code, step = "[a-z]+", "([a-z-]+)"',
+        ):
+            steps.update(re.findall(pattern, source))
+        self.assertGreater(len(steps), 20)
+        self.assertEqual(steps - activity_log.FACTORY_STEPS, set())
+        causes = {*sandbox._EXCEPTIONS, *errno.errorcode.values()}
+        causes |= {number.name for number in signal.Signals}
+        causes |= set("check timeout closed exit invalid http other".split())
+        self.assertEqual(causes - activity_log.FACTORY_CAUSES, set())
 
 
 class SystemCallFilterTests(unittest.TestCase):
@@ -982,6 +1044,23 @@ class KernelSandboxTests(unittest.TestCase):
         # /proc still numbers processes as outside: tools that look up their own
         # or a child's ID there (ps, pkill, psutil) do not work in the sandbox.
         self.assertEqual(output.decode().split(), ["143", "-15", "unknown", "False"])
+
+    def test_a_failed_launch_says_which_step_and_why(self):
+        sandbox.take_notes()
+        sandbox._NOTED.clear()
+        for changes, step in (
+            ({"cwd": str(self.agent_dir / "absent")}, "command"),
+            ({"argv": ["/absent/program"]}, "exec"),
+        ):
+            with self.subTest(step):
+                with self.assertRaises(sandbox.Refused) as raised:
+                    self.launch({**self.spec(["/bin/true"]), **changes})
+                refused = raised.exception
+                self.assertEqual(
+                    (refused.code, refused.step, refused.cause),
+                    ("setup", step, "ENOENT"),
+                )
+                self.assertEqual(sandbox.take_notes(), [f"{step} ENOENT"])
 
     def test_the_command_limit_cannot_be_changed_from_inside(self):
         script = (

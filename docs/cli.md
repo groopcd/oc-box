@@ -2943,6 +2943,11 @@ running workspace is needed. The command does not create, trim or rotate logs,
 start a container, or modify the workspace registry, project files or session
 history. It does not read Podman output or native OpenCode logfiles.
 
+When a Factory sandbox or agent server fails, the journal gets a `factory.failed`
+line that names only the step and an errno, signal or fixed word, such as
+`step=server-start cause=SIGABRT`. Include these lines when you report a problem.
+They are kept beside the activity files and are not sent to journald.
+
 Use `oc-box logs --tail` for the preparation view: container creation and
 image pulls, baseline packages, runtime tools, the matching OpenCode CLI, and
 plugin dependencies. It shows task starts and results, with elapsed time and

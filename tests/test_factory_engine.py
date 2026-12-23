@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from oc_box import factory_engine, factory_orch_host, factory_relay
+from oc_box import factory_engine, factory_orch_host, factory_relay, factory_sandbox
 from oc_box import factory_orch_protocol as protocol
 
 PASSWORD = "synthetic-server-password"
@@ -227,6 +227,20 @@ class RemovalTests(unittest.TestCase):
                     self.assertTrue(os.path.isdir(engine.run_dir))
                     self.assertEqual(engine.op_end({"keep": keep}), reply)
                     self.assertEqual(os.path.isdir(engine.run_dir), keep)
+
+
+class FailureNoteTests(unittest.TestCase):
+    def test_the_engine_sends_what_failed_with_its_next_message(self):
+        factory_sandbox.take_notes()
+        factory_sandbox._NOTED.clear()
+        sink = io.BytesIO()
+        engine = factory_engine.Engine(sink)
+        factory_sandbox.note("walk", "ENOENT")
+        engine.send({"seq": 1, "ok": True, "data": {}})
+        engine.send({"seq": 2, "ok": True, "data": {}})
+        first, second = map(json.loads, sink.getvalue().splitlines())
+        self.assertEqual(first["diagnostics"], ["walk ENOENT"])
+        self.assertNotIn("diagnostics", second)
 
 
 class CredentialTests(unittest.TestCase):

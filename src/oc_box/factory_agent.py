@@ -90,8 +90,8 @@ REASONS = {
 
 
 class AgentError(Exception):
-    def __init__(self, code):
-        self.code = code
+    def __init__(self, code, cause=None):
+        self.code, self.cause = code, cause  # see factory_sandbox.note
         super().__init__(REASONS[code])
 
 
@@ -669,6 +669,7 @@ class Agent:
     def _reap(self, *gids):
         for gid in gids or list(self._gids):
             if not reap(gid):
+                factory_sandbox.note("reap", "timeout")
                 raise AgentError("survivors")
             self._gids.discard(gid)
 
@@ -1012,8 +1013,10 @@ class Agent:
                 self._discard_output(self._server.stdout)
             query = urlencode({"location[directory]": self.clone})
             self._json("GET", "/api/location?" + query)
-        except BaseException:
+        except BaseException as error:
             stopped = self._cancelled or stops != self._stops
+            if not stopped and isinstance(error, AgentError):
+                factory_sandbox.note("server-start", error.cause or "other")
             self.stop()
             if stopped:
                 raise AgentError("stopped") from None
@@ -1078,11 +1081,11 @@ class Agent:
             while b"\n" not in received:
                 left = deadline - time.monotonic()
                 if left <= 0 or len(received) > 65536:
-                    raise AgentError("server")
+                    raise AgentError("server", "timeout" if left <= 0 else "invalid")
                 if select.select([descriptor], [], [], min(left, 1))[0]:
                     chunk = os.read(descriptor, 4096)
                     if not chunk:
-                        raise AgentError("server")
+                        raise AgentError("server", self._ending())
                     received += chunk
         finally:
             os.close(descriptor)
@@ -1107,12 +1110,22 @@ class Agent:
         server = self._server  # ``stop`` may run in another thread
         return server is not None and server.poll() is None
 
+    def _ending(self):
+        """How the server that stopped answering ended, for the diagnostics."""
+        server, status = self._server, None
+        if server is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                status = server.wait(2)
+        return factory_sandbox.exit_cause(status)
+
     def request(self, method, path, body=None, *, timeout=60, limit=_REPLY_LIMIT):
         """One bounded request to the agent's server; its reply is untrusted."""
         self._require("running")
         # The agent could kill its server and listen in its place.
         if not self.alive:
-            raise AgentError("server")
+            cause = self._ending()
+            factory_sandbox.note("server-exit", cause)
+            raise AgentError("server", cause)
         token = base64.b64encode(f"opencode:{self._password}".encode()).decode()
         connection = _UnixHTTP(os.path.join(self._ctl, "api.sock"), timeout)
         # A reply that trickles in would otherwise outlive the socket timeout.
@@ -1122,6 +1135,7 @@ class Agent:
         )
         watchdog.daemon = True
         watchdog.start()
+        started, stops = time.monotonic(), self._stops
         try:
             connection.request(
                 method,
@@ -1137,8 +1151,12 @@ class Agent:
             if len(data) > limit:
                 raise AgentError("api")
             return response.status, data
-        except (OSError, http.client.HTTPException, ValueError):
-            raise AgentError("api") from None
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            late = time.monotonic() - started >= timeout
+            cause = "timeout" if late else factory_sandbox.cause_of(error)
+            if stops == self._stops:  # not because the agent was stopped
+                factory_sandbox.note("server-request", cause)
+            raise AgentError("api", cause) from None
         finally:
             watchdog.cancel()
             connection.close()
@@ -1150,7 +1168,9 @@ class Agent:
         except (ValueError, RecursionError):
             value = None
         if not isinstance(value, dict):
-            raise AgentError("api")
+            cause = "http" if status != 200 else "invalid"
+            factory_sandbox.note("server-request", cause)
+            raise AgentError("api", cause)
         return value
 
     def _session_path(self, session, suffix="", base="/api/session/"):
@@ -1230,6 +1250,9 @@ class Agent:
                 factory_sandbox.end(process)
             server, self._server = self._server, None
             if server is not None:
+                if server.poll() not in (None, 0):  # it died by itself
+                    cause = factory_sandbox.exit_cause(server.poll())
+                    factory_sandbox.note("server-exit", cause)
                 with contextlib.suppress(OSError):
                     server.stdin.close()
                 with contextlib.suppress(subprocess.TimeoutExpired):

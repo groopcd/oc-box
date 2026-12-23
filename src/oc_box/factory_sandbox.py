@@ -9,6 +9,7 @@ This file is the enforcement boundary. It is stdlib-only and, when run as the
 launcher, imports no sibling module (isolated mode hides this directory).
 """
 
+import collections
 import contextlib
 import ctypes
 import errno
@@ -120,21 +121,92 @@ _START_TIMEOUT = 60
 
 
 class Refused(Exception):
-    """A required sandbox property is unavailable. Carries only a fixed code."""
+    """A required sandbox property is unavailable.
 
-    def __init__(self, code):
+    The message is fixed by ``code``. ``step`` and ``cause`` say what failed, for
+    a bug report: words from closed sets, never a path, argument or value.
+    """
+
+    def __init__(self, code, step=None, cause="check"):
         self.code = code if code in REASONS else "setup"
+        self.step, self.cause = step or self.code, cause
         super().__init__(REASONS[self.code])
+
+    def report(self):
+        """The line the launcher sends to whoever started it."""
+        return f"refused {self.code} {self.step} {self.cause}\n".encode()
 
 
 @contextlib.contextmanager
-def _step(code):
+def _step(code, step=None):
     try:
         yield
     except Refused:
         raise
-    except Exception:
-        raise Refused(code) from None
+    except Exception as error:
+        raise Refused(code, step or code, cause_of(error)) from None
+
+
+# ---- diagnostics ----------------------------------------------------------------
+# What failed, for a bug report: a step, and an errno, signal or exception name.
+# Never a message, path, argument or value. ``activity_log`` keeps the same closed
+# sets and records nothing outside them.
+_EXCEPTIONS = frozenset(
+    {
+        "OSError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "RuntimeError",
+        "MemoryError",
+        "RecursionError",
+        "UnicodeDecodeError",
+        "JSONDecodeError",
+        "RemoteDisconnected",
+        "BadStatusLine",
+        "IncompleteRead",
+    }
+)
+_NOTES = collections.deque(maxlen=32)
+_NOTED = collections.Counter()
+_NOTING = threading.Lock()
+
+
+def cause_of(error):
+    if isinstance(error, TimeoutError):  # including a socket's
+        return "timeout"
+    if isinstance(error, OSError) and error.errno in errno.errorcode:
+        return errno.errorcode[error.errno]
+    name = type(error).__name__
+    return name if name in _EXCEPTIONS else "other"
+
+
+def exit_cause(status):
+    """How a launch or server ended: a signal's name, or "exit"."""
+    if status is None:
+        return "closed"
+    number = -status if status < 0 else status - 128
+    if number > 0:
+        with contextlib.suppress(ValueError):
+            return signal.Signals(number).name
+    return "exit"
+
+
+def note(step, cause):
+    """Keep a failure until ``take_notes``; one that repeats only a few times."""
+    with _NOTING:
+        if _NOTED[step, cause] < 3:
+            _NOTED[step, cause] += 1
+            _NOTES.append(f"{step} {cause}")
+
+
+def take_notes():
+    with _NOTING:
+        notes = list(_NOTES)
+        _NOTES.clear()
+    return notes
 
 
 _libc = None
@@ -839,10 +911,11 @@ def _start_forwarder(forwards, api_fd, server_port, unrelated):
     ready_read, ready_write = os.pipe()
     if os.fork():
         os.close(ready_write)
-        reply = os.read(ready_read, 32)
+        reply = os.read(ready_read, 64)
         os.close(ready_read)
         if reply != b"ready":
-            raise Refused(reply.decode() or "network")
+            code, _, cause = reply.decode().partition(" ")
+            raise Refused(code or "network", "forwarder", cause or "closed")
         return
     step = "network"
     try:
@@ -887,8 +960,8 @@ def _start_forwarder(forwards, api_fd, server_port, unrelated):
         os.close(ready_write)
         while True:
             signal.pause()
-    except Exception:
-        os.write(ready_write, step.encode())
+    except Exception as error:
+        os.write(ready_write, f"{step} {cause_of(error)}".encode())
     finally:
         os._exit(1)
 
@@ -938,7 +1011,7 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
     try:
         # Process 1 ignores signals from inside that it has no handler for.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        with _step("setup"):
+        with _step("setup", "init"):
             # The launcher has no Landlock domain, so this signal is delivered.
             _prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
             if _gone(launcher) or _gone(owner):
@@ -950,15 +1023,15 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
                 spec.get("server_port"),
                 [report_fd, owner, launcher],
             )
-        with _step("setup"):
+        with _step("setup", "init"):
             go_read, go_write = os.pipe()
             command = os.fork()
         if not command:
-            with _step("setup"):
+            with _step("setup", "command"):
                 for descriptor in (go_write, owner, launcher):
                     os.close(descriptor)
                 if os.read(go_read, 1) != b"g":
-                    os._exit(1)
+                    raise Refused("setup", "command", "closed")
                 os.close(go_read)
                 for descriptor in (
                     *forwards.values(),
@@ -966,7 +1039,7 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
                 ):
                     os.close(descriptor)
             return
-        with _step("setup"):
+        with _step("setup", "init"):
             for descriptor in (
                 go_read,
                 report_fd,
@@ -980,7 +1053,7 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
             _apply_landlock([])  # no files, and no signals out of its own domain
         with _step("seccomp"):
             install_seccomp(seccomp_program())
-        with _step("setup"):
+        with _step("setup", "init"):
             os.write(go_write, b"g")
             os.close(go_write)
         command_fd = os.pidfd_open(command)
@@ -996,9 +1069,11 @@ def _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd):
                     if pid == command:
                         os._exit(_exit_code(status))
     except Refused as refused:
-        os.write(report_fd, f"refused {refused.code}\n".encode())
+        os.write(report_fd, refused.report())
         os._exit(REFUSED_EXIT)
-    except BaseException:
+    except BaseException as error:
+        with contextlib.suppress(OSError):  # closed once the command is on its way
+            os.write(report_fd, Refused("setup", "init", cause_of(error)).report())
         os._exit(1)
 
 
@@ -1020,11 +1095,11 @@ def enter(spec, report_fd):
     agent_dir, project, home = spec["agent_dir"], spec["project"], spec["home"]
     with _step("layout"):
         check_layout(agent_dir, project, home)
-    with _step("setup"):
+    with _step("setup", "descriptors"):
         api_fd, owner = spec.get("api_fd"), spec["owner_fd"]
         _close_other_descriptors({0, 1, 2, report_fd, api_fd, owner})
         if any(os.isatty(descriptor) for descriptor in (0, 1, 2)):
-            raise Refused("setup")
+            raise Refused("setup", "descriptors")
         if os.getsid(0) != os.getpid():
             os.setsid()
         os.chdir("/")
@@ -1034,6 +1109,7 @@ def enter(spec, report_fd):
             # Under memory pressure agents should go before the user's session.
             with open("/proc/self/oom_score_adj", "w") as handle:
                 handle.write("500")
+    with _step("setup", "paths"):
         forwards = {
             int(port): os.open(path, os.O_PATH)
             for port, path in spec.get("forward", {}).items()
@@ -1041,6 +1117,7 @@ def enter(spec, report_fd):
         toolchains = toolchain_dirs(home, project)
         with open("/proc/self/mountinfo") as handle:
             points = mount_points(handle.read())
+    with _step("setup", "walk"):
         # (path, is a folder, whether the mask is the only thing that hides it)
         masked = [(path, os.path.isdir(path), True) for path in foreign_mounts(points)]
         for root in GUARDED_DIRS:
@@ -1076,7 +1153,7 @@ def enter(spec, report_fd):
         )
     with _step("network"):
         _loopback_up()
-    with _step("setup"):
+    with _step("setup", "fork"):
         launcher = os.pidfd_open(os.getpid())
         first = os.fork()
     if first:
@@ -1091,7 +1168,7 @@ def enter(spec, report_fd):
             ],
         )
     _run_first_process(spec, forwards, api_fd, owner, launcher, report_fd)
-    with _step("setup"):
+    with _step("setup", "command"):
         resource.setrlimit(resource.RLIMIT_NPROC, (command_limit, command_limit))
         os.setsid()  # its own process group, apart from the launcher's
         _drop_capabilities()
@@ -1106,7 +1183,7 @@ def enter(spec, report_fd):
         )
     with _step("seccomp"):
         install_seccomp(seccomp_program())
-    with _step("setup"):
+    with _step("setup", "command"):
         os.chdir(spec["cwd"])
 
 
@@ -1182,8 +1259,20 @@ def spawn(spec, *, pass_fds=(), **popen):
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream:
                 stream.close()
-        match = re.search(rb"refused ([a-z]{1,16})\n", report)
-        raise Refused(match[1].decode() if match else "setup")
+        match = re.search(
+            rb"refused ([a-z]{1,16}) ([a-z-]{1,16}) ([A-Za-z0-9-]{1,32})\n", report
+        )
+        if match:
+            code, step, cause = (part.decode() for part in match.groups())
+        else:  # it ended, or hung, without saying why
+            code, step = "setup", "launch"
+            late = time.monotonic() >= deadline
+            cause = "timeout" if late else exit_cause(process.returncode)
+        note(step, cause)
+        raise Refused(code, step, cause)
+    except OSError as error:
+        note("launch", cause_of(error))
+        raise
     finally:
         os.close(spec_fd)
         os.close(report_read)
@@ -1196,15 +1285,15 @@ def main(argv):
     spec_fd, report_fd = int(argv[1]), int(argv[2])
     os.set_inheritable(report_fd, False)
     try:
-        with _step("setup"):
+        with _step("setup", "launch"):
             with os.fdopen(spec_fd, "rb") as handle:
                 spec = json.loads(handle.read())
         enter(spec, report_fd)
         os.write(report_fd, b"ready\n")
-        with _step("setup"):
+        with _step("setup", "exec"):
             os.execve(spec["argv"][0], spec["argv"], spec["env"])
     except Refused as refused:
-        os.write(report_fd, f"refused {refused.code}\n".encode())
+        os.write(report_fd, refused.report())
     return REFUSED_EXIT
 
 

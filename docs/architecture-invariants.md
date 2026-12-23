@@ -214,6 +214,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   empty; JSON Lines with no matches emits nothing. Preserve legitimate owned
   legacy state permissions while keeping log directories/files private. Reason
   codes and metric names use closed sets; metric values are bounded integers.
+  `factory.failed` rows carry only a closed-set step and cause, live in their own
+  ring so that older launchers never meet them, and are read with the activity.
   Never journal raw argv, errors, env, stdout/stderr, prompts, transcripts,
   pairing links, authentication, clipboard data, or other free-form text.
 - `logs --tail` reads an independent private preparation ring beneath the
@@ -356,6 +358,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     The lower limit comes from a launcher-written read-only file that bash reads
     (`BASH_ENV`), and the config pins bash; MCP, language and formatter servers
     and plugins do not go through it.
+  - Never discard the cause of a failed launch or server: `factory_sandbox.note`
+    keeps a step and an errno, signal or exception name, which the engine sends
+    to the host journal. Fixed user-facing codes and messages do not change.
   - The private copy holds only what is reachable from the pinned commit. Do not
     use a local clone: it copies staged and stashed content.
   - The only ways out are coordinator sockets (model relay, note tool, approved
