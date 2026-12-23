@@ -1099,6 +1099,21 @@ def _inspect_rollback_candidate(
         present_links.add(name)
     if not {"oc_box.py", "build-info.json", "docs", "completions"} <= present_links:
         return None
+    # An earlier release may ship files this installer no longer lists. Its
+    # other regular files are hidden bookkeeping and feature markers.
+    try:
+        for name in os.listdir(cand_fd):
+            if name.startswith(".") or name.endswith("-support.json"):
+                continue
+            entry_info = os.lstat(name, dir_fd=cand_fd)
+            if (
+                stat.S_ISREG(entry_info.st_mode)
+                and entry_info.st_uid == uid
+                and entry_info.st_dev == root_dev
+            ):
+                present_links.add(name)
+    except OSError:
+        return None
 
     assets = {}
     for folder, filename in (
@@ -1330,6 +1345,17 @@ def rollback_release(home, *, active_release, check=False):
                             os.unlink(name, dir_fd=target_fd)
                     except OSError:
                         pass
+            # Activating a newer release removed the links for files it no longer
+            # ships. Recreate the chosen release's, only where nothing exists.
+            for name in sorted(
+                present_links.difference(
+                    PROGRAM_FILES, ("build-info.json", "docs", "completions")
+                )
+            ):
+                try:
+                    os.symlink("current/" + name, name, dir_fd=target_fd)
+                except FileExistsError:
+                    pass
             # Reconcile saved feature preferences with the rolled-back release so
             # subsequent upgrades/reinstalls do not re-apply aborted changes.
             features_meta = _read_verified_file(
@@ -1554,6 +1580,8 @@ def install(
             # never lazy-loads modules from a half-updated or newer directory.
             wrapper = host_file_open_policy.launcher_bytes(release)
             current = target / "current"
+            # Read before activation; this includes what earlier releases linked.
+            present = sorted(entry.name for entry in target.iterdir())
             outputs[current] = _activate_link(
                 target / ".current-next",
                 current,
@@ -1564,7 +1592,10 @@ def install(
             # Preserve documented/legacy installed paths as pointers into the
             # current release, including build metadata and manual sources.
             selected_links = {*selected_files, "build-info.json", "docs", "completions"}
-            for name in (*PROGRAM_FILES, "build-info.json", "docs", "completions"):
+            # A name this release no longer ships is left dangling unless visited.
+            for name in dict.fromkeys(
+                (*PROGRAM_FILES, "build-info.json", "docs", "completions", *present)
+            ):
                 destination = target / name
                 if name in selected_links:
                     if destination.is_dir() and not destination.is_symlink():

@@ -1179,7 +1179,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 - **`install.py` (under `src/oc_box/`)**: Copies the launcher to
   `~/.local/share/oc-box` and creates `~/.local/bin/oc-box`.
 - **`installation.py`**: Staged immutable installed copies and launcher
-  activation.
+  activation. Activation also removes root links to files the new release no
+  longer ships, and only links whose target is exactly `current/<their name>`.
+  Rollback recreates the links for the files the chosen release actually has,
+  and only where nothing exists at that name.
 - **`updater.py` / `install.sh`**: Public GitHub upgrades and one-line
   bootstrap. Updates fetch the fixed public HTTPS upstream anonymously with
   sanitized Git configuration/environment. Never reuse publishing/provider
