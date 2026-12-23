@@ -6663,24 +6663,6 @@ for structured OAuth refresh-token records.  Existing copied/container
 config/auth secrets remain independent; changing credential mode does
 not revoke them.
 
-11.1 The oc-box agent skill
-===========================
-
-Every launch also adds an OpenCode skill named ‘oc-box’ to the
-container's global configuration, so an agent can answer questions about
-using oc-box without reading its source.  The skill is a short guide
-plus this manual and the other user guides, split by command, option and
-topic from the files installed with the running version.  A line in the
-launch note tells the agent to load it.
-
-‘oc-box’ commands run on the host and are not available inside the
-container; the skill says which command to run and what it keeps or
-destroys.  If your host configuration already has a skill named
-‘oc-box’, it is copied as usual and the built-in one is not added.  A
-standalone workspace keeps a skill you created under that name.  To stop
-agents loading it, deny the ‘skill’ action for ‘oc-box’ in your OpenCode
-permissions.
-
 On OpenCode 2.x, oc-box also sets ‘"disabled": true’ in ‘service.json’
 in the container's OpenCode config.  An ‘opencode’ command typed inside
 the container, such as ‘opencode api’, then uses its own temporary
@@ -6740,7 +6722,7 @@ are rewritten to ‘host.containers.internal’.  OAuth redirect URIs and
 shell commands are not rewritten.  Container localhost remains local to
 the container.
 
-11.2 Environment variables
+11.1 Environment variables
 ==========================
 
 ‘OC_BOX_STATE_HOME’ overrides the host workspace registry root.
@@ -6816,7 +6798,7 @@ environment inspection.  Copied configuration and auth can also contain
 secrets; only supply credentials the agent should use.  See SECURITY.md
 for the documented trust boundary.
 
-11.3 Native V2 provider and MCP environment references
+11.2 Native V2 provider and MCP environment references
 ======================================================
 
 Store values with ‘oc-box secrets set ANTHROPIC_API_KEY’ and ‘oc-box
@@ -6891,6 +6873,22 @@ container.  The launcher sets ‘OC_BOX_CONTAINER=1’,
 it, plus its private profile/config.  OpenCode's existing Bubblewrap
 plugin is disabled only for this launch; Podman is the environment
 boundary.  No OpenCode fork is installed.
+
+11.3 The oc-box agent skill
+===========================
+
+Every launch also adds an OpenCode skill named ‘oc-box-guide’ to the
+container's global configuration, so an agent can answer questions about
+using oc-box without reading its source.  The skill is a short guide
+plus this manual and the other user guides, split by command, option and
+topic from the files installed with the running version.  A line in the
+launch note tells the agent to load it.
+
+‘oc-box’ commands run on the host and are not available inside the
+container; the skill says which command to run and what it keeps or
+destroys.  The name is reserved for oc-box: skills of your own,
+including one named ‘oc-box’, are left as they are.  It is not added
+when your host configuration already uses that name.
 
 
 File: oc-box.info,  Node: Files,  Next: Exit status,  Prev: Configuration and environment,  Up: Top
@@ -7693,13 +7691,13 @@ Node: Sessions and recovery352714
 Node: Devices and host permissions359400
 Node: Resource reports361757
 Node: Configuration and environment364097
-Node: Files377780
-Node: Exit status388690
-Node: Examples390098
-Node: Troubleshooting392266
-Node: Installation and manuals404933
-Node: Authors and license415517
-Node: See also416124
+Node: Files377671
+Node: Exit status388581
+Node: Examples389989
+Node: Troubleshooting392157
+Node: Installation and manuals404824
+Node: Authors and license415408
+Node: See also416015
 
 End Tag Table
 

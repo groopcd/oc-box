@@ -6032,21 +6032,6 @@ environment variables, not replacements for structured OAuth refresh-token
 records. Existing copied/container config/auth secrets remain independent;
 changing credential mode does not revoke them.
 
-### The oc-box agent skill
-
-Every launch also adds an OpenCode skill named `oc-box` to the container's
-global configuration, so an agent can answer questions about using oc-box
-without reading its source. The skill is a short guide plus this manual and the
-other user guides, split by command, option and topic from the files installed
-with the running version. A line in the launch note tells the agent to load it.
-
-`oc-box` commands run on the host and are not available inside the container; the
-skill says which command to run and what it keeps or destroys. If your host
-configuration already has a skill named `oc-box`, it is copied as usual and the
-built-in one is not added. A standalone workspace keeps a skill you created under
-that name. To stop agents loading it, deny the `skill` action for `oc-box` in your
-OpenCode permissions.
-
 On OpenCode 2.x, oc-box also sets `"disabled": true` in `service.json` in the
 container's OpenCode config. An `opencode` command typed inside the container,
 such as `opencode api`, then uses its own temporary private server, which stops
@@ -6244,6 +6229,19 @@ The launcher sets `OC_BOX_CONTAINER=1`, `OPENCODE_DISABLE_SANDBOX=1`, and
 `OPENCODE_DISABLE_AUTOUPDATE=1` inside it, plus its private profile/config.
 OpenCode's existing Bubblewrap plugin is disabled only for this launch;
 Podman is the environment boundary. No OpenCode fork is installed.
+
+### The oc-box agent skill
+
+Every launch also adds an OpenCode skill named `oc-box-guide` to the container's
+global configuration, so an agent can answer questions about using oc-box
+without reading its source. The skill is a short guide plus this manual and the
+other user guides, split by command, option and topic from the files installed
+with the running version. A line in the launch note tells the agent to load it.
+
+`oc-box` commands run on the host and are not available inside the container; the
+skill says which command to run and what it keeps or destroys. The name is
+reserved for oc-box: skills of your own, including one named `oc-box`, are left as
+they are. It is not added when your host configuration already uses that name.
 
 ## Files
 

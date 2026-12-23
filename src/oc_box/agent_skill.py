@@ -14,13 +14,14 @@ if __package__:
 else:
     from paths import runtime_root, source_root
 
-SKILL_ID = "oc-box"
-# OpenCode takes a skill's ID from the folder holding SKILL.md. The outer folder
-# is oc-box's own, so a standalone sync can replace it without touching a skill
-# the user wrote (sync_config names the same folder).
-SKILL_DIR = "skills/oc-box-managed/" + SKILL_ID
+# A reserved ID: OpenCode picks one skill per ID and ranks this folder above a
+# user's ~/.claude, ~/.agents and project .claude skills, so "oc-box" would hide
+# a skill of theirs. sync_config owns the same folder.
+SKILL_ID = "oc-box-guide"
+SKILL_DIR = "skills/" + SKILL_ID
 GUIDE = "agent_skill.md"
 MANUAL = "cli.md"
+MANUAL_SOURCE = "docs/" + MANUAL
 # Shipped user manuals copied whole next to the split command reference.
 GUIDES = (
     "tui.md",
@@ -38,8 +39,9 @@ GUIDES = (
 SECURITY = "SECURITY.md"
 # ``##`` manual sections whose ``###`` headings each become one file.
 SPLIT_SECTIONS = {"Commands": "commands", "Options": "options"}
-ONLINE_DOCS = "https://github.com/groopcd/oc-box/blob/devel/docs/"
-_LINK = re.compile(r"\]\(([^)\s]*?)(#[^)\s]*)?\)")
+ONLINE = "https://github.com/groopcd/oc-box/blob/devel/"
+# Inline code is matched first so that example links inside it stay as written.
+_LINK = re.compile(r"(`[^`\n]*`)|\]\(([^)\s]*?)(#[^)\s]*)?\)")
 
 
 def _slug(title):
@@ -106,29 +108,47 @@ def split_manual(text):
     return pages, anchors
 
 
-def _relink(text, path, anchors):
-    """Keep manual links working from their new place under ``references/``."""
+def _relink(text, source, path, anchors):
+    """Keep links working when ``source`` moves to ``references/path``."""
 
     def replace(match):
-        target, anchor = match[1], match[2] or ""
-        if "://" in target or target.startswith("mailto:"):
+        code, target, anchor = match[1], match[2], match[3] or ""
+        if code or "://" in target or target.startswith("mailto:"):
             return match[0]
-        name = posixpath.basename(target)
-        if not target or name == MANUAL:
-            destination = anchors.get(anchor[1:], "index.md")
-        elif name in GUIDES:
-            destination = "guides/" + name
-        elif name == SECURITY:
-            destination = "guides/security.md"
+        if not target:
+            # A copied guide keeps its own anchors; manual ones may have moved.
+            destination = anchors.get(anchor[1:]) if source == MANUAL_SOURCE else None
+            if destination is None:
+                return match[0]
         else:
-            # Not shipped with the skill (screenshots, internal documents).
-            return "](" + ONLINE_DOCS + posixpath.normpath(target) + anchor + ")"
+            full = posixpath.normpath(
+                posixpath.join(posixpath.dirname(source), target)
+            )
+            if full == MANUAL_SOURCE:
+                destination = anchors.get(anchor[1:], "index.md")
+            elif full == SECURITY:
+                destination = "guides/security.md"
+            elif full.startswith("docs/") and full[5:] in GUIDES:
+                destination = "guides/" + full[5:]
+            else:
+                # Not shipped with the skill (screenshots, other documents).
+                return "](" + ONLINE + full + anchor + ")"
         if destination == path:
             return "](" + (anchor or posixpath.basename(path)) + ")"
         relative = posixpath.relpath(destination, posixpath.dirname(path) or ".")
         return "](" + relative + anchor + ")"
 
-    return _LINK.sub(replace, text)
+    fence, lines = None, []
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if fence:
+            fence = None if stripped.startswith(fence) else fence
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        else:
+            line = _LINK.sub(replace, line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _read(path):
@@ -145,19 +165,21 @@ def references(root):
     manual = _read(docs / MANUAL)
     pages, anchors = split_manual(manual) if manual else ({}, {})
     files = {
-        path: _relink("\n".join(lines).rstrip() + "\n", path, anchors)
+        path: _relink(
+            "\n".join(lines).rstrip() + "\n", MANUAL_SOURCE, path, anchors
+        )
         for path, (_, lines) in pages.items()
     }
     titles = {path: title for path, (title, _) in pages.items()}
     for source, name in (
-        *((docs / name, name) for name in GUIDES),
-        (base / SECURITY, "security.md"),
+        *(("docs/" + name, name) for name in GUIDES),
+        (SECURITY, "security.md"),
     ):
-        text = _read(source)
+        text = _read(base / source)
         if text is None:
             continue
         path = "guides/" + name
-        files[path] = _relink(text, path, anchors)
+        files[path] = _relink(text, source, path, anchors)
         titles[path] = next(
             (title for level, title, _ in _headings(text) if level == 1), name
         )

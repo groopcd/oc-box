@@ -76,11 +76,13 @@ class SkillContentTests(unittest.TestCase):
         self.assertRegex(frontmatter, r"(?m)^description: \S.{80,}$")
         self.assertIn("9.9.999", self.guide)
         self.assertNotIn("{{", self.guide)
-        # OpenCode names the skill after the folder holding SKILL.md, and the
-        # standalone sync must own the same outer folder the launcher writes.
-        self.assertEqual(posixpath.basename(agent_skill.SKILL_DIR), "oc-box")
-        outer = posixpath.basename(posixpath.dirname(agent_skill.SKILL_DIR))
-        self.assertIn(f'"{outer}"', Path(sync_config.__file__).read_text())
+        # A reserved ID, so it never hides a user's own "oc-box" skill; the
+        # standalone sync must own the same folder the launcher writes.
+        self.assertNotIn("env |", self.guide)
+        self.assertEqual(posixpath.basename(agent_skill.SKILL_DIR), "oc-box-guide")
+        self.assertIn(
+            f'"{agent_skill.SKILL_DIR}"', Path(sync_config.__file__).read_text()
+        )
 
     def test_guide_covers_every_command_and_names_nothing_else(self):
         # Commands are always written as code; prose may say "oc-box" freely.
@@ -113,15 +115,30 @@ class SkillContentTests(unittest.TestCase):
         for title in re.findall(r"(?m)^### (.+?)\s*$", commands):
             self.assertIn(title, sections)
             self.assertIn(title, titles)
+        headings = {
+            path: {
+                agent_skill._anchor(title)
+                for level, title, _ in agent_skill._headings(text)
+                if level
+            }
+            for path, text in self.references.items()
+        }
         for path, text in self.references.items():
-            for target in re.findall(r"\]\(([^)\s]+)\)", text):
-                if "://" in target or target.startswith(("#", "mailto:")):
+            prose = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1\s*$|`[^`\n]*`", "", text)
+            for target in re.findall(r"\]\(([^)\s]+)\)", prose):
+                if "://" in target or target.startswith("mailto:"):
                     continue
-                resolved = posixpath.normpath(
-                    posixpath.join(posixpath.dirname(path), target.split("#")[0])
+                name, _, anchor = target.partition("#")
+                resolved = (
+                    posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
+                    if name
+                    else path
                 )
                 with self.subTest(path=path, target=target):
                     self.assertIn(resolved, self.references)
+                    if anchor and not re.search(r"-\d+$", anchor):
+                        self.assertIn(anchor, headings[resolved])
+        self.assertNotIn("docs/docs/", "".join(self.references.values()))
 
     def test_splitting_ignores_headings_inside_code_blocks(self):
         pages, anchors = agent_skill.split_manual(
@@ -167,24 +184,34 @@ class SkillDeliveryTests(unittest.TestCase):
             for options in ({}, {"standalone": True}, {"history_only": True}):
                 with self.subTest(release=release, options=options):
                     members = _members(self.payload(release, **options))
-                    self.assertIn("name: oc-box", members[PREFIX + "SKILL.md"])
+                    self.assertIn("name: oc-box-guide", members[PREFIX + "SKILL.md"])
                     self.assertIn(PREFIX + "references/index.md", members)
                     note = members["AGENTS.md"]
-                    self.assertIn("Load the `oc-box` skill", note)
+                    self.assertIn("Load the `oc-box-guide` skill", note)
                     self.assertIn("run on the user's computer", note)
 
-    def test_a_host_skill_of_the_same_name_is_left_as_the_user_wrote_it(self):
-        for name in ("skills/oc-box/SKILL.md", "skills/oc-box.md"):
+    def test_user_skills_are_kept_and_the_built_in_yields_its_own_name(self):
+        for name, added in (
+            ("skills/oc-box/SKILL.md", True),
+            ("skills/oc-box.md", True),
+            ("skills/oc-box-guide/SKILL.md", False),
+            ("skills/oc-box-guide.md", False),
+            ("skills", False),
+        ):
             with self.subTest(name=name):
                 target = self.host / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("# Mine\n")
                 members = _members(self.payload())
-                mine = {k: v for k, v in members.items() if k.startswith("skills/")}
-                self.assertEqual(mine, {name: "# Mine\n"})
+                self.assertEqual(members[name], "# Mine\n")
+                self.assertEqual(PREFIX + "references/index.md" in members, added)
                 target.unlink()
+                if (self.host / "skills").is_dir():
+                    for leftover in sorted((self.host / "skills").rglob("*"))[::-1]:
+                        leftover.rmdir()
+                    (self.host / "skills").rmdir()
 
-    def test_standalone_sync_updates_its_own_skill_and_keeps_a_user_skill(self):
+    def test_standalone_sync_updates_the_skill_and_never_fails_on_odd_paths(self):
         def sync(home, text):
             sync_config.sync_config(
                 home,
@@ -199,39 +226,36 @@ class SkillDeliveryTests(unittest.TestCase):
             )
 
         home = self.root / "managed"
-        skill = home / ".config/opencode" / agent_skill.SKILL_DIR
+        config = home / ".config/opencode"
+        (config / "skills/oc-box").mkdir(parents=True)
+        (config / "skills/oc-box/SKILL.md").write_text("mine\n")
         sync(home, "old")
         sync(home, "new")
+        skill = config / agent_skill.SKILL_DIR
         self.assertIn("new", (skill / "SKILL.md").read_text())
         self.assertEqual(
             sorted(p.name for p in (skill / "references").iterdir()), ["new.md"]
         )
-        for kind in ("directory", "file", "link", "linked-skills-folder"):
+        self.assertEqual((config / "skills/oc-box/SKILL.md").read_text(), "mine\n")
+
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        for kind in ("skills-file", "skills-link", "guide-file", "guide-link"):
             with self.subTest(kind=kind):
                 home = self.root / kind
-                skills = home / ".config/opencode/skills"
-                if kind == "linked-skills-folder":
-                    (self.root / "shared").mkdir()
-                    skills.parent.mkdir(parents=True)
-                    skills.symlink_to(self.root / "shared")
+                config = home / ".config/opencode"
+                config.mkdir(parents=True)
+                odd = config / (
+                    "skills" if kind.startswith("skills") else agent_skill.SKILL_DIR
+                )
+                odd.parent.mkdir(exist_ok=True)
+                if kind.endswith("file"):
+                    odd.write_text("mine\n")
                 else:
-                    skills.mkdir(parents=True)
-                if kind == "linked-skills-folder":
-                    mine = self.root / "shared/keep.md"
-                elif kind == "directory":
-                    (skills / "oc-box").mkdir()
-                    mine = skills / "oc-box/SKILL.md"
-                elif kind == "file":
-                    mine = skills / "oc-box.md"
-                else:
-                    (self.root / "elsewhere").mkdir()
-                    (skills / "oc-box").symlink_to(self.root / "elsewhere")
-                    mine = self.root / "elsewhere/SKILL.md"
-                mine.write_text("mine\n")
+                    odd.symlink_to(elsewhere)
                 sync(home, "new")
-                self.assertEqual(mine.read_text(), "mine\n")
-                # No second skill of the same name is added beside the user's.
-                self.assertFalse((skills / "oc-box-managed").exists())
+                self.assertTrue(odd.is_symlink() or odd.read_text() == "mine\n")
+                self.assertEqual(list(elsewhere.iterdir()), [])
 
 
 if __name__ == "__main__":

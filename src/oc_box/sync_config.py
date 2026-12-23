@@ -834,12 +834,13 @@ def _sync_standalone_config(
 
     # Validate owned paths before mutating so symlink refusals leave state intact.
     owned_dirs_to_remove = []
-    # Replace oc-box's built-in skill, never beside a user's own "oc-box".
-    skills = config / "skills"
-    linked = skills.is_symlink()
-    own = linked or any((skills / n).exists() for n in ("oc-box", "oc-box.md"))
-    managed = () if linked else ("skills/oc-box-managed",)
-    for owned_dir in _STANDALONE_OWNED_DIRS + managed:
+    # The built-in skill; left out where "skills" or its folder is not a folder.
+    guide = "skills/oc-box-guide"
+    usable = not any(
+        p.is_symlink() or (p.exists() and not p.is_dir())
+        for p in (config / "skills", config / guide)
+    )
+    for owned_dir in _STANDALONE_OWNED_DIRS + ((guide,) if usable else ()):
         target_dir = _safe_target(owned_dir)
         if target_dir.exists():
             if not stat.S_ISDIR(target_dir.lstat().st_mode):
@@ -865,7 +866,7 @@ def _sync_standalone_config(
     written_relpaths = set()
     for member in members:
         name = member.name
-        if name in DEPENDENCY_FILES or (own and "oc-box-managed" in name):
+        if name in DEPENDENCY_FILES or (not usable and name.startswith(guide)):
             continue
         if name == "AGENTS.md":
             payload_text = archive.extractfile(member).read().decode("utf-8")

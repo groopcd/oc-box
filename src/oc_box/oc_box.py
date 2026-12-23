@@ -4367,18 +4367,21 @@ def config_archive(
             from . import agent_skill
         else:
             import agent_skill
-        # A skill of the same name from the host config is the user's to keep.
-        host_skill = any(
-            name in ("skills/oc-box.md", "skill/oc-box.md")
-            or name.startswith(("skills/oc-box/", "skill/oc-box/"))
+        # Leave the built-in out if the host config has a file called "skills" or
+        # already uses its reserved name; either would break the container copy.
+        reserved = agent_skill.SKILL_DIR
+        taken = any(
+            name in ("skills", reserved, reserved + ".md")
+            or name.startswith(reserved + "/")
             for name in added
         )
-        skill = {} if host_skill else agent_skill.skill_files(PACKAGE)
+        skill = {} if taken else agent_skill.skill_files(PACKAGE)
         for name, content in skill.items():
             add_bytes(name, content)
         skill_note = (
-            " Load the `oc-box` skill before answering questions about using oc-box."
-            if skill or host_skill
+            f" Load the `{agent_skill.SKILL_ID}` skill before answering questions"
+            " about using oc-box."
+            if skill
             else ""
         )
         note = (
