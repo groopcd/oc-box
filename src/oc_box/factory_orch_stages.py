@@ -49,14 +49,21 @@ _REFUSALS = {
     "symlink": "Unsafe symbolic link",
     "submodule": "Submodules cannot be applied",
     "bare": "Looks like a hidden Git repository",
-    "attributes": "Access rules cannot be kept",
+    "attributes": "Not applied: access rules or attributes cannot be kept",
     "limit": "Too large or deeply nested to apply",
     "interrupted": "Recover the unfinished apply first",
     "unsafe": "Unsafe path",
     "filesystem": "Files cannot be replaced safely",
     "busy": "Another apply is running",
     "failed": "Writing failed; nothing changed",
+    "digest": "Not applied: the stored changes are not the ones shown",
+    "repository": "This checkout cannot be changed here",
 }
+# Refusals that mean the checkout no longer fits. The surfaces explain these as a
+# moved HEAD, a merge or rebase, or changed files, so no other refusal may be one.
+_CHECKOUT_REFUSALS = frozenset(
+    "moved operation dirty untracked symlink submodule bare unsafe interrupted".split()
+)
 
 
 class _End(Exception):
@@ -551,7 +558,8 @@ def run_apply(ctx):
     """Apply the approved head. Only ever called on the user's request.
 
     Never repeated here: an unclear result is ``uncertain``. ``("ready",
-    "checkout")`` means the checkout no longer fits and was not changed.
+    "checkout")`` means the checkout no longer fits and was not changed. Any
+    other ``ready`` reason was refused for itself, as the stage's detail says.
     """
     ctx.progress("apply", "Writing the changes into your checkout")
     state = error = None
@@ -575,11 +583,12 @@ def run_apply(ctx):
             return Outcome("failed", "artifact")
         return Outcome("ready", error if error in protocol.REASONS else "engine")
     if state == "refused":
-        detail = _REFUSALS.get(reply.get("code"), "Apply was refused")
+        code = reply.get("code")
+        detail = _REFUSALS.get(code, "Apply was refused")
         if paths := reply.get("paths"):
             detail = f"{detail}: {paths[0]}"
         ctx.progress("apply", protocol.clip(detail, protocol.DETAIL_BYTES, shown=True))
-        return Outcome("ready", "checkout")
+        return Outcome("ready", "checkout" if code in _CHECKOUT_REFUSALS else code)
     detail = "Unclear result: check your checkout"
     if state == "uncertain" and reply.get("code") == "incomplete":
         detail = "Not every file was restored; recover the apply"

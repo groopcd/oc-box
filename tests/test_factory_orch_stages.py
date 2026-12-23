@@ -1012,11 +1012,53 @@ class ApplyOutcomeTests(SeamFixture):
                 self.assertEqual(stages.run_recover(self.ctx).state, expected)
                 self.assert_checkout_untouched()
 
+    def test_an_attribute_failure_is_not_reported_as_a_changed_checkout(self):
+        path = self.project / "app.py"
+        os.setxattr(path, "user.note", b"keep")
+        real = os.setxattr
+
+        def refuse(target, name, *args):
+            if name == "user.note":
+                raise PermissionError(13, "Permission denied")
+            return real(target, name, *args)
+
+        with unittest.mock.patch.object(os, "setxattr", refuse):
+            self.assertEqual(stages.run_apply(self.ctx), ("ready", "attributes", None))
+        self.assertEqual(
+            self.ctx.details[-1],
+            (
+                "apply",
+                "Not applied: access rules or attributes cannot be kept: app.py",
+            ),
+        )
+        self.assert_checkout_untouched()
+
+    def test_only_refusals_about_the_checkout_block_it(self):
+        for code in (
+            "moved operation dirty untracked symlink submodule bare unsafe "
+            "interrupted attributes filesystem limit busy failed digest repository"
+        ).split():
+            with self.subTest(code=code):
+                reply = {"state": "refused", "code": code}
+                self.ctx.engine = lambda op, args, timeout, reply=reply: reply
+                about_checkout = (
+                    code
+                    in (
+                        "moved operation dirty untracked symlink submodule bare "
+                        "unsafe interrupted"
+                    ).split()
+                )
+                self.assertEqual(
+                    stages.run_apply(self.ctx),
+                    ("ready", "checkout" if about_checkout else code, None),
+                )
+                self.assertNotEqual(self.ctx.details[-1][1], "Apply was refused")
+
     def test_only_what_was_shown_is_written(self):
         path = Path(self.box.run_dir, "combined.json")
         state = json.loads(path.read_text())
         path.write_text(json.dumps({**state, "digest": "0" * 64}))
-        self.assertEqual(stages.run_apply(self.ctx), ("ready", "checkout", None))
+        self.assertEqual(stages.run_apply(self.ctx), ("ready", "digest", None))
         self.assert_checkout_untouched()
 
     def test_an_unconfirmed_call_is_uncertain_and_not_repeated(self):

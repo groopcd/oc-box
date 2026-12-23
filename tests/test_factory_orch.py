@@ -932,6 +932,18 @@ class ApplyTests(OrchestratorCase):
         self.apply_run(run_id)  # retrying clears it
         self.in_state(run_id, "applied")
 
+    def test_a_refusal_that_is_not_about_the_checkout_does_not_blame_it(self):
+        run_id = self.ready()
+        self.outcomes = [("ready", "attributes")]
+        self.apply_run(run_id)
+        self.until(lambda: len(self.applied) == 1)
+        run = self.until(lambda: (r := self.view(run_id))["state"] == "ready" and r)
+        self.assertEqual(run["result"]["apply"]["blockers"], [])
+        self.assertTrue(run["result"]["apply"]["allowed"])
+        self.assertNotIn("checkout", run["summary"])
+        self.apply_run(run_id)
+        self.in_state(run_id, "applied")
+
     def test_failed_checks_cannot_be_applied(self):
         run_id = self.ready(check="failed")
         run = self.view(run_id)
