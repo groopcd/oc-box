@@ -482,11 +482,8 @@ class CopilotRoute(ModelRoute):
             send["Copilot-Vision-Request"] = "true"
         if self.api == "anthropic":
             send["anthropic-version"] = "2023-06-01"
-            betas = [
-                beta
-                for beta in (agent.get("anthropic-beta") or "").split(",")
-                if beta in _COPILOT_BETAS
-            ]
+            offered = (agent.get("anthropic-beta") or "").split(",")
+            betas = [b.strip() for b in offered if b.strip() in _COPILOT_BETAS]
             if betas:
                 send["anthropic-beta"] = ",".join(betas)
         return send
@@ -711,7 +708,9 @@ _RUN_BUDGETS = {}
 class Budget:
     """Model requests and tokens that one agent, or all agents of a run, may use.
 
-    ``exhausted`` becomes "requests" or "tokens" after the first refusal.
+    ``exhausted`` becomes "requests" or "tokens" once a refusal shows that the
+    budget cannot cover another ordinary request. A request that is only refused
+    for asking too much leaves it unset.
     """
 
     def __init__(self, requests=AGENT_REQUESTS, tokens=AGENT_TOKENS):
@@ -740,27 +739,31 @@ def run_budget(run):
         return _RUN_BUDGETS[run]
 
 
-def _admit(budgets, cost, worst):
+def _admit(budgets, cost, worst, usual):
     """Count one request against the agent's and the run's budget, or neither.
 
-    ``cost`` bounds what this request may use and ``worst`` what any request to
-    this model may use. Requests run in parallel only while the budget covers each
+    ``cost`` bounds what this request may use, ``worst`` what any request to this
+    model may use, and ``usual`` is this one without what it asks for beyond the
+    model's limits. Requests run in parallel only while the budget covers each
     of them at its worst, so parallel requests cannot overshoot it together.
     Returns the function that replaces the hold with the real cost.
     """
     with _SPENDING:
         for scope, budget in zip(("", "run-"), budgets):
+            spent = True
             if budget.used_requests >= budget.requests:
                 kind = "requests"
             elif budget.used_tokens + cost > budget.tokens:
                 kind = "tokens"
+                spent = budget.used_tokens + usual > budget.tokens
             elif budget.reserved and (
                 budget.used_tokens + budget.reserved + worst > budget.tokens
             ):
                 raise Refusal(f"{scope}budget-wait")  # retry when one has settled
             else:
                 continue
-            budget.exhausted = kind
+            if spent:
+                budget.exhausted = kind
             raise Refusal(f"{scope}budget-{kind}")
         for budget in budgets:
             budget.used_requests += 1
@@ -777,9 +780,9 @@ def _admit(budgets, cost, worst):
 
 
 def _reservation(route, path, body):
-    """What one request may cost, and what any request to this model may cost."""
+    """The ``cost``, ``worst`` and ``usual`` tokens of one request; see ``_admit``."""
     if path.endswith("/count_tokens"):
-        return 0, 0
+        return 0, 0, 0
     request = json.loads(body)
     # Never below the model's own limit, whatever the request names.
     output = max(
@@ -788,7 +791,8 @@ def _reservation(route, path, body):
     )
     # Two bytes a token is well below what text and code average.
     cost = len(body) // 2 + output
-    return cost, max(cost, route.context + route.output)
+    usual = min(len(body) // 2, route.context) + route.output
+    return cost, max(cost, route.context + route.output), usual
 
 
 class _Meter:
@@ -1006,6 +1010,8 @@ class ModelRelay(_Server):
         message = f"oc-box relay refused the request: {code}"
         if code.endswith("budget-wait"):
             message = f"Waiting for other requests within the spending limit ({code})."
+        elif "budget-tokens" in code:
+            message = f"The Factory spending limit cannot cover this request ({code})."
         elif "budget-" in code:
             message = f"The Factory spending limit is used up ({code})."
         # Both shapes, so either kind of client shows the message.
@@ -1045,7 +1051,7 @@ class ModelRelay(_Server):
             if handler.active:
                 self._requests.release()
 
-    def _admit_when_free(self, handler, cost, worst):
+    def _admit_when_free(self, handler, cost, worst, usual):
         """Admit a request, holding it while it only has to wait for others.
 
         OpenCode sends some requests side by side, and the budget may cover only
@@ -1053,7 +1059,7 @@ class ModelRelay(_Server):
         Returns None once nobody is waiting for the answer any more.
         """
         try:
-            return _admit(self.budgets, cost, worst)
+            return _admit(self.budgets, cost, worst, usual)
         except Refusal as refusal:
             if not str(refusal).endswith("budget-wait"):
                 raise
@@ -1070,7 +1076,7 @@ class ModelRelay(_Server):
                     expired = time.monotonic() >= deadline
                     if self._requests.acquire(blocking=False):
                         try:
-                            settle = _admit(self.budgets, cost, worst)
+                            settle = _admit(self.budgets, cost, worst, usual)
                         except Refusal as refusal:
                             self._requests.release()
                             if expired or not str(refusal).endswith("budget-wait"):
@@ -1111,8 +1117,8 @@ class ModelRelay(_Server):
             with _PARSING:
                 body = route.check(body)
                 send = route.headers(handler.headers, body)
-                cost, worst = _reservation(route, suffix, body)
-            settle = self._admit_when_free(handler, cost, worst)
+                cost, worst, usual = _reservation(route, suffix, body)
+            settle = self._admit_when_free(handler, cost, worst, usual)
         except Refusal as refusal:
             code = str(refusal)
             if code == "busy" or code.endswith("-wait"):

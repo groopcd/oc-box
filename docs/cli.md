@@ -5588,6 +5588,18 @@ environment variables, not replacements for structured OAuth refresh-token
 records. Existing copied/container config/auth secrets remain independent;
 changing credential mode does not revoke them.
 
+On OpenCode 2.x, oc-box also sets `"disabled": true` in `service.json` in the
+container's OpenCode config. An `opencode` command typed inside the container,
+such as `opencode api`, then uses its own temporary private server, which stops
+when the command exits, instead of starting OpenCode's background service. That
+service resumes every unfinished session in the database, including sessions an
+open window is still running, so they run twice. Such a command reads the same
+stored sessions but cannot see the window's live activity. Host `service*.json`
+files are neither copied nor changed, a standalone workspace keeps its other
+service settings, and existing workspaces get the setting at their next owning
+launch. `opencode service start` and `opencode service restart` still start the
+service despite this setting; do not run them inside the container.
+
 The new V2 helper makes only a **final `ask` to `allow`** conversion for the
 resolved actual Build agent; it never overwrites a deny passed to it. An explicit
 permission event agent wins; when omitted, resolve the current session's agent,

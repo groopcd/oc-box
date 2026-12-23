@@ -885,17 +885,21 @@ def _sync_standalone_config(
             name.startswith(prefix + "/") for prefix in _STANDALONE_OWNED_DIRS
         )
         target = _safe_target(name)
-        if not is_owned and target.exists():
+        service = name == "service.json"
+        if not is_owned and not service and target.exists():
             # Never overwrite user-owned standalone config/plugins/cli.json.
             continue
         if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
             raise ValueError("Unsafe standalone config path")
         target.parent.mkdir(parents=True, exist_ok=True)
+        kept = read_json(target) if service else None
         with (
             archive.extractfile(member) as source,
             target.open("wb") as destination,
         ):
             shutil.copyfileobj(source, destination)
+        if isinstance(kept, dict):
+            target.write_text(json.dumps({**kept, "disabled": True}))
         is_preferences = v2 and PurePosixPath(name) == PurePosixPath("cli.json")
         target.chmod(0o600 if is_preferences else member.mode & 0o777)
         written_relpaths.add(PurePosixPath(name).as_posix())
