@@ -47,13 +47,14 @@ _START_SECONDS = 120
 
 # Argv holds only this loader; the modules arrive on stdin and must match the
 # digest it carries. They are kept below the container home by content hash.
-_BOOTSTRAP = r"""import hashlib, json, os, pwd, sys
+_BOOTSTRAP = r"""import hashlib, json, os, sys
 DIGEST = "@DIGEST@"
 data = sys.stdin.buffer.readline(16777216).rstrip(b"\n")
 if hashlib.sha256(data).hexdigest() != DIGEST:
     sys.exit(1)
-home = os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
-os.environ["HOME"] = home
+home = os.environ.get("HOME", "")  # never the passwd home: it is not the workspace's
+if not (os.path.isabs(home) and os.path.isdir(home) and os.access(home, os.W_OK | os.X_OK)):
+    sys.exit(1)
 folder = os.path.join(home, ".local/state/oc-box-factory", "engine-" + DIGEST[:32])
 os.makedirs(folder, 0o700, exist_ok=True)
 for name, text in json.loads(data).items():
@@ -363,7 +364,11 @@ class WorkspaceHost:
         """Build inside ``attach``, which holds any device engine binding."""
         container, _, _ = self.identity()
         return workspace_service.history_worker_command(
-            self.box, {**self.data, "container": container}, connection, script
+            self.box,
+            {**self.data, "container": container},
+            connection,
+            script,
+            home=self.data.get("home") or "",  # the engine refuses an empty one
         )
 
     @contextlib.contextmanager
