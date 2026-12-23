@@ -200,7 +200,7 @@ class Flow:
                 self.shot("question")
             if "website" in title:
                 expect(card).to_contain_text("The agent can send data to this site.")
-                self.button("Deny", card).click()
+                self.allow(self.button("Deny", card))
             elif subject == "sleep 6":
                 self.select_agent("Tests")
                 self.button("Message…").click()
@@ -216,7 +216,7 @@ class Flow:
                 card.get_by_role("textbox", name="Reply to the agent").fill(
                     "Leave the build folder alone."
                 )
-                self.button("Send reply and deny", card).click()
+                self.allow(self.button("Send reply and deny", card))
             else:
                 self.read(card)
                 self.allow(self.button("Allow once", card))
@@ -349,7 +349,7 @@ class Flow:
         expect(self.button("Allow once", card)).to_be_hidden()
         expect(self.button("Allow for this run", card)).to_be_hidden()
         self.shot("hidden")
-        self.button("Deny", card).click()
+        self.allow(self.button("Deny", card))
         expect(card).to_have_count(0, timeout=30_000)
         self.state("Failed", 180)
         self.checked.append("showed_a_long_command_whole_and_only_denied_a_longer_one")

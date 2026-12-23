@@ -2902,10 +2902,11 @@ details.studio-orch-card {
   white-space: break-spaces;
 }
 
-/* Commands show their characters in order, whatever scripts they mix. */
-#studio-factory .studio-orch .studio-orch-request pre,
-#studio-factory .studio-orch .studio-orch-patterns code,
-#studio-factory .studio-orch [data-orch-plan-details] code {
+/* Commands, paths, diffs and output show their characters in order, whatever
+   scripts they mix: right-to-left letters cannot rearrange them. */
+#studio-factory .studio-orch :is(code, pre),
+#studio-factory .studio-orch [data-orch-agent-rows] td:last-child,
+#studio-factory .studio-orch li[data-kind="tool"] p {
   direction: ltr;
   unicode-bidi: isolate-override;
 }
