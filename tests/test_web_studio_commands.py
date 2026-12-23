@@ -735,6 +735,12 @@ class WebStudioFilePreviewTests(unittest.TestCase):
             with (
                 patch.object(wfp, "_host_open_enabled", return_value=True),
                 patch.object(file_preview_host, "open_artifact") as mock_open,
+                patch.object(
+                    fake,
+                    "host_mount_sources",
+                    create=True,
+                    return_value=[str(proj), "/synthetic/volume"],
+                ) as mounts,
             ):
                 png2 = wfp.live_file_preview(fake, {"path": "shot.png"})
                 self.assertTrue(png2["hostOpenAllowed"])
@@ -744,6 +750,82 @@ class WebStudioFilePreviewTests(unittest.TestCase):
                 self.assertTrue(opened["ok"], opened)
                 mock_open.assert_called_once()
                 self.assertEqual(mock_open.call_args.args[0], "png")
+                # Every reachable host path is passed to the opener, not only
+                # the project; without that inventory nothing is opened.
+                self.assertEqual(
+                    mock_open.call_args.kwargs["host_mounts"],
+                    [str(proj), "/synthetic/volume"],
+                )
+                mounts.return_value = None
+                mock_open.reset_mock()
+                unverified = wfp.live_file_preview(
+                    fake, {"action": "open_host", "path": "shot.png"}
+                )
+                self.assertEqual(unverified["reason"], "mount-recheck-unverified")
+                mock_open.assert_not_called()
+
+    def test_studio_host_open_needs_a_verified_mount_inventory(self):
+        from oc_box import file_preview
+        from oc_box.web_studio_attach import AttachedStudioError, AttachedStudioOwner
+
+        container = "c" * 64
+        owner = SimpleNamespace(
+            owner=SimpleNamespace(box=SimpleNamespace()),
+            identity=SimpleNamespace(container_id=container),
+            _connection={},
+            _engine_env={},
+            _in_original_scope=lambda: True,
+            _read_timeout=AttachedStudioOwner._read_timeout,
+            pinned_data=lambda: {"container": container},
+        )
+        sources = ["/synthetic/project", "/synthetic/volume"]
+        with (
+            patch.object(file_preview, "client_binding") as binding,
+            patch.object(
+                file_preview, "host_export_mounts", return_value=sources
+            ) as exports,
+        ):
+            for unverified in (None, ("d" * 64, {})):
+                binding.return_value = unverified
+                self.assertIsNone(AttachedStudioOwner.host_mount_sources(owner))
+            exports.assert_not_called()
+            binding.return_value = (container, {})
+            self.assertEqual(AttachedStudioOwner.host_mount_sources(owner), sources)
+            owner._in_original_scope = lambda: False
+            with self.assertRaises(AttachedStudioError):
+                AttachedStudioOwner.host_mount_sources(owner)
+
+    def test_file_preview_follows_the_saved_host_file_open_choice(self):
+        from oc_box import host_file_open_policy, web_studio_file_preview as wfp
+        from oc_box import workspace_preferences as preferences
+
+        workspace = "a" * 32
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td).resolve() / workspace
+            directory.mkdir(mode=0o700)
+            path = directory / "workspace.json"
+            path.write_text(json.dumps({"id": workspace}), encoding="utf-8")
+            path.chmod(0o600)
+            owner = SimpleNamespace(
+                data={"id": workspace}, owner=SimpleNamespace(path=path)
+            )
+            for installed in (False, True):
+                with (
+                    self.subTest(installed=installed),
+                    patch.object(
+                        host_file_open_policy, "enabled", return_value=installed
+                    ),
+                ):
+                    preferences.save_controls(path, workspace, {"host_file_open": None})
+                    self.assertIs(wfp._host_open_enabled(owner), installed)
+                    for saved in (True, False):
+                        preferences.set_preferences(
+                            path, workspace, host_file_open=saved
+                        )
+                        self.assertIs(wfp._host_open_enabled(owner), saved)
+            path.with_name(preferences.FILE_NAME).write_text("{}", encoding="utf-8")
+            with patch.object(host_file_open_policy, "enabled", return_value=True):
+                self.assertFalse(wfp._host_open_enabled(owner))
 
 
 if __name__ == "__main__":

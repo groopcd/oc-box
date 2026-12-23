@@ -2562,6 +2562,46 @@ class AttachedStudioOwner:
         verify()
         return result.stdout
 
+    def host_mount_sources(self, *, deadline=None, check=None):
+        """Host paths containers can reach, or None when host open is unverified."""
+        if __package__:
+            from . import file_preview, history_recovery
+        else:
+            import file_preview
+            import history_recovery
+
+        def verify():
+            if check is not None:
+                check()
+            if not self._in_original_scope():
+                raise AttachedStudioError(
+                    "Live workspace service is no longer available."
+                )
+
+        box = self.owner.box
+        container = self.identity.container_id
+        verify()
+        with history_recovery.budget(self._read_timeout(deadline, 10)):
+            # The same checks as the terminal opener: verified project and home
+            # mounts, then every host path mounted into any local container.
+            binding = file_preview.client_binding(
+                box,
+                self.pinned_data(),
+                self._connection,
+                engine_env=self._engine_env,
+                notify=False,
+            )
+            if binding is None or binding[0] != container:
+                return None
+            sources = file_preview.host_export_mounts(
+                box,
+                self.pinned_data(),
+                container,
+                engine_env=self._engine_env,
+            )
+        verify()
+        return sources
+
     def live_file_preview(self, payload, *, deadline=None, check=None):
         """Handle Studio confined workspace file preview or optional host open."""
         return web_studio_file_preview.live_file_preview(

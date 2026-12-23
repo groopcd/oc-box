@@ -950,7 +950,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   shell, `/btw`, and session-title payloads cross private stdin
   (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
   the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
-  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  under `_CHAT_REPLY_MAX` (512 KiB). Studio "open on host" follows the saved
+  `host_file_open` choice, else the installation policy, and stages a file only
+  after the same project/home mount verification and all-container mount
+  inventory as the terminal opener; refuse when either is unverified.
+  Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
 - **Live Studio Questions**: Project only native question forms in the selected
