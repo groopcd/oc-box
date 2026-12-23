@@ -2358,7 +2358,28 @@ it waits for your answer: 15 minutes for the planner and each reviewer,
 45 for a builder or the resolver, and 15 for each installation or check
 command.
 
-4.21 factory — checks, reviews and apply
+4.21 factory — the ‘/factory’ menu
+==================================
+
+The run list and a run's screen keep themselves current: about every two
+seconds, while nothing is typed, they are read again and drawn anew if
+something changed.  A screen that asks for a code, a ‘yes’ or an answer
+is never redrawn.  The menu closes ten minutes after it opens, and these
+screens say when.
+
+A new goal asks for a model in two steps: the model, listed once, and
+then its variant if it has any, where Enter takes the model's default.
+Type a number, text to search for, or a full ‘provider/model#variant’.
+More than 20 models, or more than fit the terminal, are shown in pages:
+turn them with PageDown and PageUp, or type ‘n’ and ‘p’ if your terminal
+keeps those keys for scrolling.  The review and implementation workflows
+choose models the same way.
+
+‘[x] Discard’ removes what a ready, failed or stopped run keeps, after
+you type a ‘DISCARD’ code.  While an apply can still be recovered it is
+offered only once you have recovered it.
+
+4.22 factory — checks, reviews and apply
 ========================================
 
 When the builders finish, their commits are merged in task order; work
@@ -2418,7 +2439,7 @@ could not be confirmed leaves the run ‘uncertain’: check your checkout,
 then recover.  ‘discard’ removes the results of a finished run or of one
 waiting to be applied.
 
-4.22 factory — closing, quitting and stopping
+4.23 factory — closing, quitting and stopping
 =============================================
 
 A background coordinator on the host drives the runs, not the window you
@@ -2493,7 +2514,7 @@ The screens list saved runs while Factory is stopped, and start it only
 when you ask: ‘g’ or a new goal in the dashboard, ‘s’ in the ‘/factory’
 menu, or **Start Factory** in Studio.
 
-4.23 factory — models, sign-ins and spending
+4.24 factory — models, sign-ins and spending
 ============================================
 
 ‘agent-models’ lists the workspace's chat models and marks those agents
@@ -2538,7 +2559,7 @@ per-workspace cap, several runs can be unfinished at once, and your
 provider bills or counts every request.  Watch your provider's usage
 page.
 
-4.24 factory — sandbox limits and what is not protected
+4.25 factory — sandbox limits and what is not protected
 =======================================================
 
 Inside an agent's sandbox:
@@ -2589,7 +2610,7 @@ Not protected:
      and the flagged files; checks and reviewers can miss problems or be
      misled.
 
-4.25 factory — review and implementation workflows
+4.26 factory — review and implementation workflows
 ==================================================
 
 These fixed workflows predate the orchestrator.  They use the
@@ -2792,7 +2813,7 @@ not merged: a rolled-back release does not see newer runs or model
 choices, and runs made while rolled back do not appear after upgrading
 again.
 
-4.26 terminal
+4.27 terminal
 =============
 
 On V2, the default uses an eligible open workspace session.  If
@@ -2880,7 +2901,7 @@ For example, after mapping an NPU in an earlier reset:
      xrt-smi examine
      exit
 
-4.27 reset
+4.28 reset
 ==========
 
 Use ‘reset --plan’ with the intended options to see which action is
@@ -2966,7 +2987,7 @@ run.  Live changes do not change the saved workspace baseline.  Podman
 may retain a live change across a stop/start of the same container;
 recreation uses the saved limits.
 
-4.28 repair
+4.29 repair
 ===========
 
 Explicitly accept the current directory identity for an existing
@@ -3022,7 +3043,7 @@ identity or an unfinished transition cannot be repaired this way.  When
 already recorded, a matching persistent identity allows ordinary device
 renumbering without another repair.
 
-4.29 purge
+4.30 purge
 ==========
 
 Remove this workspace's labeled containers, owned volumes, owned
@@ -3208,7 +3229,7 @@ apply only to purge.
      oc-box purge --project ~/devel/disposable --all
      oc-box purge --workspace WORKSPACE_ID --all --yes
 
-4.30 list
+4.31 list
 =========
 
 List all registered workspaces with aligned headers: WORKSPACE ID,
@@ -3235,7 +3256,7 @@ machine-readable output.
 
      oc-box list
 
-4.31 distros
+4.32 distros
 ============
 
 List supported distro names, image references, and the detected host
@@ -3246,7 +3267,7 @@ workspace.
      oc-box distros
      oc-box --project ~/devel/demo --distro fedora
 
-4.32 status
+4.33 status
 ===========
 
 Alias of ‘--status’.  Report all registered environments unless
@@ -3265,7 +3286,7 @@ See Resource reports for metric interpretation.
      oc-box --status --json
      oc-box status --project ~/devel/demo --table
 
-4.33 logs
+4.34 logs
 =========
 
 Read the [oc-box activity
@@ -3363,7 +3384,7 @@ journal](#dashboard-state-and-activity-journal).
      oc-box logs --journald --level warn --follow --json
      oc-box logs --table --level warn --follow
 
-4.34 upgrade
+4.35 upgrade
 ============
 
 Update the installed launcher/modules and prebuilt manuals from a
@@ -3531,7 +3552,7 @@ for a reviewed alternate deployment.  Updates inside a container are
 refused because its private HOME is not the host installation.  Git is
 required for public updates; build tools are not.
 
-4.35 uninstall
+4.36 uninstall
 ==============
 
 Run ‘oc-box --uninstall’ as the regular host user from the verified
@@ -3574,7 +3595,7 @@ ownership checks and typed confirmation still apply.  For a
 Python-package installation, use the package manager that owns it
 instead.  Neither option completes Podman cleanup.
 
-4.36 secrets
+4.37 secrets
 ============
 
 Manage an optional encrypted credential vault on the host.  This command
@@ -3749,7 +3770,7 @@ This is not a general redaction filter for OpenCode, provider logs, tool
 output, or session archives: an agent can still print, save, or transmit
 a credential it has received.
 
-4.37 credentials
+4.38 credentials
 ================
 
 View or change **names-only** forwarding policy for an existing
@@ -3852,7 +3873,7 @@ container data.  Selection is reduced forwarding, not an isolation
 boundary from secrets already inside the container.  Delivered keys
 remain readable by the agent/tools with normal container permissions.
 
-4.38 backup
+4.39 backup
 ===========
 
 Create one encrypted ‘.ocbox’ file for an existing workspace (available
@@ -3934,7 +3955,7 @@ file may remain: inspect it with ‘backup-info’ before retrying.  The
 source remains stopped, not reset/deleted.  The temporary capture image
 is removed by its unique tag; shared base images remain.
 
-4.39 Include host settings for migration
+4.40 Include host settings for migration
 ========================================
 
 On supporting stable and development releases, ‘backup --host --output
@@ -3973,7 +3994,7 @@ Treat this archive and its age identity/passphrase as sensitive.  The
 vault remains separately encrypted with its original passphrase.  This
 is neither a whole-machine backup nor a credential revocation mechanism.
 
-4.40 backup-info
+4.41 backup-info
 ================
 
 Decrypt/verify a backup's manifest and ciphertext checksums without
@@ -4006,7 +4027,7 @@ authentication chunk.  Wrong keys, corruption, missing/extra components,
 unsupported versions, or unsafe outer envelope paths are rejected before
 restore activation.
 
-4.41 restore
+4.42 restore
 ============
 
 Streaming failures identify the producer/consumer exit code and a fixed
@@ -4113,7 +4134,7 @@ incomplete restores), and retry to a new destination.  Orphan staging
 directories may need manual host removal after inspection; the launcher
 never deletes a caller-supplied tree on marker alone.
 
-4.42 Restore host settings on a new machine
+4.43 Restore host settings on a new machine
 ===========================================
 
 Install oc-box, age and the required OpenCode version on the destination
@@ -7533,20 +7554,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options238020
-Node: Lifecycle and persistence337447
-Node: Distribution images339866
-Node: Sessions and recovery345522
-Node: Devices and host permissions352208
-Node: Resource reports354565
-Node: Configuration and environment356905
-Node: Files369180
-Node: Exit status380090
-Node: Examples381498
-Node: Troubleshooting383666
-Node: Installation and manuals396333
-Node: Authors and license406917
-Node: See also407524
+Node: Options239073
+Node: Lifecycle and persistence338500
+Node: Distribution images340919
+Node: Sessions and recovery346575
+Node: Devices and host permissions353261
+Node: Resource reports355618
+Node: Configuration and environment357958
+Node: Files370233
+Node: Exit status381143
+Node: Examples382551
+Node: Troubleshooting384719
+Node: Installation and manuals397386
+Node: Authors and license407970
+Node: See also408577
 
 End Tag Table
 

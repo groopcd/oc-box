@@ -1,9 +1,11 @@
 """Host-owned Factory menu for the private native terminal relay."""
 
+import contextlib
 import hmac
 import os
 import secrets
-from time import monotonic
+from time import localtime, monotonic, strftime, time
+import unicodedata
 
 if __package__:
     from . import (
@@ -15,6 +17,7 @@ if __package__:
         factory_service,
         workspace_service,
     )
+    from .terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
 else:
     import factory_client
     import factory_edit
@@ -23,6 +26,7 @@ else:
     import factory_orch_daemon
     import factory_service
     import workspace_service
+    from terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
 
 
 _RUN_STATES = factory_mcp.RUN_STATES | {
@@ -32,6 +36,10 @@ _RUN_STATES = factory_mcp.RUN_STATES | {
     "test_failed",
 }
 _UNFINISHED = frozenset(("queued", "running", "awaiting_approval"))
+_PAGE_UP = FACTORY_PAGE_UP.decode().strip()
+_PAGE_DOWN = FACTORY_PAGE_DOWN.decode().strip()
+_PICK_ROWS = 20
+_BACK = object()
 
 
 class OwnerMenu:
@@ -165,12 +173,27 @@ def open_menu(
             return False
         return True
 
-    def ask(text):
+    size = getattr(terminal, "size", lambda: (80, 24))
+
+    def clear():
+        wipe = getattr(terminal, "clear", None)
+        if wipe is not None and not ended():
+            with contextlib.suppress(OSError):
+                wipe(deadline=deadline)
+
+    def ask(text, *, idle=None, paging=False):
         if ended():
             return None
+        options = {"idle": idle} if idle else {}
+        if paging:
+            options["paging"] = True
         try:
             reply = terminal.line(
-                deadline=deadline, cancelled=ended, prompt=_plain(text), echo=True
+                deadline=deadline,
+                cancelled=ended,
+                prompt=_plain(text),
+                echo=True,
+                **options,
             )
         except (OSError, EOFError):
             return None
@@ -242,7 +265,6 @@ def open_menu(
                 view = factory_client.snapshot(workspace_id, state_root=state_root)
                 if view is None and not older:
                     saved = factory_orch_daemon.saved_runs(path)
-                    size = getattr(terminal, "size", lambda: (80, 24))
                     wanted = factory_terminal_orch.saved_menu(
                         saved, show=show, ask=ask, columns=size()[0]
                     )
@@ -263,7 +285,11 @@ def open_menu(
                         ask=ask,
                         checked=lambda: verified(attached),
                         pick_models=_pick_models,
-                        size=getattr(terminal, "size", lambda: (80, 24)),
+                        size=size,
+                        clear=clear,
+                        closes=strftime(
+                            "%H:%M", localtime(time() + deadline - monotonic())
+                        ),
                     )
                     != factory_terminal_orch.WORKFLOWS
                 ):
@@ -379,6 +405,8 @@ def open_menu(
                     catalog,
                     ("coder", "reviewer"),
                     default=saved.get("coder", ""),
+                    clear=clear,
+                    size=size,
                 )
                 if models is None or not verified(attached):
                     return leave("Nothing was started.")
@@ -424,6 +452,8 @@ def open_menu(
                     show,
                     catalog,
                     ("implementer", "reviewer", "independent_reviewer"),
+                    clear=clear,
+                    size=size,
                 )
                 if models is None or not verified(attached):
                     return leave("Nothing was started.")
@@ -487,10 +517,41 @@ def _implementation_inputs(ask):
     return {"base": base, "path": path, "image": image, "goal": goal}
 
 
-def _pick_models(ask, show, catalog, roles, *, default=""):
+def _pick_models(
+    ask,
+    show,
+    catalog,
+    roles,
+    *,
+    default="",
+    clear=lambda: None,
+    size=lambda: (80, 24),
+    variants=None,
+):
+    """Choose a model, then its variant, for all roles or for each.
+
+    ``catalog`` has one row per model. ``variants(model)`` replaces the names
+    that its rows list.
+    """
     if not catalog:
         raise factory_client.FactoryError("models-unavailable")
-    default = _choose_model(ask, show, catalog, "Default model for all roles", default)
+    listed = {}
+
+    def names(model):
+        if model not in listed:
+            listed[model] = (
+                variants(model)
+                if variants
+                else next(r["variants"] for r in catalog if r["model"] == model)
+            )
+        return listed[model]
+
+    def choose(label, default):
+        return _choose_model(
+            ask, show, catalog, label, default, names=names, clear=clear, size=size
+        )
+
+    default = choose("Default model for all roles", default)
     if default is None:
         return None
     models = dict.fromkeys(roles, default)
@@ -499,50 +560,130 @@ def _pick_models(ask, show, catalog, roles, *, default=""):
         return None
     if overrides.lower() in ("y", "yes"):
         for role in roles:
-            value = _choose_model(
-                ask, show, catalog, role.replace("_", " ").capitalize(), default
-            )
+            value = choose(role.replace("_", " ").capitalize(), default)
             if value is None:
                 return None
             models[role] = value
     return models
 
 
-def _choose_model(ask, show, catalog, label, default):
-    ids = {item["model"] for item in catalog}
-    variants = {
-        f"{item['model']}#{variant}" for item in catalog for variant in item["variants"]
-    }
-    default = default if default in ids or default in variants else ""
-    hint = f" · Enter keeps {default}" if default else " · Enter cancels"
-    filtered = catalog
+def _page_choice(ask, show, clear, size, heading, rows, hint, page):
+    """Show ``rows`` numbered, a screenful at a time; return the reply and page.
+
+    PageDown or ``n`` and PageUp or ``p`` turn pages of at most 20 rows.
+    """
+    columns, height = size()
+
+    def lines(text):  # screen rows that wrapped text takes, erring high
+        cells = sum(2 if unicodedata.east_asian_width(c) in "WFA" else 1 for c in text)
+        return 1 if cells < columns else 1 + cells // max(columns - 4, 1)
+
+    turn = " · PgDn/n next · PgUp/p back"
+    room = max(1, height - lines(f"{heading} · page 99 of 99") - lines(hint + turn))
+    pages, used = [[]], 0
+    for number, row in enumerate(rows, 1):
+        line = f"  {number}. {row}"
+        need = lines(line)
+        if pages[-1] and (len(pages[-1]) == _PICK_ROWS or used + need > room):
+            pages.append([])
+            used = 0
+        pages[-1].append(line + "\n")
+        used += need
+    turning = len(pages) > 1
+    if turning:
+        hint += turn
+    page = min(page, len(pages) - 1)
     while True:
-        visible = filtered[:20]
-        if visible:
-            show(
-                "\n"
-                + "".join(
-                    f"  {index}. {item['label']} — {item['model']}\n"
-                    for index, item in enumerate(visible, 1)
-                )
-            )
+        clear()
+        position = f" · page {page + 1} of {len(pages)}" if turning else ""
+        show(f"{heading}{position}\n" + "".join(pages[page]))
+        choice = ask(f"{hint}: ", **({"paging": True} if turning else {}))
+        if turning and choice in ("n", _PAGE_DOWN):
+            page = min(page + 1, len(pages) - 1)
+        elif turning and choice in ("p", _PAGE_UP):
+            page = max(page - 1, 0)
         else:
-            show("\nNo matching chat models.\n")
-        choice = ask(f"{label} [number or search{hint}]: ")
+            return choice, page
+
+
+def _number(choice, rows):
+    """The row a typed number names, or None."""
+    if choice.isascii() and choice.isdecimal() and len(choice) <= 3:
+        if 1 <= int(choice) <= len(rows):
+            return rows[int(choice) - 1]
+    return None
+
+
+def _choose_model(ask, show, catalog, label, default, *, names, clear, size):
+    ids = {item["model"] for item in catalog}
+
+    def known(ref):
+        model, separator, variant = ref.partition("#")
+        return model in ids and (not separator or variant in names(model))
+
+    default = default if default and known(default) else ""
+    keeps = f"Enter keeps {default}" if default else "Enter cancels"
+    filtered, query, page = catalog, "", 0
+    while True:
+        count = len(filtered)
+        heading = f"{label} · {count} model{'s' * (count != 1)}"
+        if query:
+            heading += f" matching {query}" if filtered else f", none match {query}"
+        hint = f"Number, search, model#variant · {keeps}"
+        if query:
+            hint += " · * shows all"
+        rows = [f"{item['label']} — {item['model']}" for item in filtered]
+        choice, page = _page_choice(ask, show, clear, size, heading, rows, hint, page)
         if not choice:
             return default if choice == "" and default else None
-        if choice in ids or choice in variants:
+        if choice == "*":
+            filtered, query, page = catalog, "", 0
+            continue
+        if "#" in choice and known(choice):
             return choice
-        if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
-            number = int(choice)
-            if 1 <= number <= len(visible):
-                return visible[number - 1]["model"]
-        query = choice.casefold()
-        filtered = [
-            item
-            for item in catalog
-            if query in item["model"].casefold() or query in item["label"].casefold()
-        ]
+        row = _number(choice, filtered)
+        model = row["model"] if row else choice if choice in ids else None
+        if model is None:
+            query, page = choice, 0
+            folded = choice.casefold()
+            filtered = [
+                item
+                for item in catalog
+                if folded in item["model"].casefold()
+                or folded in item["label"].casefold()
+            ]
+            continue
+        chosen = _choose_variant(ask, show, clear, size, model, names(model))
+        if chosen is not _BACK:
+            return chosen
+
+
+def _choose_variant(ask, show, clear, size, model, names):
+    """``model``, or with one of its variants; ``_BACK`` for the model list."""
+    if not names:
+        return model
+    heading, page = f"Variant of {model}", 0
+    while True:
+        choice, page = _page_choice(
+            ask,
+            show,
+            clear,
+            size,
+            heading,
+            names,
+            "Number or name · Enter for the model's default · b back to models",
+            page,
+        )
+        if choice is None:
+            return None
+        if not choice:
+            return model
+        if choice == "b":
+            return _BACK
+        name = _number(choice, names) or (choice if choice in names else None)
+        if name:
+            return f"{model}#{name}"
+        heading = f"That is not a variant of {model}"
 
 
 def _show_run(view, run_id, show):

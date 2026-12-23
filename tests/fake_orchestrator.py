@@ -49,6 +49,7 @@ BUILDER_MODEL = "example-a/sol"
 REVIEWER_MODEL = "example-b/sonnet#high"
 MODELS = (
     {"model": PLANNER_MODEL, "label": "GPT-6.2 Sol", "supported": True},
+    {"model": "example-b/sonnet", "label": "Claude Sonnet 5.5", "supported": True},
     {"model": REVIEWER_MODEL, "label": "Claude Sonnet 5.5", "supported": True},
     {
         "model": "github-copilot/sonnet",
@@ -683,8 +684,14 @@ class FakeOrchestrator:
             "run": protocol.fit_run(self._find(run_id).view),
         }
 
-    def _orch_models(self):
+    def _orch_models(self, model=None):
         models = self.models if self.models_state == "ready" else []
+        if model is not None:
+            models = [
+                item
+                for item in models
+                if item["model"] == model or item["model"].startswith(f"{model}#")
+            ]
         return protocol.fit_models({"state": self.models_state, "models": models})
 
     def _orch_diff(self, run_id, offset):

@@ -10,7 +10,9 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
+import tty
 import unittest
 from unittest.mock import patch
 
@@ -173,6 +175,73 @@ class FactoryTerminalTests(unittest.TestCase):
                     self.assertTrue(
                         all(call.args == (7, limit + 1) for call in read.call_args_list)
                     )
+
+
+class FactoryLineKeyTests(unittest.TestCase):
+    """The menu's line reader on a real terminal pair."""
+
+    def setUp(self):
+        self.master, self.slave = pty.openpty()
+        for fd in (self.master, self.slave):
+            self.addCleanup(os.close, fd)
+        tty.setraw(self.slave)
+        available = patch.object(
+            terminal_ui, "factory_terminal_available", return_value=True
+        )
+        available.start()
+        self.addCleanup(available.stop)
+
+    def line(self, *typed, **options):
+        """Read one line while ``typed`` arrives in pieces after the prompt."""
+
+        def type_later():
+            for piece in typed:
+                time.sleep(0.05)
+                os.write(self.master, piece)
+
+        deadline = time.monotonic() + 5
+        terminal = terminal_ui._FactoryTerminal(
+            self.slave, self.slave, deadline, lambda: False
+        )
+        typist = threading.Timer(0.05, type_later)
+        typist.start()
+        try:
+            return terminal.line(
+                prompt="> ", deadline=deadline, cancelled=lambda: False, **options
+            )
+        finally:
+            typist.join()
+
+    def test_page_keys_answer_only_an_empty_paging_line(self):
+        up, down = terminal_ui.FACTORY_PAGE_UP, terminal_ui.FACTORY_PAGE_DOWN
+        self.assertEqual(self.line(b"\x1b[6~", paging=True), down)
+        self.assertEqual(self.line(b"\x1b", b"[5", b"~", paging=True), up)
+        # Without paging, or once something is typed, the key does nothing.
+        self.assertEqual(self.line(b"\x1b[6~", b"ok\r"), b"ok\n")
+        self.assertEqual(self.line(b"1", b"\x1b[6~", b"2\r", paging=True), b"12\n")
+
+    def test_cursor_keys_are_ignored_and_other_controls_still_spoil_a_line(self):
+        keys = (b"\x1b[A", b"\x1b[1;5C", b"\x1bOD", b"\x1b[H", b"\x1b[3~")
+        self.assertEqual(self.line(b"y", *keys, b"es\r"), b"yes\n")
+        for control in (b"\x1b[?1;2c", b"\x1b[24;80R", b"\x1b[200~", b"\x1bx", b"\x1b"):
+            with self.subTest(control=control):
+                self.assertIsNone(self.line(control, b"yes\r"))
+
+    def test_idle_runs_only_while_nothing_is_typed(self):
+        calls = []
+
+        def idle():
+            calls.append(time.monotonic())
+            if len(calls) == 2:
+                os.write(self.master, b"a")  # typing starts, then pauses
+
+        with patch.object(terminal_ui, "_FACTORY_REFRESH_SECONDS", 0.1):
+            timer = threading.Timer(1.0, os.write, (self.master, b"b\r"))
+            timer.start()
+            self.addCleanup(timer.join)
+            self.assertEqual(self.line(idle=idle), b"ab\n")
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[1] - calls[0], 0.1)
 
 
 DRIVER = r"""

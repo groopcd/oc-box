@@ -2116,6 +2116,24 @@ while an agent works, not while it waits for your answer: 15 minutes for the
 planner and each reviewer, 45 for a builder or the resolver, and 15 for each
 installation or check command.
 
+### factory — the `/factory` menu
+
+The run list and a run's screen keep themselves current: about every two seconds,
+while nothing is typed, they are read again and drawn anew if something changed.
+A screen that asks for a code, a `yes` or an answer is never redrawn. The menu
+closes ten minutes after it opens, and these screens say when.
+
+A new goal asks for a model in two steps: the model, listed once, and then its
+variant if it has any, where Enter takes the model's default. Type a number, text
+to search for, or a full `provider/model#variant`. More than 20 models, or more
+than fit the terminal, are shown in pages: turn them with PageDown and PageUp, or
+type `n` and `p` if your terminal keeps those keys for scrolling. The review and
+implementation workflows choose models the same way.
+
+`[x] Discard` removes what a ready, failed or stopped run keeps, after you type a
+`DISCARD` code. While an apply can still be recovered it is offered only once you
+have recovered it.
+
 ### factory — checks, reviews and apply
 
 When the builders finish, their commits are merged in task order; work they left
