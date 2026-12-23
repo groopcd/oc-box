@@ -491,46 +491,59 @@ class GlobalVaultLaunchTests(TestCase):
                 return subprocess.CompletedProcess([], 0, "[]", "")
             return subprocess.CompletedProcess([], 0, "", "")
 
-        for release in ("1.19.5", "2.2.6"):
-            for mode in ("env", "selected", "none", "vault"):
-                if mode == "vault" and release.startswith("1."):
-                    continue  # a saved vault default is env mode on 1.x
-                with self.subTest(release=release, mode=mode):
-                    data["opencode_version"] = release
-                    data["credentials"] = {"mode": mode, "env": [], "vault": []}
-                    box.atomic_json(path, data)
-                    with (
-                        patch.dict(os.environ, {"OPENCODE_AUTH_CONTENT": blob}),
-                        patch.object(
-                            vault,
-                            "select_all",
-                            side_effect=lambda: {"BRAVE_API_KEY": self.value},
+        cases = [
+            (release, mode, False, True)
+            for release in ("1.19.5", "2.2.6")
+            for mode in ("env", "selected", "none", "vault")
+        ]
+        # A vault default falls back to env mode when opted out or absent.
+        cases += [("2.2.6", "vault", True, True), ("2.2.6", "vault", False, False)]
+        vault_file = vault.vault_path()
+        for release, mode, no_vault, has_vault in cases:
+            forwarded = mode == "env" or (
+                mode == "vault"
+                and (release.startswith("1.") or no_vault or not has_vault)
+            )
+            with self.subTest(
+                release=release, mode=mode, no_vault=no_vault, has_vault=has_vault
+            ):
+                if not has_vault:
+                    vault_file.unlink()
+                data["opencode_version"] = release
+                data["credentials"] = {"mode": mode, "env": [], "vault": []}
+                box.atomic_json(path, data)
+                with (
+                    patch.dict(os.environ, {"OPENCODE_AUTH_CONTENT": blob}),
+                    patch.object(
+                        vault,
+                        "select_all",
+                        side_effect=lambda: {"BRAVE_API_KEY": self.value},
+                    ),
+                    patch.object(box, "ensure_opencode_version"),
+                    patch.object(box, "config_archive", return_value=b"fixture"),
+                    patch.object(box, "run", side_effect=execute) as run,
+                    patch.object(
+                        box.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(
+                            [], 0, b"Reusing container plugin dependencies.\n", b""
                         ),
-                        patch.object(box, "ensure_opencode_version"),
-                        patch.object(box, "config_archive", return_value=b"fixture"),
-                        patch.object(box, "run", side_effect=execute) as run,
-                        patch.object(
-                            box.subprocess,
-                            "run",
-                            return_value=subprocess.CompletedProcess(
-                                [], 0, b"Reusing container plugin dependencies.\n", b""
-                            ),
-                        ),
-                        patch.object(
-                            box.opencode_compat, "legacy_credentials", return_value=[]
-                        ) as legacy,
-                        credentials.unlocked(data),
-                    ):
-                        box.prepare_runtime(path, data, release)
-                    inputs = [call.kwargs.get("input") for call in run.call_args_list]
-                    if release.startswith("2."):
-                        self.assertEqual(
-                            [call.args for call in legacy.call_args_list],
-                            [(blob,)] if mode == "env" else [],
-                        )
-                    else:
-                        self.assertEqual(blob in inputs, mode == "env")
-                        self.assertEqual(saved in inputs, mode != "env")
+                    ),
+                    patch.object(
+                        box.opencode_compat, "legacy_credentials", return_value=[]
+                    ) as legacy,
+                    credentials.unlocked(data, no_vault=no_vault),
+                ):
+                    box.prepare_runtime(path, data, release)
+                inputs = [call.kwargs.get("input") for call in run.call_args_list]
+                if release.startswith("2."):
+                    self.assertEqual(
+                        [call.args for call in legacy.call_args_list],
+                        [(blob,)] if forwarded else [],
+                    )
+                else:
+                    self.assertEqual(blob in inputs, forwarded)
+                    self.assertEqual(saved in inputs, not forwarded)
 
     def test_global_mode_preserves_native_oauth_without_legacy_env_auth_override(self):
         path, data = self.existing()

@@ -6041,9 +6041,13 @@ rewrites plaintext OpenCode JSON secrets into its vault.
 Legacy env forwarding can use ‘OPENCODE_AUTH_CONTENT’ as a provider-auth
 override.  Only ‘env’ credential mode forwards it: ‘none’, ‘selected’
 and global vault modes ignore the host variable, without disabling
-ordinary native OpenCode saved/OAuth credential refresh and copying.
-The launcher sets ‘OC_BOX_CONTAINER=1’, ‘OPENCODE_DISABLE_SANDBOX=1’,
-and ‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside it, plus its private
+ordinary native OpenCode saved/OAuth credential refresh and copying, so
+your saved logins are still copied.  Ignoring the variable does not
+remove a value an earlier launch already stored in the workspace.  On
+OpenCode 2.x it is listed as ‘oc-box auth override’ by ‘opencode auth
+list’ inside the container; remove it with ‘opencode auth logout’.  The
+launcher sets ‘OC_BOX_CONTAINER=1’, ‘OPENCODE_DISABLE_SANDBOX=1’, and
+‘OPENCODE_DISABLE_AUTOUPDATE=1’ inside it, plus its private
 profile/config.  OpenCode's existing Bubblewrap plugin is disabled only
 for this launch; Podman is the environment boundary.  No OpenCode fork
 is installed.
@@ -6849,13 +6853,13 @@ Node: Sessions and recovery309319
 Node: Devices and host permissions316005
 Node: Resource reports318362
 Node: Configuration and environment320702
-Node: Files332140
-Node: Exit status343050
-Node: Examples344458
-Node: Troubleshooting346626
-Node: Installation and manuals359293
-Node: Authors and license369877
-Node: See also370484
+Node: Files332431
+Node: Exit status343341
+Node: Examples344749
+Node: Troubleshooting346917
+Node: Installation and manuals359584
+Node: Authors and license370168
+Node: See also370775
 
 End Tag Table
 
