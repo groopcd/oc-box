@@ -451,14 +451,28 @@ class ServerSetupTests(AgentFixture):
         step.join(30)
         self.assertEqual(results[0].output, b"done\n")  # it was left alone
 
-    def test_extra_agent_settings_are_added_to_the_title_model(self):
+    def test_no_session_title_is_ever_asked_of_the_model(self):
+        self.checkout()
+        agent = self.agent()
+        self.assertEqual(agent.opencode_config()["agents"]["title"], {"disabled": True})
+        sent = []
+
+        def reply(method, path, body=None, **options):
+            sent.append(body)
+            return {"data": {"id": "ses_1"}}
+
+        with unittest.mock.patch.object(agent, "_json", reply):
+            agent.session()
+        self.assertEqual(sent[0]["title"], "Factory one")
+
+    def test_extra_agent_settings_are_kept_beside_the_disabled_title(self):
         extra = {"build": {"system": "x"}, "title": {"temperature": 0}}
         agent = self.agent(config_extra={"agents": extra})
         self.assertEqual(
             agent.opencode_config()["agents"],
             {
                 "build": {"system": "x"},
-                "title": {"temperature": 0, "model": "fixture/fixture-model"},
+                "title": {"temperature": 0, "disabled": True},
             },
         )
         for bad in ([], {"title": "x"}):
@@ -827,9 +841,7 @@ class AgentLifecycleTests(AgentFixture):
             ]["baseURL"],
             "http://127.0.0.1:47811/model/v1",
         )
-        self.assertEqual(
-            config["agents"]["title"]["model"], "github-copilot/claude-sonnet-4.5"
-        )
+        self.assertEqual(config["agents"]["title"], {"disabled": True})
         for folder, _, names in os.walk(agent.directory):
             for name in names:
                 path = Path(folder, name)

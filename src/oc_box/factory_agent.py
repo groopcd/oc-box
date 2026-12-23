@@ -941,8 +941,9 @@ class Agent:
         else:
             provider = self._api_provider(route)
         agents = dict(self._config_extra.get("agents", {}))
-        # Titles would otherwise ask for a cheaper catalog model.
-        agents["title"] = {**agents.get("title", {}), "model": name}
+        # No session titles: nobody reads them, and each is a paid request that is
+        # charged in full when the agent finishes before the reply arrives.
+        agents["title"] = {**agents.get("title", {}), "disabled": True}
         # The project could otherwise choose "sh", which reads no BASH_ENV.
         shell = {"shell": "/bin/bash"} if os.path.exists("/bin/bash") else {}
         return {
@@ -1183,6 +1184,7 @@ class Agent:
             "location": {"directory": self.clone},
             "agent": agent,
             "model": {"providerID": self.route.provider, "id": self.route.ident},
+            "title": f"Factory {self.name}",  # also stops OpenCode asking for one
         }
         if variant is not None:
             body["model"]["variant"] = variant
