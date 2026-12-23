@@ -475,9 +475,11 @@ def show(box, run_id):
 
 
 def start_run(box, goal, *options):
-    status, output = cli(
-        box, "goal", "--model", "fake/m", *options, stdin=goal.encode()
-    )
+    return start_run_as(box, "fake/m", goal, *options)
+
+
+def start_run_as(box, model, goal, *options):
+    status, output = cli(box, "goal", "--model", model, *options, stdin=goal.encode())
     check(f"goal: {goal[:40]}", status == 0, (status, output))
     return re.search(r"F-[0-9a-f]{16}", output)[0]
 
@@ -943,6 +945,12 @@ def drive_reopen(box, config, project):
         "with its window closed, a ready run keeps its plan and reviews",
         bool(run["plan"]) and run["result"]["details_lost"] is False,
         run["result"],
+    )
+    status, output = cli(box, "status")
+    check(
+        "and status says what it holds and how to finish",
+        status == 0 and run_id in output and "discard" in output,
+        (status, output),
     )
     closed.unlink()
     status, output = cli(box, "shutdown")

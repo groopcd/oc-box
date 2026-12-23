@@ -8,6 +8,7 @@ import json
 import os
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import factory_cli, factory_client, factory_native, factory_orch
-from oc_box import factory_orch_daemon, factory_orch_host
+from oc_box import factory_mcp, factory_orch_daemon, factory_orch_host
 from oc_box import factory_orch_protocol as protocol
 from oc_box import factory_service
 from oc_box import oc_box, workspace_control, workspace_service
@@ -678,6 +679,27 @@ class RunTests(OrchestratorCase):
             run_id = self.start()
             self.assertEqual(self.in_state(run_id, "failed")["reason"], "deadline")
 
+    def test_a_model_refused_for_the_projects_config_is_named_at_start(self):
+        def models(link, args):
+            item = {"label": "M", "variants": [], "supported": False}
+            return {
+                "models": [
+                    {**item, "model": "x/theirs", "refusal": "project-model"},
+                    {**item, "model": "x/other", "refusal": "credential"},
+                ]
+            }
+
+        self.engines.override["models"] = models
+        self.until(lambda: self.call("orch_models")["state"] == "ready")
+        for model, code in (
+            ("x/theirs", "orch-project-model"),
+            ("x/other", "orch-models"),
+        ):
+            with self.subTest(model=model):
+                with self.assertRaises(factory_client.FactoryError) as raised:
+                    self.start(builder_model=model)
+                self.assertEqual(raised.exception.code, code)
+
     def test_engine_refusals_are_explained(self):
         def refuse(code, detail):
             def operation(link, args):
@@ -695,6 +717,7 @@ class RunTests(OrchestratorCase):
             (run["reason"], run["stages"][0]["detail"]),
             ("model", protocol.PROJECT_MODEL_TEXT),
         )
+        self.assertEqual(run["summary"], protocol.PROJECT_MODEL_TEXT)  # it says why
         self.engines.override["resolve"] = refuse("model", "credential")
         run = self.in_state(self.start(), "failed")
         self.assertEqual(run["reason"], "model")
@@ -1402,10 +1425,11 @@ class ReopenTests(StoredResultsCase):
         self.until(lambda: self.order)
         for action, payload in (
             ("orch_diff", {"run_id": oldest, "offset": 0}),
-            ("orch_output", {"run_id": oldest, "check": "Unit", "offset": 0}),
             ("orch_apply", self.apply_args(oldest)),
         ):
             self.refused("results-loading", action, **payload)
+        # Check output is never saved, so there is nothing to wait for.
+        self.refused("output-lost", "orch_output", run_id=oldest, check="x", offset=0)
         view = self.view(oldest)
         self.assertEqual((view["state"], view["result"]), ("ready", None))
         self.assertEqual(view["summary"], "Loading saved results")
@@ -1427,13 +1451,15 @@ class ReopenTests(StoredResultsCase):
             return self.cli(action, **options)
 
         run_id = self.ready()
-        self.assertNotIn(
-            protocol.DETAILS_LOST_TEXT, self.cli("show", run_id=run_id)
-        )
+        self.assertNotIn(protocol.DETAILS_LOST_TEXT, self.cli("show", run_id=run_id))
         self.assertEqual(slowly("diff", run_id=run_id), DIFF)
         shown = slowly("show", run_id=run_id)
         self.assertIn(HEAD, shown)
         self.assertIn(protocol.DETAILS_LOST_TEXT, shown)
+        self.assertIn("\n  Checks before restart: passed\n", shown)
+        with self.assertRaises(factory_client.FactoryError) as raised:
+            slowly("output", run_id=run_id, check="Unit")
+        self.assertEqual(raised.exception.code, "output-lost")
         applied = slowly(
             "apply",
             run_id=run_id,
@@ -1543,6 +1569,54 @@ class WindowClosedTests(StoredResultsCase):
             self.serving.join(15)
         self.assertFalse(self.serving.is_alive())
 
+    def status(self, *, as_json=False):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            factory_cli._show_status(
+                factory_client, WORKSPACE, self.root / "state", as_json=as_json
+            )
+        return output.getvalue()
+
+    def test_status_and_refusals_say_why_it_is_still_there(self):
+        run_id = self.ready()
+        state_root = self.root / "state"
+        self.assertNotIn("closed or not answering", self.status())
+        self.window = False
+
+        told = self.status()
+        for words in (run_id, "ready", "discard", "oc-box stop", "factory serve"):
+            self.assertIn(words, told)
+        self.assertNotIn("Factory is unavailable", told)
+        reply = json.loads(self.status(as_json=True))
+        self.assertEqual(reply["coordinator"], "owner-gone")
+        self.assertEqual([r["id"] for r in reply["orchestrator_runs"]], [run_id])
+
+        with self.assertRaises(factory_client.FactoryError) as refused:
+            factory_client.call(WORKSPACE, "pause", {}, state_root=state_root)
+        self.assertEqual(refused.exception.code, "owner-gone")
+        with self.assertRaises(factory_client.FactoryError) as refused:
+            with factory_service._state_directory(self.registration, WORKSPACE):
+                pass  # what ``factory serve`` does first
+        self.assertEqual(refused.exception.code, "already-serving")
+        box = SimpleNamespace(state_root=lambda: state_root, BoxError=ValueError)
+        terminal = SimpleNamespace(isatty=lambda: True, write=sys.stderr.write)
+        with (
+            patch.object(sys, "stdin", terminal),
+            patch.object(sys, "stderr", terminal),
+        ):
+            with self.assertRaisesRegex(ValueError, "window that started it"):
+                factory_mcp.bridge(
+                    box,
+                    self.registration,
+                    {"id": WORKSPACE, "opencode_version": "2.6.7"},
+                    "ses_abc123",
+                )
+
+        # With none running it is unavailable, and asking starts none.
+        self.shut_down()
+        self.assertIn("Factory is unavailable", self.status())
+        self.assertFalse(factory_orch_daemon.running(WORKSPACE, state_root=state_root))
+
     def test_a_new_run_moves_the_coordinator_to_a_replaced_container(self):
         self.ready()
         self.host.container = ("d" * 64, "again", 2)
@@ -1573,6 +1647,27 @@ class WindowClosedTests(StoredResultsCase):
                     [(row["id"], row["state"]) for row in rows], [(run_id, "ready")]
                 )
                 self.window = True
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_show_says_when_a_list_of_files_is_cut(self):
+        view = result(flags=[f"f{n}" for n in range(protocol.FLAGS)])
+        run = {"id": "F-" + "0" * 16, "state": "failed"}
+        for extra in (0, 7):
+            view["flags_total"] = protocol.FLAGS + extra
+            view["files_total"] = 1 + extra
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                factory_cli._print_result(protocol, run, view)
+            shown = output.getvalue()
+            cut = [line for line in shown.split("\n") if "not shown" in line]
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    cut,
+                    ["  \u2026 7 more not shown", "  Flagged: \u2026 7 more not shown"]
+                    if extra
+                    else [],
+                )
 
 
 class HostTests(unittest.TestCase):

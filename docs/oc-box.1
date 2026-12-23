@@ -275,6 +275,8 @@ Stop a registered container without deleting the project, container OS, private 
 .PP
 For V2, this command records stop intent before waiting for a private transition lock (up to 45 seconds). A same\-version owning launcher then suppresses automatic post\-stop history recovery rather than undoing the successful stop. A start whose engine outcome could not be verified leaves a private uncertainty fence: stop is still attempted, but no successful\-stop message is printed and the command returns nonzero. Do not delete control files to bypass that refusal; verify the host state before repairing the control condition. Older launchers or direct Podman commands do not participate in this coordination protocol. V1 stop behavior is unchanged.
 .PP
+Stopping the container also fails Factory runs that are working or waiting for your approval or answer. Factory changes already waiting to be applied are kept. The Factory coordinator ends, and with it the plans, notes and findings it held.
+.PP
 .nf
 .fam C
 oc\-box stop \-\-project ~/devel/demo
@@ -419,7 +421,7 @@ Studio binds two isolated host\-loopback \fB\&.localhost\fR origins (\fBhttp:/\:
 .PP
 In default interactive mode, Studio automatically activates all workspace views and panels after cryptographic enrollment completes:
 .PP
-\- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   \fB\-\-session ID\fR to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline. \- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, session\-tree delete with host\-TTY confirmation,   and \fB\&.ocsession\fR backup), **Logs** (private activity and preparation rings),   and **Storage** (with explicit measurement). \- **Terminals** (persistent native session shell PTY with resize, pop\-out,   docking, detach, and reconnect). \- **Settings** (host\-reviewed saves of the five future\-client workspace   preference booleans in \fBui\-preferences.json\fR). \- **Backup/Restore** (live read\-only \fB\&.ocbox\fR/\fB\&.ocsession\fR inspection, live   \fB\&.ocsession\fR backup/restore, and new\-directory workspace restore).
+\- **Chat** for the active session, with full agent/model composer switching.   When attaching, Studio checks verified open terminal tabs before using a   remembered session and shows the Sessions rail loading while it checks. Use   \fB\-\-session ID\fR to open a specific active root session. Later tab refreshes   leave the selected conversation and unsent draft in place. On OpenCode   releases with native question forms, **Questions** appear above the composer.   Recent history starts collapsed. Studio can preview PNG links from the active   container's filesystem and verified private home.   Choose or type answers, or dismiss the question. Questions answered in the TUI   also clear from Studio.   Completed questions and their answers stay visible in the conversation timeline. \- **Status**, **Sessions** (paginated workspace catalog, favorites, archive,   unarchive, tree inspection, session\-tree delete with host\-TTY confirmation,   and \fB\&.ocsession\fR backup), **Logs** (private activity and preparation rings),   and **Storage** (with explicit measurement). \- **Terminals** (persistent native session shell PTY with resize, pop\-out,   docking, detach, and reconnect). \- **Settings** (host\-reviewed saves of the five future\-client workspace   preference booleans in \fBui\-preferences.json\fR). \- **Backup/Restore** (live read\-only \fB\&.ocbox\fR/\fB\&.ocsession\fR inspection, live   \fB\&.ocsession\fR backup/restore, and new\-directory workspace restore). \- **Factory** (a view next to Chat, with a session open; not with \fB\-\-ssh\fR or   \fB\-\-ssh\-host\fR): orchestrator runs and the review workflows. See   [factory](#factory).
 .PP
 Stopped\-only mutations remain strictly enforced: **Workspace backup** (\fBfull\fR/\fBportable\fR) and **Workspace purge** never stop or mutate an externally owned running workspace. When attached to a running owner, workspace backup and purge refuse and direct you to stop the owner first. When \fBoc\-box web\fR owns the launch, an approved workspace backup disconnects Studio, waits for attached clients, syncs host history, stops the container, and runs \fBoc\-box backup\fR on the positively verified stopped workspace. Destructive confirmations, archive host paths, and encryption passphrases stay on the host controlling terminal and never cross browser DOM or HTTP/WebSocket payloads.
 .PP
@@ -572,7 +574,7 @@ uv run \-\-no\-project \-\-with '.[tui]' python \-I \-m oc_box tui \-\-project ~
 .PP
 Initially select one existing project/workspace, or omit selectors for the registered workspace overview. The header workspace picker permits switching registrations from every section without connecting to a native source. Browsing does not create/start a workspace, take lifecycle ownership, reset, sync, refresh credentials or unlock the vault. \fB\-\-read\-only\fR disables native session mutation, backup creation/restore, workspace removal, live CPU/memory updates and terminal control/input. Explicit backup inspection remains available. \fB\-\-demo\fR is a synthetic\-only preview with fixed CPU/RAM/storage readings that also permits execution inside a container: no host services, actual registry/log access or host/workspace actions. Refreshing demo data does not animate those sample values; use normal host mode (optionally \fB\-\-read\-only\fR) for live measurements.
 .PP
-The seven sections are Status, Settings, Sessions, Terminals, Logs, Storage and Backup/restore. \fB1\fR–\fB7\fR select them; \fBr\fR refreshes and \fBq\fR quits outside a focused embedded terminal. A left navigation rail is used on wide terminals; below 118 columns or 32 rows it becomes a header section picker. The header keeps case\-insensitive literal log search available from every section, including while follow is paused; \fBCtrl+L\fR opens Logs and focuses search. \fBs\fR or \fBF2\fR navigates to the Settings tab outside focused text inputs or the native shell. A focused terminal keeps its keys, including \fBs\fR, \fBF2\fR and \fBCtrl+L\fR; use \fBCtrl\-]\fR to detach its client without ending the native shell before using dashboard shortcuts.
+The eight sections are Status, Settings, Sessions, Terminals, Logs, Storage, Backup/restore and [Factory](#factory). \fB1\fR–\fB8\fR select them; \fBr\fR refreshes and \fBq\fR quits outside a focused embedded terminal. A left navigation rail is used on wide terminals; below 118 columns or 32 rows it becomes a header section picker. The header keeps case\-insensitive literal log search available from every section, including while follow is paused; \fBCtrl+L\fR opens Logs and focuses search. \fBs\fR or \fBF2\fR navigates to the Settings tab outside focused text inputs or the native shell. A focused terminal keeps its keys, including \fBs\fR, \fBF2\fR and \fBCtrl+L\fR; use \fBCtrl\-]\fR to detach its client without ending the native shell before using dashboard shortcuts.
 .PP
 Nonempty editable search and form inputs have a double\-width red \fB❌\fR inside the field's reserved right padding. Both icon cells are clickable. Click it to clear that field and retain editing focus, without submitting, connecting or accessing the clipboard. Password and disabled fields are excluded. Session/log filtering waits for a 120 ms typing pause rather than rebuilding tables on every key. Input editing remains immediate. Unchanged views skip rebuilds, and favorites I/O is asynchronous; native discovery remains explicit and monitoring keeps the selected refresh interval.
 .PP
@@ -631,9 +633,221 @@ The Terminals tab embeds the existing native persistent\-session terminal client
 The Logs tab defaults to \fBlog/\:activity.jsonl\fR under the configured state root, with rotations \fB\&.1\fR through \fB\&.3\fR: four files capped at 256 KiB each, private files 0600/log directory 0700. An existing owned, non\-group/world\-writable state root can retain its legacy permissions; it is not automatically chmodded. Readers do not create files. The dashboard shares validated severity and message formatting with \fBoc\-box logs\fR, but displays all retained levels, including \fBdebug\fR\&. Generated entries include only fixed categories and allowlisted metadata. The ordinary log buffer retains up to 2,000 entries, with up to 1,000 private\-journal entries read per refresh. **Load mirror** explicitly reads a separate snapshot of up to 1,000 current\-user system\-journal entries; the mirror does not participate in ordinary follow or the ordinary buffer's cap. There is no native OpenCode logfile reader. Podman logs are a separate explicit opt\-in for a selected verified owned container: tail 500 lines, 1 MiB byte cap, 10\-second timeout, memory only. Common credential redaction is best\-effort, not proof that arbitrary secrets are absent. Source filters/follow controls do not disable search. See \fBdocs/\:tui.md\fR for design, installation and safety boundaries. Demo/headless/native offline checks are not host acceptance.
 .SS factory
 .PP
-Factory is an opt\-in coordinator for an existing private OpenCode 2.x workspace. Its orchestrator, described at the end of this section, builds toward a goal with several agents. The first workflow runs two independent, read\-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
+Factory runs additional agents for an existing private OpenCode 2.x workspace. It is opt\-in: nothing runs until you ask for it. It does two kinds of work:
+.IP "\(bu" 2
+The orchestrator: you state a goal, a planner splits it into one to six tasks, builder agents work in parallel, each on its own sandboxed copy of your committed files, and the combined changes are checked and reviewed. Nothing reaches your project until you apply it.
+.IP "\(bu" 2
+Fixed review and Python implementation workflows, described under \fBfactory — review and implementation workflows\fR\&.
 .PP
-Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces. The tab remains visible when Factory is offline; it clears run information and disables actions. Inspection never starts Factory, starts a workspace, or unlocks the vault. Studio and Textual do not start the coordinator. The Studio tab appears only in full local Studio with a session open, not with \fB\-\-read\-only\fR, \fB\-\-send\-only\fR, \fB\-\-workspace\-only\fR, or \fB\-\-ssh\-host\fR\&.
+The syntax is \fBoc\-box factory ACTION\fR\&. Each action accepts \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR after the action name, and otherwise selects the registered current directory. Run the commands in a host terminal, not inside the workspace. You can follow and steer orchestrator runs from these commands, the Factory tab in Studio, the Factory tab in the dashboard (\fBoc\-box tui\fR) and the \fB/\:factory\fR terminal menu.
+.SS factory — requirements
+.PP
+The orchestrator needs:
+.IP "\(bu" 2
+An OpenCode 2.x workspace, opened with \fBoc\-box start\fR or \fBoc\-box web\fR\&.
+.IP "\(bu" 2
+A project folder that is the top folder of a Git repository with at least one commit.
+.IP "\(bu" 2
+On the host, Linux 7.1 or later on x86_64, with Landlock enabled (ABI 9 or later). The container uses the host kernel; check with \fBuname \-r\fR\&.
+.IP "\(bu" 2
+A rootless Podman workspace container that allows its user to create unprivileged user namespaces, private mounts and networks, and a system call filter.
+.IP "\(bu" 2
+A model agents can use; see \fBfactory — models, sign\-ins and spending\fR\&.
+.PP
+There is no weaker fallback. If any part of the sandbox cannot be set up, the run fails with a fixed reason, for example that the agent sandbox needs Linux 7.1 or later, and no agent runs. \fBauto\fR permissions and starting right away change nothing about this. The orchestrator has been exercised with rootless Podman on openSUSE Tumbleweed only; other distributions may restrict user namespaces.
+.SS factory — starting a run
+.PP
+Open the workspace first. The orchestrator commands start a background coordinator when needed, so \fBoc\-box factory serve\fR is not required.
+.PP
+.nf
+.fam C
+oc\-box factory agent\-models
+printf '%s\en' 'Add a summary command with tests' |
+  oc\-box factory goal \-\-model provider\-a/coding\-model
+oc\-box factory runs
+oc\-box factory show RUN_ID
+oc\-box factory approve\-plan RUN_ID
+oc\-box factory answer RUN_ID q1 once
+oc\-box factory diff RUN_ID
+oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT
+.fam T
+.fi
+.PP
+Options of \fBgoal\fR:
+.IP "\(bu" 2
+\fB\-\-model\fR sets the model for all roles. \fB\-\-planner\fR, \fB\-\-builder\fR and \fB\-\-reviewer\fR override one role. Without \fB\-\-model\fR, give all three. A model is \fBprovider/\:model\fR or \fBprovider/\:model#variant\fR\&.
+.IP "\(bu" 2
+\fB\-\-approval ask\fR (default) waits for you to approve the plan; \fBstart\fR does not.
+.IP "\(bu" 2
+\fB\-\-permissions ask\fR (default) or \fBauto\fR\&.
+.IP "\(bu" 2
+\fB\-\-agents 1\fR to \fB4\fR sets how many of the run's agents work at once (default 3).
+.IP "\(bu" 2
+\fB\-\-base\fR takes \fBHEAD\fR (default) or a full commit ID.
+.PP
+The goal, up to 4000 UTF\-8 bytes, is read from stdin and never from arguments; at a terminal, finish it with Ctrl\-D. The text of \fBmessage\fR (2000 bytes) and of \fBanswer \-\-reply\fR (1000 bytes) is read the same way.
+.PP
+In Studio, open the Factory tab, describe the goal, choose a model and press **Start agents**. In the dashboard, open Factory (key \fB8\fR) and press \fBn\fR\&. For the \fB/\:factory\fR menu, start the workspace with \fBoc\-box start \-\-factory\fR; the menu asks you to type a one\-time code before anything starts.
+.PP
+A workspace keeps at most four unfinished runs, including runs whose changes wait to be applied, and at most 12 runs in total; a finished run is dropped to make room. At most four agents work at once across all runs. A run shows the stages plan, build, combine, verify and apply.
+.SS factory — plan approval and permissions
+.PP
+Both are chosen for each run.
+.PP
+With plan approval \fBask\fR, the run waits after planning. The plan lists the tasks, the paths each expects to change, the checks that will run and the commands that install dependencies. Start the agents with \fBapprove\-plan\fR or with the approve action in the screens. A plan cannot be edited: stop the run and start again with a clearer goal. With \fBstart\fR, agents start as soon as the plan is made.
+.PP
+Permissions decide what builders, and the agent that resolves conflicts, ask you while they work. The planner and reviewers can only read and never ask.
+.IP "\(bu" 2
+\fBask\fR (default): reading, searching and editing files in the agent's own copy need no approval. Shell commands and other tools do.
+.IP "\(bu" 2
+\fBauto\fR: commands and tools run without asking. Other websites still ask.
+.PP
+In both modes agents cannot put free\-form questions to you, start subagents, or use web search, web fetch, Code Mode, automation, browser or image tools.
+.PP
+Answer with \fBanswer RUN_ID REQUEST_ID once\fR, \fBrun\fR or \fBdeny\fR, using the request ID that \fBshow\fR prints. \fBonce\fR allows this request. \fBrun\fR also allows later requests from any agent of the run that match the patterns shown. \fBdeny\fR refuses and tells the agent. \fB\-\-reply\fR adds your own message to an answer.
+.PP
+Nothing is allowed that cannot be shown to you in full. A request with more than 8 commands, or with a command over 1000 bytes or containing control or format characters, such as zero\-width or direction override characters, offers only \fBdeny\fR; denying it tells the agent to split it. When only the patterns for \fBrun\fR do not fit, it offers \fBonce\fR and \fBdeny\fR\&. Four questions are shown at once; others wait their turn.
+.PP
+In Studio, the dashboard and the \fB/\:factory\fR menu you allow, approve and apply what has been shown to you. Allowing and approving a plan need the whole request or plan to have been on screen. Applying needs the flagged files and reviewers' objections on screen, and in the dashboard the whole results window. Buttons in Studio and the dashboard also stay inactive for 0.8 seconds after they appear or change, so a repeated key or a double click cannot act on unread text.
+.PP
+These prompts are not a security boundary: an agent with a shell could change its own permission rules. The sandbox is the boundary, and neither \fBauto\fR nor \fBstart\fR widens it.
+.SS factory — websites and notes
+.PP
+Agents have no network except their model. When a builder or the conflict resolver tries to reach another HTTPS host, you are asked, in both permission modes:
+.IP "\(bu" 2
+\fBonce\fR lets that agent reach the host until it finishes.
+.IP "\(bu" 2
+\fBrun\fR lets every builder of the run reach it.
+.IP "\(bu" 2
+\fBdeny\fR refuses it for that agent.
+.PP
+The connection waits up to two minutes for your answer and then fails. The question stays, and allowing it later tells the agent to try again. Only port 443 on public addresses is reachable, through the \fBHTTPS_PROXY\fR variable set for the agent. Plain HTTP, SSH and programs that ignore the proxy have no network. An agent may ask about at most 20 different hosts. A site you allow can receive anything the agent can read, including your code.
+.PP
+Package registries are not open to working agents either, unless you allow them like any other host. Dependencies are installed before a builder or a check copy starts working, from the public Python and npm registries, by fixed rules for files in the project's top folder: \fBuv.lock\fR uses \fBuv sync \-\-frozen\fR, otherwise \fBrequirements.txt\fR is installed into a virtual environment, and \fBpackage\-lock.json\fR uses \fBnpm ci \-\-ignore\-scripts\fR\&. Private registries and other package managers are not set up. If installation fails, the run continues with a warning.
+.PP
+Builders can send short notes through the coordinator: a finding, a changed interface, a blocker or a question, to one task, all builders or the coordinator. An agent sends at most 10 notes of up to 500 bytes, and a run at most 40. A received note is labelled as information from another agent, not from you. The planner and reviewers get none. \fBmessage RUN_ID AGENT_ID\fR sends a builder your own message. \fBshow\fR lists notes and whether they were delivered.
+.SS factory — following and steering a run
+.PP
+\fBshow\fR lists the plan, agents, open questions, notes, changed and flagged files, checks and reviews; \fBruns\fR, \fBshow\fR and \fBagent\-models\fR accept \fB\-\-json\fR\&. \fBtranscript RUN_ID AGENT_ID\fR prints an agent's activity.
+.PP
+Commands, patterns, paths, hosts, names, diffs and check output are shown with control, invisible and right\-to\-left characters written out, for example as \fB\eu3164\fR, so nothing can hide in what you read or change its order. Goals, notes and review text keep right\-to\-left letters. Tabs show as spaces. A diff shown this way is for reading; apply writes the real content.
+.PP
+\fBstop\-agent RUN_ID AGENT_ID\fR stops one builder and skips its task. \fBpause\-run\fR starts nothing new while running turns finish, and \fBresume\-run\fR continues. \fBstop\-run\fR ends every agent and removes the results.
+.PP
+A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A reviewer that fails or reaches a limit counts as a missing review, which blocks apply; reviews are not repeated. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
+.SS factory — checks, reviews and apply
+.PP
+When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run.
+.PP
+The checks in the plan, at most four, run offline on a fresh copy: dependencies are installed at the base commit, then the combined changes are checked out. A failed check is also run on the base commit, to show whether it failed before. A failed check fails the run: those changes cannot be applied, although \fBdiff\fR and \fBoutput RUN_ID CHECK\fR show what happened until the coordinator exits. A plan without checks is reported as not tested. Checks run the combined code, including tests the agents changed, so a pass is only as good as those tests.
+.PP
+Two reviewer agents then read the project as it was before the changes, together with the diff. They get no notes and do not load the project's OpenCode configuration. When a review requests changes, applying needs \fB\-\-ack\-findings\fR\&. A missing or unreadable review blocks apply.
+.PP
+Files that could run or instruct later are flagged: for example OpenCode settings and plugins, Git hooks, CI, build files, scripts, executables, symbolic links, ignore rules, files your ignore rules hide, and content that is binary or too large to show. Read them; applying then needs \fB\-\-ack\-flags\fR\&. At most 100 flagged entries are listed, most pressing first, with folders of many files summed up. You can still apply when there are more, and the diff shows every changed file, binary and very large ones by size and hash. A submodule change, an unsafe path, a link leaving the project or a diff over 8 MiB fails the run.
+.PP
+\fBapply RUN_ID \-\-head HEAD_COMMIT\fR, with the head that \fBshow\fR prints, writes the reviewed changes into your working tree. Nothing is staged or committed; new files appear as untracked. The workspace must be open. Apply refuses and leaves your files unchanged when:
+.IP "\(bu" 2
+\fBHEAD\fR is no longer the commit the run started from.
+.IP "\(bu" 2
+A merge, rebase, cherry\-pick or revert is in progress.
+.IP "\(bu" 2
+A file it would change has staged or unstaged edits.
+.IP "\(bu" 2
+An untracked or ignored file is in the way.
+.IP "\(bu" 2
+A file cannot be replaced safely, for example because of its filesystem or access rules.
+.PP
+Edits to other files are fine.
+.PP
+If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR\&. It puts your original files back, or confirms that the apply had finished. Files you changed since are kept, and an original that cannot return to its place is saved in \fBoc\-box\-saved\fR inside the Git folder. Do not delete the \fBoc\-box\-apply\fR files there by hand. An apply whose outcome could not be confirmed leaves the run \fBuncertain\fR: check your checkout, then recover. \fBdiscard\fR removes the results of a finished run or of one waiting to be applied.
+.SS factory — closing, quitting and stopping
+.PP
+A background coordinator on the host drives the runs, not the window you started them from. If you run \fBoc\-box factory serve\fR yourself and start runs through it, that terminal is the coordinator: closing it or pressing Ctrl+C interrupts them.
+.IP "\(bu" 2
+Closing the terminal window, or losing an SSH connection, does not stop working runs. The container keeps running, and you can follow and answer from another terminal. That launch's normal exit steps, such as history synchronization, do not happen.
+.IP "\(bu" 2
+Quitting OpenCode normally waits while a run is working or waiting for your plan approval or answer, and says that Factory is working. Answer from another terminal, Studio or the dashboard, or use \fBoc\-box stop\fR\&. Runs whose changes wait to be applied do not keep the workspace open: it quits and stops the container.
+.IP "\(bu" 2
+\fBoc\-box stop\fR, and anything else that stops or replaces the container, such as \fBreset\fR or restarting the computer, fails every run that is working or waiting for your plan approval or answer. Changes already waiting to be applied are kept. An apply in progress finishes first.
+.IP "\(bu" 2
+Starting a run, applying and recovering need the workspace open.
+.PP
+Logging out of the host may end the coordinator or the container; this depends on the system and has not been tested.
+.PP
+The coordinator saves only run facts, such as state, models, commits and check and review verdicts, in \fBorch\-v1.json\fR\&. Goals, titles, plans, notes, questions, transcripts, check output and review findings are held in memory only. Changes waiting to be applied are kept in the workspace's private home.
+.PP
+While the container keeps running, the coordinator stays as long as a run is unfinished, including one whose changes wait for you, so that its plan, findings and check output are there when you come back. It holds up neither quitting nor starting, \fBreset\fR or \fBbackup\fR\&. It exits:
+.IP "\(bu" 2
+When the workspace container stops or is replaced. A normal exit of the workspace does this, and so do \fBoc\-box stop\fR and \fBreset\fR\&.
+.IP "\(bu" 2
+On \fBfactory shutdown\fR, which is refused while a run is unfinished.
+.IP "\(bu" 2
+While its window is open, after 30 idle minutes with nothing unfinished.
+.IP "\(bu" 2
+Once its window is closed, when no run is unfinished any more and no command or screen has asked it anything for a minute.
+.PP
+So read the plan, findings and check output you care about before you quit OpenCode. The changes are kept, but those details end with the coordinator.
+.PP
+If the window closed without a normal quit, a coordinator that still holds runs serves only the orchestrator. In a new window the review and implementation workflows, \fBfactory serve\fR and \fBfactory bridge\fR are unavailable until it ends. \fBoc\-box factory status\fR says so, lists the runs it holds and how to finish them, and starts nothing: apply or discard each ready run, let the others finish or end one with \fBstop\-run\fR, or end everything with \fBoc\-box stop\fR\&.
+.PP
+Upgrading does not restart a running coordinator, which keeps running the old code until it ends. Before relying on the new version, apply or discard the waiting runs and run \fBoc\-box factory shutdown\fR, or run \fBoc\-box stop\fR\&.
+.PP
+Once the coordinator has ended, \fBruns\fR lists the saved runs, by ID, without starting anything. With the workspace open, \fBshow RUN_ID\fR starts a coordinator again, which first rereads the saved changes. You can still read the diff and apply. The file list, flagged files and the verdicts of checks and reviews are kept; the plan, notes, check commands and output and review findings are not, and the result says so. Runs that were working are marked interrupted, and nothing resumes by itself.
+.PP
+The screens list saved runs while Factory is stopped, and start it only when you ask: \fBg\fR or a new goal in the dashboard, \fBs\fR in the \fB/\:factory\fR menu, or **Start Factory** in Studio.
+.SS factory — models, sign\-ins and spending
+.PP
+\fBagent\-models\fR lists the workspace's chat models and marks those agents cannot use. Agents can use:
+.IP "\(bu" 2
+API\-key providers, when the workspace's model list gives the model an endpoint address and it uses the Anthropic Messages, OpenAI Responses or OpenAI\-compatible chat format. The key may be stored by OpenCode in the workspace, configured for the model, or set in the environment of the workspace's OpenCode server. The endpoint must use HTTPS, or HTTP to the workspace itself or the host, such as a local model server with a configured key.
+.IP "\(bu" 2
+GitHub Copilot, with the sign\-in made in OpenCode inside the workspace, or \fBCOPILOT_GITHUB_TOKEN\fR in the environment of the workspace's OpenCode server. A stored sign\-in is used first. Choose a specific model, not Auto.
+.PP
+The project's own OpenCode configuration cannot choose where a key goes. A model must be reachable the same way without it. So a provider or model that only the project defines, such as a gateway or a local model server set up there, and a project override of a model's endpoint, package or key, do not work in Factory. Define them in your own OpenCode configuration instead.
+.PP
+GitHub's token variables, \fBCOPILOT_GITHUB_TOKEN\fR, \fBGITHUB_TOKEN\fR and \fBGH_TOKEN\fR, sign no other provider in. Copilot uses only the first of them, and only at a GitHub Copilot address.
+.PP
+Other OAuth sign\-ins cannot be used. Keys stay in the workspace container and are never sent to the host coordinator or placed in an agent sandbox. An agent reaches its model only through a relay, outside the sandbox, that adds the key. Your goal and code go to the providers you choose.
+.PP
+Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens. Every request reserves at least the model's largest reply before it is sent, so a limit can be reached before that much is used. A spent limit fails the run, or counts as a missing review when a reviewer spends it. The limits are fixed and are not a money limit: there is no daily or per\-workspace cap, several runs can be unfinished at once, and your provider bills or counts every request. Watch your provider's usage page.
+.SS factory — sandbox limits and what is not protected
+.PP
+Inside an agent's sandbox:
+.IP "\(bu" 2
+\fBps\fR, \fBpkill\fR and libraries such as \fBpsutil\fR fail, so tests that use them fail.
+.IP "\(bu" 2
+There are no new pseudo\-terminals, no \fB/\:dev/\:tty\fR and no GPU, KVM or other special devices, and no mounting, new namespaces or containers.
+.IP "\(bu" 2
+System folders are read\-only, so system packages cannot be installed.
+.IP "\(bu" 2
+Of your workspace home, only language toolchain folders such as \fB~/\:.nvm/\:versions\fR or \fB~/\:.rustup\fR are visible: no Git, SSH, npm or cargo settings or credentials.
+.IP "\(bu" 2
+Services listening in the workspace or on the host are not reachable.
+.IP "\(bu" 2
+Only committed files are there. Uncommitted changes and untracked or ignored files such as \fB\&.env\fR are not copied, and submodules and Git LFS content are not fetched.
+.IP "\(bu" 2
+A symbolic link that points back into your checkout with an absolute path finds nothing: the checkout is hidden, shown as an empty folder or not at all.
+.IP "\(bu" 2
+Commands run as a user named \fBagent\fR, not as you, and cannot become root.
+.IP "\(bu" 2
+CPU, memory and disk are shared with the workspace, not limited per agent.
+.PP
+Not protected:
+.IP "\(bu" 2
+Anything an agent can read, including your committed history, can reach its model provider and any site you allow.
+.IP "\(bu" 2
+The sandbox relies on the host kernel. It is not a virtual machine.
+.IP "\(bu" 2
+Factory protects your project from its own agents, not from the rest of the workspace: the ordinary OpenCode session runs outside the sandbox. It can read the same keys, edit your OpenCode configuration and change Factory's files.
+.IP "\(bu" 2
+The planner and builders load the project's OpenCode configuration, including plugins and MCP servers, inside their sandbox.
+.IP "\(bu" 2
+Applied changes are ordinary code in your project. Read the diff and the flagged files; checks and reviewers can miss problems or be misled.
+.SS factory — review and implementation workflows
+.PP
+These fixed workflows predate the orchestrator. They use the workspace's own native sessions, not the agent sandbox or the spending limits above. The first runs two independent, read\-only review sessions against the same committed Git diff. The sessions can use one shared model or different models. They do not edit the checkout or run tests. The diff is sent to the selected providers, and review replies stay in the native sessions.
+.PP
+Run the workspace normally, then start \fBoc\-box factory serve\fR in another host terminal. Open a third terminal to configure and queue work, or use the Factory tab in the workspace interfaces, where Studio and the dashboard keep these workflows in a collapsed section. The tab remains visible when Factory is offline; it clears run information and disables actions. Looking at the tab never starts Factory, starts a workspace, or unlocks the vault. The Studio tab appears only in full local Studio with a session open, not with \fB\-\-read\-only\fR, \fB\-\-send\-only\fR, \fB\-\-ssh\fR, or \fB\-\-ssh\-host\fR\&.
 .PP
 .nf
 .fam C
@@ -647,7 +861,7 @@ oc\-box factory status \-\-workspace WORKSPACE_ID \-\-json
 .fam T
 .fi
 .PP
-Each action accepts \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR after the action name, and otherwise selects the registered current directory. The Factory tabs and terminal menu load the enabled chat models from the active workspace. Pick one default model for the run, with optional overrides per role. At the host CLI, \fB\-\-model\fR sets the default for all roles; \fB\-\-coder\fR and \fB\-\-reviewer\fR can override it for one run. A model may include \fB#variant\fR\&. If you omit the choices for a review, Factory can use its saved defaults. \fBpause\fR and \fBresume\fR control queue admission. \fBstatus\fR also shows, where they apply, the isolated test result, a fixed reason for a run that did not succeed, and for a run awaiting approval a reminder that the tested code reports its own result. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, \fBoc\-box factory findings RUN_ID \-\-role reviewer\fR reads the same result; use \fB\-\-role coder\fR for the implementation review. A failed read leaves the recorded review outcome intact. \fBcancel RUN_ID\fR requests cancellation of that run. \fBreconcile RUN_ID\fR checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
+The Factory tabs and terminal menu load the enabled chat models from the active workspace. Pick one default model for the run, with optional overrides per role. At the host CLI, \fB\-\-model\fR sets the default for all roles; \fB\-\-coder\fR and \fB\-\-reviewer\fR can override it for one run. A model may include \fB#variant\fR\&. If you omit the choices for a review, Factory can use its saved defaults. \fBpause\fR and \fBresume\fR control queue admission. \fBstatus\fR also shows, where they apply, the isolated test result, a fixed reason for a run that did not succeed, and for a run awaiting approval a reminder that the tested code reports its own result. Select a completed review role in the Factory tab to read its findings. The view shows bounded text from that role's verified native reply. On the host, \fBoc\-box factory findings RUN_ID \-\-role reviewer\fR reads the same result; use \fB\-\-role coder\fR for the implementation review. A failed read leaves the recorded review outcome intact. \fBcancel RUN_ID\fR requests cancellation of that run. \fBreconcile RUN_ID\fR checks an unconfirmed native outcome without resending the prompt. After an uncertain submission, check the run list before starting another review.
 .PP
 From a host terminal, \fBpropose\-edit\fR requests a patch for one Python file in a full pinned Git commit. Provide the file's repository\-relative path. Supply a nonempty, printable goal on stdin, up to 1024 UTF\-8 bytes. At a terminal, enter one line with input hidden; a pipe can supply multiple lines and ends at EOF. The goal is not a command\-line argument. Use the configured model pair or override either role with \fB\-\-coder\fR or \fB\-\-reviewer\fR\&.
 .PP
@@ -720,7 +934,7 @@ podman build \-t localhost/factory\-python\-tests:local factory\-image
 .fam T
 .fi
 .PP
-For the owning OpenCode V2 terminal, use \fBoc\-box start \-\-factory\fR on the host. In an ordinary workspace conversation, use \fB/\:factory\fR or **Open Factory** in the command palette. The host menu lists runs, shows progress and findings, cancels a run, pauses or resumes the queue, and can start a review or a Python implementation after you confirm its inputs. Choose a run by its list number or ID. The menu closes after ten minutes. The owning launch starts Factory if necessary and closes the coordinator it starts when OpenCode exits: unfinished runs are then interrupted and unapproved patches are discarded. This option is scoped to the current launch.
+For the owning OpenCode V2 terminal, use \fBoc\-box start \-\-factory\fR on the host. In an ordinary workspace conversation, use \fB/\:factory\fR or **Open Factory** in the command palette. The host menu first lists orchestrator runs; choose the review and implementation workflows from there to list, inspect or cancel their runs, pause or resume the queue, and start a review or a Python implementation after you confirm its inputs. Choose a run by its list number or ID. The menu closes after ten minutes. The owning launch starts a coordinator if none answers and asks it to exit when OpenCode exits: unfinished reviews and implementations are then interrupted and unapproved patches are discarded. See \fBfactory — closing, quitting and stopping\fR for a coordinator that stays for orchestrator runs. This option is scoped to the current launch.
 .PP
 For model\-assisted requests from an ordinary OpenCode session, authorize a temporary Client MCP bridge from the host. A bridge without commits is read\-only. Passing both full commit IDs approves at most one start of the selected review, using the model choices captured when the bridge opened. Git must resolve both inputs to the exact approved commit IDs:
 .PP
@@ -733,44 +947,7 @@ oc\-box factory bridge \-\-workspace WORKSPACE_ID \-\-session ses_example \e
 .PP
 The authorized session can discover the preset, request that review, and check its returned run ID. The bridge closes on disconnect, Ctrl+C, 90 seconds of inactivity, or ten minutes total. It does not change installed OpenCode configuration. Ordinary subagents remain available for ad hoc work that does not need a tracked Factory run.
 .PP
-Factory keeps its private run history in \fBruns\-v2.json\fR\&. History saved by an earlier release is imported from \fBruns.json\fR, which is then left unchanged so that \fBoc\-box upgrade \-\-rollback\fR still has a file the earlier release accepts. The two are not merged: a rolled\-back release does not see newer runs or model choices, and runs made while rolled back do not appear after upgrading again.
-.PP
-Orchestrator runs: you state a goal; a planner splits it into one to six tasks; builders work in parallel, each in its own sandboxed copy of the committed project; their changes are combined, checked offline and reviewed by two read\-only agents. Nothing reaches your checkout until you apply it. Open the workspace with \fBoc\-box start\fR first. These commands start a background coordinator when needed, so \fBfactory serve\fR is not required. Runs keep going after the terminal that opened the workspace closes; a normal exit of the workspace waits while runs are working, and \fBoc\-box stop\fR interrupts them. The coordinator also stays for runs whose changes wait for you, with their plans, findings and check output, without holding up a quit or start. It ends when you have applied or discarded them, or with the workspace container. While it runs for an earlier window, \fBfactory status\fR and the review and implementation workflows are unavailable in a new one.
-.PP
-.nf
-.fam C
-printf '%s\en' 'Add a summary command with tests' |
-  oc\-box factory goal \-\-model provider\-a/coding\-model
-oc\-box factory runs
-oc\-box factory show RUN_ID
-oc\-box factory approve\-plan RUN_ID
-oc\-box factory answer RUN_ID q1 once
-oc\-box factory diff RUN_ID
-oc\-box factory apply RUN_ID \-\-head HEAD_COMMIT
-.fam T
-.fi
-.PP
-The sandbox needs Linux 7.1 or later on x86_64 with Landlock ABI 9 and unprivileged user namespaces, and the project must be a Git repository. Agents see committed files only; \fBshow\fR warns when the checkout has uncommitted changes. A model needs an API key, stored in the workspace, configured, or in the workspace server's environment, or a GitHub Copilot sign\-in; other OAuth sign\-ins cannot be used. Copilot may be signed in inside OpenCode or through \fBCOPILOT_GITHUB_TOKEN\fR in the workspace server's environment; \fBGH_TOKEN\fR and \fBGITHUB_TOKEN\fR are not used for it, and none of the three signs any other provider in. A model must be reachable the same way without the project's own OpenCode config: one that config defines, or for which it changes the URL, package or key, cannot be used, so put such providers in your own configuration. \fBfactory agent\-models\fR lists the usable models. The keys stay in the workspace container, outside every agent sandbox. Each agent may make at most 100 model requests or use about 3 million tokens, and each run 300 requests or 8 million tokens.
-.PP
-Options of \fBgoal\fR:
-.IP "\(bu" 2
-\fB\-\-model\fR, or \fB\-\-planner\fR, \fB\-\-builder\fR and \fB\-\-reviewer\fR, as \fBprovider/\:model\fR or \fBprovider/\:model#variant\fR\&.
-.IP "\(bu" 2
-\fB\-\-approval ask\fR (default) waits for \fBapprove\-plan\fR; \fBstart\fR proceeds.
-.IP "\(bu" 2
-\fB\-\-permissions ask\fR (default) asks before shell commands and other tools that do more than read and edit the agent's own copy; \fBauto\fR does not. Answering \fBrun\fR allows the same pattern for the rest of the run. Nothing is allowed that cannot be shown in full: a request with more than 8 commands, or a command or pattern over 1000 bytes or with control characters, says so and offers only \fBdeny\fR (or \fBonce\fR and \fBdeny\fR when just the \fBrun\fR patterns do not fit). Four questions are shown at once. These prompts are not a security boundary; the sandbox is.
-.IP "\(bu" 2
-\fB\-\-agents 1\fR to \fB4\fR sets how many agents work at once (default 3). At most four agents run in one workspace.
-.IP "\(bu" 2
-\fB\-\-base\fR takes \fBHEAD\fR (default) or a full commit ID.
-.PP
-The goal, \fBmessage\fR text and a \fB\-\-reply\fR are read from stdin, never from arguments. Agents have no network except the model. A request for another HTTPS site asks you in either permission mode: \fBonce\fR lets that agent reach it, \fBrun\fR every builder, and \fBdeny\fR refuses. An agent can send data to a site you allow.
-.PP
-Commands, patterns, paths, diffs, check output and model names are shown with control, invisible and right\-to\-left characters written out, as in \fB\eu3164\fR, so nothing in them can hide or change its order. Prose, such as goals, notes and review text, keeps right\-to\-left letters.
-.PP
-\fBshow\fR lists the plan, agents, open questions, notes between agents, changed files, files that run or instruct later (such as OpenCode settings, hooks, CI, scripts or files your ignore rules hide), checks and reviews. \fBmessage\fR, \fBstop\-run\fR, \fBstop\-agent\fR, \fBpause\-run\fR and \fBresume\-run\fR steer a run; \fBdiff\fR, \fBoutput\fR and \fBtranscript\fR show the changes, a check's output and an agent's activity. \fBapply \-\-head\fR writes the reviewed changes into the working tree, uncommitted; add \fB\-\-ack\-flags\fR or \fB\-\-ack\-findings\fR when \fBshow\fR asks. It refuses when HEAD moved, a merge or rebase is in progress, or you changed the same files. If an apply was interrupted, \fBshow\fR offers \fBrecover RUN_ID\fR, which puts your original files back. \fBdiscard\fR removes a finished or ready run's results, and \fBshutdown\fR stops an idle coordinator. A run whose changes still wait for you keeps it: apply or discard that run first.
-.PP
-The coordinator saves only run facts in \fBorch\-v1.json\fR\&. Goals, titles, plans, notes and transcripts stay in memory, so after a restart a run is shown by its ID, and runs that were working are marked interrupted. A reopened result keeps the verdicts of its checks and reviews, not their output, findings or notes. With no coordinator running, \fBruns\fR lists the saved runs without starting one. Have the workspace open with \fBoc\-box start\fR and name a run, as in \fBshow RUN_ID\fR, to start it. The first command then waits while the saved results are read.
+Factory keeps the private run history of these workflows in \fBruns\-v2.json\fR\&. History saved by an earlier release is imported from \fBruns.json\fR, which is then left unchanged so that \fBoc\-box upgrade \-\-rollback\fR still has a file the earlier release accepts. The two are not merged: a rolled\-back release does not see newer runs or model choices, and runs made while rolled back do not appear after upgrading again.
 .SS terminal
 .PP
 On V2, the default uses an eligible open workspace session. If automatic selection does not find one, open a conversation in OpenCode or select an existing session explicitly with \fBoc\-box terminal \-\-session ses_example\fR\&. In the dashboard's Terminals tab, **Choose session…** selects one explicitly. The native persistent shell can run concurrently with OpenCode's TUI/web terminal panel. The currently controlled running PTY is reused (otherwise the last running PTY), or a new session terminal is created when none exists. It uses the session project and the running server's environment. \fBCtrl\-]\fR detaches without ending the shell; reattach to retain shell variables and state. Typing \fBexit\fR ends the shell. Connection takes interactive control and propagates terminal dimensions; TUI/web clients can regain control in their terminal panel. It does not forward new host credentials, refresh config/auth, or take the exclusive lifecycle lock. A ready active V2 owner is required; start \fBoc\-box\fR or \fBoc\-box web\fR first. Exit the attached client to release its lease without stopping other clients. Use \fB\-\-maintenance\fR for the shell described below. On V1 the existing maintenance\-shell default is retained.
@@ -1835,7 +2012,7 @@ oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
 .fi
 .SS \-\-factory
 .PP
-Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. It works only on the launch that starts the workspace; stop a running workspace first. Starting a run requires a host confirmation of the exact inputs. The option applies to this launch only. The menu uses the native TUI command capability. If the installed native client does not provide it, use the Factory tab or the host \fBoc\-box factory\fR commands.
+Enable the Factory menu for an owning, foreground \fBoc\-box start\fR launch with stock OpenCode V2. Use \fB/\:factory\fR or **Open Factory** in the terminal command palette. It works only on the launch that starts the workspace; stop a running workspace first. The launch starts a background Factory coordinator if none answers. Opening the menu starts nothing: with no coordinator running, it lists the saved runs and offers to start one with \fBs\fR\&. Starting a run requires a host confirmation of the exact inputs: a typed one\-time code. The option applies to this launch only. See \fBfactory — closing, quitting and stopping\fR for what happens to runs at exit. The menu uses the native TUI command capability. If the installed native client does not provide it, use the Factory tab or the host \fBoc\-box factory\fR commands.
 .SS \-\-features\-sidebar
 .PP
 V2\-only, for an **owning** \fBstart\fR (the default command) or \fBreset\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar \fBoc\-box\fR features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves \fBfeatures_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future native V2 TUI clients. Enabled **by default**.

@@ -225,7 +225,7 @@ def _state_directory(registration, workspace_id):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise FactoryError("busy") from None
+            raise FactoryError("already-serving") from None
         yield directory
     finally:
         for descriptor in (lock, directory, outer):
@@ -2039,6 +2039,9 @@ def _answer(stream, book, workspace_id, owner_is_current, orchestrator=None):
             factory_client.encode_record(
                 request, factory_client.REQUEST_LIMIT, ensure_ascii=False
             )
+            if orchestrator is not None and not owner_is_current():
+                # Runs keep it serving; the legacy actions need its own window.
+                raise FactoryError("owner-gone")
             generation = request.get("generation", book.generation)
             if (
                 generation != book.generation
@@ -2141,7 +2144,7 @@ def _listen(
                 except ConnectionRefusedError:
                     endpoint.unlink()
                 else:
-                    raise FactoryError("busy")
+                    raise FactoryError("already-serving")
         server.bind(str(endpoint))
         address_id = endpoint.lstat().st_ino
         worker = threading.Thread(

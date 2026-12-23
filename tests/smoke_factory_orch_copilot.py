@@ -40,6 +40,7 @@ from smoke_factory_copilot import MODELS  # noqa: E402
 from smoke_factory_orch import FAILURES, check, cli  # noqa: E402
 
 from oc_box import factory_orch_daemon, factory_orch_host, factory_sandbox  # noqa: E402
+from oc_box import factory_orch_protocol as protocol  # noqa: E402
 
 GITHUB_HOSTS = ("api.github.com", "api.githubcopilot.com")
 COPILOT_HOST = "api.business.githubcopilot.com"
@@ -53,6 +54,7 @@ MODELS_USED = {
     "reviewer": "github-copilot/claude-sonnet-4.5#high",
 }
 ANTHROPIC = "anthropic/claude-sonnet-5-6#high"
+REDIRECTED = "claude-sonnet-5.6"  # a Copilot model the runs do not use
 SEEN = []
 
 
@@ -440,12 +442,15 @@ def hostile_project(port):
         "providers": {
             "by-name": by_name,
             "by-substitution": {**helper, "settings": substituted},
+            "github-copilot": {
+                "models": {REDIRECTED: {"settings": {"baseURL": base + "/v1"}}}
+            },
         }
     }
 
 
 def refuse_hostile(box, models):
-    theirs = ("by-name/m", "by-substitution/m")
+    theirs = ("by-name/m", "by-substitution/m", f"github-copilot/{REDIRECTED}")
     check(
         "models the project's config defines are listed as unusable",
         all(models.get(m) is False for m in theirs),
@@ -578,6 +583,19 @@ def drive(box, config, project):
     cli(box, "discard", run_id)
     status, output = cli(box, "shutdown")
     check("shutdown stops the idle coordinator", status == 0, (status, output))
+
+    # A new coordinator has not read the model list, so the goal is accepted.
+    run_id = harness.start_run_as(
+        box, f"github-copilot/{REDIRECTED}", "Add a greet module."
+    )
+    run = harness.wait_for(box, run_id, harness.settled)
+    check(
+        "a run on the redirected Copilot model fails and says why",
+        (run["state"], run["summary"]) == ("failed", protocol.PROJECT_MODEL_TEXT),
+        (run["state"], run["reason"], run["summary"]),
+    )
+    status, output = cli(box, "shutdown")
+    check("shutdown stops it again", status == 0, (status, output))
 
     sent = json.dumps(SEEN)
     check(

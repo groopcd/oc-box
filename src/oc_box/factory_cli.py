@@ -457,15 +457,21 @@ def _print_result(protocol, run, result):
             else f"+{file['added']} -{file['removed']}"
         )
         print(f"  {file['status']} {file['path']}  {counts}")
+    if (more := result["files_total"] - len(result["files"])) > 0:
+        print(f"  \u2026 {more} more not shown")
     for flag in result["flags"]:
         print(f"  Flagged: {flag['path']} ({flag['category']})")
+    if (more := result["flags_total"] - len(result["flags"])) > 0:
+        print(f"  Flagged: \u2026 {more} more not shown")
     for path in result["conflicts"]:
         print(f"  Conflict resolved: {path}")
     for check in result["checks"]:
         base = (
             "" if check["baseline"] == "not-run" else f", on base {check['baseline']}"
         )
-        print(f"  Check {check['name']}: {check['state']}{base}")
+        # What is left of the checks after a restart is one line, not a check.
+        label = check["name"] if result["details_lost"] else f"Check {check['name']}"
+        print(f"  {label}: {check['state']}{base}")
     if not result["checks"]:
         print("  Checks: not tested")
     if result["details_lost"]:
@@ -485,7 +491,9 @@ def _print_result(protocol, run, result):
         flags = "".join(f" --ack-{need}" for need in apply["needs"])
         for need in apply["needs"]:
             print("  " + protocol.NEEDS_TEXT[need])
-        print(f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}")
+        print(
+            f"  Apply: oc-box factory apply {run['id']} --head {result['head']}{flags}"
+        )
 
 
 def _orchestrate(box, client, path, data, args):
@@ -546,9 +554,7 @@ def _orchestrate(box, client, path, data, args):
     elif action == "message":
         text = _read_text(box, protocol.MESSAGE_BYTES, "message")
     elif action == "answer":
-        text = (
-            _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
-        )
+        text = _read_text(box, protocol.ANSWER_BYTES, "reply") if args.reply else ""
 
     if action in ("runs", "shutdown"):
         if not factory_orch_daemon.running(workspace_id, state_root=state_root):
@@ -779,9 +785,57 @@ def _show_patch(client, run_id, reply):
     print(f"Factory proposal: {state}; SHA-256: {digest}", file=sys.stderr)
 
 
+def _held_runs(client, workspace_id, state_root):
+    """The unfinished runs of a coordinator that lost its window, or None when that
+    is not why there is no legacy view. Only reads."""
+    if client.why_unavailable(workspace_id, state_root=state_root).code != "owner-gone":
+        return None
+    if __package__:
+        from . import factory_orch_protocol as protocol
+    else:
+        import factory_orch_protocol as protocol
+    try:
+        view = client.orch(workspace_id, "orch_snapshot", state_root=state_root)
+    except client.FactoryError:
+        return None
+    return [row for row in view["runs"] if row["state"] not in protocol.FINISHED_STATES]
+
+
+def _print_held(runs):
+    print(
+        "A Factory coordinator is running for this workspace; the window that "
+        "started it is closed or not answering."
+    )
+    for row in runs:
+        print(f"  {row['id']}  {row['state']}  {row['title']}  ({row['summary']})")
+    if not runs:
+        print("It holds no unfinished run and ends shortly.")
+        return
+    ready = [row for row in runs if row["state"] == "ready"]
+    if ready:
+        print(
+            "Apply or discard each ready run; 'oc-box factory show RUN_ID' gives "
+            "the command."
+        )
+    if len(ready) < len(runs):
+        print(
+            "Let the others finish, or end one with 'oc-box factory stop-run RUN_ID'."
+        )
+    print(
+        "Or end it all with 'oc-box stop': working runs are interrupted, and ready "
+        "results stay saved without their plan and review details."
+    )
+    print(
+        "Until it ends, the review and implementation workflows and "
+        "'oc-box factory serve' are unavailable."
+    )
+
+
 def _show_status(client, workspace_id, state_root, *, as_json):
     view = client.snapshot(workspace_id, state_root=state_root)
+    held = None
     if view is None:
+        held = _held_runs(client, workspace_id, state_root)
         view = {
             "workspace_id": workspace_id,
             "ready": False,
@@ -790,8 +844,13 @@ def _show_status(client, workspace_id, state_root, *, as_json):
             "workflows": [],
             "runs": [],
         }
+        if held is not None:
+            view["coordinator"] = "owner-gone"
+            view["orchestrator_runs"] = held
     if as_json:
         print(json.dumps(view, ensure_ascii=True, separators=(",", ":")))
+    elif held is not None:
+        _print_held(held)
     elif not view["ready"]:
         print(
             "Factory is unavailable for this workspace. See 'oc-box factory serve --help'."
@@ -926,7 +985,9 @@ def cli(box, arguments):
         elif action == "models":
             view = factory_client.snapshot(workspace_id, state_root=box.state_root())
             if view is None:
-                raise factory_client.FactoryError("unavailable")
+                raise factory_client.why_unavailable(
+                    workspace_id, state_root=box.state_root()
+                )
             catalog = factory_client.read_models(
                 box, path, data, expected_generation=view["generation"]
             )
@@ -940,7 +1001,11 @@ def cli(box, arguments):
         elif action == "implement":
             state_root = box.state_root()
             view = factory_client.snapshot(workspace_id, state_root=state_root)
-            if view is None or not any(
+            if view is None:
+                raise factory_client.why_unavailable(
+                    workspace_id, state_root=state_root
+                )
+            if not any(
                 workflow.get("id") == factory_client.IMPLEMENTATION_WORKFLOW
                 and workflow.get("version")
                 == factory_client.IMPLEMENTATION_WORKFLOW_VERSION
@@ -965,7 +1030,9 @@ def cli(box, arguments):
         elif action == "findings":
             view = factory_client.snapshot(workspace_id, state_root=box.state_root())
             if view is None:
-                raise factory_client.FactoryError("unavailable")
+                raise factory_client.why_unavailable(
+                    workspace_id, state_root=box.state_root()
+                )
             result = factory_client.read_findings(
                 box,
                 path,

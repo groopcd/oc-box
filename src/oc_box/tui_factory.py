@@ -154,6 +154,7 @@ _ACTION_MESSAGES = {
     "not-reconcilable": "This Factory run has no pending outcome to verify.",
     "not-found": "This Factory run is no longer available.",
     "unavailable": "Factory is no longer available for this action.",
+    "owner-gone": "A Factory coordinator still serves this workspace, but the window that started it is closed or not answering, so this is unavailable. See 'oc-box factory status'.",
     "request-conflict": "The start receipt did not match the approved review. Check the run list.",
     "receipt-expired": "The start receipt is no longer available. Check the run list before starting another review.",
     "receipt-capacity": "Factory has reached its start receipt limit. Check the run list.",
@@ -803,6 +804,8 @@ class FactoryPanel(Vertical, can_focus=True):
         self._scope = scope
         self._awaiting_refresh = False
         self._apply_snapshot(None)
+        # Not the previous workspace's reason.
+        self.app._update_text("#factory-summary", _OFFLINE)
         self.refresh_snapshot()
 
     def refresh_snapshot(self, interval=0):
@@ -820,17 +823,24 @@ class FactoryPanel(Vertical, can_focus=True):
     @work(thread=True, group="factory-snapshot", exit_on_error=False)
     def _read_snapshot(self, scope, revision):
         app = self.app
+        offline = _OFFLINE
         try:
-            snapshot = _client().snapshot(
-                scope[0], state_root=app.backend.box.state_root()
-            )
+            client = _client()
+            state_root = app.backend.box.state_root()
+            snapshot = client.snapshot(scope[0], state_root=state_root)
+            if snapshot is None:
+                why = client.why_unavailable(scope[0], state_root=state_root)
+                if why.code == "owner-gone":
+                    offline = str(why)
         except Exception:
             # Optional client unavailable or state could not be verified.
             snapshot = None
         if app.is_running:
-            app.call_from_thread(self._finish_read, scope, revision, snapshot)
+            app.call_from_thread(
+                self._finish_read, scope, revision, snapshot, offline
+            )
 
-    def _finish_read(self, scope, revision, snapshot):
+    def _finish_read(self, scope, revision, snapshot, offline):
         self._reading = False
         if not self.is_attached:
             return
@@ -849,6 +859,8 @@ class FactoryPanel(Vertical, can_focus=True):
             self._render_controls(self._current_run())
         else:
             self._apply_snapshot(snapshot)
+        if snapshot is None:  # the reason can change while there is no view
+            self.app._update_text("#factory-summary", offline)
         # Auto refresh can be off; a waiting form still needs a later read.
         if not self.app._monitoring_settings["auto_refresh"] and any(
             screen.unavailable for screen in self._forms()
@@ -1726,7 +1738,10 @@ class FactoryPanel(Vertical, can_focus=True):
                 not current and outcome == "confirmed"
             ):
                 self._pending_reviews[scope[0]] = approval
-            elif action == "verify_review" and outcome != "unavailable":
+            elif action == "verify_review" and outcome not in (
+                "unavailable",
+                "owner-gone",
+            ):
                 self._pending_reviews.pop(scope[0], None)
         if same_view:
             self._awaiting_refresh = True
@@ -1739,7 +1754,11 @@ class FactoryPanel(Vertical, can_focus=True):
                 message = f"{name} start confirmed: {run_id}."
             elif implementation and outcome in ("unverified", "storage"):
                 message = "Implementation start unconfirmed. Check the run list before starting again."
-            elif approval is not None and self._pending_review() is approval:
+            elif (
+                approval is not None
+                and outcome != "owner-gone"
+                and self._pending_review() is approval
+            ):
                 message = "Review start unconfirmed; its approved request is retained."
             else:
                 message = _ACTION_MESSAGES.get(

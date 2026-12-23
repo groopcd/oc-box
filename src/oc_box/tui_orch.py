@@ -7,7 +7,7 @@ input is kept in this process's memory, never in files or logs.
 
 from __future__ import annotations
 
-import shlex
+import textwrap
 import time
 
 from rich.cells import set_cell_size
@@ -34,28 +34,34 @@ from textual.widgets.option_list import Option
 
 if __package__:
     from . import factory_orch_protocol as protocol
+    from .factory_text import visible
     from .factory_terminal_orch import (
         FLAG_WORDS,
         STAGE_NAMES,
+        _rows,
         blocker_notes,
+        checks_with_output,
+        command_text,
         error_text,
         loading,
         stage_detail,
         state_text,
-        visible,
     )
     from .tui_factory import _WrapRow
 else:
     import factory_orch_protocol as protocol
+    from factory_text import visible
     from factory_terminal_orch import (
         FLAG_WORDS,
         STAGE_NAMES,
+        _rows,
         blocker_notes,
+        checks_with_output,
+        command_text,
         error_text,
         loading,
         stage_detail,
         state_text,
-        visible,
     )
     from tui_factory import _WrapRow
 
@@ -145,7 +151,9 @@ _LOGGING = (
 
 
 def _line(value):
-    return "".join(char if char.isprintable() else " " for char in visible(value))
+    # The coordinator already escaped its text; prose mode changes none of that,
+    # keeps right-to-left letters it kept and still catches anything else.
+    return visible(str(value), prose=True).replace("\n", " ")
 
 
 def _block(value, prefix="  "):
@@ -162,8 +170,8 @@ def _finished(agent):
 
 
 def _active(run):
-    """Stop and pause apply to runs that are neither finished nor ready."""
-    return run["state"] not in (*protocol.FINISHED_STATES, "ready")
+    """Stop and pause apply to runs not finished, ready or being applied."""
+    return run["state"] not in (*protocol.FINISHED_STATES, "ready", "applying")
 
 
 def default_run(runs):
@@ -269,13 +277,15 @@ def plan_content(run):
             parts.append((f"   Paths: {paths}\n", "$text-muted"))
     parts.append(("\nChecks, run offline on the combined changes\n", "bold"))
     for check in plan["checks"]:
-        parts.append(f"  {_line(check['name'])}: {_line(shlex.join(check['argv']))}\n")
+        parts.append(
+            f"  {_line(check['name'])}: {_line(command_text(check['argv']))}\n"
+        )
     if not plan["checks"]:
         parts.append(("  None: the result will not be tested.\n", "$warning"))
     if plan["prepare"]:
         parts.append(("\nPrepare, reaching package registries only\n", "bold"))
         for argv in plan["prepare"]:
-            parts.append(f"  {_line(shlex.join(argv))}\n")
+            parts.append(f"  {_line(command_text(argv))}\n")
     models = run["models"]
     parts.append(
         (
@@ -332,6 +342,8 @@ def result_content(run):
         for path in result["conflicts"]:
             parts.append((f"  {_line(path)}\n", "$error"))
     head("Checks")
+    if result["details_lost"]:
+        parts.append((f"  {protocol.DETAILS_LOST_TEXT}\n", "$warning"))
     if not result["checks"]:
         parts.append(("  Not tested: there are no checks.\n", "$warning"))
     for check in result["checks"]:
@@ -344,7 +356,8 @@ def result_content(run):
             text += f" · on the base commit: {check['baseline']}"
         parts.append((text + "\n", colour.get(state, "$text-muted")))
         if check["argv"]:
-            parts.append((f"    {_line(shlex.join(check['argv']))}\n", "$text-muted"))
+            command = _line(command_text(check["argv"]))
+            parts.append((f"    {command}\n", "$text-muted"))
     head("Reviews")
     for review in result["reviews"]:
         word, colour = _DECISIONS[review["decision"]]
@@ -373,6 +386,19 @@ def result_content(run):
     return Content.assemble(*parts)
 
 
+def _quoted(text, width):
+    """Each line of ``text`` behind a bar, wrapped here so that no row of a long
+    line starts where a note's own heading does."""
+    rows = []
+    for line in str(text).split("\n"):
+        pieces = textwrap.wrap(
+            _line(line), width, replace_whitespace=False, drop_whitespace=False
+        )
+        for piece in pieces or [""]:
+            rows.extend(_rows(piece, width + 1))  # wide characters
+    return "\n".join(f"  │ {row}" for row in rows)
+
+
 def notes_content(run, width):
     if not run["notes"]:
         return Content.styled("No notes yet.", "$text-muted")
@@ -385,19 +411,18 @@ def notes_content(run, width):
             f"{names.get(note['to'], note['to'])}"
         )
         kind = note["kind"]
-        text = _line(note["text"])
+        state = ""
         if note["delivery"] not in ("delivered", "timeline"):
-            text += f" ({note['delivery']})"
+            state = f" ({note['delivery']})"
         if parts:
             parts.append("\n")
         parts.append((stamp + "  ", "$text-muted"))
-        if width >= 70:
+        if width >= 66:
             parts.append(set_cell_size(route, 24))
-            parts.append((set_cell_size(kind, 11), _NOTE_COLOURS[kind]))
         else:
             parts.append(route + " · ")
-            parts.append((kind + "\n  ", _NOTE_COLOURS[kind]))
-        parts.append(text)
+        parts.append((kind + state + "\n", _NOTE_COLOURS[kind]))
+        parts.append(_quoted(note["text"], max(16, width - 4)))
     return Content.assemble(*parts)
 
 
@@ -769,6 +794,8 @@ class _ApplyReview(_OrchModal):
             # objections are passed on the way to them.
             with _ReadScroll(classes="orch-modal-body", id="orch-apply-scroll"):
                 yield Static(result_content(self.run), markup=False)
+                if self.run["result"]["details_lost"]:  # next to what is confirmed
+                    yield Static(Content.styled(protocol.DETAILS_LOST_TEXT, "$warning"))
                 if "flags" in self.needs:
                     yield Checkbox("I checked the flagged files", id="orch-ack-flags")
                 if "findings" in self.needs:
@@ -994,7 +1021,12 @@ class _PagedText(_OrchModal):
     """Read-only pages: the diff, a check's output or an agent's transcript."""
 
     AUTO_FOCUS = "#orch-pages"
-    BINDINGS = [("escape", "close", "Close"), ("space", "more", "Load more")]
+    BINDINGS = [
+        ("escape", "close", "Close"),
+        ("space", "more", "Load more"),
+        ("o", "next_check", "Next check"),
+    ]
+    following = None  # the check that "o" opens next
 
     def __init__(self, scope, generation, run_id, *, title, action, payload, follow):
         super().__init__(scope, generation, run_id)
@@ -1012,8 +1044,12 @@ class _PagedText(_OrchModal):
             yield Static(Content(self.title_text), classes="orch-modal-title")
             yield VerticalScroll(classes="orch-modal-body", id="orch-pages")
             yield Static("Loading…", classes="orch-modal-status", markup=False)
-            with Horizontal(classes="orch-modal-buttons"):
+            with _WrapRow(classes="orch-modal-buttons"):
                 yield Button("Load more", id="orch-more", disabled=True)
+                if self.following is not None:
+                    yield Button(
+                        Content(f"Next check: {self.following} (o)"), id="orch-next"
+                    )
                 yield Button("Close", id="orch-cancel")
 
     def on_mount(self):
@@ -1025,8 +1061,15 @@ class _PagedText(_OrchModal):
         event.stop()
         if event.button.id == "orch-cancel":
             self.action_close()
+        elif event.button.id == "orch-next":
+            self.action_next_check()
         else:
             self.action_more()
+
+    def action_next_check(self):
+        if self.following is not None and not self.closed:
+            self.close()
+            self.panel.action_output(1)
 
     def action_more(self):
         if not self.query_one("#orch-more", Button).disabled:
@@ -2123,7 +2166,7 @@ class OrchPanel(Vertical, can_focus=True):
             )
 
     def _render_notes(self):
-        width = self.query_one("#orch-scroll").size.width or 60
+        width = self.query_one("#orch-scroll").scrollable_content_region.width or 60
         self.query_one("#orch-notes-title", Static).update(
             Content.assemble(
                 ("Notes", "bold"),
@@ -2246,10 +2289,7 @@ class OrchPanel(Vertical, can_focus=True):
         if action == "diff":
             return run["result"] is not None and bool(run["result"]["files"])
         if action == "output":
-            return run["result"] is not None and any(
-                check["state"] in ("passed", "failed", "timeout")
-                for check in run["result"]["checks"]
-            )
+            return bool(checks_with_output(run))
         if action == "apply":
             if run["state"] == "awaiting_plan":
                 return writer and run["plan"] is not None
@@ -2613,7 +2653,9 @@ class OrchPanel(Vertical, can_focus=True):
                 _ApplyReview(self._scope, self.snapshot["generation"], self._run)
             )
 
-    def _pages(self, *, title, action, payload, follow=False, head=None):
+    def _pages(
+        self, *, title, action, payload, follow=False, head=None, following=None
+    ):
         screen = _PagedText(
             self._scope,
             self.snapshot["generation"],
@@ -2623,7 +2665,7 @@ class OrchPanel(Vertical, can_focus=True):
             payload=payload,
             follow=follow,
         )
-        screen.head = head
+        screen.head, screen.following = head, following
         self._push(screen)
 
     def action_diff(self):
@@ -2634,23 +2676,25 @@ class OrchPanel(Vertical, can_focus=True):
             head=self._run["result"]["head"],
         )
 
-    def action_output(self):
-        checks = [
-            check
-            for check in self._run["result"]["checks"]
-            if check["state"] in ("passed", "failed", "timeout")
-        ]
-        # A failed check is the one worth reading; "o" again shows the next.
-        checks.sort(key=lambda check: check["state"] == "passed")
+    def action_output(self, step=0):
+        """Open the output last read, or ``step`` checks on from it."""
+        checks = checks_with_output(self._run)
+        if not checks:
+            return
         run_id, index = self._output
-        index = (index + 1) % len(checks) if run_id == self._run["id"] else 0
+        index = (index + step) % len(checks) if run_id == self._run["id"] else 0
         self._output = (self._run["id"], index)
-        name = checks[index]["name"]
-        place = f" ({index + 1} of {len(checks)})" if len(checks) > 1 else ""
+        check = checks[index]
+        title = f"Check output · {_line(check['name'])}: {check['state']}"
+        following = None
+        if len(checks) > 1:
+            title += f" ({index + 1} of {len(checks)})"
+            following = _line(checks[(index + 1) % len(checks)]["name"])
         self._pages(
-            title=f"Check output · {_line(name)}{place}",
+            title=title,
             action="orch_output",
-            payload={"run_id": self._run["id"], "check": name},
+            payload={"run_id": self._run["id"], "check": check["name"]},
+            following=following,
         )
 
     def action_transcript(self):

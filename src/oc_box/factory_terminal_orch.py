@@ -9,17 +9,18 @@ Textual view.
 
 import re
 import secrets
-import shlex
 import time
 import unicodedata
 
 if __package__:
     from . import factory_client, factory_orch_daemon
     from . import factory_orch_protocol as protocol
+    from .factory_text import visible
 else:
     import factory_client
     import factory_orch_daemon
     import factory_orch_protocol as protocol
+    from factory_text import visible
 
 
 WORKFLOWS = "workflows"
@@ -75,21 +76,6 @@ _ANSWER_KEYS = (
 _UNCONFIRMED = "Not confirmed: check the run before trying again. Nothing was retried."
 
 
-# Printable characters that show as nothing or as a space, so that text could
-# hide something or look like other text.
-_UNSEEN = re.compile(
-    "[\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f"
-    "\u2000-\u200f\u202a-\u202f\u205f-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff"
-    "\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
-    "\U000e0000-\U000e0fff]"
-)
-
-
-def visible(value):
-    """Show otherwise invisible characters as ``<U+XXXX>``."""
-    return _UNSEEN.sub(lambda match: f"<U+{ord(match[0]):04X}>", str(value))
-
-
 def _quote(value):
     return "\n".join(f"  | {line}" for line in str(value).split("\n"))
 
@@ -107,6 +93,9 @@ def _rows(text, columns, *, diff=False):
     """
     rows = []
     for line in text.split("\n"):
+        if len(line) < columns and line.isascii():  # most of a long diff
+            rows.append(line)
+            continue
         if diff:
             mark = (line[:1] if line[:1] in ("+", "-") else " ") + "\u21b3 "
         else:
@@ -120,6 +109,37 @@ def _rows(text, columns, *, diff=False):
             used += _cells(char)
         rows.append(row)
     return rows
+
+
+_BARE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+# Inside double quotes a backslash only escapes these, so others stay as they are.
+_ESCAPED = re.compile(r'(["$`]|\\(?=[\\"$`]|$))')
+
+
+def command_text(argv):
+    """``argv`` as one shell command line, quoted to be read rather than short."""
+    words = []
+    for arg in argv:
+        if _BARE_WORD.fullmatch(arg):
+            words.append(arg)
+        elif "'" not in arg:
+            words.append(f"'{arg}'")
+        else:
+            words.append('"' + _ESCAPED.sub(r"\\\1", arg) + '"')
+    return " ".join(words)
+
+
+def checks_with_output(run):
+    """The checks that ran and whose output is still there, failed ones first."""
+    result = run["result"]
+    if result is None or result["details_lost"]:
+        return []
+    ran = [
+        check
+        for check in result["checks"]
+        if check["state"] in ("passed", "failed", "timeout")
+    ]
+    return sorted(ran, key=lambda check: check["state"] == "passed")
 
 
 def _one(value):
@@ -139,7 +159,8 @@ def loading(run):
 
 
 def _active(run):
-    return run["state"] not in (*protocol.FINISHED_STATES, "ready")
+    """Whether it can be stopped: not finished, ready or being applied."""
+    return run["state"] not in (*protocol.FINISHED_STATES, "ready", "applying")
 
 
 def state_text(run, recover):
@@ -155,6 +176,8 @@ def state_text(run, recover):
         text = "The saved results are still loading."
     elif state == "ready":
         text = "Ready to review. Your checkout is unchanged until you apply."
+    elif state == "applying":
+        text = "Applying to your checkout. Wait for the outcome."
     elif state == "applied":
         text = "Applied to your checkout as uncommitted changes."
     elif state == "discarded":
@@ -214,7 +237,8 @@ class _Menu:
 
     def fitted(self, text):
         """Escaped and wrapped, so untrusted text cannot pose as a menu row."""
-        return "\n".join(_rows(visible(text), self.size()[0]))
+        # Prose mode keeps right-to-left letters where the coordinator kept them.
+        return "\n".join(_rows(visible(str(text), prose=True), self.size()[0]))
 
     def show(self, text):
         return self._show(self.fitted(text))
@@ -352,6 +376,8 @@ class _Menu:
                 choices["v"] = ("Results", self.results)
                 if run["result"]["files"]:
                     choices["d"] = ("Diff", self.diff)
+                if checks_with_output(run):
+                    choices["o"] = ("Check output", self.output)
             if run["state"] == "ready" and run["result"]:
                 choices["a"] = ("Apply to your checkout", self.apply)
             if _active(run):
@@ -368,12 +394,17 @@ class _Menu:
                 self.show("That is not a menu choice. Nothing was changed.\n")
 
     def loaded(self, run_id):
-        """The run, given a moment to load its saved results."""
+        """The run, given a moment to load its results or finish an apply."""
+
+        def waiting(run):
+            return loading(run) or run["state"] == "applying"
+
         reply = self.read("orch_run", {"run_id": run_id})
-        if loading(reply["run"]):
-            self.show("\nLoading the saved results…\n")
+        if waiting(reply["run"]):
+            applying = reply["run"]["state"] == "applying"
+            self.show("\nApplying…\n" if applying else "\nLoading the saved results…\n")
         for _ in range(_LOAD_TRIES):
-            if not loading(reply["run"]):
+            if not waiting(reply["run"]):
                 break
             time.sleep(0.5)
             reply = self.read("orch_run", {"run_id": run_id})
@@ -458,11 +489,13 @@ class _Menu:
             "orch_recover",
             {"run_id": run["id"]},
             generation,
-            "Recovery requested. Refresh to see the outcome.",
+            "Recovery requested.",
         )
 
     def results(self, run, generation=None):
         self.show(_result_text(run))
+        if run["result"]["details_lost"]:  # nor was any check output
+            return
         for check in run["result"]["checks"]:
             if check["state"] not in ("failed", "timeout"):
                 continue
@@ -489,36 +522,108 @@ class _Menu:
             self.show(f"\n{error_text(error.code)}\n")
         return text
 
-    def diff(self, run, generation=None):
-        head, offset, rows, partial = run["result"]["head"], 0, [], ""
-        columns, height = self.size()
-        page = max(3, height - 3)
+    def browse(self, rows, more, *, files=None, at_end=False):
+        """Page back and forth through a long text; the menu has no scrollback.
+
+        ``more`` adds rows and returns False once there are no more. ``files``
+        lists the rows that start a file. Nothing here depends on the text having
+        been read, so jumping is free.
+        """
+        page = max(3, self.size()[1] - 3)
+        complete = False
+
+        def load(count):
+            nonlocal complete
+            while not complete and len(rows) <= count:
+                complete = not more()
+
+        load(float("inf") if at_end else page)
+        if complete and len(rows) <= page:
+            self.show("\n".join(rows) + "\n")
+            return
+        start = len(rows) - page if at_end else 0
         while True:
-            while offset is not None and len(rows) <= page:
-                try:
-                    data = self.read(
-                        "orch_diff", {"run_id": run["id"], "offset": offset}
-                    )
-                except factory_client.FactoryError as error:
-                    self.show(f"\n{error_text(error.code)}\n")
-                    return
-                if data["head"] != head:
-                    self.show("\nThe results changed. Read them again.\n")
-                    return
-                text, partial, offset = partial + data["text"], "", data["next"]
-                if offset is not None:  # a page can end inside a line
-                    end = text.rfind("\n") + 1
-                    text, partial = text[:end], text[end:]
-                if text:
-                    # Only the last line's own break goes, never a blank line.
-                    text = visible(text.removesuffix("\n"))
-                    rows.extend(_rows(text, columns, diff=True))
-            shown, rows = rows[:page], rows[page:]
-            self.show("\n".join(shown) + "\n")
-            if offset is None and not rows:
+            load(start + page)
+            end = min(len(rows), start + page)
+            self.show("\n".join(rows[start:end]) + "\n")
+            last = complete and end == len(rows)
+            keys = "[Enter] Done" if last else "[Enter] More  [e] End"
+            if files is not None:
+                keys += "  [n] Next file"
+            key = self.ask(
+                f"Lines {start + 1}-{end} of {len(rows)}{'' if complete else '+'}  "
+                f"{keys}  [b] Back  [q] Stop: "
+            )
+            if key is None or key == "q" or (key == "" and last):
                 return
-            if self.ask("[Enter] More of the diff  [q] Stop: ") != "":
+            if key == "":
+                start = end
+            elif key == "b":
+                start = max(0, start - page)
+            elif key == "e":
+                load(float("inf"))
+                start = max(0, len(rows) - page)
+            elif key == "n" and files is not None:
+                while not any(row > start for row in files) and not complete:
+                    load(len(rows))
+                start = next(
+                    (row for row in files if row > start), max(0, len(rows) - page)
+                )
+
+    def diff(self, run, generation=None):
+        head, offset, partial = run["result"]["head"], 0, ""
+        rows, files = [], []
+        columns = self.size()[0]
+
+        def more():
+            nonlocal offset, partial
+            data = self.read("orch_diff", {"run_id": run["id"], "offset": offset})
+            if data["head"] != head:
+                raise factory_client.FactoryError("head-mismatch")
+            text, partial, offset = partial + data["text"], "", data["next"]
+            if offset is not None:  # a page can end inside a line
+                end = text.rfind("\n") + 1
+                text, partial = text[:end], text[end:]
+            if text:
+                # Only the last line's own break goes, never a blank line.
+                for line in visible(text.removesuffix("\n")).split("\n"):
+                    if line.startswith("diff --git "):
+                        files.append(len(rows))
+                    rows.extend(_rows(line, columns, diff=True))
+            return offset is not None
+
+        try:
+            self.browse(rows, more, files=files)
+        except factory_client.FactoryError as error:
+            self.show(f"\n{error_text(error.code)}\n")
+
+    def output(self, run, generation=None):
+        checks = checks_with_output(run)
+        check = checks[0]
+        if len(checks) > 1:
+            self.show(
+                "\nChecks\n"
+                + "".join(
+                    f"  {number}. {_one(item['name'])}: {item['state']}\n"
+                    for number, item in enumerate(checks, 1)
+                )
+            )
+            choice = self.ask("Check number for its output  [Enter] Back: ")
+            if not choice:
                 return
+            if choice not in [str(number) for number in range(1, len(checks) + 1)]:
+                self.show("That is not a check number.\n")
+                return
+            check = checks[int(choice) - 1]
+        self.show(f"\nOutput of {_one(check['name'])}: {check['state']}\n")
+        text = self.pages("orch_output", {"run_id": run["id"], "check": check["name"]})
+        if not text.strip():
+            self.show("It printed nothing.\n")
+            return
+        # Behind a bar, so output cannot pose as a menu row or a prompt.
+        rows = _rows(visible(text.rstrip("\n")), self.size()[0] - 4)
+        # The end says what went wrong.
+        self.browse([f"  | {row}" for row in rows], lambda: False, at_end=True)
 
     def apply(self, run, generation):
         result = run["result"]
@@ -529,6 +634,8 @@ class _Menu:
         if not apply["allowed"]:
             self.show("\nThese changes cannot be applied now.\n")
             return
+        if result["details_lost"]:  # again, next to what is confirmed
+            self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
         acknowledged = {"flags": False, "findings": False}
         for need, prompt in (
             ("flags", "confirm you checked the flagged files"),
@@ -558,7 +665,7 @@ class _Menu:
                 "ack_findings": acknowledged["findings"],
             },
             generation,
-            "Apply requested. Refresh to see the outcome.",
+            "Apply requested.",
         )
 
     # ---- a new goal -------------------------------------------------------------
@@ -759,14 +866,14 @@ def _plan_text(run):
             lines.append("  Paths: " + ", ".join(map(_one, task["paths"])))
     lines.append("Checks, run offline on the combined changes")
     lines.extend(
-        f"  {_one(check['name'])}: {_one(shlex.join(check['argv']))}"
+        f"  {_one(check['name'])}: {_one(command_text(check['argv']))}"
         for check in plan["checks"]
     )
     if not plan["checks"]:
         lines.append("  None: the result will not be tested.")
     if plan["prepare"]:
         lines.append("Prepare, reaching package registries only")
-        lines.extend(f"  {_one(shlex.join(argv))}" for argv in plan["prepare"])
+        lines.extend(f"  {_one(command_text(argv))}" for argv in plan["prepare"])
     return "\n".join(lines) + "\n"
 
 
@@ -795,6 +902,8 @@ def _result_text(run):
         lines.append("Conflicts")
         lines.extend(f"  {_one(path)}" for path in result["conflicts"])
     lines.append("Checks")
+    if result["details_lost"]:
+        lines.append(f"  {protocol.DETAILS_LOST_TEXT}")
     if not result["checks"]:
         lines.append("  Not tested: there are no checks.")
     for check in result["checks"]:
@@ -832,7 +941,7 @@ def saved_menu(rows, *, show, ask, columns=80):
     for row in rows:
         recover = " · recovery needed" if row["recoverable"] else ""
         line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
-        show("\n".join(_rows(visible(line), columns)) + "\n")
+        show("\n".join(_rows(visible(line, prose=True), columns)) + "\n")
     if rows:
         show("Their details open once Factory runs.\n")
     return ask("[s] Start Factory  [Enter] Back: ") == "s"

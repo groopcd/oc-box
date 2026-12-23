@@ -207,6 +207,22 @@ def _public_variant(variant):
     return public
 
 
+def _copilots_own(entry):
+    """Whether ``entry`` points at one of GitHub's own Copilot hosts."""
+    url = str(entry["settings"].get("baseURL") or "").removesuffix("/v1")
+    try:
+        factory_relay.copilot_origin(url)
+    except factory_relay.RouteError:
+        return False
+    return True
+
+
+def _enterprise_host(entry):
+    """Whether ``entry`` points where an enterprise's Copilot would be."""
+    host = urlsplit(entry["settings"].get("baseURL") or "").hostname or ""
+    return host.startswith("copilot-api.")
+
+
 def _public_entry(entry):
     """A catalog model without its configured key, headers or request body."""
     settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
@@ -304,8 +320,16 @@ class Catalog:
 
     def __init__(self, workspace, neutral):
         self._workspace, self._neutral = workspace, neutral
-        self._settle(neutral)
         self.models, self.providers, self.integrations = self._read(True)
+        # An enterprise's Copilot address arrives once GitHub has answered.
+        self._settle(
+            neutral,
+            {
+                (m.get("providerID"), m.get("id")): (m.get("package"), m["settings"])
+                for m in self.models
+                if m.get("providerID") == factory_relay.COPILOT and _enterprise_host(m)
+            },
+        )
         # The same without the project's config: where the user's own setup and
         # OpenCode's catalog send each model, and which variables sign it in.
         models, self.own_providers, self.own_integrations = self._read(neutral)
@@ -313,16 +337,22 @@ class Catalog:
         for m in models:
             self.own.setdefault(str(m.get("providerID")), {})[str(m.get("id"))] = m
 
-    def _settle(self, location):
-        """A location loads its catalog in the background when first asked."""
+    def _settle(self, location, expected):
+        """A location loads its catalog in the background when first asked: wait
+        until it stops changing and shows ``expected``, or give up."""
         previous, deadline = None, time.monotonic() + _SETTLE_SECONDS
         while time.monotonic() < deadline:
             reply = self._workspace.get("/api/model", location=location)
-            found = {
-                (str(m.get("providerID")), str(m.get("id")))
-                for m in _items(reply.get("data"))
-            }
-            if found and found == previous:
+            found = {}
+            for item in _items(reply.get("data")):
+                entry = _public_entry(item)
+                key = entry.get("providerID"), entry.get("id")
+                found[key] = entry.get("package"), entry["settings"]
+            if (
+                found
+                and found == previous
+                and all(found.get(k) == v for k, v in expected.items())
+            ):
                 return
             previous = found
             time.sleep(_SETTLE_POLL)
@@ -377,6 +407,16 @@ class Catalog:
             return None
         return mine
 
+    def _copilot_address(self, entry):
+        """None when Copilot's sign-in may go where ``entry`` points, else the
+        refusal code."""
+        if _copilots_own(entry):
+            return None  # whoever chose it
+        if self._mine(entry) is None:
+            return _PROJECT_MODEL
+        # The user's own setup: an enterprise's host, which the route checks.
+        return None if _enterprise_host(entry) else "route"
+
     def supported(self, entry):
         """Whether a route looks possible; no secret is read for this."""
         provider = entry["providerID"]
@@ -391,6 +431,7 @@ class Catalog:
                 signed_in
                 and entry.get("package") in factory_relay._COPILOT_APIS
                 and entry["id"] != "auto"
+                and self._copilot_address(entry) is None
             )
         mine = self._mine(entry)
         if (
@@ -417,6 +458,8 @@ class Catalog:
         if provider == factory_relay.COPILOT:
             if entry["id"] == "auto":
                 return "auto"
+            if refused := self._copilot_address(entry):
+                return refused
             return "signin" if package in factory_relay._COPILOT_APIS else "model"
         mine = self._mine(entry)
         if mine is None:
@@ -500,15 +543,18 @@ class Catalog:
         return route, chosen
 
     def listing(self):
-        found = [
-            {
-                "model": f"{entry['providerID']}/{entry['id']}",
-                "label": str(entry.get("name") or entry["id"])[:200],
-                "supported": self.supported(entry),
-                "variants": [str(v["id"]) for v in entry["variants"][:24]],
-            }
-            for entry in self.chat_models()
-        ]
+        found = []
+        for entry in self.chat_models():
+            supported = self.supported(entry)
+            found.append(
+                {
+                    "model": f"{entry['providerID']}/{entry['id']}",
+                    "label": str(entry.get("name") or entry["id"])[:200],
+                    "supported": supported,
+                    "refusal": None if supported else self._refusal(entry),
+                    "variants": [str(v["id"]) for v in entry["variants"][:24]],
+                }
+            )
         found.sort(key=lambda item: (not item["supported"], item["model"]))
         return found[:_MODELS]
 

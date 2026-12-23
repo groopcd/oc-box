@@ -300,6 +300,13 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 > Sharing, importing and attachments can disclose data to
 > model providers or history. [Compare the workflows and consent rules](docs/guides/host-files.md).
 
+**Factory orchestrator (development source, not yet in a published release):**
+state a goal, and a planner and several sandboxed agents build it in private
+copies of your committed files. Nothing touches your project until you apply the
+combined changes. It needs a Git repository and Linux 7.1 or later, and it spends
+model usage on every agent. [Read the requirements and limits](docs/cli.md#factory)
+before the first run.
+
 <a id="integrations-and-permissions"></a>
 <a id="global-v2-vault-and-explicit-workspace-credential-overrides"></a>
 <a id="backup-and-restore"></a>
@@ -310,6 +317,8 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
   not remove network access or impose a disk quota.
 - The container Build agent has broad tool permissions. Plan/child and explicit
   mandatory-policy boundaries are distinct; see [configuration and permissions](docs/concepts.md).
+- Factory's agent sandbox covers Factory's own agents only. It does not sandbox
+  your ordinary OpenCode session.
 - Delivered credentials are readable by the agent and its tools. The vault
   protects storage before delivery, not against the recipient.
 - The global host vault and outside env files are **not** included in workspace
