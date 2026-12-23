@@ -293,6 +293,13 @@ with tempfile.TemporaryDirectory(
                     if body.get("unread"):  # its saved results are not read yet
                         run.view["result"] = None
                     fake._touch(run)
+                elif op == "argv":  # commands whose arguments hold spaces and quotes
+                    run = fake._runs[-1]
+                    plan = run.view["plan"]
+                    plan["checks"][0]["argv"] = body["check"]
+                    plan["prepare"] = [body["prepare"]]
+                    run.view["result"]["checks"][0]["argv"] = body["check"]
+                    fake._touch(run)
                 elif op == "scripts":  # right-to-left letters where code and paths show
                     run = fake._runs[-1]
                     word = body["word"]
@@ -1184,6 +1191,28 @@ class Flow:
         expect(self.at("[data-orch-apply-detail]")).not_to_contain_text("oc-box start")
         self.checked.append("lost_details_and_closed_window")
 
+    def arguments_keep_their_boundaries(self):
+        self.scenario("ready")
+        self.expect(self.at("[data-orch-results]")).to_be_visible(timeout=10_000)
+        self.studio(
+            "argv",
+            check=["pytest", "-k", "not  slow"],
+            prepare=["pip", "install", "it's here"],
+        )
+        self.at("[data-orch-plan-title]").click()
+        for place, shown in (
+            ("[data-orch-plan-checks] code", "pytest -k 'not  slow'"),
+            ("[data-orch-plan-prepare] code", 'pip install "it\'s here"'),
+            ("[data-orch-checks] li:first-child code", "pytest -k 'not  slow'"),
+        ):
+            code = self.at(place)
+            self.expect(code).to_have_text(shown, timeout=10_000)
+            # Both spaces of the argument take their room.
+            assert code.evaluate("node => getComputedStyle(node).whiteSpace") == (
+                "break-spaces"
+            ), place
+        self.checked.append("arguments_keep_their_boundaries")
+
     def agents_messages_and_run_controls(self):
         expect = self.expect
         self.scenario("mockup", "Add a workspace summary command")
@@ -1699,6 +1728,7 @@ def run_browser_smoke(opencode, browser_name, executable, shots):
                     flow.plan_apply_and_confirmations_are_armed,
                     flow.right_to_left_letters_stay_in_order,
                     flow.lost_details_and_closed_window,
+                    flow.arguments_keep_their_boundaries,
                     flow.agents_messages_and_run_controls,
                     flow.start,
                     flow.plan,
