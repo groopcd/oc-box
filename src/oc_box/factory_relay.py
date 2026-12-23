@@ -114,6 +114,7 @@ REASONS = {
     "credential": "Factory agents need an API key for the chosen model.",
     "route": "The model endpoint must be HTTPS, or HTTP on this machine.",
     "model": "The model reference is not valid.",
+    "loading": "OpenCode has not finished loading its model list. Try again.",
     "signin": "Sign in to GitHub Copilot in this workspace first.",
     "auto": "Factory agents need a specific Copilot model, not Auto.",
 }

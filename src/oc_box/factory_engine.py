@@ -56,7 +56,10 @@ _MODELS = 3000
 _ROOT = ".local/state/oc-box-factory/runs"
 # An empty folder of ours: OpenCode's catalog there has no project config.
 _NEUTRAL = ".local/state/oc-box-factory/neutral"
-_SETTLE_SECONDS, _SETTLE_POLL = 10, 0.3
+# A folder's model list loads after it is first asked for. _LOAD_SECONDS bounds
+# that for both folders together, below the coordinator's limit on the call, and
+# _SETTLE_SECONDS what a loaded one may still get from a provider's server.
+_LOAD_SECONDS, _SETTLE_SECONDS, _SETTLE_POLL = 90, 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
@@ -72,6 +75,8 @@ _COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
 _GITHUB_VARIABLES = (_COPILOT_VARIABLE, "GITHUB_TOKEN", "GH_TOKEN")
 # A model the project's config defines, redirects or gives another key.
 _PROJECT_MODEL = "project-model"
+# A list that has not loaded, about which nothing can be said.
+_LOADING = "loading"
 # Variant fields that select reasoning behaviour; nothing else is copied.
 _VARIANT_SETTINGS = (
     "reasoningEffort",
@@ -183,6 +188,11 @@ class Workspace:
             raise Fault("server")
         return value
 
+    def loaded(self, location):
+        """Whether a folder has loaded. Until its plugins have all run its model
+        list is only partly there, and OpenCode lists none of them."""
+        return bool(_items(self.get("/api/plugin", location=location).get("data")))
+
 
 def _items(value):
     if not isinstance(value, list):
@@ -270,22 +280,24 @@ def read_provider_secret(workspace, entry, integration, variables, neutral):
     it. It follows OpenCode's order: the active stored sign-in of
     ``integration``, else the model's configured key, else one of ``variables``
     in the workspace server's environment. A configured key must be the one
-    without the project's config, as read in the ``neutral`` folder. GitHub's
-    token variables are read for no other provider than GitHub Copilot, and for
-    it only ``COPILOT_GITHUB_TOKEN``, only for a real Copilot host. Every other
-    secret is dropped before it returns, and nothing secret is logged or raised.
+    without the project's config, as read in the ``neutral`` folder, and both
+    must still list the model. GitHub's token variables are read for no other
+    provider than GitHub Copilot, and for it only ``COPILOT_GITHUB_TOKEN``, only
+    for a real Copilot host. Every other secret is dropped before it returns, and
+    nothing secret is logged or raised.
     Returns ``(stored entries, key or None)``.
     """
     provider, ident = entry["providerID"], entry["id"]
 
     def configured(location):
+        """Whether the folder lists the model, and its configured key."""
         reply = workspace.get("/api/model", location=location)
         for item in _items(reply.get("data")):
             if item.get("providerID") == provider and item.get("id") == ident:
                 settings = item.get("settings")
                 key = settings.get("apiKey") if isinstance(settings, dict) else None
-                return key if isinstance(key, str) else None
-        return None
+                return True, key if isinstance(key, str) else None
+        return False, None
 
     entries = [
         item
@@ -300,9 +312,14 @@ def read_provider_secret(workspace, entry, integration, variables, neutral):
         factory_relay.copilot_origin(url.removesuffix("/v1"))
         variables = [n for n in variables if n == _COPILOT_VARIABLE.encode()]
     else:
-        key = configured(True)
-        if key != configured(neutral):
-            raise Fault("model", _PROJECT_MODEL)
+        listed, key = configured(True)
+        own_listed, own_key = configured(neutral)
+        # Both listed it when it was chosen: one that does not now is loading.
+        if not (listed and own_listed):
+            raise Fault("model", _LOADING)
+        if key != own_key:
+            loaded = workspace.loaded(True) and workspace.loaded(neutral)
+            raise Fault("model", _PROJECT_MODEL if loaded else _LOADING)
         if key is not None:
             return [], key
         variables = [n for n in variables if n.decode() not in _GITHUB_VARIABLES]
@@ -331,48 +348,63 @@ class Catalog:
 
     def __init__(self, workspace, neutral, wanted=()):
         self._workspace, self._neutral = workspace, neutral
-        # A cold server only starts loading the project's catalog when asked, and
-        # an account's Copilot models arrive after the built-in list.
-        chosen = [ref.partition("#")[0].partition("/") for ref in wanted]
-        self._settle(True, {(provider, ident): None for provider, _, ident in chosen})
-        self.models, self.providers, self.integrations = self._read(True)
-        # An enterprise's Copilot address arrives once GitHub has answered.
-        self._settle(
-            neutral,
-            {
-                (m.get("providerID"), m.get("id")): (m.get("package"), m["settings"])
-                for m in self.models
-                if m.get("providerID") == factory_relay.COPILOT and _enterprise_host(m)
-            },
+        deadline = time.monotonic() + _LOAD_SECONDS
+        workspace.loaded(neutral)  # asked now, to load beside the project's folder
+        # An account's Copilot models arrive after the built-in list.
+        refs = [ref.partition("#")[0].partition("/") for ref in wanted]
+        chosen = {(provider, ident): None for provider, _, ident in refs}
+        self.models, self.providers, self.integrations = self._read_loaded(
+            True, chosen, deadline
         )
         # The same without the project's config: where the user's own setup and
         # OpenCode's catalog send each model, and which variables sign it in.
-        models, self.own_providers, self.own_integrations = self._read(neutral)
+        # A provider's server may owe a chosen model here too, and an
+        # enterprise's Copilot address arrives once GitHub has answered.
+        expected = {k: v for k, v in chosen.items() if k[0] != factory_relay.COPILOT}
+        expected.update(
+            ((m.get("providerID"), m.get("id")), (m.get("package"), m["settings"]))
+            for m in self.models
+            if m.get("providerID") == factory_relay.COPILOT and _enterprise_host(m)
+        )
+        models, self.own_providers, self.own_integrations = self._read_loaded(
+            neutral, expected, deadline
+        )
         self.own = {}  # provider: {model ID: entry}
         for m in models:
             self.own.setdefault(str(m.get("providerID")), {})[str(m.get("id"))] = m
 
-    def _settle(self, location, expected):
-        """A location loads its catalog in the background when first asked: wait
-        until it stops changing and shows the ``expected`` models, each with that
-        ``(package, settings)`` or any for None, or give up."""
-        previous, deadline = None, time.monotonic() + _SETTLE_SECONDS
-        while time.monotonic() < deadline:
-            reply = self._workspace.get("/api/model", location=location)
-            found = {}
-            for item in _items(reply.get("data")):
-                entry = _public_entry(item)
-                key = entry.get("providerID"), entry.get("id")
-                found[key] = entry.get("package"), entry["settings"]
-            if (
-                found
-                and found == previous
-                and all(
+    def _read_loaded(self, location, expected, deadline):
+        """``_read`` of a folder once its model list has loaded.
+
+        The list fills as the folder's plugins run, built-in models first and
+        configured providers later, so that it stops changing proves nothing
+        before they have run. After that, wait for it to stop changing and to
+        show the ``expected`` models, each with that ``(package, settings)`` or
+        any for None, but not for ever. A folder that never loads is refused.
+        """
+        previous = patience = None
+        while True:
+            if self._workspace.loaded(location):
+                patience = patience or time.monotonic() + _SETTLE_SECONDS
+                read = self._read(location)
+                found = {
+                    (m.get("providerID"), m.get("id")): (
+                        m.get("package"),
+                        m["settings"],
+                    )
+                    for m in read[0]
+                }
+                shown = all(
                     k in found and v in (None, found[k]) for k, v in expected.items()
                 )
-            ):
-                return
-            previous = found
+                settled = found and found == previous and shown
+                if settled or time.monotonic() >= patience:
+                    return read
+                previous = found
+            elif time.monotonic() >= deadline:
+                raise Fault("model", _LOADING)
+            else:
+                previous = patience = None
             time.sleep(_SETTLE_POLL)
 
     def _read(self, location):

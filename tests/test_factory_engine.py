@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -188,7 +189,10 @@ class WorkspaceServer(BaseHTTPRequestHandler):
         self.server.asked.append(path)
         # Another folder than the project has no project config.
         own = where not in (None, "/project", self.server.project)
+        # No plugin is listed before a folder has loaded.
+        plugins = [{"id": "opencode.agent", "state": {"status": "active"}}]
         data = {
+            "/api/plugin": plugins if self.server.loaded(own) else [],
             "/api/model": self.server.own_view() if own else self.project_models(),
             "/api/provider": PROVIDERS,
             "/api/integration": self.server.integrations,
@@ -351,6 +355,7 @@ class CredentialTests(unittest.TestCase):
         self.server.credentials = CREDENTIALS
         self.server.models = MODELS
         self.server.own_view = lambda: MODELS
+        self.server.loaded = lambda own: True
         self.server.project, self.server.asked = "/project", []
         for name, value in (("_SETTLE_POLL", 0.01), ("_SETTLE_SECONDS", 1)):
             patcher = patch.object(factory_engine, name, value)
@@ -665,6 +670,65 @@ class CredentialTests(unittest.TestCase):
         self.server.own_view = lambda: [*MODELS, late]
         catalog = factory_engine.Catalog(self.workspace, "/neutral", ["alpha/late#x"])
         self.assertIn("late", [entry["id"] for entry in catalog.models])
+        # The user's own folder may get it from that account later still.
+        mine = []
+
+        def also_growing():
+            mine.append(1)
+            return MODELS if len(mine) < 20 else [*MODELS, late]
+
+        self.server.own_view = also_growing
+        catalog = factory_engine.Catalog(self.workspace, "/neutral", ["alpha/late#x"])
+        self.assertIn("late", catalog.own["alpha"])
+
+    def test_a_partly_loaded_list_is_not_blamed_on_the_project(self):
+        """A folder lists built-in models first and configured providers later."""
+        ready = time.monotonic() + 0.3
+        partial = [m for m in MODELS if m["providerID"] != "alpha"]
+        self.server.loaded = lambda own: not own or time.monotonic() >= ready
+        self.server.own_view = lambda: MODELS if time.monotonic() >= ready else partial
+        self.assertIsNotNone(self.catalog().route("alpha/m"))
+
+    def test_a_list_that_never_loads_is_refused_as_such(self):
+        for folder, loaded in (
+            ("project", lambda own: own),
+            ("neutral", lambda own: not own),
+        ):
+            with (
+                self.subTest(folder),
+                patch.object(factory_engine, "_LOAD_SECONDS", 0.2),
+            ):
+                self.server.loaded = loaded
+                del self.server.asked[:]
+                with self.assertRaises(factory_engine.Fault) as refused:
+                    self.catalog()
+                fault = refused.exception
+                self.assertEqual((fault.code, fault.detail), ("model", "loading"))
+                self.assertNotIn("/api/credential", self.server.asked)
+
+    def test_no_key_is_read_while_a_list_is_loading_again(self):
+        catalog = self.catalog()
+        partial = [m for m in MODELS if m["providerID"] != "beta"]
+        settings = {"apiKey": SECRETS["github-token"]}
+        other = [
+            {**m, "settings": {**m["settings"], **settings}}
+            if m["providerID"] == "beta"
+            else m
+            for m in MODELS
+        ]
+        for name, theirs, mine, loaded in (
+            ("gone from the project's", partial, MODELS, True),
+            ("gone from the user's", MODELS, partial, True),
+            ("gone from both", partial, partial, True),
+            ("another key while loading", other, MODELS, False),
+        ):
+            with self.subTest(name):
+                self.server.models = theirs
+                self.server.own_view = lambda mine=mine: mine
+                self.server.loaded = lambda own, loaded=loaded: loaded
+                with self.assertRaises(factory_engine.Fault) as refused:
+                    catalog.route("beta/m")
+                self.assertEqual(refused.exception.detail, "loading")
 
     def test_an_enterprise_address_is_waited_for(self):
         theirs = [self.copilot("https://copilot-api.corp.example/v1")]
