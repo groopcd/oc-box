@@ -40,6 +40,7 @@ ALLOW_ALL = [{"action": "*", "resource": "*", "effect": "allow"}]
 INPUT, OUTPUT = 100, 20  # tokens the stand-in reports for every reply
 CASES = (
     ("claude-sonnet-4.5", "high", "/v1/messages"),
+    ("claude-sonnet-5.6", "high", "/v1/messages"),  # thinking with block binding
     ("gpt-5.4", "high", "/responses"),
     ("gemini-3-pro", None, "/chat/completions"),
 )
@@ -103,6 +104,15 @@ MODELS = [
         max_thinking_budget=32000,
         min_thinking_budget=1024,
     ),
+    model_entry(
+        "claude-sonnet-5.6",
+        "claude",
+        ["/v1/messages", "/chat/completions"],
+        ["low", "high"],
+        adaptive_thinking=True,
+        max_thinking_budget=32000,
+        min_thinking_budget=1024,
+    ),
     model_entry("gpt-5.4", "gpt", ["/responses"], ["low", "high"]),
     model_entry("gemini-3-pro", "gemini", ["/chat/completions"], []),
 ]
@@ -126,6 +136,7 @@ def scripted(items, is_prompt, is_result):
 
 class FakeCopilot(BaseHTTPRequestHandler):
     seen = []
+    delay = 0  # seconds before answering, so that requests overlap
 
     def log_message(self, *args):
         pass
@@ -170,6 +181,14 @@ class FakeCopilot(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.record(body)
+        # As the real API does: thinking.block_binding needs its beta.
+        thinking = body.get("thinking") or {}
+        beta = self.headers.get("anthropic-beta") or ""
+        if "block_binding" in thinking and "thinking-binding-controls-" not in beta:
+            message = "thinking.adaptive.block_binding: Extra inputs are not permitted"
+            error = {"type": "invalid_request_error", "message": message}
+            return self.reply(400, {"type": "error", "error": error})
+        time.sleep(self.delay)
         {
             "/chat/completions": self.chat_reply,
             "/responses": self.responses_reply,
@@ -561,11 +580,51 @@ def run_exhausted(agent, label, code, expected_upstream):
     )
     check(f"{label}: at most a few retries", refused.get(code, 0) <= 4, refused)
     check(
+        f"{label}: OpenCode reads it as a spent quota, not a sign-in problem",
+        failures and all("quota" in error["type"] for error in failures),
+        failures,
+    )
+    check(
         f"{label}: the session shows the fixed reason",
         any(code in json.dumps(error) for error in failures),
         failures,
     )
     print(f"      idle after {took:.1f}s; relay: {refused}; error: {failures[:1]}")
+
+
+def run_parallel(agent):
+    """OpenCode asks for the title while the turn runs: neither may fail."""
+    first = len(inference(FakeCopilot.seen))
+    agent.create()
+    agent.start()
+    session = agent.session(permissions=ALLOW_ALL)
+    script = [["shell", {"command": "echo one"}]]
+    FakeCopilot.delay = 2
+    try:
+        agent.prompt(session, "SCRIPT:" + json.dumps(script) + ":END")
+        idle = agent.wait(session, 180)
+        time.sleep(5)  # the title may finish after the turn
+    finally:
+        FakeCopilot.delay = 0
+    failures = errors_of(agent.messages(session))
+    info = json.loads(agent.export_session(session))
+    agent.stop()
+    sent = len(inference(FakeCopilot.seen)) - first
+    held = agent.relay_stats.get("held", 0)
+    check(
+        "parallel: a request that had to wait is held, not refused",
+        held >= 1 and not agent.relay_stats["refused"],
+        agent.relay_stats,
+    )
+    check(
+        "parallel: the turn finished without an error", idle and not failures, failures
+    )
+    title = str((info.get("info") or info).get("title"))
+    check(
+        "parallel: the title and both turn steps reached Copilot",
+        sent == 3 and not title.startswith("New session"),
+        (sent, title),
+    )
 
 
 def main():
@@ -635,6 +694,14 @@ def main():
             used["used_tokens"] == len(inference(FakeCopilot.seen)) * (INPUT + OUTPUT),
             used,
         )
+        # Room for one worst-case request (context plus output) at a time.
+        _, current = agent(
+            "parallel", "gpt-5.4", budget=factory_relay.Budget(20, 300_000)
+        )
+        try:
+            run_parallel(current)
+        finally:
+            current.cleanup(keep_result=False)
         for name, label, budget, code, expected in (
             (
                 "requests",

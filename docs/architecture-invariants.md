@@ -345,7 +345,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     token never in an agent's config, environment, files or logs.
   - Every request is charged to the agent's budget and its run's shared budget
     before it is sent, reserving at least the model's output limit, and runs in
-    parallel only while the budget covers each request at its worst. Unknown cost
+    parallel only while the budget covers each request at its worst; one that must
+    wait is held in the relay, keeping no request or parsing slot, and dropped if
+    its client leaves or the relay closes.
+  - Answer refusals so that only sign-in problems read as one: OpenCode treats
+    every 401 and 403 as such and retries only rate limits (429 waiting or busy,
+    402 budget used up, 400 refused request). Unknown cost
     counts as the reservation. Never leave a relay without a budget, and report
     a spent budget from the relay's own codes, not from OpenCode's error type.
   - Never run host Git or any unsandboxed process in an agent's folder, and

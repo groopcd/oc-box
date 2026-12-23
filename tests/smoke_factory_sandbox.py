@@ -366,7 +366,7 @@ def lifecycle(args, agent, project, facts, tcp, canary):
         )
         check(
             "relay: model allowed; web search and remote URLs refused",
-            report["relay"] == [200, 403, 403, 403],
+            report["relay"] == [200, 400, 400, 400],
             report["relay"],
         )
     plugin = Path(agent.clone, "plugin-report.json")

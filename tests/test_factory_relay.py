@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from oc_box import factory_relay as relay
@@ -502,7 +503,7 @@ class ModelRelayTests(UpstreamTests):
             ({"path": "/model/files"}, 404, "path"),
             ({"path": "/other/chat/completions"}, 404, "path"),
             ({"path": "/model/chat/completions?x=1"}, 404, "path"),
-            ({"body": chat(web_search_options={})}, 403, "field"),
+            ({"body": chat(web_search_options={})}, 400, "field"),
             ({"Content-Encoding": "gzip"}, 413, "size"),
             ({"body": chat(user="x" * 8_400_000)}, 413, "size"),
         ):
@@ -588,12 +589,36 @@ class CopilotRelayTests(UpstreamTests):
             "max_tokens": 5,
             "messages": [{"role": "user", "content": [result]}],
         }
-        beta = "mcp-client-2025-04-04,interleaved-thinking-2025-05-14"
+        kept = (
+            "interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01,"
+            "thinking-display-titles-2026-12-01"
+        )
+        dropped = (
+            "mcp-client-2025-04-04,fast-mode-2026-02-01,inline-tools-2026-09-15,"
+            "compact-2026-01-12,mid-conversation-output-config-2026-07-01"
+        )
+        beta = f"{dropped},{kept}"
         self.post(body, "/model/v1/messages", **{"anthropic-beta": beta})
         path, headers, _ = self.received[0]
         self.assertEqual(path, "/v1/messages")
         self.assertEqual(headers["x-initiator"], "agent")
-        self.assertEqual(headers["anthropic-beta"], "interleaved-thinking-2025-05-14")
+        self.assertEqual(headers["anthropic-beta"], kept)
+
+    def test_message_features_beyond_thinking_are_still_refused(self):
+        self.serve(copilot("anthropic", "claude-sonnet-5.6"), connect=self.connect)
+        text = {"type": "text", "text": "x"}
+        for message in (
+            {"role": "system", "content": [{"type": "tool_addition", "tool": {}}]},
+            {"role": "system", "content": [{"type": "tool_removal", "tool": {}}]},
+            {"role": "assistant", "content": [{"type": "compaction", "content": "x"}]},
+            {"role": "system", "content": [text], "output_config": {"effort": "low"}},
+        ):
+            with self.subTest(message=message):
+                body = {"model": "claude-sonnet-5.6", "messages": [message]}
+                response, data = self.post(body, "/model/v1/messages")
+                self.assertEqual(response.status, 400)
+                self.assertIn(b"content", data)
+        self.assertEqual(self.received, [])
 
     def test_nothing_but_the_one_inference_call_reaches_copilot(self):
         served = self.serve(copilot(), connect=self.connect)
@@ -629,7 +654,7 @@ class CopilotRelayTests(UpstreamTests):
         ):
             with self.subTest(extra=extra):
                 response, data = self.post({**body, **extra}, "/model/responses")
-                self.assertEqual(response.status, 403)
+                self.assertEqual(response.status, 400)
                 self.assertIn(code.encode(), data)
         self.assertEqual(self.post(body, "/model/responses", "wrong")[0].status, 401)
         self.assertEqual(self.received, [])
@@ -650,6 +675,19 @@ CHAT_REPLY = events(
 )
 
 
+class Turns:
+    """Holds the fake provider's replies until each is released."""
+
+    def __init__(self):
+        self.released = threading.Semaphore(0)
+
+    def wait(self, timeout):
+        self.released.acquire(timeout=timeout)
+
+    def release(self, count=1):
+        self.released.release(count)
+
+
 class BudgetTests(UpstreamTests):
     def served(self, budgets, api="openai-chat", output=1000, name="model.sock"):
         model_route = route(api, self.base, output=output)
@@ -659,7 +697,7 @@ class BudgetTests(UpstreamTests):
         budget = relay.Budget(requests=2, tokens=10**6)
         served = self.served([budget])
         self.reply = CHAT_REPLY
-        for expected in (200, 200, 403, 403):
+        for expected in (200, 200, 402, 402):
             response, data = self.post()
             self.assertEqual(response.status, expected)
         self.assertIn(b"spending limit is used up (budget-requests)", data)
@@ -758,46 +796,165 @@ class BudgetTests(UpstreamTests):
         self.served([budget])  # the route may answer with up to 1000 tokens
         for body in (chat(), chat(max_tokens=1, max_completion_tokens=5000)):
             response, data = self.post(body)
-            self.assertEqual(response.status, 403)
+            self.assertEqual(response.status, 402)
             self.assertIn(b"budget-tokens", data)
         self.assertEqual((self.received, budget.used_tokens), ([], 0))
         self.assertEqual(budget.exhausted, "tokens")
 
-    def test_parallel_requests_cannot_overshoot_the_budget_together(self):
+    def tight(self):
+        """A budget that covers one worst-case request (160 000 tokens) at a time."""
         budget = relay.Budget(requests=100, tokens=300_000)
-        model_route = route(base=self.base, output=32_000)
-        self.serve(model_route, budgets=[budget])
-        release = threading.Event()
-        self.addCleanup(release.set)
+        served = self.serve(route(base=self.base, output=32_000), budgets=[budget])
         usage = {"prompt_tokens": 100, "completion_tokens": 32_000}
         self.reply = events({"choices": [], "usage": usage}, done=True)
-        self.hold = release
-        results = []
-        threads = [
-            threading.Thread(
-                target=lambda: results.append(self.post(chat(max_tokens=1)))
-            )
-            for _ in range(8)
-        ]
+        self.hold = turns = Turns()
+        self.addCleanup(turns.release, 20)
+        return served, budget, turns
+
+    def ask(self, count, results):
+        def post():
+            try:
+                results.append(self.post(chat(max_tokens=1)))
+            except (OSError, http.client.HTTPException) as error:
+                results.append((None, error))
+
+        threads = [threading.Thread(target=post, daemon=True) for _ in range(count)]
         for thread in threads:
             thread.start()
+        return threads
+
+    def until(self, condition):
         for _ in range(500):
-            if len(results) >= 7:
-                break
+            if condition():
+                return
             time.sleep(0.01)
-        # One may use up to 160 000 tokens: a second could not also be covered.
-        self.assertEqual(len(self.received), 1)
-        waiting = [r for r, _ in results if r.status == 429]
-        self.assertEqual(len(waiting), len(results))
-        self.assertTrue(all(r.getheader("Retry-After") for r in waiting))
-        self.assertIsNone(budget.exhausted)
-        release.set()
+        self.fail("never happened")
+
+    def test_parallel_requests_are_held_until_the_budget_covers_them(self):
+        served, budget, turns = self.tight()
+        results = []
+        threads = self.ask(3, results)
+        self.until(lambda: served.stats["held"] == 2 and len(self.received) == 1)
+        for sent in (2, 3):
+            time.sleep(0.5)  # longer than the hold polls: still one at a time
+            self.assertEqual(len(self.received), sent - 1)
+            turns.release()
+            self.until(lambda: len(self.received) == sent)
+        turns.release()
         for thread in threads:
             thread.join(10)
         self.settled(budget)
-        self.assertEqual(self.post()[0].status, 200)  # the retry goes through
+        self.assertEqual([response.status for response, _ in results], [200] * 3)
+        self.assertEqual(served.stats["refused"], {})
+        self.assertEqual((budget.used_requests, budget.used_tokens), (3, 96_300))
+        self.assertIsNone(budget.exhausted)
+
+    def test_held_requests_keep_no_request_or_parsing_slot(self):
+        served, _, turns = self.tight()
+        results = []
+        self.ask(1 + relay._HELD_AT_ONCE, results)
+        self.until(lambda: served.stats["held"] == relay._HELD_AT_ONCE)
+        self.assertGreater(1 + relay._HELD_AT_ONCE, relay._REQUESTS_AT_ONCE)
+        # Parsed and refused at once, although so many are inside the relay.
+        response, data = self.post(chat(web_search_options={}))
+        self.assertEqual(response.status, 400)
+        self.assertIn(b'"invalid_request_error"', data)
+        # With the holding places taken, the next one is told to retry at once.
+        response, data = self.post()
+        self.assertEqual(response.status, 429)
+        self.assertTrue(response.getheader("Retry-After"))
+        self.assertIn(b'"rate_limit_error"', data)
+        self.assertIn(b"budget-wait", data)
+        self.assertEqual(len(self.received), 1)
+        turns.release(20)
+        self.until(lambda: len(results) == 1 + relay._HELD_AT_ONCE)
+
+    def test_a_hold_ends_at_its_deadline_as_a_rate_limit(self):
+        served, budget, _ = self.tight()
+        self.ask(1, [])
+        self.until(lambda: len(self.received) == 1)
+        with unittest.mock.patch.object(relay, "_HOLD_LIMIT", 0.6):
+            started = time.monotonic()
+            response, data = self.post()
+        self.assertGreaterEqual(time.monotonic() - started, 0.6)
+        self.assertEqual(response.status, 429)
+        self.assertIn(b'"rate_limit_error"', data)
+        self.assertEqual(served.stats["refused"], {"budget-wait": 1})
+        self.assertEqual((len(self.received), budget.used_requests), (1, 1))
+        self.assertIsNone(budget.exhausted)
+
+    def test_a_held_request_nobody_waits_for_is_never_sent(self):
+        served, budget, turns = self.tight()
+        first = []
+        self.ask(1, first)
+        self.until(lambda: len(self.received) == 1)
+        connection = UnixHTTP(self.path)
+        connection.request(
+            "POST",
+            "/model/chat/completions",
+            json.dumps(chat()),
+            {"Authorization": f"Bearer {TOKEN}"},
+        )
+        self.until(lambda: served.stats["held"] == 1)
+        connection.close()
+        # Its holding place is given back.
+        places = served._held
+        self.until(lambda: places._value == relay._HELD_AT_ONCE)
+        turns.release(20)
+        self.until(lambda: first)
         self.settled(budget)
-        self.assertLessEqual(budget.used_tokens, budget.tokens)
+        time.sleep(0.5)
+        self.assertEqual((len(self.received), budget.used_requests), (1, 1))
+
+    def test_closing_the_relay_drops_held_requests(self):
+        served, budget, turns = self.tight()
+        results = []
+        self.ask(1, [])
+        self.until(lambda: len(self.received) == 1)
+        waiting = self.ask(1, results)
+        self.until(lambda: served.stats["held"] == 1)
+        served.close()
+        waiting[0].join(3)
+        self.assertFalse(waiting[0].is_alive())
+        self.assertIsNone(results[0][0])  # closed without a reply
+        turns.release(20)
+        self.settled(budget)
+        time.sleep(0.5)
+        self.assertEqual((len(self.received), budget.used_requests), (1, 1))
+
+    def test_a_budget_used_up_during_a_hold_is_a_spent_quota(self):
+        served, budget, turns = self.tight()
+        usage = {"prompt_tokens": 100, "completion_tokens": 299_000}
+        self.reply = events({"choices": [], "usage": usage}, done=True)
+        self.ask(1, [])
+        self.until(lambda: len(self.received) == 1)
+        results = []
+        waiting = self.ask(1, results)
+        self.until(lambda: served.stats["held"] == 1)
+        turns.release()
+        waiting[0].join(10)
+        response, data = results[0]
+        self.assertEqual(response.status, 402)
+        self.assertIn(b'"billing_error"', data)
+        self.assertIn(b"budget-tokens", data)
+        self.assertEqual(len(self.received), 1)
+
+    def test_refusals_never_read_as_a_sign_in_problem(self):
+        budget = relay.Budget(requests=1)
+        self.served([budget])
+        self.reply = (403, {}, [b"no"])
+        for arguments, status, kind in (
+            ({"body": chat(web_search_options={})}, 400, "invalid_request_error"),
+            ({"body": chat(model="other")}, 400, "invalid_request_error"),
+            ({"path": "/model/files"}, 404, "invalid_request_error"),
+            ({"token": "wrong"}, 401, "authentication_error"),
+            ({}, 403, "permission_error"),  # the provider's own refusal
+            ({}, 402, "billing_error"),
+        ):
+            with self.subTest(status=status, arguments=arguments):
+                response, data = self.post(**arguments)
+                self.assertEqual(response.status, status)
+                self.assertEqual(json.loads(data)["error"]["type"], kind)
 
     def test_a_budget_below_the_context_size_still_serves_one_at_a_time(self):
         budget = relay.Budget(requests=10, tokens=10_000)
