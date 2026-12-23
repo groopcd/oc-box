@@ -141,6 +141,28 @@ class OrchestratorViewTests(FastAsyncioTestCase):
                     await self.press(app, pilot, "n")
                     self.assertIsInstance(app.screen, tui_orch._GoalForm)
 
+    async def test_showing_runs_asks_for_no_model_catalog(self):
+        # orch_models starts an engine in the container; only a start may do that.
+        with patch.object(
+            FakeOrchestrator,
+            "_orch_models",
+            autospec=True,
+            side_effect=FakeOrchestrator._orch_models,
+        ) as asked:
+            async with self.dashboard() as (app, pilot, fake, panel):
+                table = app.query_one("#orch-agents", DataTable)
+                self.assertEqual(str(table.get_row_at(0)[1]), "sol")
+                await self.press(app, pilot, "down", "down", "down", "t", "escape")
+                await self.press(app, pilot, "up", "up", "up", "7", "8")
+                await self.refresh(app, pilot, panel)
+                asked.assert_not_called()
+                await self.press(app, pilot, "n")
+                self.assertEqual(asked.call_count, 1)
+                await self.press(app, pilot, "escape")
+                self.assertEqual(str(table.get_row_at(0)[1]), "GPT-6.2 Sol")
+                await self.refresh(app, pilot, panel)
+                self.assertEqual(asked.call_count, 1)
+
     async def test_answers_are_bound_to_the_shown_question(self):
         async with self.dashboard() as (app, pilot, fake, panel):
             run_id = fake.run_ids[0]

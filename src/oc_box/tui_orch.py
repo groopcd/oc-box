@@ -1101,6 +1101,8 @@ class _GoalForm(_OrchModal):
     def show_models(self, data, code):
         if self.closed:
             return
+        if data:
+            self.panel.keep_labels(data["models"])
         rows = [
             (item["label"] or item["model"], item["model"])
             for item in (data["models"] if data else ())
@@ -1291,8 +1293,7 @@ class OrchPanel(Vertical, can_focus=True):
         self._request_picked = None
         self._armed_at = 0
         self.arm_seconds = _ARM_SECONDS
-        self._labels = {}
-        self._labels_for = None
+        self._labels = {}  # model names, once the start form has loaded them
         self._drafts = {}
         self._receipts = {}  # workspace: (inputs, request key) of an unsure start
         self.permissions = "ask"
@@ -1412,6 +1413,7 @@ class OrchPanel(Vertical, can_focus=True):
             return
         self._scope = scope
         self._selected = None
+        self._labels = {}
         self.awaiting_refresh = False
         self._go_offline("unavailable")
         self.refresh_snapshot()
@@ -1504,13 +1506,12 @@ class OrchPanel(Vertical, can_focus=True):
             self._selected,
             held,
             self._pane_active(),
-            self._labels_for,
         )
 
     @work(thread=True, group="factory-orch", exit_on_error=False)
-    def _read(self, scope, revision, selected, held, wanted, labels_for):
+    def _read(self, scope, revision, selected, held, wanted):
         app = self.app
-        snapshot = run = labels = None
+        snapshot = run = None
         code = failed = None
         try:
             client = _client()
@@ -1533,17 +1534,6 @@ class OrchPanel(Vertical, can_focus=True):
                     if error.code == "unavailable":
                         raise
                     failed = (target, error.code)
-            if wanted and target is not None and labels_for != snapshot["generation"]:
-                try:
-                    data = client.orch(scope[0], "orch_models", **options)
-                except client.FactoryError:
-                    data = {"state": "failed", "models": []}
-                # Asked again only while the catalog is still loading.
-                if data["state"] != "loading":
-                    labels = (
-                        snapshot["generation"],
-                        {item["model"]: item["label"] for item in data["models"]},
-                    )
         except Exception as error:
             code = getattr(error, "code", "unavailable")
             snapshot = None
@@ -1554,11 +1544,10 @@ class OrchPanel(Vertical, can_focus=True):
                 revision,
                 snapshot,
                 run,
-                labels,
                 code or failed,
             )
 
-    def _finish_read(self, scope, revision, snapshot, run, labels, code):
+    def _finish_read(self, scope, revision, snapshot, run, code):
         self._reading = False
         if not self.is_attached:
             return
@@ -1576,20 +1565,18 @@ class OrchPanel(Vertical, can_focus=True):
         )
         if replaced:
             self._run = self._request = None
+            self._labels = {}
             for screen in self._modals():
                 if isinstance(screen, _GoalForm):
                     screen.generation = snapshot["generation"]
                 else:
                     self._close(screen, _COORDINATOR_CHANGED)
-        if labels is not None:
-            self._labels_for, self._labels = labels
         error, self._run_error = self._run_error, code
         if code is not None:
             self._run = None
         unchanged = (
             snapshot == self.snapshot
             and run is None
-            and labels is None
             and error == code
             and not self.awaiting_refresh
         )
@@ -1786,6 +1773,12 @@ class OrchPanel(Vertical, can_focus=True):
             agents.remove(queued[1])
             agents[index] = {**queued[0], "name": "2 reviewers"}
         return agents
+
+    def keep_labels(self, models):
+        """Model names from the catalog the start form asked for."""
+        self._labels = {item["model"]: item["label"] for item in models}
+        if self._run is not None:
+            self._render_agents()
 
     def _model_name(self, ref):
         return _line(self._labels.get(ref) or ref.partition("/")[2] or ref)
