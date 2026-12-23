@@ -222,7 +222,7 @@ class FactoryTerminalTests(unittest.TestCase):
         finding="Synthetic finding.",
         views=None,
     ):
-        terminal = Mock()
+        terminal = self.terminal = Mock()
         terminal.line.side_effect = replies
         terminal.size.return_value = (80, 24)
 
@@ -340,6 +340,22 @@ class FactoryTerminalTests(unittest.TestCase):
                 started, _, shown = self.use_menu(replies, views=views)
                 self.assertIn(str(why), shown)
                 started.assert_not_called()
+
+    def test_a_menu_that_cannot_go_on_holds_the_terminal(self):
+        # The user left it: nothing to say.
+        self.use_menu([b"\n"])
+        self.terminal.abandon.assert_not_called()
+        with patch.object(menu, "_show_run", side_effect=ValueError("private")):
+            _, _, shown = self.use_menu([b"v\n", b"1\n"])
+        self.terminal.abandon.assert_called_once_with("error")
+        self.assertNotIn("private", shown)
+
+        def stopping(**_):
+            self.owner.closing = True
+            return b"\n"
+
+        self.use_menu(stopping)
+        self.terminal.abandon.assert_called_once_with("stopping")
 
     def test_reading_findings_cannot_admit_work(self):
         start, findings, shown = self.use_menu(

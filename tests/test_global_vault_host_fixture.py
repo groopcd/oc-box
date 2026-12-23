@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import oc_box as box, backup_crypto as crypto, backups, vault
+from oc_box import host_archive_service
 
 APP = Path(__file__).resolve().parents[1]
 SCRIPT = APP / "tools/test_global_vault_podman.py"
@@ -24,7 +25,74 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 
+def archive_server_launch(version):
+    """Capture the argv and environment the product gives its archive server."""
+    env = host_archive_service._fenced_env(
+        {"PATH": "/usr/bin:/bin", "HOME": "/synthetic/home"}, version
+    )
+    with (
+        patch.object(host_archive_service.subprocess, "Popen") as popen,
+        patch.object(host_archive_service.os, "pidfd_open", return_value=-1),
+        patch.object(host_archive_service.os, "set_blocking"),
+    ):
+        host_archive_service._Child().start(
+            "/synthetic/selector",
+            {**env, "OPENCODE_PASSWORD": "synthetic-server-password"},
+            "/synthetic/controller",
+            0,
+            float("inf"),
+        )
+    return popen.call_args.args[0], popen.call_args.kwargs["env"]
+
+
 class GlobalVaultHostFixtureTests(unittest.TestCase):
+    def run_selector(self, argv, environment, *, history_recovery):
+        script = fixture.native_wrapper_source(
+            root=Path("/synthetic/root"),
+            binary="/synthetic/native",
+            history_recovery=history_recovery,
+        )
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(os, "execve") as execute,
+        ):
+            exec(compile(script, "fixture-selector", "exec"), {})
+        return execute.call_args.args[2]
+
+    def test_selector_passes_the_password_only_to_the_fenced_archive_server(self):
+        for version in fixture.NATIVE_VERSIONS:
+            argv, launched = archive_server_launch(version)
+            for history_recovery in (False, True):
+                with self.subTest(version=version, recovery=history_recovery):
+                    native = self.run_selector(
+                        argv, launched, history_recovery=history_recovery
+                    )
+                    for name in (
+                        "OPENCODE_PASSWORD",
+                        "OPENCODE_FLAGS",
+                        "OPENCODE_CONFIG_CONTENT",
+                        "OPENCODE_FILEWATCHER_DISABLE",
+                    ):
+                        self.assertEqual(native[name], launched[name])
+                    other = self.run_selector(
+                        [argv[0], "debug", "paths", "db"],
+                        launched,
+                        history_recovery=history_recovery,
+                    )
+                    self.assertNotIn("OPENCODE_PASSWORD", other)
+                    for broken in (
+                        {"OPENCODE_CONFIG_CONTENT": "{}"},
+                        {"OPENCODE_FLAGS": ""},
+                        {"OPENCODE_FILEWATCHER_DISABLE": "0"},
+                    ):
+                        with self.assertRaises(AssertionError):
+                            self.run_selector(
+                                argv,
+                                {**launched, **broken},
+                                history_recovery=history_recovery,
+                            )
+
     def test_explicit_native_selector_precedes_backend_probe_after_store_proof(self):
         events = []
         binary = Path("/fixture-native/opencode-2.3.0")

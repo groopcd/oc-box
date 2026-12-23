@@ -330,8 +330,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   and never fails on its account. No coordinator starts at launch: opening the
   menu starts nothing, and only a choice in it (new goal, saved run or review
   workflows) starts one scoped to that owner. Any process in the container can
-  write the signal that opens the menu, so it must never do more than show a
-  host menu: every change needs input typed there. Only the run list and a run's
+  write the signal that opens the menu, so the relay honours it once, within ten
+  seconds of a key press or mouse click, and it must never do more than show a
+  host menu: every change needs input typed there. Never count what a terminal
+  sends by itself, some of it on request of the guest (query replies, reports,
+  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed.
+  A slow relay is not an idle terminal: end an unfinished sequence only after the
+  input was seen idle. Only the run list and a run's
   screen are redrawn, and only while nothing is typed; never redraw a prompt
   that asks for consent. The native palette and slash action send
   only an advisory session ID through the terminal relay. The host revalidates
@@ -341,7 +346,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   The relay tracks the input and display modes the guest enabled, turns input
   reporting off for the host menu, restores the same modes, and forces a repaint.
   Escape sequences in an answer still reject it; do not relax that to hide a
-  mode that was left on. Ask only a coordinator this launch started to exit
+  mode that was left on. The idle limit counts from the last input, not from
+  redraws. A menu the user did not end says why and holds the terminal until an
+  Enter on an empty line after a pause, discarding what is typed meanwhile:
+  never return to the app under someone who is typing. Ask only a coordinator this launch started to exit
   (`orch_shutdown`), and do so before waiting for workspace clients, since its
   workers hold owner leases. It refuses while a run is unfinished; never force it.
 - **Factory state files:** Write `runs-v2.json`; only read the released

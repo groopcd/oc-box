@@ -2131,8 +2131,13 @@ installation or check command.
 
 The run list and a run's screen keep themselves current: about every two seconds,
 while nothing is typed, they are read again and drawn anew if something changed.
-A screen that asks for a code, a `yes` or an answer is never redrawn. The menu
-closes ten minutes after it opens, and these screens say when.
+A screen that asks for a code, a `yes` or an answer is never redrawn.
+
+The menu closes after ten minutes without input; its own redraws are not input.
+When it ends that way, or because the workspace or OpenCode is stopping, it
+cannot read what you typed or it fails, it says why and stays: what you type is
+discarded, and an Enter on an empty line after a short pause returns you to
+OpenCode. While the workspace is stopping it waits at most 15 seconds.
 
 A new goal asks for a model in two steps: the model, listed once, and then its
 variant if it has any, where Enter takes the model's default. Type a number, text
@@ -2529,7 +2534,7 @@ palette (see `--factory`). The host menu first lists orchestrator runs; choose t
 and implementation workflows from there to list, inspect or cancel their runs,
 pause or resume the queue, and start a review or a Python implementation after
 you confirm its inputs. Choose a run by its list number or ID. The menu closes
-after ten minutes. If the menu had to start a coordinator, its window asks it to
+after ten minutes without input. If the menu had to start a coordinator, its window asks it to
 exit when OpenCode exits: unfinished reviews and implementations are then
 interrupted and unapproved patches are discarded. See
 `factory — closing, quitting and stopping` for a coordinator that stays for
@@ -5296,10 +5301,13 @@ exact inputs, a typed one-time code. See
 The menu uses the native TUI command capability. If the installed native client
 does not provide it, use the Factory tab or the host `oc-box factory` commands.
 
-Any process in the workspace container can ask the host to open this menu by
-writing the same terminal sequence. The menu runs on the host, reads only what
-you type at it and starts nothing by itself, but it can interrupt what you were
-typing. Turn it off with `--no-factory` or the saved choice if that matters.
+Any process in the workspace container can write the terminal sequence that asks
+for this menu, so the host opens it only within ten seconds after you press a key
+or click in that terminal, and once for each. What the terminal sends by itself,
+such as replies to queries, focus changes or mouse movement, does not count. A
+process could still open it just after your own key press, interrupting what you
+type; the menu runs on the host, reads only what you type at it and starts
+nothing by itself. If it does not open on a very slow machine, try again.
 
 ### --no-factory
 

@@ -1,6 +1,7 @@
 import contextlib
 from http.client import HTTPConnection
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import oc_box as box, vault
+from oc_box import history_reader, oc_box as box, vault
 
 APP = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
@@ -461,6 +462,70 @@ class V2HostFixtureTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join(timeout=3)
+
+    def test_native_selector_stubs_match_current_product_signatures(self):
+        def shape(function):
+            return [
+                (parameter.name, parameter.kind)
+                for parameter in inspect.signature(function).parameters.values()
+            ]
+
+        originals = (box.detect_opencode_release, box.host_command)
+        with (
+            patch.object(
+                box,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "2.2.6\n", ""),
+            ) as run,
+            fixture.private_native_selector(Path("/example/selector")),
+        ):
+            for original, stub in zip(
+                originals, (box.detect_opencode_release, box.host_command)
+            ):
+                self.assertEqual(shape(stub.side_effect), shape(original))
+            # The exact product call that rejected the previous stub.
+            self.assertEqual(box.resolve_workspace_version({}), "2.2.6")
+            self.assertEqual(
+                box.host_command({"opencode_version": "1.19.5"}, "--version"),
+                ["/example/selector", "--version"],
+            )
+        self.assertEqual(run.call_args.args[0], ["/example/selector", "--version"])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_native_selector_forwards_the_archive_server_fence_and_password_only(self):
+        fence = history_reader.fence_environment({}, version="2.2.6")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            native = root / "native"
+            native.write_text(
+                "#!" + sys.executable + "\n"
+                "import json,os\n"
+                "print(json.dumps({k:v for k,v in os.environ.items() if k.startswith('OPENCODE_')}))\n"
+            )
+            native.chmod(0o700)
+            wrapper = fixture.write_wrapper(root, native, native)
+            (root / "host-major").write_text("2")
+            private = {**fence, "OPENCODE_PASSWORD": "synthetic-private"}
+
+            def selected(arguments, **changes):
+                return subprocess.run(
+                    [str(wrapper), *arguments],
+                    env={"PATH": os.defpath, **private, **changes},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            server = json.loads(selected(["serve", "--stdio", "--port", "0"]).stdout)
+            self.assertEqual({name: server[name] for name in private}, private)
+            for arguments in (["--version"], ["serve"], ["session", "list"]):
+                ordinary = json.loads(selected(arguments).stdout)
+                self.assertNotIn("OPENCODE_PASSWORD", ordinary)
+                self.assertNotIn("OPENCODE_FLAGS", ordinary)
+            # A changed or missing fence must never reach the native server.
+            refused = selected(["serve", "--stdio"], OPENCODE_CONFIG_CONTENT="{}")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
 
     def test_native_fixture_request_passes_eof_and_selects_build_after_network_probe(
         self,

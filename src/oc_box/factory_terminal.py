@@ -4,7 +4,7 @@ import contextlib
 import hmac
 import os
 import secrets
-from time import localtime, monotonic, strftime, time
+from time import monotonic
 import unicodedata
 
 if __package__:
@@ -158,6 +158,12 @@ def open_menu(
     def ended():
         return cancelled() or owner.closing or monotonic() >= deadline
 
+    def abandon(reason):
+        # The user may still be typing: the terminal says why and waits.
+        note = getattr(terminal, "abandon", None)
+        if note is not None:
+            note(reason)
+
     def show(text):
         if ended():
             return False
@@ -282,9 +288,6 @@ def open_menu(
                         pick_models=_pick_models,
                         size=size,
                         clear=clear,
-                        closes=strftime(
-                            "%H:%M", localtime(time() + deadline - monotonic())
-                        ),
                         first=first,
                     )
                     != factory_terminal_orch.WORKFLOWS
@@ -489,7 +492,10 @@ def open_menu(
     except (box.BoxError, OSError, EOFError, ValueError, TypeError, KeyError):
         # A closed TTY or lease cannot authorize anything. Do not retry an
         # unconfirmed start or surface raw terminal/native diagnostics.
-        return
+        abandon("error")
+    finally:
+        if owner.closing:
+            abandon("stopping")
 
 
 def _plain(text):

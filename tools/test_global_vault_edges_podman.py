@@ -51,6 +51,9 @@ FORMAT = "oc-box-global-vault-edges-host-v1"
 # Native 2.2.6 appends this exact host-side file even for --version. Its content
 # digest is diagnostic, not protected state; every other native file still is.
 NATIVE_LOG = "opencode/log/opencode.log"
+# The launcher records even a refused command in its private activity journal.
+JOURNAL = "log/activity.jsonl"
+JOURNAL_LOCK = "log/activity.lock"
 OWNERS = (
     "populated-first-owner",
     "removed-new-owner",
@@ -139,6 +142,7 @@ CATEGORIES = frozenset(
         "native-credentials",
         "native-messages",
         "native-log-secret",
+        "journal-secret",
         "oracle-contract",
         "host-environment-changed",
         "vault-cache-retained",
@@ -1024,10 +1028,13 @@ print(hashlib.sha256(json.dumps(result,sort_keys=True,separators=(',',':')).enco
 
 
 def protected_snapshot(snapshot):
-    """Pure projection: waive ONLY the native 2.2.6 --version log digest.
+    """Pure projection: waive ONLY the native 2.2.6 --version log digest and the
+    launcher's activity journal and lock.
 
-    Original before/after snapshots retain that digest. Other log files, native
-    DB/config/auth/cache, and the complete container-home manifest remain exact.
+    Original before/after snapshots retain those digests. Other log files, native
+    DB/config/auth/cache, the rest of the registry, and the complete
+    container-home manifest remain exact. The journal is separately checked to be
+    secret-free and append-only.
     """
     result = dict(snapshot)
     if "native" in snapshot:
@@ -1035,6 +1042,12 @@ def protected_snapshot(snapshot):
         if "data" in native:
             native["data"].pop(NATIVE_LOG, None)
         result["native"] = native
+    if "registry" in snapshot:
+        result["registry"] = {
+            name: digest
+            for name, digest in snapshot["registry"].items()
+            if name not in (JOURNAL, JOURNAL_LOCK)
+        }
     return result
 
 
@@ -1043,10 +1056,30 @@ def native_log_digest(snapshot):
 
 
 def assert_native_log_clean(root, forbidden):
+    assert_file_clean(root, "host-data-2/" + NATIVE_LOG, forbidden, "native-log-secret")
+
+
+def assert_journal_appended(root, before):
+    """A refused command may only add records; earlier ones stay byte-exact."""
+    earlier = before.get("registry", {}).get(JOURNAL)
+    if earlier is None:
+        return
+    path = fixture.safe_path(root, "registry/" + JOURNAL)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as stream:
+        prefix = stream.read(earlier["bytes"])
+    require(
+        len(prefix) == earlier["bytes"]
+        and hashlib.sha256(prefix).hexdigest() == earlier["sha256"],
+        "state-changed",
+    )
+
+
+def assert_file_clean(root, relative, forbidden, failure):
     """Read-only streaming leak check; never persist log text or search values."""
     needles = tuple(value.encode("utf-8") for value in forbidden)
     require(all(needles), "oracle-contract")
-    path = fixture.safe_path(root, "host-data-2/" + NATIVE_LOG, optional=True)
+    path = fixture.safe_path(root, relative, optional=True)
     if not path.exists():
         return
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1055,13 +1088,14 @@ def assert_native_log_clean(root, forbidden):
     with os.fdopen(descriptor, "rb") as stream:
         for content in iter(lambda: stream.read(1048576), b""):
             content = tail + content
-            require(not any(value in content for value in needles), "native-log-secret")
+            require(not any(value in content for value in needles), failure)
             tail = content[-overlap:] if overlap else b""
 
 
 def stopped_snapshot(root, *, forbidden=()):
     checkpoint(root)
     assert_native_log_clean(root, forbidden)
+    assert_file_clean(root, "registry/" + JOURNAL, forbidden, "journal-secret")
     records = fixture.workspace_records(root)
     path, data = records["source-a"]
     source = fixture.snapshot_source(
@@ -1182,6 +1216,7 @@ def failure_case(root, fault, action, password, python, *, forbidden=()):
             require(
                 protected_snapshot(before) == protected_snapshot(after), "state-changed"
             )
+            assert_journal_appended(root, before)
             checks["same_stopped_resources"] = checks["state_preserved"] = True
         except BaseException as error:
             if primary is None:
