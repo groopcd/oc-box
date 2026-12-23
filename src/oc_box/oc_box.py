@@ -7284,6 +7284,48 @@ def _factory_notice(path, data):
         )
 
 
+def _inside_container():
+    return (
+        os.environ.get("OC_BOX_CONTAINER") == "1"
+        or os.path.lexists("/.dockerenv")
+        or os.path.lexists("/run/.containerenv")
+    )
+
+
+def _default_factory_menu(path, data, args, version, owner):
+    """The /factory menu for a launch that could take ``--factory``, or None.
+
+    Nobody asked for it, so a launch it does not fit goes on without it, and
+    nothing about it, these checks included, may stop the launch.
+    """
+    if getattr(args, "factory", None) is not None or args.command != "start":
+        return None
+    try:
+        if (
+            type(owner) is not workspace_service.Owner
+            or owner.path != path
+            or owner.data is not data
+            or getattr(args, "lifecycle_diagnostics", False)
+            or getattr(args, "capture_preparation", False)
+            or _inside_container()
+            or not _factory_foreground()
+            or not native_tabs.supports_web_tabs(version)
+            or runtime_safeguard.studio_supervised() is True
+            or not workspace_ui_preferences(path, data).get("factory", True)
+            or not owner.factory_menu_ready()
+        ):
+            return None
+        if __package__:
+            from .factory_terminal import OwnerMenu
+        else:
+            from factory_terminal import OwnerMenu
+        menu = OwnerMenu(sys.modules[__name__], path, data, owner)
+        menu.start()
+    except Exception:
+        return None
+    return menu
+
+
 def _factory_foreground():
     try:
         return (
@@ -7487,6 +7529,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                     raise BoxError(
                         "Factory could not start for this owner. Check 'oc-box factory status' from the host."
                     ) from None
+            else:
+                factory_menu = _default_factory_menu(path, data, args, version, owner)
             if not lifecycle_output.concise():
                 startup_output.line(
                     "oc-box: Opening OpenCode; plugins and MCP servers may need time to initialize.",
@@ -7589,9 +7633,10 @@ def launch_client(path, data, args, version, exported, owner=None):
                 # A running workflow holds an owner lease, so stop it first.
                 if factory_menu is not None:
                     factory_menu.close()
-            except (BoxError, OSError, ValueError, RuntimeError):
+            except Exception:
                 message = "Factory shutdown could not be verified."
-                if not earlier_failure:
+                # Only a launch that asked for Factory fails on its account.
+                if factory_requested and not earlier_failure:
                     raise BoxError(message) from None
                 startup_output.line(f"oc-box: {message}", file=sys.stderr, flush=True)
             finally:
@@ -8320,10 +8365,21 @@ def parser():
         metavar="PROVIDER/MODEL",
         help="choose the native OpenCode model for the launch; use provider/model syntax",
     )
-    result.add_argument(
+    factory_choice = result.add_mutually_exclusive_group()
+    factory_choice.add_argument(
         "--factory",
-        action="store_true",
-        help="open the Factory menu; works only on the launch that starts the workspace (host terminal, OpenCode 2.x)",
+        dest="factory",
+        action="store_const",
+        const=True,
+        default=None,
+        help="require the /factory menu and refuse to start without it; it works only on the launch that starts the workspace (host terminal, OpenCode 2.x), where it is on by default",
+    )
+    factory_choice.add_argument(
+        "--no-factory",
+        dest="factory",
+        action="store_const",
+        const=False,
+        help="start without the /factory menu this time; save that with 'oc-box preferences --factory off'",
     )
     image_preview_choice = result.add_mutually_exclusive_group()
     image_preview_choice.add_argument(
@@ -9706,14 +9762,14 @@ def _validate_standalone_options(args):
 
 
 def _main_command(args, argv):
+    if getattr(args, "factory", None) is False and args.command != "start":
+        raise BoxError("--no-factory applies only to start.")
     if getattr(args, "factory", False) and (
         args.command != "start"
         or _informational_request(args)
         or args.lifecycle_diagnostics
         or args.capture_preparation
-        or os.environ.get("OC_BOX_CONTAINER") == "1"
-        or os.path.lexists("/.dockerenv")
-        or os.path.lexists("/run/.containerenv")
+        or _inside_container()
         or not _factory_foreground()
     ):
         raise BoxError(_FACTORY_OWNER_REQUIRED)

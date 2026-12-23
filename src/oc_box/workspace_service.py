@@ -735,19 +735,25 @@ def live_worker_eligible(connection):
     return connection is not None and _LIVE_WORKER_CONNECTION.get() is connection
 
 
-def history_worker_command(box, data, connection, script, *, engine_env=None):
+def history_worker_command(
+    box, data, connection, script, *, engine_env=None, home=None
+):
     """Minimal credential-free exec command for a pass-local live history worker.
 
     Endpoint credentials travel only via private stdin, never in argv or
     container environment variables. If ``box.exec_command`` has been replaced
     (e.g., local native offline smokes without Podman), delegate cleanly to it.
+    The environment is cleared, so a worker that needs HOME is given ``home``.
     """
     default_exec = getattr(box, "_DEFAULT_EXEC_COMMAND", None)
     if (
         default_exec is not None
         and getattr(box, "exec_command", None) is not default_exec
     ):
-        return box.exec_command(data, ["python3", "-I", "-S", "-B", "-c", script])
+        helper = ["python3", "-I", "-S", "-B", "-c", script]
+        if home is not None:
+            helper = ["/usr/bin/env", f"HOME={home}", *helper]
+        return box.exec_command(data, helper)
     safeguard = getattr(box, "runtime_safeguard", None)
     guarded = safeguard.current() if safeguard else None
     guarded_container = (
@@ -795,6 +801,7 @@ def history_worker_command(box, data, connection, script, *, engine_env=None):
             "-i",
             "PATH=/usr/bin:/bin",
             "LANG=C.UTF-8",
+            *(() if home is None else (f"HOME={home}",)),
             *_system_python_helper(safeguard),
             "-c",
             script,

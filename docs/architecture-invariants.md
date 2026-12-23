@@ -324,8 +324,19 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   rechecks the target before displaying the bounded assistant text. A failed
   read does not change run state and neither the registry nor status caches findings.
   Browsing or an idle Factory coordinator does not hold a native workspace lease.
-- **Factory terminal menu:** An explicit owning V2 launch can start a
-  coordinator scoped to that owner. The native palette and slash action send
+- **Factory terminal menu:** Every owning V2 TUI launch offers it unless
+  `--no-factory` or the saved `factory` preference turns it off; `--factory`
+  asks for it and fails loudly. A default launch skips it where it cannot work
+  and never fails on its account. No coordinator starts at launch: opening the
+  menu starts nothing, and only a choice in it (new goal, saved run or review
+  workflows) starts one scoped to that owner. Any process in the container can
+  write the signal that opens the menu, so the relay honours it once, within ten
+  seconds of a key press or mouse click, and it must never do more than show a
+  host menu: every change needs input typed there. Never count what a terminal
+  sends by itself, some of it on request of the guest (query replies, reports,
+  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed. Only the run list and a run's
+  screen are redrawn, and only while nothing is typed; never redraw a prompt
+  that asks for consent. The native palette and slash action send
   only an advisory session ID through the terminal relay. The host revalidates
   the private owner and ordinary session, captures a fresh host confirmation
   for the exact commits and models, then submits one generation-bound request.
@@ -523,7 +534,8 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   - Apply stays confirmable with more than 100 flagged files: they are summed by
     folder and listed most pressing first, and the diff shows every file.
   - No screen starts Factory to look: a stopped one is listed from its saved
-    facts, and only `g`, `s`, Start Factory or a new goal starts it.
+    facts, and only `g`, a choice in the `/factory` menu, Start Factory or a new
+    goal starts it.
 - **Factory engine starts:** Browsing never starts the coordinator, a workspace
   or the vault: `runs`, `status`, screen refreshes and tab visits only read.
   Listing models starts an engine, so only a goal form in use or `agent-models`

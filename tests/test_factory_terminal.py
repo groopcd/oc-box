@@ -22,6 +22,81 @@ CATALOG = [
 ]
 
 
+class ModelPickerTests(unittest.TestCase):
+    CATALOG = [
+        {
+            "model": f"p/m{number:02}",
+            "label": f"Model {number}",
+            "variants": ["low", "high"] if number % 2 else [],
+        }
+        for number in range(1, 46)
+    ]
+
+    def pick(self, *replies, default="", size=(80, 24), catalog=CATALOG):
+        replies, self.screens, self.prompts = list(replies), [], []
+
+        def ask(prompt, **options):
+            self.prompts.append((prompt, options.get("paging", False)))
+            return replies.pop(0) if replies else None
+
+        chosen = menu._pick_models(
+            ask,
+            self.screens.append,
+            catalog,
+            ("planner",),
+            default=default,
+            size=lambda: size,
+        )
+        self.assertEqual(replies, [], "unused replies")
+        return chosen and chosen["planner"]
+
+    def rows(self, screen):
+        return [int(line.split(".")[0]) for line in screen.split("\n")[1:] if line]
+
+    def test_long_lists_turn_pages_and_numbers_count_through_them(self):
+        up, down = menu._PAGE_UP, menu._PAGE_DOWN
+        chosen = self.pick("n", down, down, up, "p", "3", "high", "")
+        self.assertEqual(chosen, "p/m03#high")
+        pages = [self.rows(screen) for screen in self.screens[:-1]]
+        self.assertEqual(
+            [(page[0], page[-1]) for page in pages],
+            [(1, 20), (21, 40), (41, 45), (41, 45), (21, 40), (1, 20)],
+        )
+        self.assertIn("45 models · page 1 of 3", self.screens[0])
+        self.assertTrue(self.prompts[0][1])
+        self.assertIn("PgDn/n next · PgUp/p back", self.prompts[0][0])
+
+    def test_variants_follow_the_model_and_can_be_left(self):
+        self.assertEqual(self.pick("1", "", ""), "p/m01")
+        self.assertIn("Variant of p/m01\n  1. low\n  2. high\n", self.screens[1])
+        self.assertEqual(self.pick("2", ""), "p/m02")  # it has none
+        self.assertEqual(self.pick("1", "b", "3", "2", ""), "p/m03#high")
+        self.assertEqual(self.pick("p/m05", "low", ""), "p/m05#low")
+        self.assertEqual(self.pick("1", "max", "1", ""), "p/m01#low")
+        self.assertIn("That is not a variant of p/m01", self.screens[2])
+        self.assertIsNone(self.pick("1", None))
+
+    def test_search_full_names_and_the_kept_default(self):
+        self.assertEqual(self.pick("model 4", "*", "model 4", "2", ""), "p/m40")
+        self.assertIn("7 models matching model 4", self.screens[1])
+        self.assertIn("45 models", self.screens[2])
+        self.assertEqual(self.pick("p/m05#low", ""), "p/m05#low")
+        self.assertEqual(self.pick("p/m05#max", None), None)
+        self.assertIn("none match p/m05#max", self.screens[1])
+        self.assertEqual(self.pick("", "", default="p/m05#high"), "p/m05#high")
+        self.assertIsNone(self.pick("", default="p/m02#high"))
+
+    def test_a_small_terminal_shows_fewer_rows_a_page(self):
+        self.assertIsNone(self.pick(None, size=(40, 12)))
+        screen = self.screens[0]
+        shown = [*screen.rstrip("\n").split("\n"), self.prompts[0][0]]
+        self.assertLessEqual(sum(1 + (len(line) - 1) // 40 for line in shown), 12)
+        self.assertGreater(len(self.rows(screen)), 2)
+        self.assertIsNone(self.pick(None, size=(80, 24), catalog=self.CATALOG[:20]))
+        self.assertFalse(self.prompts[0][1])
+        self.assertEqual(len(self.rows(self.screens[0])), 20)
+
+
 class FactoryTerminalTests(unittest.TestCase):
     def setUp(self):
         self.box = SimpleNamespace(
@@ -56,6 +131,8 @@ class FactoryTerminalTests(unittest.TestCase):
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
+                ensure.assert_not_called()  # nothing runs until the menu needs it
+                owner_menu._ensure()
                 owner_menu.close()
                 owner_menu.close()
             self.assertEqual(ensure.call_count, int(not running))
@@ -100,6 +177,7 @@ class FactoryTerminalTests(unittest.TestCase):
             ):
                 owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
                 owner_menu.start()
+                owner_menu._ensure()
                 owner_menu.close()
                 owner_menu.close()
             lines = [call.args[0] for call in printed.call_args_list]
@@ -109,25 +187,18 @@ class FactoryTerminalTests(unittest.TestCase):
             if saved in said:
                 self.assertIn("kept only while the workspace runs", lines[0])
 
-    def test_owner_reports_a_fixed_startup_refusal(self):
+    def test_owner_checks_the_window_and_starts_nothing(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
         with (
-            patch.object(menu.factory_orch_daemon, "running", return_value=False),
-            patch.object(
-                menu.factory_orch_daemon,
-                "ensure",
-                side_effect=menu.factory_client.FactoryError("unavailable"),
-            ),
+            patch.object(menu.factory_orch_daemon, "ensure") as ensure,
             patch.object(menu.factory_client, "orch") as orch,
         ):
-            with self.assertRaisesRegex(
-                self.box.BoxError, "Factory could not start for this workspace owner"
-            ):
+            owner_menu.start()
+            self.owner.ready = False
+            with self.assertRaisesRegex(self.box.BoxError, "ready private workspace"):
                 owner_menu.start()
-            owner_menu.close()
-        self.assertNotIn(
-            "orch_shutdown", [call.args[1] for call in orch.call_args_list]
-        )
+        ensure.assert_not_called()
+        orch.assert_not_called()
 
     def test_owner_leaves_an_older_coordinator_to_serve_the_workflows(self):
         owner_menu = menu.OwnerMenu(self.box, self.path, self.data, self.owner)
@@ -153,6 +224,7 @@ class FactoryTerminalTests(unittest.TestCase):
     ):
         terminal = Mock()
         terminal.line.side_effect = replies
+        terminal.size.return_value = (80, 24)
 
         @contextmanager
         def attach(*args, **kwargs):
@@ -210,7 +282,7 @@ class FactoryTerminalTests(unittest.TestCase):
         return start, findings, written
 
     def test_only_exact_host_confirmation_admits_a_workflow(self):
-        choices = [b"r\n", b"base\n", b"\n", b"1\n", b"\n"]
+        choices = [b"r\n", b"base\n", b"\n", b"1\n", b"\n", b"\n"]
         denied = (
             (b"\n", os.getpid(), None),
             (b"START 1b2c3d\n", os.getpid() + 1, None),
@@ -249,7 +321,8 @@ class FactoryTerminalTests(unittest.TestCase):
 
     def test_a_coordinator_left_by_an_earlier_window_is_named(self):
         why = menu.factory_client.FactoryError("owner-gone")
-        start = [b"r\n", b"base\n", b"\n", b"1\n", b"\n", b"START 1b2c3d\n", b"\n"]
+        start = [b"r\n", b"base\n", b"\n", b"1\n", b"\n", b"\n", b"START 1b2c3d\n"]
+        start.append(b"\n")
         for replies, views, older in (
             (start, [self.snapshot, None], False),
             ([b"v\n", b"1\n", b"\n"], [self.snapshot, None], False),
@@ -348,7 +421,9 @@ class FactoryTerminalTests(unittest.TestCase):
         self.assertIsNone(menu._implementation_inputs(Mock(return_value="HEAD")))
 
     def test_implementation_picker_accepts_mixed_and_shared_model_assignments(self):
-        ask = Mock(side_effect=["new model", "1", "y", "", "2", "synthetic/new#high"])
+        ask = Mock(
+            side_effect=["new model", "1", "", "y", "", "2", "synthetic/new#high"]
+        )
         roles = ("implementer", "reviewer", "independent_reviewer")
         self.assertEqual(
             menu._pick_models(ask, Mock(), CATALOG, roles),

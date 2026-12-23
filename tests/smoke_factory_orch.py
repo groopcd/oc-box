@@ -44,6 +44,7 @@ from oc_box import (  # noqa: E402
     factory_orch_host,
     factory_orch_protocol as protocol,
     factory_service,
+    oc_box,
 )
 
 WORKSPACE = "7" * 32
@@ -69,6 +70,7 @@ class GreetTests(unittest.TestCase):
         self.assertEqual(greet("Ada"), "Hello, Ada!")
 """
 FAILURES = []
+_ENGINE_COMMAND = factory_orch_host.WorkspaceHost.engine_command
 
 
 def check(label, condition, detail=""):
@@ -243,8 +245,11 @@ class Command(list):
 class Host:
     """What ``WorkspaceHost`` does, without Podman or an owner process."""
 
+    box = oc_box
+
     def __init__(self, config):
         self.config = config
+        self.data = {"container": "oc-box-smoke", "home": config["engine_home"]}
 
     def project(self):
         return self.config["project"]
@@ -273,22 +278,24 @@ class Host:
         return connection["port"], connection["password"]
 
     def engine_command(self, connection, script):
-        # The real command is "podman exec -i ... env -i ... python3 -c script".
-        log = self.config["engine_log"]
+        # The real command without its "podman exec": what runs in the container
+        # starts with "env -i", so it gets nothing from this process.
+        real = _ENGINE_COMMAND(self, connection, script)
+        inside = real[real.index("/usr/bin/env") :]
+        # Only what another smoke adds on purpose, such as its test CA.
+        extra = self.config.get("engine_env", {})
+        inside[2:2] = [f"{name}={value}" for name, value in extra.items()]
         command = Command(
             [
                 "/bin/sh",
                 "-c",
-                f'/usr/bin/python3 -I -S -B -c "$0" 2>>{log}.err | tee -a {log}',
-                script,
+                'log=$1; shift; "$@" 2>>"$log.err" | tee -a "$log"',
+                "sh",
+                self.config["engine_log"],
+                *inside,
             ]
         )
-        command.environment = {
-            "PATH": "/usr/bin:/bin",
-            "LANG": "C.UTF-8",
-            "HOME": self.config["engine_home"],
-            **self.config.get("engine_env", {}),
-        }
+        command.environment = {"PATH": "/usr/bin:/bin"}
         return command
 
     def admission(self, timeout):

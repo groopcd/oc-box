@@ -1,7 +1,8 @@
 """Terminal-menu view of the Factory orchestrator: the essential subset.
 
 Start a goal, approve its plan, answer questions, stop, read status and results,
-apply, and recover an unfinished apply. Coordinator text is untrusted: the
+apply, discard, and recover an unfinished apply. The run list and a run's screen
+keep themselves current; no screen that asks for consent is drawn again. Coordinator text is untrusted: the
 caller's ``show`` strips control characters, and multi-line text is indented so it
 cannot pose as a menu line. The wording about a run's state is shared with the
 Textual view.
@@ -16,13 +17,17 @@ if __package__:
     from . import factory_client, factory_orch_daemon
     from . import factory_orch_protocol as protocol
     from .factory_text import visible
+    from .terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
 else:
     import factory_client
     import factory_orch_daemon
     import factory_orch_protocol as protocol
     from factory_text import visible
+    from terminal_ui import FACTORY_PAGE_DOWN, FACTORY_PAGE_UP
 
 
+PAGE_UP = FACTORY_PAGE_UP.decode().strip()
+PAGE_DOWN = FACTORY_PAGE_DOWN.decode().strip()
 WORKFLOWS = "workflows"
 _GOAL_CHARS = 1000  # one terminal line holds at most 1024 bytes
 _GROUPS = (
@@ -192,6 +197,13 @@ def state_text(run, recover):
     return text
 
 
+def _discardable(run):
+    """Whether something may be discarded without losing a way to recover."""
+    return run["state"] in ("ready", "failed", "stopped", "uncertain") and not run.get(
+        "recoverable"
+    )
+
+
 def stage_detail(run):
     """The current stage's own words: progress, a refusal or an apply's outcome."""
     stages = run["stages"]
@@ -230,10 +242,27 @@ def blocker_notes(run):
 
 
 class _Menu:
-    def __init__(self, box, path, data, *, show, ask, checked, pick_models, size):
+    def __init__(
+        self,
+        box,
+        path,
+        data,
+        *,
+        show,
+        ask,
+        checked,
+        pick_models,
+        size,
+        clear,
+        closes,
+    ):
         self.box, self.path, self.data = box, path, data
         self._show, self._ask, self.checked = show, ask, checked
-        self.pick_models, self.size = pick_models, size
+        self.pick_models, self.size, self.clear = pick_models, size, clear
+        self.footer = "Updates by itself"
+        if closes:
+            self.footer += f" · this menu closes at {closes}"
+        self.notes = []  # outcomes for the top of the next screen
         self.goal = ""  # kept for another try within this menu only
 
     def fitted(self, text):
@@ -244,8 +273,47 @@ class _Menu:
     def show(self, text):
         return self._show(self.fitted(text))
 
-    def ask(self, prompt):
-        return self._ask(self.fitted(prompt))
+    def ask(self, prompt, **options):
+        return self._ask(self.fitted(prompt), **options)
+
+    def note(self, text):
+        self.notes.append(text)
+
+    def pause(self):
+        """Hold what was just shown until the user has read it."""
+        self.ask("[Enter] Back: ")
+
+    def watch(self, screen):
+        """Ask at a screen that keeps itself current.
+
+        ``screen()`` reads and returns ``(text, prompt, state)``. While nothing is
+        typed it is read again, and drawn anew only when what it shows changed.
+        Returns the reply with the state read last for what is on screen.
+        """
+        notes = "".join(f"\n{note}\n" for note in self.notes)
+        text, prompt, state = screen()
+        drawn = (self.size(), text, prompt)
+
+        def draw():
+            self.clear()
+            self.show(f"{notes}{drawn[1]}{self.footer}\n")
+
+        def idle():
+            nonlocal drawn, state
+            try:
+                text, prompt, latest = screen()
+            except factory_client.FactoryError:
+                return  # the screen stays; the next choice says what is wrong
+            state = latest
+            if (self.size(), text, prompt) != drawn:
+                drawn = (self.size(), text, prompt)
+                draw()
+                self.show(prompt)
+
+        draw()
+        reply = self.ask(prompt, idle=idle)
+        self.notes.clear()
+        return reply, state
 
     def read(self, action, payload=None):
         for attempt in range(1, _LOAD_TRIES + 1):
@@ -276,12 +344,11 @@ class _Menu:
         try:
             self.send(action, payload, generation)
         except factory_client.FactoryError as error:
-            text = (
+            self.note(
                 _UNCONFIRMED if error.code == "unverified" else error_text(error.code)
             )
-            self.show(f"\n{text}\n")
         else:
-            self.show(f"\n{done}\n")
+            self.note(done)
 
     def yes(self, prompt):
         return self.ask(f"Type yes to {prompt}: ") == "yes"
@@ -297,40 +364,55 @@ class _Menu:
         for start in range(0, len(rows), page):
             self.show("\n".join(rows[start : start + page]) + "\n")
             left = len(rows) - start - page
-            if left > 0 and self.ask(f"[Enter] More ({left} lines)  [q] Stop: ") != "":
+            if left <= 0:
+                break
+            prompt = f"[Enter] More ({left} lines)  [q] Stop: "
+            # Nothing is skipped, so PageUp only asks again.
+            while (reply := self.ask(prompt, paging=True)) == PAGE_UP:
+                pass
+            if reply not in ("", PAGE_DOWN):
                 return False
         return True
 
     # ---- the run list -------------------------------------------------------
-    def runs(self):
+    def _list_screen(self):
+        snapshot = self.read("orch_snapshot")
+        slots = snapshot["slots"]
+        lines = [
+            f"\nFactory · goals and agents · {snapshot['attention']} need you · "
+            f"{slots['used']}/{slots['total']} agent slots"
+        ]
+        if snapshot["unavailable"] is not None:
+            lines.append(_sandbox_text(snapshot["unavailable"]))
+        listed = []
+        for group, heading in _GROUPS:
+            rows = [row for row in snapshot["runs"] if row["group"] == group]
+            if rows:
+                lines.append(heading)
+            for row in rows:
+                listed.append(row["id"])
+                paused = "paused · " if row["paused"] else ""
+                recover = " · recovery needed" if row.get("recoverable") else ""
+                lines.append(
+                    f"  {len(listed)}. {_one(row['title']) or row['id']} · "
+                    f"{paused}{_one(row['summary'])}{recover}"
+                )
+        if not listed:
+            lines.append("No runs yet.")
+        prompt = (
+            "[n] New goal  [number] Open a run  "
+            "[w] Review and implementation workflows\n[Enter] Back: "
+        )
+        return "\n".join(lines) + "\n", prompt, (snapshot, listed)
+
+    def runs(self, first=None):
+        """The list screen; ``first`` was already chosen before it could be shown."""
         while True:
-            snapshot = self.read("orch_snapshot")
-            slots = snapshot["slots"]
-            self.show(
-                f"\nFactory · goals and agents · {snapshot['attention']} need you · "
-                f"{slots['used']}/{slots['total']} agent slots\n"
-            )
-            if snapshot["unavailable"] is not None:
-                self.show(f"{_sandbox_text(snapshot['unavailable'])}\n")
-            listed = []
-            for group, heading in _GROUPS:
-                rows = [row for row in snapshot["runs"] if row["group"] == group]
-                if rows:
-                    self.show(f"{heading}\n")
-                for row in rows:
-                    listed.append(row["id"])
-                    paused = "paused · " if row["paused"] else ""
-                    recover = " · recovery needed" if row.get("recoverable") else ""
-                    self.show(
-                        f"  {len(listed)}. {_one(row['title']) or row['id']} · "
-                        f"{paused}{_one(row['summary'])}{recover}\n"
-                    )
-            if not listed:
-                self.show("No runs yet.\n")
-            choice = self.ask(
-                "[n] New goal  [number] Open a run  "
-                "[w] Review and implementation workflows\n[Enter] Back: "
-            )
+            if first is None:
+                choice, (snapshot, listed) = self.watch(self._list_screen)
+            else:
+                choice, first = first, None
+                snapshot, listed = self._list_screen()[2]
             if not choice:
                 return None
             if choice == "w":
@@ -347,76 +429,72 @@ class _Menu:
             elif choice in listed:
                 run_id = choice
             if run_id is None:
-                self.show("That is not a menu choice. Nothing was changed.\n")
+                self.note("That is not a menu choice. Nothing was changed.")
             elif not self.run(run_id):
                 return None
 
     # ---- one run -------------------------------------------------------------
+    def _run_screen(self, run_id):
+        reply = self.read("orch_run", {"run_id": run_id})
+        run, generation = reply["run"], reply["generation"]
+        choices = {}
+        if run.get("recoverable"):
+            choices["c"] = ("Recover the unfinished apply", self.recover)
+        if run["state"] == "awaiting_plan" and run["plan"]:
+            choices["p"] = ("Review and approve the plan", self.approve)
+        elif run["plan"]:
+            choices["p"] = ("Plan", self.view_plan)
+        if run["requests"]:
+            choices["q"] = ("Answer a question", self.answer)
+        if run["result"]:
+            choices["v"] = ("Results", self.results)
+            if run["result"]["files"]:
+                choices["d"] = ("Diff", self.diff)
+            if checks_with_output(run):
+                choices["o"] = ("Check output", self.output)
+        if run["state"] == "ready" and run["result"]:
+            choices["a"] = ("Apply to your checkout", self.apply)
+        if _active(run):
+            choices["s"] = ("Stop run", self.stop)
+        if _discardable(run):
+            choices["x"] = ("Discard", self.discard)
+        menu = "  ".join(f"[{key}] {label}" for key, (label, _) in choices.items())
+        text = _status_text(run)
+        if run.get("recoverable"):
+            text += "Discarding is offered once the apply is recovered.\n"
+        return text, f"{menu}\n[Enter] Back to runs: ", (run, generation, choices)
+
     def run(self, run_id):
         """Show one run until the user goes back; False leaves the menu."""
         while True:
             try:
-                reply = self.loaded(run_id)
+                choice, (run, generation, choices) = self.watch(
+                    lambda: self._run_screen(run_id)
+                )
             except factory_client.FactoryError as error:
                 if error.code != "not-found":
                     raise
-                self.show(f"\n{error}\n")
+                self.note(str(error))
                 return True
-            run, generation = reply["run"], reply["generation"]
-            self.show(_status_text(run))
-            choices = {}
-            if run.get("recoverable"):
-                choices["c"] = ("Recover the unfinished apply", self.recover)
-            if run["state"] == "awaiting_plan" and run["plan"]:
-                choices["p"] = ("Review and approve the plan", self.approve)
-            elif run["plan"]:
-                choices["p"] = ("Plan", self.plan)
-            if run["requests"]:
-                choices["q"] = ("Answer a question", self.answer)
-            if run["result"]:
-                choices["v"] = ("Results", self.results)
-                if run["result"]["files"]:
-                    choices["d"] = ("Diff", self.diff)
-                if checks_with_output(run):
-                    choices["o"] = ("Check output", self.output)
-            if run["state"] == "ready" and run["result"]:
-                choices["a"] = ("Apply to your checkout", self.apply)
-            if _active(run):
-                choices["s"] = ("Stop run", self.stop)
-            menu = "  ".join(f"[{key}] {label}" for key, (label, _) in choices.items())
-            choice = self.ask(f"{menu}\n[u] Refresh  [Enter] Back to runs: ")
             if choice is None:
                 return False
             if not choice:
                 return True
             if choice in choices:
                 choices[choice][1](run, generation)
-            elif choice != "u":
-                self.show("That is not a menu choice. Nothing was changed.\n")
+            else:
+                self.note("That is not a menu choice. Nothing was changed.")
 
-    def loaded(self, run_id):
-        """The run, given a moment to load its results or finish an apply."""
-
-        def waiting(run):
-            return loading(run) or run["state"] == "applying"
-
-        reply = self.read("orch_run", {"run_id": run_id})
-        if waiting(reply["run"]):
-            applying = reply["run"]["state"] == "applying"
-            self.show("\nApplying…\n" if applying else "\nLoading the saved results…\n")
-        for _ in range(_LOAD_TRIES):
-            if not waiting(reply["run"]):
-                break
-            time.sleep(0.5)
-            reply = self.read("orch_run", {"run_id": run_id})
-        return reply
+    def view_plan(self, run, generation=None):
+        if self.plan(run):
+            self.pause()
 
     def plan(self, run, generation=None):
         return self.read_through(_plan_text(run))
 
     def approve(self, run, generation):
         if not self.plan(run) or not self.yes("approve this plan and start the agents"):
-            self.show("The plan was not approved.\n")
+            self.note("The plan was not approved.")
             return
         self.change(
             "orch_approve",
@@ -433,11 +511,11 @@ class _Menu:
             if not (choice and choice.isascii() and choice.isdecimal()):
                 return
             if not 1 <= int(choice[:3]) <= len(requests):
-                self.show("That is not a question. Nothing was answered.\n")
+                self.note("That is not a question. Nothing was answered.")
                 return
             request = requests[int(choice[:3]) - 1]
         if not self.read_through(_question_text(run, request)):
-            self.show("The question still waits.\n")
+            self.note("The question still waits.")
             return
         allowed = protocol.request_answers(request)
         offered = [item for item in _ANSWER_KEYS if item[1] in allowed]
@@ -447,14 +525,14 @@ class _Menu:
         )
         answer = next((answer for key, answer, _ in offered if key == choice), None)
         if answer is None:
-            self.show("The question still waits.\n")
+            self.note("The question still waits.")
             return
         message = ""
         if choice == "r":
             typed = self.ask("Reply to the agent: ")
             message = protocol.normalize(typed or "")
             if not protocol.is_text(message, protocol.ANSWER_BYTES, empty=False):
-                self.show("The question still waits.\n")
+                self.note("The question still waits.")
                 return
         self.change(
             "orch_answer",
@@ -474,7 +552,7 @@ class _Menu:
 
     def stop(self, run, generation):
         if not self.yes("stop this run, ending its agents and removing its results"):
-            self.show("The run was not stopped.\n")
+            self.note("The run was not stopped.")
             return
         self.change("orch_stop", {"run_id": run["id"]}, generation, "Stop requested.")
 
@@ -493,11 +571,34 @@ class _Menu:
             "Recovery requested.",
         )
 
+    def discard(self, run, generation):
+        kept = (
+            "Removed for good: its combined changes, diff, check output and findings."
+            if run["state"] == "ready"
+            else "Anything it still keeps is removed and it is listed as discarded."
+        )
+        challenge = "DISCARD " + secrets.token_hex(3)
+        if (
+            self.ask(
+                f"\nDiscard {_one(run['title']) or run['id']}\n{kept}\n"
+                f"Your checkout is not changed.\nType {challenge} to discard: "
+            )
+            != challenge
+        ):
+            self.note("The code did not match. Nothing was discarded.")
+            return
+        # An apply that failed meanwhile must stay recoverable.
+        if not _discardable(self.read("orch_run", {"run_id": run["id"]})["run"]):
+            self.note("The run changed. Nothing was discarded.")
+            return
+        self.change("orch_discard", {"run_id": run["id"]}, generation, "Discarded.")
+
     def results(self, run, generation=None):
         self.show(_result_text(run))
+        checks = run["result"]["checks"]
         if run["result"]["details_lost"]:  # nor was any check output
-            return
-        for check in run["result"]["checks"]:
+            checks = []
+        for check in checks:
             if check["state"] not in ("failed", "timeout"):
                 continue
             tail = self.pages(
@@ -510,6 +611,7 @@ class _Menu:
                     + _quote("\n".join(lines))
                     + "\n"
                 )
+        self.pause()
 
     def pages(self, action, payload):
         """All of a paged text; a check's output is at most 64 KiB."""
@@ -520,7 +622,7 @@ class _Menu:
                 text += data["text"]
                 offset = data["next"]
         except factory_client.FactoryError as error:
-            self.show(f"\n{error_text(error.code)}\n")
+            self.note(error_text(error.code))
         return text
 
     def browse(self, rows, more, *, files=None, at_end=False):
@@ -541,6 +643,7 @@ class _Menu:
         load(float("inf") if at_end else page)
         if complete and len(rows) <= page:
             self.show("\n".join(rows) + "\n")
+            self.pause()
             return
         start = len(rows) - page if at_end else 0
         while True:
@@ -553,8 +656,10 @@ class _Menu:
                 keys += "  [n] Next file"
             key = self.ask(
                 f"Lines {start + 1}-{end} of {len(rows)}{'' if complete else '+'}  "
-                f"{keys}  [b] Back  [q] Stop: "
+                f"{keys}  [b] Back  [q] Stop: ",
+                paging=True,
             )
+            key = {PAGE_DOWN: "", PAGE_UP: "b"}.get(key, key)
             if key is None or key == "q" or (key == "" and last):
                 return
             if key == "":
@@ -596,7 +701,7 @@ class _Menu:
         try:
             self.browse(rows, more, files=files)
         except factory_client.FactoryError as error:
-            self.show(f"\n{error_text(error.code)}\n")
+            self.note(error_text(error.code))
 
     def output(self, run, generation=None):
         checks = checks_with_output(run)
@@ -613,13 +718,13 @@ class _Menu:
             if not choice:
                 return
             if choice not in [str(number) for number in range(1, len(checks) + 1)]:
-                self.show("That is not a check number.\n")
+                self.note("That is not a check number.")
                 return
             check = checks[int(choice) - 1]
         self.show(f"\nOutput of {_one(check['name'])}: {check['state']}\n")
         text = self.pages("orch_output", {"run_id": run["id"], "check": check["name"]})
         if not text.strip():
-            self.show("It printed nothing.\n")
+            self.note(f"{_one(check['name'])} printed nothing.")
             return
         # Behind a bar, so output cannot pose as a menu row or a prompt.
         rows = _rows(visible(text.rstrip("\n")), self.size()[0] - 4)
@@ -629,11 +734,12 @@ class _Menu:
     def apply(self, run, generation):
         result = run["result"]
         if not self.read_through(_result_text(run)):
-            self.show("Nothing was applied.\n")
+            self.note("Nothing was applied.")
             return
         apply = result["apply"]
         if not apply["allowed"]:
-            self.show("\nThese changes cannot be applied now.\n")
+            self.pause()
+            self.note("These changes cannot be applied now.")
             return
         if result["details_lost"]:  # again, next to what is confirmed
             self.show(f"\n{protocol.DETAILS_LOST_TEXT}\n")
@@ -644,7 +750,7 @@ class _Menu:
         ):
             if need in apply["needs"]:
                 if not self.yes(prompt):
-                    self.show("Nothing was applied.\n")
+                    self.note("Nothing was applied.")
                     return
                 acknowledged[need] = True
         challenge = "APPLY " + secrets.token_hex(3)
@@ -655,7 +761,7 @@ class _Menu:
             )
             != challenge
         ):
-            self.show("The code did not match. Nothing was applied.\n")
+            self.note("The code did not match. Nothing was applied.")
             return
         self.change(
             "orch_apply",
@@ -671,24 +777,41 @@ class _Menu:
 
     # ---- a new goal -------------------------------------------------------------
     def catalog(self):
+        """One row per usable model, and the call that gives a model's variants."""
         for _ in range(20):
             data = self.read("orch_models")
             if data["state"] != "loading":
                 break
             time.sleep(0.5)
+        usable = [item for item in data["models"] if item["supported"]]
         rows = [
-            {"model": item["model"], "label": item["label"], "variants": []}
-            for item in data["models"]
-            if item["supported"]
+            {
+                "model": item["model"],
+                "label": item["label"],
+                "variants": _variants(usable, item["model"]),
+            }
+            for item in usable
+            if "#" not in item["model"]
         ]
         if data["state"] != "ready" or not rows:
             raise factory_client.FactoryError("orch-models")
-        return rows
+
+        def variants(model):
+            # Asked per model: a long listing leaves every variant out.
+            try:
+                one = self.read("orch_models", {"model": model})
+            except factory_client.FactoryError as error:
+                if error.code != "invalid":  # an older coordinator
+                    raise
+                return next(r["variants"] for r in rows if r["model"] == model)
+            return _variants([m for m in one["models"] if m["supported"]], model)
+
+        return rows, variants
 
     def new_goal(self, snapshot):
         """Return the new run's ID, or None when nothing is known to have started."""
         if snapshot["unavailable"] is not None:
-            self.show("Agents cannot start here. Nothing was started.\n")
+            self.note("Agents cannot start here. Nothing was started.")
             return None
         hint = " · Enter keeps the last one" if self.goal else ""
         typed = self.ask(f"\nGoal (one line, up to {_GOAL_CHARS} characters{hint}): ")
@@ -696,15 +819,22 @@ class _Menu:
             protocol.normalize(typed or self.goal).strip() if typed is not None else ""
         )
         if not protocol.is_text(goal, protocol.GOAL_BYTES, empty=False):
-            self.show("Nothing was started.\n")
+            self.note("Nothing was started.")
             return None
         self.goal = goal
         try:
+            rows, variants = self.catalog()
             models = self.pick_models(
-                self.ask, self.show, self.catalog(), protocol.ROLES
+                self.ask,
+                self.show,
+                rows,
+                protocol.ROLES,
+                clear=self.clear,
+                size=self.size,
+                variants=variants,
             )
             if models is None:
-                self.show("Nothing was started.\n")
+                self.note("Nothing was started.")
                 return None
             agents = self.ask(
                 f"Agents at once [1-4, Enter {protocol.DEFAULT_AGENTS}]: "
@@ -721,7 +851,7 @@ class _Menu:
                 or approval not in ("", "s")
                 or permissions not in ("", "auto")
             ):
-                self.show("That is not a choice. Nothing was started.\n")
+                self.note("That is not a choice. Nothing was started.")
                 return None
             inputs = {
                 "base": "HEAD",
@@ -751,7 +881,7 @@ class _Menu:
                 f"Type {challenge} to start: "
             )
             if receipt != challenge or not self.checked():
-                self.show("The code did not match. Nothing was started.\n")
+                self.note("The code did not match. Nothing was started.")
                 return None
             factory_orch_daemon.ensure(self.box, self.path, self.data)
             generation = self.read("orch_snapshot")["generation"]
@@ -766,16 +896,25 @@ class _Menu:
         except factory_client.FactoryError as error:
             if error.code == "unverified":
                 self.goal = ""  # typing it again is a deliberate second start
-                self.show(
-                    "\nThe start was not confirmed and was not sent again. "
-                    "Check the run list before starting another.\n"
+                self.note(
+                    "The start was not confirmed and was not sent again. "
+                    "Check the run list before starting another."
                 )
             else:
-                self.show(f"\n{error_text(error.code)}\n")
+                self.note(error_text(error.code))
             return None
         self.goal = ""
-        self.show(f"\nStarted {run_id}.\n")
+        self.note(f"Started {run_id}.")
         return run_id
+
+
+def _variants(listed, model):
+    prefix = f"{model}#"
+    return [
+        item["model"].removeprefix(prefix)
+        for item in listed
+        if item["model"].startswith(prefix)
+    ]
 
 
 def _sandbox_text(code):
@@ -931,27 +1070,54 @@ def _result_text(run):
 
 
 def saved_menu(rows, *, show, ask, columns=80):
-    """List the saved runs while no coordinator runs; True to start Factory.
+    """The menu while no coordinator runs; the choice that needs one, or None.
 
-    Only their saved facts exist, so a run is named by its ID.
+    That is ``"n"``, ``"w"`` or a run's ID. Only saved facts exist yet, so a run
+    is named by its ID.
     """
     show(
-        "\nFactory is not running."
-        + (" Saved runs:\n" if rows else " There are no saved runs.\n")
+        "\nFactory is not running yet; choosing something here starts it.\n"
+        + ("Saved runs:\n" if rows else "There are no saved runs.\n")
     )
-    for row in rows:
+    for number, row in enumerate(rows, 1):
         recover = " · recovery needed" if row["recoverable"] else ""
-        line = f"  {row['id']} · {row['state']} · {_one(row['summary'])}{recover}"
-        show("\n".join(_rows(visible(line, prose=True), columns)) + "\n")
-    if rows:
-        show("Their details open once Factory runs.\n")
-    return ask("[s] Start Factory  [Enter] Back: ") == "s"
+        line = f"  {number}. {row['id']} · {row['state']} · {_one(row['summary'])}"
+        show("\n".join(_rows(visible(line + recover, prose=True), columns)) + "\n")
+    ids = [row["id"] for row in rows]
+    prompt = (
+        "[n] New goal  "
+        + ("[number] Open a run  " if rows else "")
+        + "[w] Review and implementation workflows\n[Enter] Back: "
+    )
+    while choice := ask(prompt):
+        if choice in ("n", "w", *ids):
+            return choice
+        if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
+            if 1 <= int(choice) <= len(ids):
+                return ids[int(choice) - 1]
+        show("That is not a menu choice. Nothing was started.\n")
+    return None
 
 
-def menu(box, path, data, *, show, ask, checked, pick_models, size=lambda: (80, 24)):
+def menu(
+    box,
+    path,
+    data,
+    *,
+    show,
+    ask,
+    checked,
+    pick_models,
+    size=lambda: (80, 24),
+    clear=lambda: None,
+    closes="",
+    first=None,
+):
     """Run the orchestrator menu; return ``WORKFLOWS`` to open the other one.
 
-    ``ask`` returns None once the host terminal handoff ends, which leaves at once.
+    ``ask(prompt, idle=None, paging=False)`` returns None once the host terminal
+    handoff ends, which leaves at once. ``closes`` is when that happens at latest.
+    ``first`` is a choice the user already made on ``saved_menu``.
     """
     return _Menu(
         box,
@@ -962,4 +1128,6 @@ def menu(box, path, data, *, show, ask, checked, pick_models, size=lambda: (80, 
         checked=checked,
         pick_models=pick_models,
         size=size,
-    ).runs()
+        clear=clear,
+        closes=closes,
+    ).runs(first)

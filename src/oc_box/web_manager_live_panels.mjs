@@ -827,7 +827,7 @@ export function mountLiveStudioPanels({
     blinkInp.addEventListener("change", () => { void applyDash(); });
     dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, blinkLbl, dashNotice);
 
-    // Card 2: Workspace Preferences (all 11 ui-preferences.json fields)
+    // Card 2: Workspace Preferences (all 12 ui-preferences.json fields)
     const prefCard = makeCard("Workspace preferences (future client launches)");
     const prefInputs = {};
     for (const [k, labelText] of [
@@ -838,6 +838,7 @@ export function mountLiveStudioPanels({
       ["live_history_sync", "Live history sync"],
       ["live_history_sync_sidebar", "Live history sync sidebar"],
       ["features_sidebar", "Features sidebar"],
+      ["factory", "Factory menu (/factory in the terminal)"],
       ["activity_timeline", "Activity timeline add-on"],
       ["inline_timestamps", "Inline timestamps add-on"],
     ]) {
