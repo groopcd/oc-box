@@ -2335,8 +2335,9 @@ python3 -I -B /srv/oc-box-harness/tools/test_session_sync_podman.py \
 # Repeat the same command with: --history-recovery-case stop-cancel
 ```
 
-The snapshot case must exercise the actual default 30-second production refusal,
-old owner closure, full stop proof, exactly one pinned-ID restart/private reader,
+The snapshot case must exercise the actual production history-wait refusal (the
+full 30 seconds, or the final owning exit's early refusal once the retained job
+has stayed unchanged for its static window), old owner closure, full stop proof, exactly one pinned-ID restart/private reader,
 real verified host archives and final stopped state. The cancellation case uses
 independent control processes; the stop process is preloaded but cannot invoke
 the CLI until the real timeout/owner closure, then publishes intent before held

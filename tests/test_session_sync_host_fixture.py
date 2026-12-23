@@ -20,6 +20,8 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from oc_box import history_activity_wait, oc_box as product
+
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/test_session_sync_podman.py"
 spec = importlib.util.spec_from_file_location("session_history_host_runner", SCRIPT)
 runner = importlib.util.module_from_spec(spec)
@@ -3291,6 +3293,43 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 (h.cancelled_pairs, h.running_pairs),
                 (0, 2) if version == "2.3.0" else (2, 0),
             )
+            self.assertEqual(len(h.retained_run), 2)
+            call(active, {})
+            call(route, [])
+            self.assertEqual(h.retained_run, [])
+
+    def test_early_exit_wait_needs_the_products_whole_static_window(self):
+        h = self.recovery_harness()
+        h.stage, h.returned_at, h.elapsed = h.recovery_stage, 1, 3
+        h.cancelled_pairs = h.running_pairs = 0
+        h.job = {"id": "job_real", "sessionID": "ses_real"}
+        job = {**h.job, "kind": "shell", "status": h.retained_status}
+        clock = [100.0]
+        # The product's own state machine decides when its early refusal happens.
+        waiter = history_activity_wait.ActivityWaiter(
+            product,
+            "2.2.6",
+            after_exit_cancel=True,
+            monotonic=lambda: clock[0],
+        )
+        with patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]):
+            for pair in range(1, 30):
+                clock[0] += 0.3
+                h.raw_api = Mock(side_effect=[{"data": {}}, {"data": [job]}])
+                h.observe_api(h.box, {}, {}, "GET", "/api/session/active")
+                h.observe_api(h.box, {}, {}, "GET", "/api/experimental/job")
+                try:
+                    waiter.record_pair({}, [job])
+                except product.HistoryWaitTimeout as error:
+                    self.assertTrue(error.recovery_eligible)
+                    break
+                with self.assertRaises(runner.Refusal):
+                    h.reproduction()
+        self.assertEqual(pair, 10)
+        h.reproduction()
+        h.retained_run = [index * 0.2 for index in range(10)]
+        with self.assertRaises(runner.Refusal):
+            h.reproduction()
 
     def test_recovery_warns_about_interruption_without_announcing_live_sync(self):
         h = self.recovery_harness()

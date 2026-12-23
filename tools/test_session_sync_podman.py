@@ -2513,6 +2513,7 @@ class RecoveryHarness(Harness):
         self.timeout, self.elapsed, self.owner_closed = None, 0, False
         self.shell_starts = None
         self.idle_pair = False
+        self.retained_run = []
         self.recovery_thread = None
         self.recovery_results = []
         self.recovery_calls = 0
@@ -2721,10 +2722,14 @@ class RecoveryHarness(Harness):
                     and len(jobs) == 1
                     and self.same_job(jobs[0], self.retained_status)
                 ):
+                    self.retained_run.append(time.monotonic())
                     if self.retained_status == "cancelled":
                         self.cancelled_pairs += 1
                     else:
                         self.running_pairs += 1
+                else:
+                    # Any other pair also restarts the product's static window.
+                    self.retained_run.clear()
                 self.idle_pair = False
         return response
 
@@ -3057,6 +3062,13 @@ class RecoveryHarness(Harness):
 
     def reproduction(self):
         legacy = self.recovery_stage == "cancelled"
+        # A final owning exit may give up early only after the retained job stayed
+        # unchanged for the product's static window (10 pairs spanning 2 s);
+        # otherwise the whole 30 s grace must expire.
+        settled = (
+            len(self.retained_run) >= 10
+            and self.retained_run[-1] - self.retained_run[0] >= 2.0
+        )
         require(
             isinstance(self.timeout, self.box.HistoryWaitTimeout)
             and self.timeout.recovery_eligible is True
@@ -3066,7 +3078,7 @@ class RecoveryHarness(Harness):
                 else self.running_pairs >= 2 and self.cancelled_pairs == 0
             )
             and not getattr(self.timeout, "interrupted_foreground", False)
-            and self.elapsed >= 29
+            and (settled or self.elapsed >= 29)
             and self.owner_closed
         )
         require(
