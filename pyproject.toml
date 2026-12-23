@@ -51,6 +51,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 oc_box = [
+  "agent_skill.md",
   "plugin_bridge.js",
   "web_sessions.js",
   "web_sessions.css",

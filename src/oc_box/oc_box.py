@@ -4241,7 +4241,10 @@ def config_archive(
         tarfile.open(fileobj=compressed, mode="w") as archive,
     ):
 
+        added = set()
+
         def add_bytes(name, content, mode=0o600):
+            added.add(name)
             info = tarfile.TarInfo(name)
             info.size = len(content)
             info.mode = mode
@@ -4360,13 +4363,35 @@ def config_archive(
             if _has_kvm_device(data)
             else ""
         )
+        if __package__:
+            from . import agent_skill
+        else:
+            import agent_skill
+        # A skill of the same name from the host config is the user's to keep.
+        host_skill = any(
+            name in ("skills/oc-box.md", "skill/oc-box.md")
+            or name.startswith(("skills/oc-box/", "skill/oc-box/"))
+            for name in added
+        )
+        skill = {} if host_skill else agent_skill.skill_files(PACKAGE)
+        for name, content in skill.items():
+            add_bytes(name, content)
+        skill_note = (
+            " Load the `oc-box` skill before answering questions about using oc-box."
+            if skill or host_skill
+            else ""
+        )
         note = (
             "\n\n# oc-box environment for this launch\n"
             "OpenCode and all tools, MCP servers, formatters, language servers, and plugins run INSIDE a rootless Podman container. "
             "The writable project is at the same path as on the host. The HOME here is a private container volume, not the host home. "
             "For this oc-box launch the host instructions about Bubblewrap, the host network allowlist, and read-only HOME do not apply: Bash is not wrapped in Bubblewrap here and HOME is private writable container storage. You may install packages and modify the container OS. "
             "Do not edit .oc-box-id. Host services are reachable as host.containers.internal."
-            f"{kvm_note}\n"
+            f"{kvm_note}"
+            " `oc-box` commands run on the user's computer and are not available in this container."
+            " Recreating it (a plain `oc-box reset`) discards /tmp and anything installed outside HOME;"
+            " HOME and the project are kept."
+            f"{skill_note}\n"
         )
         agents_loaded = (
             _read_config_file_nofollow(source_resolved, Path("AGENTS.md"))

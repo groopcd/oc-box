@@ -1596,7 +1596,7 @@ def _source(namespace, source, *, compact=False):
     header = ""
     expression = repr(source)
     if compact:
-        encoded = base64.b64encode(zlib.compress(source.encode("utf-8")))
+        encoded = base64.b64encode(zlib.compress(source.encode("utf-8"), 9))
         header = "import base64, zlib\n"
         expression = f"zlib.decompress(base64.b64decode({encoded!r}))"
     return header + (
