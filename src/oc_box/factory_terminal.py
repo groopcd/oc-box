@@ -100,7 +100,18 @@ class OwnerMenu:
             return  # no coordinator, or one that knows no agent runs
         # Whichever window started Factory, this one may be what keeps the
         # workspace running.
-        if any(run["state"] == "ready" for run in current["runs"]):
+        rows = current["runs"]
+        stuck = [run["id"] for run in rows if run.get("recoverable")]
+        if stuck:
+            # An unfinished apply comes first: it can be neither applied nor discarded.
+            print(
+                "oc-box: A Factory apply to your checkout did not finish. Recover it "
+                "before you apply anything; that run cannot be discarded until then. "
+                "With the workspace open, also after a stop, run:"
+                + "".join(f"\n  oc-box factory recover {run_id}" for run_id in stuck),
+                flush=True,
+            )
+        if any(run["state"] == "ready" and not run.get("recoverable") for run in rows):
             print(
                 "oc-box: Factory changes still wait for you and are saved. Their "
                 "review notes and check output are kept only while the workspace "
