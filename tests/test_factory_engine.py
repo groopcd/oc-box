@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -188,7 +189,10 @@ class WorkspaceServer(BaseHTTPRequestHandler):
         self.server.asked.append(path)
         # Another folder than the project has no project config.
         own = where not in (None, "/project", self.server.project)
+        # No plugin is listed before a folder has loaded.
+        plugins = [{"id": "opencode.agent", "state": {"status": "active"}}]
         data = {
+            "/api/plugin": plugins if self.server.loaded(own) else [],
             "/api/model": self.server.own_view() if own else self.project_models(),
             "/api/provider": PROVIDERS,
             "/api/integration": self.server.integrations,
@@ -251,6 +255,84 @@ class OldHomeTests(unittest.TestCase):
                 self.assertEqual(engine.old_home, old)
 
 
+class ProgramFolderTests(unittest.TestCase):
+    """Old engine program folders go only when nothing can be running from them."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.base = self.root / "oc-box-factory"
+        self.base.mkdir()
+
+    def folder(self, letter, *files):
+        path = self.base / ("engine-" + letter * 32)
+        path.mkdir()
+        for name in files or ("factory_engine.py", "factory_engine.py.42"):
+            (path / name).write_text("pass\n")
+        return path
+
+    def running(self, *argv):
+        """A process whose command line is ``argv``."""
+        process = subprocess.Popen(
+            [sys.executable, "-c", *argv], stdout=subprocess.PIPE, text=True
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(process.stdout.close)
+        self.assertEqual(process.stdout.readline(), "up\n")
+
+    def names(self):
+        return sorted(path.name for path in self.base.iterdir())
+
+    def test_only_folders_nothing_runs_from_are_removed(self):
+        own, unused = self.folder("a"), self.folder("b")
+        launcher, loader = self.folder("c"), self.folder("d")
+        wait = "print('up', flush=True); import time; time.sleep(60)"
+        self.running(wait, str(launcher / "factory_sandbox.py"))  # a sandbox's
+        self.running(f'DIGEST = "{"d" * 64}"\n{wait}')  # an engine's loader
+        # Whatever is unexpected stays.
+        other = self.folder("e", "notes.txt", "factory_engine.py")
+        nested = self.folder("f")
+        (nested / "more.py").mkdir()
+        linked = self.folder("1")
+        (linked / "link.py").symlink_to(other / "notes.txt")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "factory_engine.py").write_text("kept\n")
+        (self.base / ("engine-" + "2" * 32)).symlink_to(outside)
+        (self.base / "engine-short").mkdir()
+        (self.base / "runs").mkdir()
+        before = self.names()
+
+        self.assertEqual(factory_engine.prune_programs(str(self.base), str(own)), 1)
+        self.assertEqual(self.names(), [n for n in before if n != unused.name])
+        self.assertTrue((outside / "factory_engine.py").exists())
+        self.assertTrue((other / "notes.txt").exists())
+        for kept in (own, launcher, loader):
+            self.assertEqual(len(list(kept.iterdir())), 2)
+
+    def test_nothing_goes_when_the_processes_cannot_all_be_seen(self):
+        own = self.folder("a")
+        self.folder("b")
+        hidden = self.root / "proc" / "7" / "cmdline"
+        hidden.mkdir(parents=True)  # reading it fails, and not because it ended
+        proc = str(self.root / "proc")
+        self.assertEqual(
+            factory_engine.prune_programs(str(self.base), str(own), proc), 0
+        )
+        self.assertEqual(len(self.names()), 2)
+
+    def test_nothing_goes_unless_the_engine_runs_from_there(self):
+        self.folder("b")
+        for own in (self.root / ("engine-" + "a" * 32), self.base / "checkout"):
+            with self.subTest(own=own.name):
+                self.assertEqual(
+                    factory_engine.prune_programs(str(self.base), str(own)), 0
+                )
+        self.assertEqual(len(self.names()), 1)
+
+
 class FailureNoteTests(unittest.TestCase):
     def test_the_engine_sends_what_failed_with_its_next_message(self):
         factory_sandbox.take_notes()
@@ -273,6 +355,7 @@ class CredentialTests(unittest.TestCase):
         self.server.credentials = CREDENTIALS
         self.server.models = MODELS
         self.server.own_view = lambda: MODELS
+        self.server.loaded = lambda own: True
         self.server.project, self.server.asked = "/project", []
         for name, value in (("_SETTLE_POLL", 0.01), ("_SETTLE_SECONDS", 1)):
             patcher = patch.object(factory_engine, name, value)
@@ -587,6 +670,65 @@ class CredentialTests(unittest.TestCase):
         self.server.own_view = lambda: [*MODELS, late]
         catalog = factory_engine.Catalog(self.workspace, "/neutral", ["alpha/late#x"])
         self.assertIn("late", [entry["id"] for entry in catalog.models])
+        # The user's own folder may get it from that account later still.
+        mine = []
+
+        def also_growing():
+            mine.append(1)
+            return MODELS if len(mine) < 20 else [*MODELS, late]
+
+        self.server.own_view = also_growing
+        catalog = factory_engine.Catalog(self.workspace, "/neutral", ["alpha/late#x"])
+        self.assertIn("late", catalog.own["alpha"])
+
+    def test_a_partly_loaded_list_is_not_blamed_on_the_project(self):
+        """A folder lists built-in models first and configured providers later."""
+        ready = time.monotonic() + 0.3
+        partial = [m for m in MODELS if m["providerID"] != "alpha"]
+        self.server.loaded = lambda own: not own or time.monotonic() >= ready
+        self.server.own_view = lambda: MODELS if time.monotonic() >= ready else partial
+        self.assertIsNotNone(self.catalog().route("alpha/m"))
+
+    def test_a_list_that_never_loads_is_refused_as_such(self):
+        for folder, loaded in (
+            ("project", lambda own: own),
+            ("neutral", lambda own: not own),
+        ):
+            with (
+                self.subTest(folder),
+                patch.object(factory_engine, "_LOAD_SECONDS", 0.2),
+            ):
+                self.server.loaded = loaded
+                del self.server.asked[:]
+                with self.assertRaises(factory_engine.Fault) as refused:
+                    self.catalog()
+                fault = refused.exception
+                self.assertEqual((fault.code, fault.detail), ("model", "loading"))
+                self.assertNotIn("/api/credential", self.server.asked)
+
+    def test_no_key_is_read_while_a_list_is_loading_again(self):
+        catalog = self.catalog()
+        partial = [m for m in MODELS if m["providerID"] != "beta"]
+        settings = {"apiKey": SECRETS["github-token"]}
+        other = [
+            {**m, "settings": {**m["settings"], **settings}}
+            if m["providerID"] == "beta"
+            else m
+            for m in MODELS
+        ]
+        for name, theirs, mine, loaded in (
+            ("gone from the project's", partial, MODELS, True),
+            ("gone from the user's", MODELS, partial, True),
+            ("gone from both", partial, partial, True),
+            ("another key while loading", other, MODELS, False),
+        ):
+            with self.subTest(name):
+                self.server.models = theirs
+                self.server.own_view = lambda mine=mine: mine
+                self.server.loaded = lambda own, loaded=loaded: loaded
+                with self.assertRaises(factory_engine.Fault) as refused:
+                    catalog.route("beta/m")
+                self.assertEqual(refused.exception.detail, "loading")
 
     def test_an_enterprise_address_is_waited_for(self):
         theirs = [self.copilot("https://copilot-api.corp.example/v1")]

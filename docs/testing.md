@@ -826,7 +826,11 @@ Bringing over the results that 2.1.338.dev0 stored below the passwd home
 (`dbb314f`) was checked with the Factory test modules (517 tests), the
 orchestrator (85/85), orchestrator on Copilot (28/28) and sandbox (37/37)
 smokes, and an upgrade with stand-ins for Podman in which the released code
-stored a ready run below `/root` and `dbb314f` applied it.
+stored a ready run below `/root` and `dbb314f` applied it. Waiting for
+OpenCode's model list (`c72db74`) was checked with the Factory test modules (539
+tests), the orchestrator (89/89, with its workspace server slowed by a plugin),
+orchestrator on Copilot (28/28) and sandbox (37/37) smokes, and by building a
+route against stock OpenCode 2.2.6, 2.4.0, 2.5.1 and 2.6.7 slowed the same way.
 
 - **Full suite, `c9d658d`:** 7,562 tests. The only 13 failures are environment
   failures that the published source also has (child processes cannot run the

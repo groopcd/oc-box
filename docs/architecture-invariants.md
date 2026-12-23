@@ -440,6 +440,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     its host is checked. A Copilot model pointing elsewhere than GitHub's hosts
     is usable only where the user's own setup points it there (an enterprise),
     and the refusal names the project's config when it does not.
+  - A folder's model list is a snapshot that fills as its plugins run, so an
+    unchanged list proves nothing. Read it only once `/api/plugin` lists plugins,
+    which OpenCode does after they have all run. A list that never loads, or
+    that lacks the chosen model when its key is read, is refused as not loaded,
+    never blamed on the project's config.
   - A variant of a key-based model may only select options; never copy its
     headers or connection settings into the sandbox.
   - Every request is charged to the agent's budget and its run's shared budget
@@ -540,6 +545,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     an unfinished apply) is what offers the recovery: never discard, forget or
     fail it, and never clear the block except by a recovery. It is saved as
     `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
+  - Only the coordinator removes runs from the list, and only those
+    `protocol.removable` allows. Clearing names the runs the user was shown.
+    Old `engine-<hash>` folders are removed only inside the container, when no
+    process names them and every process can be read.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on

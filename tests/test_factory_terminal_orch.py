@@ -23,7 +23,8 @@ except ImportError:
 
 def challenge(prompt):
     """Type the code the menu asks for."""
-    return re.search(r"Type ((?:START|APPLY|DISCARD) [0-9a-f]{6})", prompt)[1]
+    pattern = r"Type ((?:START|APPLY|DISCARD|DELETE|CLEAR) [0-9a-f]{6})"
+    return re.search(pattern, prompt)[1]
 
 
 class Idle:
@@ -421,6 +422,60 @@ class OrchestratorMenuTests(_MenuCase):
                 [("orch_approve", {"run_id": run_id, "plan_revision": 1})],
             )
 
+    def test_a_number_keeps_the_run_it_was_shown_beside(self):
+        with self.fake() as fake:
+            shown = fake.run_ids[0]  # listed as 1, under "Needs you"
+            count = len(fake.run_ids)
+
+            def newer():  # it sorts above, as the list is redrawn
+                fake._add("A newer question", "awaiting_plan")
+
+            # A mistyped choice stays on the same list, so numbers stay too.
+            self.menu(Idle(newer), "zz", "1", "s", "yes", "", "")
+            self.assertEqual(fake.calls, [("orch_stop", {"run_id": shown})])
+            redrawn = "".join(self.shown).split(CLEAR)[2]
+            self.assertIn("  1. Add a workspace summary command", redrawn)
+            self.assertIn(f"  {count + 1}. A newer question", redrawn)
+            # The confirmation says which run that is.
+            self.assertIn(
+                f"Stop run Add a workspace summary command · {shown}", self.text
+            )
+            # Coming back from a run is a new list, numbered in order again.
+            self.assertIn("  1. A newer question", "".join(self.shown).split(CLEAR)[-1])
+
+    def test_a_run_without_a_title_is_headed_by_its_id_once(self):
+        with self.fake("ready") as fake:
+            run = fake._runs[-1]
+            run.view["title"] = run.view["id"]  # as restored: titles are not saved
+            fake._touch(run)
+            self.menu("1", "", "", size=(80, 200))
+            self.assertIn(f"\nRun: {run.view['id']}\n", self.text)
+
+    def test_long_lines_wrap_between_words(self):
+        rows = factory_terminal_orch._rows
+        self.assertEqual(
+            rows("alpha beta gamma delta", 12),
+            ["alpha beta ", "  \u21b3 gamma ", "  \u21b3 delta"],
+        )
+        # A word too long for any row is split, and nothing is dropped.
+        line = "go /" + "a" * 30 + " now  and  then"
+        split = rows(line, 12)
+        self.assertEqual("".join(r.removeprefix("  \u21b3 ") for r in split), line)
+        self.assertTrue(all(len(row) < 12 for row in split))
+        # A diff is code: it breaks at the edge, as before.
+        self.assertEqual(rows("+alpha beta gamma", 12, diff=True)[0], "+alpha beta")
+        self.assertEqual(rows("+alpha betagamma", 12, diff=True)[0], "+alpha beta")
+
+    def test_a_number_whose_run_is_gone_opens_nothing(self):
+        with self.fake() as fake:
+
+            def gone():
+                fake._runs.remove(fake._runs[-1])
+                fake.revision += 1
+
+            self.menu(Idle(gone), "1", "")
+            self.assertIn("That is not a menu choice.", self.text)
+
     def test_stop_needs_yes(self):
         with self.fake() as fake:
             run_id = fake.run_ids[0]
@@ -728,6 +783,60 @@ class DiscardTests(_MenuCase):
             self.assertIn("Discarded.", self.text)
             self.assertEqual(self.text.count("[x] Discard"), 2)
 
+    def test_removing_a_run_needs_its_code(self):
+        with self.fake("ready") as fake:
+            run_id = fake.run_ids[0]
+            fake._runs[-1].view["state"] = "applied"
+            fake._touch(fake._runs[-1])
+            self.menu("1", "r", "DELETE 000000", "r", challenge, "")
+            self.assertEqual(fake.calls, [("orch_delete", {"run_id": run_id})])
+            self.assertIn("Nothing was removed.", self.text)
+            self.assertIn("Your checkout is not changed.", self.text)
+            self.assertIn("Removed from the list.", self.text)
+            self.assertNotIn(run_id, fake.run_ids)
+
+    def test_removal_is_offered_for_finished_runs_only(self):
+        for state, recoverable, offered in (
+            ("applied", False, True),
+            ("discarded", False, True),
+            ("failed", False, True),
+            ("stopped", False, True),
+            ("ready", False, False),
+            ("ready", True, False),
+            ("uncertain", True, False),
+            ("building", False, False),
+        ):
+            with self.subTest(state=state, recoverable=recoverable):
+                with self.fake("ready") as fake:
+                    fake._runs[-1].view["state"] = state
+                    fake._runs[-1].interrupted = recoverable
+                    fake._touch(fake._runs[-1])
+                    self.menu("1", "", "")
+                    self.assertEqual("[r] Remove" in self.text, offered)
+                    self.assertEqual("[c] Clear finished runs" in self.text, offered)
+
+    def test_clearing_removes_only_the_finished_runs_it_listed(self):
+        with self.fake("ready") as fake:
+            ready = fake.run_ids[0]
+            gone = [
+                fake._add(f"Old {state}", state).view["id"]
+                for state in ("applied", "failed", "discarded")
+            ]
+            kept = fake._add("Unconfirmed apply", "uncertain").view["id"]
+
+            def meanwhile(prompt):  # one that finishes while the code is typed
+                self.late = fake._add("Late", "stopped").view["id"]
+                return challenge(prompt)
+
+            self.menu("c", "CLEAR 000000", "c", meanwhile, "")
+            [(action, payload)] = fake.calls
+            self.assertEqual(action, "orch_clear")
+            self.assertEqual(sorted(payload["run_ids"]), sorted(gone))
+            self.assertEqual(sorted(fake.run_ids), sorted([ready, kept, self.late]))
+            self.assertIn("Old failed · failed", self.text)
+            self.assertNotIn("Unconfirmed apply · uncertain", self.text)
+            self.assertIn("Finished runs removed.", self.text)
+
     def test_discard_is_offered_where_it_removes_something_safely(self):
         for state, recoverable, offered in (
             ("ready", False, True),
@@ -954,6 +1063,14 @@ class RecoveryMenuTests(_MenuCase):
             self.assertIn("Apply: Recover the unfinished apply first", self.text)
             self.assertIn("puts your original files back", self.text)
             self.assertEqual(fake.calls, [("orch_recover", {"run_id": run_id})])
+
+    def test_declining_recovery_says_so_on_the_next_screen(self):
+        with self.fake("recover") as fake:
+            self.menu("1", "c", "no", "", "")
+            screens = "".join(self.shown).split(CLEAR)
+            said = [s for s in screens if s.startswith("\nNothing was changed.\n")]
+            self.assertEqual(len(said), 1)
+            self.assertEqual(fake.calls, [])
 
     def test_a_refused_checkout_can_be_applied_again(self):
         with self.fake("ready") as fake:

@@ -21,6 +21,7 @@ from oc_box import (
     oc_box as box,
     sharing,
     vault,
+    workspace_preferences,
     workspace_service,
 )
 
@@ -166,12 +167,28 @@ fi
             ("logs", logs_cli.parser()),
             ("share", sharing.parser()),
             ("attach", attachments.parser()),
+            ("preferences", workspace_preferences.parser()),
         ):
             with self.subTest(command=name):
                 expected = {
                     word for action in parser._actions for word in action.option_strings
                 }
                 self.assertEqual(set(self.complete(name, "-")), expected)
+        for action in workspace_preferences.parser()._actions:
+            if action.choices:  # each saved setting offers exactly its values
+                flag = action.option_strings[0]
+                with self.subTest(flag=flag):
+                    self.assertEqual(
+                        self.complete("preferences", flag, ""), list(action.choices)
+                    )
+                    last = action.choices[-1]
+                    self.assertEqual(
+                        self.complete("preferences", flag, last, "--j"), ["--json"]
+                    )
+                    self.assertEqual(
+                        self.complete("preferences", f"{flag}={last}", breaks=" "),
+                        [f"{flag}={last}"],
+                    )
         self.assertEqual(
             set(self.complete("--distro", "")), set(box.DISTROS) | set(box.ALIASES)
         )

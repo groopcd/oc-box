@@ -75,6 +75,8 @@ ERRORS = {
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+    "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
+    "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box factory shutdown' or 'oc-box stop', then try again.",
     "shutdown-active": "A Factory run is still working or waiting for you. Let it finish or stop it first.",
     "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
     "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
@@ -245,6 +247,12 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
+        # It takes a newer action for a legacy one, refused without its window.
+        if action in ("orch_delete", "orch_clear") and error.code in (
+            "invalid",
+            "owner-gone",
+        ):
+            raise FactoryError("orch-outdated") from None
         raise
     if not factory_orch_protocol.valid_reply(action, data):
         raise FactoryError("unverified")
