@@ -1090,13 +1090,16 @@ def _check_2x_capability_tables(connection):
     return names
 
 
-def _history_source_2x_refusal(connection, project):
+def _history_source_2x_refusal(connection, project, config_project=None):
     """Return a lease-only refusal category using the stdin-supplied guards."""
-    return _startup_state_refusal(
-        connection,
-        (project,),
-        capability_tables=True,
-    )
+    reason = _startup_state_refusal(connection, (project,), capability_tables=True)
+    if reason == "project-state" and config_project is not None:
+        # OpenCode may register the workspace's config folder as a project.
+        # Look again admitting it; a home without one is judged as before.
+        reason = _startup_state_refusal(
+            connection, (project, config_project), capability_tables=True
+        )
+    return reason
 
 
 def _startup_state_refusal(

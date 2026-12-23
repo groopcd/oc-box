@@ -141,6 +141,16 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   reuse the CLI fixed-limit transaction, including exact readback and pending
   intent. Never start, stop, or recreate the workspace for this action. Demo and
   read-only mode cannot save.
+- **Workspace preferences and add-ons (`workspace_preferences.PREFERENCES`)**:
+  The single list of `oc-box preferences` and `oc-box addon` entries. The CLI,
+  Web Studio Settings and TUI Settings build their controls from it; do not add
+  per-entry interface code. A new entry still needs its launch behaviour, its
+  `docs/cli.md` line and its shell completion. Screens save only changed values
+  through `save_controls`, so an older view cannot undo another writer, and
+  `None` returns an inheriting choice to its policy. TUI demo never reads the
+  preference file; demo and read-only never write it. `BOOLEAN_FIELDS` (the
+  reviewed, positionally encoded web-manager save) and the Studio dashboard
+  `web` values are separate and are not extended by the list.
 - **`tui_sessions.py`**: Paginated metadata-only catalogs and private UI
   favorites. Preserve source/store identity, verified controller-archive
   provenance, native child cascades, and process-local activity limits.
@@ -300,6 +310,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   service. Owners wait for attached clients before sync/stop, and lifecycle
   locks remain exclusive against reset/purge/backup. Attach never refreshes
   credentials.
+- **Quit with running work (V2):** `offer_to_wait` asks before the exit stop.
+  It only delays the ordinary interrupt, job cancellation, settle and sync; it
+  never replaces them, and no failure in it may skip history sync. Without a
+  terminal it proceeds to the stop.
 - **Factory coordination (`factory_client.py`, `factory_service.py`):** An explicit
   per-workspace coordinator serves one versioned protocol on a private,
   same-user Unix socket. Browsing never prepares a workspace or starts the
@@ -334,7 +348,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   seconds of a key press or mouse click, and it must never do more than show a
   host menu: every change needs input typed there. Never count what a terminal
   sends by itself, some of it on request of the guest (query replies, reports,
-  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed. Only the run list and a run's
+  focus, motion), and keep `ENQ` out of the output, whose answerback looks typed.
+  A slow relay is not an idle terminal: end an unfinished sequence only after the
+  input was seen idle. Only the run list and a run's
   screen are redrawn, and only while nothing is typed; never redraw a prompt
   that asks for consent. The native palette and slash action send
   only an advisory session ID through the terminal relay. The host revalidates
@@ -344,7 +360,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   The relay tracks the input and display modes the guest enabled, turns input
   reporting off for the host menu, restores the same modes, and forces a repaint.
   Escape sequences in an answer still reject it; do not relax that to hide a
-  mode that was left on. Ask only a coordinator this launch started to exit
+  mode that was left on. The idle limit counts from the last input, not from
+  redraws. A menu the user did not end says why and holds the terminal until an
+  Enter on an empty line after a pause, discarding what is typed meanwhile:
+  never return to the app under someone who is typing. `suspend` must reset
+  whatever makes Enter send something else, and that screen must stay leavable. Ask only a coordinator this launch started to exit
   (`orch_shutdown`), and do so before waiting for workspace clients, since its
   workers hold owner leases. It refuses while a run is unfinished; never force it.
 - **Factory host channel (`factory_ui_gateway.py`, `factory_ui_channel.py`,
@@ -444,6 +464,11 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     its host is checked. A Copilot model pointing elsewhere than GitHub's hosts
     is usable only where the user's own setup points it there (an enterprise),
     and the refusal names the project's config when it does not.
+  - A folder's model list is a snapshot that fills as its plugins run, so an
+    unchanged list proves nothing. Read it only once `/api/plugin` lists plugins,
+    which OpenCode does after they have all run. A list that never loads, or
+    that lacks the chosen model when its key is read, is refused as not loaded,
+    never blamed on the project's config.
   - A variant of a key-based model may only select options; never copy its
     headers or connection settings into the sandbox.
   - Every request is charged to the agent's budget and its run's shared budget
@@ -504,6 +529,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   its sandbox folder, which goes when the agent finishes. The combined bundle and
   diff stay in the workspace home until apply or discard; after a restart `ready`
   results are derived from them again, and what was only in memory is gone.
+  2.1.338.dev0 ran the engine without HOME and stored them below the passwd home.
+  When the workspace home has no state for a run, the engine copies the bundle
+  and state from there: plain files of its own user, through no link, the state
+  last. Only their absence fails the run; anything else keeps it `ready` to be
+  tried again. The old folder is kept, for a rollback, until the user removes the
+  run (discard, delete or clear-finished); then it is removed, through no link.
 - **Factory coordinator ownership and lifecycle (`factory_orch_daemon.py`,
   `factory_orch_host.py`, `factory_service.py`):** One coordinator per workspace,
   detached (`factory serve --detached`: own session, no terminal, no secret in
@@ -535,6 +566,15 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     rather than show it as complete. Saved results not read yet are
     `results-loading`, never missing. Listing saved runs without a coordinator reads private state
     and starts nothing.
+  - A run that may still need recovery (`uncertain`, or `ready` and blocked by
+    an unfinished apply) is what offers the recovery: never discard, forget or
+    fail it, and never clear the block except by a recovery. It is saved as
+    `uncertain`, so a restart offers it too. Nothing fails an `applying` run.
+  - Only the coordinator removes runs from the list, and only those
+    `protocol.removable` allows. Clearing names the runs the user was shown.
+    Old `engine-<hash>` folders, in the workspace home and where 2.1.338.dev0
+    kept them below the passwd home, are removed only inside the container, when
+    no process names them and every process can be read. Stored runs stay.
   - `removed` records that the engine confirmed a finished run's folder is gone;
     otherwise a later coordinator tries again.
   - A reload fails a `ready` run, which lets its results be removed, only on
@@ -717,6 +757,12 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
 
 ## Guarded lifecycle, devices, migration, and cleanup
 
+- **`purge_projection.py` transcript entries**: Plain guarded purge authorizes
+  deleting the private home, so an entry qualifies only when it is finished and
+  everything it refers to is inside it. Add a kind or field only from captured
+  native shapes that are identical in SQLite, in the export and after host
+  import. Unknown and unfinished entries keep refusing; do not relax this to
+  make a particular workspace pass.
 - **`entrypoint_migration.py`**: Explicitly approved one-time host replacement
   of the exact stopped legacy passive command, only during owning guarded start
   and only before runtime enrollment. Preserve canonical names, the project, the
@@ -756,8 +802,10 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   verified resource disposal. Empty alternate storage does not establish
   absence; incomplete or unverified outcomes stop the pass and do not authorize
   a retry or startup.
-- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 disposal
-  profile. Snapshot standard packaged/site/user configuration and drop-ins,
+- **`podman_config_layers.py`**: Only the checked local Podman 6.2.0 and 6.2.1
+  disposal profiles. 6.2.1 was admitted because its `cmd/`, `libpod/define`,
+  SQLite state and vendored storage/common modules match 6.2.0; repeat that
+  comparison before admitting another release. Snapshot standard packaged/site/user configuration and drop-ins,
   following its audited lookup and merge forms. Guarded disposal resolves and
   pins concrete store paths, reads only the existing `DBConfig` row, and checks
   the current kernel boot marker before opening the native runtime. Use sealed
@@ -945,7 +993,13 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
   shell, `/btw`, and session-title payloads cross private stdin
   (`api_post_stdin`), never argv; mutating command/draft sends obey and latch
   the fail-closed `_chat_send_blocked` uncertainty fence; responses stay bounded
-  under `_CHAT_REPLY_MAX` (512 KiB). Persisted Web Studio dashboard preferences
+  under `_CHAT_REPLY_MAX` (512 KiB). Studio "open on host" follows the saved
+  `host_file_open` choice, else the terminal's inherited policy
+  (`effective_host_file_open`), fixed when Studio starts; a later "off" applies
+  at once. A terminal client's launch flags do not apply to Studio. It stages a
+  file only after the same project/home mount verification and all-container
+  mount inventory as the terminal opener; refuse when either is unverified.
+  Persisted Web Studio dashboard preferences
   (`web` key in `ui-preferences.json`) remain strictly validated and separate
   from `BOOLEAN_FIELDS`.
 - **Live Studio Questions**: Project only native question forms in the selected

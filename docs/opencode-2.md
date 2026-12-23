@@ -73,7 +73,7 @@ oc-box web --project ~/devel/demo
 oc-box terminal --project ~/devel/demo
 ```
 
-`web` opens the native browser UI through a host-loopback relay and a native
+`web` opens [oc-box Studio](web-studio.md) through a host-loopback relay and a
 one-use pairing link. `--no-open` prints the link; `--port N` selects a local
 port (default automatic). Keep the foreground web command open; Ctrl-C ends
 only that relay. It can also own a normal credential-aware V2 launch when no
@@ -108,12 +108,13 @@ supported CLI/API contracts, pipes and memfd; no host plaintext credential files
 
 ### Global vault-first from the first project launch
 
-For a V2 workspace without an explicit credential policy, the default is global
-vault-first. Install optional vault support and populate the encrypted host
-vault **before the first project launch**:
+For a host-linked V2 workspace without an explicit credential policy, the
+default is global vault-first (`create --standalone` workspaces default to
+`none`). Vault support is installed by default since `2.0`/`2.1`. Populate the
+encrypted host vault **before the first project launch**:
 
 ```sh
-# Existing installation, with a launcher supporting upgrade extras:
+# Only if vault support is missing (opted out or older installation):
 oc-box upgrade --vault
 oc-box secrets init
 oc-box secrets set ANTHROPIC_API_KEY
@@ -122,8 +123,8 @@ mkdir -p ~/devel/demo
 oc-box --project ~/devel/demo
 ```
 
-For a first installation, request the package `[vault]` extra or GitHub installer
-`--with-vault`; see [installation](installation.md). Upgrade older channel-aware
+New installations include vault support unless you pass the GitHub installer
+`--no-vault`; see [installation](installation.md). Upgrade older channel-aware
 launchers normally to a supporting published release before using
 `oc-box upgrade --vault`; genuinely pre-channel versions retain their
 [bootstrap route](update-channels.md#bootstrap-and-older-installations).
@@ -206,7 +207,8 @@ vault values in native `service.json`.
 ### Intentional workspace overrides and one-off opt-out
 
 Existing explicit `env` or `selected` workspace policies remain overrides. The
-accepted credential modes are `env`, `selected`, and `vault`. V2 `vault` mode
+accepted credential modes are `none`, `env`, `selected`, and `vault`. `none`
+forwards no host environment credentials or vault entries. V2 `vault` mode
 uses all global entries dynamically and refuses nonempty per-name lists. After
 an existing owner's clients exit, switch an old selection with:
 
@@ -258,8 +260,9 @@ It creates an independent V2 profile, keeps the original files untouched and
 uses a separate host sandbox port; real host sandbox enforcement needs validation.
 
 Plain `opencode --standalone` is a one-off host tool using normal host
-environment/auth; it does **not** access the oc-box vault. There is no oc-box
-`--standalone` command. oc-box continues to own its private foreground V2
+environment/auth; it does **not** access the oc-box vault. It is unrelated to
+`oc-box create --standalone`, which creates a workspace whose OpenCode stays
+inside the container. oc-box continues to own its private foreground V2
 workspace service. For one-off env-file compatibility on the host:
 
 ```sh
@@ -444,8 +447,8 @@ exports without the original owner's activity wait. Retained jobs remain blockin
 in the live owner; neither diagnostics nor snapshots repair native job cleanup.
 
 Eligible timeouts can trigger one bounded post-stop snapshot: native 2.2.6/2.2.7
-uses the shell-only profile, and canonical stable 2.3.x uses the guarded
-shell/subagent profile. Host and container binaries must match the captured exact
+uses the shell-only profile, and canonical stable 2.3.x and later 2.x releases
+use guarded shell/subagent profiles, with additional checks from 2.4. Host and container binaries must match the captured exact
 patch; a shared series does not waive contract/schema checks or certify untested
 future native behavior. Unsupported identities and incompatible contracts refuse.
 The last validated pairs are routing hints, not
@@ -607,8 +610,9 @@ uv run --isolated --no-project --with cryptography python -I -B tools/test_globa
   --distro tumbleweed --work-dir /var/tmp --temp-dir /var/tmp
 ```
 
-The native executable must be unmodified OpenCode 2.2.6. No separate V1 binary
-is needed for this focused fixture. `--work-dir` and `--temp-dir` must be
+The native executable must be unmodified OpenCode 2.2.6 (the default;
+`--native-version 2.3.0` selects the other supported profile). No separate V1
+binary is needed for this focused fixture. `--work-dir` and `--temp-dir` must be
 existing disk-backed parent directories; the fixture creates fresh private
 children. Choose another suitable filesystem if `/var/tmp` has insufficient
 space/quota. Allow space for two cold environments, the captured OS image,
@@ -783,8 +787,8 @@ auth cases remain separate. See [the edge workflow and limits](testing.md).
 
 ### Repeatable host validation
 
-Stable **1.8.N** and development **1.9.N.dev0** preserve the original
-commit-count patch baseline and upgrade ordering. Repeat relevant host
+Stable **2.0.N** and development **2.1.N.dev0** take their patch number from the
+commit count and keep upgrade ordering from earlier releases. Repeat relevant host
 validation before lifecycle/credential
 releases, using only isolated disposable resources.
 

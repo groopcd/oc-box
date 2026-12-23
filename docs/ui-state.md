@@ -12,6 +12,10 @@ container-native TUI to its existing private workspace service. It does not
 launch a host-native TUI, patch OpenCode, write browser state, run tools, grant
 permissions, or synchronize conversation history.
 
+Full [Studio](web-studio.md) also uses this helper to ask the reporting TUI to
+open or close a tab when you do so in the browser. The request is best-effort,
+needs TUI tabs enabled and changes only tabs.
+
 **Reports are cooperative UI metadata, not client attestation or authorization.**
 Terminal focus events may be absent, delayed or synthesized. Custom client IDs
 are nonsecret bookkeeping labels, not native authenticated identities.

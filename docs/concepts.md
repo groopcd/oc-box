@@ -17,8 +17,10 @@ packages and experimenting with services can mean working around those host
 restrictions. oc-box instead gives OpenCode a persistent Linux environment where
 it can install tools, change system configuration and run services.
 
-OpenCode stays on mainline without patches. The container matches the host's
-installed OpenCode version. MCP servers, formatters, plugins and tools run
+OpenCode stays on mainline without patches. A host-linked workspace matches the
+host's installed OpenCode version; a standalone workspace
+(`oc-box create --standalone`) installs its own release inside the container.
+MCP servers, formatters, plugins and tools run
 natively inside the same container. Upstream 2.2.6 does not provide native LSP;
 check the [version-specific capability map](opencode-2.md#compatibility-map).
 Legacy 1.x native language servers are documented in the
@@ -35,7 +37,7 @@ a promise that mounted data cannot be lost.
 | Writable project mount | Source, Git history, hidden files and unfinished edits at the same absolute path |
 | Private named home volume | Live OpenCode history, session IDs, home-installed tools and caches; not the host home |
 | Container OS layer | System packages and files outside the project/home, retained until reset/removal |
-| Host history archives | Verified conversation exports, separate from the live private database |
+| Host history archives | Verified conversation exports, separate from the live private database (host-linked workspaces only) |
 
 Stopping keeps files but not running processes. Reset rebuilds the OS while
 retaining project and private home; purge has different deletion semantics.
@@ -44,9 +46,12 @@ archives are not backups against disk/volume loss.
 
 ## Configuration and integrations
 
-Global OpenCode configuration, skills, agents, plugins, MCP settings and auth
-are copied into private storage at startup. Host configuration changes apply
-on the next launch. Host-only executables must also be installed in the container.
+In host-linked workspaces, global OpenCode configuration, skills, agents,
+plugins, MCP settings and auth are copied into private storage at startup. Host
+configuration changes apply on the next launch. Host-only executables must also
+be installed in the container. Standalone workspaces copy no host auth or
+configuration, except a one-time configuration copy without credential files
+when created with `--seed-config`.
 
 The host Bubblewrap plugin is disabled for container launch rather than nesting
 a second sandbox. HTTP endpoints using localhost in global configuration are
@@ -94,9 +99,11 @@ at its [recorded scope](opencode-2.md#isolated-global-vault-and-build-approval-h
 
 ## Credentials and disclosure
 
-Default V2 global-vault mode supplies every current entry on a new owner and
-replaces automatic ambient token/API-key and `pass_env` forwarding when a vault
-is present, including legacy `OPENCODE_AUTH_CONTENT` overrides. Native saved/OAuth
+Host-linked V2 workspaces default to global-vault mode, which supplies every
+current entry on a new owner and replaces automatic ambient token/API-key and
+`pass_env` forwarding when a vault is present, including legacy
+`OPENCODE_AUTH_CONTENT` overrides. Standalone workspaces default to `none`, which
+delivers no vault entries. In host-linked workspaces, native saved/OAuth
 refresh/copy is independent: vault env entries do not replace structured OAuth
 records. Explicit env policies and V2 without a vault retain their documented
 fallback behavior.

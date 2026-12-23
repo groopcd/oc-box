@@ -1039,9 +1039,9 @@ class GuardedPurgeTranscriptTests(unittest.TestCase):
                 ),
             ),
             (
-                "unproved snapshot",
+                "malformed snapshot",
                 "UPDATE session_message SET data=? WHERE id=?",
-                (json.dumps({**self.assistant_data, "snapshot": {}}), self.assistant),
+                (json.dumps({**self.assistant_data, "snapshot": "x"}), self.assistant),
             ),
             (
                 "unproved media",
@@ -1074,6 +1074,105 @@ class GuardedPurgeTranscriptTests(unittest.TestCase):
                 with self.assertRaises(bridge.FixedError) as error:
                     self.transcript()
                 self.assertEqual(str(error.exception), bridge.PURGE_TRANSCRIPT_LIMIT)
+
+
+class GuardedPurgeEntryKindTests(unittest.TestCase):
+    """Shapes OpenCode 2.6.7 really writes, and the near misses beside them."""
+
+    PNG = "data:image/png;base64,c3ludGhldGlj"
+
+    def signature(self, **item):
+        item = {"id": "msg_synthetic", "time": {"created": 1}, **item}
+        return bridge._purge_transcript_signature("ses_synthetic", [item])
+
+    def tool(self, **state):
+        part = {"type": "tool", "id": "call_1", "name": "read", "state": state}
+        return {
+            "type": "assistant",
+            "time": {"created": 1, "completed": 2},
+            "content": [part],
+        }
+
+    def refused(self, **item):
+        with self.assertRaises(bridge.FixedError):
+            self.signature(**item)
+
+    def test_finished_session_entries_qualify(self):
+        finished = {"created": 1, "completed": 2}
+        for item in (
+            {"type": "idle", "outcome": "succeeded"},
+            {"type": "idle", "outcome": "interrupted", "error": {}},
+            {"type": "agent-switched", "agent": "plan", "previous": "build"},
+            {"type": "model-switched", "model": {"id": "m", "providerID": "p"}},
+            {"type": "location-switched", "location": {}, "previous": None},
+            {"type": "system", "text": "notice", "metadata": {}},
+            {"type": "synthetic", "text": "job done", "description": "job"},
+            {
+                "type": "shell",
+                "time": finished,
+                "shellID": "sh_1",
+                "command": "echo",
+                "status": "killed",
+                "output": {"output": "", "truncated": False},
+            },
+            {
+                "type": "compaction",
+                "reason": "manual",
+                "status": "completed",
+                "summary": "s",
+            },
+            {"type": "compaction", "reason": "auto", "status": "failed", "error": {}},
+            {"type": "user", "text": "t", "files": [{"data": "eA==", "mime": "a/b"}]},
+            self.tool(status="error", error={"type": "x", "message": "m"}),
+            self.tool(
+                status="completed",
+                content=[{"type": "file", "uri": self.PNG, "mime": "image/png"}],
+            ),
+            {
+                **self.tool(status="completed", content=[{"type": "text", "text": ""}]),
+                "snapshot": {"start": "a", "end": "b", "files": []},
+            },
+        ):
+            with self.subTest(item=item):
+                self.assertRegex(self.signature(**item), r"^[0-9a-f]{64}$")
+
+    def test_unfinished_unknown_or_outside_content_is_refused(self):
+        shell = {"type": "shell", "shellID": "sh_1", "command": "c", "output": {}}
+        for item in (
+            {"type": "skill", "skill": "s", "name": "n", "text": "t"},
+            {"type": ["idle"]},
+            {"type": "idle"},
+            {"type": "idle", "outcome": "pending"},
+            {"type": "idle", "outcome": "succeeded", "path": "/private"},
+            {"type": "agent-switched", "agent": 1},
+            {**shell, "status": "running"},
+            {**shell, "status": "exited"},
+            {"type": "compaction", "reason": "auto", "status": "running"},
+            {"type": "compaction", "reason": "auto", "status": "completed"},
+            {
+                "type": "compaction",
+                "reason": "auto",
+                "status": "completed",
+                "summary": "s",
+                "native": {},
+            },
+            {"type": "user", "text": "t", "files": [{"mime": "a/b"}]},
+            self.tool(status="running", content=[{"type": "text", "text": ""}]),
+            self.tool(status="completed", content=[]),
+            self.tool(status="error"),
+            self.tool(
+                status="completed",
+                content=[{"type": "file", "uri": "file:///x", "mime": "a/b"}],
+            ),
+        ):
+            with self.subTest(item=item):
+                self.refused(**item)
+
+    def test_an_attached_file_may_exceed_the_metadata_bound(self):
+        large = "x" * (bridge._PURGE_METADATA_ROW_BYTES + 1)
+        self.signature(type="user", text=large)
+        with self.assertRaises(bridge.FixedError):
+            bridge._purge_native_metadata({"metadata": {"note": large}})
 
 
 class DatabaseTests(unittest.TestCase):
@@ -1843,6 +1942,49 @@ class Database24Tests(unittest.TestCase):
                     bridge.HistorySourceError, "^execution-schema$"
                 ):
                     self.check("2.4.5", preflight=True)
+
+    def test_only_the_named_config_project_is_admitted_beside_the_workspace(self):
+        config = self.project.parent / "config-project"
+        config.mkdir()
+        row = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES (?, ?, 1, 1, '[]')"
+        )
+        self.create()
+        self.update("ALTER TABLE session_v2 ADD COLUMN directory TEXT")
+        self.update("ALTER TABLE session_v2 ADD COLUMN revert TEXT")
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("configdir", str(config)))
+
+        def check(**options):
+            return bridge.history_source_database(
+                self.guards,
+                self.database,
+                version="2.6.7",
+                project=str(self.project),
+                preflight=True,
+                **options,
+            )
+
+        # Only a named config folder is admitted.
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check()
+        capture = Mock()
+        self.assertIsNone(check(purge_inventory=capture, config_project=str(config)))
+        capture.assert_called_once()
+        # A home without that folder is judged exactly as if none were named.
+        missing = str(self.project.parent / "no-config")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check(config_project=missing)
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM project WHERE id='configdir'")
+        self.assertIsNone(check(config_project=missing))
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("configdir", str(config)))
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(row, ("foreign", "/synthetic/other"))
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            check(purge_inventory=Mock(), config_project=str(config))
 
     def test_push_state_and_project_state_enforced_uniformly_across_2x_and_purge(self):
         for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
@@ -4106,6 +4248,49 @@ class RemoteTests(unittest.TestCase):
 
 
 class GuardedPurgeSourceTests(unittest.TestCase):
+    def test_a_plain_history_read_admits_the_workspace_config_project(self):
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        binary = str(Path(source.name) / "opencode")
+        Path(binary).touch(mode=0o700, exist_ok=False)
+        payload = {
+            "guards": "PINNED_GUARDS",
+            "version": "2.6.7",
+            "home": DATA["home"],
+            "project": "/synthetic/project",
+        }
+        seen = []
+
+        def guard(*args, **kwargs):
+            seen.append((kwargs.get("project"), kwargs.get("config_project")))
+            raise bridge.HistorySourceError("system-config")
+
+        def guards(code, namespace):
+            namespace.update(
+                _check_24_host_service=lambda *_: None,
+                Refusal=history_reader.Refusal,
+            )
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                bridge,
+                "_history_source_payload",
+                return_value=json.dumps(payload).encode() + b"\n",
+            ),
+            patch.object(bridge, "exec", side_effect=guards, create=True),
+            patch.object(bridge, "history_source_database", side_effect=guard),
+            patch.object(bridge, "require_control_pipe", return_value=17),
+            patch.object(bridge.os, "chdir"),
+            patch.object(bridge.signal, "signal"),
+            patch.object(bridge.signal, "setitimer"),
+        ):
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^system-config$"):
+                bridge.history_source_lease(binary)
+        self.assertEqual(
+            seen, [("/synthetic/project", DATA["home"] + "/.config/opencode")]
+        )
+
     def test_sealed_wrapper_hands_its_verified_descriptor_to_purge_worker(self):
         # Enter the real worker and stop at its version check. Only the
         # unrelated database and discovery environment are synthetic.
@@ -4490,6 +4675,10 @@ def _check_version(output, version):
 
                 def guard(*args, **kwargs):
                     seen_projects.append(kwargs.get("project"))
+                    self.assertEqual(
+                        kwargs.get("config_project"),
+                        DATA["home"] + "/.config/opencode",
+                    )
                     kwargs["purge_inventory"](database)
                     return None
 

@@ -82,10 +82,10 @@ uv run --no-project --refresh-package oc-box --with '.[vault]' python -I -m oc_b
 Replace `~/devel/demo` with the **existing registered project** you intend to use.
 Do not pass a literal placeholder such as `/path/to/your/project`.
 
-The package is non-editable and isolated. Omit `[vault]` only if your normal
-workspace does not require the optional crypto dependency. Select your intended
-project explicitly; normal owner/credential prompts and workspace safeguards
-still apply. No reset, purge, repair or history reimport is needed.
+The package is non-editable and isolated. `[vault]` is only a compatibility alias
+now, because the package installs `cryptography` as a core dependency. Select your
+intended project explicitly; normal owner/credential prompts and workspace
+safeguards still apply. No reset, purge, repair or history reimport is needed.
 
 An existing private owner may stay running: the command opens an additional TUI
 client, saves the clipboard enable and does not refresh configuration or

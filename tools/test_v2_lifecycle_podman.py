@@ -673,10 +673,11 @@ def home_snapshot(data):
     require(volume is not None, "private-home")
     # Hash names, kinds, link targets, ownership/mode and every regular file
     # without following symlinks or printing private names/content. mtimes are
-    # deliberately excluded: archive precision is not byte preservation.
+    # deliberately excluded: archive precision is not byte preservation. Only
+    # the volume root's mode is reported separately: restore forces it private.
     program = """import hashlib,json,os,pathlib,stat,sys
-root=pathlib.Path(sys.argv[1]); info=root.lstat()
-entries=[['.',stat.S_IFMT(info.st_mode),stat.S_IMODE(info.st_mode),info.st_uid,info.st_gid]]
+root=pathlib.Path(sys.argv[1]); top=root.lstat()
+entries=[['.',stat.S_IFMT(top.st_mode),top.st_uid,top.st_gid]]
 def fail(error): raise error
 def checksum(path):
  digest=hashlib.sha256()
@@ -692,9 +693,9 @@ for parent,dirs,files in os.walk(root,followlinks=False,onerror=fail):
   elif stat.S_ISLNK(info.st_mode): entry.append(os.readlink(path))
   elif not stat.S_ISDIR(info.st_mode): raise ValueError('unsupported-home-entry')
   entries.append(entry)
-print(hashlib.sha256(json.dumps(sorted(entries),ensure_ascii=True,separators=(',',':')).encode()).hexdigest())
+print(format(stat.S_IMODE(top.st_mode),'o'),hashlib.sha256(json.dumps(sorted(entries),ensure_ascii=True,separators=(',',':')).encode()).hexdigest())
 """
-    digest = (
+    root_mode, digest = (
         crypto.small(
             [
                 "podman",
@@ -707,9 +708,10 @@ print(hashlib.sha256(json.dumps(sorted(entries),ensure_ascii=True,separators=(',
             ]
         )
         .decode()
-        .strip()
+        .split()
     )
     require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "private-home-digest")
+    result["home-root-mode"] = root_mode
     result["complete-home-tree"] = digest
     return result
 
@@ -788,7 +790,7 @@ def run(root, binary, version, distro, report):
             patch.object(
                 box,
                 "detect_opencode_release",
-                side_effect=lambda: profiles.check_native_version(
+                side_effect=lambda *, isolated=False: profiles.check_native_version(
                     root, wrapper, "2", expected=version
                 ),
             ),
@@ -891,8 +893,17 @@ def run(root, binary, version, distro, report):
                     patch.object(vault, "hidden", return_value=password) as hidden,
                     patch.object(box, "run_tui", side_effect=owner),
                 ):
+                    # Only the first owner imports the seeded host history; every
+                    # later launch must resume what the workspace retained.
+                    imported = (
+                        ["--import-session", baseline["info"]["id"]]
+                        if stage == "first"
+                        else []
+                    )
                     safety.launcher(
-                        ["reset" if reset else "start", "--workspace", current["id"]]
+                        ["reset" if reset else "start"]
+                        + imported
+                        + ["--workspace", current["id"]]
                     )
                 require(hidden.call_count == 1, "owning-unlock-count")
                 current_path, current = workspace_records(root)[name]
@@ -971,7 +982,9 @@ def run(root, binary, version, distro, report):
                     and box.container_project(restored) == str(root / "source-a")
                     and box.session_state(restored_path)["last"]
                     == baseline["info"]["id"]
-                    and home_snapshot(restored) == saved,
+                    # The product keeps a restored volume root private (0700);
+                    # everything else must match the source exactly.
+                    and home_snapshot(restored) == {**saved, "home-root-mode": "700"},
                     "stopped-restore",
                 )
                 require(

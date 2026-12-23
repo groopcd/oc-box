@@ -7,6 +7,7 @@ recursive-include docs/assets *.png
 include docs/assets/tui/manifest.json
 include completions/oc-box
 recursive-include src *.py *.js *.tsx
+include src/oc_box/agent_skill.md
 include src/oc_box/activity_timeline_events.mjs
 include src/oc_box/history_sync_status.mjs
 include src/oc_box/features_sidebar_state.mjs

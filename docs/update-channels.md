@@ -184,8 +184,8 @@ without a preference defaults to a published stable release:
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh -s -- --stable --with-vault
 ```
 
-For development, explicitly select `--devel`; the manager and vault are independent
-optional features:
+For development, explicitly select `--devel`. Current releases install the
+manager and vault by default; the `--with-*` flags remain accepted:
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/devel/install.sh | sh -s -- --devel --with-tui --with-vault
@@ -210,7 +210,8 @@ uv tool install --prerelease allow 'oc-box[tui,vault]'
 python -m pip install --pre 'oc-box[tui,vault]'
 ```
 
-Use `[tui]` without `[vault]` if appropriate. For an existing channel-aware
+`2.0`/`2.1` packages include the dashboard and vault dependencies without these
+extras, which remain accepted as aliases. For an existing channel-aware
 installation, use `oc-box upgrade --devel --vault --tui` once its launcher
 supports these extras flags, or request either extra independently. Upgrade
 normally first if necessary; do not create another owner.
@@ -244,10 +245,10 @@ are present.
 
 ## Publication policy
 
-Publish stable `1.8` from `master` and development `1.9` from `devel`.
+Publish stable `2.0` from `master` and development `2.1` from `devel`.
 Keep the stable lineage separate and use the exact validated candidate for
 each release; do not move earlier tags. A new source commit derives a new N
-from full history minus the original baseline, 29. The approval for the
+from full history minus the branch's `VERSION_BASE_COMMIT_COUNT`. The approval for the
 earlier `1.7` development release was not stable manager acceptance; see
 the [historical record](releases/1.7.md).
 

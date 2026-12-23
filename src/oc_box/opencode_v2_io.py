@@ -879,7 +879,7 @@ def seed_database():
         staged.unlink(missing_ok=True)
 
 
-def refresh_credentials(binary, entries):
+def refresh_credentials(binary, entries, *, drop_overrides=False):
     if not isinstance(entries, list):
         raise ValueError("Invalid OpenCode credential export.")
     for entry in entries:
@@ -894,6 +894,18 @@ def refresh_credentials(binary, entries):
         current = {
             entry["id"]: entry for entry in request("GET", "/api/credential")["data"]
         }
+        if drop_overrides:
+            # Remove only what an earlier launch made from the host's
+            # OPENCODE_AUTH_CONTENT; logins made any other way stay.
+            wanted = {entry["id"] for entry in entries}
+            for ident, old in list(current.items()):
+                if (
+                    ident.startswith("cred_ocbox_")
+                    and old.get("label") == "oc-box auth override"
+                    and ident not in wanted
+                ):
+                    request("DELETE", "/api/credential/" + quote(ident, safe=""))
+                    del current[ident]
         for entry in entries:
             old = current.get(entry["id"])
             comparable = ("integrationID", "label", "value")
@@ -929,8 +941,9 @@ _PURGE_METADATA_NODES = 8192
 _PURGE_METADATA_DEPTH = 32
 _PURGE_SAFE_INTEGER = (1 << 53) - 1
 _PURGE_EXPORT_BODY_BYTES = 64 * 1024 * 1024
-_PURGE_TRANSCRIPT_ROW_BYTES = 64 * 1024
-_PURGE_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+# One entry can carry a 20 MB attachment as base64.
+_PURGE_TRANSCRIPT_ROW_BYTES = 32 * 1024 * 1024
+_PURGE_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 _PURGE_TRANSCRIPT_MESSAGES = 10000
 _PURGE_TRANSCRIPT_PARTS = 20000
 _PURGE_HOME_ENTRY_LIMIT = 100000
@@ -1488,6 +1501,7 @@ def history_source_database(
     preflight=False,
     purge_inventory=None,
     project=None,
+    config_project=None,
 ):
     """Read execution metadata only; never initialize, migrate or edit a store.
 
@@ -1577,7 +1591,7 @@ def history_source_database(
                 require_transcript_columns=purge_inventory is not None,
                 serial_store_check=(
                     lambda snapshot: guards["_history_source_2x_refusal"](
-                        snapshot, project
+                        snapshot, project, config_project
                     )
                 )
                 if exact
@@ -1883,6 +1897,9 @@ def history_source_lease(binary, *, purge_read=False):
                 "version": release,
                 "expected": expected,
                 "project": settings["directory"] if purge_read else settings["project"],
+                # OpenCode registers the workspace's own config folder as a
+                # project; admit exactly that folder beside the workspace.
+                "config_project": settings["home"] + "/.config/opencode",
             }
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
@@ -2283,8 +2300,10 @@ def main(argv):
         raise ValueError("Invalid private OpenCode arguments.")
     if action == "seed":
         seed_database()
-    elif action == "auth":
-        refresh_credentials(binary, json.load(sys.stdin))
+    elif action in ("auth", "auth-drop-override"):
+        refresh_credentials(
+            binary, json.load(sys.stdin), drop_overrides=action != "auth"
+        )
     elif action == "ready":
         with server(binary):
             pass

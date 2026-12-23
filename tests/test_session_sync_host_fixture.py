@@ -20,6 +20,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from oc_box import history_activity_wait, history_reader, history_recovery
+from oc_box import oc_box as product
+
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/test_session_sync_podman.py"
 spec = importlib.util.spec_from_file_location("session_history_host_runner", SCRIPT)
 runner = importlib.util.module_from_spec(spec)
@@ -2870,6 +2873,17 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                     with self.assertRaises(runner.Refusal):
                         h.reproduction()
 
+    def test_popen_stand_in_observes_calls_and_keeps_isinstance(self):
+        h = self.recovery_harness()
+        h.observe_popen = Mock(return_value="observed")
+        real = subprocess.Popen
+        with real([sys.executable, "-c", ""]) as child:
+            with patch.object(subprocess, "Popen", h.popen_observer()):
+                self.assertEqual(subprocess.Popen(["synthetic"], stdin=1), "observed")
+                self.assertIsInstance(child, subprocess.Popen)
+                self.assertNotIsInstance(object(), subprocess.Popen)
+        h.observe_popen.assert_called_once_with(["synthetic"], stdin=1)
+
     def test_reader_observer_guards_both_stores_before_forwarding_the_real_popen(self):
         for defect in (None, "source rows", "destination schedule", "actual failure"):
             h = self.recovery_harness()
@@ -2902,16 +2916,24 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 return child
 
             h.raw_popen = Mock(side_effect=popen)
-            command = [
-                "podman",
-                "exec",
-                "-i",
-                h.container_id,
-                "/usr/bin/env",
-                "-i",
-                (h.box.PACKAGE / "history_reader.py").read_text(),
+            # Build the argv with the product, so a change to how the reader is
+            # launched cannot leave the observer silently matching nothing.
+            h.box.history_reader = history_reader
+            command = history_reader.Reader._helper_command(
+                SimpleNamespace(
+                    box=h.box,
+                    data={"home": "/home/synthetic"},
+                    audited_startup=False,
+                    _runtime_digest=None,
+                    _container_command=lambda argv, h=h: product.ContainerCommand(
+                        ["podman", "exec", "-i", h.container_id, "/usr/bin/env", "-i"]
+                        + argv,
+                        {},
+                    ),
+                ),
                 "lease",
-            ]
+                ["/synthetic/opencode"],
+            )
             with self.subTest(defect=defect):
                 if defect is None:
                     self.assertIs(
@@ -3280,6 +3302,43 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 (h.cancelled_pairs, h.running_pairs),
                 (0, 2) if version == "2.3.0" else (2, 0),
             )
+            self.assertEqual(len(h.retained_run), 2)
+            call(active, {})
+            call(route, [])
+            self.assertEqual(h.retained_run, [])
+
+    def test_early_exit_wait_needs_the_products_whole_static_window(self):
+        h = self.recovery_harness()
+        h.stage, h.returned_at, h.elapsed = h.recovery_stage, 1, 3
+        h.cancelled_pairs = h.running_pairs = 0
+        h.job = {"id": "job_real", "sessionID": "ses_real"}
+        job = {**h.job, "kind": "shell", "status": h.retained_status}
+        clock = [100.0]
+        # The product's own state machine decides when its early refusal happens.
+        waiter = history_activity_wait.ActivityWaiter(
+            product,
+            "2.2.6",
+            after_exit_cancel=True,
+            monotonic=lambda: clock[0],
+        )
+        with patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]):
+            for pair in range(1, 30):
+                clock[0] += 0.3
+                h.raw_api = Mock(side_effect=[{"data": {}}, {"data": [job]}])
+                h.observe_api(h.box, {}, {}, "GET", "/api/session/active")
+                h.observe_api(h.box, {}, {}, "GET", "/api/experimental/job")
+                try:
+                    waiter.record_pair({}, [job])
+                except product.HistoryWaitTimeout as error:
+                    self.assertTrue(error.recovery_eligible)
+                    break
+                with self.assertRaises(runner.Refusal):
+                    h.reproduction()
+        self.assertEqual(pair, 10)
+        h.reproduction()
+        h.retained_run = [index * 0.2 for index in range(10)]
+        with self.assertRaises(runner.Refusal):
+            h.reproduction()
 
     def test_recovery_warns_about_interruption_without_announcing_live_sync(self):
         h = self.recovery_harness()
@@ -3296,11 +3355,13 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 with self.assertRaises(runner.Refusal):
                     h.verify_interruption_warning()
         h.output = ""
-        h.warning = (
-            "Checked persisted history snapshots were synchronized after stopping "
-            "the workspace. Execution was interrupted; completion notices or final "
-            "results may be missing. The original history-wait failure remains nonzero."
-        )
+        with self.assertRaises(runner.Refusal):
+            h.verify_interruption_warning()
+        # The product's own words, so a rewording cannot drift unnoticed.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            history_recovery.announce_saved()
+        h.warning = errors.getvalue()
         h.verify_interruption_warning()
 
     def test_scheduler_probe_is_read_only_and_refuses_every_row_not_only_due_work(self):

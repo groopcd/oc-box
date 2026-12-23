@@ -9,7 +9,7 @@ registry, global catalog, host logs, storage operations or backup authority.
 It does not start a manager terminal or duplicate Textual. The initial 1.8/1.9
 releases used `--workspace-layout` to select Studio explicitly; the updated
 launcher opens it by default. See the
-[CLI reference](../cli.md#web--browser-interface) and [shell contract](../web-shell.md).
+[CLI reference](../cli.md#web--studio-browser-interface) and [shell contract](../web-shell.md).
 
 The guest-only release does not expose host certificate preparation or
 diagnostic commands. Their prototypes and tests remain in the source tree

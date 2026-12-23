@@ -418,7 +418,7 @@ export function createManagerTerminalPanel(mount, {
       surface: null, view: null, fenced: false,
     };
     attempt = own;
-    notice = "Requesting independent approval on the host. This page cannot approve it.";
+    notice = "Requesting a terminal attachment from the host.";
     sync();
     const observing = () => current(own) && own.phase !== "detaching";
     const displaying = () => observing() && !own.fenced;

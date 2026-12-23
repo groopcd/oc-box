@@ -4241,7 +4241,10 @@ def config_archive(
         tarfile.open(fileobj=compressed, mode="w") as archive,
     ):
 
+        added = set()
+
         def add_bytes(name, content, mode=0o600):
+            added.add(name)
             info = tarfile.TarInfo(name)
             info.size = len(content)
             info.mode = mode
@@ -4360,13 +4363,38 @@ def config_archive(
             if _has_kvm_device(data)
             else ""
         )
+        if __package__:
+            from . import agent_skill
+        else:
+            import agent_skill
+        # Leave the built-in out if the host config has a file called "skills" or
+        # already uses its reserved name; either would break the container copy.
+        reserved = agent_skill.SKILL_DIR
+        taken = any(
+            name in ("skills", reserved, reserved + ".md")
+            or name.startswith(reserved + "/")
+            for name in added
+        )
+        skill = {} if taken else agent_skill.skill_files(PACKAGE)
+        for name, content in skill.items():
+            add_bytes(name, content)
+        skill_note = (
+            f" Load the `{agent_skill.SKILL_ID}` skill before answering questions"
+            " about using oc-box."
+            if skill
+            else ""
+        )
         note = (
             "\n\n# oc-box environment for this launch\n"
             "OpenCode and all tools, MCP servers, formatters, language servers, and plugins run INSIDE a rootless Podman container. "
             "The writable project is at the same path as on the host. The HOME here is a private container volume, not the host home. "
             "For this oc-box launch the host instructions about Bubblewrap, the host network allowlist, and read-only HOME do not apply: Bash is not wrapped in Bubblewrap here and HOME is private writable container storage. You may install packages and modify the container OS. "
             "Do not edit .oc-box-id. Host services are reachable as host.containers.internal."
-            f"{kvm_note}\n"
+            f"{kvm_note}"
+            " `oc-box` commands run on the user's computer and are not available in this container."
+            " Recreating it (a plain `oc-box reset`) discards /tmp and anything installed outside HOME;"
+            " HOME and the project are kept."
+            f"{skill_note}\n"
         )
         agents_loaded = (
             _read_config_file_nofollow(source_resolved, Path("AGENTS.md"))
@@ -4938,9 +4966,16 @@ def prepare_runtime(
             Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
             / "opencode/auth.json"
         )
+        # A host provider blob is environment forwarding, so only `env` mode may
+        # carry it in. Saved native logins are copied separately in every mode.
+        ambient_auth = (
+            os.environ.get("OPENCODE_AUTH_CONTENT")
+            if credentials.effective_policy(data)["mode"] == "env"
+            else None
+        )
         auth_content = None
         if not v2:
-            auth_content = os.environ.get("OPENCODE_AUTH_CONTENT") or (
+            auth_content = ambient_auth or (
                 auth.read_text() if auth.is_file() else None
             )
         if auth_content:
@@ -4984,20 +5019,17 @@ def prepare_runtime(
             if not isinstance(entries, list):
                 raise BoxError("Invalid OpenCode 2.x credential export.")
             # Native saved/OAuth credentials remain independent of env forwarding.
-            # A vault-first launch must not reintroduce an ambient legacy env blob.
-            if credentials.effective_policy(data)["mode"] != "vault" and os.environ.get(
-                "OPENCODE_AUTH_CONTENT"
-            ):
-                overrides = opencode_compat.legacy_credentials(
-                    os.environ["OPENCODE_AUTH_CONTENT"]
-                )
+            if ambient_auth:
+                overrides = opencode_compat.legacy_credentials(ambient_auth)
                 replaced = {entry["integrationID"] for entry in overrides}
                 entries = [
                     entry
                     for entry in entries
                     if entry.get("integrationID") not in replaced
                 ] + overrides
-            if entries:
+            # Modes that forward nothing also take back an earlier forward.
+            drop = credentials.effective_policy(data)["mode"] in ("none", "selected")
+            if entries or drop:
                 with _exec_workdir("/"):
                     auth_import_cmd = exec_command(
                         data,
@@ -5005,7 +5037,7 @@ def prepare_runtime(
                             *runtime_safeguard.SYSTEM_HELPER,
                             "-c",
                             bridge,
-                            "auth",
+                            "auth-drop-override" if drop else "auth",
                             CONTAINER_OPENCODE,
                         ],
                     )
@@ -7360,6 +7392,26 @@ def _factory_foreground():
         return False
 
 
+def _offer_to_wait(path, data, owner):
+    """Let the user keep running work alive a while longer before quit stops it."""
+    try:
+        baseline = workspace_control.observe(path)
+    except workspace_control.ControlError:
+        return
+
+    def interrupted():
+        if owner.child is not None and owner.child.poll() is not None:
+            return True
+        try:
+            return workspace_control.observe(path) != baseline
+        except workspace_control.ControlError:
+            return True
+
+    workspace_service.offer_to_wait(
+        sys.modules[__name__], data, owner.connection, interrupted=interrupted
+    )
+
+
 def launch_client(path, data, args, version, exported, owner=None):
     factory_requested = getattr(args, "factory", False) is True
     if factory_requested and (
@@ -7755,6 +7807,13 @@ def launch_client(path, data, args, version, exported, owner=None):
                 and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
+                if (
+                    type(owner) is workspace_service.Owner
+                    and args.command in ("start", "reset", "web")
+                    and owner._named_stop_token is None
+                    and owner._guest_stop_token is None
+                ):
+                    _offer_to_wait(path, data, owner)
                 if (
                     workspace_service.cancel_background_jobs_on_exit
                     is _DEFAULT_CANCEL_BACKGROUND_JOBS

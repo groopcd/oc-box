@@ -479,6 +479,10 @@ class Orchestrator:
                 }
                 for agent in run.agents.values()
             ]
+            if _recoverable(run):
+                # A restart must offer the recovery too. Older releases accept no
+                # further key, so a blocked ready run is saved as uncertain.
+                facts["state"], facts["reason"] = "uncertain", "uncertain"
             runs.append(facts)
         return {"version": 1, "runs": runs}
 
@@ -576,6 +580,9 @@ class Orchestrator:
     def _end(self, run, state, reason=None):
         """Finish a run and everything it still runs."""
         if run.state in protocol.FINISHED_STATES:
+            return
+        # An apply reports its own outcome, and an unfinished one stays on record.
+        if run.state == "applying" or _recoverable(run):
             return
         # ``oc-box stop`` asks before it stops anything, so whatever broke first
         # (the engine, an agent, a check), the stop is why.
@@ -1516,8 +1523,16 @@ class Orchestrator:
     # ---- views ----------------------------------------------------------------
     def _stages(self, run):
         state = run.state
-        if state in ("applied", "discarded"):
+        if state == "applied":
             current, status = len(protocol.STAGES), "done"
+        elif state == "discarded":
+            failed = run.failed_stage
+            if failed is None and run.checks_passed is False:
+                failed = _STAGE_OF["verifying"]
+            if failed is not None:
+                current, status = failed, "failed"
+            else:  # nothing was applied; without a result, nothing is known done
+                current, status = (_STAGE_OF["ready"] if run.head else 0), "waiting"
         elif state in _STAGE_OF and state != "uncertain":
             current, status = _STAGE_OF[state], "active"
         else:
@@ -1827,14 +1842,16 @@ class Orchestrator:
         return {"run_id": run.id}
 
     def _evict(self):
+        # A run that still needs recovery is never forgotten: its record is what
+        # offers the recovery.
         finished = [
-            r for r in self.runs.values() if r.state in protocol.FINISHED_STATES
+            r
+            for r in self.runs.values()
+            if r.state in protocol.FINISHED_STATES and not _recoverable(r)
         ]
         if not finished:
             raise FactoryError("orch-limit")
-        # Uncertain results may still be recovered; they go last.
-        finished.sort(key=lambda r: (r.state == "uncertain", r.order))
-        del self.runs[finished[0].id]
+        del self.runs[min(finished, key=lambda r: r.order).id]
 
     def _orch_approve(self, run_id, plan_revision):
         with self.lock:
@@ -1965,15 +1982,57 @@ class Orchestrator:
             run = self._find(run_id)
             if run.state not in (*protocol.FINISHED_STATES, "ready"):
                 raise FactoryError("not-stoppable")
-            stored = run.state in ("ready", "uncertain")
+            if _recoverable(run):
+                raise FactoryError("recover-first")
             run.result, run.diff, run.outputs = None, "", {}
             run.verify = False
             if run.state != "applied":
                 run.state, run.reason = "discarded", None
             self._touch(run)
-        if stored:
-            self._writer(self._remove_results, run)
+        self._writer(self._remove_results, run, True)
         return {"ok": True}
+
+    def _orch_delete(self, run_id):
+        with self.lock:
+            run = self._find(run_id)
+            if not _removable(run):
+                raise FactoryError("not-removable")
+            self._forget([run])
+        return {"ok": True}
+
+    def _orch_clear(self, run_ids):
+        """Remove those of ``run_ids`` that are still removable, and then the old
+        engine program folders."""
+        with self.lock:
+            runs = [self.runs.get(run_id) for run_id in run_ids]
+            runs = [run for run in runs if run is not None and _removable(run)]
+            self._forget(runs, programs=True)
+        return {"ok": True, "removed": len(runs)}
+
+    def _forget(self, runs, *, programs=False):
+        for run in runs:
+            del self.runs[run.id]
+        self._touch()
+        if self.broken:
+            raise FactoryError("storage")
+        # Every one, as only an engine knows what an earlier release still keeps.
+        if runs or programs:
+            self._writer(self._tidy, runs, programs)
+
+    def _tidy(self, runs, programs):
+        for run in runs:
+            self._remove_results(run, True)
+        if not programs:
+            return
+        link = None
+        try:
+            link, _ = self._engine("tidy", "tool")
+            link.call("prune", {}, 300)
+        except Exception:
+            pass  # best effort: they stay private in the workspace home
+        finally:
+            if link is not None:
+                self._discard_link(link)
 
     def _writer(self, target, *args):
         thread = threading.Thread(target=target, args=args, daemon=True)
@@ -1982,12 +2041,15 @@ class Orchestrator:
             self._writers.append(thread)
         thread.start()
 
-    def _remove_results(self, run):
-        """Best effort: what is left stays private in the workspace home."""
+    def _remove_results(self, run, for_good=False):
+        """Best effort: what is left stays private in the workspace.
+        ``for_good``: the user removed the run."""
         link = None
         try:
             link, _ = self._engine(run.id, "tool")
-            self._removed(run, link.call("remove", {}, 300))
+            # A discard that failed is tried again as one.
+            for_good = for_good or run.state == "discarded"
+            self._removed(run, link.call("remove", {"for_good": for_good}, 300))
         except Exception:
             pass
         finally:
@@ -2017,7 +2079,6 @@ class Orchestrator:
             if run.state != "ready":
                 raise FactoryError("not-appliable")
             run.state, run.checkout_blocked = "applying", False
-            run.interrupted = False
             run.details.pop("apply", None)
             self._touch(run)
             if self.broken:  # "applying" must be on disk before anything is written
@@ -2057,10 +2118,13 @@ class Orchestrator:
                 run.diff, run.outputs = "", {}
                 run.result = None
                 run.details.pop("apply", None)
-            elif outcome.state == "ready":
+            elif outcome.state == "ready" or (
+                outcome.state == "failed" and run.interrupted
+            ):
                 run.state, run.reason = "ready", None
                 run.checkout_blocked = outcome.reason == "checkout"
-                run.interrupted = bool(context) and context.refusal == "interrupted"
+                # Only a recovery clears this: a refusal need not have looked.
+                run.interrupted |= bool(context) and context.refusal == "interrupted"
             elif outcome.state == "failed":
                 run.state, run.reason, run.failed_stage = "failed", "artifact", 4
             else:
@@ -2516,6 +2580,10 @@ def _unloaded(run):
 def _recoverable(run):
     """Whether to offer recovery: a doubtful or blocked apply in the checkout."""
     return run.state == "uncertain" or (run.state == "ready" and run.interrupted)
+
+
+def _removable(run):
+    return protocol.removable({"state": run.state, "recoverable": _recoverable(run)})
 
 
 def _shown_result(result):

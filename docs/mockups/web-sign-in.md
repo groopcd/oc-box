@@ -2,7 +2,7 @@
 
 This is a design for a future launcher mode. The offline mockup shows the
 browser experience; it never performs authentication. Experimental runtime
-layout and TLS file preparation are documented in the [CLI reference](../cli.md#web--browser-interface).
+layout and TLS file preparation are documented in the [CLI reference](../cli.md#web--studio-browser-interface).
 Named sign-in, per-browser logout and network listening remain disabled;
 operator-supplied TLS files do not enable those modes.
 

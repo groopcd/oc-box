@@ -34,6 +34,7 @@ from oc_box import (
     backup_crypto as crypto,
     backups,
     credentials,
+    history_reader,
     oc_box as box,
     opencode_compat as compat,
     opencode_v2_io as history_io,
@@ -235,7 +236,12 @@ def write_wrapper(root, v1, v2, *, refresh=False):
             raise ValueError(
                 "Refusing to replace an unfamiliar retained fixture selector"
             )
-    code = """import json,os,pathlib,sys
+    fence = history_reader.fence_environment({}, version=NATIVE_VERSIONS["2"])
+    code = (
+        "fence="
+        + repr(fence)
+        + "\n"
+        + """import json,os,pathlib,sys
 root=pathlib.Path(__file__).resolve().parents[1]
 major=(root/'host-major').read_text().strip()
 paths=json.loads((root/'executables.json').read_text())
@@ -251,13 +257,48 @@ env['OPENCODE_DISABLE_PROJECT_CONFIG']='1'
 env['OPENCODE_PURE']='1'
 env['OPENCODE_DISABLE_AUTOUPDATE']='1'
 env['OPENCODE_CONFIG_CONTENT']=json.dumps({'snapshot':False,'formatter':False,'lsp':False,'autoupdate':False} if major=='1' else {'snapshots':False,'formatter':False,'update':'disable','policies':[{'action':'plugin.use','resource':'*','effect':'deny'}]})
+# The launcher's history archive runs a private, fenced stdio server and
+# authenticates it with a per-process password. No other call receives one.
+if sys.argv[1:3]==['serve','--stdio']:
+    assert all(os.environ.get(name)==value for name,value in fence.items())
+    env.update(fence)
+    env['OPENCODE_PASSWORD']=os.environ['OPENCODE_PASSWORD']
 os.execve(paths[major],[paths[major],*sys.argv[1:]],env)
 """
+    )
     binary.write_text("#!" + sys.executable + "\n" + code)
     binary.chmod(0o700)
     (root / "executables.json").write_text(json.dumps({"1": str(v1), "2": str(v2)}))
     (root / "host-major").write_text("1")
     return binary
+
+
+@contextlib.contextmanager
+def private_native_selector(wrapper):
+    """Resolve host OpenCode only through the fixture's private selector."""
+
+    # Signatures must match the product functions they replace.
+    def release(*, isolated=False):
+        return compat.version(
+            box.run(
+                [str(wrapper), "--version"],
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                private=True,
+                timeout=15,
+            ).stdout
+        )
+
+    def command(data, *arguments):
+        return compat.command(
+            data.get("opencode_version", "1.0.0"), str(wrapper), arguments
+        )
+
+    with (
+        patch.object(box, "detect_opencode_release", side_effect=release),
+        patch.object(box, "host_command", side_effect=command),
+    ):
+        yield
 
 
 def storage_config(root):
@@ -996,26 +1037,7 @@ def retry_downgrade(root):
             patch.dict(os.environ, isolated_env(root), clear=True),
             patch.object(vault, "vault_path", return_value=root / "vault/vault.json"),
             patch.object(Path, "home", return_value=root / "host-home"),
-            patch.object(
-                box,
-                "detect_opencode_release",
-                side_effect=lambda: compat.version(
-                    box.run(
-                        [str(wrapper), "--version"],
-                        stdin=subprocess.DEVNULL,
-                        capture=True,
-                        private=True,
-                        timeout=15,
-                    ).stdout
-                ),
-            ),
-            patch.object(
-                box,
-                "host_command",
-                side_effect=lambda data, *arguments: compat.command(
-                    data.get("opencode_version", "1.0.0"), str(wrapper), arguments
-                ),
-            ),
+            private_native_selector(wrapper),
         ):
             box.check_backend(feature="launch")
             path, source = workspace(
@@ -1311,26 +1333,7 @@ def run(root, v1, v2, distro, *, resume=False):
             patch.dict(os.environ, isolated_env(root), clear=True),
             patch.object(vault, "vault_path", return_value=root / "vault/vault.json"),
             patch.object(Path, "home", return_value=root / "host-home"),
-            patch.object(
-                box,
-                "detect_opencode_release",
-                side_effect=lambda: compat.version(
-                    box.run(
-                        [str(wrapper), "--version"],
-                        capture=True,
-                        private=True,
-                        stdin=subprocess.DEVNULL,
-                        timeout=15,
-                    ).stdout
-                ),
-            ),
-            patch.object(
-                box,
-                "host_command",
-                side_effect=lambda data, *arguments: compat.command(
-                    data.get("opencode_version", "1.0.0"), str(wrapper), arguments
-                ),
-            ),
+            private_native_selector(wrapper),
         ):
             box.check_backend(feature="launch")
             crypto.tools()

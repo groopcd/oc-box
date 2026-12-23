@@ -66,7 +66,7 @@ ERRORS = {
     "digest-mismatch": "The patch digest does not match the candidate. Inspect the proposal before approving it.",
     "storage": "Factory state could not be verified. Stop Factory and inspect the private state before restarting.",
     "orch-unsupported": "This Factory coordinator cannot run the orchestrator. Stop it and start Factory again.",
-    "orch-limit": "Factory has as many unfinished runs as it allows. Finish, stop or discard one first.",
+    "orch-limit": "Factory has as many unfinished or unrecovered runs as it allows. Finish, stop, recover or discard one first.",
     "orch-project-model": "The project's config defines or changes the chosen model's endpoint or key, so Factory will not use it. Choose a model from your own setup.",
     "output-lost": "That check's output was not kept after a restart.",
     "orch-models": "Factory cannot use the chosen models. Choose enabled models that have an API key and whose endpoint and key the project's config does not set.",
@@ -75,8 +75,11 @@ ERRORS = {
     "request-hidden": "Not all that answer would allow can be shown, so nothing was allowed. Answer once instead of run, or deny.",
     "agent-finished": "That agent has already finished.",
     "not-stoppable": "This Factory run or agent cannot be stopped or removed now.",
+    "not-removable": "Only an applied, discarded, failed or stopped run can be removed. Discard a ready run first, and recover an unfinished apply.",
+    "orch-outdated": "The running Factory coordinator is from an older release. Run 'oc-box factory shutdown' or 'oc-box stop', then try again.",
     "shutdown-active": "A Factory run is still working or waiting for you. Let it finish or stop it first.",
-    "shutdown-ready": "A run's changes still wait for you. Apply or discard it first.",
+    "shutdown-ready": "A run's changes still wait for you. Apply, recover or discard it first.",
+    "recover-first": "Recover this run's unfinished apply before discarding it. Discarding now would lose the way to recover your files.",
     "results-loading": "The run's saved results are still loading. Try again in a moment.",
     "head-mismatch": "That commit is not this run's result. Use the one 'oc-box factory show' reports.",
     "not-appliable": "These changes cannot be applied now. Read the run's results.",
@@ -244,6 +247,12 @@ def orch(workspace_id, action, payload=None, *, state_root=None, generation=None
         # An older coordinator calls every action it does not know invalid.
         if error.code == "invalid" and _lacks_orchestrator(workspace_id, state_root):
             raise FactoryError("orch-unsupported") from None
+        # It takes a newer action for a legacy one, refused without its window.
+        if action in ("orch_delete", "orch_clear") and error.code in (
+            "invalid",
+            "owner-gone",
+        ):
+            raise FactoryError("orch-outdated") from None
         raise
     if not factory_orch_protocol.valid_reply(action, data):
         raise FactoryError("unverified")

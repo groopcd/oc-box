@@ -12,9 +12,9 @@ import base64
 import ctypes
 import errno
 import os
-from pathlib import Path
 import posixpath
 import stat
+from types import SimpleNamespace
 import unicodedata
 
 if __package__:
@@ -23,7 +23,6 @@ if __package__:
         file_preview_host,
         file_preview_io,
         file_preview_png,
-        host_file_open_policy,
         workspace_preferences,
     )
 else:
@@ -31,7 +30,6 @@ else:
     import file_preview_host
     import file_preview_io
     import file_preview_png
-    import host_file_open_policy
     import workspace_preferences
 
 
@@ -386,21 +384,23 @@ def _read_confined_file(host_root, rel_path, max_bytes):
         os.close(root_fd)
 
 
-def _host_open_enabled(owner):
-    """Check whether host_file_open is enabled for this workspace."""
+def host_open_choice(owner):
+    """Whether the saved choice, else the terminal's inherited policy, allows it."""
     try:
-        ws_path = getattr(getattr(owner, "owner", None), "path", None)
-        prefs = (
-            workspace_preferences.read_preferences(Path(ws_path))
-            if ws_path is not None
-            else {}
+        handle = owner.owner
+        saved = workspace_preferences.read(handle.path, owner.data["id"])
+        launch = SimpleNamespace(
+            host_file_open=None, _saved_host_file_open=saved.get("host_file_open")
         )
-        saved = prefs.get("host_file_open") if isinstance(prefs, dict) else None
-        if isinstance(saved, bool):
-            return saved
-        return bool(host_file_open_policy.enabled())
+        return handle.box.effective_host_file_open(launch, owner.data) is True
     except Exception:
         return False
+
+
+def _host_open_enabled(owner):
+    # Turning it on waits for the next Studio start; turning it off applies at once.
+    started = getattr(owner, "host_file_open_at_start", False) is True
+    return started and host_open_choice(owner)
 
 
 def _validate_image(mime, raw):
@@ -533,7 +533,13 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
         can_host_open = host_enabled and host_kind == "png"
         if action == "open_host":
             return _dispatch_host_open(
-                can_host_open, host_kind, checked, host_root, basename
+                can_host_open,
+                host_kind,
+                checked,
+                owner,
+                basename,
+                deadline=deadline,
+                check=check,
             )
         return {
             "ok": True,
@@ -609,7 +615,15 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
             sanitized_html = None
 
     if action == "open_host":
-        return _dispatch_host_open(can_host_open, host_kind, raw, host_root, basename)
+        return _dispatch_host_open(
+            can_host_open,
+            host_kind,
+            raw,
+            owner,
+            basename,
+            deadline=deadline,
+            check=check,
+        )
 
     reply = {
         "ok": True,
@@ -628,7 +642,9 @@ def live_file_preview(owner, payload, *, deadline=None, check=None):
     return reply
 
 
-def _dispatch_host_open(allowed, host_kind, raw_bytes, host_root, basename):
+def _dispatch_host_open(
+    allowed, host_kind, raw_bytes, owner, basename, *, deadline=None, check=None
+):
     if not allowed or host_kind not in ("png", "txt", "md", "html"):
         return {
             "ok": False,
@@ -636,7 +652,13 @@ def _dispatch_host_open(allowed, host_kind, raw_bytes, host_root, basename):
             "message": "Host file open is disabled or unsupported for this file.",
         }
     try:
-        file_preview_host.open_artifact(host_kind, raw_bytes, host_mounts=(host_root,))
+        # The staged copy must stay outside every host path a container can reach.
+        mounts = owner.host_mount_sources(deadline=deadline, check=check)
+        if mounts is None:
+            raise file_preview_host.PreviewError(
+                "Host mounts are unverified.", reason="mount-recheck-unverified"
+            )
+        file_preview_host.open_artifact(host_kind, raw_bytes, host_mounts=mounts)
         return {"ok": True, "message": f"Opened {basename} on host."}
     except file_preview_host.PreviewError as err:
         reason = file_preview_host.safe_open_failure(err)

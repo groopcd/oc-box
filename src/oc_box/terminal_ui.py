@@ -75,7 +75,19 @@ _FACTORY_PREFIX = b"\x1b]778;oc-box-factory:v1:open:"
 _FACTORY_ID = re.compile(rb"ses[A-Za-z0-9_-]{1,125}")
 _FACTORY_OWNED_ID = re.compile(rb"ses_[0-9a-f]{32}")
 _FACTORY_FRAME_SECONDS = 1.0
-_FACTORY_OPEN_SECONDS = 600.0
+# A menu closes after this long without input; its own redraws are not input.
+_FACTORY_IDLE_SECONDS = 600.0
+# A menu that ended by itself goes on an Enter on an empty line after this pause,
+# so the one ending a line still being typed does not count. A window going away
+# is not held for longer than the second figure.
+_FACTORY_PAUSE_SECONDS = 1.0
+_FACTORY_LEAVING_SECONDS = 15.0
+_FACTORY_CLOSED = {
+    "idle": "nothing was typed for {minutes} minutes",
+    "stopping": "the workspace or OpenCode is stopping",
+    "input": "that input could not be read",
+    "error": "it did not complete",
+}
 _FACTORY_OPEN_COOLDOWN = 2.0
 # The open signal counts only this soon after a key press or click; a slow
 # machine may take seconds to answer one.
@@ -97,9 +109,10 @@ _FACTORY_KEY_START = re.compile(rb"\x1b(?:\[[0-9;]*|O)?")
 # The app redraws from its own screen model, so a menu painted over it stays
 # until the app sees a size change. Give a proxied resize time to arrive.
 _FACTORY_REPAINT_SECONDS = 0.5
-# Modes under which the host terminal sends input that the user did not type.
+# Modes under which the host terminal sends input that the user did not type, or
+# sends Enter as something else (9001, win32 input).
 _REPORTING_MODES = frozenset(
-    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048)
+    (9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048, 9001)
 )
 _CSI = re.compile(rb"\x1b\[([<=>?]?)([0-9;:]*)[ -/]*([@-~])")
 _CSI_TAIL = re.compile(rb"\x1b(?:\[[<=>?]?[0-9;:]*[ -/]*)?\Z")
@@ -112,6 +125,7 @@ class _HostModes:
         self._tail = b""
         self._reporting = {}
         self._hidden_cursor = self._no_wrap = self._kitty_keys = False
+        self._newline = False
         self._modify_keys = b""
 
     def feed(self, content):
@@ -137,6 +151,8 @@ class _HostModes:
                     self._reporting.pop(mode, None)
                     if enabled:
                         self._reporting[mode] = None
+        elif not prefix and final in (b"h", b"l") and b"20" in parameters.split(b";"):
+            self._newline = final == b"h"
         elif prefix in (b">", b"=") and final == b"u":
             self._kitty_keys = True
         elif prefix == b">" and final == b"m":
@@ -151,10 +167,10 @@ class _HostModes:
             output += b"\x1b[>0u"
         if self._modify_keys:
             output += b"\x1b[>4;0m"
-        # End a synchronized update, then reset attributes, scroll region and
-        # character set before clearing.
+        # End a synchronized update, then reset newline mode (Enter would send two
+        # bytes), attributes, scroll region and character set before clearing.
         return output + (
-            b"\x1b[?2026l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
+            b"\x1b[?2026l\x1b[20l\x1b[0m\x1b[r\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[2J\x1b[H"
         )
 
     def resume(self):
@@ -166,6 +182,8 @@ class _HostModes:
             output += b"\x1b[>4;" + self._modify_keys + b"m"
         if self._no_wrap:
             output += b"\x1b[?7l"
+        if self._newline:
+            output += b"\x1b[20h"
         if self._hidden_cursor:
             output += b"\x1b[?25l"
         return output
@@ -283,16 +301,28 @@ class _UserInput:
         self._units = host_drop_input._Units()
         self._state = "text"
         self._params = ""
-        self._intermediate = self._paste = False
-        self._read = self._acted = -float("inf")
+        self._intermediate = self._paste = self._adrift = False
+        self._quiet_since = None
+        self._acted = -float("inf")
+
+    def quiet(self, now):
+        """Note that nothing was waiting to be read at ``now``.
+
+        A sequence arrives at once, so input that stayed idle ends an unfinished
+        one. Time between reads proves nothing: a relay busy writing leaves the
+        rest of a reply queued. What is unread stays queued, though, so two looks
+        that find nothing, with no read between them, mean nothing arrived.
+        """
+        if self._quiet_since is None:
+            self._quiet_since = now
+        elif now - self._quiet_since >= _FACTORY_SEQUENCE_SECONDS:
+            self._state = "text"
+            self._paste = self._adrift = False
 
     def feed(self, content, now):
-        # A sequence arrives at once, so what follows a pause starts afresh.
-        if now - self._read > _FACTORY_SEQUENCE_SECONDS:
-            self._state, self._paste = "text", False
-        self._read = now
+        self._quiet_since = None
         for code, _ in self._units.feed(content):
-            if code is not None and self._press(code):
+            if code is not None and self._press(code) and not self._adrift:
                 self._acted = now
 
     def recent(self, now):
@@ -301,6 +331,8 @@ class _UserInput:
     def spend(self):
         """One press or click opens one menu."""
         self._acted = -float("inf")
+        # The menu discarded input, so what comes next may start mid-reply.
+        self._adrift, self._quiet_since = True, None
 
     def _press(self, code):
         state = self._state
@@ -423,13 +455,80 @@ def factory_terminal_available(input_fd, output_fd):
 class _FactoryTerminal:
     """Exact host descriptors, usable only within the synchronous handoff."""
 
-    def __init__(self, input_fd, output_fd, deadline, stopped):
+    def __init__(self, input_fd, output_fd, deadline, stopped, idle_seconds=None):
         self._input = input_fd
         self._output = output_fd
         self._deadline = deadline
+        self._idle_seconds = idle_seconds  # input moves the deadline this far out
         self._stopped = stopped
         self._active = True
         self._prompt_armed = False
+        self._closed_by = None  # why it had to end while the user may be typing
+        self._left = False  # by Ctrl-C or Ctrl-D
+
+    def abandon(self, reason):
+        """The menu has to end though the user did not end it."""
+        self._closed_by = self._closed_by or reason
+
+    def closing_reason(self):
+        """Why ``hold`` is due, or None when the user ended the menu."""
+        if self._left:
+            return None
+        if self._closed_by is None:
+            if self._stopped():
+                return "stopping"
+            if time.monotonic() >= self._deadline:
+                return "idle"
+        return self._closed_by
+
+    def hold(self, reason):
+        """Say why the menu closed and wait for a deliberate Enter.
+
+        What the user is typing must not reach OpenCode, so it is read and
+        dropped until an Enter on an empty line follows a pause.
+        """
+        why = _FACTORY_CLOSED[reason].format(minutes=round(_FACTORY_IDLE_SECONDS / 60))
+        output = memoryview(
+            f"\r\n\r\nFactory closed: {why}.\r\n"
+            "What you type is discarded. Press Enter to return to OpenCode. ".encode()
+        )
+        typed = until = None
+        empty = True
+        try:
+            while factory_terminal_available(self._input, self._output):
+                now = time.monotonic()
+                if until is None and (reason == "stopping" or self._stopped()):
+                    until = now + _FACTORY_LEAVING_SECONDS
+                if until is not None and now >= until:
+                    return
+                readers = [] if typed is None else [self._input]
+                writers = [self._output] if output else []
+                ready, writable, _ = select.select(
+                    readers, writers, [], _FACTORY_IO_SLICE
+                )
+                try:
+                    if writable:
+                        output = output[os.write(self._output, output) :]
+                        if typed is None and not output:
+                            termios.tcflush(self._input, termios.TCIFLUSH)
+                            typed = time.monotonic()
+                    if not ready:
+                        continue
+                    content = os.read(self._input, _FACTORY_LINE_LIMIT + 1)
+                except BlockingIOError:
+                    continue
+                if not content:
+                    return
+                now = time.monotonic()
+                # CR LF too, in case the terminal kept newline mode.
+                enter = content in (b"\r", b"\n", b"\r\n")
+                if enter and empty and now - typed >= _FACTORY_PAUSE_SECONDS:
+                    return
+                if enter:
+                    output = memoryview(b"\r\nPress Enter on its own to return. ")
+                typed, empty = now, content[-1:] in (b"\r", b"\n")
+        except (OSError, termios.error):
+            return  # the terminal is gone; its input is not forwarded either
 
     def cancelled(self):
         return (
@@ -489,6 +588,15 @@ class _FactoryTerminal:
                 )
         return False
 
+    def _ended(self, deadline):
+        """Note why a line could not be read any longer."""
+        if self._stopped():
+            self.abandon("stopping")
+        elif time.monotonic() >= min(deadline, self._deadline):
+            self.abandon("idle")
+        else:  # the caller's own reason: its window is closing
+            self.abandon("stopping")
+
     def write(self, text, *, deadline):
         """Write host-provided plain UTF-8 text with raw-terminal newlines."""
         if any(not char.isprintable() and char not in "\n\t" for char in text):
@@ -522,8 +630,11 @@ class _FactoryTerminal:
 
         ``idle`` is called about every two seconds while nothing is typed or
         waiting, so a caller can draw its screen and prompt again. Typeahead is
-        flushed only before the first prompt.
+        flushed only before the first prompt. Once the menu has to end, this
+        returns None at once, and ``hold`` says why.
         """
+        if self._closed_by is not None:
+            return None
         if prompt is not None:
             self.discard_typeahead()
             self.write(prompt, deadline=deadline)
@@ -540,6 +651,7 @@ class _FactoryTerminal:
                     idle()
                     continue
             if not self._ready(deadline, cancelled, reading=True):
+                self._ended(deadline)
                 break
             try:
                 chunk = os.read(self._input, _FACTORY_LINE_LIMIT + 1)
@@ -548,6 +660,8 @@ class _FactoryTerminal:
             if not chunk:
                 self._active = False
                 return None
+            if self._idle_seconds is not None:
+                self._deadline = time.monotonic() + self._idle_seconds
             for value in chunk:
                 if key:
                     candidate = bytes(key) + bytes((value,))
@@ -567,27 +681,22 @@ class _FactoryTerminal:
                     key.clear()
                     invalid = True  # any other control sequence
                 if value in (3, 4):  # Ctrl-C / Ctrl-D in the relay's raw mode.
-                    self._active = False
+                    self._active, self._left = False, True
                     return None
                 if value in (10, 13):
                     if echo:
                         self._send(b"\r\n", deadline)
-                    if (
-                        invalid
-                        or self.cancelled()
-                        or cancelled()
-                        or time.monotonic() >= deadline
-                    ):
+                    if self.cancelled() or cancelled() or time.monotonic() >= deadline:
+                        self._ended(deadline)
                         return None
                     try:
                         text = answer.decode("utf-8")
                     except UnicodeError:
+                        invalid = True
+                    if invalid or (text and not text.isprintable()):
+                        self.abandon("input")
                         return None
-                    return (
-                        bytes(answer) + b"\n"
-                        if text.isprintable() or not text
-                        else None
-                    )
+                    return bytes(answer) + b"\n"
                 if invalid:
                     continue
                 if value == 27:
@@ -616,8 +725,13 @@ class _FactoryTerminal:
 
 
 def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped, modes):
-    deadline = time.monotonic() + _FACTORY_OPEN_SECONDS
-    terminal = _FactoryTerminal(input_fd, output_fd, deadline, stopped)
+    terminal = _FactoryTerminal(
+        input_fd,
+        output_fd,
+        time.monotonic() + _FACTORY_IDLE_SECONDS,
+        stopped,
+        _FACTORY_IDLE_SECONDS,
+    )
     blocking = {fd: os.get_blocking(fd) for fd in (input_fd, output_fd)}
     input_safe = suspended = False
     try:
@@ -625,39 +739,41 @@ def _factory_open_on_host(callback, session_id, input_fd, output_fd, stopped, mo
             os.set_blocking(fd, False)
         if not terminal.cancelled():
             suspended = True
-            terminal._send(modes.suspend(), deadline)
+            terminal._send(modes.suspend(), float("inf"))
             termios.tcflush(input_fd, termios.TCIFLUSH)
+            # Checking the session takes seconds; do not leave the screen blank.
+            terminal._send("Opening Factory\u2026\r\n".encode(), float("inf"))
+            # The terminal ends the menu, through ``cancelled``, when it is idle.
             callback(
-                session_id, terminal, deadline=deadline, cancelled=terminal.cancelled
+                session_id,
+                terminal,
+                deadline=float("inf"),
+                cancelled=terminal.cancelled,
             )
     except Exception:
         # A caller failure must not display raw errors or break the native TUI.
-        if not terminal.cancelled():
+        terminal.abandon("error")
+    finally:
+        try:
+            reason = terminal.closing_reason()
+            if suspended and reason is not None:
+                terminal.hold(reason)
+        finally:
+            terminal._active = False
             try:
-                terminal.line(
-                    deadline=deadline,
-                    cancelled=terminal.cancelled,
-                    prompt="\noc-box: Factory host menu did not complete.\n"
-                    "Press Enter to return to OpenCode. ",
-                )
+                if factory_terminal_available(input_fd, output_fd):
+                    termios.tcflush(input_fd, termios.TCIFLUSH)
+                    input_safe = True
             except (OSError, termios.error):
                 pass
-    finally:
-        terminal._active = False
-        try:
-            if factory_terminal_available(input_fd, output_fd):
-                termios.tcflush(input_fd, termios.TCIFLUSH)
-                input_safe = True
-        except (OSError, termios.error):
-            pass
-        finally:
-            for fd, value in blocking.items():
-                os.set_blocking(fd, value)
-        if suspended and input_safe:
-            try:
-                write_all(output_fd, modes.resume())
-            except OSError:
-                pass
+            finally:
+                for fd, value in blocking.items():
+                    os.set_blocking(fd, value)
+            if suspended and input_safe:
+                try:
+                    write_all(output_fd, modes.resume())
+                except OSError:
+                    pass
     return input_safe
 
 
@@ -693,6 +809,8 @@ def run_tui(
     a host menu while forwarding is paused. The frame is advisory; the caller
     owns verification and any consent. The synchronous callback must honor its
     monotonic deadline and cancellation predicate, including for non-TTY work.
+    A menu that ends without the user ending it says why and keeps the terminal
+    until a deliberate Enter, so nothing typed at it reaches the app.
     """
     input_fd = sys.stdin.fileno() if input_fd is None else input_fd
     output_fd = sys.stdout.fileno() if output_fd is None else output_fd
@@ -893,6 +1011,8 @@ def run_tui(
             if repaint_due is not None:
                 wait = max(0, min(wait, repaint_due - now))
             ready, _, _ = select.select(readers, [], [], wait)
+            if user_input is not None and input_fd not in ready:
+                user_input.quiet(time.monotonic())
             if repaint_due is not None and time.monotonic() >= repaint_due:
                 repaint_due = None
                 resize()

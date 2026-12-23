@@ -6,6 +6,7 @@ import {
   progressBar,
   readStatus,
 } from "./history_sync_status.mjs"
+import { sidebarOpenState } from "./ui_state_memory.js"
 
 const POLL_INTERVAL_MS = 2000
 
@@ -45,7 +46,7 @@ function HistorySyncSection(props: {
       return null
     }
   }
-  const [open, setOpen] = createSignal(true)
+  const [open, toggleOpen] = sidebarOpenState(props.context, "history-sync-view", createSignal)
   const [view, setView] = createSignal<SidebarView>(load(), { equals: sameView })
   const timer = setInterval(() => {
     setView(load())
@@ -69,7 +70,7 @@ function HistorySyncSection(props: {
             <box
               flexDirection="row"
               gap={1}
-              onMouseDown={() => setOpen((value) => !value)}
+              onMouseDown={toggleOpen}
             >
               <text fg={props.context.theme?.text?.base}>
                 {open() ? "▼" : "▶"}
@@ -77,7 +78,13 @@ function HistorySyncSection(props: {
               <text fg={props.context.theme?.text?.base}>
                 <b>History sync</b>
                 <Show when={!open() && summary()}>
-                  <span style={{ fg: props.context.theme?.text?.muted ?? props.context.theme?.text?.base }}>
+                  <span
+                    style={{
+                      fg: item().tone === "warning"
+                        ? toneColor(props.context.theme, "warning")
+                        : props.context.theme?.text?.muted ?? props.context.theme?.text?.base,
+                    }}
+                  >
                     {" "}({summary()})
                   </span>
                 </Show>

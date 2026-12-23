@@ -42,8 +42,8 @@ oc-box upgrade --check
 
 `--workspace ID` selects a registered workspace from any directory, including
 for cleanup after a project directory was deleted. `--status` does not start
-or stop containers and can run while OpenCode is active. The optional development
-dashboard offers `oc-box tui --read-only`; see [clients](clients.md).
+or stop containers and can run while OpenCode is active. The dashboard offers
+`oc-box tui --read-only`; see [clients](clients.md).
 
 For one owning V2 compatibility launch without vault delivery, use
 `oc-box start --project ~/devel/demo --no-vault`; read the
@@ -80,6 +80,10 @@ Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
 the project directory.** Shared image caches and unrelated resources remain.
 Take an [encrypted backup](backups.md) before destructive work when needed.
+
+A **standalone** workspace keeps conversations, configuration and authentication
+only in its private home: any purge deletes them permanently, so back it up
+first if you want to keep them. `--delete-sessions` is refused for it.
 
 ## Open a clean maintenance shell
 
@@ -190,7 +194,8 @@ host commands; oc-box never changes host policy automatically.
 
 ## Understand V2 conversation archives
 
-History synchronization includes paginated root, fork, archived, and child/subagent
+Standalone workspaces do not sync history to the host. For host-linked
+workspaces, history synchronization includes paginated root, fork, archived, and child/subagent
 conversations at the workspace's exact internal project directory. Each remains
 a separate host archive; parent/fork provenance is informational metadata, not
 restored permissions or native parent links. Missing sources retain their last
@@ -202,11 +207,12 @@ for up to 30 seconds after client leases drain; normal cleanup still stops the
 container on failure. Archives are mirrors, not bidirectional working copies or
 full backups of pending input and live execution. See [sync](../cli.md#sync).
 
-On the supporting `1.8` and `1.9` releases, eligible V2 timeouts can trigger
+On supporting releases (`1.8`/`1.9` and later), eligible V2 timeouts can trigger
 one bounded persisted-history snapshot after the old owner closes and a
 whole-container stop is verified.
-The native 2.2.6/2.2.7 profile is shell-only; canonical stable 2.3.x uses the
-guarded shell/subagent profile. Host and container binaries must match the captured
+The native 2.2.6/2.2.7 profile is shell-only; canonical stable 2.3.x and later
+2.x releases use guarded shell/subagent profiles, with additional storage and
+startup checks from 2.4. Host and container binaries must match the captured
 exact patch, not merely the same series. Unsupported identities and incompatible contracts
 refuse; series recognition is not acceptance of untested future native behavior.
 The same existing container restarts temporarily for an isolated history reader,

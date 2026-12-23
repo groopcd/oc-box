@@ -720,21 +720,22 @@ audit. These are isolated fixtures with no real provider calls, user data or
 host Podman/WSL2 acceptance.
 
 For a failed check, the workflow repeats the same case on the same oc-box source
-and runs it against a known-good OpenCode release (`2.6.1` initially). It files
-one issue per version only if the candidate fails twice and the control passes.
-An inconclusive result, including setup or runner failures, is eligible for
-retry after six hours. The bot-owned **OpenCode compatibility check history**
-issue and its result comments prevent duplicate work across runs. Keep them if
-the tracking issue is closed. Native test jobs have read-only repository access;
-the reporting job records only the exact versions, source revisions, fixed check
-outcomes and run links.
+and runs it against a known-good OpenCode release (`2.6.1` initially). It reports
+a regression only if the candidate fails twice and the control passes: the run
+fails, and its summary lists the exact versions, source revisions, fixed check
+outcomes and next step. An inconclusive result, including setup or runner
+failures, is eligible for retry after six hours.
 
-To check a specific published OpenCode version without opening an issue, use
+The check never writes issues or comments. Scheduled runs keep their results in
+the GitHub Actions cache to avoid repeating work, and still read the older
+**OpenCode compatibility check history** issue. If the cache is lost, versions
+recorded only there are checked again. All jobs have read-only repository access.
+
+To check a specific published OpenCode version, use
 **Actions → Upstream OpenCode compatibility → Run workflow** and enter an exact
-version such as `2.6.4`. For a confirmed `devel` failure, a maintainer can assign
-the generated issue to GitHub Copilot cloud agent, targeting `devel`. If the
-failed stable checks pass on `devel`, review the existing fix for stable. Review,
-merge and release approval follow the normal repository process.
+version such as `2.6.4`. If the failed stable checks pass on `devel`, review the
+existing fix for stable. Review, merge and release approval follow the normal
+repository process.
 
 ### Live Studio dual-browser regression (Chromium and Firefox)
 
@@ -758,7 +759,8 @@ without duplicate sidebars, live composer `Shift+Enter` newline, `Enter` and
 `Send` queueing, PNG/text file attachment queueing with transcript badges,
 zero-scroll attached Terminal viewport fitting (with redundant `Set exact size`
 removed) across `1600×900` and `1440×900` viewports, and zero uncaught page
-errors. The
+errors. It also saves a workspace preference, returns host file opening to
+Inherit, and reads both back after reopening Settings. The
 `studio-browser-e2e` matrix job in `.github/workflows/ci.yml` runs both
 `chromium` and `firefox` in parallel on CI pushes, pull requests, and release
 pipelines. This fixture replaces the outer Podman exec boundary with local
@@ -813,15 +815,23 @@ browser smoke uses a fake coordinator; the second uses the real one with the sam
 stand-ins. Repeat both with `--browser firefox`. None of them is rootless-Podman
 acceptance.
 
-Recorded results, each for the source named. After `c9d658d` two source changes
-follow. One holds back Studio's older-workflows section until the orchestrator
-view is drawn, so that a press is not lost to a moving layout. It was checked
-with the Studio browser smokes in Firefox and Chromium and the web module tests
-(`2bf42c6`). The other starts the Factory engine in the workspace home
-(`0641df9`). It was checked with the Factory test modules and, with stand-ins
-for Podman, the orchestrator smoke (79/79), the orchestrator on Copilot (28/28)
-and, with the project below the home, the orchestrator (79/79) and sandbox
-(37/37) smokes.
+Recorded results, each for the source named. Among the source changes after
+`c9d658d`, holding back Studio's older-workflows section until the orchestrator
+view is drawn, so that a press is not lost to a moving layout, was checked with
+the Studio browser smokes in Firefox and Chromium and the web module tests
+(`2bf42c6`). Starting the Factory engine in the workspace home (`0641df9`) was
+checked with the Factory test modules and, with stand-ins for Podman, the
+orchestrator smoke (79/79), the orchestrator on Copilot (28/28) and, with the
+project below the home, the orchestrator (79/79) and sandbox (37/37) smokes.
+Bringing over the results that 2.1.338.dev0 stored below the passwd home
+(`dbb314f`) was checked with the Factory test modules (517 tests), the
+orchestrator (85/85), orchestrator on Copilot (28/28) and sandbox (37/37)
+smokes, and an upgrade with stand-ins for Podman in which the released code
+stored a ready run below `/root` and `dbb314f` applied it. Waiting for
+OpenCode's model list (`c72db74`) was checked with the Factory test modules (539
+tests), the orchestrator (89/89, with its workspace server slowed by a plugin),
+orchestrator on Copilot (28/28) and sandbox (37/37) smokes, and by building a
+route against stock OpenCode 2.2.6, 2.4.0, 2.5.1 and 2.6.7 slowed the same way.
 
 - **Full suite, `c9d658d`:** 7,562 tests. The only 13 failures are environment
   failures that the published source also has (child processes cannot run the
@@ -2326,12 +2336,18 @@ python3 -I -B /srv/oc-box-harness/tools/test_session_sync_podman.py \
 # Repeat the same command with: --history-recovery-case stop-cancel
 ```
 
-The snapshot case must exercise the actual default 30-second production refusal,
-old owner closure, full stop proof, exactly one pinned-ID restart/private reader,
+The snapshot case must exercise the actual production history-wait refusal (the
+full 30 seconds, or the final owning exit's early refusal once the retained job
+has stayed unchanged for its static window), old owner closure, full stop proof,
+exactly one pinned-ID restart/private reader,
 real verified host archives and final stopped state. The cancellation case uses
 independent control processes; the stop process is preloaded but cannot invoke
 the CLI until the real timeout/owner closure, then publishes intent before held
 admission is released. Missing reproduction is a failure, not a drained-job pass.
+
+Both cases passed on 23 December 2026 with harness `76dc4ed` and candidate
+`5f2a07ef`, on native 2.2.6 and on 2.3.0 (`--native-version 2.3.0`), in a
+disposable openSUSE Tumbleweed VM with rootless Podman 6.2.0.
 Only forwarding observers are permitted; selector support must preserve actual
 production fences, never manufacture them. Reports retain fixed categories and
 source/native/runner identities, never argv/env/transcripts.
@@ -2812,6 +2828,12 @@ known synthetic vault values/passphrases in that file. Other native files and
 the entire container-home manifest remain protected. Removal checks require the
 same verified native PID across the ciphertext change. Catalog verdicts use one
 post-teardown counter snapshot; this does not prove daemon handlers drained.
+
+The current harness also treats the launcher's private activity journal
+(`registry/log/activity.jsonl` and its lock) as diagnostic, because a refused
+command is journaled: a refusal may only append to it, and it is scanned for the
+same synthetic values. Every other registry file remains protected. This rule is
+newer than the accepted run described here.
 
 This accepted run covers dynamic entry removal, initialized-empty and absent
 vaults, and wrong-passphrase/corrupt/missing-crypto start/reset preservation.

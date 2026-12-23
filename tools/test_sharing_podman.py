@@ -365,30 +365,10 @@ def listeners():
     return values
 
 
-def validate_journal(directory):
-    """Independent fixed-schema/privacy oracle for the real production writer."""
-    info = directory.lstat()
-    require(
-        stat.S_ISDIR(info.st_mode)
-        and info.st_uid == os.getuid()
-        and stat.S_IMODE(info.st_mode) == 0o700,
-        "journal",
-    )
-    allowed = {
-        "activity.jsonl",
-        "activity.jsonl.1",
-        "activity.jsonl.2",
-        "activity.jsonl.3",
-        "activity.lock",
-    }
-    paths = list(directory.iterdir())
-    require(
-        {path.name for path in paths} <= allowed
-        and {"activity.jsonl", "activity.lock"} <= {path.name for path in paths},
-        "journal",
-    )
-    count = 0
-    commands = {
+# Independent copies of the production journal contract; a unit test keeps them
+# aligned so that every production addition is reviewed here.
+JOURNAL_COMMANDS = frozenset(
+    {
         "start",
         "stop",
         "sync",
@@ -407,11 +387,14 @@ def validate_journal(directory):
         "distros",
         "status",
         "doctor",
+        "runtime-check",
         "completion",
         "tui",
         "sessions",
     }
-    events = {
+)
+JOURNAL_EVENTS = frozenset(
+    {
         "command.started",
         "command.finished",
         "command.failed",
@@ -429,61 +412,107 @@ def validate_journal(directory):
         "history.recovery",
         "history.result",
     }
-    fixed_choices = {
-        "level": {"debug", "info", "warn", "error"},
-        "stage": {
-            "backend",
-            "version",
-            "workspace",
-            "container",
-            "credentials",
-            "configuration",
-            "bootstrap",
-            "dependencies",
-            "service",
-            "session",
-            "client",
-            "history-cancel",
-            "history-wait",
-            "history-sync",
-            "history-recovery",
-            "shutdown",
-            "standalone",
-            "private-endpoint",
-            "post-stop-reader",
-            "foreground-query",
-            "background-query",
-            "poll-delay",
-        },
-        "reason": {
-            "timeout",
-            "transport",
-            "pending",
-            "verification",
-            "unsupported-version",
-            "cleanup-unverified",
-            "cancelled",
-            "refused",
-            "startup-failed",
-            "holder-active",
-            "schema",
-            "io",
-            "interrupted",
-            "not-needed",
-            "sync-failed",
-            "scope-unavailable",
-            "client-failed",
-            "source-unavailable",
-            "stop-requested",
-        },
+)
+JOURNAL_PREPARATION_EVENTS = frozenset(
+    {
+        "preparation.started",
+        "preparation.finished",
     }
-    metric_names = {
+)
+JOURNAL_PREPARATION_COMMANDS = frozenset(
+    {
+        "start",
+        "reset",
+        "sync",
+        "web",
+        "runtime-check",
+    }
+)
+JOURNAL_PREPARATION_STAGES = frozenset(
+    {
+        "container-image",
+        "baseline-packages",
+        "baseline-tools",
+        "native-cli-install",
+        "plugin-dependencies",
+        "native-preflight",
+        "native-preflight-stage",
+        "native-preflight-probe",
+        "native-preflight-cleanup",
+    }
+)
+JOURNAL_STAGES = JOURNAL_PREPARATION_STAGES | frozenset(
+    {
+        "backend",
+        "version",
+        "workspace",
+        "container",
+        "credentials",
+        "configuration",
+        "bootstrap",
+        "dependencies",
+        "service",
+        "session",
+        "client",
+        "history-cancel",
+        "history-wait",
+        "history-sync",
+        "history-recovery",
+        "shutdown",
+        "standalone",
+        "private-endpoint",
+        "post-stop-reader",
+        "foreground-query",
+        "background-query",
+        "poll-delay",
+    }
+)
+JOURNAL_REASONS = frozenset(
+    {
+        "timeout",
+        "transport",
+        "pending",
+        "verification",
+        "unsupported-version",
+        "cleanup-unverified",
+        "cancelled",
+        "refused",
+        "startup-failed",
+        "holder-active",
+        "schema",
+        "io",
+        "interrupted",
+        "not-needed",
+        "sync-failed",
+        "scope-unavailable",
+        "client-failed",
+        "source-unavailable",
+        "stop-requested",
+        "video-state",
+        "machine-state",
+        "blob-state",
+        "host-service-state",
+        "build-plugin-failed",
+        "stage-image",
+        "scratch-creation",
+        "write-unclean",
+    }
+)
+JOURNAL_METRICS = frozenset(
+    {
         "sessions",
         "exported",
         "unchanged",
         "updated",
         "pending",
         "interrupted",
+        "inventory_ms",
+        "db_hash_ms",
+        "archive_check_ms",
+        "export_ms",
+        "archive_ms",
+        "destination_ms",
+        "db_fastpath_hits",
         "foreground",
         "jobs_running",
         "jobs_completed",
@@ -492,6 +521,8 @@ def validate_journal(directory):
         "shell",
         "subagent",
         "image",
+        "video",
+        "codemode",
         "complete_pairs",
         "foreground_queries",
         "background_queries",
@@ -501,6 +532,61 @@ def validate_journal(directory):
         "background_max_ms",
         "remaining_ms",
         "last_complete_age_ms",
+        "opencode_major",
+        "opencode_minor",
+        "opencode_patch",
+        "pending_assistant_tail",
+        "pending_running_shell",
+        "pending_running_compaction",
+        "pending_active_session",
+        "pending_source_changed",
+        "pending_unavailable",
+        "bg_synced",
+        "bg_cli_fallback",
+        "bg_skipped_busy",
+        "bg_deferred_host",
+        "bg_deferred_large",
+        "bg_errors",
+    }
+)
+
+
+def validate_journal(directory):
+    """Independent fixed-schema/privacy oracle for the real production writer."""
+    # Preparation rows live in their own private ring, never in the system one.
+    preparation = directory / "preparation"
+    count = validate_journal_ring(directory, JOURNAL_EVENTS, nested=(preparation.name,))
+    if os.path.lexists(preparation):
+        count += validate_journal_ring(preparation, JOURNAL_PREPARATION_EVENTS)
+    return count
+
+
+def validate_journal_ring(directory, events, *, nested=()):
+    info = directory.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and stat.S_IMODE(info.st_mode) == 0o700,
+        "journal",
+    )
+    allowed = {
+        "activity.jsonl",
+        "activity.jsonl.1",
+        "activity.jsonl.2",
+        "activity.jsonl.3",
+        "activity.lock",
+    }
+    paths = [path for path in directory.iterdir() if path.name not in nested]
+    require(
+        {path.name for path in paths} <= allowed
+        and {"activity.jsonl", "activity.lock"} <= {path.name for path in paths},
+        "journal",
+    )
+    count = 0
+    fixed_choices = {
+        "level": {"debug", "info", "warn", "error"},
+        "stage": JOURNAL_STAGES,
+        "reason": JOURNAL_REASONS,
     }
 
     def pairs(items):
@@ -579,7 +665,10 @@ def validate_journal(directory):
                 raise Refusal("journal") from None
             require(
                 "command" not in value
-                or (isinstance(value["command"], str) and value["command"] in commands),
+                or (
+                    isinstance(value["command"], str)
+                    and value["command"] in JOURNAL_COMMANDS
+                ),
                 "journal",
             )
             require(
@@ -616,9 +705,17 @@ def validate_journal(directory):
             require(
                 type(metrics) is dict
                 and all(
-                    name in metric_names and type(number) is int and 0 <= number < 2**31
+                    name in JOURNAL_METRICS
+                    and type(number) is int
+                    and 0 <= number < 2**31
                     for name, number in metrics.items()
                 ),
+                "journal",
+            )
+            require(
+                events != JOURNAL_PREPARATION_EVENTS
+                or value.get("stage") in JOURNAL_PREPARATION_STAGES
+                and value.get("command") in JOURNAL_PREPARATION_COMMANDS,
                 "journal",
             )
             count += 1

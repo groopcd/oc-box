@@ -16,8 +16,10 @@ import contextlib
 import http.client
 import json
 import os
+import pwd
 import re
 import signal
+import stat
 import sys
 import threading
 import time
@@ -54,10 +56,18 @@ _MODELS = 3000
 _ROOT = ".local/state/oc-box-factory/runs"
 # An empty folder of ours: OpenCode's catalog there has no project config.
 _NEUTRAL = ".local/state/oc-box-factory/neutral"
-_SETTLE_SECONDS, _SETTLE_POLL = 10, 0.3
+# A folder's model list loads after it is first asked for. _LOAD_SECONDS bounds
+# that for both folders together, below the coordinator's limit on the call, and
+# _SETTLE_SECONDS what a loaded one may still get from a provider's server.
+_LOAD_SECONDS, _SETTLE_SECONDS, _SETTLE_POLL = 90, 10, 0.3
 _PERMISSION = re.compile(r"per_[A-Za-z0-9]{1,64}")
 _WRITERS = ("stage-apply", "stage-recover")  # they change the user's checkout
 _CHECKOUT_FILES = re.compile(r"[^\0]{1,255}")
+# An engine program folder, how a process shows which one it runs (a path in it,
+# or the digest in the loader's own code), and what such a folder holds.
+_PROGRAM = re.compile(r"engine-([0-9a-f]{32})")
+_RUNNING = re.compile(rb'engine-([0-9a-f]{32})|DIGEST = "([0-9a-f]{64})"')
+_PROGRAM_FILE = re.compile(r"[a-z_]+\.py(\.[0-9]+)?")
 # The only environment variable that may sign Copilot in. GITHUB_TOKEN and
 # GH_TOKEN serve other purposes and are never read for it.
 _COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
@@ -65,6 +75,8 @@ _COPILOT_VARIABLE = "COPILOT_GITHUB_TOKEN"
 _GITHUB_VARIABLES = (_COPILOT_VARIABLE, "GITHUB_TOKEN", "GH_TOKEN")
 # A model the project's config defines, redirects or gives another key.
 _PROJECT_MODEL = "project-model"
+# A list that has not loaded, about which nothing can be said.
+_LOADING = "loading"
 # Variant fields that select reasoning behaviour; nothing else is copied.
 _VARIANT_SETTINGS = (
     "reasoningEffort",
@@ -176,6 +188,11 @@ class Workspace:
             raise Fault("server")
         return value
 
+    def loaded(self, location):
+        """Whether a folder has loaded. Until its plugins have all run its model
+        list is only partly there, and OpenCode lists none of them."""
+        return bool(_items(self.get("/api/plugin", location=location).get("data")))
+
 
 def _items(value):
     if not isinstance(value, list):
@@ -263,22 +280,24 @@ def read_provider_secret(workspace, entry, integration, variables, neutral):
     it. It follows OpenCode's order: the active stored sign-in of
     ``integration``, else the model's configured key, else one of ``variables``
     in the workspace server's environment. A configured key must be the one
-    without the project's config, as read in the ``neutral`` folder. GitHub's
-    token variables are read for no other provider than GitHub Copilot, and for
-    it only ``COPILOT_GITHUB_TOKEN``, only for a real Copilot host. Every other
-    secret is dropped before it returns, and nothing secret is logged or raised.
+    without the project's config, as read in the ``neutral`` folder, and both
+    must still list the model. GitHub's token variables are read for no other
+    provider than GitHub Copilot, and for it only ``COPILOT_GITHUB_TOKEN``, only
+    for a real Copilot host. Every other secret is dropped before it returns, and
+    nothing secret is logged or raised.
     Returns ``(stored entries, key or None)``.
     """
     provider, ident = entry["providerID"], entry["id"]
 
     def configured(location):
+        """Whether the folder lists the model, and its configured key."""
         reply = workspace.get("/api/model", location=location)
         for item in _items(reply.get("data")):
             if item.get("providerID") == provider and item.get("id") == ident:
                 settings = item.get("settings")
                 key = settings.get("apiKey") if isinstance(settings, dict) else None
-                return key if isinstance(key, str) else None
-        return None
+                return True, key if isinstance(key, str) else None
+        return False, None
 
     entries = [
         item
@@ -293,9 +312,14 @@ def read_provider_secret(workspace, entry, integration, variables, neutral):
         factory_relay.copilot_origin(url.removesuffix("/v1"))
         variables = [n for n in variables if n == _COPILOT_VARIABLE.encode()]
     else:
-        key = configured(True)
-        if key != configured(neutral):
-            raise Fault("model", _PROJECT_MODEL)
+        listed, key = configured(True)
+        own_listed, own_key = configured(neutral)
+        # Both listed it when it was chosen: one that does not now is loading.
+        if not (listed and own_listed):
+            raise Fault("model", _LOADING)
+        if key != own_key:
+            loaded = workspace.loaded(True) and workspace.loaded(neutral)
+            raise Fault("model", _PROJECT_MODEL if loaded else _LOADING)
         if key is not None:
             return [], key
         variables = [n for n in variables if n.decode() not in _GITHUB_VARIABLES]
@@ -324,48 +348,63 @@ class Catalog:
 
     def __init__(self, workspace, neutral, wanted=()):
         self._workspace, self._neutral = workspace, neutral
-        # A cold server only starts loading the project's catalog when asked, and
-        # an account's Copilot models arrive after the built-in list.
-        chosen = [ref.partition("#")[0].partition("/") for ref in wanted]
-        self._settle(True, {(provider, ident): None for provider, _, ident in chosen})
-        self.models, self.providers, self.integrations = self._read(True)
-        # An enterprise's Copilot address arrives once GitHub has answered.
-        self._settle(
-            neutral,
-            {
-                (m.get("providerID"), m.get("id")): (m.get("package"), m["settings"])
-                for m in self.models
-                if m.get("providerID") == factory_relay.COPILOT and _enterprise_host(m)
-            },
+        deadline = time.monotonic() + _LOAD_SECONDS
+        workspace.loaded(neutral)  # asked now, to load beside the project's folder
+        # An account's Copilot models arrive after the built-in list.
+        refs = [ref.partition("#")[0].partition("/") for ref in wanted]
+        chosen = {(provider, ident): None for provider, _, ident in refs}
+        self.models, self.providers, self.integrations = self._read_loaded(
+            True, chosen, deadline
         )
         # The same without the project's config: where the user's own setup and
         # OpenCode's catalog send each model, and which variables sign it in.
-        models, self.own_providers, self.own_integrations = self._read(neutral)
+        # A provider's server may owe a chosen model here too, and an
+        # enterprise's Copilot address arrives once GitHub has answered.
+        expected = {k: v for k, v in chosen.items() if k[0] != factory_relay.COPILOT}
+        expected.update(
+            ((m.get("providerID"), m.get("id")), (m.get("package"), m["settings"]))
+            for m in self.models
+            if m.get("providerID") == factory_relay.COPILOT and _enterprise_host(m)
+        )
+        models, self.own_providers, self.own_integrations = self._read_loaded(
+            neutral, expected, deadline
+        )
         self.own = {}  # provider: {model ID: entry}
         for m in models:
             self.own.setdefault(str(m.get("providerID")), {})[str(m.get("id"))] = m
 
-    def _settle(self, location, expected):
-        """A location loads its catalog in the background when first asked: wait
-        until it stops changing and shows the ``expected`` models, each with that
-        ``(package, settings)`` or any for None, or give up."""
-        previous, deadline = None, time.monotonic() + _SETTLE_SECONDS
-        while time.monotonic() < deadline:
-            reply = self._workspace.get("/api/model", location=location)
-            found = {}
-            for item in _items(reply.get("data")):
-                entry = _public_entry(item)
-                key = entry.get("providerID"), entry.get("id")
-                found[key] = entry.get("package"), entry["settings"]
-            if (
-                found
-                and found == previous
-                and all(
+    def _read_loaded(self, location, expected, deadline):
+        """``_read`` of a folder once its model list has loaded.
+
+        The list fills as the folder's plugins run, built-in models first and
+        configured providers later, so that it stops changing proves nothing
+        before they have run. After that, wait for it to stop changing and to
+        show the ``expected`` models, each with that ``(package, settings)`` or
+        any for None, but not for ever. A folder that never loads is refused.
+        """
+        previous = patience = None
+        while True:
+            if self._workspace.loaded(location):
+                patience = patience or time.monotonic() + _SETTLE_SECONDS
+                read = self._read(location)
+                found = {
+                    (m.get("providerID"), m.get("id")): (
+                        m.get("package"),
+                        m["settings"],
+                    )
+                    for m in read[0]
+                }
+                shown = all(
                     k in found and v in (None, found[k]) for k, v in expected.items()
                 )
-            ):
-                return
-            previous = found
+                settled = found and found == previous and shown
+                if settled or time.monotonic() >= patience:
+                    return read
+                previous = found
+            elif time.monotonic() >= deadline:
+                raise Fault("model", _LOADING)
+            else:
+                previous = patience = None
             time.sleep(_SETTLE_POLL)
 
     def _read(self, location):
@@ -731,9 +770,113 @@ def _first_line(text):
     return str(text).strip().split("\n", 1)[0][:200]
 
 
+def _old_home(home):
+    """The passwd home, where 2.1.338.dev0 stored runs, if it is another place."""
+    try:
+        old = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+    return None if old == home else old
+
+
+def _programs_in_use(proc):
+    """The digests of the folders any process here runs from, or None when not
+    every process can be seen."""
+    used = set()
+    for name in os.listdir(proc):
+        if not name.isdecimal():
+            continue
+        try:
+            with open(os.path.join(proc, name, "cmdline"), "rb") as stream:
+                command = stream.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended
+        except OSError:
+            return None
+        used.update(
+            (folder or digest[:32]).decode()
+            for folder, digest in _RUNNING.findall(command)
+        )
+    return used
+
+
+def _open_below(home, relative):
+    """A folder below ``home``, reached through no link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    folder = os.open(home, flags)
+    try:
+        for part in relative.split(os.sep):
+            step = os.open(part, flags | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = step
+    except OSError:
+        os.close(folder)
+        raise
+    return folder
+
+
+def _remove_program(parent, name):
+    """Remove one program folder if it holds only what an engine writes."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        folder = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return False
+    try:
+        files = os.listdir(folder)
+        if os.fstat(folder).st_uid != os.getuid() or not all(
+            _PROGRAM_FILE.fullmatch(item)
+            and stat.S_ISREG(
+                os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode
+            )
+            for item in files
+        ):
+            return False
+        for item in files:
+            os.unlink(item, dir_fd=folder)
+        os.rmdir(name, dir_fd=parent)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(folder)
+
+
+def prune_programs(base, own, proc="/proc", *, old_home=None):
+    """Remove the engine program folders that nothing can still be using, keeping
+    ``own``, from ``base`` and from where 2.1.338.dev0 kept them below
+    ``old_home``. Whatever is unexpected stays. Returns how many went.
+
+    Only ``own`` can be started again meanwhile: a workspace has one coordinator.
+    """
+    mine = _PROGRAM.fullmatch(os.path.basename(own))
+    if mine is None or os.path.dirname(own) != os.path.realpath(base):
+        return 0
+    folders = [os.open(base, os.O_RDONLY | os.O_DIRECTORY)]
+    try:
+        if old_home is not None:
+            with contextlib.suppress(OSError):
+                folders.append(_open_below(old_home, os.path.dirname(_ROOT)))
+        # Listed first: a process started later is seen below.
+        listed = [(folder, os.listdir(folder)) for folder in folders]
+        used = _programs_in_use(proc)
+        if used is None:
+            return 0
+        used.add(mine[1])
+        return sum(
+            _remove_program(folder, name)
+            for folder, names in listed
+            for name in names
+            if (found := _PROGRAM.fullmatch(name)) and found[1] not in used
+        )
+    finally:
+        for folder in folders:
+            os.close(folder)
+
+
 class Engine:
-    """``project``, ``home``, ``run_dir``, ``new_agent``, ``result`` and ``stop``
-    are also the stages' view of the engine."""
+    """``project``, ``home``, ``old_home``, ``run_dir``, ``new_agent``, ``result``
+    and ``stop`` are also the stages' view of the engine."""
 
     def __init__(self, sink):
         self.sink = sink
@@ -742,6 +885,7 @@ class Engine:
         self.stop = threading.Event()
         self.mode, self.keep = "tool", True
         self.project = self.home = self.root = self.run_dir = self.run_id = None
+        self.old_home = None
         self.workspace = None
         self.routes = {}  # model reference: (route, variant entry)
         self.members = {}
@@ -790,6 +934,7 @@ class Engine:
         self.project = os.path.realpath(args["project"])
         self.home = os.path.realpath(os.environ["HOME"])  # the bootstrap checked it
         os.environ["HOME"] = self.home
+        self.old_home = _old_home(self.home)
         self.root = os.path.join(self.home, _ROOT)
         self.run_dir = os.path.join(self.root, self.run_id)
         if args.get("port"):
@@ -1226,10 +1371,17 @@ class Engine:
         return {} if self.keep else self.op_remove(args)
 
     def op_remove(self, args):
-        """Delete a finished run's stored results and say whether they are gone."""
+        """Delete a finished run's stored results and say whether they are gone.
+
+        ``for_good``: the user removed the run, so what 2.1.338.dev0 kept of it
+        goes too. Until then a rollback to that release may need it.
+        """
         self.keep = False
         self.remove_results()
-        return {"removed": not os.path.lexists(self.run_dir)}
+        gone = not os.path.lexists(self.run_dir)
+        if args.get("for_good") and os.path.dirname(self.run_dir) == self.root:
+            gone = factory_engine_stages.remove_old(self) and gone
+        return {"removed": gone}
 
     def close_agents(self):
         for writer in list(self.writers):
@@ -1248,6 +1400,12 @@ class Engine:
         for agent in copies:
             with contextlib.suppress(Exception):
                 agent.cleanup(keep_result=False)
+
+    def op_prune(self, args):
+        """Remove the program folders of earlier releases that nothing uses."""
+        own = os.path.dirname(os.path.realpath(__file__))
+        base = os.path.dirname(self.root)
+        return {"removed": prune_programs(base, own, old_home=self.old_home)}
 
     def remove_results(self):
         if self.run_dir and os.path.dirname(self.run_dir) == self.root:

@@ -21,25 +21,26 @@ not with sudo or from inside another oc-box workspace.
 
 ### Install oc-box
 
-**First installation — recommended GitHub path with vault and TUI:**
+**First installation — recommended GitHub path:**
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh -s -- --stable --with-vault --with-tui
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/groopcd/oc-box/master/install.sh | sh -s -- --stable
 oc-box --version
 oc-box doctor
 ```
 
-This explicitly selects a **published stable release**. Stable `1.8` includes
-the optional dashboard, as does development `1.9`. Dependencies stay private to the GitHub
-installation. This does not initialize or unlock a vault, change credential
-policy, launch the dashboard or start a workspace. The command downloads and
-runs the public installer; review it first if preferred.
+This explicitly selects a **published stable release**. Stable `2.0` and
+development `2.1` install Studio (`web`), `vault`, and `tui` by default.
+Dependencies stay private to the GitHub installation. This does not initialize
+or unlock a vault, change credential policy, launch the dashboard or start a
+workspace. The command downloads and runs the public installer; review it first
+if preferred.
 
 **Already installed?** Use the existing installation, without rerunning curl:
 
 ```sh
-oc-box upgrade --vault --tui  # Add both extras on the saved channel
-# Or request either extra independently:
+oc-box upgrade                # Update on the saved channel
+# Only if you opted out of an extra, or have an earlier release without it:
 oc-box upgrade --vault
 oc-box upgrade --tui
 ```
@@ -70,10 +71,10 @@ start Podman or unlock credentials.
 Native OpenCode saved/OAuth authentication is copied and refreshed independently
 of the vault in every credential mode.
 
-For provider or MCP **environment-variable** credentials, enable the optional
-vault support with `oc-box upgrade --vault` on a supporting launcher, or request
-it during first installation (`oc-box[vault]` or GitHub `--with-vault`).
-Then initialize it **before the first V2 launch**:
+For provider or MCP **environment-variable** credentials, use the encrypted
+vault. Stable `2.0` and development `2.1` install its support by default; after
+`--no-vault`, or on an earlier release, add it with `oc-box upgrade --vault` on
+a supporting launcher. Then initialize it **before the first V2 launch**:
 
 ```sh
 oc-box secrets init
@@ -86,8 +87,8 @@ through masked host-terminal prompts. Configure provider/MCP `{env:NAME}`
 references, not literal values in JSON; see the
 [published configuration examples](opencode-2.md#provider-and-mcp-references-not-json-secrets).
 
-Default V2 workspaces receive all current entries from an existing global vault
-on each new owning start. If a project should receive less, use an explicit
+Default host-linked V2 workspaces receive all current entries from an existing
+global vault on each new owning start. If a project should receive less, use an explicit
 [credential policy](guides/credentials.md). An initialized empty vault unlocks
 but supplies no entries; an absent vault retains env-file compatibility and
 setup guidance. The [legacy credential guide](legacy/README.md#credentials)
@@ -146,13 +147,12 @@ oc-box tui --project ~/devel/demo --read-only
 
 Keep the browser's one-use pairing link private. It grants access to the
 workspace over localhost only. Close the foreground web command when done.
-On the initial 1.8/1.9 releases, add `--workspace-layout` to open Studio.
 The [client guide](guides/clients.md) explains the separate owner, browser,
 dashboard, and native session-shell lifetimes.
 
 ## Next steps
 
-- [See what's new in stable 1.8 and development 1.9](releases/1.8-1.9.md).
+- [See what's new in stable 2.0 and development 2.1](releases/2.0-2.1.md).
 - [Manage workspaces](guides/workspaces.md): new conversations, imports, reset,
   repair, resources and deletion boundaries.
 - [Back up before changing environments](guides/backups.md).

@@ -47,6 +47,8 @@ WRITE_ACTIONS = (
     "orch_discard",
     "orch_apply",
     "orch_recover",
+    "orch_delete",
+    "orch_clear",
     "orch_shutdown",
 )
 ACTIONS = READ_ACTIONS + WRITE_ACTIONS
@@ -139,6 +141,8 @@ RUN_GROUPS = {
 }
 RUN_STATES = tuple(RUN_GROUPS)
 FINISHED_STATES = ("applied", "discarded", "failed", "stopped", "uncertain")
+# Only these may be removed from the run list; "uncertain" still needs recovery.
+REMOVABLE_STATES = ("applied", "discarded", "failed", "stopped")
 AGENT_GROUPS = {
     "queued": "working",
     "preparing": "working",
@@ -367,6 +371,16 @@ def page_entries(entries, offset):
     return chosen, None
 
 
+def removable(run):
+    """Whether a run, as a view or row shows it, may be removed from the list."""
+    return run["state"] in REMOVABLE_STATES and not run["recoverable"]
+
+
+def own_title(run):
+    """A run's title; "" where it has none, as after a restart, and shows its ID."""
+    return "" if run["title"] == run["id"] else run["title"]
+
+
 def run_group(state, waiting=False):
     """``waiting`` is True while the run has a pending request."""
     return "needs_you" if waiting else RUN_GROUPS[state]
@@ -477,6 +491,9 @@ _REQUESTS = {
     "orch_pause": _RUN_REQUEST,
     "orch_resume": _RUN_REQUEST,
     "orch_discard": _RUN_REQUEST,
+    "orch_delete": _RUN_REQUEST,
+    # The runs the user was shown, so that none that finished since goes unseen.
+    "orch_clear": {"run_ids": _list(_match(RUN_ID), KEPT_RUNS, unique=True)},
     "orch_recover": _RUN_REQUEST,
     "orch_apply": {
         **_RUN_REQUEST,
@@ -769,6 +786,9 @@ _REPLIES = {
         ),
     ),
     "orch_start": _object({"run_id": _match(RUN_ID)}),
+    "orch_clear": _object(
+        {"ok": lambda value: value is True, "removed": _int(0, KEPT_RUNS)}
+    ),
 }
 _DONE = _object({"ok": lambda value: value is True})
 

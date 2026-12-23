@@ -3633,8 +3633,9 @@ class LiveHistorySyncPreferenceTests(unittest.TestCase):
                     bg_cls.assert_not_called()
                     fake_sync.start.assert_not_called()
                 if command != "web":
+                    # The first command is the TUI; quit queries follow it.
                     self.assertEqual(
-                        client_cmd.call_args.kwargs.get(
+                        client_cmd.call_args_list[0].kwargs.get(
                             "live_history_sync_sidebar", False
                         ),
                         expect_sidebar,

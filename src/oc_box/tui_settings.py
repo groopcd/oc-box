@@ -9,13 +9,14 @@ from textual.validation import Integer
 from textual.widgets import Button, Input, Label, Select, Static, Switch
 
 if __package__:
-    from . import log_config
+    from . import log_config, workspace_preferences
     from .activity_log import _root as _activity_state_root
     from .tui_clipboard import ClipboardInput
     from .tui_limits import SAVED_FIELDS
     from .tui_logs import JOURNAL_SOURCE
 else:
     import log_config
+    import workspace_preferences
     from activity_log import _root as _activity_state_root
     from tui_clipboard import ClipboardInput
     from tui_limits import SAVED_FIELDS
@@ -112,6 +113,11 @@ class SettingsPanel(Vertical):
             super().__init__()
             self.panel, self.selection, self.values = panel, selection, values
 
+    class SavePreferencesRequested(Message):
+        def __init__(self, panel, workspace, changes):
+            super().__init__()
+            self.panel, self.workspace, self.changes = panel, workspace, changes
+
     def __init__(
         self, values, themes, *, read_only=False, demo=False, resources="", **kwargs
     ):
@@ -120,6 +126,10 @@ class SettingsPanel(Vertical):
         self.read_only, self.demo, self.resources = read_only, demo, resources
         self._host_logging = None
         self._limit_selection = None
+        # One control per `oc-box preferences` and `oc-box addon` entry.
+        self._preference_fields = workspace_preferences.controls({})
+        self._preference_saved = None
+        self.preference_target = None
 
     def _host_logging_view(self):
         if self.demo:
@@ -261,6 +271,108 @@ class SettingsPanel(Vertical):
         for name, _, _ in SAVED_FIELDS:
             self.query_one(f"#saved-limit-{name}", Input).value = ""
 
+    def _preference_widget(self, field):
+        name = f"wspref-{field['key']}"
+        if field.get("inherit"):
+            return Select(
+                [
+                    (f"Inherit {field['inherit']}", "inherit"),
+                    ("Enabled", "true"),
+                    ("Disabled", "false"),
+                ],
+                value="inherit",
+                allow_blank=False,
+                id=name,
+                disabled=True,
+            )
+        if field["kind"] == "choice":
+            return Select(
+                [(label, value) for value, label in field["choices"]],
+                value=field["value"],
+                allow_blank=False,
+                id=name,
+                disabled=True,
+            )
+        if field["kind"] == "number":
+            return ClipboardInput(str(field["value"]), id=name, disabled=True)
+        return RoundedSwitch(field["value"], id=name, disabled=True)
+
+    def _compose_workspace_preferences(self):
+        with Vertical(classes="settings-topic", id="workspace-preference-settings"):
+            yield Label("Workspace preferences", classes="settings-topic-title")
+            yield Static(
+                "Preferences and add-ons for this workspace's future client launches. "
+                "Use Save preferences below; Apply only changes dashboard settings.",
+                markup=False,
+            )
+            for field in self._preference_fields:
+                label = field["label"]
+                if field["kind"] == "number":
+                    label += f" ({field['minimum']}–{field['maximum']}, or off)"
+                switch = field["kind"] == "switch" and not field.get("inherit")
+                with Horizontal(
+                    classes="settings-row" + (" settings-toggle-row" if switch else "")
+                ):
+                    yield Label(label, id=f"wspref-label-{field['key']}")
+                    yield self._preference_widget(field)
+            yield Button(
+                "Save preferences",
+                id="save-workspace-preferences",
+                variant="primary",
+                disabled=True,
+            )
+            yield Static(
+                "Select a registered workspace.",
+                id="workspace-preferences-result",
+                markup=False,
+            )
+
+    def _preference_values(self):
+        values = {}
+        for field in self._preference_fields:
+            value = self.query_one(f"#wspref-{field['key']}").value
+            if field.get("inherit"):
+                value = None if value == "inherit" else value == "true"
+            elif field["kind"] == "number":
+                text = value.strip().lower()
+                value = int(text) if text.isascii() and text.isdecimal() else text
+            values[field["key"]] = value
+        return values
+
+    def load_preferences(self, target, fields, editable, message=""):
+        """Show one workspace's saved values, or disabled defaults without them."""
+        self.preference_target = target
+        loaded = {field["key"]: field for field in fields}
+        for field in self._preference_fields:
+            shown = loaded.get(field["key"], field)
+            widget = self.query_one(f"#wspref-{field['key']}")
+            value = shown["value"]
+            if field.get("inherit"):
+                widget.value = "inherit" if value is None else str(value).lower()
+                label = field["label"]
+                if shown.get("inherited") is not None:
+                    default = "enabled" if shown["inherited"] else "disabled"
+                    label += f" (install default: {default})"
+                self.query_one(f"#wspref-label-{field['key']}", Label).update(label)
+            else:
+                widget.value = str(value) if field["kind"] == "number" else value
+            widget.disabled = not editable
+        self._preference_saved = self._preference_values()
+        self.query_one("#save-workspace-preferences", Button).disabled = not editable
+        self.show_preference_result(message)
+
+    def preference_changes(self):
+        if self._preference_saved is None:
+            return {}
+        return {
+            key: value
+            for key, value in self._preference_values().items()
+            if value != self._preference_saved[key]
+        }
+
+    def show_preference_result(self, message):
+        self.query_one("#workspace-preferences-result", Static).update(message)
+
     def compose(self):
         with Vertical():
             yield Static(
@@ -363,6 +475,7 @@ class SettingsPanel(Vertical):
                         markup=False,
                     )
                 yield from self._compose_host_logging()
+                yield from self._compose_workspace_preferences()
                 with Vertical(classes="settings-topic"):
                     yield Label("Safety and terminals", classes="settings-topic-title")
                     yield Static(
@@ -490,7 +603,17 @@ class SettingsPanel(Vertical):
         self.query_one("#pref-log-query", Input).value = DEFAULT_SETTINGS["log_query"]
 
     def on_button_pressed(self, event):
-        if event.button.id == "review-saved-limits":
+        if event.button.id == "save-workspace-preferences":
+            event.stop()
+            if not event.button.disabled and event.button is self.query_one(
+                "#save-workspace-preferences", Button
+            ):
+                self.post_message(
+                    self.SavePreferencesRequested(
+                        self, self.preference_target, self.preference_changes()
+                    )
+                )
+        elif event.button.id == "review-saved-limits":
             event.stop()
             if (
                 self._limit_selection is None

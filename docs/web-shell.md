@@ -1,13 +1,19 @@
 # Common web shell v1
 
+> **This is not what `oc-box web` serves today.** `oc-box web` opens the
+> [live 3-pane Studio](web-studio.md), with its own chat, composer and inspector
+> and no Dashboard layout. This page describes the earlier native-iframe shell
+> (Studio, Dashboard and Chat focus layouts, plus a metadata-only manager), which
+> the launcher still opens as the browser relay of the
+> [guided interrupted-subagent repair](cli.md#guided-repair-of-an-interrupted-subagent).
+
 **Version scope:** “v1” names this web-shell contract, not OpenCode 1.x.
 
-The [1.8/1.9 release guide](releases/1.8-1.9.md) separates the live workspace
-layout from the offline design demo and the deferred sign-in, LAN, and CA
-work. This page describes the live contract.
+The [1.8/1.9 release guide](releases/1.8-1.9.md) records how this shell was
+separated from the offline design demo.
 
-`oc-box web` opens Studio; the compact session index is no longer served.
-The production outer shell adapts the final [Studio mockup](mockups/web-manager.html)
+The compact session index is no longer served.
+This outer shell adapts the final [Studio mockup](mockups/web-manager.html)
 shown in the [README concept image](assets/readme-web-studio-demo.png): a two-tier
 masthead, session rail, central conversation header and workspace inspector.
 The masthead shows only the final component of the registered in-container
@@ -64,7 +70,7 @@ outer tabstrip and one unmodified native app iframe, `#native`. Native browser
 internal tabs are separate client-local state, not synchronized TUI membership.
 
 Initial selection is resolved by `web_sessions.resolve_initial_selection`:
-explicit `oc-box web --session ID` wins, then a URL-selected existing private
+an explicit launcher session override wins, then a URL-selected existing private
 session, then a configured reader's verified native report. Without a configured
 reader, a launcher-declared ID may be used only if it is an actual verified TUI
 member, labeled as a declaration rather than current focus. No first-tab,
@@ -78,7 +84,7 @@ unavailable; the open count is then unknown, not a fabricated zero/open row.
 trusted-code-only initial-selection seam. It calls
 `read_snapshot(box, data, connection)` for an authenticated document/catalog
 request. The default is `None` and performs no focus/report lookup.
-Production `web_session()` always supplies `ui_state.read_snapshot`; the `None`
+Production `open_web_session()` always supplies `ui_state.read_snapshot`; the `None`
 default is for direct Gateway consumers, not a stale-owner selection fallback.
 The native reader returns a frozen `Snapshot` with `status`, exact `selected`
 conversation, ordered root `tabs`, separately verified `activeRoot`, and `source`.

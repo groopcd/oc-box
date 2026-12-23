@@ -20,6 +20,8 @@ else:
 
 CORE_RUNTIME_FILES = (
     "oc_box.py",
+    "agent_skill.py",
+    "agent_skill.md",
     "dependencies.py",
     "private_memory.py",
     "opencode_compat.py",
@@ -422,6 +424,9 @@ MANUAL_FILES = (
     "update-channels.md",
     "web-shell.md",
     "host-clipboard-testing.md",
+    "installation.md",
+    "concepts.md",
+    "web-studio.md",
 )
 COMPLETION_FILE = "completions/oc-box"
 

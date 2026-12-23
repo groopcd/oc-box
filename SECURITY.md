@@ -38,8 +38,8 @@ guarantee against kernel/runtime vulnerabilities.
 - Global OpenCode config, plugins, MCP definitions, and auth are copied at
   startup. All execute inside the container, where they may use supplied
   credentials and the network. Audit copied integrations as executable software.
-- Default V2 workspaces without an explicit credential policy receive **all
-  current host vault entries** on each new owner when the vault is present.
+- Default host-linked V2 workspaces without an explicit credential policy receive
+  **all current host vault entries** on each new owner when the vault is present.
   This replaces ambient suffix/pass_env forwarding. Every default V2 project
   can therefore read every stored entry; select a narrower workspace policy when
   needed. V1, explicit env mode and no-vault compatibility retain legacy
@@ -142,8 +142,9 @@ requires an existing ready private V2 workspace and an explicit native
 `--session` at that workspace's exact native project directory.
 The broker verifies an authenticated ClientMCP handshake on an eligible
 stable OpenCode V2 owner. Direct queue admission is limited to tested
-releases (2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.0, and 2.4.1). Observed
-archived or staged-revert targets refuse.
+releases (2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.0, and 2.4.1) and other stable
+releases that first pass an isolated, container-side probe of queuing without
+resume. Observed archived or staged-revert targets refuse.
 Native prompt admission has no atomic compare-and-swap precondition: a revert
 staged after the final check can still be committed by OpenCode. Do not edit a
 staged revert concurrently with direct attachment.
@@ -201,7 +202,8 @@ Experimental host-drop importing is a separate, default-on per-workspace host-in
 surface, not a change to `attach --broker` consent. It is limited to full native
 OpenCode 2.x TUI start/reset clients, including an additional `start`
 client on an existing owner without an owner restart or credential refresh.
-It requires a direct interactive host TTY and refuses SSH, tmux and screen.
+It requires a direct interactive host TTY and refuses SSH, tmux, screen and
+Zellij.
 It is not enabled for web, the session-shell terminal, the manager/dashboard,
 sync or informational/other commands.
 
@@ -270,8 +272,8 @@ security certification.
 
 ## Native TUI Ctrl-click host opening
 
-Only a verified fresh GitHub installation gets an automatic host-opening
-default. Existing installs and markerless package/source copies remain off
+Only a verified fresh development-channel GitHub bootstrap installation gets an
+automatic host-opening default. Existing installs and markerless package/source copies remain off
 unless the caller requests `--host-file-open` or explicitly saves a workspace
 choice with `oc-box preferences --host-file-open on`. Such a choice applies
 to future clients only. The owner-bound installation record is not workspace,
@@ -359,16 +361,18 @@ service passwords in workspace metadata. Browser access is limited to host
 loopback and native one-use pairing/cookies; the URL grants workspace access.
 The relay forwards HTTP/streams/WebSocket bytes over Podman exec, never publishes
 a container port or exposes a shared host service. Browser launch receives a
-sanitized environment. The owner retains the exclusive lifecycle lock until all
-attached clients finish; backup/reset/purge cannot race their writes.
+sanitized environment. In default full Studio, that access includes controlling
+the session's persistent shell without a further host confirmation. The owner
+retains the exclusive lifecycle lock until all attached clients finish; backup/reset/purge cannot race their writes.
 Default V2 terminal access connects to the session's native persistent shell PTY
 with authenticated WebSocket framing. Ctrl-] releases the attachment without
 terminating the shell; its environment/state belong to the running service.
 The connecting host's provider/vault values are not forwarded. Maintenance
 shells retain their separate allowlisted environment and exclusive lock.
 
-V1's original env-file default is unchanged. V2 without an explicit credential
-policy is global vault-first, including existing workspaces with no policy.
+V1's original env-file default is unchanged. Host-linked V2 without an explicit
+credential policy is global vault-first, including existing workspaces with no
+policy; `create --standalone` workspaces default to `none`.
 Existing explicit env/selected policies remain intentional overrides. When the
 host vault is present, every normal owning start/reset/import/web unlocks once
 and supplies all current entries, including the first project launch. Selection
@@ -380,8 +384,8 @@ guidance; no crypto installation, vault creation, config edits or JSON-secret
 imports happen automatically. An initialized empty vault unlocks but supplies no
 entries and suggests `oc-box secrets set NAME`. A present corrupt vault, wrong
 passphrase, or missing crypto support aborts before setup/reset deletion, never
-silently falling back. Install the `oc-box[vault]` extra or curl `--with-vault`
-and use `secrets init/set` before the first V2 project launch for global delivery;
+silently falling back. Vault support is installed by default since `2.0`/`2.1`;
+use `secrets init/set` before the first V2 project launch for global delivery;
 no per-project registration is needed. Native OpenCode saved/OAuth credential
 refresh and copying remain independent in every credential mode, including
 global vault mode. Global vault delivery concerns env-variable entries, not
@@ -408,6 +412,8 @@ echo remains disabled even in reveal mode; the renderer never executes secret
 text as terminal control sequences, and bracketed control/multiline pastes are
 rejected. No values are displayed on stdout/stderr or exported as command-line
 arguments. This changes interactive display only, not at-rest encryption.
+`secrets get NAME` also unlocks and opens a read-only controlling-terminal viewer
+for that stored entry, starting masked, where Ctrl+R can reveal it.
 
 Vault and backup passphrase creation default to a minimum of 8 characters.
 `vault_min_passphrase_length` and `backup_min_passphrase_length` in host oc-box
@@ -425,8 +431,8 @@ nonce, authenticated format metadata, and fsynced atomic ciphertext replacement.
 No plaintext file is created; names are encrypted along with values. Scrypt's
 fixed n=131072/r=8/p=1 parameters require approximately 128 MiB memory per KDF.
 
-Explicit workspace policy stores mode (`env`, `selected`, or `vault`) and selected
-env/vault names only in the private host registry. Global vault mode saves no
+Explicit workspace policy stores mode (`none`, `env`, `selected`, or `vault`) and
+selected env/vault names only in the private host registry. Global vault mode saves no
 automatic entry-name list and refuses nonempty per-name selections; switch an
 existing selection with `--credential-mode vault --clear-credentials`.
 Selected mode replaces auto suffix/pass_env
@@ -447,8 +453,9 @@ Runtime V1 with saved vault mode uses legacy env forwarding without all-global
 unlock; explicit old env/selected vault selections work as before.
 
 Plain host `opencode --standalone` uses normal host environment/auth and does not
-read the oc-box vault. It is not an oc-box flag or a replacement for oc-box's
-private foreground V2 owner service. Env-file sourcing is a one-off compatibility
+read the oc-box vault. That is OpenCode's own flag, unrelated to
+`oc-box create --standalone`, and not a replacement for oc-box's private
+foreground V2 owner service. Env-file sourcing is a one-off compatibility
 option, not the primary V2 vault workflow.
 
 This is **at-rest protection and reduced forwarding, not credential hiding
@@ -474,9 +481,10 @@ no recovery path. Changing it or removing a secret does not revoke a provider
 credential or erase old ciphertext snapshots. WSL must provide private Unix
 permissions and a controlling terminal; do not place the vault in an exposed
 project or assume Windows-shared mounts have the same permission behavior.
-GitHub installs can opt into private crypto wheels using `--with-vault`, staged
-before launcher activation without modifying system/user site-packages. Python
-tool installs use the `vault` extra; default installs remain dependency-free.
+GitHub installs stage private crypto and dashboard wheels by default
+(`--no-vault`/`--no-tui` opt out), downloaded from PyPI by version range without
+hash pinning, before launcher activation and without modifying system/user
+site-packages. Python tool installs include them as core dependencies.
 Selected-vault, global-default and `--no-vault` host evidence retain the exact
 source/native identities and limits recorded in the
 [test strategy](docs/testing.md). The reviewed `5573965` evidence includes a
@@ -556,12 +564,16 @@ ciphertext is staged on disk; keys and captured tool errors use anonymous memfd
 storage. No provider credentials are forwarded, vault unlocked, container code
 executed, or OpenCode config/auth refreshed for backup/info/restore. The complete
 project, private home, OS, and registry may contain credentials, so backups and their
-decryption keys must be handled as sensitive data. The separate host vault is
-not included; its encrypted file needs an independent backup. Outside host env
-files are excluded, while env files inside the project are project data.
+decryption keys must be handled as sensitive data. Without `--host`, the separate
+host vault is not included; its encrypted file needs an independent backup.
+`backup --host` adds the host oc-box config, the encrypted vault, the native
+OpenCode config and any native `auth.json`/`mcp-auth.json`, so protect such an
+archive as a credential store. Outside host env files are excluded, while env
+files inside the project are project data.
 Workspace credential modes/policies are preserved, with selections as names
 only. Restored default/global V2 uses the restoring host's current vault, not the
-old host vault or privileges. A full workspace backup may contain config/auth
+old host vault or privileges, unless you explicitly restore host settings with
+`restore --host`. A full workspace backup may contain config/auth
 values already persisted inside it; forwarded credentials are readable by the
 agent/tools and may have been saved independently of the vault transport.
 

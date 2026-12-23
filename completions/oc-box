@@ -76,7 +76,7 @@ _oc_box()
                 --path)
                     [[ $command == factory && $action == propose-edit ]] && skip=1
                     continue ;;
-                --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--startup-logo)
+                --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory|--startup-logo)
                     [[ $command == preferences ]] && skip=1
                     continue ;;
                 --status) command=status; continue ;;
@@ -131,7 +131,7 @@ _oc_box()
                             _oc_box_words 'all debug info warn error'; return 0 ;;
                     esac
                 fi ;;
-            --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar)
+            --host-drop|--host-clipboard|--host-clipboard-symlinks|--host-file-open|--image-preview|--live-history-sync|--live-history-sync-sidebar|--features-sidebar|--factory)
                 if [[ $command == preferences ]]; then
                     _oc_box_words 'on off'; return 0
                 fi ;;
@@ -171,7 +171,7 @@ _oc_box()
 
     case $command in
         create) options="$help --project $standalone_create $create_launch $launch_logs $preparation" ;;
-        start) options="$help $selectors $launch $launch_logs $preparation --factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
+        start) options="$help $selectors $launch $launch_logs $preparation --factory --no-factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container" ;;
         reset) options="$help $selectors ${launch/--import-session /} --opencode-version --verify-runtime --no-verify-runtime $launch_logs $preparation $reset" ;;
         sync) options="$help $selectors $launch_logs $preparation --persisted --repair-interrupted --cpus --memory --pids-limit" ;;
         stop) options="$help $selectors $launch_logs" ;;
@@ -186,7 +186,7 @@ _oc_box()
         factory)
             options=$help
             case $action in
-                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard shutdown' ;;
+                '') options+=' serve status models configure start-review findings implement propose-edit inspect-edit test-edit approve-edit retire-edit cancel reconcile pause resume bridge goal agent-models runs show approve-plan answer message stop-run stop-agent pause-run resume-run diff output transcript apply recover discard delete-run clear-finished shutdown' ;;
                 status|models|agent-models|runs|show) options+=" $selectors --json" ;;
                 serve) options+=" $selectors --detached" ;;
                 goal) options+=" $selectors --base --model --planner --builder --reviewer --approval --permissions --agents" ;;
@@ -194,6 +194,7 @@ _oc_box()
                     options+=" $selectors --reply"
                     (( positional == 2 )) && options+=' once run deny' ;;
                 apply) options+=" $selectors --head --ack-flags --ack-findings" ;;
+                delete-run|clear-finished) options+=" $selectors --confirm" ;;
                 configure) options+=" $selectors --model --coder --reviewer" ;;
                 start-review) options+=" $selectors --base --head --model --coder --reviewer" ;;
                 findings) options+=" $selectors --role" ;;
@@ -208,7 +209,7 @@ _oc_box()
         logs) options="$help $selectors --level --verbose --limit -f --follow --tail --details --json --table --journald --log-dir --path" ;;
         purge) options="$help $selectors --delete-sessions --all -y --yes --discard-guarded --cleanup" ;;
         credentials) options="$help $selectors --credential-mode --env-secret --vault-secret --clear-credentials" ;;
-        preferences) options="$help $selectors --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
+        preferences) options="$help $selectors --factory --host-drop --host-clipboard --host-clipboard-symlinks --host-file-open --image-preview --live-history-sync --live-history-sync-sidebar --features-sidebar --startup-logo --json --table" ;;
         upgrade) options="$help --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update" ;;
         doctor) options="$help --json --table --feature" ;;
         backup) options="$help $selectors --output --portable --host --opencode-auth-export --recipient --min-passphrase-length" ;;
@@ -229,7 +230,7 @@ _oc_box()
             (( positional == 0 )) && options+=' activity-timeline inline-timestamps'
             (( positional == 1 )) && options+=' on off' ;;
         list|distros|runtime-check) options=$help ;;
-        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
+        *) options="$commands $help $selectors $standalone_create $launch $launch_logs $preparation --factory --no-factory --runtime-guard --runtime-slots --convert-legacy-container --rebuild-legacy-container --persisted --repair-interrupted --status --about --version --json --table --check --force --rollback --prune --stable --devel --vault --without-vault --tui --without-tui --studio --without-studio --auto-update --credential-mode --env-secret --vault-secret --clear-credentials --delete-sessions --all -y --yes --discard-guarded --cleanup --maintenance --private-home" ;;
     esac
     if (( ! ended )); then
         _oc_box_words "$options"

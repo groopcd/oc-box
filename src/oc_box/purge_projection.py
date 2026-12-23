@@ -136,8 +136,9 @@ def _purge_decode_json(raw):
         raise FixedError(PURGE_METADATA_SCHEMA) from None
 
 
-def _purge_metadata_signature(value):
+def _purge_metadata_signature(value, limit=None):
     """Hash bounded canonical object data (None is the absent metadata tag)."""
+    limit = _PURGE_METADATA_ROW_BYTES if limit is None else limit
     if value is not None and type(value) is not dict:
         raise FixedError(PURGE_METADATA_SCHEMA)
     remaining = _PURGE_METADATA_NODES
@@ -151,7 +152,7 @@ def _purge_metadata_signature(value):
         if item is None or kind is bool:
             return item
         if kind is str:
-            if len(item) > _PURGE_METADATA_ROW_BYTES:
+            if len(item) > limit:
                 raise FixedError(PURGE_METADATA_LIMIT)
             return item
         if kind is float:
@@ -184,7 +185,7 @@ def _purge_metadata_signature(value):
         for segment in encoder.iterencode(normalize(value, 0)):
             encoded = segment.encode("utf-8")
             size += len(encoded)
-            if size > _PURGE_METADATA_ROW_BYTES:
+            if size > limit:
                 raise FixedError(PURGE_METADATA_LIMIT)
             digest.update(encoded)
     except UnicodeError:
@@ -334,6 +335,91 @@ def _number(value):
     return type(value) is int and 0 <= value <= _PURGE_SAFE_INTEGER
 
 
+def _inline_output(output):
+    """A tool result whose whole content is inside the message."""
+    if type(output) is not dict:
+        return False
+    if output.get("type") == "text":
+        return type(output.get("text")) is str
+    return (
+        output.get("type") == "file"
+        and type(output.get("mime")) is str
+        and type(output.get("uri")) is str
+        and output["uri"].startswith("data:")
+    )
+
+
+def _finished_tool(state):
+    if type(state) is not dict:
+        return False
+    status, content = state.get("status"), state.get("content")
+    if status == "completed":
+        if not content:
+            return False
+    elif status == "error":
+        error = state.get("error")
+        if type(error) is not dict or type(error.get("message")) is not str:
+            return False
+        content = state.get("content", [])
+    else:
+        return False
+    return type(content) is list and all(map(_inline_output, content))
+
+
+# Entries OpenCode records between messages: (required, optional) field types.
+_PURGE_EVENTS = {
+    "agent-switched": ({"agent": (str,)}, {"previous": (str,)}),
+    "model-switched": ({"model": (dict,)}, {"previous": (dict,)}),
+    "location-switched": (
+        {"location": (dict,)},
+        {"previous": (dict, type(None)), "projectID": (str,), "subpath": (str,)},
+    ),
+    "idle": ({"outcome": (str,)}, {"error": (dict,)}),
+    "system": ({"text": (str,)}, {"description": (str,)}),
+    "synthetic": ({"text": (str,)}, {"description": (str,)}),
+    "shell": (
+        {"shellID": (str,), "command": (str,), "status": (str,)},
+        {"exit": (int, float), "output": (dict,)},
+    ),
+    "compaction": (
+        {"reason": (str,), "status": (str,)},
+        {
+            "summary": (str,),
+            "error": (dict,),
+            "model": (dict,),
+            "cost": (int, float),
+            "tokens": (dict,),
+            "credentialID": (str,),
+        },
+    ),
+}
+
+
+def _finished_event(kind, item, when):
+    """Accept only the finished shapes above; anything else stays refused."""
+    if type(kind) is not str or kind not in _PURGE_EVENTS:
+        return False
+    required, optional = _PURGE_EVENTS[kind]
+    allowed = {**required, **optional, "metadata": (dict,)}
+    fields = item.keys() - {"id", "type", "time"}
+    if not required.keys() <= fields <= allowed.keys() or any(
+        type(item[name]) not in allowed[name] for name in fields
+    ):
+        return False
+    if kind == "shell":
+        return (
+            item["status"] in ("exited", "timeout", "killed")
+            and _number(when.get("completed"))
+            and type(item.get("output", {"output": ""}).get("output")) is str
+        )
+    if kind == "compaction":
+        return (item["status"], "summary" in item, "error" in item) in (
+            ("completed", True, False),
+            ("failed", False, True),
+        )
+    return kind != "idle" or item["outcome"] in ("succeeded", "failed", "interrupted")
+
+
 class _Transcript:
     def __init__(self, session):
         if type(session) is not str or not re.fullmatch(
@@ -361,14 +447,26 @@ class _Transcript:
         if len(self.ids) == _PURGE_TRANSCRIPT_MESSAGES:
             raise FixedError(PURGE_TRANSCRIPT_LIMIT)
         if kind == "user":
-            # Do not qualify any media or alternative content projections here.
-            if type(item.get("text")) is not str or item.get("files", []) != []:
+            # An attachment qualifies only with its bytes inside the message.
+            files = item.get("files", [])
+            if (
+                type(item.get("text")) is not str
+                or type(files) is not list
+                or not all(
+                    type(file) is dict
+                    and type(file.get("data")) is str
+                    and type(file.get("mime")) is str
+                    for file in files
+                )
+            ):
                 raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
         elif kind == "assistant":
             content = item.get("content")
+            # A snapshot names undo data in the private home. It is not part of
+            # the conversation, and history sync does not copy it either.
             if (
                 not _number(when.get("completed"))
-                or "snapshot" in item
+                or type(item.get("snapshot", {})) is not dict
                 or type(content) is not list
             ):
                 raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
@@ -383,31 +481,22 @@ class _Transcript:
                     if type(part.get("text")) is not str:
                         raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
                 elif part.get("type") == "tool":
-                    call, state = part.get("id"), part.get("state")
+                    call = part.get("id")
                     if (
                         type(call) is not str
                         or not 1 <= len(call) <= 256
                         or call in calls
-                        or type(state) is not dict
-                        or state.get("status") != "completed"
-                        or type(state.get("content")) is not list
-                        or not state["content"]
-                        or any(
-                            type(output) is not dict
-                            or output.get("type") != "text"
-                            or type(output.get("text")) is not str
-                            for output in state["content"]
-                        )
+                        or not _finished_tool(part.get("state"))
                     ):
                         raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
                     calls.add(call)
                 else:
                     raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
-        else:
+        elif not _finished_event(kind, item, when):
             raise FixedError(PURGE_TRANSCRIPT_SCHEMA)
         try:
             # Reuse the type-sensitive canonical JSON and depth/node bounds.
-            digest, size = _purge_metadata_signature(item)
+            digest, size = _purge_metadata_signature(item, _PURGE_TRANSCRIPT_ROW_BYTES)
         except FixedError as error:
             raise _transcript_error(error) from None
         self.size += size

@@ -65,19 +65,21 @@ the existing workspace guards.
 
 ## Installation
 
-For stable `1.8`, opt into the dashboard dependencies through an isolated
-tool installation:
+Starting with stable `2.0` and development `2.1`, the dashboard dependencies
+are installed by default. Python-package installations include them as core
+dependencies:
 
 ```sh
-uv tool install 'oc-box[tui]'
+uv tool install oc-box
 # Or:
-pipx install 'oc-box[tui]'
+pipx install oc-box
 ```
 
 To select development in an isolated first install, explicitly allow
-prereleases, for example `uv tool install --prerelease allow 'oc-box[tui]'`.
-To include the independent vault extra too, use `'oc-box[tui,vault]'`. For an
-existing installation, add extras on your saved channel:
+prereleases, for example `uv tool install --prerelease allow oc-box`. The
+`'oc-box[tui]'` and `'oc-box[vault]'` extras remain accepted as aliases; stable
+`1.8` package installations need `'oc-box[tui]'`. For an existing installation
+without the dashboard, add it on your saved channel:
 
 ```sh
 oc-box upgrade --tui
@@ -92,7 +94,8 @@ or unrecognized/custom ownership receive manual guidance. Package automatic
 updating remains off. Requests install dependencies only, not a credential policy,
 vault initialization/unlock or dashboard launch.
 
-For the channel-aware GitHub bootstrap:
+The channel-aware GitHub bootstrap also includes the dashboard by default;
+`--no-tui` opts out. The explicit opt-in flags remain accepted:
 
 ```sh
 sh install.sh --stable --with-tui
@@ -103,17 +106,18 @@ sh install.sh --stable --with-vault --with-tui
 Review the downloaded `install.sh` before running it. The equivalent piped
 bootstrap suffix is `sh -s -- --stable --with-tui`, or
 `sh -s -- --stable --with-vault --with-tui`. GitHub installations keep these optional
-dependencies in the private immutable release, retain the opt-in across GitHub
-updates, and leave running releases pinned to their original copy. No system or
-user-site pip installation is needed. Normal non-TUI CLI operation retains its
-stdlib-only baseline; the UI dependencies are optional, not prerequisites for
-`start`, `status`, or recovery commands.
+dependencies in the private immutable release, retain opt-ins and opt-outs across
+GitHub updates, and leave running releases pinned to their original copy. No
+system or user-site pip installation is needed. Ordinary CLI commands load only
+the standard library; the UI dependencies are not prerequisites for `start`,
+`status`, or recovery commands.
 
 ### Missing TUI dependencies after a GitHub upgrade
 
-Selecting a channel alone does not request the TUI extra for the
-first time. If `oc-box tui` reports “Optional TUI dependencies are missing”,
-add it on the host as your regular user with a supporting launcher:
+GitHub upgrades to `2.0`/`2.1` or later install the dashboard unless you opted
+out, and selecting a channel does not clear a saved opt-out. If `oc-box tui`
+reports “Optional TUI dependencies are missing”, add it on the host as your
+regular user with a supporting launcher:
 
 ```sh
 oc-box upgrade --tui
@@ -141,7 +145,7 @@ For ordinary unrelated projects, use the installed `oc-box tui` normally. The
 self-checkout launch below is specifically for managing oc-box's own source.
 
 The initial UI dependency ranges are `textual>=8.2.8,<9` and
-`pyte>=0.8.2,<0.9`. These are optional dashboard dependencies, not replacements
+`pyte>=0.8.2,<0.9`. These are dashboard dependencies, not replacements
 for host Podman or OpenCode.
 
 ## Card redesign availability
@@ -172,7 +176,7 @@ project/workspace; the header workspace picker permits switching registrations
 from every section. It changes context only, never connects or starts a service.
 Without one it offers the registered workspace overview.
 Opening the manager does not create an environment or become its lifecycle
-owner. `--read-only` disables session mutation, backup creation/restoration/deletion,
+owner. `--read-only` disables session mutation, backup creation/restoration,
 workspace removal and terminal control/input. Explicit encrypted-backup inspection
 remains available. Read-only mode is
 not a promise that an explicitly requested native host connection cannot start
@@ -412,7 +416,7 @@ filesystem capacity does not authorize changing it. See the
 ### 2. Settings
 
 <!-- tui-screenshot:settings -->
-![Settings section showing Monitoring, Display, Sessions, Logs, Resources and Safety groups in one inline page](assets/tui/settings.png)
+![Settings section showing Monitoring, Display, Workspace limits, Sessions, Logs and Safety groups in one inline page](assets/tui/settings.png)
 
 *Earlier expanded-height capture of the session preferences, with Apply, Reset and Revert.*
 
@@ -627,7 +631,7 @@ unconfirmed manager Quit.
 
 <!-- /tui-screenshot -->
 
-The case-insensitive **literal** log search stays visible across all seven tabs.
+The case-insensitive **literal** log search stays visible across all tabs.
 `Ctrl+L` opens Logs and focuses it. Search applies to retained entries and can be
 changed at any time, including while follow is paused. Source filtering and
 follow/pause controls never disable search; it is not a regular-expression or
@@ -944,7 +948,7 @@ not independent proof of a release's acceptance.
 Its bounded implementation/validation layers are:
 
 1. Transport-free session domain, private favorites and fixed-category logging.
-2. Optional installation, seven-tab UI, cheap metrics and synthetic-only demo.
+2. Optional installation, tabbed UI, cheap metrics and synthetic-only demo.
 3. Explicit native host/workspace connections and guarded V2 session actions.
 4. Existing-client PTY embedding, interactive behavior and lease cleanup.
 5. Reviewed storage deletion and encrypted workspace/session backup/restore,

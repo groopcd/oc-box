@@ -1,5 +1,6 @@
 """Confirmed disposal of an exact old guarded workspace, without startup."""
 
+import base64
 import contextlib
 from dataclasses import dataclass, fields, replace
 import fcntl
@@ -11,6 +12,7 @@ import stat
 import subprocess
 from types import SimpleNamespace
 import time
+import zlib
 
 if __package__:
     from . import (
@@ -55,7 +57,7 @@ _MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
 _NET_NAMESPACE = re.compile(rb"net:\[[0-9]{1,20}\]")
 _CONFIG_LIMIT = 256 * 1024
 _MUTATION_SECONDS = 180
-_PROFILE = "6.2.0"
+_PROFILES = ("6.2.0", "6.2.1")
 _CONFIG_FILES = podman_config_layers.FILES
 _PREEXEC_MARKER = "/etc/containers/podman_preexec_hooks.txt"
 _STUDIO_UNRESOLVED = (
@@ -106,9 +108,13 @@ def _history_worker_source(package):
 
     projection = (package / "purge_projection.py").read_text(encoding="utf-8")
     bridge = (package / "opencode_v2_io.py").read_text(encoding="utf-8")
-    # This source is shipped with the launcher, not taken from input.
+    # This source is shipped with the launcher, not taken from input. Compressed
+    # to keep the worker under Linux's single-argument limit.
+    encoded = base64.b64encode(zlib.compress(projection.encode("utf-8")))
     return named_native_worker_source(
-        f"_guarded_purge_projection_source = {projection!r}\n" + bridge
+        "import base64, zlib\n"
+        "_guarded_purge_projection_source = "
+        f"zlib.decompress(base64.b64decode({encoded!r})).decode()\n" + bridge
     )
 
 
@@ -751,9 +757,17 @@ class Engine:
             stdin=_sealed_config(stack, b""),
         )
         self.executable.recheck()
+        self.release = next(
+            (
+                release
+                for release in _PROFILES
+                if code == 0 and raw == f"podman version {release}\n".encode("ascii")
+            ),
+            None,
+        )
         _require(
-            code == 0 and raw == f"podman version {_PROFILE}\n".encode("ascii"),
-            "Guarded disposal requires the verified Podman 6.2.0 executable.",
+            self.release is not None,
+            "Guarded disposal requires a verified Podman 6.2.0 or 6.2.1 executable.",
         )
 
     def _check_binding(self):
@@ -1055,10 +1069,10 @@ class Engine:
         return result.stdout
 
     def scope(self):
-        return self._inspect_scope(self.read("info", "--format=json"))
+        return self._inspect_scope(self.read("info", "--format=json"), self.release)
 
     @staticmethod
-    def _inspect_scope(raw):
+    def _inspect_scope(raw, release):
         data = workspace_podman._json(raw)
         host, store = data["host"], data["store"]
         graph, runtime, volume = (
@@ -1070,14 +1084,14 @@ class Engine:
             and store["graphDriverName"] == "overlay"
             and store["transientStore"] is False
             and host["databaseBackend"] == "sqlite"
-            and data["version"]["Version"] == _PROFILE
+            and data["version"]["Version"] == release
             and all(
                 _absolute(item) and "?" not in item for item in (graph, runtime, volume)
             )
             and Path(volume).is_relative_to(graph)
             and volume != graph
             and not workspace_uninstall._overlap(graph, runtime),
-            "Disposal requires the verified local rootless Podman 6.2.0 SQLite/overlay profile.",
+            "Disposal requires a verified local rootless Podman 6.2.0 or 6.2.1 SQLite/overlay profile.",
         )
         return (
             *((item, _identity(item)) for item in (graph, runtime, volume)),

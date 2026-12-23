@@ -632,7 +632,7 @@ def load(
         style("web_manager_studio.css", limit=_READ_PANELS_LIMIT),
         style("web_studio_transcript.css"),
         style("web_studio_composer.css"),
-        script("web_manager_live_panels.mjs", limit=200 * 1024)
+        script("web_manager_live_panels.mjs", limit=208 * 1024)
         if auto_panels
         else None,
         script("web_manager_slash.mjs", limit=_READ_PANELS_LIMIT)

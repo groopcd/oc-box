@@ -39,7 +39,6 @@ DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_FACTORY = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
-ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
 WEB_THEMES = ("navy", "slate", "contrast")
 WEB_DEFAULTS = {
     "auto_refresh": True,
@@ -83,6 +82,7 @@ SAVE_UNVERIFIED = "Workspace preference saving could not be verified; read prefe
 STALE_REVIEW = "Workspace preferences or their target changed; review them again."
 HOST_ONLY = "Run 'oc-box preferences' on the host, not inside a development container."
 
+# The reviewed save protocol encodes these by position; PREFERENCES never extends it.
 BOOLEAN_FIELDS = (
     "host_drop",
     "host_clipboard",
@@ -90,6 +90,165 @@ BOOLEAN_FIELDS = (
     "host_file_open",
     "image_preview",
 )
+
+
+@dataclass(frozen=True)
+class Preference:
+    """One choice managed by ``oc-box preferences`` or ``oc-box addon``.
+
+    The command line, Web Studio and the TUI build their controls from
+    PREFERENCES, so a new entry needs no interface code.
+    """
+
+    name: str
+    label: str
+    default: object = False
+    help: str = ""
+    kind: str = "switch"  # "switch", "choice" or "number" (a whole number or "off")
+    choices: tuple = ()  # (value, label) pairs
+    minimum: int = 0
+    maximum: int = 0
+    addon: bool = False
+    inherit: str = ""  # on/off only: an absent value follows this policy
+    policy: object = None  # (box, data) -> what the inherited policy gives now
+    note: str = ""  # printed after the command line saves the choice
+    invalid: str = ""
+    control_label: str = ""  # Studio and TUI wording, when more is needed
+    short_label: str = ""
+    saved_label: str = ""
+    json_always: bool = False
+
+    def __post_init__(self):
+        if self.kind not in ("switch", "choice", "number"):
+            raise ValueError("Unknown preference kind.")
+        if self.kind != "switch" and (self.addon or self.inherit):
+            raise ValueError("Add-ons and inherited preferences must be on/off.")
+        if self.addon and self.inherit:
+            raise ValueError("An add-on cannot inherit a policy.")
+
+    def accepts(self, value):
+        if self.kind == "switch":
+            return type(value) is bool
+        if self.kind == "choice":
+            return type(value) is str and value in [item for item, _ in self.choices]
+        return value == "off" or (
+            type(value) is int and self.minimum <= value <= self.maximum
+        )
+
+
+PREFERENCES = (
+    Preference(
+        "host_drop",
+        "Host drop",
+        DEFAULT_HOST_DROP,
+        help="save the future-client host-drop preference (default: on)",
+        invalid=INVALID_VALUE,
+        control_label="Host drop (drag & drop files into workspace)",
+        json_always=True,
+    ),
+    Preference(
+        "host_clipboard",
+        "Host clipboard",
+        DEFAULT_HOST_CLIPBOARD,
+        help="save the future-client Ctrl+Y host clipboard preference (default: off)",
+        invalid=INVALID_CLIPBOARD_VALUE,
+        control_label="Host clipboard bridge",
+        json_always=True,
+    ),
+    Preference(
+        "host_clipboard_symlinks",
+        "Host clipboard symlinks",
+        DEFAULT_HOST_CLIPBOARD_SYMLINKS,
+        help="save whether future clipboard file imports follow symlinks (default: on)",
+        invalid=INVALID_CLIPBOARD_VALUE,
+        control_label="Allow host clipboard symlinks",
+        short_label="Host clipboard symlink",
+        json_always=True,
+    ),
+    Preference(
+        "host_file_open",
+        "Host file open",
+        None,
+        help="save the future-client host file opening preference (otherwise inherit the installation default)",
+        inherit="installation policy",
+        policy=lambda box, data: box.effective_host_file_open(None, data),
+        invalid=INVALID_HOST_FILE_OPEN,
+    ),
+    Preference(
+        "image_preview",
+        "Image preview override",
+        help="save the launcher image-preview override for future owning native V2 start/reset launches (default: off)",
+        note="The image preview override changes on the next owning native V2 launch.",
+        invalid=INVALID_IMAGE_PREVIEW,
+        control_label="Terminal image preview",
+    ),
+    Preference(
+        "live_history_sync",
+        "Live history sync",
+        DEFAULT_LIVE_HISTORY_SYNC,
+        help="save whether future owning V2 launches run paced background history sync (default: on)",
+        note="Live background history sync changes on the next owning native V2 launch; final Quit sync remains enabled.",
+        invalid=INVALID_LIVE_HISTORY_SYNC,
+    ),
+    Preference(
+        "live_history_sync_sidebar",
+        "Live history sync sidebar",
+        DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
+        help="save whether future owning V2 TUI clients show live history sync status in the right sidebar when live sync is enabled (default: on)",
+        note="The live history sync sidebar changes on the next owning native V2 TUI launch when live history sync is enabled.",
+        invalid=INVALID_LIVE_HISTORY_SYNC_SIDEBAR,
+    ),
+    Preference(
+        "features_sidebar",
+        "Features sidebar",
+        DEFAULT_FEATURES_SIDEBAR,
+        help="save whether future native V2 TUI clients show active oc-box features in the right sidebar (default: on)",
+        note="The features sidebar changes on the next native V2 TUI launch.",
+        invalid=INVALID_FEATURES_SIDEBAR,
+    ),
+    Preference(
+        "factory",
+        "Factory menu",
+        DEFAULT_FACTORY,
+        help="save whether future launches that start the workspace offer the /factory menu (default: on; --factory and --no-factory override it for one launch)",
+        note="The /factory menu changes on the next launch that starts the workspace.",
+        invalid=INVALID_FACTORY,
+        control_label="Factory menu (/factory in the terminal)",
+        saved_label="Factory menu",
+    ),
+    Preference(
+        "startup_logo",
+        "Startup logo",
+        DEFAULT_STARTUP_LOGO,
+        kind="choice",
+        choices=(("ascii", "ASCII"), ("graphics", "Graphics")),
+        help="save the startup logo for future native TUI clients (default: graphics where supported; ascii always uses [/] instead)",
+        invalid=INVALID_STARTUP_LOGO,
+        control_label="TUI startup logo",
+    ),
+    Preference("activity-timeline", "Activity timeline add-on", addon=True),
+    Preference("inline-timestamps", "Inline timestamps add-on", addon=True),
+)
+
+
+def _commands():
+    """Entries of ``oc-box preferences``; add-ons have their own command."""
+    return tuple(item for item in PREFERENCES if not item.addon)
+
+
+def _addons():
+    return {item.name: item.default for item in PREFERENCES if item.addon}
+
+
+def _control_order(items):
+    """Plain switches first, then inheriting switches, then choices and numbers."""
+    return sorted(items, key=lambda item: (item.kind != "switch", bool(item.inherit)))
+
+
+def _shown(item, value):
+    if item.kind == "switch":
+        return "enabled" if value else "disabled"
+    return str(value)
 
 
 class PreferenceError(ValueError):
@@ -433,21 +592,12 @@ def _preferences(directory):
         or value["version"] != 1
         or value.get("workspace") != directory.workspace_id
         or type(value.get("host_drop")) is not bool
-        or ("startup_logo" in value and value["startup_logo"] not in STARTUP_LOGOS)
         or not isinstance(addons, dict)
-        or any(
-            name in addons and type(addons[name]) is not bool for name in ADDON_DEFAULTS
-        )
         or not _valid_web(web)
         or any(
-            name in value and type(value[name]) is not bool
-            for name in (
-                *BOOLEAN_FIELDS,
-                "live_history_sync",
-                "live_history_sync_sidebar",
-                "features_sidebar",
-                "factory",
-            )
+            item.name in saved and not item.accepts(saved[item.name])
+            for item in PREFERENCES
+            for saved in (addons if item.addon else value,)
         )
     ):
         raise PreferenceError(INVALID_DATA)
@@ -854,56 +1004,42 @@ def set_preferences(
     workspace_path,
     workspace_id,
     *,
-    host_drop=None,
-    host_clipboard=None,
-    host_clipboard_symlinks=None,
-    host_file_open=None,
-    image_preview=None,
-    live_history_sync=None,
-    live_history_sync_sidebar=None,
-    features_sidebar=None,
-    factory=None,
-    startup_logo=None,
     addon=None,
     web=None,
+    clear=(),
+    **values,
 ):
-    """Atomically save explicit choices, preserving other fields under the lock."""
-    updates = {}
-    for name, value, invalid in (
-        ("host_drop", host_drop, INVALID_VALUE),
-        ("host_clipboard", host_clipboard, INVALID_CLIPBOARD_VALUE),
-        ("host_clipboard_symlinks", host_clipboard_symlinks, INVALID_CLIPBOARD_VALUE),
-        ("host_file_open", host_file_open, INVALID_HOST_FILE_OPEN),
-        ("image_preview", image_preview, INVALID_IMAGE_PREVIEW),
-        ("live_history_sync", live_history_sync, INVALID_LIVE_HISTORY_SYNC),
-        (
-            "live_history_sync_sidebar",
-            live_history_sync_sidebar,
-            INVALID_LIVE_HISTORY_SYNC_SIDEBAR,
-        ),
-        (
-            "features_sidebar",
-            features_sidebar,
-            INVALID_FEATURES_SIDEBAR,
-        ),
-        ("factory", factory, INVALID_FACTORY),
+    """Atomically save explicit choices, preserving other fields under the lock.
+
+    Keyword names come from PREFERENCES; None leaves a choice unchanged. ``clear``
+    returns an inheriting choice to its policy.
+    """
+    known = {item.name: item for item in PREFERENCES}
+    updates, addons = {}, {}
+    for name, value in values.items():
+        item = known.get(name)
+        if item is None:
+            raise TypeError(f"unknown preference: {name}")
+        if value is None:
+            continue
+        if not item.accepts(value):
+            raise PreferenceError(item.invalid or f"Invalid value for {name}.")
+        (addons if item.addon else updates)[name] = value
+    if any(
+        name not in known or not known[name].inherit or name in updates
+        for name in clear
     ):
-        if value is not None:
-            if type(value) is not bool:
-                raise PreferenceError(invalid)
-            updates[name] = value
-    if startup_logo is not None:
-        if startup_logo not in STARTUP_LOGOS:
-            raise PreferenceError(INVALID_STARTUP_LOGO)
-        updates["startup_logo"] = startup_logo
-    if addon is not None and (
-        not isinstance(addon, tuple)
-        or len(addon) != 2
-        or not isinstance(addon[0], str)
-        or addon[0] not in ADDON_DEFAULTS
-        or type(addon[1]) is not bool
-    ):
-        raise PreferenceError(INVALID_ADDON)
+        raise PreferenceError(INVALID_DATA)
+    if addon is not None:
+        if (
+            not isinstance(addon, tuple)
+            or len(addon) != 2
+            or not isinstance(addon[0], str)
+            or addon[0] not in _addons()
+            or type(addon[1]) is not bool
+        ):
+            raise PreferenceError(INVALID_ADDON)
+        addons[addon[0]] = addon[1]
     if web is not None and (
         not isinstance(web, dict)
         or any(key not in WEB_DEFAULTS for key in web)
@@ -913,9 +1049,10 @@ def set_preferences(
 
     def apply(current):
         value = {**current, "version": 1, "workspace": workspace_id, **updates}
-        if addon is not None:
-            name, enabled = addon
-            value["addons"] = {**current.get("addons", {}), name: enabled}
+        for name in clear:
+            value.pop(name, None)
+        if addons:
+            value["addons"] = {**current.get("addons", {}), **addons}
         if web is not None:
             value["web"] = {**current.get("web", {}), **web}
         return value
@@ -930,6 +1067,74 @@ def set_preferences(
             value = apply(current)
             _write(directory, lock_fd, value, previous)
             return value
+
+
+def _control_key(item):
+    return item.name.replace("-", "_")
+
+
+def controls(saved, *, box=None, data=None):
+    """Describe every preference and add-on, with its current value, for a screen.
+
+    ``box`` and the workspace ``data`` let inherited choices say what they mean.
+    """
+    result = []
+    for item in _control_order(PREFERENCES):
+        source = saved.get("addons", {}) if item.addon else saved
+        field = {
+            "key": _control_key(item),
+            "label": item.control_label or item.label,
+            "title": item.label,
+            "kind": item.kind,
+            "value": source.get(item.name, item.default),
+        }
+        if item.kind == "choice":
+            field["choices"] = [list(choice) for choice in item.choices]
+        elif item.kind == "number":
+            field.update(minimum=item.minimum, maximum=item.maximum)
+        if item.inherit:
+            field["inherit"] = item.inherit
+            field["inherited"] = None
+            if box is not None and item.policy:
+                try:
+                    field["inherited"] = item.policy(box, data) is True
+                except Exception:
+                    pass
+        result.append(field)
+    return result
+
+
+def save_controls(workspace_path, workspace_id, changes):
+    """Save only the values a screen changed; None restores an inherited choice."""
+    known = {_control_key(item): item for item in PREFERENCES}
+    values, clear = {}, []
+    for key, value in changes.items():
+        item = known.get(key)
+        if item is None:
+            continue
+        if value is None:
+            if item.inherit:
+                clear.append(item.name)
+        elif item.accepts(value):
+            values[item.name] = value
+        else:
+            raise PreferenceError(f"Invalid value for {item.name}.")
+    if values or clear:
+        set_preferences(workspace_path, workspace_id, clear=tuple(clear), **values)
+    return bool(values or clear)
+
+
+def _number_argument(item):
+    def parse(text):
+        if text == "off":
+            return text
+        if text.isascii() and text.isdecimal() and item.accepts(int(text)):
+            return int(text)
+        raise argparse.ArgumentTypeError(
+            f"expected off or a number from {item.minimum} to {item.maximum}"
+        )
+
+    return parse
 
 
 def parser():
@@ -948,66 +1153,17 @@ def parser():
     selectors.add_argument(
         "--workspace", metavar="ID", help="select an existing workspace by its ID"
     )
-    result.add_argument(
-        "--host-drop",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save the future-client host-drop preference (default: on)",
-    )
-    result.add_argument(
-        "--host-clipboard",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save the future-client Ctrl+Y host clipboard preference (default: off)",
-    )
-    result.add_argument(
-        "--host-clipboard-symlinks",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save whether future clipboard file imports follow symlinks (default: on)",
-    )
-    result.add_argument(
-        "--host-file-open",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save the future-client host file opening preference (otherwise inherit the installation default)",
-    )
-    result.add_argument(
-        "--startup-logo",
-        choices=STARTUP_LOGOS,
-        metavar="ascii|graphics",
-        help="save the startup logo for future native TUI clients (default: graphics where supported; ascii always uses [/] instead)",
-    )
-    result.add_argument(
-        "--image-preview",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save the launcher image-preview override for future owning native V2 start/reset launches (default: off)",
-    )
-    result.add_argument(
-        "--live-history-sync",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save whether future owning V2 launches run paced background history sync (default: on)",
-    )
-    result.add_argument(
-        "--live-history-sync-sidebar",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save whether future owning V2 TUI clients show live history sync status in the right sidebar when live sync is enabled (default: on)",
-    )
-    result.add_argument(
-        "--features-sidebar",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save whether future native V2 TUI clients show active oc-box features in the right sidebar (default: on)",
-    )
-    result.add_argument(
-        "--factory",
-        choices=("on", "off"),
-        metavar="on|off",
-        help="save whether future launches that start the workspace offer the /factory menu (default: on; --factory and --no-factory override it for one launch)",
-    )
+    for item in _commands():
+        if item.kind == "switch":
+            options = {"choices": ("on", "off"), "metavar": "on|off"}
+        elif item.kind == "choice":
+            names = tuple(value for value, _ in item.choices)
+            options = {"choices": names, "metavar": "|".join(names)}
+        else:
+            options = {"type": _number_argument(item), "metavar": "N|off"}
+        result.add_argument(
+            "--" + item.name.replace("_", "-"), help=item.help, **options
+        )
     output = result.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true", help="emit machine-readable preference status"
@@ -1026,69 +1182,18 @@ def _table(value, source, changed):
     else:
         import cli_table
 
-    clipboard = value.get("host_clipboard", DEFAULT_HOST_CLIPBOARD)
-    symlinks = value.get("host_clipboard_symlinks", DEFAULT_HOST_CLIPBOARD_SYMLINKS)
-    status = cli_table.render(
-        ("PREFERENCE", "VALUE", "SOURCE"),
-        (
-            ("Host drop", "enabled" if value["host_drop"] else "disabled", source),
+    rows = []
+    for item in _commands():
+        current = value.get(item.name, item.default)
+        saved = source == "saved" and item.name in value
+        rows.append(
             (
-                "Host clipboard",
-                "enabled" if clipboard else "disabled",
-                "saved" if "host_clipboard" in value else "default",
-            ),
-            (
-                "Host clipboard symlinks",
-                "enabled" if symlinks else "disabled",
-                "saved" if "host_clipboard_symlinks" in value else "default",
-            ),
-            (
-                "Host file open",
-                ("enabled" if value["host_file_open"] else "disabled")
-                if "host_file_open" in value
-                else "inherit",
-                "saved" if "host_file_open" in value else "installation policy",
-            ),
-            (
-                "Image preview override",
-                "enabled" if value.get("image_preview", False) else "disabled",
-                "saved" if "image_preview" in value else "default",
-            ),
-            (
-                "Live history sync",
-                "enabled"
-                if value.get("live_history_sync", DEFAULT_LIVE_HISTORY_SYNC)
-                else "disabled",
-                "saved" if "live_history_sync" in value else "default",
-            ),
-            (
-                "Live history sync sidebar",
-                "enabled"
-                if value.get(
-                    "live_history_sync_sidebar", DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR
-                )
-                else "disabled",
-                "saved" if "live_history_sync_sidebar" in value else "default",
-            ),
-            (
-                "Features sidebar",
-                "enabled"
-                if value.get("features_sidebar", DEFAULT_FEATURES_SIDEBAR)
-                else "disabled",
-                "saved" if "features_sidebar" in value else "default",
-            ),
-            (
-                "Factory menu",
-                "enabled" if value.get("factory", DEFAULT_FACTORY) else "disabled",
-                "saved" if "factory" in value else "default",
-            ),
-            (
-                "Startup logo",
-                value.get("startup_logo", DEFAULT_STARTUP_LOGO),
-                "saved" if "startup_logo" in value else "default",
-            ),
-        ),
-    )
+                item.label,
+                "inherit" if current is None else _shown(item, current),
+                "saved" if saved else item.inherit or "default",
+            )
+        )
+    status = cli_table.render(("PREFERENCE", "VALUE", "SOURCE"), tuple(rows))
     scope = {
         "Scope": "Future workspace TUI clients (host only)",
         "Current clients": "unchanged",
@@ -1124,7 +1229,7 @@ def addon_cli(box, args):
         description="List native TUI add-ons or save a workspace switch for future owning launches.",
         allow_abbrev=False,
     )
-    parser.add_argument("name", nargs="?", choices=tuple(ADDON_DEFAULTS))
+    parser.add_argument("name", nargs="?", choices=tuple(_addons()))
     parser.add_argument("setting", nargs="?", choices=("on", "off"))
     selectors = parser.add_mutually_exclusive_group()
     selectors.add_argument("--project", type=Path, metavar="PATH")
@@ -1166,7 +1271,7 @@ def addon_cli(box, args):
                     status(value.get("addons", {}).get(name, default)),
                     status(default),
                 )
-                for name, default in ADDON_DEFAULTS.items()
+                for name, default in _addons().items()
                 if args.name is None or args.name == name
             ),
         )
@@ -1184,23 +1289,11 @@ def cli(box, args):
         raise box.BoxError(HOST_ONLY)
     try:
         path, ident = _registered(box, args.project, args.workspace)
-        updates = {
-            name: getattr(args, name) == "on"
-            for name in (
-                "host_drop",
-                "host_clipboard",
-                "host_clipboard_symlinks",
-                "host_file_open",
-                "image_preview",
-                "live_history_sync",
-                "live_history_sync_sidebar",
-                "features_sidebar",
-                "factory",
-            )
-            if getattr(args, name) is not None
-        }
-        if args.startup_logo is not None:
-            updates["startup_logo"] = args.startup_logo
+        updates = {}
+        for item in _commands():
+            given = getattr(args, item.name)
+            if given is not None:
+                updates[item.name] = given == "on" if item.kind == "switch" else given
         changed = bool(updates)
         value = (
             set_preferences(path, ident, **updates) if changed else read(path, ident)
@@ -1210,27 +1303,17 @@ def cli(box, args):
     source = "saved" if "version" in value else "default"
     if args.json:
         projected = {
-            "host_drop": value["host_drop"],
-            "host_clipboard": value.get("host_clipboard", DEFAULT_HOST_CLIPBOARD),
-            "host_clipboard_symlinks": value.get(
-                "host_clipboard_symlinks", DEFAULT_HOST_CLIPBOARD_SYMLINKS
-            ),
-            "source": source,
+            item.name: value.get(item.name, item.default)
+            for item in _commands()
+            if item.json_always
         }
+        projected["source"] = source
         # Absent fields inherit their default rules; don't materialize new
         # fields in the established JSON shape for existing preferences.
         projected.update(
-            (name, value[name])
-            for name in (
-                "host_file_open",
-                "image_preview",
-                "live_history_sync",
-                "live_history_sync_sidebar",
-                "features_sidebar",
-                "factory",
-                "startup_logo",
-            )
-            if name in value
+            (item.name, value[item.name])
+            for item in _commands()
+            if not item.json_always and item.name in value
         )
         if changed:
             projected.update(
@@ -1240,89 +1323,22 @@ def cli(box, args):
     elif args.table:
         print(_table(value, source, changed))
     elif changed:
-        for name, label in (
-            ("host_drop", "host drop"),
-            ("host_clipboard", "host clipboard"),
-            ("host_clipboard_symlinks", "host clipboard symlink"),
-            ("host_file_open", "host file open"),
-            ("image_preview", "image preview override"),
-            ("live_history_sync", "live history sync"),
-            ("live_history_sync_sidebar", "live history sync sidebar"),
-            ("features_sidebar", "features sidebar"),
-            ("factory", "Factory menu"),
-        ):
-            if name in updates:
-                print(
-                    "Saved "
-                    + label
-                    + " preference: "
-                    + ("enabled." if updates[name] else "disabled.")
-                )
-        if "startup_logo" in updates:
-            print(f"Saved startup logo preference: {updates['startup_logo']}.")
+        saved = [item for item in _commands() if item.name in updates]
+        for item in saved:
+            label = item.short_label or item.label
+            label = item.saved_label or label[0].lower() + label[1:]
+            print(f"Saved {label} preference: {_shown(item, updates[item.name])}.")
         print("Applies to future TUI clients; current clients keep their setting.")
-        if "image_preview" in updates:
-            print(
-                "The image preview override changes on the next owning native V2 launch."
-            )
-        if "live_history_sync" in updates:
-            print(
-                "Live background history sync changes on the next owning native V2 launch; final Quit sync remains enabled."
-            )
-        if "live_history_sync_sidebar" in updates:
-            print(
-                "The live history sync sidebar changes on the next owning native V2 TUI launch when live history sync is enabled."
-            )
-        if "features_sidebar" in updates:
-            print("The features sidebar changes on the next native V2 TUI launch.")
-        if "factory" in updates:
-            print("The /factory menu changes on the next launch that starts the workspace.")
+        for item in saved:
+            if item.note:
+                print(item.note)
     else:
-        print(
-            "Host drop preference: "
-            + ("enabled" if value["host_drop"] else "disabled")
-            + " ("
-            + source
-            + ")."
-        )
-        for name, label, default in (
-            ("host_clipboard", "Host clipboard", DEFAULT_HOST_CLIPBOARD),
-            (
-                "host_clipboard_symlinks",
-                "Host clipboard symlink",
-                DEFAULT_HOST_CLIPBOARD_SYMLINKS,
-            ),
-            ("image_preview", "Image preview override", False),
-            ("live_history_sync", "Live history sync", DEFAULT_LIVE_HISTORY_SYNC),
-            (
-                "live_history_sync_sidebar",
-                "Live history sync sidebar",
-                DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
-            ),
-            (
-                "features_sidebar",
-                "Features sidebar",
-                DEFAULT_FEATURES_SIDEBAR,
-            ),
-            ("factory", "Factory menu", DEFAULT_FACTORY),
-        ):
-            print(
-                label
-                + " preference: "
-                + ("enabled" if value.get(name, default) else "disabled")
-                + " ("
-                + ("saved" if name in value else "default")
-                + ")."
-            )
-        if "host_file_open" in value:
-            print(
-                "Host file open preference: "
-                + ("enabled" if value["host_file_open"] else "disabled")
-                + " (saved)."
-            )
-        else:
-            print("Host file open preference: inherit (installation policy).")
-        logo = value.get("startup_logo", DEFAULT_STARTUP_LOGO)
-        logo_source = "saved" if "startup_logo" in value else "default"
-        print(f"Startup logo preference: {logo} ({logo_source}).")
+        for item in _control_order(_commands()):
+            current = value.get(item.name, item.default)
+            if current is None:
+                shown = f"inherit ({item.inherit})"
+            else:
+                origin = source if item.name in value else "default"
+                shown = f"{_shown(item, current)} ({origin})"
+            print(f"{item.short_label or item.label} preference: {shown}.")
     return 0

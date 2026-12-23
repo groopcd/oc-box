@@ -38,7 +38,7 @@ compositor with synthetic read-only data. [Read the TUI guide](docs/tui.md#tui-g
 *The live 3-pane browser Studio (`oc-box web`, included in stable `2.0` and
 development `2.1`), captured from the real interface with unmodified OpenCode
 2.5.1 and synthetic `orbit-web` data — no host data, credentials, or live
-provider inference. [Web interface reference](docs/cli.md#web--browser-interface) ·
+provider inference. [Web interface reference](docs/cli.md#web--studio-browser-interface) ·
 [See the earlier Dashboard capture](docs/assets/readme-web-interface.md).*
 
 ![Unmodified OpenCode 2.5.1 TUI inside oc-box showing all 7 oc-box features active, live History sync progress in the right sidebar, and inline timestamps with synthetic orbit-web data](docs/assets/readme-opencode-tui.png)
@@ -140,9 +140,10 @@ oc-box secrets set ANTHROPIC_API_KEY
 ```
 
 Values are entered in masked host-terminal prompts, not command-line arguments.
-Default V2 workspaces receive **all current vault entries** on each new owning
-start; use an [explicit credential policy](docs/guides/credentials.md) when a
-project should receive less. Native saved/OAuth auth is independent of the vault.
+Default host-linked V2 workspaces receive **all current vault entries** on each
+new owning start (standalone workspaces receive none by default); use an
+[explicit credential policy](docs/guides/credentials.md) when a project should
+receive less. Native saved/OAuth auth is independent of the vault.
 
 ### 3. Open a project
 
@@ -258,7 +259,7 @@ oc-box addon
 oc-box addon activity-timeline on     # Adds /activity-timeline and Ctrl+P panel
 oc-box addon inline-timestamps on     # Shows date/time below matched transcript rows
 
-# Override live history sync per web Studio launch (or manage live preferences from Studio's Settings tab):
+# Save live history sync choices on an owning web Studio launch (or use Studio's Settings tab):
 oc-box web --project ~/devel/demo --live-history-sync --live-history-sync-sidebar
 ```
 
@@ -287,7 +288,7 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 | Card-based workspace dashboard, sessions, logs and encrypted backups | [Dashboard and concurrent clients](docs/guides/clients.md) |
 | Native TUI, browser and persistent session shell together | [Client workflows](docs/guides/clients.md) |
 | Native TUI image/PDF imports, explicit image broker or live host-file tools | [Choose a host-file workflow](docs/guides/host-files.md) |
-| Shared web tabs and optional browser-selected attachments | [Web interface reference](docs/cli.md#web--browser-interface) |
+| Shared web tabs and browser chat attachments | [Web interface reference](docs/cli.md#web--studio-browser-interface) |
 | Guarded history synchronization and recovery | [Workspace history](docs/guides/workspaces.md) |
 
 > **Disclosure matters:** on supported native V2 TUI clients, host importing is
@@ -300,12 +301,13 @@ validation scopes. Older `1.x` releases do not necessarily include all of them.
 > Sharing, importing and attachments can disclose data to
 > model providers or history. [Compare the workflows and consent rules](docs/guides/host-files.md).
 
-**Factory orchestrator (development source, not yet in a published release):**
-state a goal, and a planner and several sandboxed agents build it in private
-copies of your committed files. Nothing touches your project until you apply the
-combined changes. It needs a Git repository and Linux 7.1 or later, and it spends
-model usage on every agent. [Read the requirements and limits](docs/cli.md#factory)
-before the first run.
+**Factory orchestrator (development `2.1` pre-releases, from `2.1.338.dev0`;
+not in stable `2.0`):** state a goal, and a planner and several sandboxed agents
+build it in private copies of your committed files. Nothing touches your project
+until you apply the combined changes. It needs a Git repository and Linux 7.1 or
+later on x86_64, and it spends model usage on every agent. Its commands are
+under `oc-box factory`;
+[read the requirements and limits](docs/cli.md#factory) before the first run.
 
 <a id="integrations-and-permissions"></a>
 <a id="global-v2-vault-and-explicit-workspace-credential-overrides"></a>
@@ -321,8 +323,9 @@ before the first run.
   your ordinary OpenCode session.
 - Delivered credentials are readable by the agent and its tools. The vault
   protects storage before delivery, not against the recipient.
-- The global host vault and outside env files are **not** included in workspace
-  backups. Preserve the encrypted vault and its passphrase separately.
+- The global host vault and outside env files are **not** included in ordinary
+  workspace backups; `backup --host` adds the encrypted vault, not outside env
+  files. Preserve the vault passphrase separately.
 - Reset, purge and restore are not interchangeable. Restoring a launcher or
   selecting an older release does not roll back workspace/session state.
 

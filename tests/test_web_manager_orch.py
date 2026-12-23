@@ -229,6 +229,11 @@ class StudioOrchestratorTests(unittest.TestCase):
             self.text("orch_stop", workspace="", generation=fake.generation),
             self.text("orch_stop", {"run_id": "F-" + "0" * 16}),  # no generation
             self.text("orch_shutdown", generation=fake.generation),
+            # Runs are removed from the host terminal only.
+            self.text(
+                "orch_delete", {"run_id": "F-" + "0" * 16}, generation=fake.generation
+            ),
+            self.text("orch_clear", {"run_ids": []}, generation=fake.generation),
             self.text("view", generation=fake.generation),
         ):
             with self.subTest(text=text):

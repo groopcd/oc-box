@@ -10,7 +10,7 @@ _MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-terminal"))
 _CARD = ax.MarkupStep("section", ax._STRUCTURE, ("class", "workspace-manager-card"))
 _TOOLBAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
 _IDLE = "No terminal attachment requested."
-_PENDING = "Requesting independent approval on the host. This page cannot approve it."
+_PENDING = "Requesting a terminal attachment from the host."
 
 
 def hit(binding, target, deadline, *, original_url, enabled, previous=None):

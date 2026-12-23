@@ -4,7 +4,7 @@ import contextlib
 import hmac
 import os
 import secrets
-from time import localtime, monotonic, strftime, time
+from time import monotonic
 import unicodedata
 
 if __package__:
@@ -100,7 +100,18 @@ class OwnerMenu:
             return  # no coordinator, or one that knows no agent runs
         # Whichever window started Factory, this one may be what keeps the
         # workspace running.
-        if any(run["state"] == "ready" for run in current["runs"]):
+        rows = current["runs"]
+        stuck = [run["id"] for run in rows if run.get("recoverable")]
+        if stuck:
+            # An unfinished apply comes first: it can be neither applied nor discarded.
+            print(
+                "oc-box: A Factory apply to your checkout did not finish. Recover it "
+                "before you apply anything; that run cannot be discarded until then. "
+                "With the workspace open, also after a stop, run:"
+                + "".join(f"\n  oc-box factory recover {run_id}" for run_id in stuck),
+                flush=True,
+            )
+        if any(run["state"] == "ready" and not run.get("recoverable") for run in rows):
             print(
                 "oc-box: Factory changes still wait for you and are saved. Their "
                 "review notes and check output are kept only while the workspace "
@@ -157,6 +168,12 @@ def open_menu(
 
     def ended():
         return cancelled() or owner.closing or monotonic() >= deadline
+
+    def abandon(reason):
+        # The user may still be typing: the terminal says why and waits.
+        note = getattr(terminal, "abandon", None)
+        if note is not None:
+            note(reason)
 
     def show(text):
         if ended():
@@ -282,9 +299,6 @@ def open_menu(
                         pick_models=_pick_models,
                         size=size,
                         clear=clear,
-                        closes=strftime(
-                            "%H:%M", localtime(time() + deadline - monotonic())
-                        ),
                         first=first,
                     )
                     != factory_terminal_orch.WORKFLOWS
@@ -489,7 +503,10 @@ def open_menu(
     except (box.BoxError, OSError, EOFError, ValueError, TypeError, KeyError):
         # A closed TTY or lease cannot authorize anything. Do not retry an
         # unconfirmed start or surface raw terminal/native diagnostics.
-        return
+        abandon("error")
+    finally:
+        if owner.closing:
+            abandon("stopping")
 
 
 def _plain(text):

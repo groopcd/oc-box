@@ -9,7 +9,8 @@ Create an encrypted host vault, choose what a workspace receives, and understand
 what changing that policy does—and does not—revoke.
 
 **Prerequisites:** an [installation](../installation.md), a host controlling
-terminal, and optional vault support for encrypted storage. These workflows are
+terminal, and vault support for encrypted storage (installed by default from
+stable `2.0` and development `2.1`). These workflows are
 available in stable 1.6.94; the vault extra is independent of the experimental
 dashboard and of [release-channel selection](../update-channels.md).
 
@@ -21,9 +22,10 @@ and [one-launch compatibility](#make-one-v2-env-file-compatibility-launch).
 
 ## Understand the default policy
 
-**V2 defaults to global vault-first without an explicit workspace policy.** This
-includes existing V2 workspaces with no policy; saved env/selected policies remain
-intentional overrides. Global mode uses
+**Host-linked V2 workspaces default to global vault-first without an explicit
+workspace policy.** This includes existing V2 workspaces with no policy; saved
+env/selected policies remain intentional overrides. Standalone workspaces default
+to `none` (see [overrides](#restrict-an-existing-workspace)). Global mode uses
 all current entries on each normal new owner, including the first launch, rather
 than saving a frozen automatic name list. Additions/removals and updated values
 apply on the next new owner, not to attached TUI/web/session-shell clients.
@@ -34,15 +36,15 @@ token/API-key and custom `pass_env` forwarding, including legacy
 vault retains env compatibility forwarding; selected mode restricts credential
 names.
 
-Ordinary native OpenCode saved/OAuth credential refresh and copying continue in
-every mode. Vault env entries do not replace structured OAuth refresh-token
-records: a vault containing only a search API key does not disable an existing
-Copilot OAuth account. No plaintext OpenCode JSON secrets are imported or
+In host-linked workspaces, ordinary native OpenCode saved/OAuth credential
+refresh and copying continue in every mode. Vault env entries do not replace
+structured OAuth refresh-token records: a vault containing only a search API key
+does not disable an existing Copilot OAuth account. No plaintext OpenCode JSON secrets are imported or
 rewritten. Existing copied/container auth/config values remain independent;
 no revocation is implied.
 
-**Global use deliberately exposes every stored entry to each default V2
-workspace; use selected mode when a project should receive less.** Delivered
+**Global use deliberately exposes every stored entry to each default host-linked
+V2 workspace; use selected mode when a project should receive less.** Delivered
 credentials remain readable by the agent/tools, and copied config/auth may
 already contain secrets. Forwarded vault values never enter Podman argv, host
 `os.environ`, config or registry. The vault/passphrase are never mounted into
@@ -50,7 +52,9 @@ the container. See [security](../../SECURITY.md).
 
 ## Enable vault support and store secrets
 
-For an existing installation with a launcher release supporting upgrade extras:
+Stable `2.0` and development `2.1` install vault support by default. If you
+opted out (`--no-vault` or `--without-vault`) or have an earlier release, use a
+launcher release supporting upgrade extras:
 
 ```sh
 oc-box upgrade --vault
@@ -72,9 +76,9 @@ to enable vault support. Older channel-aware launchers should upgrade normally
 to a supporting published release first; genuinely pre-channel copies retain
 their [exceptional bootstrap route](../update-channels.md#bootstrap-and-older-installations).
 
-For a first installation, request `oc-box[vault]` with the chosen Python tool
-manager or GitHub installer `--with-vault`; see the
-[installation guide](../installation.md). GitHub upgrades preserve this opt-in.
+A first `2.0`+ installation includes it (`oc-box[vault]` and the GitHub
+installer's `--with-vault` remain accepted); see the
+[installation guide](../installation.md). GitHub upgrades preserve your choice.
 There is no password-manager daemon or desktop keyring requirement. The host
 needs a controlling terminal and normal private Unix file permissions, including
 under WSL. Do not put the vault on an exposed project mount or a Windows-shared
@@ -167,7 +171,11 @@ processes.
 
 Selections persist in the host registry as **names only**, independent of the
 project and vault. Repeating options appends names; replace them with
-`--clear-credentials`. Accepted modes are `env`, `selected`, and `vault`.
+`--clear-credentials`. Accepted modes are `none`, `env`, `selected`, and `vault`.
+`none`, the default for standalone workspaces, forwards no ambient token/API-key
+or `pass_env` variables and no vault entries, and never unlocks the vault. It
+refuses per-name selections, so add `--clear-credentials` when switching to it.
+It does not control native saved/OAuth login copying in host-linked workspaces.
 Vault mode uses all current entries, refuses nonempty per-name selections, and
 does not save an automatic list. Switch an old selection back to global V2:
 

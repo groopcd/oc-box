@@ -1596,7 +1596,7 @@ def _source(namespace, source, *, compact=False):
     header = ""
     expression = repr(source)
     if compact:
-        encoded = base64.b64encode(zlib.compress(source.encode("utf-8")))
+        encoded = base64.b64encode(zlib.compress(source.encode("utf-8"), 9))
         header = "import base64, zlib\n"
         expression = f"zlib.decompress(base64.b64decode({encoded!r}))"
     return header + (
@@ -1613,7 +1613,9 @@ def _scripts(box, version, stage=_STAGE):
         "sdk", (package / "sync_config.py").read_text(encoding="utf-8"), compact=True
     )
     bridge = _source(
-        "bridge", (package / "opencode_v2_io.py").read_text(encoding="utf-8")
+        "bridge",
+        (package / "opencode_v2_io.py").read_text(encoding="utf-8"),
+        compact=True,
     )
     overlay = box.container_build_config(version, home=_HOME)
     profile = {

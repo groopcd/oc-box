@@ -36,6 +36,7 @@ _GROUPS = (
     ("done", "Done"),
     ("failed", "Failed"),
 )
+_REMOVED = "removed"  # the run a screen showed is gone from the list
 STAGE_NAMES = {
     "plan": "Plan",
     "build": "Build in parallel",
@@ -94,7 +95,9 @@ def _rows(text, columns, *, diff=False):
     """``text`` as screen rows, with nothing dropped.
 
     Long lines continue after a mark, so wrapped text never starts a row the way
-    the menu's own lines do. In a diff the mark keeps the line's own sign.
+    the menu's own lines do. They break between words, and keep the space, so
+    only a word too long for a row is split. A diff breaks anywhere, and its mark
+    keeps the line's own sign.
     """
     rows = []
     for line in text.split("\n"):
@@ -105,13 +108,25 @@ def _rows(text, columns, *, diff=False):
             mark = (line[:1] if line[:1] in ("+", "-") else " ") + "\u21b3 "
         else:
             mark = "  \u21b3 "
-        row, used = "", 0
-        for char in line:
-            if used + _cells(char) >= columns:
+        row, used, start = "", 0, 0  # ``start``: cells the row begins with
+        for piece in [line] if diff else re.split(r"( +)", line):
+            width = sum(map(_cells, piece))
+            fits_a_row = len(mark) + 1 + width < columns
+            if (
+                not diff
+                and not piece.startswith(" ")
+                and used + width >= columns
+                and fits_a_row
+                and used > start
+            ):
                 rows.append(row)
-                row, used = mark, len(mark) + 1
-            row += char
-            used += _cells(char)
+                row, used, start = mark, len(mark) + 1, len(mark) + 1
+            for char in piece:
+                if used + _cells(char) >= columns:
+                    rows.append(row)
+                    row, used, start = mark, len(mark) + 1, len(mark) + 1
+                row += char
+                used += _cells(char)
         rows.append(row)
     return rows
 
@@ -174,7 +189,8 @@ def state_text(run, recover):
     state = run["state"]
     if run.get("recoverable"):
         text = (
-            f"An apply to your checkout did not finish cleanly. Recover it {recover}."
+            f"An apply to your checkout did not finish cleanly. Recover it {recover}. "
+            "Discarding is offered once the apply is recovered."
         )
     elif state == "awaiting_plan":
         text = "Read the plan, then approve it. Agents have not started."
@@ -254,14 +270,10 @@ class _Menu:
         pick_models,
         size,
         clear,
-        closes,
     ):
         self.box, self.path, self.data = box, path, data
         self._show, self._ask, self.checked = show, ask, checked
         self.pick_models, self.size, self.clear = pick_models, size, clear
-        self.footer = "Updates by itself"
-        if closes:
-            self.footer += f" · this menu closes at {closes}"
         self.notes = []  # outcomes for the top of the next screen
         self.goal = ""  # kept for another try within this menu only
 
@@ -296,7 +308,7 @@ class _Menu:
 
         def draw():
             self.clear()
-            self.show(f"{notes}{drawn[1]}{self.footer}\n")
+            self.show(f"{notes}{drawn[1]}Updates by itself\n")
 
         def idle():
             nonlocal drawn, state
@@ -375,7 +387,10 @@ class _Menu:
         return True
 
     # ---- the run list -------------------------------------------------------
-    def _list_screen(self):
+    def _list_screen(self, numbers):
+        """``numbers`` holds each run's number for as long as this list is open.
+        It is drawn again while the user reads it, and runs move about: a number
+        must still open the run it was shown beside."""
         snapshot = self.read("orch_snapshot")
         slots = snapshot["slots"]
         lines = [
@@ -384,53 +399,66 @@ class _Menu:
         ]
         if snapshot["unavailable"] is not None:
             lines.append(_sandbox_text(snapshot["unavailable"]))
-        listed = []
+        listed = {}  # number: run ID, of the runs shown now
         for group, heading in _GROUPS:
             rows = [row for row in snapshot["runs"] if row["group"] == group]
             if rows:
                 lines.append(heading)
             for row in rows:
-                listed.append(row["id"])
+                number = numbers.setdefault(row["id"], len(numbers) + 1)
+                listed[number] = row["id"]
                 paused = "paused · " if row["paused"] else ""
                 recover = " · recovery needed" if row.get("recoverable") else ""
                 lines.append(
-                    f"  {len(listed)}. {_one(row['title']) or row['id']} · "
+                    f"  {number}. {_one(row['title']) or row['id']} · "
                     f"{paused}{_one(row['summary'])}{recover}"
                 )
         if not listed:
             lines.append("No runs yet.")
+        after = "  "  # on a line of its own, so that nothing wraps midway
+        if any(map(protocol.removable, snapshot["runs"])):
+            after = "  [c] Clear finished runs\n"
         prompt = (
-            "[n] New goal  [number] Open a run  "
+            f"[n] New goal  [number] Open a run{after}"
             "[w] Review and implementation workflows\n[Enter] Back: "
         )
         return "\n".join(lines) + "\n", prompt, (snapshot, listed)
 
     def runs(self, first=None):
         """The list screen; ``first`` was already chosen before it could be shown."""
+        numbers = {}
         while True:
             if first is None:
-                choice, (snapshot, listed) = self.watch(self._list_screen)
+                choice, (snapshot, listed) = self.watch(
+                    lambda: self._list_screen(numbers)
+                )
             else:
                 choice, first = first, None
-                snapshot, listed = self._list_screen()[2]
+                snapshot, listed = self._list_screen(numbers)[2]
             if not choice:
                 return None
             if choice == "w":
                 return WORKFLOWS
             if choice == "n":
+                numbers.clear()  # leaving the list: the next one starts afresh
                 run_id = self.new_goal(snapshot)
                 if run_id is not None and not self.run(run_id):
                     return None
                 continue
+            if choice == "c" and any(map(protocol.removable, snapshot["runs"])):
+                numbers.clear()
+                self.clear_finished(snapshot)
+                continue
             run_id = None
             if choice.isascii() and choice.isdecimal() and len(choice) <= 2:
-                if 1 <= int(choice) <= len(listed):
-                    run_id = listed[int(choice) - 1]
-            elif choice in listed:
+                run_id = listed.get(int(choice))
+            elif choice in listed.values():
                 run_id = choice
             if run_id is None:
                 self.note("That is not a menu choice. Nothing was changed.")
-            elif not self.run(run_id):
+                continue
+            numbers.clear()
+            if not self.run(run_id):
                 return None
 
     # ---- one run -------------------------------------------------------------
@@ -458,10 +486,10 @@ class _Menu:
             choices["s"] = ("Stop run", self.stop)
         if _discardable(run):
             choices["x"] = ("Discard", self.discard)
+        if protocol.removable(run):
+            choices["r"] = ("Remove", self.remove)
         menu = "  ".join(f"[{key}] {label}" for key, (label, _) in choices.items())
         text = _status_text(run)
-        if run.get("recoverable"):
-            text += "Discarding is offered once the apply is recovered.\n"
         return text, f"{menu}\n[Enter] Back to runs: ", (run, generation, choices)
 
     def run(self, run_id):
@@ -481,7 +509,8 @@ class _Menu:
             if not choice:
                 return True
             if choice in choices:
-                choices[choice][1](run, generation)
+                if choices[choice][1](run, generation) == _REMOVED:
+                    return True
             else:
                 self.note("That is not a menu choice. Nothing was changed.")
 
@@ -551,6 +580,7 @@ class _Menu:
         )
 
     def stop(self, run, generation):
+        self.show(f"\nStop run {_named(run)}\n")
         if not self.yes("stop this run, ending its agents and removing its results"):
             self.note("The run was not stopped.")
             return
@@ -562,7 +592,7 @@ class _Menu:
             "finish, or confirms that it had. Files you changed since are kept.\n"
         )
         if not self.yes("recover the unfinished apply in your checkout"):
-            self.show("Nothing was changed.\n")
+            self.note("Nothing was changed.")
             return
         self.change(
             "orch_recover",
@@ -592,6 +622,46 @@ class _Menu:
             self.note("The run changed. Nothing was discarded.")
             return
         self.change("orch_discard", {"run_id": run["id"]}, generation, "Discarded.")
+
+    def remove(self, run, generation):
+        challenge = "DELETE " + secrets.token_hex(3)
+        if (
+            self.ask(
+                f"\nRemove {_one(run['title']) or run['id']} from the list\n"
+                "Its record is removed for good. Your checkout is not changed.\n"
+                f"Type {challenge} to remove it: "
+            )
+            != challenge
+        ):
+            self.note("The code did not match. Nothing was removed.")
+            return None
+        self.change(
+            "orch_delete", {"run_id": run["id"]}, generation, "Removed from the list."
+        )
+        return _REMOVED  # back to the list: this screen has nothing left to show
+
+    def clear_finished(self, snapshot):
+        rows = [row for row in snapshot["runs"] if protocol.removable(row)]
+        names = "".join(
+            f"  {_one(row['title']) or row['id']} · {row['state']}\n" for row in rows
+        )
+        if not self.read_through(
+            f"\nClear finished runs\n{names}They are removed from the list for good, "
+            "with old Factory program folders nothing uses. Your checkout is not "
+            "changed.\n"
+        ):
+            self.note("Nothing was removed.")
+            return
+        challenge = "CLEAR " + secrets.token_hex(3)
+        if self.ask(f"Type {challenge} to remove them: ") != challenge:
+            self.note("The code did not match. Nothing was removed.")
+            return
+        self.change(
+            "orch_clear",
+            {"run_ids": [row["id"] for row in rows]},
+            snapshot["generation"],
+            "Finished runs removed.",
+        )
 
     def results(self, run, generation=None):
         self.show(_result_text(run))
@@ -942,9 +1012,14 @@ def _asks(run, request):
     return f"{who} asks to {verb}", "\n".join(request["resources"])
 
 
+def _named(run):
+    """``title · ID``, or the ID alone for a run with no title of its own."""
+    return " · ".join(filter(None, (_one(protocol.own_title(run)), run["id"])))
+
+
 def _status_text(run):
     lines = [
-        f"\nRun: {_one(run['title']) or run['id']} · {run['id']}",
+        f"\nRun: {_named(run)}",
         " · ".join(
             STAGE_NAMES[stage["id"]] + _MARKS[stage["state"]] for stage in run["stages"]
         ),
@@ -1110,14 +1185,13 @@ def menu(
     pick_models,
     size=lambda: (80, 24),
     clear=lambda: None,
-    closes="",
     first=None,
 ):
     """Run the orchestrator menu; return ``WORKFLOWS`` to open the other one.
 
     ``ask(prompt, idle=None, paging=False)`` returns None once the host terminal
-    handoff ends, which leaves at once. ``closes`` is when that happens at latest.
-    ``first`` is a choice the user already made on ``saved_menu``.
+    handoff ends, which leaves at once. ``first`` is a choice the user already made
+    on ``saved_menu``.
     """
     return _Menu(
         box,
@@ -1129,5 +1203,4 @@ def menu(
         pick_models=pick_models,
         size=size,
         clear=clear,
-        closes=closes,
     ).runs(first)

@@ -745,6 +745,8 @@ _STANDALONE_OWNED_DIRS = (
     "plugins/oc-box-ui-state",
 )
 _CONTAINER_NOTE_HEADER = "# oc-box environment for this launch"
+# The launch note's sentences from here on point the agent to the built-in skill.
+_GUIDE_NOTE_START = "`oc-box` commands run on the user's computer"
 
 
 def _sync_standalone_config(
@@ -834,7 +836,13 @@ def _sync_standalone_config(
 
     # Validate owned paths before mutating so symlink refusals leave state intact.
     owned_dirs_to_remove = []
-    for owned_dir in _STANDALONE_OWNED_DIRS:
+    # The built-in skill; left out where "skills" or its folder is not a folder.
+    guide = "skills/oc-box-guide"
+    usable = not any(
+        p.is_symlink() or (p.exists() and not p.is_dir())
+        for p in (config / "skills", config / guide)
+    )
+    for owned_dir in _STANDALONE_OWNED_DIRS + ((guide,) if usable else ()):
         target_dir = _safe_target(owned_dir)
         if target_dir.exists():
             if not stat.S_ISDIR(target_dir.lstat().st_mode):
@@ -860,7 +868,7 @@ def _sync_standalone_config(
     written_relpaths = set()
     for member in members:
         name = member.name
-        if name in DEPENDENCY_FILES:
+        if name in DEPENDENCY_FILES or (not usable and name.startswith(guide)):
             continue
         if name == "AGENTS.md":
             payload_text = archive.extractfile(member).read().decode("utf-8")
@@ -879,6 +887,15 @@ def _sync_standalone_config(
                         ("\n\n" + payload_text[idx:]) if idx >= 0 else payload_text
                     )
                     agents_path.write_text(existing + note_body, encoding="utf-8")
+                else:
+                    # An older note stays as written, since the user may have
+                    # edited it; only add what it lacks.
+                    start = payload_text.find(_GUIDE_NOTE_START)
+                    added = payload_text[start:] if start >= 0 else ""
+                    if usable and "`oc-box-guide`" in added:
+                        if "`oc-box-guide`" not in existing:
+                            existing = existing.rstrip("\n") + "\n\n" + added
+                            agents_path.write_text(existing, encoding="utf-8")
             written_relpaths.add("AGENTS.md")
             continue
         is_owned = name in _STANDALONE_OWNED_FILES or any(

@@ -727,12 +727,22 @@ export function mountLiveStudioPanels({
   liveSettingsMount.setAttribute("aria-label", "Workspace settings");
   liveSettingsMount.hidden = true;
   let settingsLoaded = false;
+  let settingsRequest = 0;
+  let settingsHaveDrafts = () => false;
+  let seenDashboard = {};
+  const dashTouched = new Set(); // unsaved edits, kept across reloads so the next change retries them
+
+  // Apply only saved values that changed, so page-only state such as Pause survives a reload.
+  function applySavedDashboard(saved) {
+    const changed = Object.entries(saved).filter(([key, value]) => seenDashboard[key] !== value);
+    seenDashboard = { ...seenDashboard, ...saved };
+    applyDashboardPrefs(Object.fromEntries(changed));
+  }
 
   function renderLiveSettings(data) {
     if (data.dashboard && typeof data.dashboard === "object") {
-      applyDashboardPrefs(data.dashboard);
+      applySavedDashboard(data.dashboard);
     }
-    const prefs = data.preferences || {};
     const logData = data.logging || {};
     const ceil = data.ceilings || {};
     const cfg = data.configured_limits || {};
@@ -757,6 +767,53 @@ export function mountLiveStudioPanels({
       sp.textContent = labelText;
       lbl.append(inp, sp);
       return [lbl, inp];
+    };
+    const makeSelect = (options, value) => {
+      const sel = document.createElement("select");
+      for (const [val, cap] of options) {
+        const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
+        sel.append(opt);
+      }
+      sel.value = value;
+      return sel;
+    };
+    // Builds one control from the host's description of a preference or add-on.
+    const makePreference = field => {
+      if (field.kind === "switch" && !field.inherit) {
+        const [row, input] = makeCheck(field.label, field.value);
+        return { key: field.key, row, input, read: () => input.checked, show: v => { input.checked = Boolean(v); } };
+      }
+      const row = document.createElement("label");
+      row.className = "workspace-manager-field";
+      const caption = document.createElement("span");
+      caption.textContent = field.label;
+      let input, read, show;
+      if (field.kind === "number") {
+        caption.textContent = `${field.label} (${field.minimum}–${field.maximum}, or off)`;
+        input = document.createElement("input"); input.type = "text";
+        show = v => { input.value = String(v); };
+        read = () => {
+          const text = input.value.trim().toLowerCase();
+          return /^\d+$/.test(text) ? Number(text) : text;
+        };
+      } else if (field.inherit) {
+        if (typeof field.inherited === "boolean") caption.textContent = `${field.label} (install default: ${field.inherited ? "enabled" : "disabled"})`;
+        input = makeSelect([["inherit", `Inherit ${field.inherit}`], ["true", "Enabled"], ["false", "Disabled"]], "inherit");
+        show = v => { input.value = typeof v === "boolean" ? String(v) : "inherit"; };
+        read = () => input.value === "inherit" ? null : input.value === "true";
+      } else {
+        input = makeSelect(field.choices || [], field.value);
+        show = v => { input.value = String(v); };
+        read = () => input.value;
+      }
+      show(field.value);
+      row.append(caption, input);
+      return { key: field.key, row, input, read, show };
+    };
+    const trackDraft = (...inputs) => {
+      const state = () => JSON.stringify(inputs.map(input => [Boolean(input.checked), input.value]));
+      let saved = state();
+      return { state, dirty: () => state() !== saved, commit: sent => { saved = sent; } };
     };
 
     // Card 1: Dashboard & Chat (persisted in workspace ui-preferences.json)
@@ -787,7 +844,9 @@ export function mountLiveStudioPanels({
     dashNotice.setAttribute("role", "status");
     let dashSaving = false;
     let dashDirty = false;
-    const applyDash = async () => {
+    const applyDash = async name => {
+      dashTouched.add(name);
+      settingsRequest += 1; // a read already in flight predates this write
       const readValues = () => {
         const sec = Math.max(1, Math.min(60, Math.round(Number(intInp.value) || 2)));
         intInp.value = String(sec);
@@ -809,9 +868,15 @@ export function mountLiveStudioPanels({
           dashDirty = false;
           const values = readValues();
           applyDashboardPrefs(values);
-          const res = await runLive(9, JSON.stringify({ section: "dashboard", values }), { priority: true });
+          // Send only what was edited here, so an older page cannot undo changes made elsewhere.
+          const edited = Object.fromEntries(Object.entries(values).filter(([key]) => dashTouched.has(key)));
+          const res = await runLive(9, JSON.stringify({ section: "dashboard", values: edited }), { priority: true });
           if (!dashDirty) {
             dashNotice.textContent = res?.ok ? "Saved dashboard preferences." : (res?.message || "Save failed.");
+            if (res?.ok) {
+              seenDashboard = { ...seenDashboard, ...edited };
+              dashTouched.clear();
+            }
           }
         }
       } catch {
@@ -820,71 +885,45 @@ export function mountLiveStudioPanels({
         dashSaving = false;
       }
     };
-    autoRefInp.addEventListener("change", () => { void applyDash(); });
-    intInp.addEventListener("change", () => { void applyDash(); });
-    themeSel.addEventListener("change", () => { void applyDash(); });
-    tsInp.addEventListener("change", () => { void applyDash(); });
-    blinkInp.addEventListener("change", () => { void applyDash(); });
+    autoRefInp.addEventListener("change", () => { void applyDash("auto_refresh"); });
+    intInp.addEventListener("change", () => { void applyDash("refresh_interval"); });
+    themeSel.addEventListener("change", () => { void applyDash("theme"); });
+    tsInp.addEventListener("change", () => { void applyDash("inline_timestamps"); });
+    blinkInp.addEventListener("change", () => { void applyDash("session_blink"); });
     dashCard.append(autoRefLbl, intLbl, themeLbl, tsLbl, blinkLbl, dashNotice);
 
-    // Card 2: Workspace Preferences (all 12 ui-preferences.json fields)
+    // Card 2: every `oc-box preferences` and `oc-box addon` entry the host describes.
     const prefCard = makeCard("Workspace preferences (future client launches)");
-    const prefInputs = {};
-    for (const [k, labelText] of [
-      ["host_drop", "Host drop (drag & drop files into workspace)"],
-      ["host_clipboard", "Host clipboard bridge"],
-      ["host_clipboard_symlinks", "Allow host clipboard symlinks"],
-      ["image_preview", "Terminal image preview"],
-      ["live_history_sync", "Live history sync"],
-      ["live_history_sync_sidebar", "Live history sync sidebar"],
-      ["features_sidebar", "Features sidebar"],
-      ["factory", "Factory menu (/factory in the terminal)"],
-      ["activity_timeline", "Activity timeline add-on"],
-      ["inline_timestamps", "Inline timestamps add-on"],
-    ]) {
-      const [lbl, inp] = makeCheck(labelText, prefs[k]);
-      prefInputs[k] = inp;
-      prefCard.append(lbl);
-    }
-    const foLbl = document.createElement("label");
-    foLbl.className = "workspace-manager-field";
-    const foSp = document.createElement("span");
-    foSp.textContent = `Host file open (install default: ${prefs.host_file_open_default ? "enabled" : "disabled"})`;
-    const foSel = document.createElement("select");
-    for (const [val, cap] of [["inherit", "Inherit install policy"], ["true", "Enabled"], ["false", "Disabled"]]) {
-      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
-      foSel.append(opt);
-    }
-    foSel.value = prefs.host_file_open === null || prefs.host_file_open === undefined ? "inherit" : String(prefs.host_file_open);
-    foLbl.append(foSp, foSel);
-    const logoLbl = document.createElement("label");
-    logoLbl.className = "workspace-manager-field";
-    const logoSp = document.createElement("span"); logoSp.textContent = "TUI startup logo";
-    const logoSel = document.createElement("select");
-    for (const [val, cap] of [["graphics", "Graphics"], ["ascii", "ASCII"]]) {
-      const opt = document.createElement("option"); opt.value = val; opt.textContent = cap;
-      logoSel.append(opt);
-    }
-    logoSel.value = prefs.startup_logo || "graphics";
-    logoLbl.append(logoSp, logoSel);
+    const prefControls = (Array.isArray(data.preference_fields) ? data.preference_fields : []).map(makePreference);
+    prefCard.append(...prefControls.map(control => control.row));
+    let prefSaved = prefControls.map(control => control.read());
     const prefSave = document.createElement("button");
     prefSave.type = "button"; prefSave.className = "studio-apply-btn"; prefSave.textContent = "Save workspace preferences";
     const prefStatus = document.createElement("p"); prefStatus.className = "studio-settings-note"; prefStatus.setAttribute("role", "status");
     prefSave.addEventListener("click", async ev => {
       if (!ev.isTrusted) return;
+      const sent = prefControls.map(control => control.read());
+      const values = {};
+      prefControls.forEach((control, i) => { if (sent[i] !== prefSaved[i]) values[control.key] = sent[i]; });
+      if (!Object.keys(values).length) { prefStatus.textContent = "No preference changes."; return; }
       prefSave.disabled = true;
       prefStatus.textContent = "Saving…";
-      const values = {};
-      for (const [k, inp] of Object.entries(prefInputs)) values[k] = inp.checked;
-      if (foSel.value !== "inherit") values.host_file_open = foSel.value === "true";
-      values.startup_logo = logoSel.value;
+      settingsRequest += 1;
       try {
         const res = await runLive(9, JSON.stringify({ section: "preferences", values }), { priority: true });
         prefStatus.textContent = res?.message || "Save failed.";
+        if (res?.ok) {
+          const current = res.settings?.preferences || {};
+          prefSaved = prefControls.map((control, i) => {
+            if (control.read() !== sent[i] || !Object.hasOwn(current, control.key)) return sent[i];
+            control.show(current[control.key]);
+            return control.read();
+          });
+        }
       } catch { prefStatus.textContent = "Save failed."; }
       finally { prefSave.disabled = false; }
     });
-    prefCard.append(foLbl, logoLbl, prefSave, prefStatus);
+    prefCard.append(prefSave, prefStatus);
 
     // Card 3: Host Logging (~/.config/oc-box/config.json)
     const logCard = makeCard("Host activity logging");
@@ -903,14 +942,18 @@ export function mountLiveStudioPanels({
     logSave.type = "button"; logSave.className = "studio-apply-btn"; logSave.textContent = "Save host logging";
     logSave.disabled = !logData.available;
     const logStatus = document.createElement("p"); logStatus.className = "studio-settings-note"; logStatus.setAttribute("role", "status");
+    const logDraft = trackDraft(useDefInp, dirInp, jInp);
     logSave.addEventListener("click", async ev => {
       if (!ev.isTrusted) return;
       logSave.disabled = true;
       logStatus.textContent = "Saving…";
       const values = { directory: useDefInp.checked ? null : dirInp.value.trim(), journald: jInp.checked };
+      const sent = logDraft.state();
+      settingsRequest += 1;
       try {
         const res = await runLive(9, JSON.stringify({ section: "logging", values }), { priority: true });
         logStatus.textContent = res?.message || "Save failed.";
+        if (res?.ok) logDraft.commit(sent);
       } catch { logStatus.textContent = "Save failed."; }
       finally { logSave.disabled = false; }
     });
@@ -937,6 +980,7 @@ export function mountLiveStudioPanels({
     ceilSave.type = "button"; ceilSave.className = "studio-apply-btn"; ceilSave.textContent = "Save auto-scaling ceilings";
     ceilSave.disabled = !ceil.available;
     const ceilStatus = document.createElement("p"); ceilStatus.className = "studio-settings-note"; ceilStatus.setAttribute("role", "status");
+    const ceilDraft = trackDraft(cCpuInp, cMemInp, cSwapInp, cPidsInp);
     ceilSave.addEventListener("click", async ev => {
       if (!ev.isTrusted) return;
       ceilSave.disabled = true;
@@ -948,9 +992,12 @@ export function mountLiveStudioPanels({
         swap: parseOpt(cSwapInp, GIB),
         tasks: parseOpt(cPidsInp, 1),
       };
+      const sent = ceilDraft.state();
+      settingsRequest += 1;
       try {
         const res = await runLive(9, JSON.stringify({ section: "ceilings", values }), { priority: true });
         ceilStatus.textContent = res?.message || "Save failed.";
+        if (res?.ok) ceilDraft.commit(sent);
       } catch { ceilStatus.textContent = "Save failed."; }
       finally { ceilSave.disabled = false; }
     });
@@ -958,12 +1005,16 @@ export function mountLiveStudioPanels({
 
     grid.append(dashCard, prefCard, logCard, limCard);
     liveSettingsMount.replaceChildren(grid);
+    settingsHaveDrafts = () => dashSaving || logDraft.dirty() || ceilDraft.dirty()
+      || prefControls.some((control, i) => control.read() !== prefSaved[i]);
   }
 
   async function loadLiveSettings() {
-    liveSettingsMount.replaceChildren(makeSkeleton(document, 4, "cards"));
+    const request = ++settingsRequest;
+    // A reload keeps the current controls on screen until fresh values arrive.
+    if (!settingsLoaded) liveSettingsMount.replaceChildren(makeSkeleton(document, 4, "cards"));
     const showRetry = () => {
-      if (!alive()) return;
+      if (!alive() || settingsLoaded || request !== settingsRequest) return;
       const box = document.createElement("div");
       box.className = "workspace-manager-card";
       const p = document.createElement("p");
@@ -977,7 +1028,9 @@ export function mountLiveStudioPanels({
     };
     try {
       const data = await runLive(8, "", { priority: true });
+      if (request !== settingsRequest) return;
       if (data && alive()) {
+        if (settingsLoaded && settingsHaveDrafts()) return;
         settingsLoaded = true;
         renderLiveSettings(data);
       } else {
@@ -992,7 +1045,7 @@ export function mountLiveStudioPanels({
     try {
       const data = await runLive(8, "", { wait: true });
       if (data && alive() && data.dashboard) {
-        applyDashboardPrefs(data.dashboard);
+        applySavedDashboard(data.dashboard);
         if (!settingsLoaded) {
           settingsLoaded = true;
           renderLiveSettings(data);
@@ -1015,7 +1068,7 @@ export function mountLiveStudioPanels({
       syncCardStates();
     }
     syncStatusVisibility();
-    if (isSettings && !settingsLoaded) {
+    if (isSettings && (!settingsLoaded || !settingsHaveDrafts())) {
       void loadLiveSettings();
     }
     return isStatus || isSettings;

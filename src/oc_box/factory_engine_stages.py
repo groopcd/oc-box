@@ -1580,15 +1580,100 @@ def _scripted(engine, agent, script, args, blobs):
 def _save(engine, name, data):
     path = os.path.join(engine.run_dir, name)
     with tempfile.NamedTemporaryFile(dir=engine.run_dir, delete=False) as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(handle.name, path)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(handle.name, path)
+        except OSError:  # a retry must not fill the disk with leftovers
+            with contextlib.suppress(OSError):
+                os.unlink(handle.name)
+            raise
+
+
+@contextlib.contextmanager
+def _old_folder(engine):
+    """This run's folder below the old home, reached through no link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    folder = os.open(engine.old_home, flags)
+    try:
+        for part in os.path.relpath(engine.run_dir, engine.home).split(os.sep):
+            step = os.open(part, flags | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = step
+        if os.fstat(folder).st_uid != os.geteuid():
+            raise PermissionError(errno.EPERM, "another user's folder")
+        yield folder
+    finally:
+        os.close(folder)
+
+
+def _old_file(folder, name):
+    def opener(path, flags):
+        # No link is followed, and a pipe cannot hold the engine.
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+
+    with open(name, "rb", opener=opener) as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError(errno.EPERM, "not this user's file")
+        data = handle.read(_BUNDLE_LIMIT + 1)
+    if len(data) > _BUNDLE_LIMIT:
+        raise OSError(errno.EFBIG, "too large")
+    return data
+
+
+def remove_old(engine):
+    """Remove what 2.1.338.dev0 kept of this run, which the user removed.
+
+    Its folder is reached as for copying and removed following no link. True
+    when nothing of it is left.
+    """
+    if engine.old_home is None:
+        return True
+    try:
+        with _old_folder(engine) as folder:
+            runs = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=folder)
+        try:
+            # Through the descriptor: no part of the path is looked up again.
+            name = os.path.basename(engine.run_dir)
+            factory_agent._remove_tree(f"/proc/self/fd/{runs}/{name}")
+        finally:
+            os.close(runs)
+    except FileNotFoundError:
+        return True
+    except (OSError, factory_agent.AgentError):
+        return False
+    return True
+
+
+def _bring_over(engine):
+    """Copy a run's results from where 2.1.338.dev0 stored them.
+
+    That release started the engine without HOME, so it used the passwd home.
+    Only what is read again is copied; the diff is made anew from the bundle.
+    Both files are read before either is written, and the state goes last, so a
+    copy cut short is made again. ``FileNotFoundError`` means there is nothing to
+    copy, any other ``OSError`` that it cannot be done now.
+    """
+    if engine.old_home is None:
+        return
+    with _old_folder(engine) as folder:
+        found = [(name, _old_file(folder, name)) for name in (_COMBINED, _STATE)]
+    os.makedirs(engine.run_dir, 0o700, exist_ok=True)
+    for name, data in found:
+        _save(engine, name, data)
 
 
 def _load(engine, name):
+    path = os.path.join(engine.run_dir, name)
     try:
-        with open(os.path.join(engine.run_dir, name), "rb") as handle:
+        if name == _STATE:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                _bring_over(engine)
+        with open(path, "rb") as handle:
             data = handle.read(_BUNDLE_LIMIT + 1)
     except FileNotFoundError:
         raise StageError("artifact") from None
