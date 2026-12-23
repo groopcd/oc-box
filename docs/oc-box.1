@@ -734,7 +734,7 @@ Commands, patterns, paths, hosts, names, diffs and check output are shown with c
 .PP
 \fBstop\-agent RUN_ID AGENT_ID\fR stops one builder and skips its task. \fBpause\-run\fR starts nothing new while running turns finish, and \fBresume\-run\fR continues. \fBstop\-run\fR ends every agent and removes the results.
 .PP
-A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A reviewer that fails or reaches a limit counts as a missing review, which blocks apply; reviews are not repeated. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
+A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated otherwise. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
 .SS factory — checks, reviews and apply
 .PP
 When the builders finish, their commits are merged in task order; work they left uncommitted is committed for them. Text conflicts go to a resolver agent. Binary conflicts and unresolved conflicts fail the run.

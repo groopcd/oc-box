@@ -789,7 +789,7 @@ Commands, patterns, paths, hosts, names, diffs and check output are shown with c
 
 @code{stop-agent RUN_ID AGENT_ID} stops one builder and skips its task. @code{pause-run} starts nothing new while running turns finish, and @code{resume-run} continues. @code{stop-run} ends every agent and removes the results.
 
-A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A reviewer that fails or reaches a limit counts as a missing review, which blocks apply; reviews are not repeated. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
+A builder that fails, reaches a limit, or reports a blocker without changing anything fails the whole run. A plan or review that cannot be read is asked for once more, saying what was wrong, within the same limits. A reviewer whose reply still cannot be read, or that fails or reaches a limit, counts as a missing review, which blocks apply; a review is not repeated otherwise. Time limits count while an agent works, not while it waits for your answer: 15 minutes for the planner and each reviewer, 45 for a builder or the resolver, and 15 for each installation or check command.
 
 @section factory — checks, reviews and apply
 

@@ -431,6 +431,9 @@ native evaluator/import/reload fixtures do not establish live host acceptance.
     right-to-left letters. Escape, never drop, and apply it again in the
     coordinator to whatever an engine reports. A request with control or format
     characters can only be denied, and a plan must fit its limits as shown.
+  - A review names what it judged by `_change_set(head)`, which does not look
+    like a commit. A plan or review that cannot be read is asked for once more in
+    the same session; parsing stays strict, and unreadable never means approval.
   - Never resend after an unconfirmed prompt, reply or apply; only the user's
     answer to that question repeats a reply. A turn is over only when every sent
     prompt was seen, no input waits and nothing is pending.

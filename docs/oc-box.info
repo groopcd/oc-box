@@ -2345,11 +2345,14 @@ the real content.
 results.
 
 A builder that fails, reaches a limit, or reports a blocker without
-changing anything fails the whole run.  A reviewer that fails or reaches
-a limit counts as a missing review, which blocks apply; reviews are not
-repeated.  Time limits count while an agent works, not while it waits
-for your answer: 15 minutes for the planner and each reviewer, 45 for a
-builder or the resolver, and 15 for each installation or check command.
+changing anything fails the whole run.  A plan or review that cannot be
+read is asked for once more, saying what was wrong, within the same
+limits.  A reviewer whose reply still cannot be read, or that fails or
+reaches a limit, counts as a missing review, which blocks apply; a
+review is not repeated otherwise.  Time limits count while an agent
+works, not while it waits for your answer: 15 minutes for the planner
+and each reviewer, 45 for a builder or the resolver, and 15 for each
+installation or check command.
 
 4.21 factory — checks, reviews and apply
 ========================================
@@ -7505,20 +7508,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description6882
 Node: Commands12862
-Node: Options236204
-Node: Lifecycle and persistence335631
-Node: Distribution images338050
-Node: Sessions and recovery343706
-Node: Devices and host permissions350392
-Node: Resource reports352749
-Node: Configuration and environment355089
-Node: Files367364
-Node: Exit status378274
-Node: Examples379682
-Node: Troubleshooting381850
-Node: Installation and manuals394517
-Node: Authors and license405101
-Node: See also405708
+Node: Options236361
+Node: Lifecycle and persistence335788
+Node: Distribution images338207
+Node: Sessions and recovery343863
+Node: Devices and host permissions350549
+Node: Resource reports352906
+Node: Configuration and environment355246
+Node: Files367521
+Node: Exit status378431
+Node: Examples379839
+Node: Troubleshooting382007
+Node: Installation and manuals394674
+Node: Authors and license405258
+Node: See also405865
 
 End Tag Table
 
